@@ -825,6 +825,12 @@ list above — so `email`, `name` and group or role claims come through, and
 >   keyed on `Client::"<upstream-subject>"` starts;
 > * in a multi-upstream chain `claim_email` now names the pinned provider's email
 >   rather than the first configured upstream's;
+> * claims that only the ToolHive-issued token carried — `claim_client_id`, plus
+>   its own `claim_iss`, `claim_aud` and `claim_exp` — are no longer visible, so a
+>   policy gating tool access on a specific OAuth client via `claim_client_id`
+>   silently stops matching. Those claims were never available when the pinned
+>   upstream issued a JWT access token either, so this makes the two behave
+>   alike; gate on the upstream subject or a claim the upstream asserts instead;
 > * `thv_claim_source` changes from `request:upstream-opaque` to
 >   `upstream:<provider>`.
 

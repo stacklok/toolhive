@@ -182,8 +182,10 @@ const claimSourceAttr = "thv_claim_source"
 // different questions. claimSourceRequest means no provenance was ever demanded.
 // claimSourceNoUpstreamSession means one was demanded and the token affirmatively
 // said it has none. claimSourceUpstreamOpaque means one was demanded, a
-// credential exists, and it simply cannot be read — a degradation that until now
-// no policy could see.
+// credential exists, but it cannot be read and the provider has no usable
+// id_token to read instead — a degradation that until now no policy could see.
+// An opaque access token whose provider does have one is labelled
+// claimSourceUpstreamPrefix + provider, since the upstream is then the trust root.
 const (
 	claimSourceRequest           = "request"
 	claimSourceNoUpstreamSession = "request:no-upstream-session"
@@ -209,7 +211,8 @@ type Authorizer struct {
 	mu sync.RWMutex
 	// primaryUpstreamProvider names the upstream IDP provider whose access token
 	// is the primary source of JWT claims for Cedar evaluation, supplemented from
-	// the same provider's id_token as described in resolveClaims.
+	// the same provider's id_token — or, when that access token is opaque, replaced
+	// by it — as described in resolveClaims.
 	// When empty, claims from the token on the original client request are used,
 	// which may be a ToolHive-issued token or any other bearer token.
 	primaryUpstreamProvider string
@@ -234,9 +237,10 @@ type Authorizer struct {
 	// the window, hiding the claim-key dump on exactly the deployments that need it.
 	supplementLog *syncutil.AtMost
 	// missingIDTokenLog rate-limits the warning that the primary provider has no
-	// usable stored id_token, so no claim can be supplemented at all.
-	// Separate from supplementLog because the two are mutually exclusive per
-	// request and describe opposite conditions.
+	// usable stored id_token — meaning either that no claim can be supplemented
+	// (JWT access token) or that there is no upstream claim source at all (opaque
+	// access token). Separate from supplementLog because the two are mutually
+	// exclusive per request and describe opposite conditions.
 	missingIDTokenLog *syncutil.AtMost
 	// noSessionLog rate-limits the warning that a request has no upstream session
 	// and Cedar is using request-token claims instead. It is separate from
@@ -280,13 +284,16 @@ type ConfigOptions struct {
 	// credentials.
 	//
 	// Separately from that exception: when the provider's access token is present
-	// but opaque rather than JWT-shaped (Google's ya29.*, GitHub's gho_*), its
-	// claims cannot be read at all and evaluation degrades to the request token's
-	// claims, labelled claimSourceUpstreamOpaque. That is a fallback, not an
-	// exception to the fail-closed rule above — the credential is there, it just
-	// cannot be parsed. Outside those two labelled paths the ToolHive-issued token
-	// the client presented is never a claim source, so a group, role or scope claim
-	// on it grants nothing. See resolveClaims for the full contract.
+	// but opaque rather than JWT-shaped (Google's ya29.*, GitHub's gho_*), it has no
+	// claims to read, so the same provider's id_token is the whole claim source —
+	// its `sub` is the principal and its other claims pass the same deny-list.
+	// Only a provider with no stored id_token as well (a pure OAuth 2.0 upstream)
+	// degrades to the request token's claims, labelled claimSourceUpstreamOpaque.
+	// That is a fallback, not an exception to the fail-closed rule above — the
+	// credential is there, it just cannot be read. Outside those two labelled paths
+	// the ToolHive-issued token the client presented is never a claim source, so a
+	// group, role or scope claim on it grants nothing. See resolveClaims for the
+	// full contract.
 	PrimaryUpstreamProvider string `json:"primary_upstream_provider,omitempty" yaml:"primary_upstream_provider,omitempty"`
 
 	// GroupClaimName is the JWT claim key that contains group membership for the
@@ -693,7 +700,30 @@ func (a *Authorizer) evaluate(
 // The ToolHive-issued token the client presented is otherwise deliberately NOT a
 // claim source here, even though it mirrors a name/email — in a multi-upstream chain
 // those belong to the first configured upstream, which need not be the pinned
-// provider, so using them could attribute one IdP's email to another.
+// provider, so using them could attribute one IdP's email to another. The one
+// other exception is the last-resort opaque case below.
+//
+// # Opaque access tokens
+//
+// When the pinned provider's access token is opaque rather than JWT-shaped
+// (Google's ya29.*, GitHub's gho_*) it carries no claims to read, so the same
+// provider's id_token is the whole claim source (claimsForOpaqueUpstreamToken):
+// its `sub` is the Cedar principal and its other claims pass the same deny-list
+// as the supplement below, labelled claimSourceUpstreamPrefix + provider. This
+// keeps the principal on the upstream subject and every claim attributed to the
+// pinned provider, which the two branches used to disagree about (#6048).
+//
+// A pinned provider whose access token is opaque AND that has no usable stored
+// id_token has no upstream claim source at all. That is a pure OAuth 2.0 upstream
+// (pkg/authserver/upstream/oauth2.go) never asked for `openid`, whose identity is
+// resolved from a userinfo endpoint and never lands in an id_token; an OIDC
+// upstream always has one. For that configuration ALONE the request token's
+// claims are used, labelled claimSourceUpstreamOpaque, exactly as before #6048 —
+// so the Cedar principal is ToolHive's internal user ID and the profile claims
+// are the auth server's mirror of the FIRST configured upstream. Failing closed
+// instead would deny every request on those deployments with nothing an operator
+// could configure to recover, which is the deny-all trap #5916 was; the weaker
+// attribution is the lesser harm, and a rate-limited WARN names the provider.
 //
 // # Why the supplement is a deny-list, and why group and role claims are admitted
 //
@@ -851,25 +881,9 @@ func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, stri
 		// malformed/tampered" (a JWT with three segments that fails to
 		// parse). Only fall back for the former; preserve the deny for
 		// the latter so a tampered upstream JWT cannot bypass policy.
-		//
-		// Policies that reference upstream-only claims (groups, hd, custom
-		// namespaced claims) see those attributes as absent on this branch and
-		// must be authored defensively (`principal has claim_groups && ...`).
-		//
-		// Unlike the JWT path below, this branch does not read the provider's
-		// stored id_token: it evaluates the request token's claims under their
-		// own label. Sourcing claims from the id_token here is tracked in #6048;
-		// a change that does so must also revisit claimSourceUpstreamOpaque,
-		// which today names the request token as the only trust root.
 		if !looksLikeJWT(upstreamToken) {
-			// The Warn shares claimKeyLog with logClaimKeys below so a busy
-			// Google/GitHub deployment does not emit one line per tool call.
-			a.claimKeyLog.Do(func() {
-				slog.Warn("upstream token is not a JWT; falling back to request-token claims for Cedar evaluation",
-					"provider", a.primaryUpstreamProvider)
-			})
-			a.logClaimKeys(claimSourceUpstreamOpaque, requestClaims)
-			return requestClaims, claimSourceUpstreamOpaque, nil
+			claims, source := a.claimsForOpaqueUpstreamToken(identity, requestClaims)
+			return claims, source, nil
 		}
 		return nil, "", fmt.Errorf("failed to parse upstream token for provider %q: %w",
 			a.primaryUpstreamProvider, err)
@@ -879,6 +893,67 @@ func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, stri
 	source := claimSourceUpstreamPrefix + a.primaryUpstreamProvider
 	a.logClaimKeys(source, merged)
 	return merged, source, nil
+}
+
+// errNoUpstreamIDToken reports that no id_token is stored for the pinned provider,
+// so that "nothing to read" and "stored but unparsable" reach one log line.
+var errNoUpstreamIDToken = errors.New("no ID token stored for provider")
+
+// claimsForOpaqueUpstreamToken returns the claim set to evaluate, and its
+// claim-source label, when the pinned provider's access token is opaque and so
+// carries no claims of its own.
+//
+// The same provider's id_token is then the whole claim source. Its claims pass
+// through mergeIDTokenClaims over an empty access-token claim set — the same
+// deny-list the JWT branch's supplement applies, so both branches admit the same
+// claim names, and with no access-token claims groupClaimsToWithhold has nothing
+// to withhold. `sub` is then copied in explicitly: idTokenClaimsNeverSupplemented
+// names it because it must never supplement an access token's `sub`, and here
+// there is none to override — the id_token is the only claim source, for the
+// same provider and session.
+//
+// `exp` is not checked, as elsewhere in this file — see Identity.UpstreamIDTokens.
+//
+// requestClaims (the ToolHive-issued token's claims) is the last resort for a
+// provider with no usable id_token; see resolveClaims for why that keeps working
+// rather than failing closed.
+func (a *Authorizer) claimsForOpaqueUpstreamToken(
+	identity *auth.Identity, requestClaims jwt.MapClaims,
+) (jwt.MapClaims, string) {
+	idToken := identity.UpstreamIDTokens[a.primaryUpstreamProvider] // nil map safe in Go
+
+	idTokenClaims, err := func() (jwt.MapClaims, error) {
+		if idToken == "" {
+			return nil, errNoUpstreamIDToken
+		}
+		return parseUpstreamJWTClaims(idToken)
+	}()
+	if err != nil {
+		// Shares missingIDTokenLog with supplementFromIDToken: both report that the
+		// provider has no usable id_token, and a request takes only one of the two
+		// paths, so neither starves the other.
+		a.missingIDTokenLog.Do(func() {
+			slog.Warn("no usable upstream ID token for provider with an opaque access token; "+
+				"falling back to the claims of the ToolHive-issued token, so the Cedar principal is "+
+				"ToolHive's internal user ID rather than the upstream subject",
+				"provider", a.primaryUpstreamProvider,
+				"error", err)
+		})
+		a.logClaimKeys(claimSourceUpstreamOpaque, requestClaims)
+		return requestClaims, claimSourceUpstreamOpaque
+	}
+
+	claims, _ := mergeIDTokenClaims(jwt.MapClaims{}, idTokenClaims, nil)
+	// An id_token without `sub` violates OIDC Core 1.0 §2, and leaving the key
+	// absent makes AuthorizeWithJWTClaims fail closed with ErrMissingPrincipal
+	// rather than pick a principal from the ToolHive-issued token.
+	if sub, ok := idTokenClaims["sub"]; ok {
+		claims["sub"] = sub
+	}
+
+	source := claimSourceUpstreamPrefix + a.primaryUpstreamProvider
+	a.logClaimKeys(source, claims)
+	return claims, source
 }
 
 // supplementFromIDToken returns upstreamClaims with the claims it lacks filled in
@@ -1036,7 +1111,10 @@ func (a *Authorizer) groupClaimNames() []string {
 //     attribute, and Cedar has no `has`-style guard in the principal position. An
 //     access token without `sub` violates RFC 9068; failing closed with
 //     ErrMissingPrincipal beats silently choosing a principal. Pinned by
-//     TestAuthorizeWithJWTClaims_PrincipalStaysUpstreamSourced.
+//     TestAuthorizeWithJWTClaims_PrincipalStaysUpstreamSourced. An opaque access
+//     token is a different case, not an exception: it asserts nothing, so there
+//     is no access-token `sub` to override, and claimsForOpaqueUpstreamToken
+//     takes `sub` from the id_token as the subject of the only claim source.
 //
 // Claims describing the LOGIN rather than the token — `auth_time`, `acr`, `amr` —
 // are deliberately absent: both tokens come out of one authentication event, so

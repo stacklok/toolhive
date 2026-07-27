@@ -712,7 +712,8 @@ token carries:
   token asserts. Put scopes policies depend on in the access token.
 * `sub`, the principal. A rule keyed on `Client::"<upstream-subject>"` keeps
   matching the upstream identity, and an access token with no `sub` is rejected
-  outright rather than having a principal chosen for it.
+  outright rather than having a principal chosen for it. An opaque access token
+  is the one case where the `id_token`'s `sub` is used — see below.
 
 **Precedence is fill-only, not union.** A claim the access token asserts is used
 verbatim and is never extended. If your provider filters group claims per
@@ -803,16 +804,41 @@ mirrored values come from the **first** configured upstream (the identity
 provider), which need not be the provider `primaryUpstreamProvider` names, so
 using them could attribute one IdP's claims to another.
 
+**Opaque upstream access tokens**: some providers (Google's `ya29.…`, GitHub's
+`gho_…`) issue access tokens that are not JWTs at all, so there are no claims in
+them to read. For those, that same provider's `id_token` is the whole claim
+source instead: its `sub` is the principal, so a rule keyed on
+`Client::"<upstream-subject>"` matches the upstream identity here exactly as it
+does for a JWT access token, and its other claims pass the same "never taken"
+list above — so `email`, `name` and group or role claims come through, and
+`iss`, `aud`, `nonce`, `scope` and `client_id` do not. These requests are labelled
+`upstream:<provider>`, like the JWT path.
+
+> **Upgrading: opaque upstream access tokens**
+>
+> Earlier releases evaluated the ToolHive-issued token on this path instead, so a
+> policy written against that token's values needs re-checking against the pinned
+> provider's `id_token`:
+>
+> * the principal is now the upstream subject rather than ToolHive's internal user
+>   ID, so a rule keyed on `Client::"<internal-user-id>"` stops matching and one
+>   keyed on `Client::"<upstream-subject>"` starts;
+> * in a multi-upstream chain `claim_email` now names the pinned provider's email
+>   rather than the first configured upstream's;
+> * `thv_claim_source` changes from `request:upstream-opaque` to
+>   `upstream:<provider>`.
+
 There are two exceptions, where Cedar evaluates the ToolHive-issued token's own
 claims instead:
 
 - **Tokens that can have no upstream session at all** — those minted by the RFC
   8693 delegation grant or the RFC 7523 JWT-bearer grant. No upstream ever logged
   the subject in, so no upstream credential exists to read.
-- **Upstreams whose access token is opaque** rather than a JWT. Google
-  (`ya29.*`) and GitHub (`gho_*`) access tokens are opaque, so this is the normal
-  state for those providers, not a misconfiguration — their claims cannot be
-  read, and evaluation degrades to the request token's claims.
+- **Upstreams whose access token is opaque and that have no usable `id_token`**
+  either. That is a pure OAuth 2.0 upstream never asked for the `openid` scope —
+  a GitHub OAuth app is the common case. With no upstream claim source at all,
+  evaluation degrades to the request token's claims, so the principal is
+  ToolHive's internal user ID rather than the upstream subject.
 
 Every request carries a `thv_claim_source` attribute naming which trust root
 asserted the claims Cedar saw — `upstream:<provider>` on the normal path above,
@@ -844,12 +870,22 @@ token from an IdP other than the pinned one — is denied, as is a session that
 exists but holds no credential for the pinned provider.
 
 An OAuth 2.0 upstream that was never asked for the `openid` scope has no stored
-`id_token`, so nothing is available to fall back to and the claim stays absent.
-The proxy says so once per 30s:
+`id_token`. With a JWT access token, nothing is available to fall back to and the
+claim stays absent. With an opaque access token there is no upstream claim source
+at all, and only in that case does Cedar evaluate the claims of the token the
+client presented — so the principal is ToolHive's internal user ID rather than the
+upstream subject, and a rule keyed on the upstream subject will not match.
+Requesting the `openid` scope for that upstream is what fixes it. Either way the
+proxy says so once per 30s:
 
 ```
 WARN no upstream ID token stored for provider; policies referencing claims the
      access token omits will deny provider=okta
+
+WARN no usable upstream ID token for provider with an opaque access token;
+     falling back to the claims of the ToolHive-issued token, so the Cedar
+     principal is ToolHive's internal user ID rather than the upstream subject
+     provider=github
 ```
 
 If a policy references a claim that neither the access token nor the `id_token`

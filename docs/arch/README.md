@@ -146,12 +146,19 @@ Welcome to the ToolHive architecture documentation. This directory contains comp
     - RFC 9396 `authorization_details`: Go-only type registry; validation and echo on token exchange; the signed ID-JAG claim processed at redemption, granted whole entries copied into the token and the response, the redemption parameter refused
 
 18. **[SPIFFE Association Declarations](18-spiffe-association-declarations.md)**
-    - SPIFFE client authentication is enforced for trust domains with a `file` bundle source; `bundle_endpoint` and `workload_api` fail validation
-    - Auth-server TLS listener runs on the proxy runner and vMCP at fixed port 8443; the operator configures its certificate (`tlsListener`) and exposes the port
-    - JWT-SVID and X.509-SVID client authentication (fail closed, certificate leaf profile, no fallback)
-    - Per-association `grant_types` (`grantTypes` in the CRD): `client_credentials`, token exchange, or both, with the `client_credentials` request rules (exact `resource`, no `audience`, no refresh token)
-    - Fail-closed policy validation and durable, restart-safe static-client reservation
-    - Endpoint/Workload API loading and RFC 8705 discovery metadata remain pending
+    - SPIFFE client authentication is enforced for trust domains with a `file` bundle source; `bundle_endpoint` and `workload_api` fail validation, and why
+    - JWT-SVID and X.509-SVID client authentication (fail closed, certificate leaf profile, no fallback) and the short JWT-SVID lifetime the issuer must use
+    - Per-association `grant_types` (`grantTypes` in the CRD): `client_credentials`, token exchange, or both, with the `client_credentials` request rules (exact `resource`, no `audience`, no refresh token) and the token lifetime and revocation limits
+    - RFC 8693 delegation for SPIFFE clients: `act.sub` identifies the authenticated SPIFFE caller, an optional `actor_token` can only confirm that identity, and self-exchange adds no hop
+    - Supported SPIRE topology, fail-closed policy validation, durable static-client reservation, how to diagnose failed authentication, and known gaps
+    - RFC 8705 `mtls_endpoint_aliases` metadata is out of scope
+
+19. **[Auth Server TLS Listener](19-auth-server-tls-listener.md)**
+    - Dedicated TLS listener on fixed port 8443 for the embedded authorization server
+    - Enables SPIFFE X.509-SVID client authentication without moving MCP traffic, `/health`, or metrics to HTTPS
+    - Additive: the plain MCP port keeps serving all auth server routes
+    - Owned by `EmbeddedAuthServer`, used by the proxy runner and `vmcp serve`; operator ports, drift detection, and certificate rotation via projected volume
+    - Alternatives considered, issuer rules, exposure options, debugging, and known limitations
 
 ### Existing Documentation
 

@@ -47,7 +47,7 @@ Multiple webhook definitions of the same type run in configuration order. When m
 
 Configuration files may be written in YAML or JSON. Duration values such as `timeout` accept strings like `5s`, and omitted timeouts default to `10s`.
 
-When the caller authenticated with an RFC 8693 delegated token, the request payload sent to webhook receivers includes a `delegation` field on the principal object, with the same shape as the `delegation` field documented under [Audit Middleware](#9-audit-middleware) below.
+When the caller authenticated with an RFC 8693 delegated token, the request payload sent to webhook receivers includes a `delegation` field on the principal object, with the same shape as the `delegation` field documented under [Audit Middleware](#9-audit-middleware) below. A token a SPIFFE workload obtained by exchanging its own `client_credentials` token has no `act` claim, so its payload has no `delegation` field; the field is left out, not sent empty.
 
 Example:
 
@@ -628,7 +628,9 @@ Audit events are logged as structured JSON objects:
     (see [Embedder-supplied subjects](#embedder-supplied-subjects) below)
 - `delegation`: RFC 8693 delegation chain (toolhive-core's canonical schema),
   present only when the caller authenticated with a delegated token (i.e. the
-  JWT carries an `act` claim)
+  JWT carries an `act` claim). A token a SPIFFE workload obtained by
+  exchanging its own `client_credentials` token has no `act` claim, so the
+  field is omitted for it
   - `chain`: Delegation hops, outermost (most recent) first — `chain[0]` is
     the direct delegate that presented the token. Always an array, never
     null; empty when `malformed` is `true` and no hop could be parsed at all

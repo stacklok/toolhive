@@ -24,6 +24,7 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -2664,12 +2665,12 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			act, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
+			act, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
 			require.NoError(t, err)
 
-			// The external issuer is always reported via the return value,
+			// The external issuer is always reported via externalOrigin,
 			// regardless of whether an actor was also resolved.
-			assert.Equal(t, testExternalIssuer, externalIssuer)
+			assert.Equal(t, testExternalIssuer, externalOrigin(tt.claims))
 
 			if !tt.wantNestedActor {
 				if prior, ok := tt.claims.Extra["act"]; ok {
@@ -2688,13 +2689,13 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	}
 }
 
-// TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange covers the fix
+// TestExternalOrigin_CarriesForwardOnReExchange covers the fix
 // for the provenance-loss bug: a self-issued subject token being re-exchanged
 // validates via SelfIssuedTokenValidator, which never sets
 // ValidatedClaims.ExternalIssuer, so without reading back the subject
 // token's own "external_issuer" claim, a second exchange would silently drop
 // the fact that an earlier hop involved an external issuer.
-func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
+func TestExternalOrigin_CarriesForwardOnReExchange(t *testing.T) {
 	t.Parallel()
 
 	const freshIssuer = "https://fresh-external-issuer.example.com"
@@ -2737,9 +2738,7 @@ func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, externalIssuer)
+			assert.Equal(t, tt.want, externalOrigin(tt.claims))
 		})
 	}
 }
@@ -3720,6 +3719,222 @@ func TestIssueBoundedAccessTokenBuildsElapsedErrorOnlyWhenElapsed(t *testing.T) 
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+// TestHandleTokenEndpointRequest_SPIFFEActor covers how a SPIFFE client's
+// verified SPIFFE ID becomes the actor.
+func TestHandleTokenEndpointRequest_SPIFFEActor(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	tj := newTestJWKS(t)
+	newForm := func(t *testing.T, claims jwt.Claims, extra map[string]any) url.Values {
+		t.Helper()
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, claims, extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+	mayActExtra := func(sub string) map[string]any {
+		extra := validExtraClaims()
+		extra["may_act"] = map[string]any{"sub": sub}
+		return extra
+	}
+
+	tests := []struct {
+		name    string
+		form    func(t *testing.T) url.Values
+		wantErr error
+		wantHas string
+		check   func(t *testing.T, sess *session.Session)
+	}{
+		{
+			name: "may_act naming the SPIFFE ID records it as act.sub and keeps the client ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(spiffeID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+				assert.Equal(t, "user-123", sess.JWTClaims.Subject)
+			},
+		},
+		{
+			name: "may_act naming only the client ID is accepted and act.sub is still the SPIFFE ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(testAgentClientID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "may_act naming a sibling workload is rejected",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra("spiffe://example.org/ns/default/agent-a"))
+			},
+			wantErr: fosite.ErrInvalidGrant,
+			wantHas: "does not authorize this client",
+		},
+		{
+			name: "self-exchange adds no act hop and keeps the no-upstream-session marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "exchanging an unmarked token whose subject is the caller adds an act hop and no marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				return newForm(t, claims, validExtraClaims())
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey)
+			},
+		},
+		{
+			name: "re-exchanging its own delegated token appends a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				extra := validExtraClaims()
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+				return newForm(t, validClaims(), extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": spiffeID},
+				}, sess.JWTClaims.Extra["act"])
+			},
+		},
+		{
+			name: "a self-issued token with the caller as subject and an act chain gets a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": "someone-else"}
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": "someone-else"},
+				}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey,
+					"a token that gets a hop must not carry the subject token's marker")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := spiffetest.AuthenticatedClient(t,
+				spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID),
+				spiffetest.WithResources(testIssuer))
+			req := newAccessRequest(t, client, tt.form(t))
+
+			err := newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(context.Background(), req)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, tt.wantHas)
+				return
+			}
+			require.NoError(t, err)
+			tt.check(t, req.GetSession().(*session.Session))
+		})
+	}
+}
+
+// TestIsSelfExchange covers each condition of isSelfExchange on its own.
+func TestIsSelfExchange(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID))
+	selfClaims := func(mutate func(*ValidatedClaims)) *ValidatedClaims {
+		claims := &ValidatedClaims{
+			Subject:  spiffeID,
+			ClientID: testAgentClientID,
+			Extra:    map[string]any{claimnames.NoUpstreamSessionKey: true},
+		}
+		if mutate != nil {
+			mutate(claims)
+		}
+		return claims
+	}
+
+	tests := []struct {
+		name   string
+		client fosite.Client
+		actor  string
+		claims *ValidatedClaims
+		want   bool
+	}{
+		{name: "own marked client_credentials token", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(nil), want: true},
+		{name: "client that is not a SPIFFE client", client: defaultClient(), actor: spiffeID,
+			claims: selfClaims(nil)},
+		{name: "actor is not the SPIFFE ID", client: spiffeClient, actor: testAgentClientID,
+			claims: selfClaims(nil)},
+		{name: "subject token from an external issuer", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ExternalIssuer = testExternalIssuer })},
+		{name: "subject is not the actor even with the marker", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Subject = "user-123" })},
+		{name: "subject token issued to another client ID", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ClientID = "other-client" })},
+		{name: "subject token has a prior act chain", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) {
+				c.Extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+			})},
+		// A JSON-null act asserts no delegation, the same reading buildActClaim
+		// gives it, so it does not block a self-exchange.
+		{name: "JSON-null act counts as no act", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra["act"] = nil }), want: true},
+		{name: "marker missing", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { delete(c.Extra, claimnames.NoUpstreamSessionKey) })},
+		{name: "marker false", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = false })},
+		{name: "marker is the string true, not a boolean", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = "true" })},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, isSelfExchange(tt.claims, tt.client, tt.actor))
 		})
 	}
 }

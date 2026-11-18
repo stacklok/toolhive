@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -282,9 +283,18 @@ func TestEmbeddedAuthServer_SPIFFEClientCannotRedeemIDJAG(t *testing.T) {
 }
 
 // signSPIFFESubjectToken signs a subject token shaped like a client_credentials
-// token issued to the SPIFFE workload: its sub is the workload's SPIFFE ID.
+// token issued to the SPIFFE workload: its sub is the workload's SPIFFE ID and
+// it carries the no-upstream-session marker.
 func signSPIFFESubjectToken(
 	t *testing.T, srv *EmbeddedAuthServer, clientID, scope string, mayAct map[string]any, audiences ...string,
+) string {
+	t.Helper()
+	return signSubjectToken(t, srv, spiffeX509TestPrincipal, clientID, scope, mayAct, audiences...)
+}
+
+// signSubjectToken signs a ToolHive-issued subject token for subject.
+func signSubjectToken(
+	t *testing.T, srv *EmbeddedAuthServer, subject, clientID, scope string, mayAct map[string]any, audiences ...string,
 ) string {
 	t.Helper()
 	signingKey, err := srv.KeyProvider().SigningKey(context.Background())
@@ -296,11 +306,14 @@ func signSPIFFESubjectToken(
 	require.NoError(t, err)
 	now := time.Now()
 	extra := map[string]any{"client_id": clientID, "scope": scope}
+	if subject == spiffeX509TestPrincipal {
+		extra[claimnames.NoUpstreamSessionKey] = true
+	}
 	if mayAct != nil {
 		extra["may_act"] = mayAct
 	}
 	token, err := jwt.Signed(signer).Claims(jwt.Claims{
-		Issuer: spiffeX509TestIssuer, Subject: spiffeX509TestPrincipal, Audience: jwt.Audience(audiences),
+		Issuer: spiffeX509TestIssuer, Subject: subject, Audience: jwt.Audience(audiences),
 		Expiry: jwt.NewNumericDate(now.Add(30 * time.Minute)), IssuedAt: jwt.NewNumericDate(now),
 	}).Claims(extra).Serialize()
 	require.NoError(t, err)
@@ -514,6 +527,9 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 		wantError  string
 		wantDesc   string
 		wantIssued string
+		// wantActSub is the expected act.sub; empty means the exchange is a
+		// self-exchange and the token has no act claim.
+		wantActSub string
 	}{
 		{
 			name: "X.509-SVID exchange issues a token bound to the association",
@@ -578,16 +594,32 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 			wantError:  "invalid_grant",
 		},
 		{
-			name: "subject token naming the SPIFFE client in may_act is accepted",
+			name: "subject token naming the SPIFFE ID in may_act is accepted",
 			build: func(t *testing.T) request {
 				t.Helper()
 				svid := trusted.issueSVID(t)
 				return request{svid: &svid, form: exchangeForm(
-					subjectToken(t, "other-client", "openid", map[string]any{"sub": spiffeX509TestClientID}),
+					signSubjectToken(t, srv, "user-1", "other-client", "openid",
+						map[string]any{"sub": spiffeX509TestPrincipal}, resource),
 					spiffeX509TestClientID, nil)}
 			},
 			wantStatus: http.StatusOK,
 			wantIssued: spiffeX509TestClientID,
+			wantActSub: spiffeX509TestPrincipal,
+		},
+		{
+			name: "subject token naming only the client ID in may_act is accepted",
+			build: func(t *testing.T) request {
+				t.Helper()
+				svid := trusted.issueSVID(t)
+				return request{svid: &svid, form: exchangeForm(
+					signSubjectToken(t, srv, "user-1", "other-client", "openid",
+						map[string]any{"sub": spiffeX509TestClientID}, resource),
+					spiffeX509TestClientID, nil)}
+			},
+			wantStatus: http.StatusOK,
+			wantIssued: spiffeX509TestClientID,
+			wantActSub: spiffeX509TestPrincipal,
 		},
 		{
 			name: "client_secret_post delegate with an incidental SVID authenticates normally",
@@ -600,6 +632,7 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 			},
 			wantStatus: http.StatusOK,
 			wantIssued: delegateID,
+			wantActSub: delegateID,
 		},
 		{
 			name: "HTTP Basic delegate with an incidental SVID authenticates normally",
@@ -612,6 +645,7 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 			},
 			wantStatus: http.StatusOK,
 			wantIssued: delegateID,
+			wantActSub: delegateID,
 		},
 	}
 
@@ -638,15 +672,18 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 			assert.Equal(t, tt.wantIssued, claims["client_id"])
 			assert.Equal(t, []any{"openid"}, claims["scp"])
 			assert.Equal(t, []any{resource}, claims["aud"])
-			act, ok := claims["act"].(map[string]any)
-			require.True(t, ok, "claims: %v", claims)
+			act, hasAct := claims["act"].(map[string]any)
+			if tt.wantActSub == "" {
+				assert.False(t, hasAct, "claims: %v", claims)
+				assert.Equal(t, true, claims[claimnames.NoUpstreamSessionKey], "claims: %v", claims)
+				assert.Equal(t, spiffeX509TestPrincipal, claims["sub"])
+				return
+			}
+			require.True(t, hasAct, "claims: %v", claims)
 			// A SPIFFE client's act.sub names the workload, not the client ID
 			// shared by every workload of the association.
-			wantActor := tt.wantIssued
-			if wantActor == spiffeX509TestClientID {
-				wantActor = spiffeX509TestPrincipal
-			}
-			assert.Equal(t, wantActor, act["sub"])
+			assert.Equal(t, tt.wantActSub, act["sub"])
+			assert.Equal(t, spiffeX509TestIssuer, act["iss"])
 		})
 	}
 }

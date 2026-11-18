@@ -856,9 +856,10 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 	claims.AllowedDelegateClients = issuerConfig.AllowedDelegateClients
 
 	// A may_act claim is authoritative and enforced by checkDelegationConsent
-	// against the authenticated client — validateMayActShape above has
-	// already confirmed its own "iss" (if any) names this server, so
-	// may_act.sub is in ToolHive's own client namespace. AllowedActors and
+	// against the resolved actor — validateMayActShape above has already
+	// confirmed its own "iss" (if any) names this server, so may_act.sub is in
+	// ToolHive's own actor namespace: a client ID, or the verified SPIFFE ID of
+	// a SPIFFE client. AllowedActors and
 	// ActorMatcher below are skipped entirely when MayAct is set. Otherwise,
 	// either the resolved external actor claim or the matcher evaluated against
 	// the complete signature-verified JWT claims authorizes delegation. Neither
@@ -885,9 +886,10 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 // selfIssuer (not issuerConfig.IssuerURL) is the correct comparison for
 // may_act's optional "iss" once shape validation runs: that member
 // identifies the namespace of may_act.sub, always compared against a
-// ToolHive client ID regardless of which issuer validated the surrounding
-// token. requireIss is true here — unlike the self-issued path, the external
-// path cannot leave "iss" optional; see validateMayActShape's doc comment.
+// ToolHive actor (a client ID, or a SPIFFE client's verified SPIFFE ID)
+// regardless of which issuer validated the surrounding token. requireIss is
+// true here — unlike the self-issued path, the external path cannot leave "iss"
+// optional; see validateMayActShape's doc comment.
 func checkMayActAllowed(extraClaims map[string]any, selfIssuer string, issuerConfig *externalIssuerConfig) error {
 	rawMayAct, ok := extraClaims["may_act"]
 	if ok && rawMayAct != nil && !issuerConfig.AllowMayAct {

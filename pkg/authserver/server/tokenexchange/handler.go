@@ -258,34 +258,9 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 		return err
 	}
 
-	// Build the delegated session with the user's identity and the
-	// authenticated client's identity. The third argument becomes the
-	// issued token's RFC 9068 client_id, so it must identify the client the
-	// token was actually issued to (client.GetID()) — not actorSub, which
-	// may name a distinct actor asserted via actor_token and belongs only
-	// in the act claim below.
-	delegatedSession := session.New(
-		delegatedSubject(validatedClaims),
-		"", // No IDP session link for delegated tokens.
-		client.GetID(),
-		session.UserClaims{
-			Name:  validatedClaims.Name,
-			Email: validatedClaims.Email,
-		},
-	)
-
-	act, externalIssuer, err := buildActClaim(validatedClaims, h.issuer, actorSub)
+	delegatedSession, err := h.newDelegatedSession(client, validatedClaims, actorSub)
 	if err != nil {
 		return err
-	}
-	delegatedSession.JWTClaims.Extra["act"] = act
-	// external_issuer records that this exchange (or, on re-exchange, a
-	// prior one in the chain) involved a trusted external issuer,
-	// independent of whether a client-namespace actor was also resolved
-	// (see buildActClaim's doc comment for why this is not nested inside
-	// act, and for how it is carried forward across re-exchanges).
-	if externalIssuer != "" {
-		delegatedSession.JWTClaims.Extra[claimnames.ExternalIssuerKey] = externalIssuer
 	}
 
 	// Compute the delegated token lifetime: the shorter of the subject token's
@@ -309,6 +284,55 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 	)
 
 	return nil
+}
+
+// newDelegatedSession builds the session for an authorized exchange. A
+// self-exchange (see isSelfExchange) gets no act hop and keeps the subject
+// token's no-upstream-session marker; every other exchange gets the act claim
+// from buildActClaim and no marker.
+func (h *Handler) newDelegatedSession(
+	client fosite.Client, validatedClaims *ValidatedClaims, actorSub string,
+) (*session.Session, error) {
+	// Build the delegated session with the user's identity and the
+	// authenticated client's identity. The third argument becomes the
+	// issued token's RFC 9068 client_id, so it must identify the client the
+	// token was actually issued to (client.GetID()) — not actorSub, which
+	// for a SPIFFE client is the workload's SPIFFE ID and belongs only in
+	// the act claim below.
+	delegatedSession := session.New(
+		delegatedSubject(validatedClaims),
+		"", // No IDP session link for delegated tokens.
+		client.GetID(),
+		session.UserClaims{
+			Name:  validatedClaims.Name,
+			Email: validatedClaims.Email,
+		},
+	)
+
+	externalIssuer := externalOrigin(validatedClaims)
+	if isSelfExchange(validatedClaims, client, actorSub) {
+		// No act hop, so the no-upstream-session marker carried over from the
+		// subject token is the only remaining sign that the issued token has no
+		// upstream session.
+		if marker, ok := validatedClaims.Extra[claimnames.NoUpstreamSessionKey]; ok {
+			delegatedSession.JWTClaims.Extra[claimnames.NoUpstreamSessionKey] = marker
+		}
+	} else {
+		act, err := buildActClaim(validatedClaims, h.issuer, actorSub)
+		if err != nil {
+			return nil, err
+		}
+		delegatedSession.JWTClaims.Extra["act"] = act
+	}
+	// external_issuer records that this exchange (or, on re-exchange, a
+	// prior one in the chain) involved a trusted external issuer,
+	// independent of whether a client-namespace actor was also resolved
+	// (see buildActClaim's doc comment for why this is not nested inside
+	// act, and for how it is carried forward across re-exchanges).
+	if externalIssuer != "" {
+		delegatedSession.JWTClaims.Extra[claimnames.ExternalIssuerKey] = externalIssuer
+	}
+	return delegatedSession, nil
 }
 
 // Hints for a refused delegated-access token. RFC 8693 section 2.2.2 requires
@@ -410,6 +434,15 @@ func issueBoundedAccessToken(
 	return err
 }
 
+// verifiedSPIFFEID returns the verified SPIFFE ID of an authenticated SPIFFE
+// client, and "" for every other client.
+func verifiedSPIFFEID(client fosite.Client) string {
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		return spiffeClient.SPIFFEID().String()
+	}
+	return ""
+}
+
 // authorizeDelegation runs the source policy (for clients that have one), then
 // consent, then scopes, then audiences, then the authorization_details hook,
 // in that order, so the hook sees only a request that passed every other
@@ -432,11 +465,9 @@ func (h *Handler) authorizeDelegation(
 			return err
 		}
 	}
-	spiffeID := ""
-	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
-		spiffeID = spiffeClient.SPIFFEID().String()
-	}
-	if err := checkDelegationConsent(validatedClaims, client.GetID(), actorSub, spiffeID, configuredDelegate); err != nil {
+	if err := checkDelegationConsent(
+		validatedClaims, client.GetID(), actorSub, verifiedSPIFFEID(client), configuredDelegate,
+	); err != nil {
 		return err
 	}
 
@@ -624,17 +655,16 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 }
 
 // buildActClaim assembles the RFC 8693 Section 4.1 "act" claim for the
-// delegated token, and separately reports the external issuer of the
-// original external hop (if any) for the caller to record as its own
-// top-level claim. This is either the external issuer this exchange itself
-// resolved, or — when this exchange has none of its own (a self-issued
-// subject token being re-exchanged) — the value already carried in the
-// subject token's own "external_issuer" claim, so the fact that an external
-// issuer was ever involved survives across re-exchanges (up to whatever
-// depth maxDelegationDepth still permits) instead of disappearing after one
-// hop.
+// delegated token. The external issuer of the original external hop (if any)
+// is not part of it: the caller records externalOrigin as its own top-level
+// claim. That is either the external issuer this exchange itself resolved,
+// or — when this exchange has none of its own (a self-issued subject token
+// being re-exchanged) — the value already carried in the subject token's own
+// "external_issuer" claim, so the fact that an external issuer was ever
+// involved survives across re-exchanges (up to whatever depth
+// maxDelegationDepth still permits) instead of disappearing after one hop.
 //
-// externalIssuer is deliberately NOT nested inside act: RFC 8693 §4.1
+// The external issuer is deliberately NOT nested inside act: RFC 8693 §4.1
 // defines act as identifying a party that acted, and an issuer alone names
 // no party — "the combination of the two claims iss and sub might be
 // necessary to uniquely identify an actor" (§4.1) treats iss only as a
@@ -657,7 +687,7 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 // provenance nesting, the prior-chain depth gate, and the encoded-size gate
 // below add several branches that have nothing to do with the surrounding
 // request plumbing, and multiple of them reject the request outright.
-func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (map[string]any, string, error) {
+func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (map[string]any, error) {
 	act := map[string]any{"iss": issuer, "sub": actorID}
 	nestUnder := act
 	newLevels := 1
@@ -670,8 +700,8 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 	// necessary to uniquely identify an actor." A may_act-bearing or
 	// ActorMatcher-only external token has no such actor to nest (see
 	// ExternalActor's doc comment) — its act claim stays a single hop, and
-	// the caller-returned externalIssuer below is this exchange's only
-	// record that an external issuer was involved.
+	// the external_issuer claim the caller writes from externalOrigin is this
+	// exchange's only record that an external issuer was involved.
 	if validatedClaims.ExternalActor != "" {
 		external := map[string]any{"iss": validatedClaims.ExternalIssuer, "sub": validatedClaims.ExternalActor}
 		act["act"] = external
@@ -695,7 +725,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		if chain.Malformed {
 			// MalformedReason is a closed, value-free enum; it is surfaced to the
 			// client and MUST stay that way — never interpolate claim contents here.
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
 				"The subject token's delegation chain is malformed (%s).", chain.MalformedReason))
 		}
 		// len(Chain) is the prior chain's depth: the parser appends exactly one
@@ -704,7 +734,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// on top — one for the acting client, two when an external issuer is
 		// also nested — so the resulting chain never exceeds the cap.
 		if len(chain.Chain)+newLevels > maxDelegationDepth {
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain is too deep."))
 		}
 		// Rebuild the nested act from the parsed chain rather than nesting
@@ -725,32 +755,60 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// displacing it.
 		normalizedAct, err := chainToAct(chain.Chain)
 		if err != nil {
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain contains an empty actor."))
 		}
 		nestUnder["act"] = normalizedAct
 	}
 	encodedAct, err := json.Marshal(act)
 	if err != nil {
-		return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain cannot be serialized."))
 	}
 	if len(encodedAct) > maxActClaimSize {
-		return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain is too large."))
 	}
 
-	// Under the current handler structure there is only ever one external
-	// hop, so "original" and "most recent" coincide today; if a design ever
-	// introduces multiple external-issuer hops, this will need to change to
-	// keep tracking the original rather than the latest.
-	return act, externalOrigin(validatedClaims), nil
+	return act, nil
+}
+
+// isSelfExchange reports whether a SPIFFE workload is exchanging its own
+// client_credentials token. Nobody acts on anyone's behalf then, so the caller
+// writes no act hop, and the issued token keeps the machine subject and the
+// no-upstream-session marker so it is still not a user login token.
+//
+// It requires all of: a verified SPIFFE caller (see verifiedSPIFFEID), the
+// actor being that SPIFFE ID, and a self-issued subject token whose sub is that
+// ID, whose client_id is the caller's client ID, that has no act chain (a JSON
+// null act counts as none, as in buildActClaim), and that carries the
+// no-upstream-session marker set to true. Without the marker the token could be
+// a user login token, and omitting the hop would let any client turn it into a
+// token indistinguishable from a login token. Every other exchange gets a hop.
+func isSelfExchange(validatedClaims *ValidatedClaims, client fosite.Client, actorID string) bool {
+	spiffeID := verifiedSPIFFEID(client)
+	// actorID != spiffeID cannot happen today (resolveActorIdentity always
+	// returns a SPIFFE client's own ID); it stays as a backstop.
+	if spiffeID == "" || actorID != spiffeID || validatedClaims.ExternalIssuer != "" ||
+		validatedClaims.Subject != spiffeID || validatedClaims.ClientID != client.GetID() {
+		return false
+	}
+	if prior, ok := validatedClaims.Extra["act"]; ok && prior != nil {
+		return false
+	}
+	marked, _ := validatedClaims.Extra[claimnames.NoUpstreamSessionKey].(bool)
+	return marked
 }
 
 // externalOrigin returns the trusted external issuer the subject token was
 // validated against or, for a self-issued token, the one recorded in its own
 // "external_issuer" claim. It is empty only when no external token is in the
 // token's ancestry.
+//
+// Under the current handler structure there is only ever one external hop, so
+// "original" and "most recent" coincide today; if a design ever introduces
+// multiple external-issuer hops, this will need to change to keep tracking the
+// original rather than the latest.
 func externalOrigin(validatedClaims *ValidatedClaims) string {
 	if validatedClaims.ExternalIssuer != "" {
 		return validatedClaims.ExternalIssuer

@@ -681,6 +681,16 @@ func validateSPIFFEClientAssociation(
 	if entry.ClientID == "" {
 		return "", fmt.Errorf("inbound_grants.spiffe_client_auth[%d]: client_id is required", index)
 	}
+	// The operator CRD's CEL rule on spiffeClientAuth clientId mirrors this
+	// check. It runs before ValidateRegisterableClientID, which also refuses the
+	// prefix, so the error names the SPIFFE association.
+	if spiffeauth.HasSPIFFEPrefix(entry.ClientID) {
+		return "", fmt.Errorf(
+			"inbound_grants.spiffe_client_auth[%d]: client_id must not start with \"spiffe:\" "+
+				"(reserved for SPIFFE IDs): %q",
+			index, entry.ClientID,
+		)
+	}
 	if err := storage.ValidateRegisterableClientID(entry.ClientID); err != nil {
 		return "", fmt.Errorf("inbound_grants.spiffe_client_auth[%d]: client_id: %w", index, err)
 	}

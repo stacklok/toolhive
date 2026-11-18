@@ -61,10 +61,11 @@ type Request struct {
 	GrantType string
 	// ClientID is the authenticated client.
 	ClientID string
-	// Actor is the resolved actor. Without an actor_token it equals ClientID, or
-	// the verified SPIFFE ID for a SPIFFE client.
+	// Actor is the acting party: ClientID, or the verified SPIFFE ID for a
+	// SPIFFE client. An actor_token never changes it.
 	Actor string
-	// ActorTokenPresent reports whether the request carried an actor_token.
+	// ActorTokenPresent reports whether the request carried an actor_token. It
+	// carries no identity information: an accepted actor_token names Actor.
 	ActorTokenPresent bool
 	// RequestedTokenType is the requested_token_type of the request.
 	RequestedTokenType string

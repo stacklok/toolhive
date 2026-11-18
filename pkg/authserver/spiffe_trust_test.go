@@ -117,7 +117,7 @@ func TestValidateSPIFFETrust(t *testing.T) {
 		{name: "ordinary client_id", mutate: func([]SPIFFETrustDomainRunConfig, *InboundGrantsRunConfig) {}},
 		{name: "client_id must not use synthetic prefix", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].ClientID = storage.SyntheticClientIDPrefix + "agent-client"
-		}, wantErr: "reserved synthetic prefix"},
+		}, wantErr: `reserved prefix "synthetic:"`},
 		{name: "missing association", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth = nil
 		}, wantErr: "spiffe_client_auth is required"},
@@ -173,11 +173,17 @@ func TestValidateSPIFFETrust(t *testing.T) {
 			grants.SPIFFEClientAuth[0].ClientID = "https://example.org/%zz"
 		}, wantErr: "client_id must not be a client metadata document URL"},
 		{name: "client_id must not be an absolute non-HTTP URL", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
-			grants.SPIFFEClientAuth[0].ClientID = "spiffe://example.org/reporting"
+			grants.SPIFFEClientAuth[0].ClientID = "ftp://example.org/reporting"
 		}, wantErr: "client_id must not be an absolute URL"},
 		{name: "client_id without a scheme separator is accepted", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].ClientID = "urn:foo"
 		}},
+		{name: "client_id must not start with spiffe:", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
+			grants.SPIFFEClientAuth[0].ClientID = "spiffe://example.org/ns/default/agent"
+		}, wantErr: `client_id must not start with "spiffe:"`},
+		{name: "client_id must not start with SPIFFE: in any case", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
+			grants.SPIFFEClientAuth[0].ClientID = "SpIfFe:agent"
+		}, wantErr: `client_id must not start with "spiffe:"`},
 		{name: "scope must be supported", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].Scopes = []string{"admin"}
 		}, wantErr: "not in scopes_supported"},

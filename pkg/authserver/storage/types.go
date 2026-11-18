@@ -38,6 +38,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	authsession "github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrstore"
 	"github.com/stacklok/toolhive/pkg/storageerr"
@@ -75,8 +76,9 @@ var (
 	ErrClientCapacity = errors.New("storage: client capacity reached")
 
 	// ErrReservedClientID is returned when a caller attempts to register a
-	// real client whose ID collides with SyntheticClientIDPrefix.
-	ErrReservedClientID = errors.New("storage: client id uses reserved synthetic prefix")
+	// real client whose ID collides with SyntheticClientIDPrefix or starts with
+	// "spiffe:" (see ValidateRegisterableClientID).
+	ErrReservedClientID = errors.New("storage: client id uses a reserved prefix")
 
 	// ErrUserNotProvisioned is returned by a UserStorage.CreateUser implementation
 	// that deliberately refuses to auto-provision an upstream identity (e.g. a
@@ -950,17 +952,27 @@ func IsSyntheticClientID(id string) bool {
 }
 
 // ValidateRegisterableClientID rejects a real client registration whose ID
-// collides with the SyntheticClientIDPrefix namespace. Synthetic clients are
-// minted directly by NewSyntheticClient and never go through RegisterClient,
-// so any caller reaching this check — DCR, static delegate-client config, or
-// a future registration path — is registering a real, externally-visible
-// client. Every ClientRegistry.RegisterClient implementation must call this
-// before persisting: without it, a colliding ID would round-trip through
-// Redis as a bare unregistered synthetic client (see IsSyntheticClientID),
-// silently discarding its real secret, scopes, and grants.
+// collides with the SyntheticClientIDPrefix namespace or the SPIFFE ID
+// namespace. Synthetic clients are minted directly by NewSyntheticClient and
+// never go through RegisterClient, so any caller reaching this check — DCR,
+// static delegate-client config, or a future registration path — is
+// registering a real, externally-visible client. Every
+// ClientRegistry.RegisterClient implementation must call this before
+// persisting: without it, a colliding ID would round-trip through Redis as a
+// bare unregistered synthetic client (see IsSyntheticClientID), silently
+// discarding its real secret, scopes, and grants.
+//
+// An ID starting with "spiffe:" (any case) is refused because the token
+// exchange handler records a SPIFFE client's verified SPIFFE ID in act.sub, so
+// no stored client may have an ID that reads as one. This only covers new
+// writes: a row persisted before the rule, or written around this check, is
+// still refused at token exchange.
 func ValidateRegisterableClientID(id string) error {
 	if IsSyntheticClientID(id) {
-		return fmt.Errorf("%w: %q", ErrReservedClientID, id)
+		return fmt.Errorf("%w %q: %q", ErrReservedClientID, SyntheticClientIDPrefix, id)
+	}
+	if spiffeauth.HasSPIFFEPrefix(id) {
+		return fmt.Errorf("%w \"spiffe:\" (reserved for SPIFFE IDs): %q", ErrReservedClientID, id)
 	}
 	return nil
 }

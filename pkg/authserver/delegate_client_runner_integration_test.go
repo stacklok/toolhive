@@ -192,7 +192,7 @@ func TestConfiguredDelegateClientTokenExchange_WithActorToken(t *testing.T) {
 		name             string
 		subjectClientID  string // client_id claim baked into the subject token
 		actorTokenClient string // client_id claim of the actor_token (binding check)
-		actorTokenSub    string // sub claim of the actor_token (asserted actor identity)
+		actorTokenSub    string // sub claim of the actor_token (must name the client)
 		wantStatus       int
 		wantError        string
 	}{
@@ -461,10 +461,8 @@ func signedSubjectTokenWithScopes(
 // signedActorToken mints a self-issued RFC 8693 actor_token with the given
 // "client_id" and "sub" claims. resolveActorIdentity requires "client_id" to
 // equal the authenticated client's ID (the client-ID binding check) or the
-// exchange is rejected before delegation consent is ever consulted; "sub" is
-// the asserted actor identity, which flows into the
-// delegated token's act.sub and may legitimately differ from "client_id" —
-// see TestConfiguredDelegateClientTokenExchange_WithActorToken.
+// exchange is rejected before delegation consent is ever consulted; "sub"
+// must equal that client ID too.
 func signedActorToken(
 	t *testing.T,
 	embedded *authserverrunner.EmbeddedAuthServer,

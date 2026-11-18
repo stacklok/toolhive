@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -248,7 +249,8 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 		return err
 	}
 
-	// Resolve actor identity: explicit actor_token or authenticated client.
+	// Resolve the actor identity: the authenticated caller, which an
+	// actor_token may confirm but never change.
 	actorSub, err := h.resolveActorIdentity(ctx, params, client)
 	if err != nil {
 		return err
@@ -466,78 +468,79 @@ func (h *Handler) authorizeDelegation(
 	return nil
 }
 
-// resolveActorIdentity determines the acting party identity: either the
-// authenticated OAuth client ID, or — when actor_token is present — the
-// distinct actor identity it asserts.
+// resolveActorIdentity determines the acting party identity, which becomes
+// the outermost act.sub of the delegated token: the verified SPIFFE ID for an
+// authenticated SPIFFE client, the client ID for any other client.
 //
-// actor_token lets the authenticated client name a more specific actor than
-// its own client_id (e.g. a particular agent instance or delegate persona)
-// the same way a normal issued token records its client identity: via a
-// "client_id" claim. The actor_token's own "client_id" claim MUST match the
-// authenticated client ID — this is the client-ID binding check, proving the
-// token was minted for this client — while its "sub" claim is the actor
-// identity that is returned here and flows into the delegated token's act.sub
-// the same place a normal client's identity would go. "sub" is deliberately
-// not compared to client.GetID(): requiring equality there would make
-// actor_token unable to ever assert an identity different from
-// the OAuth client, collapsing it to a no-op self-check. Note that this does
-// not by itself grant the asserted actor any extra privilege: the resulting
-// actor identity still has to satisfy checkDelegationConsent (may_act,
-// ExternalActor, client_id binding, or the configured-delegate exemption)
-// like any other actor identity would.
+// An actor_token never changes that identity: its "client_id" claim must name
+// the authenticated client and its "sub" must equal the caller identity above.
+// A non-SPIFFE client cannot use client_credentials, so any token it holds
+// names someone else (a user it logged in, or a subject it exchanged). If its
+// sub were accepted, a delegate client D that exchanged workload A's token,
+// receiving {sub: A, client_id: D, act: {sub: D}}, could present that token as
+// an actor_token and become act.sub = A, satisfying a may_act meant for A. For
+// a SPIFFE client, a wildcard association gives many workloads one client ID,
+// so without the sub check workload B could present workload A's
+// client_credentials token and become act.sub = A. A distinct actor identity
+// is only available through an actor profile on ID-JAG issuance.
 //
-// An authenticated SPIFFE client is held to a stricter rule: a wildcard
-// association gives many workloads one client ID, so the client_id claim alone
-// would let workload B present workload A's client_credentials token as its
-// actor_token and become act.sub = A. For such a caller the actor token's sub
-// must therefore also equal the caller's verified SPIFFE ID, which means it
-// cannot assert a different actor. Without an actor_token the actor is the
-// caller's SPIFFE ID too, so for a SPIFFE client the outermost act.sub always
-// names the workload making the request. Any other client is its own client ID.
+// Client IDs and SPIFFE IDs share act.sub, so a client that is not a SPIFFE
+// client is refused when its own client ID starts with "spiffe:". Configuration
+// validation and client registration already refuse such client IDs, but a
+// stored client an embedder wrote around them (an unmarked row
+// ClientAdmissionStorage still serves) must not be able to act as a workload.
 func (h *Handler) resolveActorIdentity(
 	ctx context.Context, params *formParams, client fosite.Client,
 ) (string, error) {
-	if params.actorToken != "" {
-		// Validate actor_token against the AS's own JWKS (must be self-issued).
-		actorClaims, err := h.selfValidator.Validate(ctx, params.actorToken)
-		if err != nil {
-			slog.Debug("Actor token validation failed", "error", fmt.Errorf("actor token: %w", err))
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token is invalid or could not be verified."))
-		}
-		// A terminal token is refused as an actor token too. This runs before
-		// any other claim of the token is used.
-		if err := refuseTerminalToken(restrictionsOf(actorClaims), "Actor", client.GetID(),
-			hintActorDelegatedAccess, hintActorAuthorizationDetails); err != nil {
-			return "", err
-		}
-		// Client-ID binding: actor_token's client_id claim MUST match the
-		// authenticated client ID. This prevents replay attacks where a leaked
-		// actor token is presented by a different client. The client ID is
-		// always verified by fosite's client authentication before reaching here.
-		// RFC 8693 §2.2.2 requires invalid_request when an actor token is
-		// unacceptable based on policy.
-		if actorClaims.ClientID != client.GetID() {
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token's client_id claim does not match the authenticated client identity."))
-		}
-		if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok &&
-			actorClaims.Subject != spiffeClient.SPIFFEID().String() {
-			slog.Debug("Actor token subject does not match the authenticated workload",
-				"client_id", client.GetID())
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token's subject does not match the authenticated workload."))
-		}
-		return actorClaims.Subject, nil
+	spiffeClient, isSPIFFE := client.(*registration.AuthenticatedSPIFFEClient)
+
+	callerID := client.GetID()
+	mismatchHint := "The actor token's subject does not match the authenticated client."
+	if isSPIFFE {
+		callerID = spiffeClient.SPIFFEID().String()
+		mismatchHint = "The actor token's subject does not match the authenticated workload."
+	} else if spiffeauth.HasSPIFFEPrefix(callerID) {
+		slog.Warn("Token exchange refused: client ID is in the reserved SPIFFE ID namespace",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+			"The client's ID is reserved for SPIFFE IDs, so it cannot act in a token exchange."))
 	}
 
-	// No actor_token: the authenticated client is the acting party. A SPIFFE
-	// client is identified by its workload, not by the client ID that many
-	// workloads share.
-	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
-		return spiffeClient.SPIFFEID().String(), nil
+	if params.actorToken == "" {
+		return callerID, nil
 	}
-	return client.GetID(), nil
+
+	// Validate actor_token against the AS's own JWKS (must be self-issued).
+	actorClaims, err := h.selfValidator.Validate(ctx, params.actorToken)
+	if err != nil {
+		slog.Debug("Actor token validation failed", "error", fmt.Errorf("actor token: %w", err))
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			"The actor token is invalid or could not be verified."))
+	}
+	// A terminal token is refused as an actor token too. This runs before any
+	// other claim of the token is used.
+	if err := refuseTerminalToken(restrictionsOf(actorClaims), "Actor", client.GetID(),
+		hintActorDelegatedAccess, hintActorAuthorizationDetails); err != nil {
+		return "", err
+	}
+	// Client-ID binding: actor_token's client_id claim MUST match the
+	// authenticated client ID. This prevents replay attacks where a leaked
+	// actor token is presented by a different client. The client ID is
+	// always verified by fosite's client authentication before reaching here.
+	// RFC 8693 §2.2.2 requires invalid_request when an actor token is
+	// unacceptable based on policy.
+	if actorClaims.ClientID != client.GetID() {
+		slog.Warn("Token exchange refused: actor token client_id does not match the caller",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			"The actor token's client_id claim does not match the authenticated client identity."))
+	}
+	if actorClaims.Subject != callerID {
+		slog.Warn("Token exchange refused: actor token subject does not match the caller identity",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(mismatchHint))
+	}
+	return callerID, nil
 }
 
 // validateFormParams validates the required RFC 8693 form parameters and returns
@@ -657,10 +660,9 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 // hop, and the external issuer is reported only via the returned string.
 //
 // The outermost act.sub is always actorID (see resolveActorIdentity: the
-// client ID, the asserted actor_token subject, or for a SPIFFE client the
-// workload's SPIFFE ID) — every downstream consumer reads that as "who is
-// acting", and it must not change regardless of how the subject token was
-// obtained.
+// client ID, or for a SPIFFE client the workload's SPIFFE ID) — every
+// downstream consumer reads that as "who is acting", and it must not change
+// regardless of how the subject token was obtained.
 //
 // Extracted from HandleTokenEndpointRequest rather than inlined: the external
 // provenance nesting, the prior-chain depth gate, and the encoded-size gate
@@ -958,10 +960,10 @@ func checkDelegationConsent(
 	switch {
 	case validatedClaims.MayAct != nil:
 		// may_act.sub is compared against actorSub, not clientID: this is
-		// the one binding that is meant to key off the asserted actor —
-		// may_act's whole purpose is authorizing a specific actor, which
-		// actor_token lets the authenticated client name distinctly from
-		// itself. A SPIFFE caller may also be named by its client ID: the
+		// the one binding that is meant to key off the acting party —
+		// may_act's whole purpose is authorizing a specific actor, which for
+		// a SPIFFE client is its workload, not the client ID that many
+		// workloads share. A SPIFFE caller may also be named by its client ID: the
 		// consent then covers every workload of that client, and the issued
 		// token still names only the exchanging workload.
 		if validatedClaims.MayAct.Sub != actorSub && (spiffeID == "" || validatedClaims.MayAct.Sub != clientID) {
@@ -969,7 +971,7 @@ func checkDelegationConsent(
 				"The subject token does not authorize this client to act on behalf of the subject."))
 		}
 		// AllowedDelegateClients binds to the authenticated ToolHive client
-		// (clientID), not the asserted actor — see the doc comment above.
+		// (clientID), not the acting party — see the doc comment above.
 		if validatedClaims.ExternalIssuer != "" && !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
 			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))
@@ -986,10 +988,10 @@ func checkDelegationConsent(
 		//
 		// AllowedDelegateClients binds this authorization to a specific set of
 		// ToolHive clients — see delegateClientAllowed. This must be the
-		// authenticated client (clientID), not the asserted actor (actorSub):
+		// authenticated client (clientID), not the acting party (actorSub):
 		// the allowlist is "this external actor's tokens may be exchanged by
-		// this ToolHive client", independent of whatever actor identity that
-		// client asserts via actor_token.
+		// this ToolHive client", independent of which of the client's
+		// workloads makes the request.
 		if !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
 			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))

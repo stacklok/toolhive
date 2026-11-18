@@ -620,40 +620,63 @@ with a `token_exchange` block, `checkSourcePolicy` and
 RFC 8693 also defines an optional `actor_token`/`actor_token_type` pair,
 which `resolveActorIdentity` (`handler.go`) supports for self-issued actor
 tokens only — an `actor_token` validated against any other issuer is
-rejected. Two claims on the `actor_token` matter, and they play different
-roles:
+rejected. An `actor_token` can confirm who the caller is, but it cannot name
+anyone else, so it never changes the result; it is accepted for compatibility.
+No token ToolHive issues has a client that is not a SPIFFE client as its
+`sub`, so in practice every `actor_token` from such a client is rejected. Two
+claims on it are checked:
 
-- **`client_id`** is the authenticated-client binding: it must equal the
-  authenticated OAuth client ID (the client fosite already authenticated for
-  this request). This is the same role a `client_id` claim plays on a normal
-  issued token — it says which client the token was minted for.
-- **`sub`** is the actor identity that flows into the delegated token's
-  `act.sub`, in the same slot the authenticated client ID would otherwise
-  occupy. It is not required to equal the client ID: this is what lets a
-  single OAuth client present a more specific actor identity (e.g. a
-  particular agent instance or delegate persona) than its own `client_id`.
+- **`client_id`** must equal the authenticated OAuth client ID (the client
+  fosite already authenticated for this request). This is the same role a
+  `client_id` claim plays on a normal issued token — it says which client the
+  token was minted for.
+- **`sub`** must equal the caller's own identity: the verified SPIFFE ID for a
+  SPIFFE client, the client ID for every other client. Otherwise the request
+  fails with `invalid_request` and the hint `The actor token's subject does not
+  match the authenticated workload.` (SPIFFE client) or `The actor token's
+  subject does not match the authenticated client.` (any other client), and
+  the server logs a warning naming the `client_id`.
 
-Presenting a distinct `sub` this way does not itself grant any extra
-privilege — the resulting actor identity still has to clear
-`checkDelegationConsent` above like any other actor identity would (via
-`may_act`, `ExternalActor`, the `client_id` binding, or the configured-
-delegate exemption).
+So the outermost `act.sub` of the issued token is always the caller's own
+identity, with or without an `actor_token`.
 
-An authenticated SPIFFE client cannot present a distinct actor this way: its
-actor token's `sub` must equal the client's verified SPIFFE ID, or the request
-fails with `invalid_request`. See [SPIFFE association
-declarations](18-spiffe-association-declarations.md).
+The `sub` rule is what keeps a client from acting as someone whose token it
+holds. A client that is not a SPIFFE client cannot get a `client_credentials`
+token, so every self-issued token it holds names someone else: a user it
+logged in, or a subject it exchanged. For example, a delegate client D that
+exchanges workload A's token receives `{sub: A, client_id: D, act: {sub: D}}`.
+If D could present that token as its `actor_token` with `sub` taken as the
+actor, D would become `act.sub = A` and satisfy a `may_act` meant for A. For a
+SPIFFE client the same rule stops workload B from presenting workload A's
+`client_credentials` token when both share a client ID. See [SPIFFE
+association declarations](18-spiffe-association-declarations.md).
 
-A SPIFFE client that sends no `actor_token` is in the same position. Its
-acting party is its verified SPIFFE ID, not its client ID, so the outermost
-`act.sub` of the issued token is the workload's SPIFFE ID. The `client_id`
-claim is still the client ID. Non-SPIFFE clients without an `actor_token` keep
-their client ID as the outermost `act.sub`. See [Workloads that share a client
-ID](18-spiffe-association-declarations.md) for the full rules.
+A client that needs an actor identity different from its own does not get one
+from plain token exchange. That is available only through an actor profile on
+ID-JAG issuance; see [Actor-token validation at ID-JAG
+issuance](#actor-token-validation-at-id-jag-issuance).
 
-Plain token exchange is unchanged for every client, including a client with an
-`actor_profile`. The profile applies only to ID-JAG issuance from an exchange
-grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
+For a SPIFFE client the acting party is its verified SPIFFE ID, not its client
+ID, so the outermost `act.sub` of the issued token is the workload's SPIFFE ID.
+The `client_id` claim is still the client ID. See [Workloads that share a
+client ID](18-spiffe-association-declarations.md) for the full rules.
+
+Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
+namespace (starting with `spiffe:`, any case) are rejected.
+`RunConfig.Validate()` and `NewSPIFFETrustConfig` reject a SPIFFE association
+`clientId` with that prefix, and both `RunConfig.Validate()` and
+`Config.Validate()` reject such a delegate client ID. The operator CRDs reject
+both at admission, and client registration in storage refuses the prefix. A
+stored client that is not a SPIFFE client and whose own ID still has the
+prefix, such as one an embedder wrote before the rule, cannot become `act.sub`
+either: its exchange fails with `unauthorized_client`, with or without an
+`actor_token`, and the server logs a warning naming the `client_id`. With that
+in place, an `actor_token` cannot put a SPIFFE ID in `act.sub` for any other
+client, because its `sub` must equal the client ID.
+
+Plain token exchange for a client with an `actor_profile` follows the same
+rules as for any other client. The profile applies only to ID-JAG issuance
+from an exchange grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
 
 `actor_token_type` only accepts `access_token` or `jwt`; `id_token` is
 rejected outright. Similarly, `subject_token_type` accepts `access_token` or
@@ -878,8 +901,8 @@ including an empty `token_exchange: {}`, fails validation. It has two values:
   it also narrows `may_act`: a token whose `may_act` names this client is still
   refused when the client it was issued to is not listed. If the token passes
   and also carries `may_act`, `may_act.sub` must match the resolved actor as
-  well: the `actor_token` subject when one is supplied, otherwise the
-  authenticated client ID. The source check itself always uses the
+  well: the caller's own identity, which an `actor_token` cannot change. The
+  source check itself always uses the
   authenticated client. Both checks must pass and neither overrides the other.
 - **`any`.** The client keeps the blanket trust described above: it may
   exchange any self-issued subject token. The startup WARN is logged with

@@ -1637,6 +1637,22 @@ func TestDelegateClientRunConfigValidate(t *testing.T) {
 			wantErr: "looks like a CIMD client metadata URL",
 		},
 		{
+			name: "client_id in the SPIFFE ID namespace is rejected",
+			clients: []DelegateClientRunConfig{{
+				ClientID: "spiffe://example.org/ns/default/agent", ClientSecretEnvVar: "SECRET",
+				Scopes: validClient.Scopes, Audiences: validClient.Audiences,
+			}},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "client_id with an upper-case SPIFFE prefix is rejected",
+			clients: []DelegateClientRunConfig{{
+				ClientID: "SPIFFE:agent", ClientSecretEnvVar: "SECRET",
+				Scopes: validClient.Scopes, Audiences: validClient.Audiences,
+			}},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
 			name: "loopback http client_id also collides with CIMD and is rejected",
 			clients: []DelegateClientRunConfig{{
 				ClientID: "http://localhost:8080/client-metadata.json", ClientSecretEnvVar: "SECRET",

@@ -507,8 +507,9 @@ with a `token_exchange` block, `checkSourcePolicy` and
    external-issuer authorization below is skipped entirely
    (`validateExternalToken` never calls `resolveActorAuthorization` when
    `may_act` is present), and `checkDelegationConsent` enforces `may_act.sub`
-   against the resolved actor (for a SPIFFE client, the client ID is also
-   accepted). A malformed `may_act` is rejected outright by
+   against the resolved actor. For a SPIFFE client the resolved actor is its
+   verified SPIFFE ID, and a `may_act` that names its client ID is accepted
+   too. A malformed `may_act` is rejected outright by
    `validateMayActShape`, not silently ignored. On the external path,
    `may_act.iss` is mandatory, not merely constrained when present as on the
    self-issued path — `validateMayActShape`'s `requireIss` parameter is `true`
@@ -660,6 +661,15 @@ For a SPIFFE client the acting party is its verified SPIFFE ID, not its client
 ID, so the outermost `act.sub` of the issued token is the workload's SPIFFE ID.
 The `client_id` claim is still the client ID. See [Workloads that share a
 client ID](18-spiffe-association-declarations.md) for the full rules.
+
+The one exception is a SPIFFE client exchanging its own marked
+`client_credentials` token: a token with no `act`, whose `sub` is the client's
+SPIFFE ID, that was issued to the client's own client ID and carries the
+no-upstream-session marker. This holds with or without an `actor_token` naming
+the workload itself. Nobody acts for anyone else, so the issued token gets no
+new `act` hop and keeps the marker. The client's own previously delegated token
+still gets a hop. See [Workloads that share a client
+ID](18-spiffe-association-declarations.md) for the conditions.
 
 Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
 namespace (starting with `spiffe:`, any case) are rejected.

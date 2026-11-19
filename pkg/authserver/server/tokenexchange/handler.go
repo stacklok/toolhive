@@ -274,14 +274,7 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 
 	requester.SetSession(delegatedSession)
 
-	slog.Debug("Token exchange request validated",
-		"subject", validatedClaims.Subject,
-		"actor", actorSub,
-		"issuer", validatedClaims.Issuer,
-		"subject_token_client", validatedClaims.ExternalActor,
-		"subject_token_client_id", validatedClaims.ClientID,
-		"lifetime", lifetime.String(),
-	)
+	logExchangeValidated(client, validatedClaims, actorSub, lifetime)
 
 	return nil
 }
@@ -652,6 +645,23 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 		return validatedClaims.Subject
 	}
 	return claimnames.QualifySubject(validatedClaims.ExternalIssuer, validatedClaims.Subject)
+}
+
+// logExchangeValidated records a validated exchange at debug level. A SPIFFE
+// client's log line also names how it authenticated.
+func logExchangeValidated(client fosite.Client, validatedClaims *ValidatedClaims, actorSub string, lifetime time.Duration) {
+	attrs := []any{
+		"subject", validatedClaims.Subject,
+		"actor", actorSub,
+		"issuer", validatedClaims.Issuer,
+		"subject_token_client", validatedClaims.ExternalActor,
+		"subject_token_client_id", validatedClaims.ClientID,
+		"lifetime", lifetime.String(),
+	}
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		attrs = append(attrs, "authentication_method", spiffeClient.AuthenticationMethod())
+	}
+	slog.Debug("Token exchange request validated", attrs...)
 }
 
 // buildActClaim assembles the RFC 8693 Section 4.1 "act" claim for the

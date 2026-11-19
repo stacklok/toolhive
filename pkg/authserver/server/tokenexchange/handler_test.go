@@ -28,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -3937,4 +3938,42 @@ func TestIsSelfExchange(t *testing.T) {
 			assert.Equal(t, tt.want, isSelfExchange(tt.claims, tt.client, tt.actor))
 		})
 	}
+}
+
+// TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients
+// proves the debug line names the authentication method only for SPIFFE clients.
+//
+//nolint:paralleltest // Mutates the process-global slog default; parallel execution could race unrelated log assertions.
+func TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients(t *testing.T) {
+	var logs bytes.Buffer
+	oldDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldDefault) })
+
+	tj := newTestJWKS(t)
+	extra := validExtraClaims()
+	extra["may_act"] = map[string]any{"sub": "spiffe://example.org/workload/test"}
+	form := func() url.Values {
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, validClaims(), extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithResources(testIssuer),
+		spiffetest.WithAuthMethod(spiffeauth.SPIFFEAuthenticationMethodX509))
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, spiffeClient, form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.Contains(t, logs.String(), `"authentication_method":"spiffe_x509"`)
+
+	logs.Reset()
+	extra["may_act"] = map[string]any{"sub": testAgentClientID}
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, defaultClient(), form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.NotContains(t, logs.String(), "authentication_method")
 }

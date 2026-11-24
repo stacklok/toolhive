@@ -1,7 +1,8 @@
 # Network isolation
 
 This page covers what a client or operator sees from a network-isolated
-workload (`--isolate-network`, on by default) on Docker or Podman. For the design, see
+workload (`--isolate-network`, on by default) on Docker, Podman, or Apple
+container (macOS 26+). For the design, see
 [RunConfig and Permissions](arch/05-runconfig-and-permissions.md#network-isolation).
 
 ## Reaching the MCP server
@@ -41,8 +42,26 @@ source subnet. Anything else that sends requests through it, such as another
 workload's container, gets `403 Forbidden`.
 
 A workload without network isolation has no ingress proxy. In bridge mode (the
-default) it joins the `toolhive-external` network, and its container port stays
-reachable from other containers on that network.
+default) it joins the `toolhive-external` network (or the default vmnet network
+on Apple container), and its container port stays reachable from other
+containers on that network.
+
+Implicit container backend port publications always bind to host loopback
+(`127.0.0.1`, or `::1` for IPv6 loopback) regardless of `--host` or
+`--target-host`, so binding the authenticated proxy runner to a non-loopback
+address (such as `0.0.0.0` or a vmnet gateway IP) never exposes the
+unauthenticated backend container port on non-loopback host interfaces. When
+`--host` is set to a specific non-loopback address (not `0.0.0.0` or `::`),
+readiness probes and registered client URLs target that configured host address
+instead of `localhost`.
+
+On Apple container (macOS 26+), `--isolate-network` uses an internal `vmnet`
+(`hostOnly`) network. Direct external egress, the default vmnet gateway, and
+host loopback (`127.0.0.1`) listeners are blocked, and proxied traffic refuses
+gateway IPs; however, macOS host services bound to wildcard `0.0.0.0` or `::`
+remain directly reachable on the internal network's own gateway IP without
+traversing Squid or Envoy. ToolHive logs a one-time warning when enabling
+network isolation on Apple container.
 
 ## Private and metadata destinations
 
@@ -137,6 +156,9 @@ or network that ToolHive manages:
 - A ToolHive network: `toolhive-external`, a network ToolHive labelled, or any
   network whose name starts with `toolhive-`. The error ends with
   `it names a network managed by ToolHive`.
+- On Apple container, `host` networking and any `container:<name>` mode are
+  always refused because Apple's `container` CLI does not support sharing the
+  host or another container's network namespace.
 
 A saved run configuration with such a mode fails the same way on its next
 `thv start`. Use `bridge` (the default), or a network or container that ToolHive

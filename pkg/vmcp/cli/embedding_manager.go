@@ -286,6 +286,7 @@ func (m *EmbeddingServiceManager) deployContainer(ctx context.Context, rt runtim
 	labelsMap := make(map[string]string)
 	labels.AddStandardLabels(labelsMap, m.containerName, m.containerName, "streamable-http", port)
 	labelsMap[labels.LabelAuxiliary] = labels.LabelToolHiveValue
+	opts.Auxiliary = true
 
 	slog.Debug("deploying TEI container",
 		"name", m.containerName,

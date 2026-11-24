@@ -7,7 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
 	"testing"
 	"time"
@@ -17,12 +21,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/config"
 	configMocks "github.com/stacklok/toolhive/pkg/config/mocks"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	runtimeMocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/state"
+	"github.com/stacklok/toolhive/pkg/state/importtx"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
@@ -2712,4 +2719,1032 @@ func withDetachedSpawner(s detachedProcessSpawner) managerOption {
 // during stop/delete. Intended for tests so they do not make real OS calls.
 func withPortFreer(f portFreer) managerOption {
 	return func(d *DefaultManager) { d.portFreer = f }
+}
+
+type orphanCleaningRuntime struct {
+	runtime.Runtime
+	rtType    runtime.Type
+	cleanupFn func(ctx context.Context, workloadName, containerName string) error
+}
+
+func (r orphanCleaningRuntime) RuntimeType() runtime.Type {
+	return r.rtType
+}
+
+func (r orphanCleaningRuntime) CleanupOrphanedResources(ctx context.Context, workloadName, containerName string) error {
+	return r.cleanupFn(ctx, workloadName, containerName)
+}
+
+type typedMockRuntime struct {
+	runtime.Runtime
+	rtType runtime.Type
+}
+
+func (r typedMockRuntime) RuntimeType() runtime.Type {
+	return r.rtType
+}
+
+func isolateManagerXDG(t *testing.T) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "data"))
+	xdg.Reload()
+	t.Cleanup(xdg.Reload)
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestDeleteContainerWorkload_OrphanCleanupAndRetry(t *testing.T) {
+	t.Run("uses optional OrphanCleaner without calling RemoveWorkload", func(t *testing.T) {
+		isolateManagerXDG(t)
+
+		ctx := context.Background()
+		runCfg := &runner.RunConfig{
+			SchemaVersion:  runner.CurrentSchemaVersion,
+			Name:           "iso-app",
+			BaseName:       "iso-app",
+			ContainerName:  "iso-app-container",
+			Transport:      types.TransportTypeStdio,
+			IsolateNetwork: true,
+		}
+		require.NoError(t, runCfg.SaveState(ctx))
+
+		ctrl := gomock.NewController(t)
+		mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		var cleanedTarget string
+		gomock.InOrder(
+			mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "iso-app").
+				Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound),
+			mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "iso-app", runtime.WorkloadStatusRemoving, "").
+				Return(nil),
+			mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "iso-app").
+				Return(0, errors.New("no pid")),
+			mockStatus.EXPECT().DeleteWorkloadStatus(gomock.Any(), "iso-app").
+				Return(nil),
+		)
+
+		manager := &DefaultManager{
+			runtime: orphanCleaningRuntime{
+				Runtime: mockRuntime,
+				cleanupFn: func(_ context.Context, _, containerName string) error {
+					cleanedTarget = containerName
+					return nil
+				},
+			},
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		require.NoError(t, manager.deleteContainerWorkload(ctx, "iso-app", runCfg))
+		assert.Equal(t, "iso-app-container", cleanedTarget)
+		_, loadErr := runner.LoadState(ctx, "iso-app")
+		assert.Error(t, loadErr, "saved state should be removed after successful orphan cleanup")
+	})
+
+	t.Run("runtime without OrphanCleaner does not call RemoveWorkload on missing primary", func(t *testing.T) {
+		isolateManagerXDG(t)
+
+		ctx := context.Background()
+		runCfg := &runner.RunConfig{
+			SchemaVersion:  runner.CurrentSchemaVersion,
+			Name:           "foo",
+			BaseName:       "foo",
+			ContainerName:  "foo-actual",
+			Transport:      types.TransportTypeStdio,
+			IsolateNetwork: true,
+		}
+		require.NoError(t, runCfg.SaveState(ctx))
+
+		ctrl := gomock.NewController(t)
+		mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		// RemoveWorkload must NOT be expected or called because foo-actual might now
+		// belong to a replacement workload.
+		gomock.InOrder(
+			mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "foo").
+				Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound),
+			mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "foo", runtime.WorkloadStatusRemoving, "").
+				Return(nil),
+			mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "foo").
+				Return(0, errors.New("no pid")),
+			mockStatus.EXPECT().DeleteWorkloadStatus(gomock.Any(), "foo").
+				Return(nil),
+		)
+
+		manager := &DefaultManager{
+			runtime:   mockRuntime,
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		require.NoError(t, manager.deleteContainerWorkload(ctx, "foo", runCfg))
+	})
+
+	t.Run("failed orphan cleanup returns error and preserves saved state for retry", func(t *testing.T) {
+		isolateManagerXDG(t)
+
+		ctx := context.Background()
+		runCfg := &runner.RunConfig{
+			SchemaVersion:  runner.CurrentSchemaVersion,
+			Name:           "busy-app",
+			BaseName:       "busy-app",
+			ContainerName:  "busy-app-container",
+			Transport:      types.TransportTypeStdio,
+			IsolateNetwork: true,
+		}
+		require.NoError(t, runCfg.SaveState(ctx))
+
+		ctrl := gomock.NewController(t)
+		mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		gomock.InOrder(
+			mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "busy-app").
+				Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound),
+			mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "busy-app", runtime.WorkloadStatusRemoving, "").
+				Return(nil),
+			mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "busy-app", runtime.WorkloadStatusError, gomock.Any()).
+				Return(nil),
+		)
+
+		manager := &DefaultManager{
+			runtime: orphanCleaningRuntime{
+				Runtime: mockRuntime,
+				cleanupFn: func(_ context.Context, _, _ string) error {
+					return errors.New("egress VM busy")
+				},
+			},
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		err := manager.deleteContainerWorkload(ctx, "busy-app", runCfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "egress VM busy")
+
+		loaded, loadErr := runner.LoadState(ctx, "busy-app")
+		require.NoError(t, loadErr, "saved state must be preserved so a subsequent thv rm can retry")
+		assert.Equal(t, "busy-app-container", loaded.ContainerName)
+	})
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_RuntimeMismatchGuards(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	appleCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "apple-app",
+		BaseName:         "apple-app",
+		ContainerName:    "apple-app",
+		ContainerRuntime: "apple",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, appleCfg.SaveState(ctx))
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+	manager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeDocker},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+
+	err := manager.deleteContainerWorkload(ctx, "apple-app", appleCfg)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=apple`)
+	_, loadErr := runner.LoadState(ctx, "apple-app")
+	require.NoError(t, loadErr, "runtime mismatch must not delete saved state")
+
+	// Synchronous preflight on Delete/Stop/Restart/Update must return 409 Conflict
+	// immediately before spawning any async goroutines.
+	complete, err := manager.DeleteWorkloads(ctx, []string{"apple-app"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = manager.StopWorkloads(ctx, []string{"apple-app"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = manager.RestartWorkloads(ctx, []string{"apple-app"}, false)
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = manager.UpdateWorkload(ctx, "apple-app", appleCfg)
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	err = manager.stopContainerWorkload(ctx, "apple-app", appleCfg)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=apple`)
+
+	err = manager.restartSingleWorkload(ctx, "apple-app", false)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=apple`)
+
+	// GetLogs must reject the mismatch before querying d.runtime (so a same-name
+	// container on the active runtime cannot leak its logs).
+	_, err = manager.GetLogs(ctx, "apple-app", false, 0)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=apple`)
+
+	// Alias bypass protection: saved Docker workload "foo" must not be deleted
+	// or mutated via an Apple container alias "foo-actual" carrying toolhive-basename=foo.
+	dockerCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "foo",
+		BaseName:         "foo",
+		ContainerName:    "foo",
+		ContainerRuntime: "docker",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, dockerCfg.SaveState(ctx))
+
+	appleManager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+	aliasInfo := runtime.ContainerInfo{
+		Name:  "foo-actual",
+		State: runtime.WorkloadStatusRunning,
+		Labels: map[string]string{
+			"toolhive":          "true",
+			"toolhive-basename": "foo",
+		},
+	}
+
+	mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "foo-actual").Return(aliasInfo, nil).Times(3)
+	complete, err = appleManager.DeleteWorkloads(ctx, []string{"foo-actual"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=docker`)
+
+	err = appleManager.deleteContainerWorkload(ctx, "foo-actual", nil)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	_, err = appleManager.GetLogs(ctx, "foo-actual", false, 0)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	_, loadErr = runner.LoadState(ctx, "foo")
+	require.NoError(t, loadErr, "alias deletion under wrong runtime must leave saved Docker config untouched")
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_SameRuntimeIdentityConflict(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	barCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "bar",
+		BaseName:         "bar",
+		ContainerName:    "foo",
+		ContainerRuntime: "apple",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, barCfg.SaveState(ctx))
+
+	// Simulate a failed import that left foo.json targeting container ID "foo"
+	// on the same runtime while "bar" owns that container.
+	fooCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "foo",
+		BaseName:         "foo",
+		ContainerName:    "foo",
+		ContainerRuntime: "apple",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, fooCfg.SaveState(ctx))
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+	appleManager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+
+	barContainer := runtime.ContainerInfo{
+		Name:  "foo",
+		State: runtime.WorkloadStatusRunning,
+		Labels: map[string]string{
+			"toolhive":          "true",
+			"toolhive-basename": "bar",
+		},
+	}
+
+	// GetWorkloadInfo returns bar's container when queried by "foo".
+	// Every lifecycle entry point must reject with 409 Conflict and never call
+	// RemoveWorkload, StopWorkload, or GetWorkloadLogs.
+	mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "foo").Return(barContainer, nil).Times(7)
+
+	_, err := appleManager.GetLogs(ctx, "foo", false, 0)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `owned by workload "bar"`)
+
+	complete, err := appleManager.DeleteWorkloads(ctx, []string{"foo"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = appleManager.StopWorkloads(ctx, []string{"foo"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = appleManager.RestartWorkloads(ctx, []string{"foo"}, false)
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	complete, err = appleManager.UpdateWorkload(ctx, "foo", fooCfg)
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	err = appleManager.deleteContainerWorkload(ctx, "foo", fooCfg)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	err = appleManager.stopContainerWorkload(ctx, "foo", fooCfg)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	// bar's persisted config must remain completely untouched.
+	_, loadErr := runner.LoadState(ctx, "bar")
+	require.NoError(t, loadErr, "identity conflict must leave bar's saved config untouched")
+
+	// Also reject container ID mismatch when canonical basename matches but
+	// runtime resolves a different container ID than the saved config expects.
+	bazCfg := &runner.RunConfig{
+		SchemaVersion:    runner.CurrentSchemaVersion,
+		Name:             "baz",
+		BaseName:         "baz",
+		ContainerName:    "baz-v1",
+		ContainerRuntime: "apple",
+		Transport:        types.TransportTypeStdio,
+	}
+	require.NoError(t, bazCfg.SaveState(ctx))
+	mismatchedID := runtime.ContainerInfo{
+		Name:  "baz-v2",
+		State: runtime.WorkloadStatusRunning,
+		Labels: map[string]string{
+			"toolhive":          "true",
+			"toolhive-basename": "baz",
+		},
+	}
+	mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "baz").Return(mismatchedID, nil)
+	complete, err = appleManager.DeleteWorkloads(ctx, []string{"baz"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `expects container "baz-v1"`)
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_UnreadableSavedConfigFailsClosed(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	store, err := state.NewRunConfigStore(state.DefaultAppName)
+	require.NoError(t, err)
+
+	// Case 1: Partially invalid RunConfig (port has wrong type) that still
+	// declares container_runtime="docker".
+	w, err := store.GetWriter(ctx, "bad-port-docker")
+	require.NoError(t, err)
+	_, err = w.Write([]byte(`{"container_runtime":"docker","port":"invalid"}`))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	// Case 2: Completely corrupted JSON that cannot be parsed at all.
+	w2, err := store.GetWriter(ctx, "corrupt-json")
+	require.NoError(t, err)
+	_, err = w2.Write([]byte(`{"container_runtime":`))
+	require.NoError(t, err)
+	require.NoError(t, w2.Close())
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+	appleManager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+
+	// Partially invalid Docker config under Apple runtime must fail with 409
+	// Conflict and preserve the saved file.
+	complete, err := appleManager.DeleteWorkloads(ctx, []string{"bad-port-docker"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `TOOLHIVE_RUNTIME=docker`)
+
+	err = appleManager.deleteWorkload(ctx, "bad-port-docker")
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	_, err = appleManager.GetLogs(ctx, "bad-port-docker", false, 0)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	exists, existsErr := store.Exists(ctx, "bad-port-docker")
+	require.NoError(t, existsErr)
+	assert.True(t, exists, "partially invalid Docker config must not be deleted under Apple runtime")
+
+	// Unparsable JSON must fail closed and preserve the saved file.
+	complete, err = appleManager.DeleteWorkloads(ctx, []string{"corrupt-json"})
+	require.Error(t, err)
+	assert.Nil(t, complete)
+
+	err = appleManager.deleteWorkload(ctx, "corrupt-json")
+	require.Error(t, err)
+
+	exists, existsErr = store.Exists(ctx, "corrupt-json")
+	require.NoError(t, existsErr)
+	assert.True(t, exists, "corrupted saved config must not be silently deleted")
+
+	// Case 3: Partially invalid Apple config with isolate_network=true must still
+	// invoke orphan cleanup using the recovered isolation metadata (and keep state on failure).
+	w3, err := store.GetWriter(ctx, "malformed-iso-apple")
+	require.NoError(t, err)
+	_, err = w3.Write([]byte(`{"base_name":"malformed-iso-apple","container_name":"malformed-iso-container","container_runtime":"apple","isolate_network":true,"port":"invalid"}`))
+	require.NoError(t, err)
+	require.NoError(t, w3.Close())
+
+	var cleanedWorkload, cleanedContainer string
+	orphanAppleManager := &DefaultManager{
+		runtime: orphanCleaningRuntime{
+			Runtime: mockRuntime,
+			rtType:  runtime.TypeApple,
+			cleanupFn: func(_ context.Context, workloadName, containerName string) error {
+				cleanedWorkload = workloadName
+				cleanedContainer = containerName
+				return nil
+			},
+		},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+	gomock.InOrder(
+		mockRuntime.EXPECT().GetWorkloadInfo(gomock.Any(), "malformed-iso-apple").
+			Return(runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound),
+		mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "malformed-iso-apple", runtime.WorkloadStatusRemoving, "").
+			Return(nil),
+		mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "malformed-iso-apple").
+			Return(0, errors.New("no pid")),
+		mockStatus.EXPECT().DeleteWorkloadStatus(gomock.Any(), "malformed-iso-apple").
+			Return(nil),
+	)
+	require.NoError(t, orphanAppleManager.deleteWorkload(ctx, "malformed-iso-apple"))
+	assert.Equal(t, "malformed-iso-apple", cleanedWorkload)
+	assert.Equal(t, "malformed-iso-container", cleanedContainer)
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_GetLogs_RemoteWorkloadDoesNotReturnContainerLogs(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	remoteCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          "foo",
+		BaseName:      "foo",
+		RemoteURL:     "https://mcp.example.com",
+		Transport:     types.TransportTypeStreamableHTTP,
+	}
+	require.NoError(t, remoteCfg.SaveState(ctx))
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	// GetWorkloadLogs must NOT be called even if a container named "foo" exists.
+	appleManager := &DefaultManager{
+		runtime: typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+	}
+
+	_, err := appleManager.GetLogs(ctx, "foo", false, 0)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, runtime.ErrWorkloadNotFound)
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestFilterWorkloadsForActiveRuntime(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	for _, cfg := range []*runner.RunConfig{
+		{
+			SchemaVersion:    runner.CurrentSchemaVersion,
+			Name:             "docker-app",
+			BaseName:         "docker-app",
+			ContainerName:    "docker-app",
+			ContainerRuntime: "docker",
+			Transport:        types.TransportTypeStdio,
+		},
+		{
+			SchemaVersion:    runner.CurrentSchemaVersion,
+			Name:             "apple-app",
+			BaseName:         "apple-app",
+			ContainerName:    "apple-app",
+			ContainerRuntime: "apple",
+			Transport:        types.TransportTypeStdio,
+		},
+		{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "remote-app",
+			BaseName:      "remote-app",
+			RemoteURL:     "https://mcp.example.com",
+			Transport:     types.TransportTypeStreamableHTTP,
+		},
+		{
+			SchemaVersion: runner.CurrentSchemaVersion,
+			Name:          "legacy-app",
+			BaseName:      "legacy-app",
+			ContainerName: "legacy-app",
+			Transport:     types.TransportTypeStdio,
+		},
+	} {
+		require.NoError(t, cfg.SaveState(ctx))
+	}
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	allNames := []string{"docker-app", "apple-app", "remote-app", "legacy-app"}
+
+	appleManager := &DefaultManager{
+		runtime: typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+	}
+	included, skipped := FilterWorkloadsForActiveRuntime(ctx, appleManager, allNames)
+	assert.Equal(t, []string{"apple-app", "remote-app"}, included)
+	assert.Equal(t, []SkippedWorkload{
+		{Name: "docker-app", Runtime: "docker"},
+		{Name: "legacy-app", Runtime: "docker"},
+	}, skipped)
+
+	dockerManager := &DefaultManager{
+		runtime: typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeDocker},
+	}
+	included, skipped = FilterWorkloadsForActiveRuntime(ctx, dockerManager, allNames)
+	assert.Equal(t, []string{"docker-app", "remote-app", "legacy-app"}, included)
+	assert.Equal(t, []SkippedWorkload{{Name: "apple-app", Runtime: "apple"}}, skipped)
+}
+
+type exactMockRuntime struct {
+	runtime.Runtime
+	rtType            runtime.Type
+	stoppedIDs        []string
+	stoppedBNs        []string
+	removedIDs        []string
+	removedBNs        []string
+	checkedExactIDs   []string
+	checkedExactBNs   []string
+	containerInfoByID func(containerID, expectedBaseName string) (runtime.ContainerInfo, error)
+	onRemove          func(containerID string)
+}
+
+var _ runtime.ExactContainerRuntime = (*exactMockRuntime)(nil)
+
+func (m *exactMockRuntime) RuntimeType() runtime.Type {
+	return m.rtType
+}
+
+func (m *exactMockRuntime) StopContainerByID(_ context.Context, containerID, expectedBaseName string) error {
+	m.stoppedIDs = append(m.stoppedIDs, containerID)
+	m.stoppedBNs = append(m.stoppedBNs, expectedBaseName)
+	return nil
+}
+
+func (m *exactMockRuntime) RemoveContainerByID(_ context.Context, containerID, expectedBaseName string) error {
+	m.removedIDs = append(m.removedIDs, containerID)
+	m.removedBNs = append(m.removedBNs, expectedBaseName)
+	if m.onRemove != nil {
+		m.onRemove(containerID)
+	}
+	return nil
+}
+
+func (*exactMockRuntime) AttachToContainerByID(_ context.Context, _, _ string) (io.WriteCloser, io.ReadCloser, error) {
+	return nil, nil, runtime.ErrWorkloadNotFound
+}
+
+func (*exactMockRuntime) IsContainerRunningByID(_ context.Context, _, _ string) (bool, error) {
+	return false, runtime.ErrWorkloadNotFound
+}
+
+func (m *exactMockRuntime) GetContainerInfoByID(_ context.Context, containerID, expectedBaseName string) (runtime.ContainerInfo, error) {
+	m.checkedExactIDs = append(m.checkedExactIDs, containerID)
+	m.checkedExactBNs = append(m.checkedExactBNs, expectedBaseName)
+	if m.containerInfoByID != nil {
+		return m.containerInfoByID(containerID, expectedBaseName)
+	}
+	return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+}
+
+func (*exactMockRuntime) GetContainerLogsByID(_ context.Context, _, _ string, _ bool, _ int) (string, error) {
+	return "", runtime.ErrWorkloadNotFound
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_StopRestartRemove_OverlappingBasenameAndContainerID(t *testing.T) {
+	isolateManagerXDG(t)
+
+	ctx := context.Background()
+	for _, cfg := range []*runner.RunConfig{
+		{
+			SchemaVersion:    runner.CurrentSchemaVersion,
+			Name:             "foo",
+			BaseName:         "foo",
+			ContainerName:    "bar",
+			ContainerRuntime: "apple",
+			Transport:        types.TransportTypeStdio,
+		},
+		{
+			SchemaVersion:    runner.CurrentSchemaVersion,
+			Name:             "bar",
+			BaseName:         "bar",
+			ContainerName:    "baz",
+			ContainerRuntime: "apple",
+			Transport:        types.TransportTypeStdio,
+		},
+	} {
+		require.NoError(t, cfg.SaveState(ctx))
+	}
+
+	fooContainer := runtime.ContainerInfo{
+		Name:  "bar",
+		State: runtime.WorkloadStatusRunning,
+		Labels: map[string]string{
+			"toolhive":           "true",
+			"toolhive-basename":  "foo",
+			"toolhive-transport": "stdio",
+		},
+	}
+	barContainer := runtime.ContainerInfo{
+		Name:  "baz",
+		State: runtime.WorkloadStatusRunning,
+		Labels: map[string]string{
+			"toolhive":           "true",
+			"toolhive-basename":  "bar",
+			"toolhive-transport": "stdio",
+		},
+	}
+
+	t.Run("StopWorkloads passes exact container ID and expected basename without StopWorkload re-resolution", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		// StopWorkload and GetWorkloadInfo must NOT be called because the runtime
+		// implements ExactContainerRuntime and foo's saved config names container "bar".
+		mockStatus.EXPECT().GetWorkload(gomock.Any(), "foo").Return(core.Workload{
+			Name:   "foo",
+			Status: runtime.WorkloadStatusRunning,
+		}, nil).AnyTimes()
+		mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "foo").Return(0, nil).AnyTimes()
+		mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "foo", gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		mockStatus.EXPECT().ResetWorkloadPID(gomock.Any(), "foo").Return(nil).AnyTimes()
+
+		rtWrapper := &exactMockRuntime{
+			Runtime: mockRT,
+			rtType:  runtime.TypeApple,
+			containerInfoByID: func(containerID, _ string) (runtime.ContainerInfo, error) {
+				if containerID == "bar" {
+					return fooContainer, nil
+				}
+				return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+			},
+		}
+		mgr := &DefaultManager{
+			runtime:   rtWrapper,
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		complete, err := mgr.StopWorkloads(ctx, []string{"foo"})
+		require.NoError(t, err)
+		require.NoError(t, complete())
+		assert.Equal(t, []string{"bar"}, rtWrapper.stoppedIDs)
+		assert.Equal(t, []string{"foo"}, rtWrapper.stoppedBNs)
+	})
+
+	t.Run("maybeSetupContainerWorkload (restart) passes exact container ID and expected basename", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		mockStatus.EXPECT().GetWorkload(gomock.Any(), "foo").Return(core.Workload{
+			Name:   "foo",
+			Status: runtime.WorkloadStatusRunning,
+		}, nil).AnyTimes()
+		mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "foo").Return(0, nil).AnyTimes()
+		mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "foo", gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		mockStatus.EXPECT().ResetWorkloadPID(gomock.Any(), "foo").Return(nil).AnyTimes()
+
+		rtWrapper := &exactMockRuntime{
+			Runtime: mockRT,
+			rtType:  runtime.TypeApple,
+			containerInfoByID: func(containerID, _ string) (runtime.ContainerInfo, error) {
+				if containerID == "bar" {
+					return fooContainer, nil
+				}
+				return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+			},
+		}
+		mgr := &DefaultManager{
+			runtime:   rtWrapper,
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		wlName, mcpRunner, err := mgr.maybeSetupContainerWorkload(ctx, "foo", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "foo", wlName)
+		assert.NotNil(t, mcpRunner)
+		assert.Equal(t, []string{"bar"}, rtWrapper.stoppedIDs)
+		assert.Equal(t, []string{"foo"}, rtWrapper.stoppedBNs)
+	})
+
+	t.Run("DeleteWorkloads verifies removal by exact container ID when overlapping bar remains", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "bar").Return(0, nil).AnyTimes()
+		mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "bar", gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		mockStatus.EXPECT().ResetWorkloadPID(gomock.Any(), "bar").Return(nil).AnyTimes()
+		mockStatus.EXPECT().DeleteWorkloadStatus(gomock.Any(), "bar").Return(nil).AnyTimes()
+
+		bazDeleted := false
+		rtWrapper := &exactMockRuntime{
+			Runtime: mockRT,
+			rtType:  runtime.TypeApple,
+			containerInfoByID: func(containerID, _ string) (runtime.ContainerInfo, error) {
+				if containerID == "baz" && !bazDeleted {
+					return barContainer, nil
+				}
+				if containerID == "bar" {
+					return fooContainer, nil
+				}
+				return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+			},
+		}
+		mgr := &DefaultManager{
+			runtime:   rtWrapper,
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+		// Mark baz deleted once RemoveContainerByID is called.
+		rtWrapper.onRemove = func(id string) {
+			if id == "baz" {
+				bazDeleted = true
+			}
+		}
+
+		complete, err := mgr.DeleteWorkloads(ctx, []string{"bar"})
+		require.NoError(t, err)
+		require.NoError(t, complete())
+		assert.Equal(t, []string{"baz"}, rtWrapper.removedIDs)
+		assert.Equal(t, []string{"bar"}, rtWrapper.removedBNs)
+		assert.Contains(t, rtWrapper.checkedExactIDs, "baz")
+	})
+
+	t.Run("restart recovers externally deleted baz even when foo owns container bar", func(t *testing.T) {
+		// Re-save bar's configuration (deleted by the prior subtest).
+		require.NoError(t, (&runner.RunConfig{
+			SchemaVersion:    runner.CurrentSchemaVersion,
+			Name:             "bar",
+			BaseName:         "bar",
+			ContainerName:    "baz",
+			ContainerRuntime: "apple",
+			Transport:        types.TransportTypeStdio,
+		}).SaveState(ctx))
+
+		ctrl := gomock.NewController(t)
+		mockRT := runtimeMocks.NewMockRuntime(ctrl)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		// Container "baz" (for workload "bar") is externally deleted; container "bar"
+		// (for workload "foo") still exists. Both preflight and restart setup must
+		// inspect exact container ID "baz" and succeed without colliding with "foo".
+		mockStatus.EXPECT().GetWorkload(gomock.Any(), "bar").Return(core.Workload{
+			Name:   "bar",
+			Status: runtime.WorkloadStatusStopped,
+		}, nil).AnyTimes()
+		mockStatus.EXPECT().SetWorkloadStatus(gomock.Any(), "bar", runtime.WorkloadStatusStarting, "").Return(nil)
+
+		rtWrapper := &exactMockRuntime{
+			Runtime: mockRT,
+			rtType:  runtime.TypeApple,
+			containerInfoByID: func(containerID, _ string) (runtime.ContainerInfo, error) {
+				if containerID == "bar" {
+					return fooContainer, nil
+				}
+				return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+			},
+		}
+		mgr := &DefaultManager{
+			runtime:   rtWrapper,
+			statuses:  mockStatus,
+			portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+		}
+
+		require.NoError(t, mgr.preflightRuntimeOwnership(ctx, []string{"bar"}))
+		wlName, mcpRunner, err := mgr.maybeSetupContainerWorkload(ctx, "bar", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "bar", wlName)
+		assert.NotNil(t, mcpRunner)
+		assert.Contains(t, rtWrapper.checkedExactIDs, "baz")
+
+		// However, if "baz" was replaced by a container belonging to "other",
+		// preflight must still catch the identity conflict with 409 Conflict.
+		rtWrapper.containerInfoByID = func(containerID, _ string) (runtime.ContainerInfo, error) {
+			if containerID == "baz" {
+				return runtime.ContainerInfo{
+					Name: "baz",
+					Labels: map[string]string{
+						"toolhive":          "true",
+						"toolhive-basename": "other",
+					},
+				}, nil
+			}
+			return runtime.ContainerInfo{}, runtime.ErrWorkloadNotFound
+		}
+		conflictErr := mgr.preflightRuntimeOwnership(ctx, []string{"bar"})
+		require.Error(t, conflictErr)
+		assert.Equal(t, http.StatusConflict, httperr.Code(conflictErr))
+	})
+
+	t.Run("stopProcess never sends SIGTERM to current supervisor PID", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+		// GetWorkloadPID returns os.Getpid(); ResetWorkloadPID must NOT be called
+		// and the test process must not be signalled.
+		mockStatus.EXPECT().GetWorkloadPID(gomock.Any(), "self-app").Return(os.Getpid(), nil)
+		mgr := &DefaultManager{statuses: mockStatus}
+		assert.False(t, mgr.stopProcess(ctx, "self-app"))
+	})
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestManager_LegacyEmptyContainerRuntimeDefaultsToDocker(t *testing.T) {
+	isolateManagerXDG(t)
+	ctx := context.Background()
+
+	// Write a pre-upgrade local container RunConfig with no container_runtime field.
+	store, err := state.NewRunConfigStore(state.DefaultAppName)
+	require.NoError(t, err)
+	w, err := store.GetWriter(ctx, "legacy-docker")
+	require.NoError(t, err)
+	_, err = w.Write([]byte(`{"name":"legacy-docker","base_name":"legacy-docker","container_name":"legacy-docker","image":"ghcr.io/example/mcp:latest","transport":"stdio"}`))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	ctrl := gomock.NewController(t)
+	mockRuntime := runtimeMocks.NewMockRuntime(ctrl)
+	mockStatus := statusMocks.NewMockStatusManager(ctrl)
+
+	appleManager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeApple},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+	dockerManager := &DefaultManager{
+		runtime:   typedMockRuntime{Runtime: mockRuntime, rtType: runtime.TypeDocker},
+		statuses:  mockStatus,
+		portFreer: func(_ context.Context, _ *runner.RunConfig) {},
+	}
+
+	// Under Apple active runtime, legacy empty container_runtime must be treated
+	// as Docker: rejected with 409 Conflict across rm/stop/restart/logs.
+	_, err = appleManager.DeleteWorkloads(ctx, []string{"legacy-docker"})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), "TOOLHIVE_RUNTIME=docker")
+
+	_, err = appleManager.StopWorkloads(ctx, []string{"legacy-docker"})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	_, err = appleManager.RestartWorkloads(ctx, []string{"legacy-docker"}, false)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	_, err = appleManager.GetLogs(ctx, "legacy-docker", false, 0)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+	exists, existsErr := store.Exists(ctx, "legacy-docker")
+	require.NoError(t, existsErr)
+	assert.True(t, exists, "legacy Docker config must be preserved when Apple runtime is active")
+
+	// Bulk filtering skips legacy Docker workloads under Apple and includes them under Docker.
+	included, skipped := FilterWorkloadsForActiveRuntime(ctx, appleManager, []string{"legacy-docker"})
+	assert.Empty(t, included)
+	assert.Equal(t, []SkippedWorkload{{Name: "legacy-docker", Runtime: "docker"}}, skipped)
+
+	included, skipped = FilterWorkloadsForActiveRuntime(ctx, dockerManager, []string{"legacy-docker"})
+	assert.Equal(t, []string{"legacy-docker"}, included)
+	assert.Empty(t, skipped)
+
+	// pinnedRuntimeEnv defaults a legacy non-remote config with empty
+	// ContainerRuntime to docker even if invoked on an Apple manager.
+	t.Setenv("TOOLHIVE_RUNTIME", "")
+	assert.Equal(t, "TOOLHIVE_RUNTIME=docker", appleManager.pinnedRuntimeEnv(&runner.RunConfig{BaseName: "legacy-docker"}))
+	assert.Equal(t, "TOOLHIVE_RUNTIME=apple", appleManager.pinnedRuntimeEnv(&runner.RunConfig{
+		BaseName:         "new-apple",
+		ContainerRuntime: "apple",
+	}))
+}
+
+//nolint:paralleltest // t.Setenv mutates process-wide XDG and HOME directories
+func TestDefaultManager_MoveToGroupCoordinatesWithImportTransaction(t *testing.T) {
+	isolateManagerXDG(t)
+	ctx := context.Background()
+
+	const appName = "move-group-app"
+	prevCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          appName,
+		BaseName:      appName,
+		ContainerName: appName,
+		Image:         "ghcr.io/example/app:v1",
+		Group:         "old-group",
+		Transport:     types.TransportTypeStdio,
+	}
+	require.NoError(t, prevCfg.SaveState(ctx))
+	prevBytes, hadPrev, err := importtx.ReadCurrentSavedConfigBytes(ctx, appName)
+	require.NoError(t, err)
+	require.True(t, hadPrev)
+
+	importedCfg := &runner.RunConfig{
+		SchemaVersion: runner.CurrentSchemaVersion,
+		Name:          appName,
+		BaseName:      appName,
+		ContainerName: appName,
+		Image:         "ghcr.io/example/app:v2-imported",
+		Group:         "old-group",
+		Transport:     types.TransportTypeStdio,
+	}
+	intendedBytes, err := importedCfg.MarshalStateJSON()
+	require.NoError(t, err)
+
+	release, err := importtx.AcquireLock(ctx, appName)
+	require.NoError(t, err)
+	tx, err := importtx.StageLocked(ctx, importtx.RecordInput{
+		BaseName:      appName,
+		IntendedBytes: intendedBytes,
+		PrevBytes:     prevBytes,
+		HadPrev:       true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, importedCfg.SaveState(ctx))
+	require.NoError(t, importtx.SealLocked(ctx, tx))
+	release()
+
+	mgr := &DefaultManager{}
+
+	// MoveToGroup must reject modifying an uncommitted in-flight import so its
+	// saved digest stays intact for rollback.
+	moveErr := mgr.MoveToGroup(ctx, []string{appName}, "old-group", "new-group")
+	require.Error(t, moveErr)
+	assert.Contains(t, moveErr.Error(), "already in progress")
+
+	// Rollback must still recognize the untouched imported digest and restore prevCfg.
+	require.NoError(t, importtx.Rollback(appName, tx.AttemptID))
+	restored, err := runner.LoadState(ctx, appName)
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/example/app:v1", restored.Image)
+	assert.Equal(t, "old-group", restored.Group)
+
+	// Once no import is active, MoveToGroup succeeds normally.
+	require.NoError(t, mgr.MoveToGroup(ctx, []string{appName}, "old-group", "new-group"))
+	moved, err := runner.LoadState(ctx, appName)
+	require.NoError(t, err)
+	assert.Equal(t, "new-group", moved.Group)
 }

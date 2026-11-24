@@ -1992,6 +1992,10 @@ const docTemplate = `{
                         "description": "ContainerName is the name of the container",
                         "type": "string"
                     },
+                    "container_runtime": {
+                        "description": "ContainerRuntime records the container runtime family that owns this\nworkload (for example, \"docker\", \"apple\", or \"kubernetes\") so subsequent\nlifecycle commands do not misclassify or remove state under a different\nruntime when auto-detection order changes.",
+                        "type": "string"
+                    },
                     "debug": {
                         "description": "Debug indicates whether debug mode is enabled",
                         "type": "boolean"
@@ -6790,6 +6794,16 @@ const docTemplate = `{
                         },
                         "description": "Not Found"
                     },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -9711,6 +9725,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Delete workloads in bulk",
@@ -9755,6 +9779,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Restart workloads in bulk",
@@ -9799,6 +9833,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Bad Request"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Stop workloads in bulk",
@@ -9910,6 +9954,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Delete a workload",
@@ -10015,6 +10069,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Update workload",
@@ -10109,6 +10173,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Get logs for a specific workload",
@@ -10213,6 +10287,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Restart a workload",
@@ -10307,6 +10391,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Not Found"
+                    },
+                    "409": {
+                        "content": {
+                            "text/plain": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict - workload ownership or runtime mismatch"
                     }
                 },
                 "summary": "Stop a workload",

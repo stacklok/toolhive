@@ -2342,6 +2342,13 @@ components:
         container_name:
           description: ContainerName is the name of the container
           type: string
+        container_runtime:
+          description: |-
+            ContainerRuntime records the container runtime family that owns this
+            workload (for example, "docker", "apple", or "kubernetes") so subsequent
+            lifecycle commands do not misclassify or remove state under a different
+            runtime when auto-detection order changes.
+          type: string
         debug:
           description: Debug indicates whether debug mode is enabled
           type: boolean
@@ -6713,6 +6720,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
         "500":
           content:
             application/json:
@@ -8553,6 +8566,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Delete a workload
       tags:
       - workloads
@@ -8624,6 +8643,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Update workload
       tags:
       - workloads
@@ -8683,6 +8708,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Get logs for a specific workload
       tags:
       - logs
@@ -8748,6 +8779,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Restart a workload
       tags:
       - workloads
@@ -8806,6 +8843,12 @@ paths:
               schema:
                 type: string
           description: Not Found
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Stop a workload
       tags:
       - workloads
@@ -8929,6 +8972,12 @@ paths:
               schema:
                 type: string
           description: Bad Request
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Delete workloads in bulk
       tags:
       - workloads
@@ -8957,6 +9006,12 @@ paths:
               schema:
                 type: string
           description: Bad Request
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Restart workloads in bulk
       tags:
       - workloads
@@ -8985,6 +9040,12 @@ paths:
               schema:
                 type: string
           description: Bad Request
+        "409":
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Conflict - workload ownership or runtime mismatch
       summary: Stop workloads in bulk
       tags:
       - workloads

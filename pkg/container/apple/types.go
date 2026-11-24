@@ -169,6 +169,50 @@ type appleContainerNetworkJSON struct {
 	Hostname    string `json:"hostname,omitempty"`
 }
 
+// appleNetworkJSON mirrors the JSON emitted by `container network list --format json`
+// and `container network inspect <name>` across apple/container 1.0+ releases.
+type appleNetworkJSON struct {
+	ID            string                 `json:"id"`
+	State         string                 `json:"state,omitempty"`
+	Mode          string                 `json:"mode,omitempty"`
+	Labels        map[string]string      `json:"labels,omitempty"`
+	Config        appleNetworkConfigJSON `json:"config,omitempty"`
+	Configuration appleNetworkConfigJSON `json:"configuration,omitempty"`
+	Status        appleNetworkStatusJSON `json:"status,omitempty"`
+}
+
+type appleNetworkConfigJSON struct {
+	ID     string            `json:"id,omitempty"`
+	Mode   string            `json:"mode,omitempty"`
+	Labels map[string]string `json:"labels,omitempty"`
+}
+
+func (netInfo appleNetworkJSON) networkMode() string {
+	if netInfo.Config.Mode != "" {
+		return netInfo.Config.Mode
+	}
+	if netInfo.Configuration.Mode != "" {
+		return netInfo.Configuration.Mode
+	}
+	return netInfo.Mode
+}
+
+func (netInfo appleNetworkJSON) networkLabels() map[string]string {
+	if len(netInfo.Config.Labels) > 0 {
+		return netInfo.Config.Labels
+	}
+	if len(netInfo.Configuration.Labels) > 0 {
+		return netInfo.Configuration.Labels
+	}
+	return netInfo.Labels
+}
+
+type appleNetworkStatusJSON struct {
+	IPv4Gateway string `json:"ipv4Gateway,omitempty"`
+	IPv4Subnet  string `json:"ipv4Subnet,omitempty"`
+	IPv6Subnet  string `json:"ipv6Subnet,omitempty"`
+}
+
 func parseAppleTimestamp(secs *float64) time.Time {
 	if secs == nil || math.IsNaN(*secs) || math.IsInf(*secs, 0) || *secs <= 0 {
 		return time.Time{}
@@ -450,4 +494,28 @@ func parseInspectOutput(data []byte) (appleContainerJSON, error) {
 		return appleContainerJSON{}, fmt.Errorf("failed to parse container inspect object: %w", err)
 	}
 	return item, nil
+}
+
+func parseNetworkInspectOutput(data []byte) (appleNetworkJSON, bool, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("[]")) || bytes.Equal(trimmed, []byte("null")) {
+		return appleNetworkJSON{}, false, nil
+	}
+
+	if trimmed[0] == '[' {
+		var items []appleNetworkJSON
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return appleNetworkJSON{}, false, fmt.Errorf("failed to parse network inspect array: %w", err)
+		}
+		if len(items) == 0 {
+			return appleNetworkJSON{}, false, nil
+		}
+		return items[0], true, nil
+	}
+
+	var item appleNetworkJSON
+	if err := json.Unmarshal(trimmed, &item); err != nil {
+		return appleNetworkJSON{}, false, fmt.Errorf("failed to parse network inspect object: %w", err)
+	}
+	return item, true, nil
 }

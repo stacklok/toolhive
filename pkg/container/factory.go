@@ -170,6 +170,13 @@ func NewMonitor(rt runtime.Runtime, containerName string) runtime.Monitor {
 	return runtime.NewMonitor(rt, containerName)
 }
 
+// NewMonitorWithBaseName creates a container monitor that targets containerName
+// directly and verifies expectedBaseName on runtimes supporting exact container
+// identity operations.
+func NewMonitorWithBaseName(rt runtime.Runtime, containerName, expectedBaseName string) runtime.Monitor {
+	return runtime.NewMonitorWithBaseName(rt, containerName, expectedBaseName)
+}
+
 // CheckRuntimeAvailable checks if any container runtime is available
 // and returns a user-friendly error message if none are found
 func CheckRuntimeAvailable() error {

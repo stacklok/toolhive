@@ -101,3 +101,159 @@ func TestSetup_ReturnsIngressToken(t *testing.T) {
 	assert.Equal(t, token, result.IngressToken)
 	assert.Equal(t, "http://127.0.0.1:18080", result.TargetURI)
 }
+
+func TestSetup_SetsTargetPortExplicitlyWithPublishedPorts(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	deployer := mocks.NewMockDeployer(ctrl)
+
+	var gotOpts *rt.DeployWorkloadOptions
+	deployer.EXPECT().
+		DeployWorkload(gomock.Any(), "img", "name", gomock.Any(), gomock.Any(), gomock.Any(),
+			gomock.Any(), "streamable-http", gomock.Any(), false).
+		DoAndReturn(func(_, _, _, _, _, _, _, _ any, opts *rt.DeployWorkloadOptions, _ bool) (int, error) {
+			gotOpts = opts
+			return 8080, nil
+		})
+
+	_, err := Setup(t.Context(), types.TransportTypeStreamableHTTP, deployer, "name", "img", nil,
+		map[string]string{}, map[string]string{}, &permissions.Profile{}, "", false, false, false, nil,
+		"127.0.0.1", 8080, "127.0.0.1", []string{"19000:3000"}, nil, 0)
+	require.NoError(t, err)
+	require.NotNil(t, gotOpts)
+	assert.Equal(t, 8080, gotOpts.TargetPort)
+	assert.Contains(t, gotOpts.ExposedPorts, "3000/tcp")
+	assert.Contains(t, gotOpts.ExposedPorts, "8080/tcp")
+}
+
+func TestSetup_BindsBackendOnLoopbackIndependentOfProxyAndTargetHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		proxyHost      string
+		targetHost     string
+		networkMode    string
+		isolateNetwork bool
+		exposedPort    int
+		wantBindHostIP string
+		wantMCPHost    string
+		wantTargetURI  string
+	}{
+		{
+			name:           "vmnet gateway proxy host keeps backend on 127.0.0.1",
+			proxyHost:      "192.168.64.1",
+			targetHost:     "127.0.0.1",
+			exposedPort:    8080,
+			wantBindHostIP: "127.0.0.1",
+			wantMCPHost:    "127.0.0.1",
+			wantTargetURI:  "http://127.0.0.1:8080",
+		},
+		{
+			name:           "wildcard target host never exposes backend externally",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "0.0.0.0",
+			exposedPort:    8080,
+			wantBindHostIP: "127.0.0.1",
+			wantMCPHost:    "0.0.0.0",
+			wantTargetURI:  "http://127.0.0.1:8080",
+		},
+		{
+			name:           "non-IP target hostname publishes on IPv4 loopback",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "mcp-backend.local",
+			exposedPort:    8080,
+			wantBindHostIP: "127.0.0.1",
+			wantMCPHost:    "mcp-backend.local",
+			wantTargetURI:  "http://127.0.0.1:8080",
+		},
+		{
+			name:           "IPv6 loopback target host binds and dials IPv6 loopback in direct bridge mode",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "::1",
+			exposedPort:    8080,
+			wantBindHostIP: "::1",
+			wantMCPHost:    "::1",
+			wantTargetURI:  "http://[::1]:8080",
+		},
+		{
+			name:           "isolated HTTP with IPv6 loopback target host dials 127.0.0.1 ingress",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "::1",
+			isolateNetwork: true,
+			exposedPort:    18080,
+			wantBindHostIP: "::1",
+			wantMCPHost:    "::1",
+			wantTargetURI:  "http://127.0.0.1:18080",
+		},
+		{
+			name:           "host networking preserves explicit target host 127.0.0.2",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "127.0.0.2",
+			networkMode:    "host",
+			exposedPort:    8080,
+			wantBindHostIP: "127.0.0.1",
+			wantMCPHost:    "127.0.0.2",
+			wantTargetURI:  "http://127.0.0.2:8080",
+		},
+		{
+			name:           "host networking with wildcard target host dials 127.0.0.1",
+			proxyHost:      "127.0.0.1",
+			targetHost:     "0.0.0.0",
+			networkMode:    "host",
+			exposedPort:    8080,
+			wantBindHostIP: "127.0.0.1",
+			wantMCPHost:    "0.0.0.0",
+			wantTargetURI:  "http://127.0.0.1:8080",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			deployer := mocks.NewMockDeployer(ctrl)
+
+			var gotOpts *rt.DeployWorkloadOptions
+			var gotEnv map[string]string
+			deployer.EXPECT().
+				DeployWorkload(gomock.Any(), "img", "name", gomock.Any(), gomock.Any(), gomock.Any(),
+					gomock.Any(), "streamable-http", gomock.Any(), tt.isolateNetwork).
+				DoAndReturn(func(_, _, _, _ any, envVars map[string]string, _, _, _ any, opts *rt.DeployWorkloadOptions, _ bool) (int, error) {
+					gotEnv = envVars
+					gotOpts = opts
+					return tt.exposedPort, nil
+				})
+
+			profile := &permissions.Profile{}
+			if tt.networkMode != "" {
+				profile.Network = &permissions.NetworkPermissions{Mode: tt.networkMode}
+			}
+
+			result, err := Setup(t.Context(), types.TransportTypeStreamableHTTP, deployer, "name", "img", nil,
+				map[string]string{}, map[string]string{}, profile, "", tt.isolateNetwork, false, false, nil,
+				tt.proxyHost, 8080, tt.targetHost, nil, nil, 0)
+			require.NoError(t, err)
+			require.NotNil(t, gotOpts)
+			require.Len(t, gotOpts.PortBindings["8080/tcp"], 1)
+			assert.Equal(t, tt.wantBindHostIP, gotOpts.PortBindings["8080/tcp"][0].HostIP)
+			assert.Equal(t, tt.wantMCPHost, gotEnv["MCP_HOST"])
+			assert.Equal(t, tt.wantTargetURI, result.TargetURI)
+		})
+	}
+}
+
+func TestSetup_RejectsReservedAuxiliaryLabel(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	deployer := mocks.NewMockDeployer(ctrl)
+
+	_, err := Setup(t.Context(), types.TransportTypeStdio, deployer, "name", "img", nil,
+		map[string]string{}, map[string]string{"toolhive-auxiliary": "true"}, &permissions.Profile{}, "",
+		false, false, false, nil, "127.0.0.1", 0, "127.0.0.1", nil, nil, 0)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "toolhive-auxiliary")
+}

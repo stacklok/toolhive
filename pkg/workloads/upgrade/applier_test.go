@@ -513,6 +513,7 @@ func fullyConfiguredOld(t *testing.T) *runner.RunConfig {
 		MCPServerGeneration:         7,
 		Name:                        "wl",
 		ContainerName:               "wl",
+		ContainerRuntime:            "apple",
 		BaseName:                    "wl",
 		Image:                       "ghcr.io/example/server:1.0.0",
 		RegistryServerName:          applyServerName,

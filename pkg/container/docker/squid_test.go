@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/permissions"
+	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 )
 
@@ -519,7 +520,7 @@ func TestEgressSquidFilesWrittenToPrivateDir(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { removeProxyFile(conf) })
 
-	root, err := filepath.EvalSymlinks(proxyFileRoot)
+	root, err := filepath.EvalSymlinks(netproxy.ProxyFileRoot)
 	require.NoError(t, err)
 	assert.Equal(t, root, filepath.Dir(filepath.Dir(conf)))
 	assert.Equal(t, "squid.conf", filepath.Base(conf))

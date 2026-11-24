@@ -536,6 +536,10 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 		// Try to re-attach to the container
 		newStdin, newStdout, attachErr := t.deployer.AttachToWorkload(ctx, t.containerName)
 		if attachErr != nil {
+			if errors.Is(attachErr, rt.ErrReattachNotSupported) {
+				// Retrying cannot help; the failure is logged once below.
+				return nil, backoff.Permanent(attachErr)
+			}
 			slog.Error("failed to re-attach to container",
 				"attempt", attemptCount, "max_retries", maxRetries, "error", attachErr)
 			return nil, attachErr // Retry
@@ -573,9 +577,13 @@ func (t *StdioTransport) attemptReattachment(ctx context.Context, stdout io.Read
 	)
 
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		switch {
+		case errors.Is(err, rt.ErrReattachNotSupported):
+			slog.Warn("container runtime does not support re-attaching stdio streams",
+				"container", t.containerName, "error", err)
+		case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 			slog.Warn("re-attachment cancelled or timed out", "error", err)
-		} else {
+		default:
 			slog.Warn("failed to re-attach after all retry attempts")
 		}
 		return false

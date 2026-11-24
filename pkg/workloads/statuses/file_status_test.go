@@ -2382,3 +2382,193 @@ func TestJSONRecovery_MultipleExtraClosingBraces(t *testing.T) {
 	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
 	assert.Equal(t, 12345, statusFile.ProcessID)
 }
+
+type typedTestRuntime struct {
+	rt.Runtime
+	rtType rt.Type
+}
+
+func (r typedTestRuntime) RuntimeType() rt.Type {
+	return r.rtType
+}
+
+func TestFileStatusManager_RuntimeMismatchPreservesHealthyStatus(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeDocker}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "apple-app", rt.WorkloadStatusRunning, ""))
+
+	// RunConfig records that apple-app is owned by the apple runtime.
+	appleConfigJSON := `{"name":"apple-app","container_runtime":"apple"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "apple-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "apple-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(appleConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	// Active Docker runtime lists no containers.
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	workloads, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, workloads[0].Status,
+		"Apple workload must not be marked unhealthy when Docker becomes active")
+	assert.Contains(t, workloads[0].StatusContext, "apple")
+
+	// Status file on disk must also remain running (not overwritten as unhealthy).
+	statusFile, err := manager.readStatusFile(manager.getStatusFilePath("apple-app"))
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
+
+	// GetWorkload should also preserve running without querying Docker for apple-app.
+	got, err := manager.GetWorkload(ctx, "apple-app")
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, got.Status)
+}
+
+func TestFileStatusManager_RuntimeMismatchIgnoresSameNameContainer(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "shared-app", rt.WorkloadStatusRunning, ""))
+
+	// Saved workload is owned by docker.
+	dockerConfigJSON := `{"name":"shared-app","container_runtime":"docker"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "shared-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "shared-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(dockerConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	// Active Apple runtime has a stopped container sharing the same name.
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{
+		{
+			Name:  "shared-app",
+			Image: "apple-other:latest",
+			State: rt.WorkloadStatusStopped,
+			Labels: map[string]string{
+				"toolhive":          "true",
+				"toolhive-basename": "shared-app",
+			},
+		},
+	}, nil)
+
+	workloads, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, workloads[0].Status,
+		"same-name stopped Apple container must not mark saved Docker workload unhealthy")
+	assert.NotEqual(t, "apple-other:latest", workloads[0].Package,
+		"list must not expose the wrong runtime container's image for the saved workload")
+	assert.Contains(t, workloads[0].StatusContext, "docker")
+
+	// Status file on disk must stay running.
+	statusFile, err := manager.readStatusFile(manager.getStatusFilePath("shared-app"))
+	require.NoError(t, err)
+	assert.Equal(t, rt.WorkloadStatusRunning, statusFile.Status)
+}
+
+func TestFileStatusManager_RuntimeMismatchPreservesGroupMembership(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "docker-team-app", rt.WorkloadStatusStopped, ""))
+
+	dockerConfigJSON := `{"name":"docker-team-app","container_runtime":"docker","group":"team","image":"ghcr.io/example/mcp:latest","port":8081,"transport":"streamable-http"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "docker-team-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "docker-team-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(dockerConfigJSON)), nil
+		},
+	).AnyTimes()
+
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, "team", list[0].Group, "foreign-runtime workload must preserve group membership for group filtering and deletion")
+	assert.Equal(t, "ghcr.io/example/mcp:latest", list[0].Package)
+	assert.Equal(t, 8081, list[0].Port)
+	assert.Equal(t, "http://127.0.0.1:8081/mcp", list[0].URL, "foreign-runtime workload must reconstruct proxy URL")
+	assert.Contains(t, list[0].StatusContext, "docker")
+
+	got, err := manager.GetWorkload(ctx, "docker-team-app")
+	require.NoError(t, err)
+	assert.Equal(t, "team", got.Group)
+	assert.Equal(t, "http://127.0.0.1:8081/mcp", got.URL)
+	assert.Contains(t, got.StatusContext, "docker")
+}
+
+func TestFileStatusManager_RuntimeMismatchToleratesMalformedDisplayMetadata(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "docker-malformed", rt.WorkloadStatusRunning, ""))
+
+	// Non-string label value must not disable runtime ownership detection,
+	// group preservation, or URL reconstruction.
+	malformedJSON := `{"name":"docker-malformed","container_runtime":"docker","group":"team","image":"ghcr.io/example/mcp:latest","port":8082,"host":"192.168.64.1","transport":"streamable-http","container_labels":{"flag":true,"env":"prod"}}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "docker-malformed").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "docker-malformed").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(malformedJSON)), nil
+		},
+	).AnyTimes()
+
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "malformed label must not mark foreign-runtime workload unhealthy")
+	assert.Equal(t, "team", list[0].Group)
+	assert.Equal(t, "http://192.168.64.1:8082/mcp", list[0].URL)
+	assert.Equal(t, "prod", list[0].Labels["env"])
+	assert.Contains(t, list[0].StatusContext, "docker")
+}
+
+func TestFileStatusManager_LegacyEmptyContainerRuntimeTreatedAsDockerUnderApple(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	manager, mockRuntime, mockRunConfigStore := newTestFileStatusManager(t, ctrl)
+	manager.runtime = typedTestRuntime{Runtime: mockRuntime, rtType: rt.TypeApple}
+
+	ctx := context.Background()
+	require.NoError(t, manager.SetWorkloadStatus(ctx, "legacy-docker-app", rt.WorkloadStatusRunning, ""))
+
+	legacyJSON := `{"name":"legacy-docker-app","group":"default","image":"ghcr.io/example/mcp:latest","port":8083,"transport":"streamable-http"}`
+	mockRunConfigStore.EXPECT().Exists(gomock.Any(), "legacy-docker-app").Return(true, nil).AnyTimes()
+	mockRunConfigStore.EXPECT().GetReader(gomock.Any(), "legacy-docker-app").DoAndReturn(
+		func(_ context.Context, _ string) (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader(legacyJSON)), nil
+		},
+	).AnyTimes()
+	mockRuntime.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
+
+	list, err := manager.ListWorkloads(ctx, true, nil)
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Equal(t, rt.WorkloadStatusRunning, list[0].Status, "legacy Docker workload must not be marked unhealthy under Apple runtime")
+	assert.Contains(t, list[0].StatusContext, "docker")
+}

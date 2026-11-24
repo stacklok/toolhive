@@ -33029,6 +33029,12 @@ func (s *RunnerRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.ContainerRuntime.Set {
+			e.FieldStart("container_runtime")
+			s.ContainerRuntime.Encode(e)
+		}
+	}
+	{
 		if s.Debug.Set {
 			e.FieldStart("debug")
 			s.Debug.Encode(e)
@@ -33370,7 +33376,7 @@ func (s *RunnerRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfRunnerRunConfig = [64]string{
+var jsonFieldsNameOfRunnerRunConfig = [65]string{
 	0:  "additional_middleware_configs",
 	1:  "allow_docker_gateway",
 	2:  "allowed_origins",
@@ -33383,58 +33389,59 @@ var jsonFieldsNameOfRunnerRunConfig = [64]string{
 	9:  "cmd_args",
 	10: "container_labels",
 	11: "container_name",
-	12: "debug",
-	13: "embedded_auth_server_config",
-	14: "endpoint_prefix",
-	15: "env_file_dir",
-	16: "env_vars",
-	17: "group",
-	18: "header_forward",
-	19: "host",
-	20: "ignore_config",
-	21: "image",
-	22: "instructions",
-	23: "isolate_network",
-	24: "jwks_auth_token_file",
-	25: "k8s_pod_template_patch",
-	26: "max_request_body_size",
-	27: "mcpserver_generation",
-	28: "middleware_configs",
-	29: "mutating_webhooks",
-	30: "name",
-	31: "oidc_config",
-	32: "permission_profile_name_or_path",
-	33: "port",
-	34: "proxy_mode",
-	35: "proxy_read_timeout",
-	36: "publish",
-	37: "rate_limit_config",
-	38: "rate_limit_namespace",
-	39: "read_only_rootfs",
-	40: "registry_api_url",
-	41: "registry_server_name",
-	42: "registry_url",
-	43: "remote_auth_config",
-	44: "remote_url",
-	45: "runtime_config",
-	46: "scaling_config",
-	47: "schema_version",
-	48: "secrets",
-	49: "session_ttl",
-	50: "stateless",
-	51: "strict_protocol_validation",
-	52: "target_host",
-	53: "target_port",
-	54: "telemetry_config",
-	55: "thv_ca_bundle",
-	56: "token_exchange_config",
-	57: "tools_filter",
-	58: "tools_override",
-	59: "transport",
-	60: "trust_proxy_headers",
-	61: "upstream_swap_config",
-	62: "validating_webhooks",
-	63: "volumes",
+	12: "container_runtime",
+	13: "debug",
+	14: "embedded_auth_server_config",
+	15: "endpoint_prefix",
+	16: "env_file_dir",
+	17: "env_vars",
+	18: "group",
+	19: "header_forward",
+	20: "host",
+	21: "ignore_config",
+	22: "image",
+	23: "instructions",
+	24: "isolate_network",
+	25: "jwks_auth_token_file",
+	26: "k8s_pod_template_patch",
+	27: "max_request_body_size",
+	28: "mcpserver_generation",
+	29: "middleware_configs",
+	30: "mutating_webhooks",
+	31: "name",
+	32: "oidc_config",
+	33: "permission_profile_name_or_path",
+	34: "port",
+	35: "proxy_mode",
+	36: "proxy_read_timeout",
+	37: "publish",
+	38: "rate_limit_config",
+	39: "rate_limit_namespace",
+	40: "read_only_rootfs",
+	41: "registry_api_url",
+	42: "registry_server_name",
+	43: "registry_url",
+	44: "remote_auth_config",
+	45: "remote_url",
+	46: "runtime_config",
+	47: "scaling_config",
+	48: "schema_version",
+	49: "secrets",
+	50: "session_ttl",
+	51: "stateless",
+	52: "strict_protocol_validation",
+	53: "target_host",
+	54: "target_port",
+	55: "telemetry_config",
+	56: "thv_ca_bundle",
+	57: "token_exchange_config",
+	58: "tools_filter",
+	59: "tools_override",
+	60: "transport",
+	61: "trust_proxy_headers",
+	62: "upstream_swap_config",
+	63: "validating_webhooks",
+	64: "volumes",
 }
 
 // Decode decodes RunnerRunConfig from json.
@@ -33589,6 +33596,16 @@ func (s *RunnerRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"container_name\"")
+			}
+		case "container_runtime":
+			if err := func() error {
+				s.ContainerRuntime.Reset()
+				if err := s.ContainerRuntime.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"container_runtime\"")
 			}
 		case "debug":
 			if err := func() error {

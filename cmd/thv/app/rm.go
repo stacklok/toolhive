@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -131,6 +132,14 @@ func deleteAllWorkloads(ctx context.Context) error {
 		return nil
 	}
 
+	workloadNames, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, workloadNames, "delete")
+	if len(workloadNames) == 0 {
+		if skipped > 0 {
+			fmt.Println("No workloads managed by the active runtime to delete")
+		}
+		return nil
+	}
+
 	// Delete all workloads
 	complete, err := workloadManager.DeleteWorkloads(ctx, workloadNames)
 	if err != nil {
@@ -178,6 +187,14 @@ func deleteAllWorkloadsInGroup(ctx context.Context, groupName string) error {
 		return nil
 	}
 
+	groupWorkloads, skipped := filterWorkloadsForBulkOp(ctx, workloadManager, groupWorkloads, "delete")
+	if len(groupWorkloads) == 0 {
+		if skipped > 0 {
+			fmt.Printf("No workloads managed by the active runtime found in group '%s'\n", groupName)
+		}
+		return nil
+	}
+
 	// Delete all workloads in the group
 	complete, err := workloadManager.DeleteWorkloads(ctx, groupWorkloads)
 	if err != nil {
@@ -190,4 +207,24 @@ func deleteAllWorkloadsInGroup(ctx context.Context, groupName string) error {
 	}
 
 	return nil
+}
+
+// filterWorkloadsForBulkOp scopes implicit bulk CLI operations (--all / --group)
+// to workloads manageable by the active runtime and reports any skipped
+// workloads managed by another runtime.
+func filterWorkloadsForBulkOp(
+	ctx context.Context,
+	manager workloads.Manager,
+	names []string,
+	action string,
+) ([]string, int) {
+	included, skipped := workloads.FilterWorkloadsForActiveRuntime(ctx, manager, names)
+	for _, s := range skipped {
+		fmt.Fprintf(
+			os.Stderr,
+			"Skipping workload %q (%s): managed by the %q runtime (re-run with TOOLHIVE_RUNTIME=%s)\n",
+			s.Name, action, s.Runtime, s.Runtime,
+		)
+	}
+	return included, len(skipped)
 }

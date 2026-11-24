@@ -399,6 +399,16 @@ RunConfig serialization enables portability across systems and deployment contex
 - Deserializes JSON to RunConfig struct
 - Validates schema version compatibility
 - Resolves secrets at import time from configured provider
+- Validates ownership against any existing saved workload before modifying state (rejecting remote/local type mismatches, container-name collisions, and cross-runtime overwrites)
+
+**Import transactions (`pkg/state/importtx`):**
+`thv run --from-config` uses a per-workload write-ahead transaction journal so a failed or crashed import never corrupts an existing workload's saved configuration or leaks migrated secrets:
+
+1. **Cross-process lock:** Writers (`--from-config`, ordinary `thv run`/API/TUI saves via `workloads.SaveRunConfigCoordinated`, and `MoveToGroup`) acquire a per-workload lock under `$XDG_STATE_HOME/toolhive/import-locks/`.
+2. **Prepare:** `PrepareLocked` inspects `$XDG_STATE_HOME/toolhive/import-pending/<hash>.json`. An active import whose owner PID is alive causes concurrent writers to fail with HTTP 409 Conflict; an abandoned journal from a dead PID is rolled back via compare-and-swap before proceeding.
+3. **Stage, save, seal:** `StageLocked` writes the previous config/status bytes, newly migrated secret names, and SHA-256 digest of the intended config before `SaveState`. `SealLocked` verifies the on-disk digest matches what was staged.
+4. **Detached handoff:** For detached imports, the parent passes `TOOLHIVE_IMPORT_ATTEMPT_ID` and `TOOLHIVE_IMPORT_WORKLOAD` to the spawned child and updates the journal PID before releasing the lock (`UpdatePIDLocked`); if handoff fails, the parent stops the child best-effort and rolls back immediately. The child calls `Claim` before starting.
+5. **Commit or CAS rollback:** Reaching `WorkloadStatusRunning` commits and removes the pending journal (`Commit`). Any startup failure before commit calls `Rollback`, which restores the prior config/status and cleans up migrated secrets only when the on-disk config still matches the transaction's SHA-256 digest (compare-and-swap), so a superseding config is never overwritten.
 
 **Use cases:**
 - Configuration sharing between environments
@@ -406,7 +416,7 @@ RunConfig serialization enables portability across systems and deployment contex
 - System migration
 - CI/CD automation
 
-**Implementation**: `cmd/thv/app/export.go`, `pkg/runner/config.go`
+**Implementation**: `cmd/thv/app/export.go`, `cmd/thv/app/run.go`, `pkg/runner/config.go`, `pkg/state/importtx/`
 
 ## Permission Profiles
 
@@ -956,6 +966,23 @@ its old egress proxy until it is stopped and started again (`thv stop <name>`,
 then `thv start <name>`); `thv restart` does nothing to a workload that is
 still running.
 
+##### Apple container runtime isolation boundary (macOS 26+)
+
+On macOS 26+ with the Apple native `container` runtime, `--isolate-network`
+creates a per-workload `--internal` network backed by macOS `vmnet` `hostOnly`
+mode and routes outbound HTTP/HTTPS traffic through Squid or Envoy sidecars
+that share the same ingress-token enforcement (including
+`X-ToolHive-Ingress-Refused`), internal-network egress client restriction,
+private/metadata and vmnet-subnet destination blocking under allow-any-host or
+wildcard profiles, static Squid error pages, `toolhive-*` network-mode refusal,
+and gateway-IP denial (unless `--allow-docker-gateway` is set). Direct outbound
+internet egress, the `default` vmnet gateway, and host loopback (`127.0.0.1`)
+listeners are unreachable from the isolated container. However, because `vmnet`
+`hostOnly` networks permit VM-to-host traffic on the network's own gateway IP,
+macOS host services bound to wildcard addresses (`0.0.0.0` / `::`) remain
+directly reachable on the internal network's gateway IP without traversing the
+proxy. Keep local host services bound to `127.0.0.1`.
+
 ##### Network isolation requires bridge networking
 
 Network isolation is a bridge-topology construct: it builds a per-workload
@@ -1020,9 +1047,12 @@ field, so it needs no change to `toolhive-core`.
   uncapped tmpfs on those paths while Docker adds none. A path already targeted
   by a volume or profile mount is skipped, since Docker rejects duplicate mount
   points. Any other writable path must come from the profile's `write` mounts.
-- **Docker/Podman only**: the Docker runtime sets `HostConfig.ReadonlyRootfs`.
-  The Kubernetes runtime ignores the field; the operator already sets
-  `readOnlyRootFilesystem: true` on MCP server containers.
+- **Docker/Podman and Apple container**: the Docker runtime sets
+  `HostConfig.ReadonlyRootfs` with the sized scratch tmpfs options above. The
+  Apple container runtime passes `--read-only` and plain path-only `--tmpfs`
+  scratch mounts (`/tmp`, `/var/tmp`, `/run`), matching `apple/container` 1.0+
+  CLI syntax. The Kubernetes runtime ignores the field; the operator already
+  sets `readOnlyRootFilesystem: true` on MCP server containers.
 - **Reconciliation**: `compareHostConfig` includes the setting, so changing it
   recreates an existing container instead of reusing it.
 

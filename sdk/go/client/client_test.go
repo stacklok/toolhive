@@ -333,6 +333,100 @@ func TestGeneratedInvokerMatchesOpenAPIOperations(t *testing.T) {
 	require.Equal(t, 1, addRegistryMethod.Type.NumIn(), "the unavailable operation accepts only context")
 }
 
+func TestClientConflictTextPlainDecoding(t *testing.T) {
+	t.Parallel()
+
+	const conflictMsg = `workload "apple-app" is managed by the "apple" runtime`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Mirror pkg/api/errors.ErrorHandler, which writes text/plain; charset=utf-8 via http.Error.
+		http.Error(w, conflictMsg, http.StatusConflict)
+	}))
+	t.Cleanup(server.Close)
+
+	api, err := NewClient(server.URL, WithClient(server.Client()))
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	assertBody := func(t *testing.T, r io.Reader) {
+		t.Helper()
+		body, readErr := io.ReadAll(r)
+		require.NoError(t, readErr)
+		require.Equal(t, conflictMsg, strings.TrimSpace(string(body)))
+	}
+
+	t.Run("DeleteWorkload", func(t *testing.T) {
+		res, callErr := api.DeleteWorkload(ctx, DeleteWorkloadParams{Name: "apple-app"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*DeleteWorkloadConflict)
+		require.True(t, ok, "expected *DeleteWorkloadConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("StopWorkload", func(t *testing.T) {
+		res, callErr := api.StopWorkload(ctx, StopWorkloadParams{Name: "apple-app"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*StopWorkloadConflict)
+		require.True(t, ok, "expected *StopWorkloadConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("RestartWorkload", func(t *testing.T) {
+		res, callErr := api.RestartWorkload(ctx, RestartWorkloadParams{Name: "apple-app"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*RestartWorkloadConflict)
+		require.True(t, ok, "expected *RestartWorkloadConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("UpdateWorkload", func(t *testing.T) {
+		res, callErr := api.UpdateWorkload(ctx, &UpdateRequest{}, UpdateWorkloadParams{Name: "apple-app"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*UpdateWorkloadConflict)
+		require.True(t, ok, "expected *UpdateWorkloadConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("DeleteWorkloads", func(t *testing.T) {
+		res, callErr := api.DeleteWorkloads(ctx, &BulkOperationRequest{Names: []string{"apple-app"}})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*DeleteWorkloadsConflict)
+		require.True(t, ok, "expected *DeleteWorkloadsConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("StopWorkloads", func(t *testing.T) {
+		res, callErr := api.StopWorkloads(ctx, &BulkOperationRequest{Names: []string{"apple-app"}})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*StopWorkloadsConflict)
+		require.True(t, ok, "expected *StopWorkloadsConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("RestartWorkloads", func(t *testing.T) {
+		res, callErr := api.RestartWorkloads(ctx, &BulkOperationRequest{Names: []string{"apple-app"}})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*RestartWorkloadsConflict)
+		require.True(t, ok, "expected *RestartWorkloadsConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("GetWorkloadLogs", func(t *testing.T) {
+		res, callErr := api.GetWorkloadLogs(ctx, GetWorkloadLogsParams{Name: "apple-app"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*GetWorkloadLogsConflict)
+		require.True(t, ok, "expected *GetWorkloadLogsConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+
+	t.Run("DeleteGroup", func(t *testing.T) {
+		res, callErr := api.DeleteGroup(ctx, DeleteGroupParams{Name: "team"})
+		require.NoError(t, callErr)
+		conflict, ok := res.(*DeleteGroupConflict)
+		require.True(t, ok, "expected *DeleteGroupConflict, got %T", res)
+		assertBody(t, conflict)
+	})
+}
+
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {

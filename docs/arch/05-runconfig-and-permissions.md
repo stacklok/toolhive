@@ -912,6 +912,23 @@ its old egress proxy until it is stopped and started again (`thv stop <name>`,
 then `thv start <name>`); `thv restart` does nothing to a workload that is
 still running.
 
+##### Apple container runtime isolation boundary (macOS 26+)
+
+On macOS 26+ with the Apple native `container` runtime, `--isolate-network`
+creates a per-workload `--internal` network backed by macOS `vmnet` `hostOnly`
+mode and routes outbound HTTP/HTTPS traffic through Squid or Envoy sidecars
+that share the same ingress-token enforcement (including
+`X-ToolHive-Ingress-Refused`), internal-network egress client restriction,
+private/metadata and vmnet-subnet destination blocking under allow-any-host or
+wildcard profiles, static Squid error pages, `toolhive-*` network-mode refusal,
+and gateway-IP denial (unless `--allow-docker-gateway` is set). Direct outbound
+internet egress, the `default` vmnet gateway, and host loopback (`127.0.0.1`)
+listeners are unreachable from the isolated container. However, because `vmnet`
+`hostOnly` networks permit VM-to-host traffic on the network's own gateway IP,
+macOS host services bound to wildcard addresses (`0.0.0.0` / `::`) remain
+directly reachable on the internal network's gateway IP without traversing the
+proxy. Keep local host services bound to `127.0.0.1`.
+
 ##### Network isolation requires bridge networking
 
 Network isolation is a bridge-topology construct: it builds a per-workload

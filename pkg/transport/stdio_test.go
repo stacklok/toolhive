@@ -1266,3 +1266,167 @@ func TestFactory_Create_RejectsNegativeReadTimeout(t *testing.T) {
 	assert.Nil(t, transport)
 	assert.EqualError(t, err, "read timeout must be non-negative, got -1s")
 }
+
+func TestAttemptReattachment_ReattachNotSupported(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockDeployer := mocks.NewMockRuntime(ctrl)
+
+	gomock.InOrder(
+		mockDeployer.EXPECT().
+			IsWorkloadRunning(gomock.Any(), "apple-container").
+			Return(true, nil).
+			Times(1),
+		mockDeployer.EXPECT().
+			AttachToWorkload(gomock.Any(), "apple-container").
+			Return(nil, nil, rt.NewContainerError(
+				rt.ErrReattachNotSupported,
+				"apple-container",
+				"re-attaching stdio is not supported",
+			)).
+			Times(1),
+		mockDeployer.EXPECT().
+			IsWorkloadRunning(gomock.Any(), "apple-container").
+			Return(true, nil).
+			Times(1),
+		mockDeployer.EXPECT().
+			StopWorkload(gomock.Any(), "apple-container").
+			Return(nil).
+			Times(1),
+	)
+
+	transport := &StdioTransport{
+		containerName: "apple-container",
+		deployer:      mockDeployer,
+		shutdownCh:    make(chan struct{}),
+		retryConfig:   testRetryConfig(),
+	}
+
+	transport.processStdout(context.Background(), newMockReadCloserWithEOF(""))
+
+	running, err := transport.IsRunning()
+	require.NoError(t, err)
+	assert.False(t, running, "transport must stop after unrecoverable stdio EOF")
+	assert.True(t, transport.ShouldRestart(), "unrecoverable stdio EOF must trigger runner restart")
+}
+
+type channelProxyStub struct {
+	types.Proxy
+	msgCh chan jsonrpc2.Message
+}
+
+func (p *channelProxyStub) GetMessageChannel() chan jsonrpc2.Message {
+	return p.msgCh
+}
+
+func (*channelProxyStub) Stop(_ context.Context) error {
+	return nil
+}
+
+func TestProcessMessages_ConcurrentEOFRecoveryAndShutdownDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockDeployer := mocks.NewMockRuntime(ctrl)
+	mockDeployer.EXPECT().IsWorkloadRunning(gomock.Any(), "apple-container").Return(true, nil).AnyTimes()
+	mockDeployer.EXPECT().AttachToWorkload(gomock.Any(), "apple-container").Return(
+		nil, nil, rt.NewContainerError(rt.ErrReattachNotSupported, "apple-container", "no reattach"),
+	).AnyTimes()
+	mockDeployer.EXPECT().StopWorkload(gomock.Any(), "apple-container").Return(nil).AnyTimes()
+
+	msgCh := make(chan jsonrpc2.Message, 32)
+	stdin := newMockWriteCloser()
+	stdout := newMockReadCloserWithEOF("")
+	transport := &StdioTransport{
+		containerName: "apple-container",
+		deployer:      mockDeployer,
+		httpProxy:     &channelProxyStub{msgCh: msgCh},
+		stdin:         stdin,
+		stdout:        stdout,
+		shutdownCh:    make(chan struct{}),
+		retryConfig:   testRetryConfig(),
+	}
+
+	req, err := jsonrpc2.NewCall(jsonrpc2.Int64ID(1), "tools/list", nil)
+	require.NoError(t, err)
+
+	// Send messages concurrently while processStdout hits EOF and triggers Stop()
+	// (which nils t.stdin under t.mutex). processMessages must exit cleanly
+	// without panicking on a nil stdin writer.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		transport.processMessages(context.Background(), stdin, stdout)
+	}()
+
+	for range 20 {
+		select {
+		case msgCh <- req:
+		case <-done:
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for processMessages to exit after unrecoverable EOF")
+	}
+
+	assert.True(t, transport.ShouldRestart())
+	assert.Error(t, transport.sendMessageToContainer(context.Background(), nil, req))
+}
+
+func TestAttemptReattachment_IntentionalShutdownDuringAttachDoesNotRestart(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockDeployer := mocks.NewMockRuntime(ctrl)
+
+	attachStarted := make(chan struct{})
+	releaseAttach := make(chan struct{})
+
+	// First IsWorkloadRunning call comes from attemptReattachment, second from Stop.
+	gomock.InOrder(
+		mockDeployer.EXPECT().IsWorkloadRunning(gomock.Any(), "apple-container").Return(true, nil),
+		mockDeployer.EXPECT().IsWorkloadRunning(gomock.Any(), "apple-container").Return(false, nil),
+	)
+	mockDeployer.EXPECT().AttachToWorkload(gomock.Any(), "apple-container").DoAndReturn(
+		func(_ context.Context, _ string) (io.WriteCloser, io.ReadCloser, error) {
+			close(attachStarted)
+			<-releaseAttach
+			return nil, nil, rt.NewContainerError(rt.ErrReattachNotSupported, "apple-container", "no reattach")
+		},
+	)
+
+	transport := &StdioTransport{
+		containerName: "apple-container",
+		deployer:      mockDeployer,
+		shutdownCh:    make(chan struct{}),
+		retryConfig:   testRetryConfig(),
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- transport.attemptReattachment(context.Background(), newMockReadCloserWithEOF(""))
+	}()
+
+	select {
+	case <-attachStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AttachToWorkload to start")
+	}
+
+	// Trigger intentional shutdown while AttachToWorkload is still in flight.
+	require.NoError(t, transport.Stop(context.Background()))
+	close(releaseAttach)
+
+	select {
+	case reattached := <-done:
+		assert.False(t, reattached)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for attemptReattachment to finish")
+	}
+
+	assert.False(t, transport.ShouldRestart(), "intentional shutdown must not be converted into a restartable failure")
+}

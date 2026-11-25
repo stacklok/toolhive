@@ -1723,7 +1723,16 @@ An upstream can opt out with `required: false` in the auth server run config
 (`authserver-config.yaml`). Only an `oidc` upstream with a pre-provisioned
 `client_id` may do this; the first upstream, which leads every authorization
 chain, an `oauth2` upstream (which contacts nothing at construction), and an
-upstream using `dcr_config` stay required. For an optional upstream:
+upstream using `dcr_config` stay required. On Kubernetes the field is
+`required` on an `upstreamProviders` entry of the VirtualMCPServer or
+MCPExternalAuthConfig; it defaults to `true`. Admission rejects `false` on
+the first upstream; the operator rejects the other cases above and an optional
+`primaryUpstreamProvider` when it validates the resource (`Valid=False` on the
+MCPExternalAuthConfig, `AuthServerConfigValidated=False` on the
+VirtualMCPServer), because as CEL rules they would exceed the VirtualMCPServer
+CRD's CEL cost budget. The operator writes only an explicit `false` into the
+generated run config, so existing deployments keep their configuration hash.
+For an optional upstream:
 
 - Startup makes one construction attempt per optional upstream, bounded to
   10 seconds each. If it fails, the vMCP logs a warning naming the upstream
@@ -1755,7 +1764,8 @@ What a partly completed chain means for the session is out of scope here; see
 the multi-upstream degradation work in #5162.
 
 **Implementation**: `pkg/authserver/optional_upstream.go`,
-`pkg/vmcp/server/status_reporting.go`.
+`pkg/vmcp/server/status_reporting.go`, CRD field and rules in
+`cmd/thv-operator/api/v1beta1/mcpexternalauthconfig_types.go`.
 
 ## Request Flow
 

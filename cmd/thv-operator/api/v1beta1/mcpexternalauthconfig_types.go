@@ -1126,6 +1126,7 @@ type JWTBearerIssuerPolicyConfig struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.tokenExchange) || !has(self.inboundGrants.tokenExchange.issuerPolicies) || self.inboundGrants.tokenExchange.issuerPolicies.all(policy, self.inboundGrants.tokenExchange.issuerPolicies.filter(other, other.issuerRef == policy.issuerRef).size() == 1)",message="tokenExchange issuerPolicies must not contain duplicate issuerRef values"
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.jwtBearer) || !has(self.inboundGrants.jwtBearer.issuerPolicies) || self.inboundGrants.jwtBearer.issuerPolicies.all(policy, has(self.trustedIssuers) && self.trustedIssuers.exists(issuer, has(issuer.name) && issuer.name == policy.issuerRef))",message="every jwtBearer issuerRef must reference a named trusted issuer"
 // +kubebuilder:validation:XValidation:rule="!has(self.inboundGrants) || !has(self.inboundGrants.jwtBearer) || !has(self.inboundGrants.jwtBearer.issuerPolicies) || self.inboundGrants.jwtBearer.issuerPolicies.all(policy, self.inboundGrants.jwtBearer.issuerPolicies.filter(other, other.issuerRef == policy.issuerRef).size() == 1)",message="jwtBearer issuerPolicies must not contain duplicate issuerRef values"
+// +kubebuilder:validation:XValidation:rule="!has(self.upstreamProviders) || size(self.upstreamProviders) == 0 || !has(self.upstreamProviders[0].required) || self.upstreamProviders[0].required",message="the first upstream provider leads every authorization chain and must not set required=false"
 //
 // The shared Go-level ValidateConfidentialClientTransport validator remains the
 // source of truth for confidential-client transport and loopback policy,
@@ -1819,6 +1820,23 @@ type UpstreamProviderConfig struct {
 	// Required when Type is "oauth2", must be nil when Type is "oidc".
 	// +optional
 	OAuth2Config *OAuth2UpstreamConfig `json:"oauth2Config,omitempty"`
+
+	// Required controls whether the embedded auth server must reach this
+	// upstream when it starts. When false, a failed OIDC discovery at startup
+	// does not stop the server: it starts without the upstream, retries
+	// discovery in the background, and answers authorization requests that
+	// need the upstream with temporarily_unavailable until discovery succeeds.
+	// Only supported for type "oidc" without dcrConfig, and never on the first
+	// upstream provider or the one named by primaryUpstreamProvider.
+	// +kubebuilder:default=true
+	// +optional
+	Required *bool `json:"required,omitempty"`
+}
+
+// IsRequired reports whether the upstream must be reachable at startup.
+// An unset Required means true.
+func (p *UpstreamProviderConfig) IsRequired() bool {
+	return p.Required == nil || *p.Required
 }
 
 // OIDCUpstreamConfig contains configuration for OIDC providers.
@@ -3123,6 +3141,9 @@ func (r *MCPExternalAuthConfig) validateEmbeddedAuthServer() error {
 	if err := r.validateUpstreamProviders(cfg.UpstreamProviders); err != nil {
 		return err
 	}
+	if err := cfg.ValidateUpstreamRequired(); err != nil {
+		return err
+	}
 	return validateTrustedIssuerCABundles(cfg.TrustedIssuers)
 }
 
@@ -3137,6 +3158,46 @@ func (r *MCPExternalAuthConfig) validateUpstreamProviders(providers []UpstreamPr
 		if err := r.validateUpstreamProvider(i, &provider); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ValidateUpstreamRequired checks UpstreamProviderConfig.Required. It is shared
+// by MCPExternalAuthConfig and the inline VirtualMCPServer AuthServerConfig. An
+// optional upstream must be an OIDC provider without DCR, must not be the first
+// upstream, which leads every authorization chain, and must not be the
+// primaryUpstreamProvider, whose token Cedar reads claims from.
+//
+// Only the first-upstream check is also a CEL rule (this mirrors it for stored
+// objects). The other checks are Go only: as CEL rules they push the
+// VirtualMCPServer CRD, which embeds this config, over the apiserver's
+// estimated CEL cost budget for the whole schema.
+func (c *EmbeddedAuthServerConfig) ValidateUpstreamRequired() error {
+	for i := range c.UpstreamProviders {
+		provider := &c.UpstreamProviders[i]
+		if err := validateUpstreamProviderRequired(i, provider); err != nil {
+			return err
+		}
+		if c.PrimaryUpstreamProvider != "" && provider.Name == c.PrimaryUpstreamProvider && !provider.IsRequired() {
+			return fmt.Errorf("primaryUpstreamProvider %q must name a required upstream provider",
+				c.PrimaryUpstreamProvider)
+		}
+	}
+	return nil
+}
+
+// validateUpstreamProviderRequired checks one provider for ValidateUpstreamRequired.
+func validateUpstreamProviderRequired(index int, provider *UpstreamProviderConfig) error {
+	if provider.IsRequired() {
+		return nil
+	}
+	prefix := fmt.Sprintf("upstreamProviders[%d]", index)
+	if index == 0 {
+		return fmt.Errorf("%s: the first upstream provider leads every authorization chain "+
+			"and must not set required=false", prefix)
+	}
+	if provider.Type != UpstreamProviderTypeOIDC || provider.OIDCConfig == nil || provider.OIDCConfig.DCRConfig != nil {
+		return fmt.Errorf("%s: required=false is only supported for type 'oidc' without dcrConfig", prefix)
 	}
 	return nil
 }

@@ -1538,6 +1538,9 @@ spec:
                               may be set
                             rule: '!(has(self.dcrConfig) && has(self.dcrConfig.discoveryUrl)
                               && has(self.dcrConfig.registrationEndpoint))'
+                        required:
+                          default: true
+                          type: boolean
                         type:
                           enum:
                           - oidc
@@ -1695,6 +1698,10 @@ spec:
                     || !has(self.inboundGrants.jwtBearer.issuerPolicies) || self.inboundGrants.jwtBearer.issuerPolicies.all(policy,
                     self.inboundGrants.jwtBearer.issuerPolicies.filter(other, other.issuerRef
                     == policy.issuerRef).size() == 1)'
+                - message: the first upstream provider leads every authorization chain
+                    and must not set required=false
+                  rule: '!has(self.upstreamProviders) || size(self.upstreamProviders)
+                    == 0 || !has(self.upstreamProviders[0].required) || self.upstreamProviders[0].required'
               headerInjection:
                 properties:
                   headerName:
@@ -4922,6 +4929,17 @@ spec:
                               may be set
                             rule: '!(has(self.dcrConfig) && has(self.dcrConfig.discoveryUrl)
                               && has(self.dcrConfig.registrationEndpoint))'
+                        required:
+                          default: true
+                          description: |-
+                            Required controls whether the embedded auth server must reach this
+                            upstream when it starts. When false, a failed OIDC discovery at startup
+                            does not stop the server: it starts without the upstream, retries
+                            discovery in the background, and answers authorization requests that
+                            need the upstream with temporarily_unavailable until discovery succeeds.
+                            Only supported for type "oidc" without dcrConfig, and never on the first
+                            upstream provider or the one named by primaryUpstreamProvider.
+                          type: boolean
                         type:
                           description: 'Type specifies the provider type: "oidc" or
                             "oauth2"'
@@ -5081,6 +5099,10 @@ spec:
                     || !has(self.inboundGrants.jwtBearer.issuerPolicies) || self.inboundGrants.jwtBearer.issuerPolicies.all(policy,
                     self.inboundGrants.jwtBearer.issuerPolicies.filter(other, other.issuerRef
                     == policy.issuerRef).size() == 1)'
+                - message: the first upstream provider leads every authorization chain
+                    and must not set required=false
+                  rule: '!has(self.upstreamProviders) || size(self.upstreamProviders)
+                    == 0 || !has(self.upstreamProviders[0].required) || self.upstreamProviders[0].required'
               headerInjection:
                 description: |-
                   HeaderInjection configures custom HTTP header injection

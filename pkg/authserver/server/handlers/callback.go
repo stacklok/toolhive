@@ -1390,10 +1390,10 @@ func (h *Handler) redirectToNextLeg(
 				"provider", next.provider, "error", err)
 			return false
 		}
-		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
-		// not invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
+		// not invalidate the credentials collected so far, also when the next upstream is
+		// an optional one that is still unavailable. Fail authorization without deleting.
+		h.provider.WriteAuthorizeError(ctx, w, ar, authorizationURLError(next.provider, err))
 		return true
 	}
 

@@ -3084,3 +3084,113 @@ func TestEmbeddedAuthServerConfig_ValidateTLSListener(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPExternalAuthConfig_validateEmbeddedAuthServer_RequiredUpstreams(t *testing.T) {
+	t.Parallel()
+
+	optional := false
+	required := true
+	oidcProvider := func(name string, req *bool) UpstreamProviderConfig {
+		return UpstreamProviderConfig{
+			Name:       name,
+			Type:       UpstreamProviderTypeOIDC,
+			OIDCConfig: &OIDCUpstreamConfig{IssuerURL: "https://" + name + ".example.com", ClientID: "client-id"},
+			Required:   req,
+		}
+	}
+	dcrProvider := UpstreamProviderConfig{
+		Name: "dcr",
+		Type: UpstreamProviderTypeOIDC,
+		OIDCConfig: &OIDCUpstreamConfig{
+			IssuerURL: "https://dcr.example.com",
+			DCRConfig: &DCRUpstreamConfig{},
+		},
+		Required: &optional,
+	}
+	oauth2Provider := UpstreamProviderConfig{
+		Name: "custom",
+		Type: UpstreamProviderTypeOAuth2,
+		OAuth2Config: &OAuth2UpstreamConfig{
+			AuthorizationEndpoint: "https://oauth.example.com/authorize",
+			TokenEndpoint:         "https://oauth.example.com/token",
+			ClientID:              "client-id",
+			UserInfo:              &UserInfoConfig{EndpointURL: "https://oauth.example.com/userinfo"},
+		},
+		Required: &optional,
+	}
+
+	tests := []struct {
+		name      string
+		providers []UpstreamProviderConfig
+		primary   string
+		errMsg    string
+	}{
+		{
+			name:      "unset and explicit true are accepted",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), oidcProvider("second", &required)},
+		},
+		{
+			name:      "optional later OIDC upstream is accepted",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), oidcProvider("second", &optional)},
+		},
+		{
+			name:      "optional first upstream is rejected",
+			providers: []UpstreamProviderConfig{oidcProvider("first", &optional), oidcProvider("second", nil)},
+			errMsg:    "upstreamProviders[0]: the first upstream provider leads every authorization chain",
+		},
+		{
+			name:      "optional OAuth2 upstream is rejected",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), oauth2Provider},
+			errMsg:    "upstreamProviders[1]: required=false is only supported for type 'oidc' without dcrConfig",
+		},
+		{
+			name:      "optional OIDC upstream with DCR is rejected",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), dcrProvider},
+			errMsg:    "upstreamProviders[1]: required=false is only supported for type 'oidc' without dcrConfig",
+		},
+		{
+			name:      "primary upstream must be required",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), oidcProvider("second", &optional)},
+			primary:   "second",
+			errMsg:    `primaryUpstreamProvider "second" must name a required upstream provider`,
+		},
+		{
+			name:      "required primary upstream is accepted",
+			providers: []UpstreamProviderConfig{oidcProvider("first", nil), oidcProvider("second", &optional)},
+			primary:   "first",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := &MCPExternalAuthConfig{
+				Spec: MCPExternalAuthConfigSpec{
+					Type: ExternalAuthTypeEmbeddedAuthServer,
+					EmbeddedAuthServer: &EmbeddedAuthServerConfig{
+						Issuer:                  "https://auth.example.com",
+						UpstreamProviders:       tt.providers,
+						PrimaryUpstreamProvider: tt.primary,
+					},
+				},
+			}
+			err := config.validateEmbeddedAuthServer()
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errMsg)
+		})
+	}
+}
+
+func TestUpstreamProviderConfig_IsRequired(t *testing.T) {
+	t.Parallel()
+
+	optional, required := false, true
+	assert.True(t, (&UpstreamProviderConfig{}).IsRequired())
+	assert.True(t, (&UpstreamProviderConfig{Required: &required}).IsRequired())
+	assert.False(t, (&UpstreamProviderConfig{Required: &optional}).IsRequired())
+}

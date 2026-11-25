@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8sptr "k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -4011,4 +4012,37 @@ func TestAuthServerConfigMapChecksumAnnotationValue(t *testing.T) {
 
 	// Changing this value rolls every embedded-auth pod on operator upgrade.
 	assert.Equal(t, "toolhive.stacklok.dev/authserver-ca-checksum", AuthServerConfigMapChecksumAnnotation)
+}
+
+func TestBuildUpstreamRunConfig_Required(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		required *bool
+		want     *bool
+	}{
+		{name: "unset stays unset", required: nil, want: nil},
+		{name: "defaulted true stays unset", required: k8sptr.To(true), want: nil},
+		{name: "explicit false is copied", required: k8sptr.To(false), want: k8sptr.To(false)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			provider := &mcpv1beta1.UpstreamProviderConfig{
+				Name:       "second",
+				Type:       mcpv1beta1.UpstreamProviderTypeOIDC,
+				OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{IssuerURL: "https://idp.example.com", ClientID: "client-id"},
+				Required:   tt.required,
+			}
+			got, err := buildUpstreamRunConfig(&upstreamSecretBinding{Provider: provider}, 1, "")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.Required)
+			if tt.want != nil {
+				assert.NotSame(t, tt.required, got.Required, "the RunConfig must not share the CRD's pointer")
+			}
+		})
+	}
 }

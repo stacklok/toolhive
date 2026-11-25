@@ -5533,3 +5533,70 @@ func TestVirtualMCPServer_RunAuthValidations_StatusWriteFailurePropagates(t *tes
 	require.Error(t, err, "a failed status write must surface so the caller requeues, not be swallowed")
 	assert.False(t, ok)
 }
+
+func TestVirtualMCPServerValidateAuthServerConfig_RequiredUpstreams(t *testing.T) {
+	t.Parallel()
+
+	oidcUpstream := func(name string, required *bool) mcpv1beta1.UpstreamProviderConfig {
+		return mcpv1beta1.UpstreamProviderConfig{
+			Name: name,
+			Type: mcpv1beta1.UpstreamProviderTypeOIDC,
+			OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+				IssuerURL: "https://" + name + ".example.com",
+				ClientID:  "test-client",
+			},
+			Required: required,
+		}
+	}
+	optional := false
+
+	tests := []struct {
+		name      string
+		upstreams []mcpv1beta1.UpstreamProviderConfig
+		errMsg    string
+	}{
+		{
+			name:      "optional later upstream is valid",
+			upstreams: []mcpv1beta1.UpstreamProviderConfig{oidcUpstream("first", nil), oidcUpstream("second", &optional)},
+		},
+		{
+			name:      "optional first upstream is invalid",
+			upstreams: []mcpv1beta1.UpstreamProviderConfig{oidcUpstream("first", &optional), oidcUpstream("second", nil)},
+			errMsg:    "the first upstream provider leads every authorization chain",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			vmcp := v1beta1test.NewVirtualMCPServer(testVmcpName, "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPAuthServerConfig(&mcpv1beta1.EmbeddedAuthServerConfig{
+					Issuer:            "https://authserver.example.com",
+					UpstreamProviders: tt.upstreams,
+				}),
+				v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) {
+					v.Generation = 1
+				}),
+			)
+
+			r := &VirtualMCPServerReconciler{}
+			statusManager := virtualmcpserverstatus.NewStatusManager(vmcp)
+			err := r.validateAuthServerConfig(vmcp, statusManager)
+			statusManager.UpdateStatus(t.Context(), &vmcp.Status)
+
+			cond := findCondition(vmcp.Status.Conditions, mcpv1beta1.ConditionTypeAuthServerConfigValidated)
+			require.NotNil(t, cond, "AuthServerConfigValidated condition must be set")
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				assert.Equal(t, metav1.ConditionTrue, cond.Status)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, mcpv1beta1.ConditionReasonAuthServerConfigInvalid, cond.Reason)
+			assert.Contains(t, cond.Message, tt.errMsg)
+		})
+	}
+}

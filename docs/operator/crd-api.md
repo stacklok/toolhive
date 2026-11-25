@@ -4969,6 +4969,7 @@ _Appears in:_
 | `type` _[api.v1beta1.UpstreamProviderType](#apiv1beta1upstreamprovidertype)_ | Type specifies the provider type: "oidc" or "oauth2" |  | Enum: [oidc oauth2] <br />Required: \{\} <br /> |
 | `oidcConfig` _[api.v1beta1.OIDCUpstreamConfig](#apiv1beta1oidcupstreamconfig)_ | OIDCConfig contains OIDC-specific configuration.<br />Required when Type is "oidc", must be nil when Type is "oauth2". |  | Optional: \{\} <br /> |
 | `oauth2Config` _[api.v1beta1.OAuth2UpstreamConfig](#apiv1beta1oauth2upstreamconfig)_ | OAuth2Config contains OAuth 2.0-specific configuration.<br />Required when Type is "oauth2", must be nil when Type is "oidc". |  | Optional: \{\} <br /> |
+| `required` _boolean_ | Required controls whether the embedded auth server must reach this<br />upstream when it starts. When false, a failed OIDC discovery at startup<br />does not stop the server: it starts without the upstream, retries<br />discovery in the background, and answers authorization requests that<br />need the upstream with temporarily_unavailable until discovery succeeds.<br />Only supported for type "oidc" without dcrConfig, and never on the first<br />upstream provider or the one named by primaryUpstreamProvider. | true | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.UpstreamProviderType

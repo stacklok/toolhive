@@ -154,6 +154,37 @@ func TestOBOAuthenticate_UpstreamProviderSuccess(t *testing.T) {
 	assert.Equal(t, "upstream-token", stub.lastUserToken, "the named provider token is the subject")
 }
 
+func TestOBOAuthenticate_SubjectTokenRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range subjectTokenRouteCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, reader := tt.setup(t)
+			s := NewOBOStrategy(oboMapEnv{}, WithUserCredentialReader(reader))
+			stub := &oboStubExchanger{token: "backend-token"}
+			s.buildExchanger = func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+				return stub, nil
+			}
+
+			backendStrategy := validOBOStrategy()
+			backendStrategy.OBO.SubjectTokenProviderName = tt.provider()
+			req, err := oboServeAuthenticate(ctx, t, s, backendStrategy)
+			tt.checkError(t, err)
+			if tt.wantErr != nil {
+				assert.Zero(t, stub.calls, "subject lookup failures must not reach the exchanger")
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
+
+			assert.Equal(t, 1, stub.calls)
+			assert.Equal(t, tt.wantToken, stub.lastUserToken)
+			assert.Equal(t, "Bearer backend-token", req.Header.Get("Authorization"))
+		})
+	}
+}
+
 // TestOBOAuthenticate_SubjectErrors covers the missing-identity / missing-token
 // failure modes: each returns an error and injects nothing.
 func TestOBOAuthenticate_SubjectErrors(t *testing.T) {

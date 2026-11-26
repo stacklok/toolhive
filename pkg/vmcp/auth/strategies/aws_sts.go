@@ -56,13 +56,16 @@ type awsStsContext struct {
 type AwsStsStrategy struct {
 	mu     sync.RWMutex
 	cached map[string]*awsStsContext
+	creds  upstreamCredentials
 }
 
 // NewAwsStsStrategy creates a new AwsStsStrategy instance.
-func NewAwsStsStrategy() *AwsStsStrategy {
-	return &AwsStsStrategy{
+func NewAwsStsStrategy(opts ...Option) *AwsStsStrategy {
+	s := &AwsStsStrategy{
 		cached: make(map[string]*awsStsContext),
 	}
+	s.creds.apply(opts...)
+	return s
 }
 
 // Name returns the strategy identifier.
@@ -106,12 +109,12 @@ func (s *AwsStsStrategy) Authenticate(
 		return err
 	}
 
-	return authenticateWithCached(ctx, req, cfg, stsCtx)
+	return s.authenticateWithCached(ctx, req, cfg, stsCtx)
 }
 
 // authenticateWithCached performs the STS token exchange and SigV4 signing
 // for an outgoing request using pre-built components from awsStsContext.
-func authenticateWithCached(
+func (s *AwsStsStrategy) authenticateWithCached(
 	ctx context.Context,
 	req *http.Request,
 	cfg *awssts.Config,
@@ -131,21 +134,12 @@ func authenticateWithCached(
 		return err
 	}
 
-	var bearerToken string
-	if cfg.SubjectProviderName != "" {
-		bearerToken = identity.UpstreamTokens[cfg.SubjectProviderName] // nil map safe in Go
-		if bearerToken == "" {
-			return fmt.Errorf("provider %q: %w", cfg.SubjectProviderName, authtypes.ErrUpstreamTokenNotFound)
-		}
-	} else {
-		// Fall back to the original incoming token captured in the identity.
-		// req is the outgoing backend request being constructed and is not
-		// guaranteed to carry the caller's Authorization header.
-		if identity.Token == "" {
-			return fmt.Errorf("identity has no token")
-		}
-		slog.Debug("aws_sts: SubjectProviderName empty, falling back to identity.Token")
-		bearerToken = identity.Token
+	bearerToken, err := s.creds.subjectToken(ctx, identity, cfg.SubjectProviderName)
+	if err != nil {
+		return err
+	}
+	if cfg.SubjectProviderName == "" {
+		slog.DebugContext(ctx, "aws_sts: SubjectProviderName empty, falling back to identity.Token")
 	}
 
 	sessionName, err := resolveSessionName(cfg, identity.Claims)

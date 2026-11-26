@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -412,6 +413,43 @@ func TestTokenExchangeStrategy_Authenticate(t *testing.T) {
 			if tt.checkAuthHeader != nil {
 				tt.checkAuthHeader(t, req)
 			}
+		})
+	}
+}
+
+func TestTokenExchangeStrategy_SubjectTokenRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range subjectTokenRouteCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, reader := tt.setup(t)
+			s := NewTokenExchangeStrategy(createMockEnvReader(t), WithUserCredentialReader(reader))
+			var exchanges atomic.Int32
+			server := createSuccessfulTokenServer(t, "backend-token", func(t *testing.T, r *http.Request) {
+				t.Helper()
+				exchanges.Add(1)
+				assert.Equal(t, tt.wantToken, r.Form.Get("subject_token"))
+				// The wire type does not change which credential is selected.
+				assert.Equal(t, "urn:ietf:params:oauth:token-type:id_token", r.Form.Get("subject_token_type"))
+			})
+			t.Cleanup(server.Close)
+			cfg := createTokenExchangeStrategy(server.URL, func(cfg *authtypes.TokenExchangeConfig) {
+				cfg.SubjectProviderName = tt.provider()
+				cfg.SubjectTokenType = "id_token"
+			})
+			req := httptest.NewRequest(http.MethodGet, "http://backend.example.com/mcp", nil)
+
+			err := s.Authenticate(ctx, req, cfg)
+			tt.checkError(t, err)
+			if tt.wantErr != nil {
+				assert.Zero(t, exchanges.Load())
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
+			assert.EqualValues(t, 1, exchanges.Load())
+			assert.Equal(t, "Bearer backend-token", req.Header.Get("Authorization"))
 		})
 	}
 }

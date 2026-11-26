@@ -39,12 +39,15 @@ func RegisterOBOStrategy(f func(env.Reader) Strategy) {
 //
 // Called by factory.NewOutgoingAuthRegistry when building the registry; the
 // returned strategy is registered once and reused for all requests.
-func NewOBOStrategy(envReader env.Reader) Strategy {
+func NewOBOStrategy(envReader env.Reader, opts ...strategies.Option) Strategy {
 	oboMu.RLock()
 	f := oboStrategyOverride
 	oboMu.RUnlock()
 	if f != nil {
+		// Ignore options to keep the legacy factory signature. Legacy strategies
+		// looking up a named provider still fail closed with a generic not-found
+		// error: delegated tokens carry no tsid, so UpstreamTokens is nil.
 		return f(envReader)
 	}
-	return strategies.NewOBOStrategy(envReader)
+	return strategies.NewOBOStrategy(envReader, opts...)
 }

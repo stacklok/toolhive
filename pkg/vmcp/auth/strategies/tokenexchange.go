@@ -45,7 +45,8 @@ const (
 //   - client_secret_env: Name of environment variable containing the client secret (mutually exclusive with client_secret)
 //   - audience: Target audience for the exchanged token
 //   - scopes: Array of scope strings to request
-//   - subject_token_type: Type of the subject token (default: "access_token")
+//   - subject_token_type: Type sent to the exchange endpoint (default: "access_token")
+//   - subject_provider_name: Use this upstream provider's access token instead of the incoming token
 //
 // This strategy is appropriate when:
 //   - The backend uses a different identity provider than the vMCP server
@@ -58,14 +59,17 @@ type TokenExchangeStrategy struct {
 	exchangeConfigs map[string]*tokenexchange.ExchangeConfig
 	mu              sync.RWMutex
 	envReader       env.Reader
+	creds           upstreamCredentials
 }
 
 // NewTokenExchangeStrategy creates a new TokenExchangeStrategy instance.
-func NewTokenExchangeStrategy(envReader env.Reader) *TokenExchangeStrategy {
-	return &TokenExchangeStrategy{
+func NewTokenExchangeStrategy(envReader env.Reader, opts ...Option) *TokenExchangeStrategy {
+	s := &TokenExchangeStrategy{
 		exchangeConfigs: make(map[string]*tokenexchange.ExchangeConfig),
 		envReader:       envReader,
 	}
+	s.creds.apply(opts...)
+	return s
 }
 
 // Name returns the strategy identifier.
@@ -119,17 +123,9 @@ func (s *TokenExchangeStrategy) Authenticate(
 		return fmt.Errorf("no identity found in context")
 	}
 
-	var subjectToken string
-	if config.SubjectProviderName != "" {
-		subjectToken = identity.UpstreamTokens[config.SubjectProviderName] // nil map safe in Go
-		if subjectToken == "" {
-			return fmt.Errorf("provider %q: %w", config.SubjectProviderName, authtypes.ErrUpstreamTokenNotFound)
-		}
-	} else {
-		if identity.Token == "" {
-			return fmt.Errorf("identity has no token")
-		}
-		subjectToken = identity.Token
+	subjectToken, err := s.creds.subjectToken(ctx, identity, config.SubjectProviderName)
+	if err != nil {
+		return err
 	}
 
 	// Get user-specific exchange config. This creates a fresh config instance

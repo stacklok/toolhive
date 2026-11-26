@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/env"
+	incomingauth "github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
@@ -50,6 +52,48 @@ func TestNewOBOStrategy_DefaultIsBuiltIn(t *testing.T) {
 	got := NewOBOStrategy(&env.OSReader{})
 	assert.IsType(t, &strategies.OBOStrategy{}, got)
 	assert.Equal(t, authtypes.StrategyTypeOBO, got.Name())
+}
+
+type oboNeedsAuthorizationReader struct{}
+
+func (oboNeedsAuthorizationReader) GetValidTokensForUser(context.Context, string, string) (*upstreamtoken.UpstreamCredential, error) {
+	return nil, upstreamtoken.ErrNeedsAuthorization
+}
+
+//nolint:paralleltest // Mutates package-level oboStrategyOverride; must not race other tests.
+func TestNewOBOStrategy_CredentialReader(t *testing.T) {
+	withNoOBOOverride(t)
+
+	reader := &env.OSReader{}
+	opt := strategies.WithUserCredentialReader(oboNeedsAuthorizationReader{})
+	ctx := incomingauth.WithIdentity(t.Context(), &incomingauth.Identity{
+		PrincipalInfo:  incomingauth.PrincipalInfo{PlatformUserID: "canonical-user"},
+		AdmissionRoute: incomingauth.AdmissionRouteDelegated,
+	})
+	cfg := &authtypes.BackendAuthStrategy{
+		Type: authtypes.StrategyTypeOBO,
+		OBO: &authtypes.OBOConfig{
+			TokenURL:                 "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token",
+			ClientID:                 "client-id",
+			ClientSecret:             "client-secret",
+			Scopes:                   []string{"api://backend/.default"},
+			SubjectTokenProviderName: "entra",
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://backend.local/", nil)
+	require.NoError(t, err)
+
+	builtIn := NewOBOStrategy(reader, opt)
+	var authErr *authtypes.DelegatedAuthRequiredError
+	require.ErrorAs(t, builtIn.Authenticate(ctx, req, cfg), &authErr)
+	assert.Equal(t, "entra", authErr.Provider)
+
+	override := strategies.NewOBOStrategy(reader)
+	RegisterOBOStrategy(func(_ env.Reader) Strategy { return override })
+	got := NewOBOStrategy(reader, opt)
+	require.Same(t, override, got)
+	require.ErrorIs(t, got.Authenticate(ctx, req, cfg), authtypes.ErrDelegatedCredentialUnavailable)
+	assert.Empty(t, req.Header.Get("Authorization"))
 }
 
 //nolint:paralleltest // Mutates package-level oboStrategyOverride; must not race other tests.

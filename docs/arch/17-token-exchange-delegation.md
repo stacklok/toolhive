@@ -3503,6 +3503,12 @@ reader is missing or the read fails, the strategy fails closed; it never falls
 back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
 unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
 
+The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
+credential reader at construction. With a named subject provider, these
+strategies read its access token through the reader on the delegated route and
+fail closed if it is unavailable. Other routes still read `Identity.UpstreamTokens`.
+With no subject provider, all routes still use the incoming token.
+
 A failure while listing tools omits the backend from discovery. On a Modern
 backend, a failure on an optional list (resources, resource templates, prompts)
 after `tools/list` succeeded leaves the tools available, and only that list is

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -117,6 +118,31 @@ func (c *upstreamCredentials) subjectToken(ctx context.Context, identity *auth.I
 		return "", errors.New("identity has no token")
 	}
 	return identity.Token, nil
+}
+
+func (c *upstreamCredentials) idToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
+	if identity == nil {
+		return "", errors.New("no identity for upstream token lookup")
+	}
+
+	if identity.AdmissionRoute == auth.AdmissionRouteDelegated {
+		cred, err := c.readDelegatedCredential(ctx, identity, provider)
+		if err != nil {
+			return "", err
+		}
+		if !isUsableDelegatedIDToken(cred.IDToken, time.Now()) {
+			return "", authtypes.NewDelegatedAuthRequiredError(provider, upstreamtoken.ErrNeedsAuthorization)
+		}
+		return cred.IDToken, nil
+	}
+
+	// Preserve identity-map behavior on all other routes, including SEP's
+	// unspecified route. The IdP checks expiration there.
+	token := identity.UpstreamIDTokens[provider]
+	if token == "" {
+		return "", fmt.Errorf("provider %q: %w", provider, authtypes.ErrUpstreamTokenNotFound)
+	}
+	return token, nil
 }
 
 func (c *upstreamCredentials) readDelegatedCredential(

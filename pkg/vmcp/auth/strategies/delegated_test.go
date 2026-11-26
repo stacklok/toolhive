@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
@@ -27,6 +28,10 @@ func TestUpstreamCredentialsNilIdentity(t *testing.T) {
 
 	creds := upstreamCredentials{reader: unexpectedCredentialReader(t)}
 	token, err := creds.accessToken(t.Context(), nil, "github")
+	require.Empty(t, token)
+	require.ErrorContains(t, err, "no identity")
+
+	token, err = creds.idToken(t.Context(), nil, "github")
 	require.Empty(t, token)
 	require.ErrorContains(t, err, "no identity")
 }
@@ -59,9 +64,10 @@ func TestUpstreamCredentialsDelegatedGuards(t *testing.T) {
 				creds.reader = unexpectedCredentialReader(t)
 			}
 			identity := &auth.Identity{
-				PrincipalInfo:  auth.PrincipalInfo{Subject: "not-the-platform-user", PlatformUserID: tt.userID},
-				AdmissionRoute: auth.AdmissionRouteDelegated,
-				UpstreamTokens: map[string]string{tt.provider: "must-not-use"},
+				PrincipalInfo:    auth.PrincipalInfo{Subject: "not-the-platform-user", PlatformUserID: tt.userID},
+				AdmissionRoute:   auth.AdmissionRouteDelegated,
+				UpstreamTokens:   map[string]string{tt.provider: "must-not-use"},
+				UpstreamIDTokens: map[string]string{tt.provider: "must-not-use"},
 			}
 
 			token, err := creds.accessToken(t.Context(), identity, tt.provider)
@@ -69,10 +75,10 @@ func TestUpstreamCredentialsDelegatedGuards(t *testing.T) {
 			require.Same(t, authtypes.ErrDelegatedCredentialUnavailable, err)
 			require.Contains(t, logs.String(), `"level":"`+tt.wantLevel+`"`)
 			require.Contains(t, logs.String(), tt.wantLog)
+			token, err = creds.idToken(t.Context(), identity, tt.provider)
+			require.Empty(t, token)
+			require.Same(t, authtypes.ErrDelegatedCredentialUnavailable, err)
 			if tt.noReader {
-				token, err = creds.accessToken(t.Context(), identity, tt.provider)
-				require.Empty(t, token)
-				require.Same(t, authtypes.ErrDelegatedCredentialUnavailable, err)
 				require.Equal(t, 1, strings.Count(logs.String(), `"level":"WARN"`))
 				require.Contains(t, logs.String(), `"level":"DEBUG"`)
 			}
@@ -199,6 +205,15 @@ func TestUpstreamCredentialsDelegatedReaderResult(t *testing.T) {
 					require.NotContains(t, logs.String(), `"error"`)
 				}
 			}
+
+			// Both token lookups share reader errors, but an empty access token
+			// is specific to accessToken and is not a reader error.
+			if tt.cred == nil {
+				idToken, idErr := creds.idToken(ctx, identity, provider)
+				require.Equal(t, 2, calls)
+				require.Empty(t, idToken)
+				require.Equal(t, err, idErr)
+			}
 		})
 	}
 }
@@ -218,18 +233,104 @@ func TestUpstreamCredentialsNonDelegated(t *testing.T) {
 			t.Parallel()
 
 			identity := &auth.Identity{
-				PrincipalInfo:  auth.PrincipalInfo{PlatformUserID: "platform-user"},
-				AdmissionRoute: tt.route,
-				UpstreamTokens: map[string]string{"github": "identity-token"},
+				PrincipalInfo:    auth.PrincipalInfo{PlatformUserID: "platform-user"},
+				AdmissionRoute:   tt.route,
+				UpstreamTokens:   map[string]string{"github": "identity-token", "other": "access-only"},
+				UpstreamIDTokens: map[string]string{"github": "opaque-id-token"},
 			}
 			creds := upstreamCredentials{reader: unexpectedCredentialReader(t)}
 			token, err := creds.accessToken(t.Context(), identity, "github")
 			require.NoError(t, err)
 			require.Equal(t, "identity-token", token)
 
-			token, err = creds.accessToken(t.Context(), identity, "other")
+			token, err = creds.accessToken(t.Context(), identity, "missing")
 			require.ErrorIs(t, err, authtypes.ErrUpstreamTokenNotFound)
 			require.Empty(t, token)
+
+			// Non-delegated routes leave even opaque ID tokens to the IdP.
+			token, err = creds.idToken(t.Context(), identity, "github")
+			require.NoError(t, err)
+			require.Equal(t, "opaque-id-token", token)
+
+			token, err = creds.idToken(t.Context(), identity, "other")
+			require.ErrorIs(t, err, authtypes.ErrUpstreamTokenNotFound)
+			require.Empty(t, token)
+		})
+	}
+}
+
+func TestUpstreamCredentialsDelegatedIDToken(t *testing.T) {
+	t.Parallel()
+
+	const provider, userID = "github", "platform-user"
+	for _, tt := range []struct {
+		name   string
+		claims jwt.MapClaims
+		raw    string
+		usable bool
+	}{
+		{name: "valid", claims: jwt.MapClaims{"exp": time.Now().Add(time.Hour).Unix()}, usable: true},
+		{name: "empty"},
+		{name: "malformed", raw: "not-a-jwt"},
+		{name: "missing expiration", claims: jwt.MapClaims{}},
+		{name: "non-numeric expiration", claims: jwt.MapClaims{"exp": "invalid"}},
+		{name: "expired", claims: jwt.MapClaims{"exp": time.Now().Add(-time.Second).Unix()}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			stored := tt.raw
+			if tt.claims != nil {
+				stored = signXAATestIDToken(t, tt.claims)
+			}
+			identity := &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: "different-subject", PlatformUserID: userID},
+				AdmissionRoute: auth.AdmissionRouteDelegated,
+			}
+			// Only IDToken matters; no access token is needed here.
+			var creds upstreamCredentials
+			creds.apply(WithUserCredentialReader(delegatedReaderFunc(func(
+				ctx context.Context, user, gotProvider string,
+			) (*upstreamtoken.UpstreamCredential, error) {
+				require.Equal(t, t.Context(), ctx)
+				require.Equal(t, userID, user)
+				require.Equal(t, provider, gotProvider)
+				return &upstreamtoken.UpstreamCredential{IDToken: stored}, nil
+			})))
+
+			token, err := creds.idToken(t.Context(), identity, provider)
+			if tt.usable {
+				require.NoError(t, err)
+				require.Equal(t, stored, token)
+				return
+			}
+			require.Empty(t, token)
+			var authRequired *authtypes.DelegatedAuthRequiredError
+			require.ErrorAs(t, err, &authRequired)
+			require.Equal(t, provider, authRequired.Provider)
+			require.Same(t, upstreamtoken.ErrNeedsAuthorization, authRequired.Unwrap())
+		})
+	}
+}
+
+func TestIsUsableDelegatedIDToken_ExpiryBoundary(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_800_000_000, 0)
+	for _, tt := range []struct {
+		name   string
+		offset time.Duration
+		usable bool
+	}{
+		{name: "just expired", offset: -time.Second},
+		{name: "expires at now"},
+		{name: "expires within refresh skew", offset: time.Second, usable: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			idToken := signXAATestIDToken(t, jwt.MapClaims{"exp": now.Add(tt.offset).Unix()})
+			require.Equal(t, tt.usable, isUsableDelegatedIDToken(idToken, now))
 		})
 	}
 }

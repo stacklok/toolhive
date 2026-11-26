@@ -5,12 +5,16 @@ package factory
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/env"
+	incomingauth "github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
@@ -195,4 +199,121 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 				"strategy type %s should have name %s", tc.strategyType, tc.expectedName)
 		}
 	})
+}
+
+func TestNewOutgoingAuthRegistry_DelegatedCredentialReader(t *testing.T) {
+	t.Parallel()
+
+	const (
+		userID   = "canonical-user"
+		provider = "upstream-provider"
+		tokenURL = "https://idp.example.com/token"
+	)
+	configs := []authtypes.BackendAuthStrategy{
+		{
+			Type:           authtypes.StrategyTypeUpstreamInject,
+			UpstreamInject: &authtypes.UpstreamInjectConfig{ProviderName: provider},
+		},
+		{
+			Type: authtypes.StrategyTypeTokenExchange,
+			TokenExchange: &authtypes.TokenExchangeConfig{
+				TokenURL: tokenURL, SubjectProviderName: provider,
+			},
+		},
+		{
+			Type: authtypes.StrategyTypeAwsSts,
+			AwsSts: &authtypes.AwsStsConfig{
+				Region: "us-east-1", FallbackRoleArn: "arn:aws:iam::123456789012:role/delegated", SubjectProviderName: provider,
+			},
+		},
+		{
+			Type: authtypes.StrategyTypeOBO,
+			OBO: &authtypes.OBOConfig{
+				TokenURL:                 "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token",
+				ClientID:                 "test-client",
+				ClientSecret:             "test-secret",
+				Scopes:                   []string{"api://backend/.default"},
+				SubjectTokenProviderName: provider,
+			},
+		},
+		{
+			Type: authtypes.StrategyTypeXAA,
+			XAA: &authtypes.XAAConfig{
+				IDPTokenURL: tokenURL, TargetTokenURL: "https://target.example.com/token",
+				TargetAudience: "https://target.example.com", SubjectProviderName: provider,
+			},
+		},
+	}
+	cases := []struct {
+		name       string
+		options    []OutgoingAuthRegistryOption
+		withReader bool
+	}{
+		{name: "zero options"},
+		{name: "nil reader", options: []OutgoingAuthRegistryOption{WithUserCredentialReader(nil)}},
+		{name: "configured reader", withReader: true},
+		{
+			name:       "nil options do not clear configured reader",
+			options:    []OutgoingAuthRegistryOption{nil, WithUserCredentialReader(nil)},
+			withReader: true,
+		},
+	}
+
+	for _, cfg := range configs {
+		t.Run(cfg.Type, func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+
+					ctx := incomingauth.WithIdentity(t.Context(), &incomingauth.Identity{
+						PrincipalInfo: incomingauth.PrincipalInfo{
+							PlatformUserID: userID,
+							Subject:        "caller-subject",
+							Claims:         map[string]any{"sub": "caller-subject"},
+						},
+						AdmissionRoute:   incomingauth.AdmissionRouteDelegated,
+						UpstreamTokens:   map[string]string{provider: "fallback-access-token"},
+						UpstreamIDTokens: map[string]string{provider: "fallback-id-token"},
+					})
+					var reader credentialReaderSpy
+					options := tc.options
+					if tc.withReader {
+						options = append([]OutgoingAuthRegistryOption{WithUserCredentialReader(&reader)}, options...)
+					}
+					registry, err := NewOutgoingAuthRegistry(ctx, &env.OSReader{}, options...)
+					require.NoError(t, err)
+					strategy, err := registry.GetStrategy(cfg.Type)
+					require.NoError(t, err)
+
+					req := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://backend.example.com/mcp", nil)
+					err = strategy.Authenticate(ctx, req, &cfg)
+					assert.Empty(t, req.Header.Get("Authorization"))
+					if !tc.withReader {
+						require.ErrorIs(t, err, authtypes.ErrDelegatedCredentialUnavailable)
+						return
+					}
+					assert.Equal(t, 1, reader.calls)
+					assert.Equal(t, userID, reader.userID)
+					assert.Equal(t, provider, reader.provider)
+					var authErr *authtypes.DelegatedAuthRequiredError
+					require.ErrorAs(t, err, &authErr)
+					assert.Equal(t, provider, authErr.Provider)
+				})
+			}
+		})
+	}
+}
+
+type credentialReaderSpy struct {
+	calls    int
+	userID   string
+	provider string
+}
+
+func (s *credentialReaderSpy) GetValidTokensForUser(_ context.Context, userID, provider string) (*upstreamtoken.UpstreamCredential, error) {
+	s.calls++
+	s.userID = userID
+	s.provider = provider
+	return nil, upstreamtoken.ErrNeedsAuthorization
 }

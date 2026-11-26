@@ -8,10 +8,29 @@ import (
 	"context"
 
 	"github.com/stacklok/toolhive-core/env"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
+
+// OutgoingAuthRegistryOption configures NewOutgoingAuthRegistry.
+type OutgoingAuthRegistryOption func(*outgoingAuthRegistryOptions)
+
+type outgoingAuthRegistryOptions struct {
+	userCredentialReader upstreamtoken.UserCredentialReader
+}
+
+// WithUserCredentialReader supplies the built-in strategies with a reader for
+// provider-backed delegated calls. A nil reader is a no-op; without a reader,
+// those calls fail closed. Deprecated OBO overrides do not receive this option.
+func WithUserCredentialReader(reader upstreamtoken.UserCredentialReader) OutgoingAuthRegistryOption {
+	return func(o *outgoingAuthRegistryOptions) {
+		if reader != nil {
+			o.userCredentialReader = reader
+		}
+	}
+}
 
 // NewOutgoingAuthRegistry creates an OutgoingAuthRegistry with all available strategies.
 //
@@ -32,6 +51,7 @@ import (
 // Parameters:
 //   - ctx: Context for any initialization that requires it
 //   - envReader: Environment variable reader for dependency injection
+//   - opts: Optional configuration for outgoing strategies
 //
 // Returns:
 //   - auth.OutgoingAuthRegistry: Registry with all strategies registered
@@ -39,7 +59,19 @@ import (
 func NewOutgoingAuthRegistry(
 	_ context.Context,
 	envReader env.Reader,
+	opts ...OutgoingAuthRegistryOption,
 ) (auth.OutgoingAuthRegistry, error) {
+	var options outgoingAuthRegistryOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	var strategyOpts []strategies.Option
+	if reader := options.userCredentialReader; reader != nil {
+		strategyOpts = []strategies.Option{strategies.WithUserCredentialReader(reader)}
+	}
+
 	registry := auth.NewDefaultOutgoingAuthRegistry()
 
 	// Register all strategies upfront.
@@ -57,31 +89,31 @@ func NewOutgoingAuthRegistry(
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeTokenExchange,
-		strategies.NewTokenExchangeStrategy(envReader),
+		strategies.NewTokenExchangeStrategy(envReader, strategyOpts...),
 	); err != nil {
 		return nil, err
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeUpstreamInject,
-		strategies.NewUpstreamInjectStrategy(),
+		strategies.NewUpstreamInjectStrategy(strategyOpts...),
 	); err != nil {
 		return nil, err
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeAwsSts,
-		strategies.NewAwsStsStrategy(),
+		strategies.NewAwsStsStrategy(strategyOpts...),
 	); err != nil {
 		return nil, err
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeOBO,
-		auth.NewOBOStrategy(envReader),
+		auth.NewOBOStrategy(envReader, strategyOpts...),
 	); err != nil {
 		return nil, err
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeXAA,
-		strategies.NewXAAStrategy(envReader),
+		strategies.NewXAAStrategy(envReader, strategyOpts...),
 	); err != nil {
 		return nil, err
 	}

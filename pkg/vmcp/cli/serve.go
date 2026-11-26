@@ -28,6 +28,7 @@ import (
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/container"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
@@ -166,6 +167,8 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	// Construct the embedded authorization server if configured, and start its
 	// TLS listener when the auth server config enables one.
 	var embeddedAuthServer *authserverrunner.EmbeddedAuthServer
+	var upstreamReader upstreamtoken.TokenReader
+	var userCredReader upstreamtoken.UserCredentialReader
 	if authServerRC != nil {
 		if err := validateAuthServerListenerPorts(cfg.Port, vmcpCfg.Telemetry, authServerRC); err != nil {
 			return err
@@ -184,11 +187,14 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		if err := embeddedAuthServer.Start(); err != nil {
 			return fmt.Errorf("failed to start auth server TLS listener: %w", err)
 		}
+		upstreamReader, userCredReader = buildUpstreamTokenReaders(
+			embeddedAuthServer.IDPTokenStorage(), embeddedAuthServer.UpstreamTokenRefresher(),
+		)
 		slog.Info("embedded authorization server initialized")
 	}
 
 	// Discover backends and create client.
-	backends, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg)
+	backends, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg, userCredReader)
 	if err != nil {
 		return err
 	}
@@ -377,14 +383,10 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		}
 	}
 
-	// Extract dependencies from the embedded auth server.
-	var upstreamReader upstreamtoken.TokenReader
+	// Extract remaining dependencies from the embedded auth server.
 	var keyProvider keys.PublicKeyProvider
 	var embeddedAuthServerIssuer string
 	if embeddedAuthServer != nil {
-		stor := embeddedAuthServer.IDPTokenStorage()
-		refresher := embeddedAuthServer.UpstreamTokenRefresher()
-		upstreamReader = upstreamtoken.NewInProcessService(stor, refresher)
 		keyProvider = embeddedAuthServer.KeyProvider()
 		embeddedAuthServerIssuer = authServerRC.Issuer
 	}
@@ -757,16 +759,34 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 	return &rc, nil
 }
 
+// buildUpstreamTokenReaders preserves the session reader even without storage,
+// but only exposes the delegated reader when storage is user-keyed.
+func buildUpstreamTokenReaders(
+	stor storage.UpstreamTokenStorage,
+	refresher storage.UpstreamTokenRefresher,
+) (upstreamtoken.TokenReader, upstreamtoken.UserCredentialReader) {
+	svc := upstreamtoken.NewInProcessService(stor, refresher)
+	if svc.UserKeyed() {
+		return svc, svc
+	}
+	// The embedded runner still uses session-keyed storage (#6831).
+	slog.Info("delegated calls will fail closed because upstream token storage is not user-keyed")
+	return svc, nil
+}
+
 // discoverBackends initializes managers, discovers backends, and creates the
 // backend client. Returns an empty backends list (with no error) when
 // discovery succeeds but finds no backends (static or dynamic mode).
 func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
+	userCredReader upstreamtoken.UserCredentialReader,
 ) ([]vmcp.Backend, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader)
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
+		ctx, envReader, authfactory.WithUserCredentialReader(userCredReader),
+	)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}

@@ -4,9 +4,14 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,13 +20,18 @@ import (
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
+	incomingauth "github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/identity"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/groups"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	aggregatormocks "github.com/stacklok/toolhive/pkg/vmcp/aggregator/mocks"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	clientmocks "github.com/stacklok/toolhive/pkg/vmcp/client/mocks"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	vmcpmocks "github.com/stacklok/toolhive/pkg/vmcp/mocks"
@@ -395,12 +405,127 @@ backends:
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 
-	backends, client, registry, err := discoverBackends(t.Context(), cfg)
+	backends, client, registry, err := discoverBackends(t.Context(), cfg, nil)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 	assert.NotNil(t, registry)
 	// Static mode: one backend discovered.
 	assert.Len(t, backends, 1)
+}
+
+func TestBuildUpstreamTokenReaders_DelegatedBackendAuth(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		hasStorage    bool
+		wantDelegated bool
+	}{
+		{name: "session-keyed storage", hasStorage: true},
+		{name: "nil storage"},
+		{name: "user-keyed storage", hasStorage: true, wantDelegated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const (
+				provider = "github"
+				userID   = "canonical-user"
+				session  = "login-session"
+				access   = "stored-access-token"
+			)
+			ctx := t.Context()
+			var stor storage.UpstreamTokenStorage
+			if tt.hasStorage {
+				base := storage.NewMemoryStorage()
+				t.Cleanup(func() { assert.NoError(t, base.Close()) })
+				stor = base
+				if tt.wantDelegated {
+					userStore, err := storage.NewUserKeyedUpstreamStorage(base)
+					require.NoError(t, err)
+					stor = userStore
+				}
+				ctx = identity.WithCanonicalUser(ctx, userID)
+				require.NoError(t, stor.StoreUpstreamTokens(ctx, session, provider, &storage.UpstreamTokens{
+					ProviderID:  provider,
+					UserID:      userID,
+					AccessToken: access,
+					ExpiresAt:   time.Now().Add(time.Hour),
+				}))
+			}
+
+			upstreamReader, userCredReader := buildUpstreamTokenReaders(stor, nil)
+			svc, ok := upstreamReader.(*upstreamtoken.InProcessService)
+			require.True(t, ok)
+			require.NotNil(t, svc)
+			if tt.hasStorage {
+				creds, failed, err := upstreamReader.GetAllUpstreamCredentials(ctx, session)
+				require.NoError(t, err)
+				assert.Empty(t, failed)
+				require.Contains(t, creds, provider)
+				assert.Equal(t, access, creds[provider].AccessToken)
+			}
+			if tt.wantDelegated {
+				require.Same(t, svc, userCredReader)
+			} else {
+				// Unlike a reflective nil check, this also rejects typed-nil pointers.
+				require.True(t, userCredReader == nil)
+			}
+
+			strategyConfig := &authtypes.BackendAuthStrategy{
+				Type:           authtypes.StrategyTypeUpstreamInject,
+				UpstreamInject: &authtypes.UpstreamInjectConfig{ProviderName: provider},
+			}
+			cfg := &config.Config{
+				Group:        "test-group",
+				OutgoingAuth: &config.OutgoingAuthConfig{Source: "inline", Default: strategyConfig},
+				Backends: []config.StaticBackendConfig{{
+					Name: "backend", URL: "https://backend.example.com/mcp", Transport: "streamable-http",
+				}},
+			}
+			_, _, registry, err := discoverBackends(ctx, cfg, userCredReader)
+			require.NoError(t, err)
+			strategy, err := registry.GetStrategy(strategyConfig.Type)
+			require.NoError(t, err)
+
+			delegatedCtx := incomingauth.WithIdentity(t.Context(), &incomingauth.Identity{
+				PrincipalInfo:  incomingauth.PrincipalInfo{PlatformUserID: userID},
+				AdmissionRoute: incomingauth.AdmissionRouteDelegated,
+				UpstreamTokens: map[string]string{provider: "fallback-access-token"},
+			})
+			req := httptest.NewRequestWithContext(delegatedCtx, http.MethodPost, cfg.Backends[0].URL, nil)
+			err = strategy.Authenticate(delegatedCtx, req, strategyConfig)
+			if tt.wantDelegated {
+				require.NoError(t, err)
+				assert.Equal(t, "Bearer "+access, req.Header.Get("Authorization"))
+			} else {
+				require.ErrorIs(t, err, authtypes.ErrDelegatedCredentialUnavailable)
+				assert.Empty(t, req.Header.Get("Authorization"))
+			}
+		})
+	}
+}
+
+//nolint:paralleltest // slog.SetDefault mutates process-global state.
+func TestBuildUpstreamTokenReaders_StartupLog(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	base := storage.NewMemoryStorage()
+	t.Cleanup(func() { assert.NoError(t, base.Close()) })
+	userStore, err := storage.NewUserKeyedUpstreamStorage(base)
+	require.NoError(t, err)
+
+	const note = "delegated calls will fail closed because upstream token storage is not user-keyed"
+	buildUpstreamTokenReaders(userStore, nil)
+	assert.NotContains(t, logs.String(), note)
+
+	buildUpstreamTokenReaders(base, nil)
+	assert.Equal(t, 1, strings.Count(logs.String(), note))
+	assert.Contains(t, logs.String(), `level=INFO msg="`+note+`"`)
 }
 
 // TestRunDiscovery_KubernetesGroupNotFound exercises the Kubernetes-specific branch

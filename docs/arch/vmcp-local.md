@@ -125,6 +125,15 @@ thv vmcp serve --config vmcp.yaml
 
 **Implementation**: `pkg/vmcp/cli/init.go`
 
+#### Embedded authorization server
+
+The CLI reuses one in-process upstream token service for incoming auth and
+exposes it to outgoing auth only when storage is keyed by user. The embedded
+authorization server still uses session-keyed storage (tracked in #6831), so
+provider-backed calls on the delegated admission route fail closed rather than
+using session credentials. When the embedded server starts, the CLI logs one
+INFO message explaining this limitation. Interactive requests are unchanged.
+
 ### Optimizer Tiers
 
 `thv vmcp serve` supports an optional tool optimizer that exposes `find_tool` and `call_tool` instead of passing all backend tools through to the client. This is useful when the aggregated tool count is large.

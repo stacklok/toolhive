@@ -78,11 +78,15 @@ differently:
 - **The user must authorize the provider.** `tools/call` returns an `isError`
   tool result that names the provider, for example
   `provider "github" requires upstream authorization`, or
-  `upstream authorization required` if no provider is named.
+  `upstream authorization required` if no provider is named. A cached
+  capability view can predate the cause, such as a refresh failure or the
+  expiry of an ID token that `xaa` now rejects locally.
 - **The credential is unavailable.** `tools/call` returns JSON-RPC `-32603`
   with the fixed message `upstream credential unavailable`. Causes include a
-  missing reader, a reader that does not read user-keyed storage, and storage
-  or refresh failures.
+  missing reader, a reader that does not read user-keyed storage, a missing
+  provider or platform user ID, an invalid binding, and storage or refresh
+  failures. Caller cancellation and deadlines are handled separately from a
+  reader's own timeout.
 
 Both revisions (Legacy 2025-11-25 and Modern 2026-07-28) answer the same way,
 for a direct call, through the Legacy optimizer's `call_tool`, and for a
@@ -93,7 +97,8 @@ the backend address, transport errors, or the workflow and step names.
 unavailable credential returns `-32603` with the same fixed message on both
 revisions. When the user must authorize the provider, they return a JSON-RPC
 error whose message is the same text that names the provider: `-32603` on
-Modern, and the SDK's generic error code on Legacy.
+Modern, and the SDK's generic error code on Legacy. On Modern,
+`completion/complete` reports the same credential messages as JSON-RPC errors.
 
 ### Precedence
 

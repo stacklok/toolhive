@@ -125,14 +125,23 @@ thv vmcp serve --config vmcp.yaml
 
 **Implementation**: `pkg/vmcp/cli/init.go`
 
-#### Embedded authorization server
+### Delegated Upstream Credentials
 
-The CLI reuses one in-process upstream token service for incoming auth and
-exposes it to outgoing auth only when storage is keyed by user. The embedded
-authorization server still uses session-keyed storage (tracked in #6831), so
-provider-backed calls on the delegated admission route fail closed rather than
-using session credentials. When the embedded server starts, the CLI logs one
-INFO message explaining this limitation. Interactive requests are unchanged.
+When the embedded authorization server is configured, `thv vmcp serve` uses
+`buildUpstreamTokenReaders` to create one `upstreamtoken.InProcessService`
+before backend discovery. It uses the service as the incoming auth
+`TokenReader` and passes it to the outgoing auth registry via
+`factory.WithUserCredentialReader` only when storage is user-keyed.
+
+The runner still builds session-keyed storage (#6831 tracks the change), so
+startup continues without the outgoing reader and logs one INFO message:
+`delegated calls will fail closed because upstream token storage is not user-keyed`.
+Provider-backed authentication on the delegated route fails closed instead of
+using session credentials. Interactive and unspecified routes are unchanged.
+See [delegated upstream authentication](10-virtual-mcp-architecture.md#delegated-upstream-authentication)
+and [how failures affect discovery and tool calls](../error-handling.md#vmcp-delegated-credential-failures).
+
+**Implementation**: `pkg/vmcp/cli/serve.go`
 
 ### Optimizer Tiers
 

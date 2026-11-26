@@ -126,6 +126,23 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+### Capability cache isolation
+
+The node-local capability cache and concurrent-miss deduplication
+(singleflight) key on `sessionbinding.FromIdentity`, `Identity.PlatformUserID`,
+forwarded headers, and backend IDs. The binding includes issuer and subject;
+for delegated identities it also includes the delegated route, client ID, and
+outermost actor issuer and subject if present. This keeps interactive and
+delegated capability views separate even for the same user, and separates
+identities with the same subject from different issuers.
+
+If the binding fails for any route (including an interactive identity without
+an issuer), discovery queries the backends directly without using the cache or
+sharing an in-flight sweep. With no identity, the unauthenticated sentinel is
+used as the binding.
+
+**Implementation**: `pkg/vmcp/aggregator/caching_aggregator.go`
+
 ### Conflict Resolution
 
 When backends expose tools with the same name, vMCP resolves the conflict using one of three strategies:
@@ -327,7 +344,9 @@ Probe outcomes:
 
 A probe that fails inconclusively falls back to Legacy for that one call
 **without caching it**, so a transient outage can never pin a backend to the
-wrong revision.
+wrong revision. If an uncached probe fails with a
+[delegated credential error](../error-handling.md#vmcp-delegated-credential-failures),
+vMCP returns the error without falling back to Legacy.
 
 The exception is a probe that fails because the outgoing authentication
 strategy could not read the user's delegated credential (the user must
@@ -1177,12 +1196,20 @@ Exchanged tokens are cached to avoid repeated exchange calls.
 
 #### Delegated upstream authentication
 
-On `AdmissionRouteDelegated`, `upstream_inject` reads the configured provider's
-access token for the resolved user through a `UserCredentialReader` supplied by
-the embedder. If the reader is absent or the lookup fails, the backend request
-fails closed without falling back to session-loaded credentials. Interactive
-and unspecified routes are unchanged. See [delegated strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp)
-and [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+For provider-backed authentication on `AdmissionRouteDelegated`, the built-in
+`upstream_inject`, `token_exchange`, `aws_sts`, `obo`, and `xaa` strategies read
+credentials for the resolved user (`Identity.PlatformUserID`) and configured
+provider through a `UserCredentialReader`. `factory.NewOutgoingAuthRegistry`
+passes the reader supplied by `factory.WithUserCredentialReader` to all five
+built-in strategies.
+
+ToolHive's runner only supplies the reader with user-keyed storage; embedders
+can supply their own reader. Without one, or if the lookup fails, the strategies
+fail closed rather than using session-loaded credentials or the incoming token
+for provider-backed authentication. Interactive and unspecified routes are
+unchanged. See [strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp),
+[embedder wiring](vmcp-library.md#delegated-upstream-credentials), and
+[CLI startup wiring](vmcp-local.md#delegated-upstream-credentials).
 
 ### Per-User Upstream Filtering
 

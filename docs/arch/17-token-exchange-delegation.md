@@ -3496,25 +3496,54 @@ whose binding fails bypasses the cache.
 
 ### Delegated upstream credentials in vMCP
 
-On `AdmissionRouteDelegated`, `upstream_inject` reads the backend's configured
-provider credential for `Identity.PlatformUserID`, the resolved user rather
-than the acting agent, through `upstreamtoken.UserCredentialReader`. If the
-reader is missing or the read fails, the strategy fails closed; it never falls
-back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
-unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+On `AdmissionRouteDelegated`, the built-in `upstream_inject`, `token_exchange`,
+`aws_sts`, `obo`, and `xaa` strategies use `upstreamtoken.UserCredentialReader`
+to look up the configured provider for `Identity.PlatformUserID` (the resolved
+user, not the acting agent). Provider-backed authentication fails closed if
+there is no reader or no usable credential; it never falls back to
+`Identity.UpstreamTokens`, `Identity.UpstreamIDTokens`, or the incoming bearer
+token. On interactive and unspecified routes, the strategies still read the
+corresponding token maps on the identity. See
+[embedder wiring](vmcp-library.md#delegated-upstream-credentials) and
+[CLI startup wiring](vmcp-local.md#delegated-upstream-credentials).
 
-The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
-credential reader at construction. With a named subject provider, these
-strategies read its access token through the reader on the delegated route and
-fail closed if it is unavailable. Other routes still read `Identity.UpstreamTokens`.
-With no subject provider, all routes still use the incoming token.
+`token_exchange`, `aws_sts`, and `obo` use the provider's access token when a
+subject provider is configured. Without one, they keep using `Identity.Token`
+on every route.
+
+- **`token_exchange`**: With `SubjectProviderName` set, the exchange sends the
+  upstream access token even when `SubjectTokenType` is `id_token`. This
+  limitation also applies on the interactive route.
+- **`aws_sts`**: Role mappings evaluate `identity.Claims`, including `act` when
+  present. AWS `RoleSessionName` comes from the claim named by
+  `SessionNameClaim` (default `sub`), so by default it identifies the resolved
+  user rather than the acting agent.
+- **`obo`**: The built-in Entra exchange uses the access token of the provider
+  named by `SubjectTokenProviderName`. Legacy `auth.RegisterOBOStrategy`
+  overrides [do not receive the reader option](vmcp-library.md#delegated-upstream-credentials).
+- **`xaa`**: The `UserCredentialReader` contract allows a failed refresh to
+  return a stored, possibly expired ID token when its access token is still
+  live. On the delegated route, `isUsableDelegatedIDToken` rejects empty or
+  unparsable ID tokens, tokens without a usable `exp`, and tokens at or past
+  `exp` before contacting the IdP. The check uses zero skew: it accepts an
+  otherwise usable token up to its actual expiry. This identifies which
+  provider the user needs to reconnect; an `invalid_grant` from the exchange
+  cannot be mapped back to that provider. The IdP still validates the token.
 
 A failure while listing tools omits the backend from discovery. On a Modern
 backend, a failure on an optional list (resources, resource templates, prompts)
 after `tools/list` succeeded leaves the tools available, and only that list is
-empty. A direct call to an omitted tool cannot reach the backend, so it does not get the provider-named
-`isError` result that an already-advertised tool can return after a refresh
-failure. See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
+empty. A direct call to an omitted tool cannot reach the backend, so it does not
+get the provider-named `isError` result that an already-advertised tool can
+return after a refresh failure.
+
+After the user connects the provider, tools can stay hidden until the
+capability cache TTL expires on Modern, or until a new session on Legacy (after
+the shared cache expires if it still holds the old view). The provider-named
+`isError` result is returned when a cached capability view still routes the tool
+but predates a refresh failure that requires reconnecting, or the expiry of the
+XAA ID token. See
+[delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for the wire responses and when newly connected providers become visible.
 
 ## Implementation

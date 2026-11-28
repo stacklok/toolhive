@@ -297,6 +297,10 @@ type Server struct {
 	// MCP protocol server (stacklok/toolhive-core/mcpcompat)
 	mcpServer *server.MCPServer
 
+	// mcpAuditor owns the optional MCP audit log writer created by Handler
+	// and is closed by Stop. Nil when audit logging is disabled.
+	mcpAuditor *audit.Auditor
+
 	// HTTP server for Streamable HTTP transport
 	httpServer *http.Server
 
@@ -791,7 +795,18 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)
 		}
-		mcpHandler = auditor.Middleware(mcpHandler)
+		// Retain the auditor so Stop can close its log writer (#7372).
+		// Handler is safe to call multiple times; keep the first auditor
+		// and close any surplus one so its log file is not leaked. The
+		// creation call above is intentionally left untouched: upstream
+		// main extends it (audit.WithSubjectEnricher), and keeping these
+		// lines identical lets that change merge cleanly.
+		if s.mcpAuditor == nil {
+			s.mcpAuditor = auditor
+		} else if err := auditor.Close(); err != nil {
+			slog.Warn("failed to close surplus MCP auditor", "error", err)
+		}
+		mcpHandler = s.mcpAuditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
 	}
 
@@ -1019,6 +1034,15 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.sessionManager != nil {
 		if err := s.sessionManager.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to stop session manager: %w", err))
+		}
+	}
+
+	// Close the MCP auditor after the HTTP server has shut down, so no
+	// in-flight request writes to a closed log file. The auditor is retained
+	// by Handler; nil when audit logging is disabled.
+	if s.mcpAuditor != nil {
+		if err := s.mcpAuditor.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close MCP auditor: %w", err))
 		}
 	}
 

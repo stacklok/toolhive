@@ -65,6 +65,7 @@ type embeddedAuthServerOptions struct {
 	authorizationDetailsRegistry *authorizationdetails.Registry
 	actorTokenValidators         map[string]tokenexchange.ActorValidatorRegistration
 	userKeyedUpstreamStorage     bool
+	nonFatalSecondaryLegs        bool
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -193,6 +194,34 @@ func WithSubjectIdentifierAudiences(audiences []string) EmbeddedAuthServerOption
 // options replace the value.
 func WithAccessTokenType(typ string) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.accessTokenType = typ }
+}
+
+// WithNonFatalSecondaryLegs makes a failed or cancelled leg after the first in a
+// multi-upstream authorization chain non-fatal: the leg is skipped, the walk goes
+// on to the next missing leg, and the authorization code is issued without that
+// provider. It sets [authserver.Config.NonFatalSecondaryLegs], which lists the
+// failures that can be skipped and those that stay fatal. A server with one
+// upstream, and a SingleLeg authorization, is unaffected. It is deliberately not
+// a RunConfig field, so config files and operator CRDs cannot set it.
+//
+// Enable it only when the embedder can offer a missing provider to the user
+// later, for example by answering a tool call with a connect link. The issued
+// code does not say which provider was skipped: the embedder sees it as a
+// missing credential when it reads that provider's token, and the next full
+// sign-in prompts the leg again. The walk stores no token for the skipped leg.
+// With storage that keeps upstream tokens across authorizations
+// (WithUserKeyedUpstreamStorage, or injected storage that keys rows by user), a
+// token stored earlier is kept; if it cannot be refreshed, the issued token is
+// unusable until the token is replaced, because a validator that loads all
+// upstream credentials answers 401.
+//
+// Older replicas drop the record of skipped legs, so upgrade every replica that
+// shares the storage before enabling it. Before rolling back, turn it off on every
+// replica and let in-flight authorizations complete or expire (a pending
+// authorization lives 10 minutes). See "Non-fatal secondary chain legs" in
+// docs/arch/11-auth-server-storage.md.
+func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.nonFatalSecondaryLegs = true }
 }
 
 // EmbeddedAuthServer wraps the authorization server for integration with the proxy runner.
@@ -565,6 +594,7 @@ func newEmbeddedAuthServerWithStorage(
 		DeviceFlowEnabled:            cfg.DeviceFlowEnabled,
 		UpstreamFilter:               upstreamFilter,
 		UserKeyedUpstreamStorage:     options.userKeyedUpstreamStorage,
+		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)

@@ -213,12 +213,15 @@ session, narrowed per user with an optional `UpstreamFilter`. A built-in
 consent page supports remembered consent and pre-authorized consent-exempt
 clients (pre-registered clients only, not dynamically registered ones).
 
-By default any failed leg ends the authorization. With the opt-in
-`Config.NonFatalSecondaryLegs`, a failed leg after the first (the user cancels
-consent, the IdP errors, the code exchange or identity resolution fails, or the
-leg's authorization URL cannot be built) is skipped, logged at WARN with the
-provider and failure class, and the authorization code is issued without it.
-First-leg failures, `SingleLeg` authorizations, browser-binding or state
+By default any failed leg ends the authorization. An embedder can opt in to
+skipping a failed leg after the first: through the runner, pass
+`runner.WithNonFatalSecondaryLegs()`; when calling `authserver.New` directly, set
+`Config.NonFatalSecondaryLegs`. It is not a RunConfig field, so config files, the
+CLI and operator CRDs cannot set it. With it on, a failed leg after the first (the
+user cancels consent, the IdP errors, the code exchange or identity resolution
+fails, or the leg's authorization URL cannot be built) is skipped, logged at WARN
+with the provider and failure class, and the authorization code is issued without
+it. First-leg failures, `SingleLeg` authorizations, browser-binding or state
 failures, and storage failures always stay fatal.
 
 ### Keys and tokens

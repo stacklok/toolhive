@@ -1582,6 +1582,7 @@ components:
                 - factory
                 - copilot-cli
                 - qoder
+                - kilo
                 - pi
             type: string
             x-enum-varnames:
@@ -1610,6 +1611,7 @@ components:
                 - Factory
                 - CopilotCli
                 - Qoder
+                - Kilo
                 - Pi
         ClientClientAppStatus:
             properties:

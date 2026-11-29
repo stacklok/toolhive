@@ -319,6 +319,8 @@ func (s ClientClientApp) Validate() error {
 		return nil
 	case "qoder":
 		return nil
+	case "kilo":
+		return nil
 	case "pi":
 		return nil
 	default:

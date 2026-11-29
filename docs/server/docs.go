@@ -1308,6 +1308,7 @@ const docTemplate = `{
                     "factory",
                     "copilot-cli",
                     "qoder",
+                    "kilo",
                     "pi"
                 ],
                 "type": "string",
@@ -1337,6 +1338,7 @@ const docTemplate = `{
                     "Factory",
                     "CopilotCli",
                     "Qoder",
+                    "Kilo",
                     "Pi"
                 ]
             },

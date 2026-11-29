@@ -481,9 +481,9 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 			case VSCodeServer:
 				assert.Contains(t, string(content), `"servers":`,
 					"VSCodeServer config should contain servers key")
-			case OpenCode:
+			case OpenCode, Kilo:
 				assert.Contains(t, string(content), `"mcp":`,
-					"OpenCode config should contain mcp key")
+					"OpenCode/Kilo config should contain mcp key")
 			case Zed:
 				assert.Contains(t, string(content), `"context_servers":`,
 					"Zed config should contain context_servers key")
@@ -534,7 +534,7 @@ func TestSuccessfulClientConfigOperations(t *testing.T) {
 					"VSCode config should contain the server URL")
 			case Cursor, RooCode, ClaudeCode, Cline, Windsurf, WindsurfJetBrains, AmpCli,
 				LMStudio, Goose, Trae, Continue, OpenCode, Kiro, Antigravity, Zed, GeminiCli, VSCodeServer,
-				MistralVibe, Codex, Qoder, Pi, KimiCli, Factory, CopilotCli:
+				MistralVibe, Codex, Qoder, Pi, Kilo, KimiCli, Factory, CopilotCli:
 				assert.Contains(t, string(content), testURL,
 					"Config should contain the server URL")
 			}
@@ -1264,8 +1264,8 @@ func TestGetAllClients(t *testing.T) {
 
 	clients := GetAllClients()
 
-	// Should return all 26 supported clients
-	assert.Len(t, clients, 26, "Expected 26 supported clients")
+	// Should return all 27 supported clients
+	assert.Len(t, clients, 27, "Expected 27 supported clients")
 
 	// Verify the list is sorted alphabetically
 	for i := 1; i < len(clients); i++ {
@@ -1436,7 +1436,7 @@ func TestGetClientListCSV(t *testing.T) {
 			clientNames[i-1], clientNames[i])
 	}
 
-	// Count the number of clients (should be 26)
+	// Count the number of clients (should be 27)
 	clients := strings.Split(csv, ", ")
-	assert.Len(t, clients, 26, "Expected 26 clients in CSV list")
+	assert.Len(t, clients, 27, "Expected 27 clients in CSV list")
 }

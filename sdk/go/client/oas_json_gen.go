@@ -7019,6 +7019,8 @@ func (s *ClientClientApp) Decode(d *jx.Decoder) error {
 		*s = ClientClientAppCopilotCli
 	case ClientClientAppQoder:
 		*s = ClientClientAppQoder
+	case ClientClientAppKilo:
+		*s = ClientClientAppKilo
 	case ClientClientAppPi:
 		*s = ClientClientAppPi
 	default:

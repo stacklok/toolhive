@@ -143,6 +143,12 @@ func testSkillClientIntegrations() []clientAppConfig {
 			SkillsProjectPath: []string{".kilo", "skills"},
 		},
 		{
+			ClientType:        Qoder,
+			SupportsSkills:    true,
+			SkillsGlobalPath:  []string{".qoder", "skills"},
+			SkillsProjectPath: []string{".qoder", "skills"},
+		},
+		{
 			ClientType: Zed,
 			// SupportsSkills defaults to false
 		},
@@ -189,6 +195,7 @@ func TestSupportsSkills(t *testing.T) {
 		{name: "Trae supports skills", client: Trae, expected: true},
 		{name: "Antigravity supports skills", client: Antigravity, expected: true},
 		{name: "Kilo supports skills", client: Kilo, expected: true},
+		{name: "Qoder supports skills", client: Qoder, expected: true},
 		{name: "Zed does not support skills", client: Zed, expected: false},
 		{name: "unknown client returns false", client: ClientApp("nonexistent"), expected: false},
 	}
@@ -207,8 +214,8 @@ func TestListSkillSupportingClients(t *testing.T) {
 	clients := cm.ListSkillSupportingClients()
 
 	// Should include AmpCli, Antigravity, ClaudeCode, Cline, Codex, Cursor, Factory, GeminiCli, Goose, Kiro, Kilo, KimiCli,
-	// MistralVibe, OpenCode, Pi, RooCode, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
-	require.Len(t, clients, 21, "unexpected number of skill-supporting clients: %v", clients)
+	// MistralVibe, OpenCode, Pi, Qoder, RooCode, Trae, VSCode, VSCodeInsider, Windsurf, and our test-only no-paths-client
+	require.Len(t, clients, 22, "unexpected number of skill-supporting clients: %v", clients)
 
 	// Verify sorted order
 	for i := 1; i < len(clients); i++ {

@@ -255,6 +255,37 @@ func TestNewServeFailureReleasesWorkflowAuditFile(t *testing.T) {
 	requireNoAuditFD(t, path)
 }
 
+func TestStopClosesMCPAuditorLogFile(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("file descriptor release is checked through /proc/self/fd on Linux")
+	}
+	ctrl := gomock.NewController(t)
+	agg := aggmocks.NewMockAggregator(ctrl)
+	agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(&aggregator.AggregatedCapabilities{
+		Tools:        []vmcp.Tool{},
+		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{}},
+	}, nil).AnyTimes()
+	path := filepath.Join(t.TempDir(), "mcp-audit.log")
+	srv, err := New(t.Context(), &Config{
+		Aggregator:     agg,
+		SessionFactory: sessionmocks.NewMockMultiSessionFactory(ctrl),
+		AuditConfig:    &audit.Config{LogFile: path},
+	}, routermocks.NewMockRouter(ctrl), vmcpmocks.NewMockBackendClient(ctrl), vmcp.NewImmutableRegistry(nil), nil)
+	require.NoError(t, err)
+	require.NotNil(t, srv)
+
+	// Handler builds the MCP auditor; without the fix nothing retains it.
+	_, err = srv.Handler(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, srv.mcpAuditor, "Handler must retain the MCP auditor for Stop to close")
+	_, statErr := os.Stat(path)
+	require.NoError(t, statErr, "Handler must have opened the audit log file")
+
+	require.NoError(t, srv.Stop(context.Background()))
+	requireNoAuditFD(t, path)
+}
+
 func TestStartJoinsHTTPAndStopErrors(t *testing.T) {
 	t.Parallel()
 	ctrl := gomock.NewController(t)

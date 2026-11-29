@@ -1018,9 +1018,7 @@ func (r *EmbeddingServerReconciler) updateEmbeddingServerStatus(
 // missing status RBAC) must therefore never pin the finalizer — that would
 // hang deletion and stall namespace teardown, which is worse than losing the
 // cosmetic Terminating phase. The failure is surfaced as a Warning event plus
-// a log line instead, so it is no longer silent (#4624). The error return is
-// kept for future real cleanup steps, whose failures *should* requeue (see
-// finalizeMCPServer).
+// a log line instead, so it is no longer silent (#4624).
 func (r *EmbeddingServerReconciler) finalizeEmbeddingServer(ctx context.Context, embedding *mcpv1beta1.EmbeddingServer) {
 	ctxLogger := log.FromContext(ctx)
 	ctxLogger.Info("Finalizing EmbeddingServer", "name", embedding.Name)
@@ -1042,7 +1040,7 @@ func (r *EmbeddingServerReconciler) finalizeEmbeddingServer(ctx context.Context,
 			"Could not record the Terminating status before deletion: %v",
 			err,
 		)
-		return nil
+		return
 	}
 
 	// Cleanup logic here if needed

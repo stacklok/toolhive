@@ -5,7 +5,6 @@
 package authserver
 
 import (
-	"cmp"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -1848,7 +1847,7 @@ type Config struct {
 	// Supports key rotation by returning multiple public keys for JWKS.
 	// If nil, an ephemeral key will be auto-generated (development only).
 	//
-	// Production: Use keys.NewFileProvider() or keys.NewProviderFromConfig()
+	// Production: Use keys.NewFileProvider()
 	// Testing: Use a mock or keys.NewGeneratingProvider()
 	KeyProvider keys.KeyProvider
 
@@ -2020,6 +2019,8 @@ type Config struct {
 	// not a nil-valued concrete pointer implementing UpstreamFilter — a typed-nil
 	// interface value is non-nil and will still be wired in. Has no effect with
 	// fewer than 2 configured upstreams; Validate rejects that combination.
+	// Validate also rejects it together with UserKeyedUpstreamStorage, because
+	// the read side does not apply the filter per user yet.
 	UpstreamFilter upstreamfilter.UpstreamFilter
 
 	// ScopesSupported lists the OAuth 2.0 scope values advertised in discovery documents.
@@ -2210,6 +2211,36 @@ type Config struct {
 	// 1 registration per second with a burst of 5. See the identically named
 	// field on RunConfig.
 	RegistrationRateLimit *RegistrationRateLimitRunConfig
+
+	// UserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
+	// user ID instead of per login session, so a user's second client reuses
+	// their connections. The zero value keeps the session-keyed layout. It is
+	// an embedder-only option and is not part of RunConfig. Validate refuses it
+	// together with UpstreamFilter, because the read side does not apply the
+	// filter per user yet.
+	//
+	// The bearer validator loads upstream tokens for a user only when it is
+	// bound to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to
+	// its issuer), verifies tokens with the in-process key provider
+	// (auth.WithKeyProvider), and has an audience configured.
+	// auth.NewTokenValidator refuses to start without all three when its
+	// upstream token reader reports user-keyed storage
+	// (upstreamtoken.UserKeyedReader): an InProcessService over
+	// IDPTokenStorage() does, and a reader that wraps another must forward it.
+	// Behind a reader that does not report it, a validator bound to the
+	// embedded issuer that lacks the key provider or an audience loads no
+	// upstream tokens and serves the request without them, and a validator not
+	// bound to the embedded issuer fails the load with a 503.
+	//
+	// The server wraps the storage it is given and refuses storage that
+	// already contains the in-tree user-keyed layer. Do not enable it over
+	// another decorator that keys rows by user: the server cannot detect it,
+	// rows would be keyed twice, and deletes would find nothing. Read upstream
+	// tokens through the server's IDPTokenStorage(); a token service built
+	// over the raw storage handle bypasses the user keying. Before enabling
+	// it, go through "Adopting user-keyed storage in an embedder" in
+	// docs/arch/11-auth-server-storage.md.
+	UserKeyedUpstreamStorage bool
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -2450,8 +2481,14 @@ func (c *Config) validateIssuerAndConsentConfig() error {
 			return fmt.Errorf("authorization_endpoint_base_url: %w", err)
 		}
 	}
-	return consentpolicy.Validate(
+	return ValidateConsentPolicy(
 		c.ConsentExemptClientIDs, c.AuthorizationEndpointBaseURL, c.Issuer, len(c.Upstreams))
+}
+
+// ValidateConsentPolicy checks consent-exempt client IDs and their deployment
+// prerequisites without resolving client registrations. An empty list is valid.
+func ValidateConsentPolicy(clientIDs []string, authorizationBase, issuer string, upstreamCount int) error {
+	return consentpolicy.Validate(clientIDs, authorizationBase, issuer, upstreamCount)
 }
 
 // validateDelegationAndTrustConfig groups the delegate-client and SPIFFE
@@ -2569,10 +2606,8 @@ func (c *Config) signInUpstream() *signInUpstream {
 		return nil
 	}
 	oidc := c.Upstreams[0].OIDCConfig
-	return &signInUpstream{
-		issuer:       oidc.Issuer,
-		subjectClaim: cmp.Or(oidc.SubjectClaim, upstream.DefaultSubjectClaim),
-	}
+	issuer, claim := oidcIdentityBinding(oidc.Issuer, oidc.SubjectClaim)
+	return &signInUpstream{issuer: issuer, subjectClaim: claim}
 }
 
 // validateResolveIssuers runs the resolve-issuer upstream check for the
@@ -2585,10 +2620,8 @@ func (c *RunConfig) validateResolveIssuers(issuers []tokenexchange.TrustedIssuer
 		return validateResolveIssuerUpstream(issuers, nil)
 	}
 	oidc := c.Upstreams[0].OIDCConfig
-	return validateResolveIssuerUpstream(issuers, &signInUpstream{
-		issuer:       oidc.IssuerURL,
-		subjectClaim: cmp.Or(oidc.SubjectClaim, upstream.DefaultSubjectClaim),
-	})
+	issuer, claim := oidcIdentityBinding(oidc.IssuerURL, oidc.SubjectClaim)
+	return validateResolveIssuerUpstream(issuers, &signInUpstream{issuer: issuer, subjectClaim: claim})
 }
 
 // signInUpstream is the first upstream's issuer and subject claim, which a
@@ -3123,10 +3156,16 @@ func (u *UpstreamConfig) redirectURI() string {
 // 2 upstreams. handlers.computeChain consults the filter only when there is a
 // non-first upstream to narrow, so with a single upstream the filter would
 // silently never be invoked; this fails loudly instead of letting it no-op
-// without any indication to the caller.
+// without any indication to the caller. It also rejects an UpstreamFilter
+// together with UserKeyedUpstreamStorage: the read side does not apply the
+// filter per user yet.
 func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && len(c.Upstreams) < 2 {
 		return fmt.Errorf("upstream_filter is configured but has no effect with fewer than 2 upstreams")
+	}
+	if c.UpstreamFilter != nil && c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("UpstreamFilter cannot be combined with UserKeyedUpstreamStorage: " +
+			"the read side does not apply the filter per user yet")
 	}
 	return nil
 }

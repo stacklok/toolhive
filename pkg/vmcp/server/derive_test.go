@@ -16,6 +16,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/audit"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authz"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	aggmocks "github.com/stacklok/toolhive/pkg/vmcp/aggregator/mocks"
@@ -48,12 +49,13 @@ func populatedLegacyConfig() *Config {
 		ScopeAuthorization:      &vmcp.ScopeAuthorizationConfig{Tools: map[string]vmcp.OAuthScopeSet{"test": {"read"}}},
 		ScopeChallenge:          &ScopeChallengeConfig{ResourceURL: "https://gateway.example/mcp"},
 		PassthroughHeaders:      []string{"X-Tenant-Id"},
+		Instructions:            &instructions.Config{Value: "policy"},
 		AuthServer:              &asrunner.EmbeddedAuthServer{},
 		TelemetryProvider:       &telemetry.Provider{},
 		UsageMetricsMiddleware:  passthrough,
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
-		CallBinding:             callbinding.Config{Clients: []string{"c"}},
+		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
 		StatusReporter:          stubServeReporter{},
@@ -91,6 +93,7 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	assert.Same(t, cfg.ScopeAuthorization, got.ScopeAuthorization)
 	assert.Same(t, cfg.ScopeChallenge, got.ScopeChallenge)
 	assert.Equal(t, cfg.PassthroughHeaders, got.PassthroughHeaders)
+	assert.Same(t, cfg.Instructions, got.Instructions)
 	assert.Same(t, cfg.AuthServer, got.AuthServer)
 	assert.Same(t, cfg.SessionStorage, got.SessionStorage)
 	assert.Equal(t, cfg.Watcher, got.Watcher)
@@ -284,4 +287,11 @@ func assertAllFieldsPopulated(t *testing.T, v any, typeName string, skip map[str
 		}
 		assert.Falsef(t, rv.Field(i).IsZero(), "%s.%s was not populated by derivation", typeName, name)
 	}
+}
+
+// testCallBinding is a call binding that lists one client. New refuses only a
+// negative MaxCallDuration or an empty client ID, so it cannot fail here.
+func testCallBinding() *callbinding.Binding {
+	binding, _ := callbinding.New(callbinding.Config{Clients: []string{"c"}})
+	return binding
 }

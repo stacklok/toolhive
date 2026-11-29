@@ -5579,4 +5579,22 @@ func TestAuthorizeNonScalarArguments(t *testing.T) {
 			assert.Equal(t, tc.allowed, authorized)
 		})
 	}
+
+}
+
+func TestAuthorizer_ToolReadWithoutIdentityErrors(t *testing.T) {
+	t.Parallel()
+
+	a, err := NewCedarAuthorizer(ConfigOptions{
+		Policies:     []string{"permit(principal, action, resource);"},
+		EntitiesJSON: "[]",
+	}, "")
+	require.NoError(t, err)
+
+	// No identity is attached: tool:read needs the principal, so it fails closed.
+	ok, err := a.AuthorizeWithJWTClaims(
+		context.Background(), authorizers.MCPFeatureTool, authorizers.MCPOperationRead, "weather", nil)
+
+	require.ErrorIs(t, err, ErrMissingPrincipal)
+	assert.False(t, ok)
 }

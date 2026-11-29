@@ -37,9 +37,10 @@ import (
 // may still reach it.
 //
 // args and meta are treated as read-only and copied before being forwarded
-// (go-style: copy before mutating caller input). The admission decision enforces
-// the same policy ListTools filters on. identity is never logged. See ListTools
-// for the nil/anonymous semantics.
+// (go-style: copy before mutating caller input). The call admission check (tool:call)
+// runs here, even for a tool that ListTools shows through the read check. A listed tool
+// can therefore still be refused. identity is never logged. See ListTools for the
+// nil/anonymous semantics.
 func (c *coreVMCP) CallTool(
 	ctx context.Context,
 	identity *auth.Identity,
@@ -323,8 +324,13 @@ func emptyCompletion() *vmcp.CompletionResult {
 
 // executeComposite runs a composite-tool workflow and converts the result to a
 // ToolCallResult. Workflow failures are returned as an IsError result (not a
-// transport error), mirroring the legacy compositeToolsDecorator
-// (internal/compositetools/decorator.go:76-114).
+// transport error).
+//
+// The exception is a delegated credential failure that no authorization
+// denial or URL elicitation answer outranks (vmcp.DelegatedCredentialFailure):
+// it is returned as the bare delegated error, so the protocol renderers answer
+// it exactly as they answer a direct call, without workflow or step context.
+// A failure that also carries a denial or an answer is flattened as before.
 //
 // identity is the caller passed to CallTool; the workflow runs on a context
 // carrying it, per the identity rule on the VMCP interface. CallTool already
@@ -340,6 +346,10 @@ func executeComposite(
 	ctx = withExplicitIdentity(ctx, identity)
 	result, err := engine.ExecuteWorkflow(ctx, def, params)
 	if err != nil {
+		if delegated := vmcp.DelegatedCredentialFailure(err); delegated != nil {
+			slog.Debug("workflow failed on a delegated credential", "tool", def.Name, "error", err)
+			return nil, delegated
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			slog.Warn("workflow execution timeout", "tool", def.Name, "error", err)
 			return compositeErrorResult("Workflow execution timeout exceeded"), nil
@@ -352,6 +362,10 @@ func executeComposite(
 		return compositeErrorResult("Workflow executor returned nil result"), nil
 	}
 	if result.Error != nil {
+		if delegated := vmcp.DelegatedCredentialFailure(result.Error); delegated != nil {
+			slog.Debug("workflow failed on a delegated credential", "tool", def.Name, "error", result.Error)
+			return nil, delegated
+		}
 		slog.Error("workflow completed with error", "tool", def.Name, "error", result.Error)
 		return compositeErrorResult(fmt.Sprintf("Workflow error: %v", result.Error)), nil
 	}

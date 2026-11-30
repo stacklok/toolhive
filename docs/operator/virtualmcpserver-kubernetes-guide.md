@@ -755,7 +755,9 @@ Fill-only has three consequences worth knowing:
 > * An expired `id_token` triggers an upstream refresh even while the access
 >   token is still valid. Entra ID, Okta, Auth0 and Keycloak return a new
 >   `id_token` on refresh when `openid` was requested, so for them filled groups
->   track the provider at about the `id_token`'s lifetime.
+>   track the provider at about the `id_token`'s lifetime. Google returns one
+>   too when `openid` was granted, but does not guarantee the same claims on
+>   it (see "Opaque upstream access tokens" below).
 > * A provider that does not rotate the `id_token` on refresh, or a refresh that
 >   fails, leaves the old one in place, and its groups keep granting for as long
 >   as the session is kept alive.
@@ -816,6 +818,23 @@ list above — so `email`, `name` and group or role claims come through, and
 `upstream:<provider>`, like the JWT path. As on that path the `id_token` is used
 after it expires. A stored `id_token` that cannot be parsed denies the request
 rather than falling back, since falling back would silently change the principal.
+
+For Google, a refreshed `id_token` may not carry the same claims as the one
+from login. Google returns a new `id_token` on refresh when `openid` was
+granted, and that token replaces the stored one whole. Google's OpenID Connect
+reference guarantees `sub` and gives `hd` for Workspace users, but calls
+`name` "never guaranteed to be present" and documents `email` only for requests
+with the `email` scope. So a policy relying on `claim_name` or `claim_email`
+can flip from permit to deny about an hour into a session. Key Google policies
+on `sub` and `hd`, and compare the DEBUG claim-key log line before and after a
+refresh before relying on anything else.
+
+When `primaryUpstreamProvider` names an upstream **other than the first**, the
+principal and every `claim_*` come from the account the user signed in with on
+that leg. The auth server ties only the first upstream's login to the ToolHive
+user (later legs are connect-this-backend flows and may legitimately be a
+different, even personal, account). A `forbid` keyed on the first upstream's
+email or subject therefore does not fire. The JWT path behaves the same way.
 
 How far that `id_token` is trusted depends on the upstream's `type`. An `oidc`
 upstream verifies it (signature, issuer, audience, nonce) at login. An `oauth2`

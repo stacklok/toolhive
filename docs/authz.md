@@ -1044,7 +1044,9 @@ roles and client scopes on that registration.
 - **Freshness**: the id_token is used even after it expires. An expired one
   triggers an upstream refresh, and Entra ID, Okta, Auth0 and Keycloak return a
   new id_token on refresh when `openid` was requested, so filled groups track
-  the provider at about the id_token's lifetime. A provider that does not rotate
+  the provider at about the id_token's lifetime. Google also returns one when
+  `openid` was granted, but does not guarantee the same claims on it; see
+  "Opaque access tokens" below. A provider that does not rotate
   it, or a refresh that fails, leaves the old one in place for as long as the
   session is kept alive; the refresh-token lifespan is renewed on every refresh,
   so it bounds only idle sessions.
@@ -1068,6 +1070,27 @@ labelled `upstream:<provider>`, and the id_token is still used after it expires.
 A stored id_token that cannot be parsed denies the request rather than falling
 back, since falling back would silently change the principal. Only an upstream
 with no stored id_token at all falls back to `request:upstream-opaque`.
+
+Google returns a new id_token on refresh only when the `openid` scope was
+granted, and its OpenID Connect reference does not promise the same claims on a
+refreshed token. `sub` is always present and `hd` appears for Google Workspace
+users, but `name` and `picture` are "never guaranteed to be present", and
+`email` is documented only for requests that include the `email` scope. Because
+a rotated id_token replaces the stored one whole, a claim the refreshed token
+omits disappears from Cedar mid-session, about an hour in. A `has`-guarded
+permit on `claim_name` (or `claim_email`) can therefore start denying after the
+first refresh. For Google, key policies on `sub` and `hd`. Check the claim keys
+in the DEBUG `Resolved JWT claim keys for Cedar evaluation` line before and
+after a refresh before relying on any other claim.
+
+**A pinned upstream other than the first.** The auth server ties only the
+first upstream's login to the ToolHive user. A later upstream is a
+connect-this-backend leg, and the account behind it is whatever account the
+user signs in with there, possibly a personal one. When a `VirtualMCPServer`
+pins such an upstream, the principal and every `claim_*` come from that
+account. A `forbid` keyed on the first upstream's email or subject does not fire
+for it. This is the same on the JWT path; it is the meaning of pinning a
+provider, not a property of opaque tokens.
 
 An `oidc` upstream verifies its id_token at login. An `oauth2` upstream stores
 any id_token its token response carries without validating it, and does not

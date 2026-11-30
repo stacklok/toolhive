@@ -138,8 +138,7 @@ func DeployParameterizedOIDCServer(
 
 // parameterizedOIDCServerScript is the mock issuer served by
 // DeployParameterizedOIDCServer. The parameters it accepts are documented in
-// the header comment of parameterized_oidc_server.py, the same file the demo
-// kit deploys.
+// the header comment of parameterized_oidc_server.py.
 //
 //go:embed parameterized_oidc_server.py
 var parameterizedOIDCServerScript string

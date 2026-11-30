@@ -3819,7 +3819,31 @@ spec:
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
+                          sessionInit:
+                            description: |-
+                              SessionInit caps the whole backend fan-out when a session is created or
+                              restored. BackendInit bounds each backend on its own, but backends are
+                              initialised a limited number at a time, so with many stalling backends
+                              they queue and the total exceeds BackendInit. Unset or zero means no
+                              overall cap, the default.
+
+                              It is best-effort: backends that have not finished when it expires are
+                              omitted from that session. On restore, an omitted backend is dropped from
+                              the stored session's backend list and is not reconnected for that session.
+                              It bounds only backend connection and initialization, not the capability
+                              aggregation that runs afterwards during session registration, and it is a
+                              soft bound that relies on backend connectors honouring context
+                              cancellation. Restore already has its own fixed cap (15s), so a longer
+                              value has no effect there. When both are set, it must not be shorter
+                              than BackendInit.
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                            type: string
                         type: object
+                        x-kubernetes-validations:
+                        - message: sessionInit must not be shorter than backendInit
+                          rule: '!has(self.backendInit) || !has(self.sessionInit)
+                            || duration(self.sessionInit) == duration(''0s'') || duration(self.backendInit)
+                            <= duration(self.sessionInit)'
                     type: object
                   optimizer:
                     description: |-
@@ -9588,7 +9612,31 @@ spec:
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
+                          sessionInit:
+                            description: |-
+                              SessionInit caps the whole backend fan-out when a session is created or
+                              restored. BackendInit bounds each backend on its own, but backends are
+                              initialised a limited number at a time, so with many stalling backends
+                              they queue and the total exceeds BackendInit. Unset or zero means no
+                              overall cap, the default.
+
+                              It is best-effort: backends that have not finished when it expires are
+                              omitted from that session. On restore, an omitted backend is dropped from
+                              the stored session's backend list and is not reconnected for that session.
+                              It bounds only backend connection and initialization, not the capability
+                              aggregation that runs afterwards during session registration, and it is a
+                              soft bound that relies on backend connectors honouring context
+                              cancellation. Restore already has its own fixed cap (15s), so a longer
+                              value has no effect there. When both are set, it must not be shorter
+                              than BackendInit.
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                            type: string
                         type: object
+                        x-kubernetes-validations:
+                        - message: sessionInit must not be shorter than backendInit
+                          rule: '!has(self.backendInit) || !has(self.sessionInit)
+                            || duration(self.sessionInit) == duration(''0s'') || duration(self.backendInit)
+                            <= duration(self.sessionInit)'
                     type: object
                   optimizer:
                     description: |-

@@ -1673,7 +1673,7 @@ When `authServer.cimd.enabled: true` is set, the embedded authorization server w
 `CIMDStorageDecorator` embeds the full `storage.Storage` interface and overrides `GetClient` and `RenewClientTTL`. When fosite calls `GetClient("https://vscode.dev/oauth/client-metadata.json")` during an authorization request:
 
 1. The decorator detects the HTTPS URL using `oauthproto.IsClientIDMetadataDocumentURL`
-2. It fetches the Client ID Metadata Document from that URL via `pkg/oauthproto/cimd.FetchClientMetadataDocument` (with SSRF protection, 10 KB cap, 5-second timeout)
+2. It fetches the Client ID Metadata Document from that URL via `pkg/oauthproto/cimd.FetchClientMetadataDocument` (with SSRF protection, 64 KiB response-header cap, 10 KB body cap, 5-second timeout)
 3. It builds a `fosite.Client` from the document fields, caches it for `cimd.cache_fallback_ttl` (default 5 minutes), persists it as a DCR-issued row for token-endpoint session rehydration, and returns it to fosite
 4. Concurrent fetches for the same URL are deduplicated via `singleflight`
 5. Fetches on a cache miss or expiry are rate-limited to 1 per second with a burst of 5, per process, on every route that resolves a `client_id` (authorize, token, device authorization). Failed fetches count against the limit. A refused lookup with no servable stale entry (see below) returns a `fosite.ErrNotFound` error that wraps `storage.ErrCIMDRateLimited`, which the handlers answer with HTTP 429 and `Retry-After: 1`. Some routes can still be answered from the persisted write-through row instead; see "Persisted-row fallbacks" below.

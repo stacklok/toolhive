@@ -26,8 +26,9 @@ import (
 
 // ErrDocumentUnavailable marks a fetch failure in which the document host
 // delivered no usable response or answered with a 5xx, 408, or 429 status: a
-// resolver, dial, TLS, or SSRF-guard failure, a timeout, a 200 whose body was
-// cut short or stalled, a server error, a request timeout, or a rate limit.
+// resolver, dial, TLS, or SSRF-guard failure, a timeout, response headers over
+// maxResponseHeaderBytes, a 200 whose body was cut short or stalled, a server
+// error, a request timeout, or a rate limit.
 // Nothing is known about the document itself in these cases, so a caller that
 // holds an earlier copy may keep serving it for a bounded time of its own
 // choosing. Every other failure is definitive and never carries this error: an
@@ -35,6 +36,12 @@ import (
 // its body), an unexpected content type, a body that is not JSON, or a
 // document that ValidateClientMetadataDocument rejects. Check with errors.Is.
 var ErrDocumentUnavailable = errors.New("client metadata document unavailable")
+
+// maxResponseHeaderBytes caps the response headers a document host may send.
+// A metadata document needs only a handful of headers, while net/http would
+// otherwise buffer up to about 10 MB of them per fetch before the body cap
+// applies.
+const maxResponseHeaderBytes = 64 << 10
 
 // ClientMetadataDocument represents an OAuth 2.0 Client ID Metadata Document
 // per draft-ietf-oauth-client-id-metadata-document.
@@ -80,9 +87,9 @@ var forbiddenAuthMethods = []string{
 // FetchClientMetadataDocument fetches and validates a Client ID Metadata Document
 // from the given URL. The URL must use the HTTPS scheme (http://localhost is
 // accepted in development). The document is fetched with a 5-second timeout,
-// redirects disabled, a 10 KB body cap, and SSRF protection via a per-dial IP
-// check. After fetching, ValidateClientMetadataDocument is called and any
-// validation error is returned. A failure in which the host delivered no
+// redirects disabled, a 64 KiB response-header cap, a 10 KB body cap, and SSRF
+// protection via a per-dial IP check. After fetching,
+// ValidateClientMetadataDocument is called and any validation error is returned. A failure in which the host delivered no
 // usable response or answered 5xx, 408, or 429 wraps ErrDocumentUnavailable;
 // see that error for the exact split between transient and definitive
 // failures.
@@ -139,7 +146,8 @@ func classifyFetchError(err error) error {
 
 // newCIMDHTTPClient builds an *http.Client for fetching CIMD documents.
 // Keep-alive connections are disabled so the per-dial SSRF check fires on
-// every request. A custom DialContext permits loopback connections only when
+// every request, and response headers are capped at maxResponseHeaderBytes.
+// A custom DialContext permits loopback connections only when
 // allowHTTPLoopback was granted by validated HTTP-loopback URL input; it rejects
 // all other private/special-use ranges via networking.IsPrivateIP and dials by
 // IP literal to prevent DNS-rebinding. A CheckRedirect hook prevents automatic
@@ -150,9 +158,10 @@ func classifyFetchError(err error) error {
 // per-request validated HTTP-loopback exception.
 func newCIMDHTTPClient(allowHTTPLoopback bool) *http.Client {
 	transport := &http.Transport{
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second,
-		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  5 * time.Second,
+		MaxResponseHeaderBytes: maxResponseHeaderBytes,
+		DisableKeepAlives:      true,
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(address)
 			if err != nil {

@@ -1530,7 +1530,7 @@ func TestServeCoreToolHandler(t *testing.T) {
 			srv, sessionID, _ := registerServeSession(t, fc)
 
 			req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: tc.args}}
-			res, err := srv.coreToolHandler(sessionID, "t", "")(context.Background(), req)
+			res, err := srv.coreToolHandler(sessionID, "t", "", false)(context.Background(), req)
 			// Tool errors/denials surface as IsError results, not Go errors.
 			require.NoError(t, err)
 			require.NotNil(t, res)
@@ -1575,7 +1575,7 @@ func TestServeCoreToolHandlerStructuredContentOnTheWire(t *testing.T) {
 			srv, sessionID, _ := registerServeSession(t, fc)
 
 			req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
-			res, err := srv.coreToolHandler(sessionID, "t", "")(context.Background(), req)
+			res, err := srv.coreToolHandler(sessionID, "t", "", false)(context.Background(), req)
 			require.NoError(t, err)
 			require.NotNil(t, res)
 
@@ -1603,7 +1603,7 @@ func TestServeCoreToolHandlerCodedErrorReturnsStructuredToolResult(t *testing.T)
 	srv, sessionID, _ := registerServeSession(t, fc)
 
 	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
-	res, err := srv.coreToolHandler(sessionID, "t", "")(context.Background(), req)
+	res, err := srv.coreToolHandler(sessionID, "t", "", false)(context.Background(), req)
 
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -1630,7 +1630,7 @@ func TestServeToolCallTerminatesOnBindingFailure(t *testing.T) {
 
 	ctx := auth.WithIdentity(context.Background(), &auth.Identity{Token: "attacker-token"})
 	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
-	res, err := srv.coreToolHandler(sessionID, "t", "")(ctx, req)
+	res, err := srv.coreToolHandler(sessionID, "t", "", false)(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.True(t, res.IsError)
@@ -2251,7 +2251,7 @@ func TestServeHandlersLabelAuditBackend(t *testing.T) {
 		bi := &audit.BackendInfo{}
 		ctx := audit.WithBackendInfo(context.Background(), bi)
 		req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
-		res, err := srv.coreToolHandler(sessionID, "t", "github-mcp")(ctx, req)
+		res, err := srv.coreToolHandler(sessionID, "t", "github-mcp", false)(ctx, req)
 		require.NoError(t, err)
 		require.NotNil(t, res)
 		assert.False(t, res.IsError)
@@ -2300,7 +2300,7 @@ func TestServeHandlersLabelAuditBackend(t *testing.T) {
 		srv, sessionID, _ := registerServeSession(t, fc)
 
 		req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
-		res, err := srv.coreToolHandler(sessionID, "t", "github-mcp")(context.Background(), req)
+		res, err := srv.coreToolHandler(sessionID, "t", "github-mcp", false)(context.Background(), req)
 		require.NoError(t, err)
 		require.NotNil(t, res)
 		assert.False(t, res.IsError, "a missing BackendInfo must not break the call")

@@ -3530,6 +3530,7 @@ spec:
                             items:
                               type: string
                             type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").
@@ -9348,6 +9349,7 @@ spec:
                             items:
                               type: string
                             type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").

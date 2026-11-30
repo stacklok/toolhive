@@ -378,6 +378,7 @@ type AuthzConfig struct {
 	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
 	// claim's elements. See cedar.ConfigOptions.MultiValuedClaims.
 	// +optional
+	// +listType=atomic
 	MultiValuedClaims []string `json:"multiValuedClaims,omitempty" yaml:"multiValuedClaims,omitempty"`
 }
 

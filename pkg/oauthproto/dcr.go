@@ -42,6 +42,16 @@ type DynamicClientRegistrationRequest struct {
 	SoftwareID string `json:"software_id,omitempty"`
 }
 
+// MaxInlineJWKSSize is the largest inline "jwks" member, in bytes, that a
+// registration request may carry. It fits ten 8192-bit RSA public keys, the
+// most a private_key_jwt registration accepts, with room for kid, use and alg,
+// or a few keys that each carry an x5c certificate chain.
+const MaxInlineJWKSSize = 32 * 1024
+
+// ErrInlineJWKSTooLarge is returned when a registration request's inline
+// "jwks" exceeds MaxInlineJWKSSize.
+var ErrInlineJWKSTooLarge = fmt.Errorf("jwks exceeds %d bytes", MaxInlineJWKSSize)
+
 // UnmarshalJSON decodes the request, accepting trailing "=" padding in the
 // base64url members of an inline "jwks" as go-jose v3 did. It is the inbound
 // registration path's only use; the field type is unchanged so the outbound
@@ -58,6 +68,9 @@ func (r *DynamicClientRegistrationRequest) UnmarshalJSON(data []byte) error {
 	r.JWKS = nil
 	if len(aux.JWKS) == 0 || string(aux.JWKS) == "null" {
 		return nil
+	}
+	if len(aux.JWKS) > MaxInlineJWKSSize {
+		return ErrInlineJWKSTooLarge
 	}
 	jwks, err := UnmarshalJWKS(aux.JWKS)
 	if err != nil {

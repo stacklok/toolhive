@@ -1517,7 +1517,9 @@ But a loopback `http://` issuer combined with `AllowConfidentialClientRegistrati
 
 **Rate limiting on `/oauth/register`.** Because the endpoint is unauthenticated, `Handler` also rate-limits it, by default 1 request/second sustained with a burst of 5 (`pkg/authserver/server/handlers/handler.go`). Set `registration_rate_limit` (`requests_per_second` and `burst`, both positive) in the auth server RunConfig to change it. In the operator CRD it is the embedded auth server's `registrationRateLimit` token bucket: `maxTokens` is the burst and `maxTokens / refillPeriod` the sustained rate, so the default is `maxTokens: 5` with `refillPeriod: 5s`. For a sustained rate R per second with a burst of B, set `maxTokens` to B and `refillPeriod` to B/R: 10 per minute with a burst of 3 is `maxTokens: 3`, `refillPeriod: 18s`. The limiter is a field on `Handler`, so it is per-process — running N replicas behind a load balancer allows roughly N times the configured rate, not a shared global rate. Over the limit the endpoint returns 429 with a `Retry-After` of at most 1/rate seconds, rounded up, minimum 1 (so 1 at the default rate); a partly refilled bucket frees a token sooner.
 
-**DCR client metadata.** Redis persists the complete DCR client shape, including the inline public JWKS and `token_endpoint_auth_signing_alg` for `private_key_jwt` clients. These registrations use the same TTLs as public and secret-based confidential DCR clients: 24 hours until first use, then 30 days of inactivity. A successful token exchange or refresh renews the TTL; reading a client during authorization does not. The in-memory backend applies the same expiry. Pre-provisioned clients are not subject to this DCR retention policy.
+**Rate limiting and query size on `/oauth/authorize`.** Every valid request to the unauthenticated authorization endpoint stores a pending authorization for 10 minutes, so `Handler` limits how fast it stores them: by default 10 per second sustained with a burst of 20 (`DefaultAuthorizeRate` and `DefaultAuthorizeBurst` in `pkg/authserver/server/handlers/handler.go`). Only a request that passed client, redirect URI, and resource validation and is about to store one uses a token, so malformed or unknown-client requests do not drain the bucket. Over the limit the request is redirected to the client's `redirect_uri` with `error=temporarily_unavailable` (RFC 6749 section 4.1.2.1) and nothing is stored. Like the register limiter it is per-process, so N replicas admit about N times the rate, and it is not configurable. Per-process rather than per-IP is deliberate: the rate times the 10-minute TTL caps the pending authorizations one replica can hold at about 6,000 whatever addresses the caller uses, at the cost that a caller with a valid client sending more than 10 authorizations a second delays other users' logins. The endpoint also rejects a query string longer than 8 KiB (`MaxAuthorizeQueryLength`, the nginx default request-line limit) with a 400 `invalid_request` before the client is looked up, without redirecting, and logs the rejection at WARN. Repeated scopes in the `scope` parameter are stored once.
+
+**DCR client metadata.** Redis persists the complete DCR client shape, including the inline public JWKS and `token_endpoint_auth_signing_alg` for `private_key_jwt` clients. These registrations use the same TTLs as public and secret-based confidential DCR clients: 24 hours until first use, then 30 days of inactivity. A successful token exchange or refresh renews the TTL; reading a client during authorization does not. The in-memory backend applies the same expiry. Pre-provisioned clients are not subject to this DCR retention policy. Repeated `grant_types` and `response_types` values in a registration request, or in a Client ID Metadata Document, are stored once, in the order first seen; the registration response reports the deduplicated lists.
 
 ### Enabling `private_key_jwt` Dynamic Client Registration
 
@@ -1538,8 +1540,14 @@ mandatory and must match a key in the set. The accepted algorithms are `RS256`,
 (EdDSA is excluded because the pinned fosite version cannot verify it — see
 `crypto.SupportedClientKeyAlgorithms`). RSA keys must have a 2048–8192-bit
 modulus and an odd public exponent between 3 and 65537, and a registration may
-carry at most 10 inline JWKS keys. The registration response contains the
-client metadata and no `client_secret`.
+carry at most 10 inline JWKS keys. The inline `jwks` member may be at most
+32 KiB, `x5c` chains included, and a key carrying private or symmetric key
+members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, or `priv`) is refused
+before the key set is parsed. Both
+answer 400 `invalid_client_metadata`; a private key keeps the description
+`jwks must contain valid public signing keys`. Operator-configured JWKS files
+are refused on the same private members. The registration response contains
+the client metadata and no `client_secret`.
 
 Stored `private_key_jwt` clients are checked against these rules again every
 time they are loaded. A client registered before the limits existed whose keys

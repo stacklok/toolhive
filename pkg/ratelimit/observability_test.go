@@ -451,6 +451,49 @@ func TestRateLimitSpanAttributes_NoApplicableBucketIsAllowed(t *testing.T) {
 	requireRateLimitSpanAttributes(t, spans[0], "allowed", "none")
 }
 
+func TestRateLimitSpanAttributes_ToolNameOnlyForConfiguredTools(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		scope        string
+		toolName     string
+		wantToolName any
+	}{
+		{name: "configured shared tool", scope: rateLimitScopeShared, toolName: "search", wantToolName: "search"},
+		{name: "configured per-user tool", scope: rateLimitScopePerUser, toolName: "search", wantToolName: "search"},
+		{name: "unconfigured tool", scope: rateLimitScopeShared, toolName: "client-supplied-tool", wantToolName: nil},
+		{name: "no tool", scope: rateLimitScopeShared, toolName: "", wantToolName: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client, _ := newTestClient(t)
+			limiter, err := newLimiter(
+				client,
+				"test-ns",
+				"test-server",
+				newSpanTestRateLimitConfig(t, tt.scope, rateLimitOperationTool),
+				nil,
+			)
+			require.NoError(t, err)
+
+			tracerProvider, recorder := newRateLimitTracerProvider(t)
+			ctx, span := tracerProvider.Tracer("rate-limit-test").Start(t.Context(), "request")
+			_, err = limiter.Allow(ctx, tt.toolName, "alice")
+			require.NoError(t, err)
+			span.End()
+
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			attributes := spanAttributeMap(spans[0])
+			assert.Equal(t, tt.wantToolName, attributes["rate_limit.tool_name"])
+			assert.Equal(t, "alice", attributes["rate_limit.user_id"])
+		})
+	}
+}
+
 func TestRateLimitSpanAttributes_RedisErrorLeavesOutcomeUnset(t *testing.T) {
 	t.Parallel()
 	client, redisServer := newTestClient(t)

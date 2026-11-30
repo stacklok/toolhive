@@ -171,7 +171,8 @@ func (t *rateLimitTelemetry) recordCheckLatency(ctx context.Context, duration ti
 // targeted. This lives on the span rather than on toolhive_rate_limit_decisions_total
 // because user identity is unbounded: as a metric attribute it would create one time
 // series per caller per bucket. On a span it costs nothing and answers "which user is
-// being throttled", which the counter alone cannot.
+// being throttled", which the counter alone cannot. Callers must pass only a toolName
+// that has a configured bucket, since the value is otherwise client-controlled.
 func recordRateLimitSpanAttribution(ctx context.Context, toolName, userID string) {
 	attrs := make([]attribute.KeyValue, 0, 2)
 	if toolName != "" {

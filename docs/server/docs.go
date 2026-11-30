@@ -1017,6 +1017,10 @@ const docTemplate = `{
                     "oidc_config": {
                         "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
                     },
+                    "required": {
+                        "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior: a failed OIDC discovery stops\nthe server. False lets the server start without it; discovery is then\nretried in the background and logins through this upstream fail with\ntemporarily_unavailable until it succeeds. Only an \"oidc\" upstream with a\npre-provisioned client_id may set false, and never the first upstream,\nwhich leads every authorization chain.",
+                        "type": "boolean"
+                    },
                     "type": {
                         "description": "Type specifies the provider type: \"oidc\" or \"oauth2\".",
                         "type": "string"

@@ -5754,6 +5754,12 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Required.Set {
+			e.FieldStart("required")
+			s.Required.Encode(e)
+		}
+	}
+	{
 		if s.Type.Set {
 			e.FieldStart("type")
 			s.Type.Encode(e)
@@ -5761,12 +5767,13 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [5]string{
+var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [6]string{
 	0: "display_name",
 	1: "name",
 	2: "oauth2_config",
 	3: "oidc_config",
-	4: "type",
+	4: "required",
+	5: "type",
 }
 
 // Decode decodes AuthenticationUpstreamRunConfig from json.
@@ -5816,6 +5823,16 @@ func (s *AuthenticationUpstreamRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"oidc_config\"")
+			}
+		case "required":
+			if err := func() error {
+				s.Required.Reset()
+				if err := s.Required.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"required\"")
 			}
 		case "type":
 			if err := func() error {

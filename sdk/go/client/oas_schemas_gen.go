@@ -3081,6 +3081,14 @@ type AuthenticationUpstreamRunConfig struct {
 	Name         OptString                                `json:"name"`
 	OAuth2Config OptAuthenticationOAuth2UpstreamRunConfig `json:"oauth2_config"`
 	OidcConfig   OptAuthenticationOIDCUpstreamRunConfig   `json:"oidc_config"`
+	// Required controls whether this upstream must be reachable at startup.
+	// Unset or true keeps the fail-fast behavior: a failed OIDC discovery stops
+	// the server. False lets the server start without it; discovery is then
+	// retried in the background and logins through this upstream fail with
+	// temporarily_unavailable until it succeeds. Only an "oidc" upstream with a
+	// pre-provisioned client_id may set false, and never the first upstream,
+	// which leads every authorization chain.
+	Required OptBool `json:"required"`
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type OptString `json:"type"`
 }
@@ -3103,6 +3111,11 @@ func (s *AuthenticationUpstreamRunConfig) GetOAuth2Config() OptAuthenticationOAu
 // GetOidcConfig returns the value of OidcConfig.
 func (s *AuthenticationUpstreamRunConfig) GetOidcConfig() OptAuthenticationOIDCUpstreamRunConfig {
 	return s.OidcConfig
+}
+
+// GetRequired returns the value of Required.
+func (s *AuthenticationUpstreamRunConfig) GetRequired() OptBool {
+	return s.Required
 }
 
 // GetType returns the value of Type.
@@ -3128,6 +3141,11 @@ func (s *AuthenticationUpstreamRunConfig) SetOAuth2Config(val OptAuthenticationO
 // SetOidcConfig sets the value of OidcConfig.
 func (s *AuthenticationUpstreamRunConfig) SetOidcConfig(val OptAuthenticationOIDCUpstreamRunConfig) {
 	s.OidcConfig = val
+}
+
+// SetRequired sets the value of Required.
+func (s *AuthenticationUpstreamRunConfig) SetRequired(val OptBool) {
+	s.Required = val
 }
 
 // SetType sets the value of Type.

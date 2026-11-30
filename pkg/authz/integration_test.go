@@ -1295,6 +1295,8 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 		upstreamToken string
 		requestClaims jwt.MapClaims
 		noIDToken     bool
+		// idToken, when set, replaces the provider's stored upstreamIDToken.
+		idToken       string
 		expectAllowed bool
 	}{
 		{
@@ -1334,7 +1336,8 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 			// id_token, so an opaque access token leaves no upstream claim source at
 			// all. Denying outright would leave those deployments no configuration
 			// that recovers, so the pre-#6048 behaviour stands — with the principal
-			// being ToolHive's internal user ID rather than the upstream subject.
+			// being ToolHive's internal user ID rather than the upstream subject
+			// (#6053).
 			name:          "opaque_upstream_token_without_id_token_falls_back",
 			upstreamToken: "ya29.opaque-google-style-token",
 			noIDToken:     true,
@@ -1344,6 +1347,20 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 				"name":  "Alice",
 			},
 			expectAllowed: true,
+		},
+		{
+			// A stored id_token that does not parse is not the no-id_token case:
+			// falling back would hand the request a different principal, so it
+			// denies. The request-token claims here would pass the gate, so a
+			// permit would mean the fallback had been taken.
+			name:          "opaque_upstream_token_with_unparsable_id_token_denies",
+			upstreamToken: "ya29.opaque-google-style-token",
+			idToken:       "not-base64.not-base64.not-base64",
+			requestClaims: jwt.MapClaims{
+				"sub":   "7f3c1e64-9b2a-4d51-8e77-1c0a5f3b9d42",
+				"email": "alice@example.com",
+			},
+			expectAllowed: false,
 		},
 		{
 			// A JWT-shaped but unparsable upstream token must stay a hard deny:
@@ -1386,7 +1403,11 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 				UpstreamTokens: map[string]string{providerName: tt.upstreamToken},
 			}
 			if !tt.noIDToken {
-				identity.UpstreamIDTokens = map[string]string{providerName: upstreamIDToken}
+				idToken := tt.idToken
+				if idToken == "" {
+					idToken = upstreamIDToken
+				}
+				identity.UpstreamIDTokens = map[string]string{providerName: idToken}
 			}
 			httpReq = httpReq.WithContext(auth.WithIdentity(httpReq.Context(), identity))
 

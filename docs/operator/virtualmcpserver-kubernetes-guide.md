@@ -812,7 +812,18 @@ source instead: its `sub` is the principal, so a rule keyed on
 does for a JWT access token, and its other claims pass the same "never taken"
 list above — so `email`, `name` and group or role claims come through, and
 `iss`, `aud`, `nonce`, `scope` and `client_id` do not. These requests are labelled
-`upstream:<provider>`, like the JWT path.
+`upstream:<provider>`, like the JWT path. As on that path the `id_token` is used
+after it expires. A stored `id_token` that cannot be parsed denies the request
+rather than falling back, since falling back would silently change the principal.
+
+How far that `id_token` is trusted depends on the upstream's `type`. An `oidc`
+upstream verifies it (signature, issuer, audience, nonce) at login. An `oauth2`
+upstream stores any `id_token` the token response happens to carry **without
+validating it**, and does not compare its `sub` with the identity it resolved
+from the userinfo endpoint — it is trusted only as far as it arrived over TLS
+from the provider's token endpoint. If your provider supports OpenID Connect,
+configure it as `type: oidc` rather than adding `openid` to an `oauth2`
+upstream's scopes.
 
 > **Upgrading: opaque upstream access tokens**
 >
@@ -825,6 +836,10 @@ list above — so `email`, `name` and group or role claims come through, and
 >   keyed on `Client::"<upstream-subject>"` starts;
 > * in a multi-upstream chain `claim_email` now names the pinned provider's email
 >   rather than the first configured upstream's;
+> * group and role claims the `id_token` asserts now reach Cedar, so `permit` and
+>   `forbid` rules keyed on `THVGroup` can start matching;
+> * a stored `id_token` that cannot be parsed now denies the request instead of
+>   being ignored;
 > * claims that only the ToolHive-issued token carried — `claim_client_id`, plus
 >   its own `claim_iss`, `claim_aud` and `claim_exp` — are no longer visible, so a
 >   policy gating tool access on a specific OAuth client via `claim_client_id`
@@ -840,11 +855,11 @@ claims instead:
 - **Tokens that can have no upstream session at all** — those minted by the RFC
   8693 delegation grant or the RFC 7523 JWT-bearer grant. No upstream ever logged
   the subject in, so no upstream credential exists to read.
-- **Upstreams whose access token is opaque and that have no usable `id_token`**
-  either. That is a pure OAuth 2.0 upstream never asked for the `openid` scope —
-  a GitHub OAuth app is the common case. With no upstream claim source at all,
-  evaluation degrades to the request token's claims, so the principal is
-  ToolHive's internal user ID rather than the upstream subject.
+- **Upstreams whose access token is opaque and that have no stored `id_token`**
+  either. That is a pure OAuth 2.0 upstream (`type: oauth2`) — a GitHub OAuth
+  app is the common case. With no upstream claim source at all, evaluation
+  degrades to the request token's claims, so the principal is ToolHive's internal
+  user ID rather than the upstream subject.
 
 Every request carries a `thv_claim_source` attribute naming which trust root
 asserted the claims Cedar saw — `upstream:<provider>` on the normal path above,
@@ -861,8 +876,8 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
 
 On both fallback paths the token carries no upstream attributes, so policies
 keyed on `groups`, `roles` or similar will not match. What `email` and `name`
-hold depends on the path: on the opaque path they are mirrored from the
-**first** upstream in the chain, which is not necessarily the one you pinned, so
+hold depends on the path: on the opaque path with no `id_token` they are
+mirrored from the **first** upstream in the chain, which is not necessarily the one you pinned, so
 a multi-upstream chain pinned to a later leg can see another provider's email.
 Session-less tokens differ by grant, and JWT-bearer tokens carry neither. See
 [What the fallback claims actually
@@ -880,15 +895,21 @@ An OAuth 2.0 upstream that was never asked for the `openid` scope has no stored
 claim stays absent. With an opaque access token there is no upstream claim source
 at all, and only in that case does Cedar evaluate the claims of the token the
 client presented — so the principal is ToolHive's internal user ID rather than the
-upstream subject, and a rule keyed on the upstream subject will not match.
-Requesting the `openid` scope for that upstream is what fixes it. Either way the
-proxy says so once per 30s:
+upstream subject, and a rule keyed on the upstream subject will not match. Where
+the provider supports OpenID Connect, configuring it as `type: oidc` fixes this
+with a verified `id_token`. Where it does not — GitHub OAuth apps, such as the
+`github` upstream in the example above — no configuration fixes it yet: pinning
+`primaryUpstreamProvider: github` in that example gives a principal that is the
+internal user ID and an `email` that is okta's, as the first upstream. Projecting
+the upstream subject onto the request identity is tracked in
+[#6053](https://github.com/stacklok/toolhive/issues/6053). Either way the proxy
+says so once per 30s:
 
 ```
 WARN no upstream ID token stored for provider; policies referencing claims the
      access token omits will deny provider=okta
 
-WARN no usable upstream ID token for provider with an opaque access token;
+WARN no upstream ID token stored for provider with an opaque access token;
      falling back to the claims of the ToolHive-issued token, so the Cedar
      principal is ToolHive's internal user ID rather than the upstream subject
      provider=github

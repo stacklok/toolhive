@@ -934,9 +934,9 @@ principal and the context, naming the trust root behind the claims:
 | Value | Meaning |
 | --- | --- |
 | `request` | No `primaryUpstreamProvider` is configured. Claims come from the request's token, and no provenance was ever demanded. |
-| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
+| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token — or, when the access token is opaque, from that id_token alone (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
 | `request:no-upstream-session` | The validated embedded-auth-server token was proven to have been minted with no upstream login, so no upstream credential can exist for it. |
-| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, so evaluation degraded to the request token's claims. |
+| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, and that upstream has no stored id_token to read instead (a pure OAuth 2.0 upstream), so evaluation degraded to the request token's claims. |
 
 Where a fallback value comes from is covered under [What the fallback claims
 actually are](#what-the-fallback-claims-actually-are) below.
@@ -984,7 +984,8 @@ roles and client scopes on that registration.
   `sid`, `client_id`, `typ`, `token_use`, `uti`, `rh`, `idtyp`, `ver`, `cnf`,
   `appid`, `appidacr`, `azpacr`, `cid`, `gty`, `allowed-origins`,
   `session_state`, `xms_cc`, `acrs`), the delegated grant (`scope`, `scp`,
-  `act`, `may_act`, `authorization_details`), and `sub`.
+  `act`, `may_act`, `authorization_details`), and `sub` (except for an opaque
+  access token, below).
 - **Group and role claims come from one token**: if the access token carries
   a list under any claim group extraction reads (`group_claim_name`,
   `role_claim_name` — `groupClaimName` and `roleClaimName` on the operator CRDs
@@ -1018,6 +1019,32 @@ roles and client scopes on that registration.
   refresh for authorization, so on Entra ID prefer group and role claims in the
   access token.
 
+**Opaque access tokens.** When the upstream's access token is not a JWT
+(Google's `ya29.…`, GitHub's `gho_…`), it has no claims to fill, so the same
+upstream's id_token is the whole claim source: its `sub` becomes the principal,
+and its other claims pass the same "never filled" list. The request is still
+labelled `upstream:<provider>`, and the id_token is still used after it expires.
+A stored id_token that cannot be parsed denies the request rather than falling
+back, since falling back would silently change the principal. Only an upstream
+with no stored id_token at all falls back to `request:upstream-opaque`.
+
+An `oidc` upstream verifies its id_token at login. An `oauth2` upstream stores
+any id_token its token response carries without validating it, and does not
+compare its `sub` with the identity it resolved from the userinfo endpoint. If
+the provider supports OpenID Connect, configure it as an `oidc` upstream rather
+than adding `openid` to an `oauth2` upstream's scopes.
+
+> **Upgrading: opaque upstream access tokens**
+>
+> Earlier releases evaluated the ToolHive-issued token whenever the access token
+> was opaque. With an id_token stored, the principal is now the upstream subject
+> rather than ToolHive's internal user ID, `claim_email` is the pinned upstream's,
+> group and role claims from the id_token reach Cedar, `claim_client_id` and the
+> ToolHive-issued token's own `claim_iss`, `claim_aud` and `claim_exp` are no
+> longer visible, `thv_claim_source` changes from `request:upstream-opaque` to
+> `upstream:<provider>`, and an unparsable stored id_token denies. Review rules
+> keyed on any of these before upgrading.
+
 > **Upgrading: claims from the id_token**
 >
 > Releases v0.41.0 through v0.69.1 fill only `name` and `email` from the
@@ -1040,8 +1067,12 @@ Both labels mean evaluation fell back to the claims in the ToolHive-issued token
 the client presented, but the two paths put different things in that token.
 
 On `request:upstream-opaque` the token is an ordinary login-issued access token.
-Its `name` and `email` are mirrored from the identity resolved at the **first**
-upstream in the authorization chain, which need not be the provider you pinned.
+Its `sub` is ToolHive's internal user ID, not the upstream subject, so a rule
+keyed on `Client::"<upstream-subject>"` cannot match. Its `name` and `email` are
+mirrored from the identity resolved at the **first** upstream in the
+authorization chain, which need not be the provider you pinned. Exposing the
+pinned upstream's own subject on this path is tracked in
+[#6053](https://github.com/stacklok/toolhive/issues/6053).
 
 On `request:no-upstream-session` the values depend on the grant. An RFC 8693
 delegated token copies `name` and `email` from its subject token — which is the

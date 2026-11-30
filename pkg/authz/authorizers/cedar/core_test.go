@@ -1504,10 +1504,11 @@ func TestAuthorizeWithJWTClaims_UpstreamProvider(t *testing.T) {
 					providerName: "opaque-token-cannot-be-parsed",
 				},
 			},
-			// Opaque upstream tokens (Google's ya29.*, GitHub's gho_*, etc.)
-			// trigger the fallback to identity.Claims. Here the request-token
-			// sub does not match the policy, so authorization is correctly
-			// denied based on policy evaluation rather than a parse-time error.
+			// An opaque upstream token (Google's ya29.*, GitHub's gho_*, etc.)
+			// with no stored id_token triggers the fallback to identity.Claims.
+			// Here the request-token sub does not match the policy, so
+			// authorization is correctly denied based on policy evaluation
+			// rather than a parse-time error.
 			wantAuthorize: false,
 		},
 		{
@@ -1521,10 +1522,11 @@ func TestAuthorizeWithJWTClaims_UpstreamProvider(t *testing.T) {
 					providerName: "opaque-token-cannot-be-parsed",
 				},
 			},
-			// When the upstream token is not a JWT, Cedar evaluates against
-			// the request-token claims. The embedded auth server already
-			// mirrors the upstream OIDC sub/email/name into its issued token,
-			// so a policy referencing claim_sub still matches the user.
+			// When the upstream token is not a JWT and no id_token is stored,
+			// Cedar evaluates against the request-token claims, so a policy
+			// matching the request token's own sub permits. That sub is
+			// ToolHive's internal user ID, not the upstream subject; see
+			// TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal.
 			wantAuthorize: true,
 		},
 		{
@@ -2207,9 +2209,10 @@ func TestResolveClaimsUpstreamSupplement(t *testing.T) {
 // internal user UUID and attributing the first configured upstream's profile to
 // the pinned provider.
 //
-// The one exception is a provider with no usable id_token — a pure OAuth 2.0
+// The one exception is a provider with no stored id_token — a pure OAuth 2.0
 // upstream never asked for `openid` — which has no upstream claim source at all
-// and still evaluates the ToolHive-issued token's claims.
+// and still evaluates the ToolHive-issued token's claims. A stored id_token that
+// does not parse is an error rather than that fallback.
 func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 	t.Parallel()
 
@@ -2236,6 +2239,7 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 		idTokens   map[string]string
 		wantClaims jwt.MapClaims
 		wantSource string
+		wantErr    string
 	}{
 		{
 			// The principal becomes the upstream subject, and the profile claims
@@ -2344,12 +2348,13 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 			wantSource: claimSourceUpstreamOpaque,
 		},
 		{
-			// A corrupt stored id_token is the no-id_token case, not a hard failure:
-			// the same fallback keeps the workload usable.
-			name:       "unparsable_id_token_falls_back_to_the_toolhive_issued_claims",
-			idTokens:   map[string]string{providerName: "not-base64.not-base64.not-base64"},
-			wantClaims: jwt.MapClaims(asIssuedClaims),
-			wantSource: claimSourceUpstreamOpaque,
+			// A stored id_token that does not parse is NOT the no-id_token case.
+			// Falling back would switch the principal to ToolHive's internal user
+			// ID, so a forbid keyed on the upstream subject would stop matching —
+			// the same reason a JWT-shaped access token that fails to parse denies.
+			name:     "unparsable_id_token_is_an_error",
+			idTokens: map[string]string{providerName: "not-base64.not-base64.not-base64"},
+			wantErr:  `failed to parse upstream ID token for provider "google"`,
 		},
 	}
 
@@ -2372,13 +2377,19 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 			claimsBefore := maps.Clone(asIssuedClaims)
 
 			resolved, source, err := authorizer.(*Authorizer).resolveClaims(identity)
+			// Identity MUST NOT be modified after it is placed in the request
+			// context, since it is read concurrently.
+			assert.Equal(t, claimsBefore, asIssuedClaims, "identity claims must not be mutated")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, resolved)
+				assert.Empty(t, source)
+				return
+			}
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.wantClaims, resolved)
 			assert.Equal(t, tt.wantSource, source)
-			// Identity MUST NOT be modified after it is placed in the request
-			// context, since it is read concurrently.
-			assert.Equal(t, claimsBefore, asIssuedClaims, "identity claims must not be mutated")
 		})
 	}
 }
@@ -2709,9 +2720,11 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 	tests := []struct {
 		name          string
 		idTokenClaims jwt.MapClaims
+		// rawIDToken, when set, is stored verbatim instead of idTokenClaims.
+		rawIDToken    string
 		noIDToken     bool
 		wantAuthorize bool
-		wantErr       bool
+		wantErr       string
 	}{
 		{
 			// The principal is the upstream subject, so the forbid matches.
@@ -2736,7 +2749,15 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 			// stand in, so this fails closed instead of reaching the permit.
 			name:          "id_token_without_sub_fails_closed",
 			idTokenClaims: jwt.MapClaims{"email": "bob@example.com"},
-			wantErr:       true,
+			wantErr:       ErrMissingPrincipal.Error(),
+		},
+		{
+			// A stored id_token that does not parse denies outright. Falling back
+			// to the ToolHive-issued token instead would make the principal
+			// asSubject, so the forbid on the upstream subject could never match.
+			name:       "unparsable_id_token_fails_closed",
+			rawIDToken: "not-base64.not-base64.not-base64",
+			wantErr:    "failed to parse upstream ID token",
 		},
 		{
 			// Pure OAuth 2.0 upstream: no id_token exists, so the ToolHive-issued
@@ -2758,9 +2779,11 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 				UpstreamTokens: map[string]string{providerName: opaqueToken},
 			}
 			if !tt.noIDToken {
-				identity.UpstreamIDTokens = map[string]string{
-					providerName: makeUnsignedJWT(tt.idTokenClaims),
+				idToken := tt.rawIDToken
+				if idToken == "" {
+					idToken = makeUnsignedJWT(tt.idTokenClaims)
 				}
+				identity.UpstreamIDTokens = map[string]string{providerName: idToken}
 			}
 			ctx := auth.WithIdentity(context.Background(), identity)
 
@@ -2772,8 +2795,8 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 				nil,
 			)
 
-			if tt.wantErr {
-				require.ErrorIs(t, err, ErrMissingPrincipal)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 				assert.False(t, authorized)
 				return
 			}
@@ -5585,10 +5608,30 @@ func TestAuthorizeWithJWTClaims_ClaimSourceAttribute(t *testing.T) {
 					Subject: "thv-user",
 					Claims:  map[string]any{"sub": "thv-user"},
 				},
-				// GitHub-style opaque token: a credential exists but its claims
-				// cannot be read, so evaluation silently degrades to request
-				// claims. This label is the only way a policy can see that.
+				// GitHub-style opaque token with no stored id_token: a credential
+				// exists but its claims cannot be read, so evaluation silently
+				// degrades to request claims. This label is the only way a policy
+				// can see that.
 				UpstreamTokens: map[string]string{providerName: "gho_opaque_access_token"},
+			},
+			wantAuthorize: true,
+		},
+		{
+			// With the same provider's id_token stored, an opaque access token is
+			// no degradation: the id_token is the claim source, and the upstream
+			// is the trust root.
+			name:         "opaque_upstream_token_with_id_token_names_the_provider",
+			policySource: claimSourceUpstreamPrefix + providerName,
+			provider:     providerName,
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{
+					Subject: "thv-user",
+					Claims:  map[string]any{"sub": "thv-user"},
+				},
+				UpstreamTokens: map[string]string{providerName: "gho_opaque_access_token"},
+				UpstreamIDTokens: map[string]string{
+					providerName: makeUnsignedJWT(jwt.MapClaims{"sub": "upstream-user"}),
+				},
 			},
 			wantAuthorize: true,
 		},

@@ -42,8 +42,9 @@ func TestUpstreamSessionWithoutRowsEndToEnd(t *testing.T) {
 		providerName   = "google"
 	)
 
-	// The opaque upstream token makes Cedar fall back to the request token's
-	// claims, so the control case authorizes on the email the login mirrored.
+	// The opaque upstream token, stored without an id_token, makes Cedar fall back
+	// to the request token's claims, so the control case authorizes on the email
+	// the login mirrored.
 	authorizer, err := NewCedarAuthorizer(ConfigOptions{
 		Policies: []string{`
 			permit(principal, action == Action::"call_tool", resource == Tool::"deploy")

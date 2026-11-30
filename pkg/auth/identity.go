@@ -214,12 +214,14 @@ type Identity struct {
 	//     exchange and surfaces the resulting `invalid_grant`. So such a caller must
 	//     either check `exp` first or be prepared to handle that failure.
 	//   - READING identity claims out of it — as the Cedar authorizer does for the
-	//     claims an upstream access token omits, profile and group alike — is not
-	//     subject to expiry at all. The token is evidence that the upstream asserted
-	//     something at login, and expiry says nothing about whether that assertion
-	//     happened. Rejecting it once expired would flip an authorization decision
-	//     mid-session, since sessions outlive ID tokens by days — and it would do so
-	//     for every user at once, which is worse than the staleness it would avoid.
+	//     claims an upstream access token omits, profile and group alike, and for
+	//     every claim, the principal included, when that access token is opaque —
+	//     is not subject to expiry at all. The token is evidence that the upstream
+	//     asserted something at login, and expiry says nothing about whether that
+	//     assertion happened. Rejecting it once expired would flip an authorization
+	//     decision mid-session, since sessions outlive ID tokens by days — and it
+	//     would do so for every user at once, which is worse than the staleness it
+	//     would avoid.
 	//     Read the claims as facts the upstream asserted when it issued the token:
 	//     a group revoked upstream keeps evaluating as granted until the stored ID
 	//     token is replaced, which happens on a refresh that rotates it (see

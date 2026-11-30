@@ -136,9 +136,17 @@ type ResolvedCapabilities struct {
 	// SupportsSampling is true if any backend supports sampling.
 	SupportsSampling bool
 
-	// SignInNames maps each aggregated backend ID to its sign-in tool name.
-	// It is nil unless sign-in tools are enabled (WithSignInTools).
+	// SignInNames maps each reserved backend ID to its sign-in tool name.
+	// A nil map means sign-in tools are off (WithSignInTools not set); the core
+	// relies on that. It is carried onto AggregatedCapabilities by
+	// MergeCapabilities.
 	SignInNames map[string]string
+
+	// Pending maps a backend ID to the authorization it needs, for each queried
+	// backend that answered with no capabilities because the caller has not
+	// connected the upstream provider. It is nil when no backend is pending and
+	// is carried onto AggregatedCapabilities by MergeCapabilities.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedTool represents a tool after conflict resolution.
@@ -232,17 +240,18 @@ type AggregatedCapabilities struct {
 	// Pending maps a backend ID to the authorization it needs. A backend
 	// listed here answered with no capabilities because the caller has not
 	// connected the upstream provider, so it contributes nothing to this view.
-	// It is for consumers that need to know which backends are waiting for the
-	// user to connect a provider. It is filled before admission, so a consumer
-	// must filter it by admission before exposing it to a caller. A pending
-	// backend is never in UnavailableLists. It is nil when no backend is
-	// pending.
+	// A pending backend is never in UnavailableLists. When sign-in tools
+	// are on (SignInNames non-nil), a view with a non-empty Pending describes
+	// one caller at one moment and must not be cached.
+	// It is nil when no backend is pending.
 	Pending map[string]*authtypes.DelegatedAuthRequiredError
 
-	// SignInNames maps the ID of every aggregated backend, pending or not, to
-	// the name of its sign-in tool. Those names are reserved: no backend tool
-	// is advertised under one. It is nil unless sign-in tools are enabled
-	// (WithSignInTools).
+	// SignInNames maps the ID of every backend in the view, pending or not, to
+	// the name of its sign-in tool, except that a name several backends share
+	// is recorded for its owner only (see WithSignInTools). A backend that
+	// failed discovery is in it but not in Pending. Those names are reserved:
+	// no backend tool is advertised under one. A nil map means sign-in tools are off
+	// (WithSignInTools not set); the core relies on that.
 	SignInNames map[string]string
 }
 

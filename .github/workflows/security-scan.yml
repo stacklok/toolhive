@@ -72,7 +72,7 @@ jobs:
       - name: Report findings
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          version: "1.33.0"
+          version: "1.33.1"
           inputs: .github/
           persona: regular
 
@@ -90,7 +90,7 @@ jobs:
       - name: Fail on new findings
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
-          version: "1.33.0"
+          version: "1.33.1"
           inputs: .github/
           persona: regular
           min-severity: medium

@@ -137,22 +137,27 @@ Modern, `tool "<name>" not found` on Legacy), not a result naming the provider.
 When that backend is the only one, `initialize` (Legacy) and `server/discover`
 (Modern) succeed, the tool list is empty, and Modern `server/discover` does not
 advertise `tools`. A call-bound per-server list call for it gets 403
-`server_not_found`, where it used to get 503 when no backend answered.
+`server_not_found`, because a pending backend offers the caller nothing; it used
+to get 503 when no backend answered.
 
 Any other credential failure while listing, such as an unavailable credential
 or a refresh that failed for a temporary reason, still leaves the backend out
-of the view. If no backend
-returns capabilities, discovery itself fails instead of producing a tool list.
-On a Modern backend, when the read fails on an optional list (resources,
-resource templates, or prompts) after the tool list succeeded, that list is
-empty and vMCP logs a warning that names the credential failure.
+of the view. If no backend returns capabilities, discovery itself fails instead
+of producing a tool list. On a Modern backend, when the read fails on an
+optional list (resources, resource templates, or prompts) after the tool list
+succeeded, that list is empty and vMCP logs a warning that names the credential
+failure. A Modern backend with no tools capability whose optional lists fail the
+delegated credential read is reported with unavailable lists, not as pending.
 
-The view is cached for 30 seconds like any other, so a newly connected provider
-can take up to that long to show. On Legacy, a session keeps the view it
-started with, so the reliable way to pick up newly visible tools is a fresh
-session. A `list_changed` resync triggered by a notification from an eligible
-backend can also update a live session, but connecting a provider does not
-trigger one.
+The view is cached for 30 seconds like any other. On Modern, the next request
+after that window shows the newly connected backend. On Legacy, a session whose
+tool store is empty (for example, every backend was pending) picks up the tools
+on its next `tools/list` or `tools/call` after the window, with no
+`list_changed` notification. A Legacy session that already has tools keeps them
+until a new session starts. Resources, resource templates, and prompts are not
+refreshed in either case. A `list_changed` resync triggered by a notification
+from an eligible backend can also update a live session, but connecting a
+provider does not trigger one.
 
 In code mode, a script's tool call (`execute_tool_script`) does not go through
 these renderers. The script receives the error text, which is the same text

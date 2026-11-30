@@ -1042,6 +1042,11 @@ func TestDefaultAggregator_PendingBackend(t *testing.T) {
 
 	t.Run("other errors still drop the backend", func(t *testing.T) {
 		t.Parallel()
+		elicitation, err := vmcp.NewURLElicitation("id-1", "https://example.com/connect", "Connect your account")
+		require.NoError(t, err)
+		elicitationErr, err := vmcp.NewURLElicitationRequiredError(elicitation)
+		require.NoError(t, err)
+		var typedNil *authtypes.DelegatedAuthRequiredError
 		tests := []struct {
 			name string
 			err  error
@@ -1052,6 +1057,15 @@ func TestDefaultAggregator_PendingBackend(t *testing.T) {
 				err:  fmt.Errorf("provider %q: %w", "github", authtypes.ErrUpstreamTokenNotFound),
 			},
 			{name: "plain error", err: errors.New("connection failed")},
+			{
+				name: "authorization denial outranks the credential failure",
+				err:  fmt.Errorf("%w: %w", vmcp.ErrAuthorizationFailed, needsAuth),
+			},
+			{
+				name: "URL elicitation outranks the credential failure",
+				err:  fmt.Errorf("%w: %w", elicitationErr, needsAuth),
+			},
+			{name: "typed nil credential error", err: fmt.Errorf("x: %w", typedNil)},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -1072,11 +1086,30 @@ func TestDefaultAggregator_PendingBackend(t *testing.T) {
 		}
 	})
 
+	t.Run("Resolve and Merge carry the pending backends", func(t *testing.T) {
+		t.Parallel()
+		agg := NewDefaultAggregator(nil, nil, nil, nil)
+		capabilities := map[string]*BackendCapabilities{
+			"pending": {BackendID: "pending", Pending: needsAuth},
+			"healthy": {BackendID: "healthy", Tools: []vmcp.Tool{newTestTool("healthy_tool", "healthy")}},
+		}
+
+		resolved, err := agg.ResolveConflicts(context.Background(), capabilities)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth}, resolved.Pending)
+
+		registry := vmcp.NewImmutableRegistry([]vmcp.Backend{newTestBackend("pending"), newTestBackend("healthy")})
+		aggregated, err := agg.MergeCapabilities(context.Background(), resolved, registry)
+		require.NoError(t, err)
+		assert.Equal(t, resolved.Pending, aggregated.Pending)
+	})
+
 	t.Run("AggregateCapabilities reports pending backends", func(t *testing.T) {
 		t.Parallel()
 		tests := []struct {
 			name        string
 			pending     []string
+			failed      []string
 			healthy     []string
 			wantTools   []string
 			wantPending map[string]*authtypes.DelegatedAuthRequiredError
@@ -1091,6 +1124,12 @@ func TestDefaultAggregator_PendingBackend(t *testing.T) {
 				pending:     []string{"pending"},
 				healthy:     []string{"healthy"},
 				wantTools:   []string{"healthy_tool"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth},
+			},
+			{
+				name:        "one pending and one failed backend returns a view",
+				pending:     []string{"pending"},
+				failed:      []string{"failed"},
 				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth},
 			},
 			{
@@ -1110,11 +1149,19 @@ func TestDefaultAggregator_PendingBackend(t *testing.T) {
 					isPending[id] = true
 					backends = append(backends, newTestBackend(id))
 				}
+				isFailed := map[string]bool{}
+				for _, id := range tt.failed {
+					isFailed[id] = true
+					backends = append(backends, newTestBackend(id))
+				}
 				for _, id := range tt.healthy {
 					backends = append(backends, newTestBackend(id))
 				}
 				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+						if isFailed[target.WorkloadID] {
+							return nil, errors.New("connection failed")
+						}
 						if isPending[target.WorkloadID] {
 							return nil, needsAuth
 						}

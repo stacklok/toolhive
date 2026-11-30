@@ -87,7 +87,7 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 	if failure == "no canonical user" {
 		// For a valid PlatformUserID, the real reader supplies the canonical user.
 		// Inject the storage-side failure instead of changing the admitted identity.
-		fault := &canonicalUserFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: &missingCanonicalUser}
+		fault := &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: &missingCanonicalUser}
 		outgoingReader = upstreamtoken.NewInProcessService(fault, as.UpstreamTokenRefresher())
 	}
 	incoming := credentialIncoming(t, as, reader, credentialIssuer)
@@ -146,8 +146,8 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 	assert.NotContains(t, response.Body.String(), storage.ErrNoCanonicalUser.Error())
 }
 
-// unconnectedCase describes one user/backend arrangement for the option-off
-// behaviour of a backend whose user has not connected its provider.
+// unconnectedCase describes one user/backend arrangement for a backend whose
+// user has not connected its provider.
 type unconnectedCase struct {
 	name string
 	// connectedB adds a second backend whose provider the user has connected.
@@ -173,8 +173,9 @@ func TestDelegatedUnconnectedBackend(t *testing.T) {
 		{name: "unconnected next to a connected backend with health monitoring", connectedB: true, health: true,
 			wantTools: []string{"tool-b"}},
 		{name: "unavailable credential drops the only backend", fault: storage.ErrNoCanonicalUser, openFails: true},
-		{name: "transient read failure drops the backend", connectedB: true, fault: errors.New("storage timeout"),
-			wantTools: []string{"tool-b"}},
+		{name: "transient read failure drops the backend", fault: errors.New("storage timeout"), openFails: true},
+		{name: "transient read failure next to a connected backend", connectedB: true,
+			fault: errors.New("storage timeout"), wantTools: []string{"tool-b"}},
 		{name: "token without the delegated marker", claims: func() map[string]any { return map[string]any{} },
 			openFails: true},
 	}
@@ -206,9 +207,7 @@ func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
 	}
 	readerStore := storage.UpstreamTokenStorage(stor)
 	if tc.fault != nil {
-		on := &atomic.Bool{}
-		on.Store(true)
-		readerStore = &canonicalUserFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: on, cause: tc.fault}
+		readerStore = &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, cause: tc.fault}
 	}
 	reader := upstreamtoken.NewInProcessService(readerStore, as.UpstreamTokenRefresher())
 	incoming := credentialIncoming(t, as, reader, credentialIssuer)
@@ -221,15 +220,22 @@ func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
 			}
 		}
 	}
-	handler := newCredentialVMCPConfigured(t, mutate, incoming, strategy, nil, backends...)
+	srv, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, nil, backends...)
 	claims := delegatedClaims
 	if tc.claims != nil {
 		claims = tc.claims
 	}
 	rpc := credentialRPC{handler: handler, token: signCredentialToken(t, as, credentialIssuer, claims()), version: version}
 	if tc.health {
-		// Wait for a probe to reach the backend, so the health result is in force.
-		require.Eventually(t, func() bool { return len(backendA.headers()) > 0 }, 5*time.Second, 20*time.Millisecond)
+		// Backend A answers its credential-less probes with 401. Wait until the
+		// monitor has published a status for every backend, so a health result
+		// exists before the session opens.
+		for _, backend := range backends {
+			require.Eventually(t, func() bool {
+				status, err := srv.GetBackendHealthStatus(backend.ID)
+				return err == nil && status != vmcp.BackendUnknown
+			}, 5*time.Second, 20*time.Millisecond, "no health status for %s", backend.ID)
+		}
 	}
 
 	opened := rpc.open(t)
@@ -505,6 +511,10 @@ func newCredentialBackend(t *testing.T, provider, tool string) *credentialBacken
 		b.mu.Lock()
 		b.authz = append(b.authz, r.Header.Values("Authorization"))
 		b.mu.Unlock()
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		stream.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
@@ -544,6 +554,14 @@ func newCredentialVMCPConfigured(t *testing.T, mutate func(*server.Config), inco
 	strategy vmcpauth.Strategy, view aggregator.Aggregator, backends ...vmcp.Backend,
 ) http.Handler {
 	t.Helper()
+	_, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, view, backends...)
+	return handler
+}
+
+func newCredentialServerConfigured(t *testing.T, mutate func(*server.Config), incoming func(http.Handler) http.Handler,
+	strategy vmcpauth.Strategy, view aggregator.Aggregator, backends ...vmcp.Backend,
+) (*server.Server, http.Handler) {
+	t.Helper()
 	registry := mocks.NewMockBackendRegistry(gomock.NewController(t))
 	registry.EXPECT().List(gomock.Any()).Return(backends).AnyTimes()
 	names := make([]string, 0, len(backends))
@@ -572,7 +590,7 @@ func newCredentialVMCPConfigured(t *testing.T, mutate func(*server.Config), inco
 	t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
 	handler, err := srv.Handler(t.Context())
 	require.NoError(t, err)
-	return handler
+	return srv, handler
 }
 
 // credentialRequestID gives every request a fresh ID; MCP forbids reusing one within a session.
@@ -713,9 +731,10 @@ func assertCredentialRPCError(t *testing.T, response *httptest.ResponseRecorder,
 	assert.Equal(t, message, envelope.Error.Message)
 }
 
-// canonicalUserFault decorates the user-keyed storage, so the reader built on
-// it still reports UserKeyed, and fails reads for one provider on demand.
-type canonicalUserFault struct {
+// credentialReadFault decorates the user-keyed storage, so the reader built on
+// it still reports UserKeyed, and fails reads for one provider: always when on
+// is nil, otherwise while on is set.
+type credentialReadFault struct {
 	storage.UpstreamTokenStorage
 	provider string
 	on       *atomic.Bool
@@ -723,12 +742,12 @@ type canonicalUserFault struct {
 	cause error
 }
 
-func (f *canonicalUserFault) Unwrap() storage.UpstreamTokenStorage { return f.UpstreamTokenStorage }
+func (f *credentialReadFault) Unwrap() storage.UpstreamTokenStorage { return f.UpstreamTokenStorage }
 
-func (f *canonicalUserFault) GetUpstreamTokens(
+func (f *credentialReadFault) GetUpstreamTokens(
 	ctx context.Context, sid, provider string,
 ) (*storage.UpstreamTokens, error) {
-	if provider == f.provider && f.on.Load() {
+	if provider == f.provider && (f.on == nil || f.on.Load()) {
 		cause := f.cause
 		if cause == nil {
 			cause = storage.ErrNoCanonicalUser

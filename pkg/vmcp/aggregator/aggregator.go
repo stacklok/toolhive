@@ -39,6 +39,9 @@ type BackendDiscoverer interface {
 type Aggregator interface {
 	// QueryCapabilities queries a backend for its MCP capabilities.
 	// Returns the raw capabilities (tools, resources, prompts) from the backend.
+	// A backend that is pending (the caller has not connected the upstream
+	// provider it needs) returns capabilities with only Pending set and a nil
+	// error.
 	QueryCapabilities(ctx context.Context, backend vmcp.Backend) (*BackendCapabilities, error)
 
 	// QueryAllCapabilities queries all backends for their capabilities in parallel.
@@ -96,8 +99,8 @@ type BackendCapabilities struct {
 	UnavailableLists []string
 
 	// Pending is non-nil when this backend answered with no capabilities
-	// because the caller has not yet connected the upstream provider it needs
-	// (a sign-in would replace the missing credential). It is nil otherwise.
+	// because the caller has not yet connected the upstream provider it needs.
+	// It is nil otherwise.
 	Pending *authtypes.DelegatedAuthRequiredError
 }
 
@@ -132,6 +135,15 @@ type ResolvedCapabilities struct {
 
 	// SupportsSampling is true if any backend supports sampling.
 	SupportsSampling bool
+
+	// Pending maps a backend ID to the authorization it needs, for each queried
+	// backend that answered with no capabilities because the caller has not
+	// connected the upstream provider. It is for consumers that need to know
+	// which backends are waiting for the user to connect a provider. It is
+	// filled before admission, so a consumer must filter it by admission before
+	// exposing it to a caller. It is nil when no backend is pending and is
+	// carried onto AggregatedCapabilities by MergeCapabilities.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedTool represents a tool after conflict resolution.
@@ -221,9 +233,11 @@ type AggregatedCapabilities struct {
 	// Pending maps a backend ID to the authorization it needs. A backend
 	// listed here answered with no capabilities because the caller has not
 	// connected the upstream provider, so it contributes nothing to this view.
-	// A pending backend is never in UnavailableLists. A view with a non-empty
-	// Pending describes one caller at one moment and must not be cached.
-	// It is set by AggregateCapabilities and is nil when no backend is pending.
+	// It is for consumers that need to know which backends are waiting for the
+	// user to connect a provider. It is filled before admission, so a consumer
+	// must filter it by admission before exposing it to a caller. A pending
+	// backend is never in UnavailableLists. It is nil when no backend is
+	// pending.
 	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 

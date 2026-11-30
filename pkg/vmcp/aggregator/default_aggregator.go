@@ -115,7 +115,7 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 	capabilities, err := a.backendClient.ListCapabilities(ctx, target)
 	if err != nil {
 		var dar *authtypes.DelegatedAuthRequiredError
-		if errors.As(err, &dar) {
+		if errors.As(vmcp.DelegatedCredentialFailure(err), &dar) && dar != nil {
 			slog.Debug("backend pending upstream authorization",
 				"backend", backend.ID, "provider", dar.Provider)
 			span.SetAttributes(attribute.Bool("backend.pending", true))
@@ -214,15 +214,16 @@ func (a *defaultAggregator) QueryAllCapabilities(
 	}
 
 	pending := len(pendingBackends(capabilities))
+	successful := len(capabilities) - pending
 	span.SetAttributes(
-		attribute.Int("successful.backends", len(capabilities)),
+		attribute.Int("successful.backends", successful),
 		attribute.Int("pending.backends", pending),
 	)
 
 	a.warnUnmatchedToolConfigs(backends)
 
 	slog.Info("successfully queried backends",
-		"successful", len(capabilities), "pending", pending, "total", len(backends))
+		"successful", successful, "pending", pending, "total", len(backends))
 	return capabilities, nil
 }
 
@@ -334,7 +335,8 @@ func (a *defaultAggregator) ResolveConflicts(
 
 	// Build resolved capabilities
 	resolved := &ResolvedCapabilities{
-		Tools: resolvedTools,
+		Tools:   resolvedTools,
+		Pending: pendingBackends(capabilities),
 	}
 
 	// Resolve conflicts for resources, resource templates, and prompts.
@@ -467,6 +469,7 @@ func (a *defaultAggregator) MergeCapabilities(
 	// alongside the routing tables above, so advertising and routing always
 	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
+		Pending:           resolved.Pending,
 		Tools:             tools,
 		Resources:         resources,
 		ResourceTemplates: templates,
@@ -580,7 +583,6 @@ func (a *defaultAggregator) AggregateCapabilities(
 	// Update metadata with backend count
 	aggregated.Metadata.BackendCount = len(backends)
 	aggregated.UnavailableLists = unavailableLists(capabilities)
-	aggregated.Pending = pendingBackends(capabilities)
 
 	span.SetAttributes(
 		attribute.Int("aggregated.backends", aggregated.Metadata.BackendCount),

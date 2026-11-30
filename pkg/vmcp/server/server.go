@@ -630,6 +630,8 @@ func New(
 // Each call builds a fresh handler. The method is safe to call multiple times.
 // All returned handlers share the same underlying MCPServer and SessionManager,
 // so callers should not serve concurrent traffic through multiple handlers.
+// When audit logging is configured, the first call builds the MCP auditor and
+// retains it on the Server; later calls share that auditor, and Stop closes it.
 func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Create Streamable HTTP server with ToolHive session management. The
 	// session-id manager is wrapped so an SDK-initiated termination (HTTP
@@ -788,23 +790,18 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		if err := s.config.AuditConfig.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid audit configuration: %w", err)
 		}
-		auditor, err := audit.NewAuditorWithTransport(
-			s.config.AuditConfig,
-			"streamable-http", // vMCP uses streamable HTTP transport
-		)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create auditor: %w", err)
-		}
-		// Retain the auditor so Stop can close its log writer (#7372).
-		// Handler is safe to call multiple times; keep the first auditor
-		// and close any surplus one so its log file is not leaked. The
-		// creation call above is intentionally left untouched: upstream
-		// main extends it (audit.WithSubjectEnricher), and keeping these
-		// lines identical lets that change merge cleanly.
+		// Build the MCP auditor once and retain it so Stop can close its log
+		// writer (#7372). Handler is safe to call multiple times; later
+		// calls share the first auditor.
 		if s.mcpAuditor == nil {
+			auditor, err := audit.NewAuditorWithTransport(
+				s.config.AuditConfig,
+				"streamable-http", // vMCP uses streamable HTTP transport
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create auditor: %w", err)
+			}
 			s.mcpAuditor = auditor
-		} else if err := auditor.Close(); err != nil {
-			slog.Warn("failed to close surplus MCP auditor", "error", err)
 		}
 		mcpHandler = s.mcpAuditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
@@ -1043,6 +1040,10 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.mcpAuditor != nil {
 		if err := s.mcpAuditor.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to close MCP auditor: %w", err))
+		} else {
+			// Clear the retained auditor so a second Stop does not report
+			// a "file already closed" error.
+			s.mcpAuditor = nil
 		}
 	}
 

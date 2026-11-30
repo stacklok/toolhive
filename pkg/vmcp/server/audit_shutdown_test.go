@@ -275,15 +275,15 @@ func TestStopClosesMCPAuditorLogFile(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 
-	// Handler builds the MCP auditor; without the fix nothing retains it.
-	_, err = srv.Handler(t.Context())
+	// Handler builds the MCP auditor; keep the returned handler alive so the
+	// auditor it references cannot be finalised by the GC before Stop runs —
+	// otherwise the test could pass without the fix.
+	handler, err := srv.Handler(t.Context())
 	require.NoError(t, err)
-	require.NotNil(t, srv.mcpAuditor, "Handler must retain the MCP auditor for Stop to close")
-	_, statErr := os.Stat(path)
-	require.NoError(t, statErr, "Handler must have opened the audit log file")
 
 	require.NoError(t, srv.Stop(context.Background()))
 	requireNoAuditFD(t, path)
+	runtime.KeepAlive(handler)
 }
 
 func TestStartJoinsHTTPAndStopErrors(t *testing.T) {

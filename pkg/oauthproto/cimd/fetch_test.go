@@ -251,10 +251,10 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 // TestFetchClientMetadataDocument_ErrDocumentUnavailable pins which fetch
 // failures carry ErrDocumentUnavailable: those in which the host delivered no
 // usable response (no connection, a refusal by the dial-time SSRF guard, a
-// timeout, a 200 body cut short or stalled) or answered 5xx, 408, or 429. A
-// host that answers any other non-200 status, whatever happened to the body,
-// a body that is not a document, and a document that fails validation are
-// definitive.
+// timeout, response headers over the cap, a 200 body cut short or stalled) or
+// answered 5xx, 408, or 429. A host that answers any other non-200 status,
+// whatever happened to the body, a body that is not a document, and a document
+// that fails validation are definitive.
 func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -289,6 +289,14 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 		}
 	}
 
+	// oversizedHeaders serves a valid document behind response headers twice
+	// maxResponseHeaderBytes long, so only the header cap can fail the fetch.
+	oversizedHeaders := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Padding", strings.Repeat("a", 2*maxResponseHeaderBytes))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(validDoc("http://" + r.Host + r.URL.RequestURI()))
+	}
+
 	tests := []struct {
 		name string
 		// handler answers the fetch.
@@ -303,6 +311,7 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 		// parallel test's server can be given the freed port before the dial.
 		{name: "connection refused", rawURL: "http://127.0.0.1:1/metadata.json", wantUnavailable: true},
 		{name: "SSRF guard refuses a private address", rawURL: "https://10.255.255.1/metadata.json", wantUnavailable: true},
+		{name: "response headers over the cap", handler: oversizedHeaders, wantUnavailable: true},
 		{name: "200 whose body is cut short", handler: truncatedBody(http.StatusOK), wantUnavailable: true},
 		{name: "200 whose body stalls past the fetch timeout", handler: stalledBody(http.StatusOK),
 			ctxTimeout: time.Second, wantUnavailable: true},

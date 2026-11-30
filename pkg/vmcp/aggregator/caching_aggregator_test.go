@@ -409,6 +409,40 @@ func TestCachingAggregator_ConcurrentMissesShareOneSweep(t *testing.T) {
 	}
 }
 
+func pendingCaps() *aggregator.AggregatedCapabilities {
+	return &aggregator.AggregatedCapabilities{
+		Pending: map[string]*authtypes.DelegatedAuthRequiredError{
+			"b1": authtypes.NewDelegatedAuthRequiredError("github", errors.New("needs authorization")),
+		},
+	}
+}
+
+// TestCachingAggregator_PendingViewNotCached: a view with a pending backend is returned to
+// the caller but not stored, so the next call for the same identity sweeps again.
+func TestCachingAggregator_PendingViewNotCached(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mock := mocks.NewMockAggregator(ctrl)
+	first, second := pendingCaps(), &aggregator.AggregatedCapabilities{}
+	gomock.InOrder(
+		mock.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(first, nil),
+		mock.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(second, nil),
+	)
+
+	c := aggregator.NewCachingAggregator(mock, time.Hour)
+	ctx := ctxWithSubject("alice")
+
+	got, err := c.AggregateCapabilities(ctx, testBackends)
+	require.NoError(t, err)
+	assert.Same(t, first, got, "the pending view is still returned to the caller")
+	assert.Equal(t, 0, aggregator.CachedEntriesForTest(c))
+
+	got, err = c.AggregateCapabilities(ctx, testBackends)
+	require.NoError(t, err)
+	assert.Same(t, second, got, "the second call must sweep again")
+	assert.Equal(t, 1, aggregator.CachedEntriesForTest(c), "a view without pending is cached")
+}
+
 // TestCachingAggregator_DifferentKeysDoNotShareSweep: a caller with a different subject
 // runs its own sweep even while another subject's sweep is in flight.
 func TestCachingAggregator_DifferentKeysDoNotShareSweep(t *testing.T) {

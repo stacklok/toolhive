@@ -40,6 +40,38 @@ type defaultAggregator struct {
 	// construction.
 	promptNaming promptNaming
 	tracer       trace.Tracer
+	// signInName is non-nil when sign-in tools are enabled (WithSignInTools).
+	signInName func(backendID string) string
+	// strategy is the conflict strategy named in the aggregation config, empty
+	// when none is configured.
+	strategy vmcp.ConflictResolutionStrategy
+}
+
+// Option configures optional behavior of the default aggregator.
+type Option func(*defaultAggregator)
+
+// WithSignInTools makes the aggregator advertise a sign-in tool for each
+// backend that is pending upstream authorization, and record the sign-in tool
+// name of every aggregated backend in AggregatedCapabilities.SignInNames. It is
+// meant for embedders; vMCP does not enable it itself. Without it, a pending
+// backend contributes nothing to the view.
+//
+// name returns the sign-in tool name for a backend ID. A nil name selects the
+// default: the aggregator's own prefix format applied to "sign_in" under the
+// prefix strategy (for example github_sign_in), and "<backend ID>_sign_in"
+// under the priority and manual strategies. An embedder that prefixes backend
+// tools itself passes a function so its sign-in names stay consistent with
+// that prefix.
+//
+// Every recorded sign-in name is reserved: a backend tool with the same
+// advertised name is not listed or routed.
+func WithSignInTools(name func(backendID string) string) Option {
+	return func(a *defaultAggregator) {
+		if name == nil {
+			name = a.defaultSignInName
+		}
+		a.signInName = name
+	}
 }
 
 // NewDefaultAggregator creates a new default aggregator implementation.
@@ -47,11 +79,13 @@ type defaultAggregator struct {
 // aggregationConfig specifies aggregation settings including tool filtering/overrides,
 // excludeAllTools, and defaultToolVisibility.
 // tracerProvider is used to create a tracer for distributed tracing (pass nil for no tracing).
+// opts enable optional behavior such as WithSignInTools.
 func NewDefaultAggregator(
 	backendClient vmcp.BackendClient,
 	conflictResolver ConflictResolver,
 	aggregationConfig *config.AggregationConfig,
 	tracerProvider trace.TracerProvider,
+	opts ...Option,
 ) Aggregator {
 	// Build tool config map for quick lookup by backend ID
 	toolConfigMap := make(map[string]*config.WorkloadToolConfig)
@@ -78,7 +112,7 @@ func NewDefaultAggregator(
 		tracer = noop.NewTracerProvider().Tracer("github.com/stacklok/toolhive/pkg/vmcp/aggregator")
 	}
 
-	return &defaultAggregator{
+	agg := &defaultAggregator{
 		backendClient:    backendClient,
 		conflictResolver: conflictResolver,
 		toolConfigMap:    toolConfigMap,
@@ -87,6 +121,13 @@ func NewDefaultAggregator(
 		promptNaming:     promptNamingFromConfig(aggregationConfig),
 		tracer:           tracer,
 	}
+	if aggregationConfig != nil {
+		agg.strategy = aggregationConfig.ConflictResolution
+	}
+	for _, opt := range opts {
+		opt(agg)
+	}
+	return agg
 }
 
 // QueryCapabilities queries a single backend for its MCP capabilities.
@@ -338,6 +379,9 @@ func (a *defaultAggregator) ResolveConflicts(
 		Tools:   resolvedTools,
 		Pending: pendingBackends(capabilities),
 	}
+	if a.signInName != nil {
+		resolved.SignInNames = a.addSignInTools(resolved.Tools, capabilities)
+	}
 
 	// Resolve conflicts for resources, resource templates, and prompts.
 	// Backends are iterated in sorted-ID order so that collision outcomes are
@@ -470,7 +514,7 @@ func (a *defaultAggregator) MergeCapabilities(
 	// alongside the routing tables above, so advertising and routing always
 	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
-		Pending:           resolved.Pending,
+		SignInNames:       resolved.SignInNames,
 		Tools:             tools,
 		Resources:         resources,
 		ResourceTemplates: templates,
@@ -501,6 +545,78 @@ func (a *defaultAggregator) MergeCapabilities(
 		"prompts", aggregated.Metadata.PromptCount)
 
 	return aggregated, nil
+}
+
+// signInToolName is the backend-side name of the sign-in tool.
+const signInToolName = "sign_in"
+
+// defaultSignInName names the sign-in tool for a backend. Only the prefix
+// strategy prefixes tool names with the configured format; the others leave
+// names bare, so the backend ID is the only disambiguator available.
+func (a *defaultAggregator) defaultSignInName(backendID string) string {
+	if a.strategy == vmcp.ConflictStrategyPrefix {
+		return applyPrefixFormat(a.promptNaming.prefixFormat, backendID, signInToolName)
+	}
+	return backendID + "_" + signInToolName
+}
+
+// addSignInTools reserves the sign-in name of every aggregated backend, drops
+// any backend tool that carries a reserved name, and adds a sign-in tool for
+// each pending backend. It returns the backend ID to sign-in name map.
+//
+// It runs after the conflict resolver so that two pending backends cannot
+// collide on a shared name inside the resolver (an error under manual, a
+// single survivor under priority).
+func (a *defaultAggregator) addSignInTools(
+	tools map[string]*ResolvedTool,
+	capabilities map[string]*BackendCapabilities,
+) map[string]string {
+	backendIDs := slices.Sorted(maps.Keys(capabilities))
+	names := make(map[string]string, len(backendIDs))
+	reservedBy := make(map[string]string, len(backendIDs))
+	for _, id := range backendIDs {
+		name := a.signInName(id)
+		names[id] = name
+		if _, taken := reservedBy[name]; !taken {
+			reservedBy[name] = id
+		}
+	}
+
+	for key, tool := range tools {
+		if reserver, reserved := reservedBy[tool.ResolvedName]; reserved {
+			slog.Debug("dropping tool whose name is reserved for a sign-in tool",
+				"tool", tool.ResolvedName, "backend", tool.BackendID, "reserved_by", reserver)
+			delete(tools, key)
+		}
+	}
+
+	strategy := a.strategy
+	if strategy == "" {
+		strategy = vmcp.ConflictStrategyPrefix
+	}
+	for _, id := range backendIDs {
+		pending := capabilities[id].Pending
+		if pending == nil {
+			continue
+		}
+		name := names[id]
+		if reservedBy[name] != id {
+			slog.Debug("sign-in tool name is shared with another backend, skipping",
+				"backend", id, "tool", name, "reserved_by", reservedBy[name])
+			continue
+		}
+		tools[name] = &ResolvedTool{
+			ResolvedName: name,
+			OriginalName: signInToolName,
+			Description: fmt.Sprintf("The %s server needs you to connect your account before its tools can be used. "+
+				"Call this tool to get the sign-in link; after you connect, list tools again.", id),
+			InputSchema:               map[string]any{"type": "object", "additionalProperties": false},
+			BackendID:                 id,
+			ConflictResolutionApplied: strategy,
+			SignIn:                    &vmcp.SignInMarker{Server: id, Provider: pending.Provider},
+		}
+	}
+	return names
 }
 
 // unavailableLists maps each queried backend that reported a transiently

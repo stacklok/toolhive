@@ -136,14 +136,9 @@ type ResolvedCapabilities struct {
 	// SupportsSampling is true if any backend supports sampling.
 	SupportsSampling bool
 
-	// Pending maps a backend ID to the authorization it needs, for each queried
-	// backend that answered with no capabilities because the caller has not
-	// connected the upstream provider. It is for consumers that need to know
-	// which backends are waiting for the user to connect a provider. It is
-	// filled before admission, so a consumer must filter it by admission before
-	// exposing it to a caller. It is nil when no backend is pending and is
-	// carried onto AggregatedCapabilities by MergeCapabilities.
-	Pending map[string]*authtypes.DelegatedAuthRequiredError
+	// SignInNames maps each aggregated backend ID to its sign-in tool name.
+	// It is nil unless sign-in tools are enabled (WithSignInTools).
+	SignInNames map[string]string
 }
 
 // ResolvedTool represents a tool after conflict resolution.
@@ -243,6 +238,12 @@ type AggregatedCapabilities struct {
 	// backend is never in UnavailableLists. It is nil when no backend is
 	// pending.
 	Pending map[string]*authtypes.DelegatedAuthRequiredError
+
+	// SignInNames maps the ID of every aggregated backend, pending or not, to
+	// the name of its sign-in tool. Those names are reserved: no backend tool
+	// is advertised under one. It is nil unless sign-in tools are enabled
+	// (WithSignInTools).
+	SignInNames map[string]string
 }
 
 // AggregationMetadata contains information about the aggregation process.

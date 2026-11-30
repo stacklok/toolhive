@@ -131,8 +131,9 @@ const maxAuditErrorMessageLength = 256
 // responseWriter wraps http.ResponseWriter to capture response data and status.
 type responseWriter struct {
 	http.ResponseWriter
-	statusCode int
-	body       *bytes.Buffer
+	statusCode    int
+	body          *bytes.Buffer
+	bodyOversized bool
 	// errorDetectionBody is a small prefix buffer used exclusively for
 	// JSON-RPC error detection. It is allocated when DetectApplicationErrors
 	// is true, independent of IncludeResponseData.
@@ -149,8 +150,16 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 	// Capture response data if configured
 	if rw.auditor.config.IncludeResponseData && rw.body != nil {
 		// Limit the size of captured data
-		if rw.body.Len()+len(data) <= rw.auditor.config.MaxDataSize {
+		if len(data) <= rw.auditor.config.MaxDataSize-rw.body.Len() {
 			rw.body.Write(data)
+		} else {
+			if rw.auditor.config.ShouldDetectApplicationErrors() {
+				prefix := rw.body.Bytes()
+				rw.errorDetectionBody = &bytes.Buffer{}
+				rw.errorDetectionBody.Write(prefix[:min(len(prefix), errorDetectionBufferSize)])
+			}
+			rw.body = nil
+			rw.bodyOversized = true
 		}
 	}
 	// Capture a small prefix for JSON-RPC error detection
@@ -251,6 +260,7 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 
 		// Capture request data if configured
 		var requestData []byte
+		var requestOversized bool
 		if a.config.IncludeRequestData && r.Body != nil {
 			body, err := io.ReadAll(r.Body)
 			if err == nil {
@@ -259,6 +269,8 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 				// Only capture for auditing if within size limit
 				if len(body) <= a.config.MaxDataSize {
 					requestData = body
+				} else {
+					requestOversized = true
 				}
 			}
 		}
@@ -288,12 +300,12 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		duration := time.Since(startTime)
 
 		// Create and log the audit event
-		a.logAuditEvent(r, rw, requestData, duration)
+		a.logAuditEvent(r, rw, requestData, requestOversized, duration)
 	})
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
-func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData []byte, duration time.Duration) {
+func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool, duration time.Duration) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 
@@ -344,6 +356,13 @@ func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData
 
 	// Add metadata
 	a.addMetadata(event, r, duration, rw)
+	const sizeExceeded = "max_data_size_exceeded"
+	if requestOversized {
+		event.Metadata.Extra["request_body_omitted_reason"] = sizeExceeded
+	}
+	if rw.bodyOversized {
+		event.Metadata.Extra["response_body_omitted_reason"] = sizeExceeded
+	}
 	if denialReason != "" {
 		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
 	}

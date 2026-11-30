@@ -644,6 +644,14 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
+- The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
+
+  ```json
+  {
+    "metadata": {"extra": {"request_body_omitted_reason": "max_data_size_exceeded"}},
+    "data": {"response": {"result": "ok"}}
+  }
+  ```
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
@@ -1353,7 +1361,7 @@ The middleware chain execution order is critical and controlled by the order in 
 
 **Important Ordering Rules**:
 - Audit wraps the whole chain (directly inside the body-size limit): every request that passes the size cap produces an audit event no matter which middleware rejects it. It does not need to run inside auth or the parser — those publish the identity and parsed MCP data back to it via `auth.IdentityHolder` and `mcp.ParsedRequestHolder`.
-  - Tradeoff: with `includeRequestData` enabled (default off), audit buffers the request body (up to `maxDataSize`, itself capped by the body-size limit) *before* authentication, so unauthenticated requests that will 401 also pay the buffer cost. This is inherent to auditing rejected requests — the body must be read before the outcome is known — and is bounded per-request.
+  - Tradeoff: with `includeRequestData` enabled (default off), audit reads the request body *before* authentication, so unauthenticated requests that will 401 also pay the buffer cost. It checks `maxDataSize` after reading. Configure the request body-size limit to bound that memory use.
 - Authentication must come before the other middlewares to establish client identity
 - Upstream Token Swap must come after Authentication (requires `tsid` claim) and before Token Exchange (so it can read the original JWT)
 - Token Exchange must come after Upstream Swap if both are used (can further transform the upstream IdP token)

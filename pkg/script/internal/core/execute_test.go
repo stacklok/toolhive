@@ -4,6 +4,7 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -141,7 +142,7 @@ return d
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result, err := ExecuteWithStats(tt.script, tt.globals, tt.stepLimit, nil)
+			result, err := ExecuteWithStats(context.Background(), tt.script, tt.globals, tt.stepLimit, nil)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)

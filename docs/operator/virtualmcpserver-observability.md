@@ -131,7 +131,7 @@ The `status` attribute holds how the script ended:
 | `success` | The script ran and returned a result |
 | `error` | Invalid arguments, a runtime error in the script, or a failed tool call |
 | `timeout` | The script or one of its tool calls hit its deadline |
-| `step_limit` | The script, or a callable it ran under `parallel()`, used up its step budget |
+| `step_limit` | The script used up its step budget, which also covers the callables it ran under `parallel()` |
 
 #### `toolhive_vmcp_code_mode_enabled` (Gauge)
 

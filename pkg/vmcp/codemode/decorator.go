@@ -340,9 +340,10 @@ func (d *decorator) runScript(
 		return nil, run.failure
 	}
 
-	// Bound the total wall-clock time of the whole script. This deadline is inherited by
-	// the inner tool calls (they derive their context from execCtx), so it caps both a
-	// single slow call and a long sequence of fast ones. execCtx carries the script
+	// Bound the total wall-clock time of the whole script. The engine stops running
+	// Starlark code when this deadline passes, and the inner tool calls inherit it (they
+	// derive their context from execCtx), so it caps a long computation, a single slow
+	// call and a long sequence of fast ones. execCtx carries the script
 	// span, so every inner call span, including those under parallel(), is its child.
 	execCtx, cancel := context.WithTimeout(ctx, defaultScriptTimeout)
 	defer cancel()

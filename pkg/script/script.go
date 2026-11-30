@@ -17,8 +17,8 @@ import (
 const DefaultStepLimit uint64 = 100_000
 
 // ErrStepLimitExceeded is matched (with errors.Is) by the error Execute returns
-// when the script, or a callable it ran under parallel(), used up its step
-// budget. The error message itself is the interpreter's.
+// when the script used up its step budget, which callables run under
+// parallel() draw from too. The error message itself is the interpreter's.
 var ErrStepLimitExceeded = core.ErrStepLimitExceeded
 
 // Stats describes what one Execute call did. It carries no script content.
@@ -43,6 +43,8 @@ type Executor interface {
 	// Execute runs a Starlark script with optional named data arguments
 	// injected as top-level variables. Tools are already bound from
 	// construction and available as callable functions within the script.
+	// When ctx is done, the script stops at its next execution step, also
+	// under parallel(), and the error matches ctx.Err() with errors.Is.
 	Execute(ctx context.Context, script string, data map[string]interface{}) (*mcp.CallToolResult, error)
 
 	// ToolDescription returns the dynamic description for the
@@ -76,7 +78,8 @@ type Tool struct {
 // Config holds script execution parameters. A nil Config passed to New
 // uses sensible defaults for all fields.
 type Config struct {
-	// StepLimit is the maximum number of Starlark execution steps per script.
+	// StepLimit is the maximum number of Starlark execution steps per script,
+	// summed over the script and every callable it runs under parallel().
 	// Prevents infinite loops and runaway computation.
 	// Zero uses DefaultStepLimit (100,000).
 	StepLimit uint64

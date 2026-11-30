@@ -51,7 +51,7 @@ func (e *executor) Execute(ctx context.Context, script string, data map[string]i
 		globals[k] = sv
 	}
 
-	result, err := core.ExecuteWithStats(script, globals, e.config.StepLimit, stats)
+	result, err := core.ExecuteWithStats(ctx, script, globals, e.config.StepLimit, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 		}
 	}
 
-	return builtins.Build(ctx, defs, e.config.StepLimit, e.config.ParallelMax)
+	return builtins.Build(ctx, defs, e.config.ParallelMax)
 }
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.

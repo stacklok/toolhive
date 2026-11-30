@@ -303,14 +303,23 @@ func TestExecute_OnStats(t *testing.T) {
 	}{
 		{name: "no parallel", script: `return ping()`, wantSteps: true},
 		{
-			name: "nested parallel() calls are all counted",
+			name: "every parallel() call is counted",
 			script: `
-def inner():
-    return parallel([ping, ping])
-return parallel([inner, ping, ping])`,
+first = parallel([ping, ping])
+return first + parallel([ping, ping, ping])`,
 			wantSteps:         true,
 			wantParallelCalls: 2,
 			wantParallelTasks: 5,
+		},
+		{
+			// Nothing runs concurrently, so nothing is counted or frozen.
+			name: "empty parallel() is not counted and leaves data writable",
+			script: `
+parallel([])
+items.append(1)
+return items`,
+			data:      map[string]interface{}{"items": []interface{}{}},
+			wantSteps: true,
 		},
 		{name: "runtime error still reports", script: `return 1 // 0`, wantErr: true, wantSteps: true},
 		{

@@ -52,6 +52,20 @@ func TestConcurrent(t *testing.T) {
 			wantErr: "task 1 failed",
 		},
 		{
+			// A panic on a worker goroutine has no recovery above it, so it
+			// would exit the process instead of failing the task.
+			name:       "panic fails the task instead of the process",
+			n:          3,
+			maxWorkers: 3,
+			fn: func(_ context.Context, i int) (string, error) {
+				if i == 1 {
+					panic("boom")
+				}
+				return "ok", nil
+			},
+			wantErr: "task 1 failed: task panicked",
+		},
+		{
 			name:       "maxWorkers zero defaults to n",
 			n:          3,
 			maxWorkers: 0,

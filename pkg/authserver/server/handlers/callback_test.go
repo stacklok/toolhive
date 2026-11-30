@@ -148,38 +148,68 @@ func TestCallbackHandler_UpstreamError_LoopbackLocalhostRedirectsToDynamicPort(t
 
 func TestCallbackHandler_ExchangeCodeFailure(t *testing.T) {
 	t.Parallel()
-	handler, storState, mockUpstream := handlerTestSetup(t)
 
-	// Configure upstream to fail code exchange
-	mockUpstream.exchangeErr = assert.AnError
-	mockUpstream.exchangeResult = nil
-
-	// Store a pending authorization
-	internalState := testInternalState
-	pending := &storage.PendingAuthorization{
-		ClientID:             testAuthClientID,
-		RedirectURI:          testAuthRedirectURI,
-		State:                "client-state",
-		PKCEChallenge:        "challenge123",
-		PKCEMethod:           "S256",
-		Scopes:               []string{"openid"},
-		InternalState:        internalState,
-		SessionID:            "session-exchange-fail",
-		UpstreamProviderName: "test-upstream",
-		CreatedAt:            time.Now(),
+	tests := []struct {
+		name          string
+		exchangeErr   error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:        "generic failure is a server error",
+			exchangeErr: assert.AnError,
+			wantError:   "error=server_error",
+		},
+		{
+			// Another replica sent the user to an optional upstream that this
+			// replica has not resolved yet.
+			name:          "unavailable upstream is temporarily unavailable",
+			exchangeErr:   fmt.Errorf("upstream %q: %w", "test-upstream", upstream.ErrUpstreamUnavailable),
+			wantError:     "error=temporarily_unavailable",
+			wantInMessage: "test-upstream",
+		},
 	}
-	cookie := bindPending(t, storState, internalState, pending)
 
-	req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
-	rec := httptest.NewRecorder()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, mockUpstream := handlerTestSetup(t)
 
-	handler.CallbackHandler(rec, req)
+			mockUpstream.exchangeErr = tt.exchangeErr
+			mockUpstream.exchangeResult = nil
 
-	// fosite uses 303 See Other for error redirects per RFC 6749
-	assert.Equal(t, http.StatusSeeOther, rec.Code)
-	location := rec.Header().Get("Location")
-	assert.Contains(t, location, "error=server_error")
-	assert.Contains(t, location, "state=client-state")
+			internalState := testInternalState
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge123",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        internalState,
+				SessionID:            "session-exchange-fail",
+				UpstreamProviderName: "test-upstream",
+				CreatedAt:            time.Now(),
+			}
+			cookie := bindPending(t, storState, internalState, pending)
+
+			req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
+			rec := httptest.NewRecorder()
+
+			handler.CallbackHandler(rec, req)
+
+			// fosite uses 303 See Other for error redirects per RFC 6749
+			assert.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			assert.Contains(t, location, tt.wantError)
+			assert.Contains(t, location, "state=client-state")
+			if tt.wantInMessage != "" {
+				redirect, err := url.Parse(location)
+				require.NoError(t, err)
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+		})
+	}
 }
 
 func TestCallbackHandler_Success(t *testing.T) {

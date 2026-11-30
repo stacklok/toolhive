@@ -351,25 +351,33 @@ func (h *Handler) startUpstreamLeg(
 }
 
 // authorizationURLError logs a failed AuthorizationURL for the named upstream
-// and returns the error to send to the client. An optional upstream that is
-// still unavailable after a failed startup discovery yields
-// temporarily_unavailable naming the upstream, so the client can tell a
-// transient outage from a server fault; anything else stays server_error.
-// The unavailable case is logged at DEBUG only: the upstream's outage was
-// logged at WARN once at startup, and a caller can trigger this line at
-// request rate.
+// and returns the error to send to the client: unavailableUpstreamError for an
+// optional upstream that is still unavailable, server_error for anything else.
 func authorizationURLError(upstreamName string, err error) *fosite.RFC6749Error {
 	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
-		slog.Debug("refused authorization through an unavailable optional upstream",
-			"upstream", upstreamName)
-		// The configured name, not DisplayName: names are validated DNS labels,
-		// while DisplayName is free text that is only sanitized where the
-		// consent page renders it.
-		return fosite.ErrTemporarilyUnavailable.WithHintf(
-			"The upstream identity provider %q is temporarily unavailable.", upstreamName)
+		return unavailableUpstreamError(upstreamName)
 	}
 	slog.Error("failed to build upstream authorization URL", "upstream", upstreamName, "error", err)
 	return fosite.ErrServerError.WithHint("failed to build authorization URL")
+}
+
+// unavailableUpstreamError returns the error for a request that reached an
+// optional upstream whose provider is still unavailable after a failed
+// startup discovery: temporarily_unavailable naming the upstream, so the
+// client can tell a transient outage from a server fault. Every path that
+// reaches the placeholder (the authorization URL of the first or a later leg,
+// and the code exchange on the callback) answers the same way. It logs at
+// DEBUG only: the outage is already logged at WARN at startup and
+// periodically while it is retried, and a caller can trigger this line at
+// request rate.
+func unavailableUpstreamError(upstreamName string) *fosite.RFC6749Error {
+	slog.Debug("refused authorization through an unavailable optional upstream",
+		"upstream", upstreamName)
+	// The configured name, not DisplayName: names are validated DNS labels,
+	// while DisplayName is free text that is only sanitized where the
+	// consent page renders it.
+	return fosite.ErrTemporarilyUnavailable.WithHintf(
+		"The upstream identity provider %q is temporarily unavailable.", upstreamName)
 }
 
 // writeAuthorizeRequestError answers a failed NewAuthorizeRequest: 429 when the

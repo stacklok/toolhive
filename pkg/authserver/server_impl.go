@@ -108,10 +108,8 @@ func DefaultUpstreamFactory(ctx context.Context, cfg *UpstreamConfig) (upstream.
 // cfg.UpstreamFactory, or DefaultUpstreamFactory when the caller supplied none.
 // A required upstream that fails to construct aborts the whole list — but the
 // providers already built have live connection pools, so they are drained
-// before the error is returned. An optional upstream (Required false) gets one
-// attempt bounded by optionalUpstreamStartupTimeout; if it fails, the upstream
-// keeps its slot as an unavailable optionalUpstream and the failure is logged
-// once. startOptionalRetries then retries it in the background.
+// before the error is returned. An optional upstream keeps its slot even when
+// it fails to construct; see buildOneUpstream and UpstreamConfig.Required.
 func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, error) {
 	factory := cfg.UpstreamFactory
 	if factory == nil {
@@ -250,6 +248,11 @@ func buildOneUpstream(
 	defer cancel()
 	provider, err := constructProvider(attemptCtx, factory, upCfg)
 	if err != nil {
+		// A cancelled or expired startup context abandons startup, as it does for
+		// a required upstream; only a live one falls back to the placeholder.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("creating upstream %q: %w", upCfg.Name, ctxErr)
+		}
 		slog.Warn("optional upstream is unavailable at startup; starting without it and retrying in the background",
 			"upstream", upCfg.Name, "error", err)
 		return newOptionalUpstream(upCfg, factory, nil), nil

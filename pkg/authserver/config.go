@@ -1400,12 +1400,10 @@ type UpstreamRunConfig struct {
 	Type UpstreamProviderType `json:"type" yaml:"type"`
 
 	// Required controls whether this upstream must be reachable at startup.
-	// Unset or true keeps the fail-fast behavior: a failed OIDC discovery stops
-	// the server. False lets the server start without it; discovery is then
-	// retried in the background and logins through this upstream fail with
-	// temporarily_unavailable until it succeeds. Only an "oidc" upstream with a
-	// pre-provisioned client_id may set false, and never the first upstream,
-	// which leads every authorization chain.
+	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+	// other than the first start unavailable while its discovery is retried in
+	// the background; see "Optional Upstreams at Startup" in
+	// docs/arch/10-virtual-mcp-architecture.md.
 	Required *bool `json:"required,omitempty" yaml:"required,omitempty"`
 
 	// OIDCConfig contains OIDC-specific configuration.

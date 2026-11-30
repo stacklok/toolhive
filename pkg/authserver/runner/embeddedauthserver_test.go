@@ -4537,6 +4537,28 @@ func TestCloseIdleConnectionsWithoutCapability(t *testing.T) {
 	assert.Zero(t, stub.closed.Load(), "must not fall back to Close")
 }
 
+// optionalUpstreamsStubServer reports a fixed state for its optional upstreams.
+type optionalUpstreamsStubServer struct {
+	capabilityFreeStubServer
+	optional []authserver.UpstreamAvailability
+}
+
+func (s *optionalUpstreamsStubServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return s.optional
+}
+
+// TestOptionalUpstreamsDelegates pins that the wrapper reports the underlying
+// server's optional upstreams, and nothing when the server lacks the capability.
+func TestOptionalUpstreamsDelegates(t *testing.T) {
+	t.Parallel()
+
+	optional := []authserver.UpstreamAvailability{{Name: "secondary", Available: false}}
+	eas := &EmbeddedAuthServer{server: &optionalUpstreamsStubServer{optional: optional}}
+	assert.Equal(t, optional, eas.OptionalUpstreams())
+
+	assert.Nil(t, (&EmbeddedAuthServer{server: &capabilityFreeStubServer{}}).OptionalUpstreams())
+}
+
 // testSPIFFEAssociation returns a valid token-exchange association for the
 // "production" trust domain; callers override only the fields their case
 // cares about.

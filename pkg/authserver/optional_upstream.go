@@ -92,53 +92,53 @@ func newOptionalUpstream(
 }
 
 // Type returns the configured provider type.
-func (d *optionalUpstream) Type() upstream.ProviderType {
-	if p := d.provider(); p != nil {
+func (o *optionalUpstream) Type() upstream.ProviderType {
+	if p := o.provider(); p != nil {
 		return p.Type()
 	}
-	return d.typ
+	return o.typ
 }
 
 // AuthorizationURL delegates to the real provider, or fails with
 // upstream.ErrUpstreamUnavailable while it is not constructed yet.
-func (d *optionalUpstream) AuthorizationURL(
+func (o *optionalUpstream) AuthorizationURL(
 	state, codeChallenge string, opts ...upstream.AuthorizationOption,
 ) (string, error) {
-	p := d.provider()
+	p := o.provider()
 	if p == nil {
-		return "", d.unavailable()
+		return "", o.unavailable()
 	}
 	return p.AuthorizationURL(state, codeChallenge, opts...)
 }
 
 // ExchangeCodeForIdentity delegates to the real provider, or fails with
 // upstream.ErrUpstreamUnavailable while it is not constructed yet.
-func (d *optionalUpstream) ExchangeCodeForIdentity(
+func (o *optionalUpstream) ExchangeCodeForIdentity(
 	ctx context.Context, code, codeVerifier, nonce string,
 ) (*upstream.Identity, error) {
-	p := d.provider()
+	p := o.provider()
 	if p == nil {
-		return nil, d.unavailable()
+		return nil, o.unavailable()
 	}
 	return p.ExchangeCodeForIdentity(ctx, code, codeVerifier, nonce)
 }
 
 // RefreshTokens delegates to the real provider, or fails with
 // upstream.ErrUpstreamUnavailable while it is not constructed yet.
-func (d *optionalUpstream) RefreshTokens(
+func (o *optionalUpstream) RefreshTokens(
 	ctx context.Context, refreshToken, expectedSubject string,
 ) (*upstream.Tokens, error) {
-	p := d.provider()
+	p := o.provider()
 	if p == nil {
-		return nil, d.unavailable()
+		return nil, o.unavailable()
 	}
 	return p.RefreshTokens(ctx, refreshToken, expectedSubject)
 }
 
 // CloseIdleConnections forwards to the real provider when it has been
 // constructed and supports it; the placeholder itself holds no connections.
-func (d *optionalUpstream) CloseIdleConnections() {
-	if closer, ok := d.provider().(upstream.IdleConnectionCloser); ok {
+func (o *optionalUpstream) CloseIdleConnections() {
+	if closer, ok := o.provider().(upstream.IdleConnectionCloser); ok {
 		closer.CloseIdleConnections()
 	}
 }
@@ -148,21 +148,21 @@ func (d *optionalUpstream) CloseIdleConnections() {
 // constructed it fails with upstream.ErrUpstreamUnavailable rather than
 // remembering the credentials, so a caller that re-checks periodically tries
 // again later.
-func (d *optionalUpstream) UpdateClientCredentials(creds upstream.ClientCredentials) error {
-	p := d.provider()
+func (o *optionalUpstream) UpdateClientCredentials(creds upstream.ClientCredentials) error {
+	p := o.provider()
 	if p == nil {
-		return d.unavailable()
+		return o.unavailable()
 	}
 	updater, ok := p.(upstream.ClientCredentialsUpdater)
 	if !ok {
-		return fmt.Errorf("upstream %q cannot replace its client registration", d.name)
+		return fmt.Errorf("upstream %q cannot replace its client registration", o.name)
 	}
 	return updater.UpdateClientCredentials(creds)
 }
 
 // available reports whether the real provider has been constructed.
-func (d *optionalUpstream) available() bool {
-	return d.provider() != nil
+func (o *optionalUpstream) available() bool {
+	return o.provider() != nil
 }
 
 // retry constructs the real provider with exponential backoff until it
@@ -172,32 +172,32 @@ func (d *optionalUpstream) available() bool {
 // example because of a configuration error, stays visible in the logs. A
 // provider constructed after ctx was cancelled is released and not published,
 // so a closing server is not handed a live connection pool it no longer drains.
-func (d *optionalUpstream) retry(ctx context.Context) {
-	if !sleepContext(ctx, d.initialInterval) {
+func (o *optionalUpstream) retry(ctx context.Context) {
+	if !sleepContext(ctx, o.initialInterval) {
 		return
 	}
 
 	expBackoff := backoff.NewExponentialBackOff()
-	expBackoff.InitialInterval = d.initialInterval
-	expBackoff.MaxInterval = d.maxInterval
+	expBackoff.InitialInterval = o.initialInterval
+	expBackoff.MaxInterval = o.maxInterval
 	expBackoff.Multiplier = 2
 
 	attempt := func() (upstream.OAuth2Provider, error) {
 		attemptCtx, cancel := context.WithTimeout(ctx, optionalUpstreamAttemptTimeout)
 		defer cancel()
-		return constructProvider(attemptCtx, d.factory, d.cfg)
+		return constructProvider(attemptCtx, o.factory, o.cfg)
 	}
 	// notify runs on this goroutine only, so lastWarn needs no synchronization.
 	lastWarn := time.Now() // startup has just logged the failure at WARN
 	notify := func(err error, next time.Duration) {
-		if time.Since(lastWarn) >= d.maxInterval {
+		if time.Since(lastWarn) >= o.maxInterval {
 			lastWarn = time.Now()
 			slog.Warn("optional upstream is still unavailable; retrying in the background",
-				"upstream", d.name, "error", err, "next_attempt_in", next)
+				"upstream", o.name, "error", err, "next_attempt_in", next)
 			return
 		}
 		slog.Debug("optional upstream still unavailable, retrying",
-			"upstream", d.name, "error", err, "next_attempt_in", next)
+			"upstream", o.name, "error", err, "next_attempt_in", next)
 	}
 
 	provider, err := backoff.Retry(ctx, attempt,
@@ -207,7 +207,7 @@ func (d *optionalUpstream) retry(ctx context.Context) {
 	)
 	if err != nil {
 		// The only stop condition left is ctx cancellation: the server closes.
-		slog.Debug("stopped retrying optional upstream", "upstream", d.name, "error", err)
+		slog.Debug("stopped retrying optional upstream", "upstream", o.name, "error", err)
 		return
 	}
 	if ctx.Err() != nil {
@@ -216,15 +216,15 @@ func (d *optionalUpstream) retry(ctx context.Context) {
 		}
 		return
 	}
-	d.resolved.Store(&resolvedUpstream{provider: provider})
+	o.resolved.Store(&resolvedUpstream{provider: provider})
 	// INFO, not DEBUG: it closes the WARN logged when the upstream failed.
-	slog.Info("optional upstream is available", "upstream", d.name)
+	slog.Info("optional upstream is available", "upstream", o.name)
 }
 
-// sleepContext waits for d or until ctx is cancelled, and reports whether the
-// full wait elapsed.
-func sleepContext(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
+// sleepContext waits for wait or until ctx is cancelled, and reports whether
+// the full wait elapsed.
+func sleepContext(ctx context.Context, wait time.Duration) bool {
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -235,15 +235,15 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 }
 
 // provider returns the real provider, or nil while it is not constructed.
-func (d *optionalUpstream) provider() upstream.OAuth2Provider {
-	if r := d.resolved.Load(); r != nil {
+func (o *optionalUpstream) provider() upstream.OAuth2Provider {
+	if r := o.resolved.Load(); r != nil {
 		return r.provider
 	}
 	return nil
 }
 
-func (d *optionalUpstream) unavailable() error {
-	return fmt.Errorf("upstream %q: %w", d.name, upstream.ErrUpstreamUnavailable)
+func (o *optionalUpstream) unavailable() error {
+	return fmt.Errorf("upstream %q: %w", o.name, upstream.ErrUpstreamUnavailable)
 }
 
 // constructProvider runs factory for an optional upstream and treats a nil
@@ -276,8 +276,8 @@ type optionalRetries struct {
 func startOptionalRetries(upstreams []handlers.NamedUpstream) *optionalRetries {
 	var pending []*optionalUpstream
 	for _, u := range upstreams {
-		if d, ok := u.Provider.(*optionalUpstream); ok && !d.available() {
-			pending = append(pending, d)
+		if o, ok := u.Provider.(*optionalUpstream); ok && !o.available() {
+			pending = append(pending, o)
 		}
 	}
 	if len(pending) == 0 {
@@ -285,11 +285,11 @@ func startOptionalRetries(upstreams []handlers.NamedUpstream) *optionalRetries {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &optionalRetries{cancel: cancel}
-	for _, d := range pending {
+	for _, o := range pending {
 		r.wg.Add(1)
 		go func() {
 			defer r.wg.Done()
-			d.retry(ctx)
+			o.retry(ctx)
 		}()
 	}
 	return r
@@ -305,12 +305,13 @@ func (r *optionalRetries) stop() {
 	r.wg.Wait()
 }
 
-// UpstreamAvailability is the startup state of one optional upstream.
+// UpstreamAvailability is the current state of one optional upstream.
 type UpstreamAvailability struct {
 	// Name is the upstream's configured name.
 	Name string
 	// Available is false while the upstream's provider could not be
-	// constructed and is being retried in the background.
+	// constructed and is being retried in the background. It becomes true once
+	// a background retry publishes the provider.
 	Available bool
 }
 

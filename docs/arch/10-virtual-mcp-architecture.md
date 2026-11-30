@@ -1687,14 +1687,19 @@ upstream using `dcr_config` stay required. For an optional upstream:
   logged once at info level.
 - A user whose chain reaches the upstream while it is unavailable is
   redirected back to the client with `error=temporarily_unavailable` and an
-  `error_description` naming the upstream. Tokens already collected for the
+  `error_description` naming the upstream. The same applies when the
+  upstream's callback reaches a replica that has not resolved the upstream
+  yet, although another replica already sent the user there. Tokens already collected for the
   earlier upstreams of that session are kept, as on any other failure to
   start a later leg. Users whose filter excludes the upstream are unaffected.
 - `/readyz` does not consult the auth server, so the pod stays ready.
 - The vMCP reports a runtime condition `UpstreamDiscoveryFailed`: `True` with
   the names of the unavailable upstreams while any is being retried, `False`
   once all optional upstreams are available. Without optional upstreams the
-  condition is not reported.
+  condition is not reported, and the operator removes it from the
+  VirtualMCPServer status. Each replica retries its upstreams on its own, so
+  the condition shows the state of whichever replica reported last; while
+  the replicas disagree it can change between reports.
 
 What a partly completed chain means for the session is out of scope here; see
 the multi-upstream degradation work in #5162.

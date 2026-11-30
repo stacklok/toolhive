@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/runner"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
@@ -230,6 +233,56 @@ func TestReportStatus(t *testing.T) {
 	require.NotNil(t, reporter.lastStatus)
 	assert.Equal(t, vmcp.PhaseReady, reporter.lastStatus.Phase)
 	assert.Equal(t, "Health monitoring disabled", reporter.lastStatus.Message)
+}
+
+// TestReportStatus_OptionalUpstreamUnavailable checks that reportStatus adds
+// the UpstreamDiscoveryFailed condition from the embedded auth server.
+func TestReportStatus_OptionalUpstreamUnavailable(t *testing.T) {
+	t.Parallel()
+
+	// A closed port: discovery fails at once, without waiting for a timeout.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unreachable := "https://" + listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	const issuer = "https://vmcp.example.com"
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { assert.NoError(t, stor.Close()) })
+	optional := false
+	as, err := runner.NewEmbeddedAuthServerWithStorage(t.Context(), &authserver.RunConfig{
+		SchemaVersion: authserver.CurrentSchemaVersion, Issuer: issuer,
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		Upstreams: []authserver.UpstreamRunConfig{
+			{
+				Name: "primary", Type: authserver.UpstreamProviderTypeOAuth2,
+				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+					AuthorizationEndpoint: "https://upstream.example/authorize",
+					TokenEndpoint:         "https://upstream.example/token",
+					ClientID:              "login-client", RedirectURI: issuer + "/oauth/callback",
+				},
+			},
+			{
+				Name: "secondary", Type: authserver.UpstreamProviderTypeOIDC, Required: &optional,
+				OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+					IssuerURL: unreachable, ClientID: "secondary-client", RedirectURI: issuer + "/oauth/callback",
+				},
+			},
+		},
+	}, stor)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, as.Close()) })
+
+	reporter := &mockReporter{}
+	server := &Server{config: &Config{AuthServer: as}}
+	server.reportStatus(t.Context(), reporter)
+
+	require.Equal(t, 1, reporter.getCallCount())
+	require.Len(t, reporter.lastStatus.Conditions, 1)
+	cond := reporter.lastStatus.Conditions[0]
+	assert.Equal(t, vmcp.ConditionTypeUpstreamDiscoveryFailed, cond.Type)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Contains(t, cond.Message, "secondary")
 }
 
 func TestUpstreamDiscoveryCondition(t *testing.T) {

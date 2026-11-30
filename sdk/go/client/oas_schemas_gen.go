@@ -3082,12 +3082,10 @@ type AuthenticationUpstreamRunConfig struct {
 	OAuth2Config OptAuthenticationOAuth2UpstreamRunConfig `json:"oauth2_config"`
 	OidcConfig   OptAuthenticationOIDCUpstreamRunConfig   `json:"oidc_config"`
 	// Required controls whether this upstream must be reachable at startup.
-	// Unset or true keeps the fail-fast behavior: a failed OIDC discovery stops
-	// the server. False lets the server start without it; discovery is then
-	// retried in the background and logins through this upstream fail with
-	// temporarily_unavailable until it succeeds. Only an "oidc" upstream with a
-	// pre-provisioned client_id may set false, and never the first upstream,
-	// which leads every authorization chain.
+	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+	// other than the first start unavailable while its discovery is retried in
+	// the background; see "Optional Upstreams at Startup" in
+	// docs/arch/10-virtual-mcp-architecture.md.
 	Required OptBool `json:"required"`
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type OptString `json:"type"`

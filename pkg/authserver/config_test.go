@@ -3963,7 +3963,7 @@ func TestSPIFFEBundleSourceRuntimeSupport(t *testing.T) {
 	}
 }
 
-func TestValidateOptionalUpstreams(t *testing.T) {
+func TestRunConfigValidateUpstreams_OptionalUpstreams(t *testing.T) {
 	t.Parallel()
 
 	optional := false
@@ -4015,7 +4015,7 @@ func TestValidateOptionalUpstreams(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := validateOptionalUpstreams(tt.upstreams)
+			err := (&RunConfig{Upstreams: tt.upstreams}).validateUpstreams()
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return

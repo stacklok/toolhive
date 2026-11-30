@@ -169,6 +169,66 @@ func TestNewServer_OptionalUpstreamAtStartup(t *testing.T) {
 	}
 }
 
+func TestBuildUpstreams_OptionalUpstreamFailsToConstruct(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// optionalFactory builds the optional upstream; cancel abandons startup.
+		optionalFactory func(ctx context.Context, cancel context.CancelFunc) (upstream.OAuth2Provider, error)
+		wantErr         error
+	}{
+		{
+			name: "cancelled startup returns the cancellation",
+			optionalFactory: func(ctx context.Context, cancel context.CancelFunc) (upstream.OAuth2Provider, error) {
+				cancel()
+				return nil, ctx.Err()
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name: "nil provider leaves the upstream unavailable",
+			optionalFactory: func(context.Context, context.CancelFunc) (upstream.OAuth2Provider, error) {
+				return nil, nil
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+			factory := func(ctx context.Context, cfg *UpstreamConfig) (upstream.OAuth2Provider, error) {
+				if cfg.IsRequired() {
+					return DefaultUpstreamFactory(ctx, cfg)
+				}
+				return tt.optionalFactory(ctx, cancel)
+			}
+
+			upstreams, err := buildUpstreams(ctx, Config{
+				UpstreamFactory: factory,
+				Upstreams: []UpstreamConfig{
+					primaryOAuth2UpstreamConfig(),
+					optionalOIDCUpstreamConfig("optional", "https://unused.example.com", boolPtr(false)),
+				},
+			})
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.ErrorContains(t, err, `creating upstream "optional"`)
+				assert.Nil(t, upstreams, "no placeholder is installed for an abandoned startup")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, upstreams, 2)
+			o, ok := upstreams[1].Provider.(*optionalUpstream)
+			require.True(t, ok)
+			assert.False(t, o.available())
+		})
+	}
+}
+
 func TestOptionalUpstream_RetryPublishesProviderOnceDiscoverySucceeds(t *testing.T) {
 	t.Parallel()
 
@@ -225,7 +285,7 @@ func TestOptionalUpstream_RetryDropsProviderBuiltAfterCancel(t *testing.T) {
 	ctrl := gomock.NewController(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	built := mocks.NewMockOAuth2Provider(ctrl)
+	built := &closeCountingProvider{OAuth2Provider: mocks.NewMockOAuth2Provider(ctrl)}
 	factory := func(context.Context, *UpstreamConfig) (upstream.OAuth2Provider, error) {
 		cancel() // the server closes while this attempt is in flight
 		return built, nil
@@ -237,6 +297,41 @@ func TestOptionalUpstream_RetryDropsProviderBuiltAfterCancel(t *testing.T) {
 	o.retry(ctx)
 
 	assert.False(t, o.available(), "a provider built after cancellation must not be published")
+	assert.Equal(t, int32(1), built.closes.Load(), "its idle connections are released")
+}
+
+func TestOptionalUpstream_RetryStopsWhenCancelledWhileFailing(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	var attempts atomic.Int32
+	factory := func(context.Context, *UpstreamConfig) (upstream.OAuth2Provider, error) {
+		if attempts.Add(1) == 2 {
+			cancel() // the server closes after a second failed attempt
+		}
+		return nil, errors.New("discovery failed")
+	}
+	cfg := optionalOIDCUpstreamConfig("optional", "https://unused.example.com", boolPtr(false))
+	o := newOptionalUpstream(&cfg, factory, nil)
+	o.initialInterval = time.Millisecond
+	o.maxInterval = 2 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() { o.retry(ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not return after cancellation")
+	}
+
+	assert.False(t, o.available())
+	assert.GreaterOrEqual(t, attempts.Load(), int32(2))
+}
+
+func TestOptionalUpstreams_WithoutCapabilityReturnsNil(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, OptionalUpstreams(capabilityFreeServer{}))
 }
 
 func TestOptionalUpstream_Delegation(t *testing.T) {

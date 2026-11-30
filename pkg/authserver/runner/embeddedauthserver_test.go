@@ -1103,6 +1103,36 @@ func TestNewEmbeddedAuthServer(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, server)
 	})
+
+	// The operator, vMCP and thv all reach the upstream through this RunConfig
+	// field, so this pins the userinfo scheme rule for every caller.
+	for _, tc := range []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "plain-HTTP userinfo endpoint passes with upstream insecure_allow_http", insecureAllowHTTP: true},
+		{name: "plain-HTTP userinfo endpoint without upstream insecure_allow_http returns error", wantErr: "invalid userinfo config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := createMinimalValidConfig()
+			cfg.Upstreams[0].OAuth2Config.UserInfo = &authserver.UserInfoRunConfig{
+				EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo",
+			}
+			cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP = tc.insecureAllowHTTP
+
+			server, err := NewEmbeddedAuthServer(context.Background(), cfg)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.NoError(t, server.Close())
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, server)
+		})
+	}
 }
 
 func TestWithConsentExemptClientIDsCopiesAndReplaces(t *testing.T) {

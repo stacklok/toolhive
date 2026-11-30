@@ -473,7 +473,7 @@
                         "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig"
                     },
                     "insecure_allow_http": {
-                        "description": "InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs\nfor this upstream. Only for in-cluster development environments (e.g. an\nOAuth2 provider served over HTTP in a kind cluster) where TLS is not\navailable. Never set this in production.",
+                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs for this upstream. Only for in-cluster development\nenvironments (e.g. an OAuth2 provider served over HTTP in a kind cluster)\nwhere TLS is not available. Never set this in production.",
                         "type": "boolean"
                     },
                     "omit_scope_on_refresh": {

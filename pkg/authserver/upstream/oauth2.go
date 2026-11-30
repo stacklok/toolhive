@@ -208,8 +208,9 @@ type OAuth2Config struct {
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
-	// InsecureAllowHTTP permits http:// authorization_endpoint and token_endpoint
-	// URLs for non-localhost hosts. Set only for trusted in-cluster deployments.
+	// InsecureAllowHTTP permits http:// authorization_endpoint, token_endpoint
+	// and userinfo endpoint_url URLs for non-localhost hosts. Set only for
+	// trusted in-cluster deployments.
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
@@ -258,7 +259,7 @@ func (c *OAuth2Config) ValidateWithInsecure(insecureAllowHTTP bool) error {
 		return fmt.Errorf("invalid token_endpoint: %w", err)
 	}
 	if c.UserInfo != nil {
-		if err := c.UserInfo.Validate(); err != nil {
+		if err := c.UserInfo.ValidateWithInsecure(insecureAllowHTTP); err != nil {
 			return fmt.Errorf("invalid userinfo config: %w", err)
 		}
 	}

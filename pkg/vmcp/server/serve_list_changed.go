@@ -229,8 +229,7 @@ func (s *Server) runListChangedResync(
 	if _, err := s.vmcpSessionMgr.LookupOwner(baseCtx, sessionID); err != nil {
 		switch {
 		case errors.Is(err, transportsession.ErrSessionNotFound):
-			s.healthResync.remove(sessionID)
-			s.removeSessionToolBackends(sessionID)
+			s.forgetSessionState(sessionID)
 			slog.Debug("skipping list_changed resync for terminated session", "session_id", sessionID, "kind", kind)
 		case baseCtx.Err() != nil:
 			slog.Debug("skipping list_changed resync: server stopping", "session_id", sessionID, "kind", kind)
@@ -440,6 +439,17 @@ func (s *Server) removeSessionToolBackends(sessionID string) {
 	s.sessionToolBackendsMu.Lock()
 	defer s.sessionToolBackendsMu.Unlock()
 	delete(s.sessionToolBackends, sessionID)
+}
+
+// forgetSessionState drops per-session state the Server keeps outside the
+// session manager: the health-resync worker and the tool→backend map used
+// for partial-sweep reconcile (#6829). Call it on every path that previously
+// called only healthResync.remove, so a session that ends by HTTP DELETE or
+// TTL expiry (or a sweep of a replica-terminated session) does not leak the
+// map entry.
+func (s *Server) forgetSessionState(sessionID string) {
+	s.healthResync.remove(sessionID)
+	s.removeSessionToolBackends(sessionID)
 }
 
 // resyncSessionResources re-derives sessionID's advertised resources AND resource

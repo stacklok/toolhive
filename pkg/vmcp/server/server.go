@@ -428,8 +428,10 @@ type Server struct {
 	// backend: it keeps the previous tools owned by failed backends and replaces
 	// the tools owned by backends that answered, so removals propagate for
 	// healthy backends even while another backend keeps failing (#6829). Populated
-	// on registration and every tools resync; the entry is removed on session
-	// termination. Guarded by sessionToolBackendsMu.
+	// on registration and every tools resync; the entry is removed by
+	// forgetSessionState on every session-end path (HTTP DELETE, TTL/sweep,
+	// registration failure, binding-failure termination, and a resync that
+	// finds the session gone). Guarded by sessionToolBackendsMu.
 	sessionToolBackendsMu sync.Mutex
 	sessionToolBackends   map[string]map[string]string
 }
@@ -727,13 +729,13 @@ func New(
 func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Create Streamable HTTP server with ToolHive session management. The
 	// session-id manager is wrapped so an SDK-initiated termination (HTTP
-	// DELETE) eagerly deregisters the session's health-resync worker (#5786);
-	// see pruneOnTerminateSessionIDManager.
+	// DELETE) eagerly drops the session's health-resync worker (#5786) and
+	// tool→backend map (#6829); see pruneOnTerminateSessionIDManager.
 	streamableOpts := []server.StreamableHTTPOption{
 		server.WithEndpointPath(s.config.EndpointPath),
 		server.WithSessionIdManager(&pruneOnTerminateSessionIDManager{
 			SessionIdManager: s.vmcpSessionMgr,
-			registry:         &s.healthResync,
+			prune:            s.forgetSessionState,
 		}),
 		server.WithHeartbeatInterval(heartbeatInterval(s.config.HeartbeatInterval)),
 		// sessionOwnershipMiddleware answers 404 for an absent or terminated session
@@ -1503,8 +1505,7 @@ func (s *Server) handleSessionRegistrationImpl(ctx context.Context, session serv
 	// Defer cleanup: if any error occurs, terminate the session and log failures.
 	defer func() {
 		if retErr != nil {
-			s.healthResync.remove(sessionID)
-			s.removeSessionToolBackends(sessionID)
+			s.forgetSessionState(sessionID)
 			if _, termErr := s.vmcpSessionMgr.Terminate(sessionID); termErr != nil {
 				slog.Warn("failed to clean up session after error",
 					"session_id", sessionID,

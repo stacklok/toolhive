@@ -592,7 +592,7 @@ func TestServeSessionToolsOptimizerEmptyCoreSet(t *testing.T) {
 	buildsBefore := optFactory.calls.Load()
 
 	fc.tools = nil
-	tools, err := srv.serveSessionTools(context.Background(), sessionID, nil)
+	tools, _, err := srv.serveSessionTools(context.Background(), sessionID, nil)
 	require.NoError(t, err)
 	assert.Empty(t, tools)
 	assert.Equal(t, buildsBefore, optFactory.calls.Load(), "no optimizer is built over an empty set")

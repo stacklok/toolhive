@@ -5,8 +5,8 @@ package testutil
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -35,16 +35,12 @@ func DeployParameterizedOIDCServer(
 ) (issuerURL string, allocatedNodePort int32, cleanup func()) {
 	configMapName := name + "-code"
 
-	// Patch the placeholder issuer into the script so the JWT iss claim and
-	// the OIDC discovery document match the in-cluster service URL.
 	issuerURL = fmt.Sprintf("http://%s.%s.svc.cluster.local", name, namespace)
-	script := strings.ReplaceAll(parameterizedOIDCServerScript,
-		"http://OIDC_SERVICE_NAME.OIDC_NAMESPACE.svc.cluster.local", issuerURL)
 
 	ginkgo.By("Creating ConfigMap with parameterized OIDC server code")
 	gomega.Expect(c.Create(ctx, &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: configMapName, Namespace: namespace},
-		Data:       map[string]string{"server.py": script},
+		Data:       map[string]string{"server.py": parameterizedOIDCServerScript},
 	})).To(gomega.Succeed())
 
 	ginkgo.By("Creating parameterized OIDC server pod")
@@ -60,6 +56,7 @@ func DeployParameterizedOIDCServer(
 				Image:   "python:3.11-slim",
 				Command: []string{"sh", "-c", "pip install --no-cache-dir cryptography && python3 /app/server.py"},
 				Ports:   []corev1.ContainerPort{{ContainerPort: 8080}},
+				Env:     []corev1.EnvVar{{Name: "OIDC_ISSUER", Value: issuerURL}},
 				ReadinessProbe: &corev1.Probe{
 					ProbeHandler: corev1.ProbeHandler{
 						HTTPGet: &corev1.HTTPGetAction{
@@ -139,88 +136,10 @@ func DeployParameterizedOIDCServer(
 	return issuerURL, allocatedNodePort, cleanup
 }
 
-// parameterizedOIDCServerScript is a minimal Python OIDC server that issues
-// RSA-signed RS256 JWTs with a caller-controlled subject.
+// parameterizedOIDCServerScript is the mock issuer served by
+// DeployParameterizedOIDCServer. The parameters it accepts are documented in
+// the header comment of parameterized_oidc_server.py, the same file the demo
+// kit deploys.
 //
-// Usage: POST /token?subject=alice  → returns {"access_token": "<jwt>", ...}
-// The subject defaults to "test-user" when the query parameter is omitted.
-// Further optional query parameters extend this for tokenexchange.TrustedIssuer
-// coverage:
-//   - aud=<value>          overrides the default "aud" claim.
-//   - may_act_sub=<value>  adds a "may_act" claim; may_act_iss=<value> sets
-//     its optional "iss" member (both read together, since a bare "sub" is
-//     enough to exercise validateMayActShape).
-//   - extra_claim_name=<name>&extra_claim_value=<value>  adds one arbitrary
-//     top-level string claim (e.g. "appid"), for exercising
-//     TrustedIssuer.ActorMatcher against a claim other than the default
-//     ActorClaim ("azp"). Both must be present together; either alone is
-//     ignored.
-//   - jti=<value>, iat=<unix seconds>, exp=<unix seconds> override the
-//     corresponding registered JWT claims, for assertion replay and lifetime
-//     tests. iat and exp default to now and one hour from now, respectively.
-const parameterizedOIDCServerScript = `
-import base64, json, time, http.server, socketserver
-from urllib.parse import urlparse, parse_qs
-from cryptography.hazmat.primitives.asymmetric import rsa, padding as asym_padding
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.backends import default_backend
-
-private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048, backend=default_backend())
-public_key = private_key.public_key()
-pub_numbers = public_key.public_numbers()
-
-def to_b64url(num):
-    b = num.to_bytes((num.bit_length() + 7) // 8, byteorder="big")
-    return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-n_b64 = to_b64url(pub_numbers.n)
-e_b64 = to_b64url(pub_numbers.e)
-ISSUER = "http://OIDC_SERVICE_NAME.OIDC_NAMESPACE.svc.cluster.local"
-
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        if self.path == "/.well-known/openid-configuration":
-            self._json({"issuer": ISSUER, "authorization_endpoint": ISSUER+"/auth",
-                "token_endpoint": ISSUER+"/token", "jwks_uri": ISSUER+"/jwks",
-                "response_types_supported": ["code"], "subject_types_supported": ["public"],
-                "id_token_signing_alg_values_supported": ["RS256"]})
-        elif self.path == "/jwks":
-            self._json({"keys": [{"kty": "RSA", "use": "sig", "kid": "k1", "alg": "RS256", "n": n_b64, "e": e_b64}]})
-        else:
-            self.send_response(404); self.end_headers()
-    def do_POST(self):
-        if self.path.startswith("/token"):
-            params = parse_qs(urlparse(self.path).query)
-            sub = params.get("subject", ["test-user"])[0]
-            aud = params.get("aud", ["vmcp-audience"])[0]
-            hdr = {"alg": "RS256", "typ": "JWT", "kid": "k1"}
-            now = int(time.time())
-            iat = int(params.get("iat", [now])[0])
-            exp = int(params.get("exp", [now+3600])[0])
-            pay = {"sub": sub, "iss": ISSUER, "aud": aud, "exp": exp, "iat": iat}
-            if "jti" in params:
-                pay["jti"] = params["jti"][0]
-            if "may_act_sub" in params:
-                may_act = {"sub": params["may_act_sub"][0]}
-                if "may_act_iss" in params:
-                    may_act["iss"] = params["may_act_iss"][0]
-                pay["may_act"] = may_act
-            if "extra_claim_name" in params and "extra_claim_value" in params:
-                pay[params["extra_claim_name"][0]] = params["extra_claim_value"][0]
-            def enc(d): return base64.urlsafe_b64encode(json.dumps(d, separators=(",",":")).encode()).decode().rstrip("=")
-            h64, p64 = enc(hdr), enc(pay)
-            sig = private_key.sign((h64+"."+p64).encode(), asym_padding.PKCS1v15(), hashes.SHA256())
-            jwt = h64 + "." + p64 + "." + base64.urlsafe_b64encode(sig).decode().rstrip("=")
-            print(f"Issued JWT for sub={sub}", flush=True)
-            self._json({"access_token": jwt, "token_type": "Bearer", "expires_in": 3600})
-        else:
-            self.send_response(404); self.end_headers()
-    def _json(self, obj):
-        body = json.dumps(obj).encode()
-        self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(body)
-    def log_message(self, f, *a): pass
-
-with socketserver.TCPServer(("", 8080), H) as s:
-    print("OIDC server ready on 8080", flush=True)
-    s.serve_forever()
-`
+//go:embed parameterized_oidc_server.py
+var parameterizedOIDCServerScript string

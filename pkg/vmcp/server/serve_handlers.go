@@ -148,6 +148,9 @@ func (s *Server) coreSessionTools(
 			RawInputSchema: schemaJSON,
 			Annotations:    conversion.ToMCPToolAnnotations(domainTool.Annotations),
 		}
+		if meta := domainTool.ListMeta(); meta != nil {
+			tool.Meta = &mcp.Meta{AdditionalFields: meta}
+		}
 		// Unlike the required InputSchema (a marshal failure aborts registration above),
 		// the optional OutputSchema is best-effort: on failure the tool is still advertised
 		// without it. Mirrors the legacy GetAdaptedTools adapter.

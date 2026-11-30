@@ -174,6 +174,10 @@ type ResolvedTool struct {
 
 	// ConflictResolutionApplied indicates which strategy was used.
 	ConflictResolutionApplied vmcp.ConflictResolutionStrategy
+
+	// SignIn is carried to vmcp.Tool.SignIn. Only vMCP's own sign-in tool
+	// construction sets it, never backend data.
+	SignIn *vmcp.SignInMarker
 }
 
 // ResolvedPrompt represents a prompt after conflict resolution. The embedded

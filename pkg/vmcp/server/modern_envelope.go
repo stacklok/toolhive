@@ -486,6 +486,9 @@ func modernToolFromDomain(t vmcp.Tool) (mcp.Tool, error) {
 		// fixing it only in this file would break Legacy/Modern parity.
 		Annotations: conversion.ToMCPToolAnnotations(t.Annotations),
 	}
+	if meta := t.ListMeta(); meta != nil {
+		wireTool.Meta = &mcp.Meta{AdditionalFields: meta}
+	}
 	// Unlike the required InputSchema above, OutputSchema is best-effort: on
 	// failure the tool is still advertised without it (matches
 	// coreSessionTools).

@@ -396,6 +396,36 @@ type Tool struct {
 
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
+
+	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
+	// connected. Only vMCP's sign-in tool construction sets it, never backend
+	// data. It is rendered only on list items, under SignInMetaKey. If backend
+	// tool _meta is ever passed through to list items, the
+	// com.stacklok.toolhive/ keys must be stripped from it first.
+	SignIn *SignInMarker
+}
+
+// SignInMetaKey is the list-item _meta key that carries a SignInMarker.
+const SignInMetaKey = mcp.ToolHiveMetaPrefix + "sign_in"
+
+// SignInMarker identifies a sign-in tool and what it signs in to.
+type SignInMarker struct {
+	// Server is the backend ID the tool connects.
+	Server string
+	// Provider is the upstream provider the user must connect.
+	Provider string
+}
+
+// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
+// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+func (t Tool) ListMeta() map[string]any {
+	if t.SignIn == nil {
+		return nil
+	}
+	return map[string]any{SignInMetaKey: map[string]any{
+		"server":   t.SignIn.Server,
+		"provider": t.SignIn.Provider,
+	}}
 }
 
 // ToolAnnotations describes behavioral hints for a tool.

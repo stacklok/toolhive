@@ -86,6 +86,11 @@ const MetaKeyLogLevel = "io.modelcontextprotocol/logLevel"
 // threat model calls for parsing the general rule.
 const ReservedMetaPrefix = "io.modelcontextprotocol/"
 
+// ToolHiveMetaPrefix is the _meta key namespace vMCP itself writes on what it
+// serves (for example the sign-in marker on tool list items). StripReservedMeta
+// removes every key carrying it, so a backend cannot plant one in a result.
+const ToolHiveMetaPrefix = "com.stacklok.toolhive/"
+
 // passthroughMetaKeys are the reserved keys StripReservedMeta must NOT remove.
 //
 // The reserved namespace holds two different kinds of key, and only one of them
@@ -141,7 +146,8 @@ var modernSignalMetaKeys = []string{
 }
 
 // StripReservedMeta returns a copy of meta with every ReservedMetaPrefix key
-// removed except the passthroughMetaKeys, leaving all other caller-supplied keys
+// removed except the passthroughMetaKeys, and every ToolHiveMetaPrefix key
+// removed, leaving all other caller-supplied keys
 // (progressToken, trace context, backend-custom fields) untouched. The input is
 // never mutated (maps.Clone).
 //
@@ -183,7 +189,8 @@ func StripReservedMeta(meta map[string]any) map[string]any {
 	stripped := maps.Clone(meta)
 	maps.DeleteFunc(stripped, func(k string, _ any) bool {
 		_, passthrough := passthroughMetaKeys[k]
-		return strings.HasPrefix(k, ReservedMetaPrefix) && !passthrough
+		return (strings.HasPrefix(k, ReservedMetaPrefix) && !passthrough) ||
+			strings.HasPrefix(k, ToolHiveMetaPrefix)
 	})
 	if len(stripped) == 0 {
 		return nil

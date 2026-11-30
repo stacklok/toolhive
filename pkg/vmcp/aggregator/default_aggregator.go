@@ -416,6 +416,7 @@ func (a *defaultAggregator) MergeCapabilities(
 				OutputSchema: resolvedTool.OutputSchema,
 				Annotations:  resolvedTool.Annotations,
 				BackendID:    resolvedTool.BackendID,
+				SignIn:       resolvedTool.SignIn,
 			})
 		}
 

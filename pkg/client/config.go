@@ -263,7 +263,8 @@ type clientAppConfig struct {
 	PluginsPlatformPrefix map[Platform][]string
 	// LLM gateway configuration ─────────────────────────────────────────────
 	// LLMGatewayMode identifies the gateway integration strategy (direct token
-	// helper, proxy, credential helper, or Codex auth), or "" when unsupported.
+	// helper, proxy, credential helper, Codex auth, or launch), or "" when
+	// unsupported.
 	LLMGatewayMode string
 	// LLMBinaryName is the executable name looked up via exec.LookPath to
 	// confirm the tool is actually installed (not just a leftover config
@@ -294,6 +295,14 @@ type clientAppConfig struct {
 	// LLMEnvFileKeys lists the key=value entries to write to the .env file when
 	// setting up (or reverting) LLM gateway access.
 	LLMEnvFileKeys []LLMEnvFileKeySpec
+	// LLMLaunchEnv lists the environment variables "thv llm run" sets on the
+	// child process of a ModeLaunch client. Values resolve exactly like
+	// LLMEnvFileKeys entries (a Literal, or a ValueField such as "ProxyOrigin"
+	// computed from the ephemeral proxy's base URL). Nothing is written to disk.
+	LLMLaunchEnv []LLMEnvFileKeySpec
+	// LLMLaunchArgs are the arguments "thv llm run" prepends to the user's
+	// arguments when starting a ModeLaunch client.
+	LLMLaunchArgs []string
 	// LLMDetectRelPath and LLMDetectPlatformPrefix locate a directory whose
 	// existence indicates the tool is installed. Used for GUI apps that are not
 	// on $PATH (LLMBinaryName is empty) and whose LLM settings directory does not
@@ -834,6 +843,28 @@ var supportedClientIntegrations = []clientAppConfig{
 		// IDE, and CLI; workspace skills use <project>/.agents/skills.
 		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
+		// LLM gateway: the Antigravity CLI (agy) reads its gateway settings only
+		// from the process environment — there is no .env file or settings.json
+		// key — so it is configured at launch by "thv llm run" instead of by
+		// patching files. agy honours GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL
+		// only when modelProvider is "gemini"; otherwise it ignores them and asks
+		// for a Google Account sign-in. modelProvider is passed with the
+		// session-only --settings JSON rather than written to settings.json,
+		// because a persisted modelProvider without the env vars breaks every
+		// agy run outside "thv llm run". agy then sends Gemini API requests
+		// (POST <base>/v1beta/models/<model>:streamGenerateContent) with
+		// x-goog-api-key and no Authorization header, exactly like Gemini CLI,
+		// so the base URL is the proxy origin (agy appends /v1beta itself).
+		// Detection requires agy on $PATH and its ~/.gemini/antigravity-cli
+		// state directory.
+		LLMGatewayMode:   llmgateway.ModeLaunch,
+		LLMBinaryName:    "agy",
+		LLMDetectRelPath: []string{".gemini", "antigravity-cli"},
+		LLMLaunchEnv: []LLMEnvFileKeySpec{
+			{Name: "GEMINI_API_KEY", Literal: llmPlaceholderAPIKey},
+			{Name: "GOOGLE_GEMINI_BASE_URL", ValueField: "ProxyOrigin"},
+		},
+		LLMLaunchArgs: []string{"--settings", `{"modelProvider":"gemini"}`},
 	},
 	{
 		ClientType:           Zed,

@@ -68,6 +68,16 @@ func WithTLSSkipVerify(skip bool) Option {
 	}
 }
 
+// WithListenPort overrides the configured listen port (cfg.Proxy.ListenPort).
+// Port 0 asks the OS for a free ephemeral port; read the bound address with
+// Addr. "thv llm run" uses it so each session gets its own private proxy. The
+// listener is always bound to 127.0.0.1 whatever the port.
+func WithListenPort(port int) Option {
+	return func(p *Proxy) {
+		p.listenPort = &port
+	}
+}
+
 // tokenContextKey is the context key used to pass the injected token to the
 // Rewrite hook without modifying the original incoming request.
 type tokenContextKey struct{}
@@ -96,12 +106,15 @@ type Proxy struct {
 	// transport overrides the HTTP transport used to reach the upstream gateway.
 	// nil means http.DefaultTransport. Set in tests to trust self-signed TLS certs.
 	transport http.RoundTripper
+	// listenPort overrides cfg.EffectiveProxyPort() when non-nil (WithListenPort).
+	listenPort *int
 }
 
 // New creates a Proxy and binds the TCP listener immediately so that Addr()
-// returns the correct address before Start is called. Returns an error if
-// GatewayURL is unparsable, the listen address is not loopback, or the port
-// is already in use.
+// returns the correct address before Start is called. The port is
+// cfg.EffectiveProxyPort() unless WithListenPort overrides it. Returns an error
+// if GatewayURL is unparsable, the port is out of range, the listen address is
+// not loopback, or the port is already in use.
 func New(cfg *llm.Config, ts TokenSource, opts ...Option) (*Proxy, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("cfg must not be nil")
@@ -119,7 +132,25 @@ func New(cfg *llm.Config, ts TokenSource, opts ...Option) (*Proxy, error) {
 	if gatewayURL.Scheme != "https" {
 		return nil, fmt.Errorf("gateway URL must use HTTPS, got scheme %q", gatewayURL.Scheme)
 	}
-	listenAddr := fmt.Sprintf("127.0.0.1:%d", cfg.EffectiveProxyPort())
+
+	p := &Proxy{
+		cfg:         cfg,
+		gatewayURL:  gatewayURL,
+		tokenSource: ts,
+	}
+	// Apply options before binding so they can choose the listen port.
+	for _, o := range opts {
+		o(p)
+	}
+
+	port := cfg.EffectiveProxyPort()
+	if p.listenPort != nil {
+		port = *p.listenPort
+	}
+	if port < 0 || port > 65535 {
+		return nil, fmt.Errorf("LLM proxy: invalid listen port %d", port)
+	}
+	listenAddr := fmt.Sprintf("127.0.0.1:%d", port)
 	if err := networking.ValidateLoopbackAddress(listenAddr); err != nil {
 		return nil, err
 	}
@@ -127,16 +158,8 @@ func New(cfg *llm.Config, ts TokenSource, opts ...Option) (*Proxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("LLM proxy: failed to listen on %s: %w", listenAddr, err)
 	}
+	p.listener = ln
 
-	p := &Proxy{
-		cfg:         cfg,
-		gatewayURL:  gatewayURL,
-		tokenSource: ts,
-		listener:    ln,
-	}
-	for _, o := range opts {
-		o(p)
-	}
 	p.rp = &httputil.ReverseProxy{
 		// Transport delegates to p.transport so tests can swap it after New().
 		Transport: (*proxyTransport)(p),

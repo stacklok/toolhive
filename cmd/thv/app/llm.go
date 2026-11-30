@@ -6,17 +6,22 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 
+	"github.com/stacklok/toolhive-core/logging"
 	"github.com/stacklok/toolhive/pkg/auth/secrets"
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/llm"
+	"github.com/stacklok/toolhive/pkg/llm/launch"
 	llmproxy "github.com/stacklok/toolhive/pkg/llm/proxy"
 	"github.com/stacklok/toolhive/pkg/llmgateway"
 	pkgsecrets "github.com/stacklok/toolhive/pkg/secrets"
@@ -34,13 +39,16 @@ func newLLMCommand() *cobra.Command {
 		Long: `Configure and manage authentication for OIDC-protected LLM gateways.
 
 The llm command bridges AI coding tools to LLM gateways by handling OIDC
-authentication transparently. Two modes are supported:
+authentication transparently. Three modes are supported:
 
   Proxy mode    — a localhost reverse proxy injects fresh tokens for tools
                   that only accept static API keys (e.g. Cursor).
   Token helper  — "thv llm token" prints a fresh JWT suitable for use as
                   apiKeyHelper or auth.command in OIDC-capable tools
                   (e.g. Claude Code).
+  Launch        — "thv llm run" starts tools that read gateway settings only
+                  from their environment (e.g. the Antigravity CLI) behind a
+                  private localhost proxy.
 
 To configure the gateway connection settings, use:
 
@@ -55,6 +63,7 @@ Use "thv llm config show" to view the current configuration.`,
 	cmd.AddCommand(newLLMSetupCommand())
 	cmd.AddCommand(newLLMTeardownCommand())
 	cmd.AddCommand(newLLMProxyCommand())
+	cmd.AddCommand(newLLMRunCommand())
 	cmd.AddCommand(newLLMTokenCommand())
 
 	return cmd
@@ -298,7 +307,7 @@ func newLLMSetupCommand() *cobra.Command {
 		Use:   "setup",
 		Short: "Configure detected AI tools to use the LLM gateway",
 		Long: `Detect installed AI tools (Claude Code, Gemini CLI, Pi, Cursor, VS Code, Xcode,
-Claude Desktop, Codex) and patch each tool's configuration to route through the
+Claude Desktop, Codex, Antigravity CLI) and patch each tool's configuration to route through the
 LLM gateway.
 
 Token-helper tools (Claude Code, Gemini CLI) are configured to call
@@ -333,6 +342,10 @@ log in again.
 
 Proxy-mode tools (Cursor, VS Code, Xcode) are configured to send requests to
 the localhost reverse proxy started by "thv llm proxy start".
+
+The Antigravity CLI (agy) reads its gateway settings only from its process
+environment, so setup changes no files for it; start it with
+"thv llm run agy -- <args>" instead.
 
 Use --client to configure only a single named tool instead of all detected
 tools. An error is returned if the named client is not installed.
@@ -634,14 +647,9 @@ To run it in the background, use your shell or a process manager:
   thv llm proxy start &`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			provider := config.NewDefaultProvider()
-			llmCfg := provider.GetConfig().LLM
-
-			if !llmCfg.IsConfigured() {
-				return fmt.Errorf("LLM gateway is not configured — run \"thv llm config set\" first")
-			}
-			if err := llmCfg.Validate(); err != nil {
-				return fmt.Errorf("LLM gateway configuration is invalid: %w", err)
+			llmCfg, err := loadValidLLMConfig()
+			if err != nil {
+				return err
 			}
 
 			// --tls-skip-verify overrides the stored config; if not provided, fall
@@ -674,6 +682,115 @@ func runLLMProxyForeground(ctx context.Context, llmCfg *llm.Config, skipBrowser 
 
 	fmt.Printf("LLM proxy listening on http://%s/v1\n", p.Addr())
 	return p.Start(ctx)
+}
+
+// ── run (launch-mode tools) ───────────────────────────────────────────────────
+
+func newLLMRunCommand() *cobra.Command {
+	var (
+		tlsSkipVerify bool
+		skipBrowser   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "run <client> [-- args...]",
+		Short: "Run an AI tool routed through the LLM gateway",
+		Long: `Run an AI tool as a child process with its LLM traffic routed through the
+gateway. This is for tools that read their gateway settings only from the
+process environment, so "thv llm setup" has no file to configure for them.
+Currently that is the Antigravity CLI (client "antigravity", binary "agy").
+
+thv starts a private localhost proxy on a free port, passes the tool the
+proxy address and any other settings it needs as environment variables and
+arguments, and stops the proxy when the tool exits. Nothing is written to the
+tool's configuration. The tool's exit status is returned as thv's.
+
+If you are not logged in to the gateway yet, the OIDC login runs before the
+tool starts. Arguments after "--" are passed to the tool unchanged.
+
+Example:
+
+  thv llm run agy -- -p="hello"
+
+To use the gateway every time you run agy, add an alias to your shell:
+
+  alias agy='thv llm run agy --'`,
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 || cmd.ArgsLenAtDash() == 0 {
+				return errors.New("requires the client name before \"--\", e.g. \"thv llm run agy -- <args>\"")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			llmCfg, err := loadValidLLMConfig()
+			if err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("tls-skip-verify") {
+				llmCfg.TLSSkipVerify = tlsSkipVerify
+			}
+			cm, err := client.NewClientManager()
+			if err != nil {
+				return fmt.Errorf("initializing client manager: %w", err)
+			}
+			login, err := buildLLMTokenSource(&llmCfg, true /* interactive: before the tool starts */, skipBrowser)
+			if err != nil {
+				return err
+			}
+			// Non-interactive: a refresh must never start a browser flow while the
+			// tool owns the terminal. A dead refresh token fails the request with
+			// a "run thv llm setup" message instead.
+			session, err := buildLLMTokenSource(&llmCfg, false, skipBrowser)
+			if err != nil {
+				return err
+			}
+
+			// Keep the proxy's INFO logs out of the tool's terminal UI unless
+			// --debug is set; warnings and errors still reach stderr.
+			if !viper.GetBool("debug") {
+				slog.SetDefault(logging.New(logging.WithLevel(slog.LevelWarn)))
+			}
+
+			err = launch.Run(cmd.Context(), launch.Options{
+				Client:   args[0],
+				Args:     args[1:],
+				Config:   &llmCfg,
+				Login:    login,
+				Session:  session,
+				Resolver: cm,
+				Stdin:    cmd.InOrStdin(),
+				Stdout:   cmd.OutOrStdout(),
+				Stderr:   cmd.ErrOrStderr(),
+			})
+			var exitErr *launch.ExitError
+			if errors.As(err, &exitErr) {
+				// The tool already reported its own failure; exit with its status
+				// without adding an error line of our own.
+				cmd.SilenceErrors = true
+				return withExitCode(err, exitErr.Code)
+			}
+			return err
+		},
+	}
+
+	cmd.Flags().BoolVar(&tlsSkipVerify, "tls-skip-verify", false,
+		"Skip TLS certificate verification for the upstream gateway (overrides stored config; local dev only)")
+	cmd.Flags().BoolVar(&skipBrowser, "skip-browser", false, skipBrowserFlagUsage)
+
+	return cmd
+}
+
+// loadValidLLMConfig loads the persisted LLM gateway configuration and checks
+// that it is configured and valid.
+func loadValidLLMConfig() (llm.Config, error) {
+	llmCfg := config.NewDefaultProvider().GetConfig().LLM
+	if !llmCfg.IsConfigured() {
+		return llm.Config{}, fmt.Errorf("LLM gateway is not configured — run \"thv llm config set\" first")
+	}
+	if err := llmCfg.Validate(); err != nil {
+		return llm.Config{}, fmt.Errorf("LLM gateway configuration is invalid: %w", err)
+	}
+	return llmCfg, nil
 }
 
 // ── token helper ──────────────────────────────────────────────────────────────

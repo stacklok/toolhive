@@ -43,6 +43,9 @@ func (cm *ClientManager) ConfigureLLMGateway(clientType ClientApp, cfg llmgatewa
 	if appCfg == nil || appCfg.LLMGatewayMode == "" {
 		return "", fmt.Errorf("client %q does not support LLM gateway configuration", clientType)
 	}
+	if appCfg.LLMGatewayMode == llmgateway.ModeLaunch {
+		return "", launchModeNoFilesError(clientType)
+	}
 
 	// Credential-helper clients (Claude Desktop) use a document + selector model
 	// that does not fit JSON-key patching; dispatch to the dedicated writer.
@@ -206,6 +209,9 @@ func (cm *ClientManager) RevertLLMGateway(clientType ClientApp, configPath strin
 	appCfg := cm.lookupClientAppConfig(clientType)
 	if appCfg == nil || appCfg.LLMGatewayMode == "" {
 		return fmt.Errorf("client %q does not support LLM gateway configuration", clientType)
+	}
+	if appCfg.LLMGatewayMode == llmgateway.ModeLaunch {
+		return launchModeNoFilesError(clientType)
 	}
 
 	// Credential-helper clients (Claude Desktop) revert via the dedicated writer.

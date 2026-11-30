@@ -72,7 +72,26 @@ const (
 	ModePi = "pi"
 	// ModeVSCode configures VS Code's chatLanguageModels.json provider groups.
 	ModeVSCode = "vscode"
+	// ModeLaunch marks a client configured at launch time rather than through
+	// its files: "thv llm run" starts the client as a child process with the
+	// gateway settings passed as environment variables and arguments, routed
+	// through an ephemeral localhost proxy. "thv llm setup" patches no files
+	// for it and records nothing to revert.
+	ModeLaunch = "launch"
 )
+
+// LaunchSpec is how to start a ModeLaunch client against the localhost proxy.
+type LaunchSpec struct {
+	// Client is the canonical client ID (e.g. "antigravity").
+	Client string
+	// Binary is the executable name, looked up on $PATH by the caller.
+	Binary string
+	// Env holds the KEY=VALUE entries to add to the child's environment. They
+	// take precedence over the same keys in the parent environment.
+	Env []string
+	// Args are prepended to the user's arguments.
+	Args []string
+}
 
 // ProxyOriginOf returns rawURL with its path, query, fragment, and userinfo
 // stripped so only the scheme and host remain (the "origin"). Tools like

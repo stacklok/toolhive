@@ -1097,6 +1097,63 @@ func TestSetup_Lazy_SkipsLoginAndPersistsTools(t *testing.T) {
 	assert.Contains(t, stdout.String(), "first")
 }
 
+// perClientModeGatewayManager is a setupGatewayManager whose mode differs per
+// client, for setups that mix launch-mode and file-configured tools.
+type perClientModeGatewayManager struct {
+	setupGatewayManager
+	modes map[string]string
+}
+
+func (g *perClientModeGatewayManager) LLMGatewayModeFor(clientType string) string {
+	return g.modes[clientType]
+}
+
+func TestSetup_LaunchModeClient(t *testing.T) {
+	t.Parallel()
+
+	const hint = `antigravity: no files changed — launch it with "thv llm run antigravity -- <args>"`
+	tests := []struct {
+		name           string
+		detected       []string
+		targetClient   string
+		wantConfigured []string
+	}{
+		{name: "only launch-mode client detected", detected: []string{"antigravity"}},
+		{name: "launch-mode client targeted", detected: []string{"antigravity", "cursor"}, targetClient: "antigravity"},
+		{
+			name:           "launch-mode client beside a file-configured one",
+			detected:       []string{"antigravity", "cursor"},
+			wantConfigured: []string{"cursor"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gm := &perClientModeGatewayManager{
+				setupGatewayManager: setupGatewayManager{detected: tt.detected},
+				modes:               map[string]string{"antigravity": llmgateway.ModeLaunch, "cursor": llmgateway.ModeProxy},
+			}
+			provider := configuredSetupProvider()
+			login := func(context.Context, *Config) error { return nil }
+
+			var stdout, stderr bytes.Buffer
+			err := Setup(
+				context.Background(), &stdout, &stderr, gm, provider, login,
+				SetOptions{}, "", true, tt.targetClient, false, nil,
+			)
+			require.NoError(t, err)
+
+			assert.Contains(t, stdout.String(), hint)
+			assert.Equal(t, tt.wantConfigured, gm.configured, "launch-mode clients must not be patched")
+			var recorded []string
+			for _, tc := range provider.cfg.ConfiguredTools {
+				recorded = append(recorded, tc.Tool)
+			}
+			assert.Equal(t, tt.wantConfigured, recorded, "launch-mode clients must not be recorded for teardown")
+		})
+	}
+}
+
 func TestSetup_Lazy_VSCodeSelectionSemantics(t *testing.T) {
 	t.Parallel()
 

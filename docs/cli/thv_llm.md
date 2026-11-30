@@ -18,13 +18,16 @@ Manage LLM gateway authentication
 Configure and manage authentication for OIDC-protected LLM gateways.
 
 The llm command bridges AI coding tools to LLM gateways by handling OIDC
-authentication transparently. Two modes are supported:
+authentication transparently. Three modes are supported:
 
   Proxy mode    — a localhost reverse proxy injects fresh tokens for tools
                   that only accept static API keys (e.g. Cursor).
   Token helper  — "thv llm token" prints a fresh JWT suitable for use as
                   apiKeyHelper or auth.command in OIDC-capable tools
                   (e.g. Claude Code).
+  Launch        — "thv llm run" starts tools that read gateway settings only
+                  from their environment (e.g. the Antigravity CLI) behind a
+                  private localhost proxy.
 
 To configure the gateway connection settings, use:
 
@@ -51,6 +54,7 @@ Use "thv llm config show" to view the current configuration.
 * [thv](thv.md)	 - ToolHive (thv) is a lightweight, secure, and fast manager for MCP servers
 * [thv llm config](thv_llm_config.md)	 - Manage LLM gateway configuration
 * [thv llm proxy](thv_llm_proxy.md)	 - Manage the LLM gateway localhost proxy
+* [thv llm run](thv_llm_run.md)	 - Run an AI tool routed through the LLM gateway
 * [thv llm setup](thv_llm_setup.md)	 - Configure detected AI tools to use the LLM gateway
 * [thv llm teardown](thv_llm_teardown.md)	 - Remove LLM gateway configuration from all (or one) configured tools
 * [thv llm token](thv_llm_token.md)	 - Print a fresh LLM gateway access token to stdout

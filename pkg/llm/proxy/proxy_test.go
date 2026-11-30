@@ -119,6 +119,39 @@ func TestNew_ValidConfig(t *testing.T) {
 	assert.Equal(t, "127.0.0.1", host)
 }
 
+func TestNew_WithListenPort(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		port    int
+		wantErr string
+	}{
+		{name: "zero binds an OS-assigned port", port: 0},
+		{name: "negative port rejected", port: -1, wantErr: "invalid listen port -1"},
+		{name: "port above range rejected", port: 65536, wantErr: "invalid listen port 65536"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// The configured port is overridden by the option, so a fixed value
+			// here is never bound.
+			cfg := &llm.Config{GatewayURL: "https://gateway.example.com", Proxy: llm.ProxyConfig{ListenPort: 1}}
+			p, err := New(cfg, &stubTokenSource{token: "tok"}, WithListenPort(tt.port))
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = p.listener.Close() })
+			addr, ok := p.listener.Addr().(*net.TCPAddr)
+			require.True(t, ok)
+			assert.True(t, addr.IP.IsLoopback())
+			assert.NotZero(t, addr.Port)
+		})
+	}
+}
+
 func TestHandler_InjectsToken(t *testing.T) {
 	t.Parallel()
 	var (

@@ -36,7 +36,8 @@ type GatewayManager interface {
 	DetectedLLMGatewayClients() []string
 	// ConfigureLLMGateway patches the tool's config file and returns the config path.
 	ConfigureLLMGateway(clientType string, cfg llmgateway.ApplyConfig) (string, error)
-	// LLMGatewayModeFor returns "direct", "proxy", or "" for the given client.
+	// LLMGatewayModeFor returns the client's llmgateway mode (e.g. "direct",
+	// "proxy", "launch"), or "" when it has none.
 	LLMGatewayModeFor(clientType string) string
 	// PromptCacheConflict names a setting that may override ToolHive's
 	// one-hour Claude Code prompt-cache configuration.
@@ -1331,8 +1332,10 @@ func warnPromptCacheBedrockCompatibility(
 // and returns the list of successfully configured tools. A tool that fails is
 // skipped with a warning, except that a Bedrock-settings failure for the
 // client named with --client (targetClient) is returned as an error, as the
-// discovery failures before it are. Otherwise an error is returned only when
-// no tool was configured successfully. previousBedrock reports, per tool,
+// discovery failures before it are. Launch-mode tools (configured at launch by
+// "thv llm run") get a hint instead: nothing is written or recorded for them,
+// and they count as handled. Otherwise an error is returned only when no tool
+// was configured or handled. previousBedrock reports, per tool,
 // whether its previous setup wrote Bedrock keys, which a setup without Bedrock
 // then removes.
 func configureDetectedToolsWithDiscovery(
@@ -1343,8 +1346,15 @@ func configureDetectedToolsWithDiscovery(
 	previousBedrock map[string]bool,
 ) ([]ToolConfig, error) {
 	var configured []ToolConfig
+	sawLaunch := false
 	for _, clientType := range detected {
 		mode := gm.LLMGatewayModeFor(clientType)
+		if mode == llmgateway.ModeLaunch {
+			_, _ = fmt.Fprintf(out, "%s: no files changed — launch it with \"thv llm run %s -- <args>\"\n",
+				clientType, clientType)
+			sawLaunch = true
+			continue
+		}
 
 		applyCfg := llmgateway.ApplyConfig{
 			GatewayURL:                    gatewayURL,
@@ -1408,7 +1418,7 @@ func configureDetectedToolsWithDiscovery(
 			warnPromptCacheConflict(errOut, gm, clientType)
 		}
 	}
-	if len(configured) == 0 {
+	if len(configured) == 0 && !sawLaunch {
 		return nil, fmt.Errorf("failed to configure any detected tools")
 	}
 	return configured, nil

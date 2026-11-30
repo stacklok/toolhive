@@ -16,7 +16,7 @@ Configure detected AI tools to use the LLM gateway
 ### Synopsis
 
 Detect installed AI tools (Claude Code, Gemini CLI, Pi, Cursor, VS Code, Xcode,
-Claude Desktop, Codex) and patch each tool's configuration to route through the
+Claude Desktop, Codex, Antigravity CLI) and patch each tool's configuration to route through the
 LLM gateway.
 
 Token-helper tools (Claude Code, Gemini CLI) are configured to call
@@ -51,6 +51,10 @@ log in again.
 
 Proxy-mode tools (Cursor, VS Code, Xcode) are configured to send requests to
 the localhost reverse proxy started by "thv llm proxy start".
+
+The Antigravity CLI (agy) reads its gateway settings only from its process
+environment, so setup changes no files for it; start it with
+"thv llm run agy -- <args>" instead.
 
 Use --client to configure only a single named tool instead of all detected
 tools. An error is returned if the named client is not installed.

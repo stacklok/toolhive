@@ -921,6 +921,64 @@ Both approaches work and can be used to make authorization decisions based on
 the client's identity. This policy allows only clients with the name "John Doe"
 to call the weather tool.
 
+#### Multi-valued claims
+
+Identity providers disagree on the shape of list-like claims: some send `scp`
+or `scope` as a JSON array, others as a space-delimited string. List such claims
+in `multi_valued_claims` to normalize them. Each listed claim is exposed to
+Cedar in two forms: `claim_<name>` as a space-delimited string and
+`claimset_<name>` as a Cedar Set of the claim's elements.
+
+```json
+{
+  "version": "1.0",
+  "type": "cedarv1",
+  "cedar": {
+    "multi_valued_claims": ["scope"],
+    "policies": [
+      "permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\") when { principal has claimset_scope && principal.claimset_scope.contains(\"weather:read\") };"
+    ],
+    "entities_json": "[]"
+  }
+}
+```
+
+Only list claims whose elements never contain spaces, such as OAuth scopes.
+Do not list group or role claims: a string value is split on spaces, so a
+`groups` claim of `"Domain Admins"` becomes the elements `Domain` and `Admins`,
+and `principal.claimset_groups.contains("Admins")` would permit a caller who is
+not in `Admins`.
+
+Prefer `claimset_<name>` with `.contains`, `.containsAll`, or `.containsAny`
+for exact-element membership. A `like` pattern on the joined `claim_<name>`
+string can substring-match (`"*Mail.Read*"` also matches `Mail.ReadWrite`).
+
+The operator CRDs expose the same list as `multiValuedClaims` on
+`authzConfig` (MCPServer, MCPRemoteProxy, and VirtualMCPServer
+`incomingAuth.authzConfig`). When the authz source is a ConfigMap, a non-empty
+spec list replaces the ConfigMap's `multi_valued_claims`; an empty or unset
+spec list leaves the ConfigMap value in place.
+
+Earlier releases silently ignored `multi_valued_claims` for VirtualMCPServer.
+Deployments that already list it (for example through an `MCPAuthzConfig` or
+ConfigMap shared with an MCPServer) see these changes on upgrade:
+
+- Policies on `claimset_<name>`, which previously always denied, start
+  permitting as written.
+- For IdPs that emit a listed claim as a JSON array (for example Okta `scp`),
+  `claim_<name>` changes from a Cedar Set to a space-joined string. Claims
+  already emitted as space-delimited strings (Entra `scp`, Keycloak `scope`)
+  are unchanged. Two kinds of policy on a listed array claim are affected:
+  - Set operations such as `principal.claim_scp.contains("x")`,
+    `.containsAll`, `.containsAny`, or `.isEmpty()` now hit a Cedar type error
+    and deny. Move them to `claimset_<name>` before upgrading.
+  - `like`/substring patterns now match against the joined string and can
+    grant more than intended. Audit them before upgrading.
+- The vmcp config loader rejects unknown keys. If the operator is upgraded
+  while a VirtualMCPServer pins an older vmcp image and the list is set, the
+  older vmcp fails to start on the new `multiValuedClaims` key. Upgrade the
+  vmcp image together with the operator.
+
 #### Knowing where a claim came from
 
 Claims do not always come from the same place. When `primaryUpstreamProvider` is

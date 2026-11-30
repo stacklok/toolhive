@@ -897,6 +897,16 @@ ConfigMap payload (`cedar.group_claim_name`, `cedar.role_claim_name`,
 `cedar.group_entity_type`); spec-level values on `authzConfig` override
 the ConfigMap when set.
 
+**Scope policies that deny every request**: policies that test
+`principal.claimset_<name>` (for example
+`principal.claimset_scope.contains("weather:read")`) deny unless the
+claim is listed in `spec.incomingAuth.authzConfig.multiValuedClaims` or
+in the authz payload's `cedar.multi_valued_claims`. Only list claims
+whose elements never contain spaces, such as OAuth scopes. Do not list
+group or role claims: a string value is split on spaces, so
+`"Domain Admins"` becomes `Domain` and `Admins`. See
+[Multi-valued claims](../authz.md#multi-valued-claims).
+
 ### Backend Discovery Issues
 
 #### Backends Not Discovered

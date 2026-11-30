@@ -3518,6 +3518,18 @@ spec:
                               empty. Must match the entity type used in EntitiesJSON for transitive
                               `in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported.
                             type: string
+                          multiValuedClaims:
+                            description: |-
+                              MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                              whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                              as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                              claim's elements. Only list claims whose elements never contain spaces,
+                              such as OAuth scopes; do not list group or role claims, because a string
+                              value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").
@@ -5071,6 +5083,25 @@ spec:
                         required:
                         - policies
                         type: object
+                      multiValuedClaims:
+                        description: |-
+                          MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                          whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                          as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                          claim's elements. Only list claims whose elements never contain spaces,
+                          such as OAuth scopes; do not list group or role claims, because a string
+                          value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+                          When Type is "configMap", a multi_valued_claims entry
+                          in the referenced ConfigMap is overridden by this field if both are set.
+                          The override applies only when this list is non-empty: leaving it unset
+                          or setting it to an empty list keeps the ConfigMap-supplied list, so it
+                          cannot be used to clear multi_valued_claims from the ConfigMap.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       roleClaimName:
                         description: |-
                           RoleClaimName is the JWT claim key that contains role membership for the
@@ -9311,6 +9342,18 @@ spec:
                               empty. Must match the entity type used in EntitiesJSON for transitive
                               `in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported.
                             type: string
+                          multiValuedClaims:
+                            description: |-
+                              MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                              whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                              as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                              claim's elements. Only list claims whose elements never contain spaces,
+                              such as OAuth scopes; do not list group or role claims, because a string
+                              value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").
@@ -10864,6 +10907,25 @@ spec:
                         required:
                         - policies
                         type: object
+                      multiValuedClaims:
+                        description: |-
+                          MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                          whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                          as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                          claim's elements. Only list claims whose elements never contain spaces,
+                          such as OAuth scopes; do not list group or role claims, because a string
+                          value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+                          When Type is "configMap", a multi_valued_claims entry
+                          in the referenced ConfigMap is overridden by this field if both are set.
+                          The override applies only when this list is non-empty: leaving it unset
+                          or setting it to an empty list keeps the ConfigMap-supplied list, so it
+                          cannot be used to clear multi_valued_claims from the ConfigMap.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       roleClaimName:
                         description: |-
                           RoleClaimName is the JWT claim key that contains role membership for the

@@ -300,3 +300,22 @@ func TestIncomingBearerChallenge(t *testing.T) {
 	got.Scopes[0] = "changed"
 	assert.Equal(t, "mcp", scopes[0], "the config's scopes are copied")
 }
+
+func TestIncomingBearerChallenge_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+	got := IncomingBearerChallenge(&config.IncomingAuthConfig{Type: config.IncomingAuthTypeOIDC, OIDC: &config.OIDCConfig{
+		Issuer: "https://team.cloudflareaccess.com", Resource: "https://vmcp.example.com/mcp",
+		TokenHeader: "Cf-Access-Jwt-Assertion",
+	}})
+	assert.Equal(t, pkgauth.BearerChallenge{Realm: "https://team.cloudflareaccess.com"}, got,
+		"the proxy owns sign-in, so no resource metadata is advertised")
+}
+
+func TestOIDCTokenValidatorConfig_TokenHeader(t *testing.T) {
+	t.Parallel()
+	got, err := oidcTokenValidatorConfig(&config.OIDCConfig{
+		Issuer: "https://team.cloudflareaccess.com", Audience: "aud", TokenHeader: "Cf-Access-Jwt-Assertion",
+	}, stubEnvReader{})
+	require.NoError(t, err)
+	assert.Equal(t, "Cf-Access-Jwt-Assertion", got.TokenHeader)
+}

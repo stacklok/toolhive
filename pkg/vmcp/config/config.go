@@ -291,6 +291,15 @@ type OIDCConfig struct {
 	// Scopes are the required OAuth scopes.
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
+	// TokenHeader is the request header to read the incoming token from.
+	// Empty (the default) reads "Authorization: Bearer <token>". Set it when an
+	// identity-aware proxy (Cloudflare Access, Google IAP, Pomerium) signs users
+	// in and forwards a signed JWT, for example "Cf-Access-Jwt-Assertion". The
+	// JWT is validated exactly like a bearer token. Audience is required, and
+	// vMCP then advertises no OAuth protected resource metadata of its own.
+	// +optional
+	TokenHeader string `json:"tokenHeader,omitempty" yaml:"tokenHeader,omitempty"`
+
 	// ProtectedResourceAllowPrivateIP allows protected resource endpoint on private IP addresses
 	// Use with caution - only enable for trusted internal IDPs or testing
 	ProtectedResourceAllowPrivateIP bool `json:"protectedResourceAllowPrivateIp,omitempty" yaml:"protectedResourceAllowPrivateIp,omitempty"` //nolint:lll

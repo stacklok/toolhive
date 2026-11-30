@@ -326,6 +326,7 @@ func oidcTokenValidatorConfig(oidcCfg *config.OIDCConfig, envReader env.Reader) 
 		CACertPath:            oidcCfg.CABundlePath,
 		AuthTokenFile:         oidcCfg.JWKSAuthTokenPath,
 		ClientSecret:          clientSecret,
+		TokenHeader:           oidcCfg.TokenHeader,
 	}, nil
 }
 
@@ -338,9 +339,14 @@ func IncomingBearerChallenge(cfg *config.IncomingAuthConfig) auth.BearerChalleng
 	if cfg == nil || cfg.Type != config.IncomingAuthTypeOIDC || cfg.OIDC == nil {
 		return auth.BearerChallenge{}
 	}
+	resourceURL := cfg.OIDC.Resource
+	if !auth.IsAuthorizationHeader(cfg.OIDC.TokenHeader) {
+		// The proxy owns the sign-in: advertise no resource metadata.
+		resourceURL = ""
+	}
 	return auth.BearerChallenge{
 		Realm:       cfg.OIDC.Issuer,
-		ResourceURL: cfg.OIDC.Resource,
+		ResourceURL: resourceURL,
 		Scopes:      slices.Clone(cfg.OIDC.Scopes),
 	}
 }

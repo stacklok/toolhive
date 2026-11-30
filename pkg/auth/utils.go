@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/textproto"
 	"os/user"
 	"strings"
 )
@@ -21,7 +22,32 @@ var (
 	ErrAuthHeaderMissing       = errors.New("authorization header required")
 	ErrInvalidAuthHeaderFormat = errors.New("invalid authorization header format, expected 'Bearer <token>'")
 	ErrEmptyBearerToken        = errors.New("empty token in authorization header")
+	ErrTokenHeaderMissing      = errors.New("token header required")
 )
+
+// IsAuthorizationHeader reports whether name is empty or names the standard
+// Authorization header (compared case-insensitively). Either means tokens are
+// read from "Authorization: Bearer <token>".
+func IsAuthorizationHeader(name string) bool {
+	return name == "" || textproto.CanonicalMIMEHeaderKey(name) == "Authorization"
+}
+
+// ExtractTokenFromHeader returns the token a request carries in the named header.
+// For an empty name or "Authorization" it behaves exactly like ExtractBearerToken.
+// For any other header, such as Cf-Access-Jwt-Assertion set by an
+// identity-aware proxy, the whole header value is the token, with no "Bearer "
+// prefix. The token is not validated here: callers must validate it exactly as
+// they would a bearer token.
+func ExtractTokenFromHeader(r *http.Request, name string) (string, error) {
+	if IsAuthorizationHeader(name) {
+		return ExtractBearerToken(r)
+	}
+	token := strings.TrimSpace(r.Header.Get(name))
+	if token == "" {
+		return "", ErrTokenHeaderMissing
+	}
+	return token, nil
+}
 
 // ExtractBearerToken extracts and validates a Bearer token from the Authorization header.
 // It performs the following validations:
@@ -73,6 +99,14 @@ func GetAuthenticationMiddleware(ctx context.Context, oidcConfig *TokenValidator
 		jwtValidator, err := NewTokenValidator(ctx, *oidcConfig, opts...)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		// With a proxy token header the proxy owns the sign-in, so ToolHive
+		// serves no protected resource metadata that would start a second one.
+		if oidcConfig.usesProxyTokenHeader() {
+			slog.Info("reading tokens from a proxy header; protected resource metadata is disabled",
+				"header", oidcConfig.TokenHeader)
+			return jwtValidator.Middleware, nil, nil
 		}
 
 		authInfoHandler := NewAuthInfoHandler(oidcConfig.Issuer, oidcConfig.ResourceURL, oidcConfig.Scopes)

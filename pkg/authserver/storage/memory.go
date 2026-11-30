@@ -262,22 +262,6 @@ func WithMaxDCRClients(n int) MemoryStorageOption {
 	}
 }
 
-// withMaxCIMDClients overrides defaultMaxMemoryCIMDClients, so tests can
-// reach the CIMD cap.
-func withMaxCIMDClients(n int) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.maxCIMDClients = n
-	}
-}
-
-// withClientClock sets the clock used for client expiry and exchange grants,
-// so tests can move past a TTL without sleeping.
-func withClientClock(now func() time.Time) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.now = now
-	}
-}
-
 // NewMemoryStorage creates a new MemoryStorage instance with initialized maps
 // and starts the background cleanup goroutine.
 func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
@@ -1552,7 +1536,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 
 	entry, ok := s.upstreamTokens[upstreamKey{sessionID, providerName}]
 	if !ok {
-		slog.Debug("upstream tokens not found", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens not found", "provider_name", providerName)
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
 	}
 
@@ -1566,7 +1550,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 	// (storage TTL which includes DefaultRefreshTokenTTL buffer for refresh token survival).
 	// Return tokens along with ErrExpired so callers can use the refresh token.
 	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
-		slog.Debug("upstream tokens expired", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens expired", "provider_name", providerName)
 		return result, ErrExpired
 	}
 
@@ -2226,20 +2210,28 @@ func (s *MemoryStorage) DeleteUser(_ context.Context, id string) error {
 	return nil
 }
 
+// cloneProviderIdentity returns a field-by-field copy of p, or nil if p is nil.
+// All fields are values, so a shallow copy is sufficient.
+func cloneProviderIdentity(p *ProviderIdentity) *ProviderIdentity {
+	if p == nil {
+		return nil
+	}
+	return &ProviderIdentity{
+		UserID:          p.UserID,
+		ProviderID:      p.ProviderID,
+		ProviderSubject: p.ProviderSubject,
+		Issuer:          p.Issuer,
+		SubjectClaim:    p.SubjectClaim,
+		LinkedAt:        p.LinkedAt,
+		LastUsedAt:      p.LastUsedAt,
+	}
+}
+
 // CreateProviderIdentity links a provider identity to a user.
 // Returns ErrAlreadyExists if this provider identity is already linked.
 func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *ProviderIdentity) error {
-	if identity == nil {
-		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
-	}
-	if identity.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
-	}
-	if identity.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
-	}
-	if identity.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+	if err := validateProviderIdentity(identity); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -2255,14 +2247,44 @@ func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *Prov
 		return fmt.Errorf("%w: provider identity already linked", ErrAlreadyExists)
 	}
 
-	// Make a defensive copy
-	s.providerIdentities[key] = &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
+	s.providerIdentities[key] = cloneProviderIdentity(identity)
+	return nil
+}
+
+// CompareAndSwapProviderIdentity atomically updates a provider identity row iff
+// its stored (UserID, Issuer, SubjectClaim) matches expected.
+func (s *MemoryStorage) CompareAndSwapProviderIdentity(
+	_ context.Context, expected, replacement *ProviderIdentity,
+) error {
+	if err := validateProviderIdentityCAS(expected, replacement); err != nil {
+		return err
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.users[replacement.UserID]; !exists {
+		return fmt.Errorf("%w: user not found", ErrNotFound)
+	}
+
+	key := providerIdentityKey(replacement.ProviderID, replacement.ProviderSubject)
+	cur, ok := s.providerIdentities[key]
+	if !ok {
+		return fmt.Errorf("%w: provider identity not found", ErrNotFound)
+	}
+
+	if cur.UserID != expected.UserID || cur.Issuer != expected.Issuer || cur.SubjectClaim != expected.SubjectClaim {
+		return ErrProviderIdentityChanged
+	}
+
+	if expected.UserID == replacement.UserID {
+		// Stamping an existing row for the same user preserves LinkedAt and LastUsedAt.
+		cur.Issuer = replacement.Issuer
+		cur.SubjectClaim = replacement.SubjectClaim
+		return nil
+	}
+
+	s.providerIdentities[key] = cloneProviderIdentity(replacement)
 	return nil
 }
 
@@ -2279,14 +2301,7 @@ func (s *MemoryStorage) GetProviderIdentity(_ context.Context, providerID, provi
 		return nil, fmt.Errorf("%w: provider identity not found", ErrNotFound)
 	}
 
-	// Return a defensive copy
-	return &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
-	}, nil
+	return cloneProviderIdentity(identity), nil
 }
 
 // UpdateProviderIdentityLastUsed updates the LastUsedAt timestamp for a provider identity.
@@ -2324,14 +2339,7 @@ func (s *MemoryStorage) GetUserProviderIdentities(_ context.Context, userID stri
 	var identities []*ProviderIdentity
 	for _, identity := range s.providerIdentities {
 		if identity.UserID == userID {
-			// Return defensive copies
-			identities = append(identities, &ProviderIdentity{
-				UserID:          identity.UserID,
-				ProviderID:      identity.ProviderID,
-				ProviderSubject: identity.ProviderSubject,
-				LinkedAt:        identity.LinkedAt,
-				LastUsedAt:      identity.LastUsedAt,
-			})
+			identities = append(identities, cloneProviderIdentity(identity))
 		}
 	}
 
@@ -2544,6 +2552,7 @@ var (
 	_ ClientRegistry                   = (*MemoryStorage)(nil)
 	_ UpstreamTokenStorage             = (*MemoryStorage)(nil)
 	_ UserStorage                      = (*MemoryStorage)(nil)
+	_ ProviderIdentitySwapper          = (*MemoryStorage)(nil)
 	_ DCRCredentialStore               = (*MemoryStorage)(nil)
 	_ AssertionJWTConsumer             = (*MemoryStorage)(nil)
 	_ ExchangeGrantStorage             = (*MemoryStorage)(nil)

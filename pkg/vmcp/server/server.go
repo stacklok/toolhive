@@ -121,6 +121,11 @@ type Watcher interface {
 
 // Config holds the Virtual MCP Server configuration.
 type Config struct {
+	// ScopeAuthorization is passed to the core and used for discovery metadata.
+	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
+	// ScopeChallenge configures refusal encoding; New wires policy and transport together.
+	ScopeChallenge *ScopeChallengeConfig
+
 	// Name is the server name exposed in MCP protocol
 	Name string
 
@@ -579,6 +584,10 @@ func New(
 	// a different issuer, subject or delegated client. It does not key on the caller's tokens.
 	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, capabilityCacheTTL)
 
+	if err := cfg.validateScopeExecution(); err != nil {
+		return nil, err
+	}
+
 	// Code mode telemetry is built before the core, so a failure here has
 	// nothing to release.
 	codeModeCfg, err := withCodeModeTelemetry(cfg.CodeModeConfig, cfg.TelemetryProvider)
@@ -807,7 +816,7 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// before any 403.
 	// See session_ownership.go.
 
-	var mcpHandler = s.sessionOwnershipMiddleware(streamableServer)
+	var mcpHandler = s.sessionOwnershipMiddleware(s.scopeChallengeMiddleware(streamableServer))
 
 	// Classify Modern (2026-07-28) vs Legacy at the decode seam, reject
 	// malformed Modern requests before dispatch, and route well-formed Modern
@@ -1244,12 +1253,6 @@ func (s *Server) handleReadiness(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		slog.Error("failed to encode readiness response", "error", err)
 	}
-}
-
-// SessionManager returns the session manager instance.
-// This is useful for testing and monitoring.
-func (s *Server) SessionManager() *transportsession.Manager {
-	return s.sessionManager
 }
 
 // MCPServer returns the underlying mcpcompat *server.MCPServer instance

@@ -143,6 +143,7 @@ func (s *Server) coreSessionTools(
 
 		tool := mcp.Tool{
 			Name:           domainTool.Name,
+			Title:          domainTool.Title,
 			Description:    domainTool.Description,
 			RawInputSchema: schemaJSON,
 			Annotations:    conversion.ToMCPToolAnnotations(domainTool.Annotations),
@@ -158,6 +159,7 @@ func (s *Server) coreSessionTools(
 			}
 		}
 
+		s.annotateScopeTool(&tool)
 		sdkTools = append(sdkTools, server.ServerTool{
 			Tool:    tool,
 			Handler: s.coreToolHandler(sessionID, domainTool.Name, s.backendDisplayName(ctx, domainTool.BackendID)),

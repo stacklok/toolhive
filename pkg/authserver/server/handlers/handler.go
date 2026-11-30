@@ -48,6 +48,11 @@ type NamedUpstream struct {
 	// It is display-only: never compared, stored, or used to route.
 	DisplayName string
 	Provider    upstream.OAuth2Provider
+	// Issuer and SubjectClaim identify the upstream authority and subject
+	// extraction rule bound onto provider-identity rows for this upstream.
+	// Either both are set or both are empty.
+	Issuer       string
+	SubjectClaim string
 }
 
 // Handler provides HTTP handlers for the OAuth authorization server endpoints.
@@ -94,6 +99,17 @@ type Handler struct {
 	// tests that construct Handler directly; OAuthRoutes tolerates nil by
 	// skipping the gate.
 	registerLimiter *rate.Limiter
+	// authorizeLimiter bounds how fast /oauth/authorize stores pending
+	// authorizations. AuthorizeHandler spends a token only on a request that
+	// passed validation and is about to store one, so malformed or
+	// unknown-client requests cannot drain it. Per-process for the same
+	// reasons as registerLimiter, and because a per-process rate times
+	// DefaultPendingAuthorizationTTL is a hard bound on the pending
+	// authorizations one replica can create; a per-IP bucket gives no such
+	// bound against a caller with many addresses. DefaultAuthorizeRate and
+	// DefaultAuthorizeBurst unless WithAuthorizeRateLimit overrides them. Nil
+	// in tests that construct Handler directly, which skips the limit.
+	authorizeLimiter *rate.Limiter
 	// meterProvider supplies dcrMetrics. otel.GetMeterProvider() unless
 	// WithMeterProvider overrides it.
 	meterProvider metric.MeterProvider
@@ -155,6 +171,26 @@ const (
 	DefaultRegisterRate  rate.Limit = 1
 	DefaultRegisterBurst int        = 5
 )
+
+// DefaultAuthorizeRate and DefaultAuthorizeBurst bound the pending
+// authorizations /oauth/authorize stores: 10 per second sustained, burst of
+// 20. A user starts one authorization per login, so this is well above
+// legitimate traffic, while it keeps the pending authorizations a replica can
+// hold within their 10-minute TTL to about 6000.
+const (
+	DefaultAuthorizeRate  rate.Limit = 10
+	DefaultAuthorizeBurst int        = 20
+)
+
+// WithAuthorizeRateLimit overrides the rate (per second) and burst at which
+// /oauth/authorize stores pending authorizations. The limit is per process:
+// N replicas admit N times the rate. NewHandler rejects a non-positive rate
+// or burst.
+func WithAuthorizeRateLimit(r rate.Limit, burst int) Option {
+	return func(h *Handler) {
+		h.authorizeLimiter = rate.NewLimiter(r, burst)
+	}
+}
 
 // WithRegisterRateLimit overrides the /oauth/register rate (registrations per
 // second) and burst. The limit is per process: N replicas admit N times the
@@ -239,18 +275,8 @@ func NewHandler(
 		return nil, fmt.Errorf(
 			"handlers: AuthorizationServerConfig with embedded *fosite.Config must be non-nil")
 	}
-	seen := make(map[string]struct{}, len(upstreams))
-	for _, u := range upstreams {
-		if u.Name == "" {
-			return nil, fmt.Errorf("handlers: upstream entry has empty name")
-		}
-		if u.Provider == nil {
-			return nil, fmt.Errorf("handlers: upstream %q has nil provider", u.Name)
-		}
-		if _, dup := seen[u.Name]; dup {
-			return nil, fmt.Errorf("handlers: duplicate upstream name %q", u.Name)
-		}
-		seen[u.Name] = struct{}{}
+	if err := validateNamedUpstreams(upstreams); err != nil {
+		return nil, err
 	}
 	h := &Handler{
 		provider:                 provider,
@@ -262,6 +288,7 @@ func NewHandler(
 		userResolver:             newUserResolver(stor, upstreams),
 		continuationFallback:     storage.ClientStoreBelowCIMD(stor),
 		registerLimiter:          rate.NewLimiter(DefaultRegisterRate, DefaultRegisterBurst),
+		authorizeLimiter:         rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst),
 		meterProvider:            otel.GetMeterProvider(),
 		deviceCodeInterval:       deviceCodeInterval(config.DeviceCodeInterval),
 	}
@@ -287,7 +314,10 @@ func NewHandler(
 	for _, o := range opts {
 		o(h)
 	}
-	if err := validateRegisterLimiter(h.registerLimiter); err != nil {
+	if err := validateLimiter("register", h.registerLimiter); err != nil {
+		return nil, err
+	}
+	if err := validateLimiter("authorize", h.authorizeLimiter); err != nil {
 		return nil, err
 	}
 	if err := h.initConsentExemptions(); err != nil {
@@ -373,14 +403,14 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// validateRegisterLimiter rejects a register limiter without a finite
+// validateLimiter rejects the named endpoint's limiter without a finite
 // positive rate and a positive burst. rate.Inf (math.MaxFloat64, not +Inf)
 // would silently disable limiting, and NaN passes a plain <= 0 check.
-func validateRegisterLimiter(l *rate.Limiter) error {
+func validateLimiter(name string, l *rate.Limiter) error {
 	lim := float64(l.Limit())
 	if math.IsNaN(lim) || math.IsInf(lim, 0) || l.Limit() == rate.Inf || lim <= 0 || l.Burst() <= 0 {
-		return fmt.Errorf("handlers: register rate limit must have a finite positive rate and positive burst, got %v/s burst %d",
-			l.Limit(), l.Burst())
+		return fmt.Errorf("handlers: %s rate limit must have a finite positive rate and positive burst, got %v/s burst %d",
+			name, l.Limit(), l.Burst())
 	}
 	return nil
 }
@@ -404,6 +434,28 @@ func (h *Handler) initConsentExemptions() error {
 	return nil
 }
 
+// validateNamedUpstreams checks that every upstream entry has a unique non-empty
+// name, a non-nil provider, and either both or neither binding fields set.
+func validateNamedUpstreams(upstreams []NamedUpstream) error {
+	seen := make(map[string]struct{}, len(upstreams))
+	for _, u := range upstreams {
+		if u.Name == "" {
+			return fmt.Errorf("handlers: upstream entry has empty name")
+		}
+		if u.Provider == nil {
+			return fmt.Errorf("handlers: upstream %q has nil provider", u.Name)
+		}
+		if (u.Issuer == "") != (u.SubjectClaim == "") {
+			return fmt.Errorf("handlers: upstream %q must set both Issuer and SubjectClaim or neither", u.Name)
+		}
+		if _, dup := seen[u.Name]; dup {
+			return fmt.Errorf("handlers: duplicate upstream name %q", u.Name)
+		}
+		seen[u.Name] = struct{}{}
+	}
+	return nil
+}
+
 // newUserResolver builds the resolver for the configured upstreams. Only the
 // first upstream creates users. Every login chain starts there, and later
 // upstreams carry the user it resolved, so a later upstream's identity may resolve
@@ -412,7 +464,14 @@ func newUserResolver(stor storage.UserStorage, upstreams []NamedUpstream) *UserR
 	if len(upstreams) == 0 {
 		return NewUserResolver(stor)
 	}
-	return NewUserResolver(stor, WithCreateOnlyFor(upstreams[0].Name))
+	opts := make([]ResolverOption, 0, 1+len(upstreams))
+	opts = append(opts, WithCreateOnlyFor(upstreams[0].Name))
+	for _, u := range upstreams {
+		if u.Issuer != "" && u.SubjectClaim != "" {
+			opts = append(opts, WithIdentityBinding(u.Name, u.Issuer, u.SubjectClaim))
+		}
+	}
+	return NewUserResolver(stor, opts...)
 }
 
 // limiterRetryAfterSeconds returns the Retry-After value for a request l

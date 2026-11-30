@@ -157,6 +157,52 @@ error and no `WWW-Authenticate`, like a Cedar denial. In both cases the message 
 with the reason, and the request is audited as `denied` with
 `metadata.extra.denial_reason`.
 
+A client that acts on the reason reads it from a field rather than from the message
+text, which may change:
+
+- On a 401, the reason is a `reason` auth-param on the challenge, after
+  `error_description`, and a `reason` member of the JSON body. `error` stays
+  `invalid_token`. For example:
+
+  ```text
+  WWW-Authenticate: Bearer error="invalid_token", error_description="the access token is not accepted (token_reused)", reason="token_reused"
+
+  {"error":"invalid_token","error_description":"the access token is not accepted (token_reused)","reason":"token_reused"}
+  ```
+
+- On a 403, the reason is `error.data.reason`:
+
+  ```json
+  {"jsonrpc":"2.0","id":2,"error":{"code":403,"message":"Forbidden: the access token does not permit this request (arguments_mismatch)","data":{"reason":"arguments_mismatch"}}}
+  ```
+
+The reasons are fixed strings, the `callbinding.Reason*` constants:
+
+| Reason | Status | Meaning |
+|--------|--------|---------|
+| `token_expired` | 401 | The token's `exp` has passed. |
+| `token_reused` | 401 | The token has already started its call, and the request would start another call or a new session. The first call may have run, so a client that cannot tell who sent it should not retry. |
+| `malformed_entry` | 401 | The `authorization_details` claim, or its `mcp_tool_call` entry, does not have the required shape. |
+| `single_entry_required` | 401 | The token carries more than one `mcp_tool_call` entry. |
+| `claims_required` | 401 | A call-bound token has no usable `jti`, `iss` or `exp`. |
+| `entry_required` | 403 | The token's client must use call-bound tokens, and the token has no `mcp_tool_call` entry. |
+| `method_not_allowed` | 403 | The request is not one a call-bound token may send, or is not sent to the MCP endpoint. |
+| `method_mismatch` | 403 | The entry names a list call, and the request is a `tools/call` or another list method. |
+| `tool_mismatch` | 403 | `params.name` is not the entry's tool. |
+| `tool_not_found` | 403 | The vMCP does not route the tool for this caller. |
+| `tool_not_bindable` | 403 | The tool has no single backend, such as a composite tool. |
+| `server_mismatch` | 403 | The vMCP routes the call to a backend other than the entry's server. |
+| `server_not_found` | 403 | The list call's server is not a backend the caller is admitted to. |
+| `invalid_arguments` | 403 | `params.arguments` is not one I-JSON object. |
+| `arguments_mismatch` | 403 | The arguments' hash is not the entry's `arguments_sha256`. |
+| `invalid_params` | 403 | The params cannot be read unambiguously, or a list call carries a `cursor`. |
+| `session_mismatch` | 403 | A GET or DELETE names a session other than the call's. |
+| `no_open_call` | 403 | A cancellation, response, GET or DELETE does not belong to an open call of the token. |
+
+A 401 without `reason` comes from the token validator, not from call binding: for
+example an expired token outside any admission grace, or a token whose signature
+fails.
+
 Two consequences are easy to miss. A token whose `authorization_details` claim is
 malformed is refused on every request, whatever its client, even one that never
 asked for call binding. And `exp` is strict: once a call-bound token expires, every
@@ -190,6 +236,79 @@ for the binding rules and upgrade requirements.
 
 See the [Virtual MCP architecture](arch/10-virtual-mcp-architecture.md#authorization-enforcement-core-admission-seam--pre-dispatch-gate)
 for details.
+
+### Incoming scope challenges for vMCP embedders
+
+Go applications embedding vMCP can require incoming-token scopes for individual
+direct tools through `server.Config.ScopeAuthorization` and configure refusal
+encoding through the separate `ScopeChallenge` field. Existing deployments leave
+these fields unset. Standalone YAML, CLI, and operator configuration do not expose
+this feature yet.
+
+Rules use exact final advertised tool names. All configured scopes are required;
+unmapped tools retain their existing behavior. Scopes come from the current
+validated identity, using the selected claim (`scope` by default). Cedar runs
+first: its denials remain ordinary authorization failures. Otherwise permitted
+tools remain discoverable when only upgradeable scopes are missing, and a denied
+call never executes the backend tool.
+
+Configure these fields on an existing authenticated `server.Config`:
+
+```go
+cfg.ScopeAuthorization = &vmcp.ScopeAuthorizationConfig{
+	Tools: map[string]vmcp.OAuthScopeSet{
+		"create_issue": {"issues.write"},
+	},
+}
+cfg.ScopeChallenge = &server.ScopeChallengeConfig{
+	ResourceURL:  "https://gateway.example/mcp",
+	ResponseMode: "auto",
+	ToolResultClients: []server.ScopeClientProfile{
+		{Name: "example-client", Version: "1.2.3"},
+	},
+}
+```
+
+The example client name and version are illustrative, not a verified product
+profile. Add only client versions whose authentication behavior you have tested.
+Matching is case sensitive. The table accepts at most 64 distinct name/version
+pairs, with each name and version containing 1–128 bytes and not being blank.
+`ResourceURL` must be the canonical public HTTP(S) gateway resource URL, without
+credentials, query, or fragment. Authentication middleware and a protected-resource
+metadata handler must also be configured. `server.New` wires the policy into the
+core; applications using `core.New` and `server.Serve` separately must supply the
+same policy to both. Composite workflows, optimizer, and code mode cannot be
+combined with this feature.
+
+| `ResponseMode` | Insufficient-scope response |
+| --- | --- |
+| Empty or `http` | HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope"`, the complete required scope set, and the gateway's `resource_metadata` URL |
+| `tool-result` | HTTP 200 error tool result with `isError: true` and `_meta["mcp/www_authenticate"]` |
+| `auto` | Tool-result encoding only for an exact configured client name/version match; HTTP 403 otherwise |
+
+In `auto`, Legacy clients use the profile captured during initialization and
+retained in session metadata. Existing sessions without that metadata use HTTP
+403; reinitialize to capture a profile. Modern clients use the current request's
+`_meta["io.modelcontextprotocol/clientInfo"]`. Missing, malformed, or unrecognized
+information falls back to HTTP 403. The two forced modes do not use the profile
+table for selection.
+Selection does not use User-Agent guesses or authorization-server routing, so
+clients with different response requirements can share one gateway URL. Profile
+matching never grants access or caches token scopes.
+
+Client metadata is self-reported. The [MCP schema](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/schema/2026-07-28/schema.ts)
+discourages changing behavior based on it; `auto` is an explicit compatibility
+exception that changes only refusal encoding. It cannot distinguish clients that
+provide no usable identifying information. Both refusal encodings audit as
+`denied`, and the gateway never retries a denied tool call automatically.
+
+Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
+every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
+requires discovery metadata as well as runtime authentication metadata to trigger
+tool-level sign-in. [Claude scope step-up](https://claude.com/docs/connectors/building/lazy-authentication#ask-for-more-scope-with-403)
+uses HTTP 403 with the scope challenge. These contracts motivate the encodings;
+wire tests alone do not establish real-client UI compatibility. Verify the prompt,
+scope upgrade, and retry with the specific client products and versions you use.
 
 ## Configure authorization
 
@@ -342,7 +461,7 @@ In the context of MCP servers, the following entities are used:
     - `Action::"get_skill"`: Get a skill
 
   Note: List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`) are always
-  allowed, but the response is filtered by the user's permissions for the corresponding operation. `tools/list` uses the `tool:read` check, which a `tool:call` grant also satisfies (see List operations below).
+  allowed, but the response is filtered by the user's permissions for the corresponding operation. `tools/list` uses the `tool:read` check. A `tool:call` grant also satisfies it unless a read-specific forbid applies (for Cedar, a `read_tool` forbid); see List operations below.
   Define policies for the specific operations (call_tool, get_prompt, read_resource, get_skill)
   and the list responses will automatically show only the items the user is authorized to access.
 
@@ -600,8 +719,8 @@ List operations (`tools/list`, `prompts/list`, `resources/list`, `skills/list`) 
 They are always allowed but the response is automatically filtered based on the user's permissions
 for the corresponding operations:
 
-- `tools/list` shows only tools the user can read. The read check is `tool:read`, and a `tool:call` grant also satisfies it, so a user who can call a tool can also see it. `tool:read` never grants `tool:call`.
-  - **Cedar:** Cedar has no `tool:read` action, so it denies `tool:read` without evaluating policies and the `tool:call` check decides visibility. In policies this is `call_tool`, so a tool is listed only when a `call_tool` policy allows it.
+- `tools/list` shows only tools the user can read. The read check is `tool:read`. A `tool:call` grant also satisfies it unless a read-specific forbid applies (for Cedar, a `read_tool` forbid; see below). For authorizers that do not decide `tool:read` themselves (the HTTP PDP), a `tool:call` grant satisfies it. `tool:read` never grants `tool:call`.
+  - **Cedar:** a tool is listed when a `call_tool` policy allows it and no `read_tool` forbid matches, or when a permit whose action names `Action::"read_tool"` allows it and no `call_tool` or `read_tool` forbid matches. A `call_tool` forbid hides its tool from `tools/list`. A permit or forbid counts for visibility only when its action names `read_tool` directly (`action == Action::"read_tool"`, `action in [...]`, or a set). An unscoped `action` permit grants no visibility. A policy set with no `read_tool` policy lists the same tools as before. A Cedar error from a forbid, or one not tied to a policy, fails closed and hides the tool. An error from a `call_tool` permit only means that permit did not match, so a `read_tool` permit can still list the tool. An error from a `read_tool` permit fails the tool read with an error and hides the tool, so a broken `read_tool` policy shows up in the logs rather than as a silently unlisted tool. A forbid that mentions `read_tool` only in its conditions, not in its scope, does not hide tools and logs a warning at load. An argument-conditioned `call_tool` permit does not make its tool visible in `tools/list`: the list check passes no arguments, so the permit does not match and the tool stays hidden. Add a `read_tool` permit to list the tool.
   - **HTTP PDP:** by default the PDP is asked only `mcp:tool:call`, so a call-only forbid keeps hiding its tool and visibility is unchanged. Each tool costs one PDP decision. Set `pdp.forward_tool_read: true` to ask `mcp:tool:read` instead: a tool is then listed when the PDP allows read, with one decision per tool and no call fallback. With that flag, the PDP must answer `mcp:tool:read`; an error from it hides the tool. With `forward_tool_read: true`, a PDP that allows `tool:read` and forbids `tool:call` for one tool lists that tool, and calls to it are still refused. With that flag the PDP must allow `tool:read` wherever it allows `tool:call`.
   - **vMCP:** filtering uses the same `tool:read` check as the single-server path, so the same visibility rules apply.
   - **Errors:** an error from either check skips that tool and logs a WARN, and a `tool:read` error does not fall back to `tool:call`. The whole filter runs under one 30 second deadline, and tools checked after it expires are hidden.

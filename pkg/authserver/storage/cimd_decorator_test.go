@@ -1247,6 +1247,11 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 				[]string{oauthproto.GrantTypeAuthorizationCode, "client_credentials"}, true, true, false,
 			},
 			{"no authorization_code grant is refused", []string{oauthproto.GrantTypeRefreshToken}, true, true, false},
+			{
+				// Written before FilterPublicGrantTypes deduplicated.
+				"a row with repeated allowed grants passes",
+				[]string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeAuthorizationCode}, true, true, true,
+			},
 			{"a non-public client is refused", defaultRowGrants(), false, true, false},
 			{"a row without the DCR-issued marker is refused", defaultRowGrants(), true, false, false},
 		}

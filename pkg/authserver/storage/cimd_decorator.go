@@ -211,8 +211,10 @@ func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client fosit
 		return false
 	}
 	rowGrants := client.GetGrantTypes()
+	// Every row grant must still be allowed. Compare membership, not length:
+	// the filter deduplicates, and a row written before it did may repeat one.
 	allowed, dcrErr := registration.FilterPublicGrantTypes(rowGrants)
-	if dcrErr != nil || len(allowed) != len(rowGrants) {
+	if dcrErr != nil || slices.ContainsFunc(rowGrants, func(g string) bool { return !slices.Contains(allowed, g) }) {
 		return false
 	}
 	rowAud := slices.Sorted(slices.Values(client.GetAudience()))

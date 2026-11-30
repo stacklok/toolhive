@@ -19,7 +19,7 @@ Remove a client from MCP server configuration.
 
 Valid clients:
   - amp-cli: Sourcegraph Amp CLI
-  - antigravity: Google Antigravity IDE
+  - antigravity: Google Antigravity (App, IDE, CLI)
   - claude-code: Claude Code CLI
   - cline: VS Code Cline extension
   - codex: OpenAI Codex CLI

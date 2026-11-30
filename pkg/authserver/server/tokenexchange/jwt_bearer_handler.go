@@ -221,19 +221,33 @@ var (
 	errResourceUnbound = errors.New("resource is not allowed for the assertion subject")
 )
 
-// checkSubjectBinding requires the assertion subject to be bound to the given
-// resource. It returns errSubjectUnbound or errResourceUnbound; each handler
-// maps them to its own response.
-func checkSubjectBinding(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string) error {
+// checkBindings allows resource when any binding that matches the assertion
+// lists it. Matching bindings combine (union); order does not matter. Claim
+// bindings are evaluated only when allowClaim is true (the WAG branch). It
+// returns errSubjectUnbound when no binding matches and errResourceUnbound when
+// some binding matches but none lists resource; each handler maps them to its
+// own response.
+func checkBindings(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool) error {
+	matched := false
 	for _, binding := range policy.SubjectBindings {
-		if binding.Subject == claims.Subject {
-			if slices.Contains(binding.AllowedResources, resource) {
-				return nil
-			}
-			return errResourceUnbound
+		if !binding.matches(claims, allowClaim) {
+			continue
 		}
+		if slices.Contains(binding.AllowedResources, resource) {
+			return nil
+		}
+		matched = true
+	}
+	if matched {
+		return errResourceUnbound
 	}
 	return errSubjectUnbound
+}
+
+// checkSubjectBinding is checkBindings without claim bindings, for plain and
+// ID-JAG assertions.
+func checkSubjectBinding(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string) error {
+	return checkBindings(claims, policy, resource, false)
 }
 
 // plainBindingRefusal maps a checkSubjectBinding error for the plain RFC 7523

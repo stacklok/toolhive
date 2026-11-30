@@ -812,3 +812,97 @@ func TestBindingRefusalMappers_PassUnrecognisedErrorsThrough(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckBindings(t *testing.T) {
+	t.Parallel()
+
+	const (
+		resourceA = "https://a.example.com"
+		resourceB = "https://b.example.com"
+	)
+	claimBinding := func(name, value string, resources ...string) JWTBearerSubjectBinding {
+		return JWTBearerSubjectBinding{Claim: &JWTBearerClaimMatch{Name: name, Value: value}, AllowedResources: resources}
+	}
+	subjectBinding := JWTBearerSubjectBinding{Subject: "agent", AllowedResources: []string{resourceA}}
+	rolesBinding := claimBinding("roles", "db", resourceA)
+
+	tests := []struct {
+		name       string
+		subject    string
+		claims     map[string]any
+		bindings   []JWTBearerSubjectBinding
+		resource   string
+		allowClaim bool
+		want       error
+	}{
+		{name: "subject binding lists the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceA, allowClaim: true},
+		{name: "subject binding without the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceB, allowClaim: true, want: errResourceUnbound},
+		{name: "no binding matches", subject: "other", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim string equals the value", claims: map[string]any{"roles": "db"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim array contains the value", claims: map[string]any{"roles": []any{"web", "db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim typed string array contains the value", claims: map[string]any{"roles": []string{"db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim array without the value", claims: map[string]any{"roles": []any{"web"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "mixed-type array never matches", claims: map[string]any{"roles": []any{"db", 5.0}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "number is not converted to a string", claims: map[string]any{"level": 5.0}, bindings: []JWTBearerSubjectBinding{claimBinding("level", "5", resourceA)}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "boolean never matches", claims: map[string]any{"admin": true}, bindings: []JWTBearerSubjectBinding{claimBinding("admin", "true", resourceA)}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "object never matches", claims: map[string]any{"roles": map[string]any{"db": "db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "null never matches", claims: map[string]any{"roles": nil}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "absent claim never matches", claims: map[string]any{}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim name compares case-sensitively", claims: map[string]any{"Roles": "db"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim value compares case-sensitively", claims: map[string]any{"roles": "DB"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{
+			name:   "matching bindings combine: only the second lists the resource",
+			claims: map[string]any{"roles": []any{"db", "web"}},
+			bindings: []JWTBearerSubjectBinding{
+				claimBinding("roles", "db", resourceA), claimBinding("roles", "web", resourceB),
+			},
+			resource: resourceB, allowClaim: true,
+		},
+		{
+			name:    "subject and claim bindings combine",
+			subject: "agent",
+			claims:  map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				subjectBinding, claimBinding("roles", "db", resourceB),
+			},
+			resource: resourceB, allowClaim: true,
+		},
+		{
+			name:   "a non-matching binding's resources do not count",
+			claims: map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				claimBinding("roles", "db", resourceA), claimBinding("roles", "web", resourceB),
+			},
+			resource: resourceB, allowClaim: true, want: errResourceUnbound,
+		},
+		{name: "subject binding still matches without allowClaim", subject: "agent", bindings: []JWTBearerSubjectBinding{rolesBinding, subjectBinding}, resource: resourceA},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			claims := &ValidatedClaims{Subject: tt.subject, Claims: tt.claims}
+			policy := &JWTBearerGrantPolicy{SubjectBindings: tt.bindings}
+
+			err := checkBindings(claims, policy, tt.resource, tt.allowClaim)
+
+			if tt.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tt.want)
+		})
+	}
+}
+
+// TestCheckSubjectBinding_IgnoresClaimBindings pins that the plain and ID-JAG
+// paths never evaluate a claim binding, even one the assertion would match.
+func TestCheckSubjectBinding_IgnoresClaimBindings(t *testing.T) {
+	t.Parallel()
+
+	claims := &ValidatedClaims{Subject: "agent", Claims: map[string]any{"sub": "agent", "roles": "db"}}
+	policy := &JWTBearerGrantPolicy{SubjectBindings: []JWTBearerSubjectBinding{{
+		Claim: &JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{"https://a.example.com"},
+	}}}
+
+	require.ErrorIs(t, checkSubjectBinding(claims, policy, "https://a.example.com"), errSubjectUnbound)
+}

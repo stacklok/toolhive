@@ -3190,6 +3190,79 @@ func TestRunConfigValidate_TrustedIssuers(t *testing.T) {
 	}
 }
 
+// TestRunConfigValidate_ClaimBindingNeedsWAG asserts that RunConfig.Validate
+// refuses a claim binding unless accepted_assertion_types is exactly [wag], in
+// both the canonical and the legacy layout.
+func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://mcp.example.com"
+	bindings := []tokenexchange.JWTBearerSubjectBinding{{
+		Claim: &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{resource},
+	}}
+	canonical := func(types []tokenexchange.JWTBearerAssertionType) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers:   []tokenexchange.TrustedIssuer{{Name: "platform", IssuerURL: "https://platform.example.com"}},
+			InboundGrants: &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
+					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+				}},
+			}},
+		}
+	}
+	legacy := func(types []tokenexchange.JWTBearerAssertionType) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers: []tokenexchange.TrustedIssuer{{
+				IssuerURL: "https://platform.example.com",
+				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+					MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+				},
+			}},
+		}
+	}
+	const wantErr = `trusted_issuers: issuer_url "https://platform.example.com": ` +
+		`jwt_bearer_grant.subject_bindings with a claim require accepted_assertion_types [wag]`
+	jwtBearer := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeJWTBearer}
+	wag := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG}
+	tests := []struct {
+		name    string
+		cfg     RunConfig
+		wantErr string
+	}{
+		{name: "canonical layout with unset types", cfg: canonical(nil), wantErr: wantErr},
+		{name: "canonical layout with jwt_bearer", cfg: canonical(jwtBearer), wantErr: wantErr},
+		{name: "canonical layout with wag", cfg: canonical(wag)},
+		{name: "legacy layout with unset types", cfg: legacy(nil), wantErr: wantErr},
+		{name: "legacy layout with jwt_bearer", cfg: legacy(jwtBearer), wantErr: wantErr},
+		{name: "legacy layout with wag", cfg: legacy(wag)},
+		{
+			name: "claim binding resource outside allowed_audiences is named by index",
+			cfg: func() RunConfig {
+				cfg := legacy(wag)
+				cfg.AllowedAudiences = []string{"https://other.example.com"}
+				return cfg
+			}(),
+			wantErr: `trusted_issuers: issuer_url "https://platform.example.com": ` +
+				`jwt_bearer_grant.subject_bindings[0] resource "` + resource + `" is not in allowed_audiences`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.cfg.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
 // TestConfig_WarnTrustedIssuerAudiences pins the invalid_target footgun
 // warning: it must fire at startup for an ExpectedAudience absent from
 // AllowedAudiences, and stay silent when the audience is present.

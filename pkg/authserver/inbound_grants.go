@@ -40,7 +40,8 @@ type JWTBearerIssuerPolicyRunConfig struct {
 	SubjectBindings   []tx.JWTBearerSubjectBinding `json:"subject_bindings" yaml:"subject_bindings"`
 	AcceptedAudiences []string                     `json:"accepted_audiences,omitempty" yaml:"accepted_audiences,omitempty"`
 	// AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-	// for the canonical config path; unset accepts both jwt_bearer and id_jag.
+	// for the canonical config path; unset accepts both jwt_bearer and id_jag,
+	// and wag only when listed.
 	AcceptedAssertionTypes []tx.JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty"` //nolint:lll // struct tag cannot be wrapped
 
 	// SubjectMode and ActorIssuers mirror the JWTBearerGrantPolicy fields of the

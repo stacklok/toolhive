@@ -1146,10 +1146,10 @@ func TestMultiIssuerTokenValidator_Validate(t *testing.T) {
 	}
 }
 
-// TestMultiIssuerTokenValidator_IDJAGSubjectToken pins that an ID-JAG from a
+// TestMultiIssuerTokenValidator_AuthorizationGrantSubjectToken pins that an ID-JAG or WAG from a
 // trusted issuer is refused as an RFC 8693 subject token even when its audience
 // matches ExpectedAudience, so only the typ stops it (RFC 8725 Section 3.12).
-func TestMultiIssuerTokenValidator_IDJAGSubjectToken(t *testing.T) {
+func TestMultiIssuerTokenValidator_AuthorizationGrantSubjectToken(t *testing.T) {
 	t.Parallel()
 
 	selfJWKS := newTestJWKS(t)
@@ -1169,6 +1169,7 @@ func TestMultiIssuerTokenValidator_IDJAGSubjectToken(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", typ: ""},
 	}
 	for _, tt := range tests {
@@ -1179,7 +1180,7 @@ func TestMultiIssuerTokenValidator_IDJAGSubjectToken(t *testing.T) {
 			claims, err := validator.Validate(context.Background(), raw)
 			if tt.wantErr {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "ID-JAG")
+				assert.Contains(t, err.Error(), "authorization grant")
 				assert.Nil(t, claims)
 				return
 			}

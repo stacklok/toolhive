@@ -848,12 +848,12 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 	standardClaims, extraClaims := verified.standard, verified.extra
 
 	// The signature has verified, so the protected header is trustworthy.
-	// RFC 8725 Section 3.12: an ID-JAG must not be accepted as an RFC 8693
-	// subject token. A trusted issuer that signs ID-JAGs with its access token
+	// RFC 8725 Section 3.12: an ID-JAG or WAG must not be accepted as an RFC 8693
+	// subject token. A trusted issuer that signs them with its access token
 	// key would otherwise let one through here, past the client binding that
-	// ID-JAG redemption applies. The deny is here and not in
+	// redemption applies. The deny is here and not in
 	// verifyExternalSignature, which redemption shares.
-	if err := rejectIDJAGType(parsedToken); err != nil {
+	if err := rejectAuthorizationGrantType(parsedToken); err != nil {
 		return nil, err
 	}
 

@@ -459,10 +459,10 @@ func TestSelfIssuedTokenValidator_AudienceValidation(t *testing.T) {
 	}
 }
 
-// TestSelfIssuedTokenValidator_IDJAGType pins that an ID-JAG signed by this
+// TestSelfIssuedTokenValidator_AuthorizationGrantType pins that an ID-JAG or WAG signed by this
 // server's key is refused as a subject token even when its audience is allowed,
 // so only the typ stops it (RFC 8725 Section 3.12).
-func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
+func TestSelfIssuedTokenValidator_AuthorizationGrantType(t *testing.T) {
 	t.Parallel()
 
 	tj := newTestJWKS(t)
@@ -475,6 +475,7 @@ func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", typ: ""},
 	}
 	for _, tt := range tests {
@@ -495,10 +496,10 @@ func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
 	}
 }
 
-// TestRejectIDJAGType pins that rejectIDJAGType accepts a non-string typ header,
-// since it cannot name the ID-JAG type. The signature is never checked there,
+// TestRejectAuthorizationGrantType pins that rejectAuthorizationGrantType accepts
+// a non-string typ header, since it cannot name an authorization grant type. The signature is never checked there,
 // so the hand-built token carries a bogus one.
-func TestRejectIDJAGType(t *testing.T) {
+func TestRejectAuthorizationGrantType(t *testing.T) {
 	t.Parallel()
 
 	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
@@ -506,7 +507,7 @@ func TestRejectIDJAGType(t *testing.T) {
 
 	parsed, err := jwt.ParseSigned(token, allowedSignatureAlgorithms)
 	require.NoError(t, err)
-	require.NoError(t, rejectIDJAGType(parsed))
+	require.NoError(t, rejectAuthorizationGrantType(parsed))
 }
 
 // newECDSAJWK generates a fresh ECDSA P-256 key with the given key ID. The

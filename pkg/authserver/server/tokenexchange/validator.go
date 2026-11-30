@@ -15,7 +15,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto/idjag"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // allowedSignatureAlgorithms lists the signing algorithms accepted during JWT verification.
@@ -198,7 +198,7 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 	}
 	standardClaims, extraClaims := verified.standard, verified.extra
 
-	if err := rejectIDJAGType(parsedToken); err != nil {
+	if err := rejectAuthorizationGrantType(parsedToken); err != nil {
 		return nil, err
 	}
 
@@ -267,8 +267,8 @@ func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*Validat
 	return buildValidatedClaims(verified), nil
 }
 
-// rejectIDJAGType refuses a token whose JOSE typ header is the ID-JAG type. It
-// is called from SelfIssuedTokenValidator.Validate and
+// rejectAuthorizationGrantType refuses a token whose JOSE typ header is the
+// ID-JAG or WAG type. It is called from SelfIssuedTokenValidator.Validate and
 // MultiIssuerTokenValidator.validateExternalToken. That covers the
 // token-exchange subject token (MultiIssuerTokenValidator, which hands this
 // server's own tokens to SelfIssuedTokenValidator), the actor token
@@ -279,22 +279,22 @@ func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*Validat
 // ID-JAG and JWT-bearer redemption share and which must keep accepting ID-JAGs.
 //
 // An absent typ, or a typ that is not a string, is accepted, as the pkg/auth
-// token validator does: neither can name the ID-JAG type. The one-signature
+// token validator does: neither can name an authorization grant type. The one-signature
 // check is defensive; jwt.ParseSigned only accepts compact serialization, which
 // always has exactly one signature.
 //
 // RFC 8725 Section 3.12: validation rules for different token types must be
-// mutually exclusive. An issuer that signs ID-JAGs with the same key as its
-// access tokens (a trusted external issuer today, and this authorization
+// mutually exclusive. An issuer that signs ID-JAGs or WAGs with the same key as
+// its access tokens (a trusted external issuer today, and this authorization
 // server once it issues ID-JAGs) could otherwise have one presented in their
 // place.
-func rejectIDJAGType(token *jwt.JSONWebToken) error {
+func rejectAuthorizationGrantType(token *jwt.JSONWebToken) error {
 	if len(token.Headers) != 1 {
 		return errors.New("token must contain exactly one JOSE signature")
 	}
 	typ, _ := token.Headers[0].ExtraHeaders[jose.HeaderType].(string)
-	if idjag.IsIDJAG(typ) {
-		return errors.New("token is an ID-JAG, which is not accepted in place of an access token")
+	if oauthproto.IsAuthorizationGrantJWT(typ) {
+		return errors.New("token is an authorization grant (ID-JAG or WAG), which is not accepted in place of an access token")
 	}
 	return nil
 }

@@ -271,7 +271,7 @@ func cloneTrustedIssuers(issuers []tx.TrustedIssuer) []tx.TrustedIssuer {
 func cloneSubjectBindings(bindings []tx.JWTBearerSubjectBinding) []tx.JWTBearerSubjectBinding {
 	cloned := slices.Clone(bindings)
 	for i := range cloned {
-		cloned[i].AllowedResources = slices.Clone(cloned[i].AllowedResources)
+		cloned[i] = cloned[i].Clone()
 	}
 	return cloned
 }

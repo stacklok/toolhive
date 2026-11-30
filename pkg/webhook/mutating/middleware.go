@@ -319,6 +319,16 @@ func applyMutationPatch(
 		return nil, err
 	}
 
+	if member := changedRequestIdentity(currentBody, mutatedMCPBody); member != "" {
+		slog.Error("Mutating webhook patch changed an immutable MCP request member — rejected",
+			"webhook", whName, "member", member)
+		if failurePolicy == webhook.FailurePolicyIgnore {
+			return currentBody, nil
+		}
+		sendErrorResponse(w, http.StatusInternalServerError, "Patch must not change the request method or params.name", msgID)
+		return nil, fmt.Errorf("patch changed immutable member %s", member)
+	}
+
 	slog.Debug("Mutating webhook applied patch successfully", "webhook", whName)
 	return mutatedMCPBody, nil
 }

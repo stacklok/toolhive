@@ -709,3 +709,30 @@ func TestPluginsGraduateFromExtraMap(t *testing.T) {
 	_, ok = reloaded.GetPlugin("my-plugin")
 	require.True(t, ok, "a skills: upsert must not strip plugins:")
 }
+
+func TestLoad_MissingVersionWithEmbeddedReadsAsEmbeddedVersion(t *testing.T) {
+	t.Parallel()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, ".git"), 0o755))
+	content := "skills:\n" +
+		"  - name: my-skill\n    source: my-skill\n    digest: " + validSHA256Digest + "\n" +
+		"    embedded:\n" +
+		"      - name: base\n        path: base\n        source: ghcr.io/org/base:1.0.0\n" +
+		"        digest: " + validSHA256Digest + "\n" +
+		"        unsigned: true\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, FileName), []byte(content), 0o600))
+	root, err := OpenRoot(dir)
+	require.NoError(t, err)
+
+	lf, err := Load(root)
+	require.NoError(t, err)
+	assert.Equal(t, EmbeddedVersion, lf.Version)
+}
+
+func TestSave_RejectsUnsupportedVersion(t *testing.T) {
+	t.Parallel()
+	lf := &Lockfile{Version: 99}
+	err := lf.Save(testRoot(t))
+	require.ErrorIs(t, err, ErrUnsupportedVersion)
+}

@@ -107,6 +107,11 @@ func (s *service) verifyOCIInstall(
 	if err != nil {
 		return nil, err
 	}
+	if former := formerEmbeddedTrust(opts, skillName); !lockEntryExists && former != nil {
+		expected = provenanceInfoToLock(former.Provenance)
+		expectUnsigned = former.Unsigned
+		lockEntryExists = true
+	}
 	var catalogExpected *regtypes.Provenance
 	verifierExpected := verifier.NewLockExpectation(expected)
 	if !lockEntryExists {
@@ -328,6 +333,17 @@ func classifyKeyVerifyError(verifyErr error, skillName string) error {
 	}
 }
 
+// formerEmbeddedTrust returns the trust state the requiring skill recorded
+// for skillName while it embedded it, if any.
+func formerEmbeddedTrust(opts skills.InstallOptions, skillName string) *skills.EmbeddedTrust {
+	for i := range opts.FormerEmbedded {
+		if opts.FormerEmbedded[i].Name == skillName {
+			return &opts.FormerEmbedded[i]
+		}
+	}
+	return nil
+}
+
 // verifyGitInstall verifies the gitsign signature on the resolved commit
 // before anything is written or recorded. See verifyOCIInstall for the
 // catalog-provenance fallback on true first use.
@@ -341,6 +357,11 @@ func (s *service) verifyGitInstall(
 	expected, expectUnsigned, lockEntryExists, err := expectedLockTrust(opts.ProjectRoot, skillName)
 	if err != nil {
 		return nil, err
+	}
+	if former := formerEmbeddedTrust(opts, skillName); !lockEntryExists && former != nil {
+		expected = provenanceInfoToLock(former.Provenance)
+		expectUnsigned = former.Unsigned
+		lockEntryExists = true
 	}
 	// Refused rather than ignored, for the same reason the lock file refuses
 	// to store a key on a git entry: a commit signature is made with a Fulcio

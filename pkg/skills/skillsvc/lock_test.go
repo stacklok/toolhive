@@ -305,7 +305,7 @@ func TestMaterializeDependencies_RejectsTreeExceedingMaxDependencies(t *testing.
 		deps.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
 	}
 
-	err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps)
+	err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds maximum")
 }

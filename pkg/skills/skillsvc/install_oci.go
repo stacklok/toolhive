@@ -162,6 +162,8 @@ func (s *service) installFromOCI(
 		}
 		applyDecisionToOpts(opts, decision)
 	}
+	// Read after the signature check, which a project-scope install runs first.
+	opts.RequiresMode = skills.RequiresModeFromLayer(layerData)
 
 	result, err := s.installWithExtraction(ctx, *opts, scope)
 	if err != nil {

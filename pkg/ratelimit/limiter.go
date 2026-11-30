@@ -159,6 +159,11 @@ type limitCheck struct {
 	bucket        *bucket.TokenBucket
 	scope         string
 	operationType string
+
+	// toolName is set only for tool-scoped checks. Cardinality is bounded by the
+	// configured per-tool buckets, so it is safe as a metric attribute; server-scoped
+	// checks leave it empty and the attribute is omitted rather than emitted blank.
+	toolName string
 }
 
 func (c limitCheck) rejectionIdentifier() string {
@@ -182,10 +187,32 @@ func (l *limiter) recordFailOpen(ctx context.Context) {
 	recordRateLimitSpanOutcome(ctx, rateLimitDecisionAllowed, rateLimitRejectedByNone, true)
 }
 
+// hasToolBucket reports whether toolName has a configured shared or per-user bucket.
+func (l *limiter) hasToolBucket(toolName string) bool {
+	if toolName == "" {
+		return false
+	}
+	if _, ok := l.toolBuckets[toolName]; ok {
+		return true
+	}
+	_, ok := l.perUserTools[toolName]
+	return ok
+}
+
 // Allow atomically checks all applicable rate limit buckets for the request.
 // Tokens are only consumed if ALL buckets have sufficient capacity, preventing
 // a rejected per-tool or per-user call from draining other budgets.
 func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision, error) {
+	// Attribution for the caller and tool goes on the span, not the metric: userID is
+	// unbounded, so it would multiply the decisions counter by the size of the user base.
+	// toolName is client-supplied, so only a name with a configured bucket is recorded;
+	// otherwise arbitrary client input would reach every span.
+	spanToolName := ""
+	if l.hasToolBucket(toolName) {
+		spanToolName = toolName
+	}
+	recordRateLimitSpanAttribution(ctx, spanToolName, userID)
+
 	// Collect applicable buckets in priority order.
 	var checks []limitCheck
 	if l.serverBucket != nil {
@@ -201,6 +228,7 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 				bucket:        tb,
 				scope:         rateLimitScopeShared,
 				operationType: rateLimitOperationTool,
+				toolName:      toolName,
 			})
 		}
 	}
@@ -238,6 +266,7 @@ func (l *limiter) Allow(ctx context.Context, toolName, userID string) (*Decision
 					),
 					scope:         rateLimitScopePerUser,
 					operationType: rateLimitOperationTool,
+					toolName:      toolName,
 				})
 			}
 		}

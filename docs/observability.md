@@ -450,6 +450,7 @@ do not increment this counter.
 | `decision` | string | `"allowed"` or `"rejected"` |
 | `scope` | string | `"shared"` or `"per_user"` |
 | `operation_type` | string | `"server"` or `"tool"` |
+| `tool_name` | string | Tool with the configured bucket. Present only when `operation_type` is `"tool"`; omitted for server-scoped decisions. Bounded by the configured per-tool buckets, never by client input |
 
 #### `toolhive_rate_limit_redis_errors` (Counter)
 
@@ -581,6 +582,13 @@ attributes below.
 | `rate_limit.decision` | string | `"allowed"` or `"rejected"` |
 | `rate_limit.rejected_by` | string | `"none"` for allowed requests, otherwise the bucket that rejected the request |
 | `rate_limit.fail_open` | bool | `true` when an enforcement error is allowed to fail open; otherwise `false` |
+| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span |
+| `rate_limit.user_id` | string | Caller identity used for per-user bucketing. Set whenever the request has an authenticated user |
+
+`rate_limit.user_id` carries the raw identity value (for example a token subject
+or email). It is on the span rather than the metric because user identity is
+unbounded, but trace exports therefore contain user identity. Treat the trace
+backend accordingly (access control and retention).
 
 The bounded `rate_limit.rejected_by` values are:
 

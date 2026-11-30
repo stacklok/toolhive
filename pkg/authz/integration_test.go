@@ -19,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 )
 
 // makeUnsignedJWT creates a JWT with the given claims using the "none" algorithm.
@@ -815,7 +816,7 @@ func TestIntegrationGroupBasedNonListOperations(t *testing.T) {
 				"groups": []interface{}{"devs"},
 			},
 			method:        string(mcp.MethodResourcesRead),
-			params:        map[string]interface{}{"uri": "public_data"},
+			params:        map[string]interface{}{"uri": "harness://static/public_data"},
 			expectAllowed: true,
 		},
 	}
@@ -970,8 +971,10 @@ func TestIntegrationTransitiveGroupHierarchy(t *testing.T) {
 }
 
 // TestIntegrationUpstreamProviderGroupAuth verifies that when
-// PrimaryUpstreamProvider is configured, group extraction uses the upstream
-// token's claims — not the direct request claims — through the full middleware.
+// PrimaryUpstreamProvider is configured, group extraction uses the pinned
+// provider's own tokens — its access token, or its id_token for the claims that
+// access token omits (#6049) — and never the direct request claims, through the
+// full middleware.
 func TestIntegrationUpstreamProviderGroupAuth(t *testing.T) {
 	t.Parallel()
 
@@ -991,7 +994,10 @@ func TestIntegrationUpstreamProviderGroupAuth(t *testing.T) {
 		name          string
 		directClaims  jwt.MapClaims
 		upstreamToken string
-		expectAllowed bool
+		// upstreamIDToken is the pinned provider's stored id_token. Empty means the
+		// provider has none stored (an OAuth 2.0 upstream never asked for `openid`).
+		upstreamIDToken string
+		expectAllowed   bool
 	}{
 		{
 			name:         "upstream_groups_authorize",
@@ -1012,12 +1018,47 @@ func TestIntegrationUpstreamProviderGroupAuth(t *testing.T) {
 			expectAllowed: false,
 		},
 		{
+			// #6049 through the full middleware: the pinned upstream asserts group
+			// membership in its id_token only, so reading the access token alone
+			// would leave no `groups` key and tools/call would 403 for every user.
+			name:         "upstream_id_token_groups_authorize",
+			directClaims: jwt.MapClaims{"sub": "thv-user"},
+			upstreamToken: makeUnsignedJWT(t, jwt.MapClaims{
+				"sub": "upstream-user",
+			}),
+			upstreamIDToken: makeUnsignedJWT(t, jwt.MapClaims{
+				"sub":    "upstream-user",
+				"groups": []interface{}{"platform-eng"},
+			}),
+			expectAllowed: true,
+		},
+		{
 			name: "direct_groups_ignored_when_upstream_configured",
 			directClaims: jwt.MapClaims{
 				"sub":    "thv-user",
 				"groups": []interface{}{"platform-eng"},
 			},
 			upstreamToken: makeUnsignedJWT(t, jwt.MapClaims{
+				"sub":    "upstream-user",
+				"groups": []interface{}{"other"},
+			}),
+			expectAllowed: false,
+		},
+		{
+			// The same invariant with the id_token path live: reading the pinned
+			// provider's id_token as a group source does not make the
+			// ToolHive-issued token one. Neither of the provider's own tokens names the
+			// permitted group, so the request stays 403 even though the token the
+			// client presented does.
+			name: "direct_groups_still_ignored_when_an_id_token_is_present",
+			directClaims: jwt.MapClaims{
+				"sub":    "thv-user",
+				"groups": []interface{}{"platform-eng"},
+			},
+			upstreamToken: makeUnsignedJWT(t, jwt.MapClaims{
+				"sub": "upstream-user",
+			}),
+			upstreamIDToken: makeUnsignedJWT(t, jwt.MapClaims{
 				"sub":    "upstream-user",
 				"groups": []interface{}{"other"},
 			}),
@@ -1046,6 +1087,9 @@ func TestIntegrationUpstreamProviderGroupAuth(t *testing.T) {
 					Claims:  tt.directClaims,
 				},
 				UpstreamTokens: map[string]string{providerName: tt.upstreamToken},
+			}
+			if tt.upstreamIDToken != "" {
+				identity.UpstreamIDTokens = map[string]string{providerName: tt.upstreamIDToken}
 			}
 			httpReq = httpReq.WithContext(auth.WithIdentity(httpReq.Context(), identity))
 
@@ -1355,4 +1399,75 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestIntegrationInstructionsWithAuthz verifies that the instructions
+// middleware and authorization compose in the order the runner chains them
+// (MCP parsing, then instructions, then authorization): initialize passes
+// authorization and gets the configured instructions, while a tools/list
+// result is still filtered and gains no instructions.
+func TestIntegrationInstructionsWithAuthz(t *testing.T) {
+	t.Parallel()
+
+	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+		Policies: []string{
+			`permit(principal, action == Action::"call_tool", resource == Tool::"weather");`,
+		},
+		EntitiesJSON: `[]`,
+	}, "")
+	require.NoError(t, err)
+	instructionsMiddleware, err := mcpparser.NewInstructionsMiddleware(mcpparser.InstructionsMiddlewareParams{
+		Instructions: instructions.Config{Value: "policy"},
+	})
+	require.NoError(t, err)
+
+	results := map[string]any{
+		"initialize": map[string]any{
+			"protocolVersion": "2025-11-25",
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "s", "version": "1"},
+			"instructions":    "server text",
+		},
+		string(mcp.MethodToolsList): mcp.ListToolsResult{Tools: []mcp.Tool{{Name: "weather"}, {Name: "admin_tool"}}},
+	}
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := mcpparser.GetMCPMethod(r.Context())
+		response, err := jsonrpc2.NewResponse(jsonrpc2.Int64ID(1), results[method], nil)
+		require.NoError(t, err)
+		body, err := jsonrpc2.EncodeMessage(response)
+		require.NoError(t, err)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	})
+	chain := mcpparser.ParsingMiddleware(instructionsMiddleware(Middleware(authorizer, backend, nil)))
+
+	send := func(t *testing.T, method string) map[string]any {
+		t.Helper()
+		call, err := jsonrpc2.NewCall(jsonrpc2.Int64ID(1), method, json.RawMessage(`{}`))
+		require.NoError(t, err)
+		body, err := jsonrpc2.EncodeMessage(call)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "user", Claims: jwt.MapClaims{"sub": "user"}}}
+		req = req.WithContext(auth.WithIdentity(req.Context(), identity))
+		rec := httptest.NewRecorder()
+		chain.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &decoded))
+		result, ok := decoded["result"].(map[string]any)
+		require.True(t, ok, "expected a result, got %s", rec.Body.String())
+		return result
+	}
+
+	initialize := send(t, "initialize")
+	assert.Equal(t, "server text\n\npolicy", initialize["instructions"])
+
+	list := send(t, string(mcp.MethodToolsList))
+	assert.NotContains(t, list, "instructions")
+	tools, ok := list["tools"].([]any)
+	require.True(t, ok)
+	require.Len(t, tools, 1, "authorization must still filter the list")
+	assert.Equal(t, "weather", tools[0].(map[string]any)["name"])
 }

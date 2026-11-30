@@ -18,8 +18,10 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 	"github.com/stacklok/toolhive/pkg/vmcp/health"
@@ -82,6 +84,9 @@ func (*stubVMCP) ListBackends(context.Context, *auth.Identity, bool) ([]vmcp.Bac
 }
 func (*stubVMCP) LookupBackend(context.Context, *auth.Identity, string) (*vmcp.Backend, error) {
 	return nil, nil
+}
+func (*stubVMCP) LookupBackendCapabilities(context.Context, *auth.Identity, string) (*core.AdmittedBackendCapabilities, error) {
+	return nil, vmcp.ErrNotFound
 }
 func (*stubVMCP) Discover(context.Context, *auth.Identity) (core.DiscoverCapabilities, error) {
 	return core.DiscoverCapabilities{}, nil
@@ -394,6 +399,7 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		"RateLimiter":         {}, // consumed by New to wrap the core (rate-limit decorator) before Serve; not a transport field
 		"Aggregator":          {}, // core collaborator: fed to core.New via deriveCoreConfig, not the transport
 		"Authz":               {}, // core collaborator: fed to the core admission seam via deriveCoreConfig
+		"CallBinding":         {}, // Serve builds the enforcement from ServerConfig.CallBinding; Config.CallBinding is only read by New
 	}
 
 	// Every field set to a non-zero value so a dropped mapping surfaces as a zero
@@ -411,7 +417,10 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		HeartbeatInterval:       time.Second,
 		AuthMiddleware:          func(h http.Handler) http.Handler { return h },
 		AuthInfoHandler:         http.NewServeMux(),
+		ScopeAuthorization:      &vmcp.ScopeAuthorizationConfig{Tools: map[string]vmcp.OAuthScopeSet{"test": {"read"}}},
+		ScopeChallenge:          &ScopeChallengeConfig{ResourceURL: "https://gateway.example/mcp"},
 		PassthroughHeaders:      []string{"x-test"},
+		Instructions:            &instructions.Config{Value: "policy"},
 		AuthServer:              &asrunner.EmbeddedAuthServer{},
 		StatusReportingInterval: time.Second,
 		StatusReporter:          stubServeReporter{},
@@ -420,7 +429,10 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		SessionStorage:          &vmcpconfig.SessionStorageConfig{},
 		SessionManagerConfig:    testMinimalSessionManagerConfig(),
 		TelemetryProvider:       &telemetry.Provider{},
+		UsageMetricsMiddleware:  func(h http.Handler) http.Handler { return h },
 		AuditConfig:             &audit.Config{},
+		AuditSubjectEnricher:    stubSubjectEnricher,
+		CallBinding:             testCallBinding(),
 	}
 
 	got := reflect.ValueOf(*buildServeConfig(src))
@@ -432,4 +444,13 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		}
 		assert.Falsef(t, got.Field(i).IsZero(), "Config.%s was not populated by buildServeConfig", name)
 	}
+}
+
+func TestServeRefusesUnbuiltCallBinding(t *testing.T) {
+	t.Parallel()
+	cfg := testMinimalServeConfig()
+	cfg.CallBinding = &callbinding.Binding{}
+	srv, err := Serve(context.Background(), &stubVMCP{}, cfg)
+	require.ErrorIs(t, err, vmcp.ErrInvalidConfig)
+	assert.Nil(t, srv)
 }

@@ -7,6 +7,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -138,7 +139,14 @@ type MultiSessionFactory interface {
 // logged and the backend is excluded from the session — except when the
 // backend's revision has meanwhile resolved to Modern, in which case
 // initOneBackend logs at DEBUG instead (see initOneBackend's doc comment for
-// why a Modern backend's session-establishment sequence fails there).
+// why a Modern backend's session-establishment sequence fails there), and
+// except when the session's own context has ended (the WithSessionInitTimeout
+// deadline or caller cancellation), in which case makeBaseSession logs one line
+// naming every backend that was cut off.
+//
+// The connector must honour ctx cancellation for the session-init deadline to
+// take effect: a connector that ignores ctx keeps its goroutine, and therefore
+// the session, waiting until it returns.
 type backendConnector func(
 	ctx context.Context,
 	target *vmcp.BackendTarget,
@@ -153,6 +161,7 @@ type defaultMultiSessionFactory struct {
 	maxConcurrency         int
 	backendInitTimeout     time.Duration
 	backendInitTimeoutSet  bool
+	sessionInitTimeout     time.Duration
 	revisionLookup         func(workloadID string) (mcpparser.Revision, bool)
 	requestTimeoutResolver func(workloadID string) time.Duration
 	listChangedAllowed     func(workloadID string) bool
@@ -177,14 +186,40 @@ func WithMaxBackendInitConcurrency(n int) MultiSessionFactoryOption {
 //
 // An explicit value is authoritative: unlike the default, it is not extended by
 // a longer WithRequestTimeoutResolver result. Lower it when a backend can stall
-// the handshake rather than answering or failing promptly, so session init
+// the handshake rather than answering or failing promptly, so each backend
 // fails fast instead of outliving the client's own connect timeout.
+//
+// It bounds each backend individually, not the session as a whole: backends
+// are initialised at most WithMaxBackendInitConcurrency at a time, so more
+// stalling backends than that queue up and the total can exceed this value.
+// Use WithSessionInitTimeout to bound the whole fan-out; when both are set, a
+// backend gets whichever deadline comes first.
 func WithBackendInitTimeout(d time.Duration) MultiSessionFactoryOption {
 	return func(f *defaultMultiSessionFactory) {
 		if d > 0 {
 			f.backendInitTimeout = d
 			f.backendInitTimeoutSet = true
 		}
+	}
+}
+
+// WithSessionInitTimeout caps the whole backend fan-out performed when a
+// session is created (MakeSessionWithID) or restored (RestoreSession). A
+// non-positive value disables the cap, which is the default: the fan-out then
+// runs until every backend has finished or hit its own WithBackendInitTimeout.
+//
+// When the deadline passes, backends still queued for a concurrency slot are
+// never started, in-flight ones have their context cancelled, and the session
+// is assembled from the backends that finished in time (best-effort). A
+// restored session records only the backends it reconnected, so a backend cut
+// off during RestoreSession is dropped from that session for good.
+//
+// What it does not bound: the capability aggregation the caller runs after the
+// factory returns, and connectors that ignore context cancellation — the cap
+// is only as firm as each connector's ctx handling.
+func WithSessionInitTimeout(d time.Duration) MultiSessionFactoryOption {
+	return func(f *defaultMultiSessionFactory) {
+		f.sessionInitTimeout = max(d, 0)
 	}
 }
 
@@ -233,9 +268,9 @@ func WithListChangedFilter(allowed func(workloadID string) bool) MultiSessionFac
 // WithRevisionLookup supplies a function that reports a backend's cached MCP
 // revision (Legacy vs. Modern) by workload ID, so initOneBackend can skip
 // connecting to a backend known to speak the stateless Modern (2026-07-28)
-// revision. The connect attempt fails there anyway, and skipping it avoids
-// both the resulting WARN and the wasted work — see initOneBackend's doc
-// comment for the exact failure mechanism.
+// revision. The Modern request path does not use this persistent backend
+// session, so skipping it avoids unnecessary connection setup — see
+// initOneBackend's doc comment for the rationale.
 //
 // The lookup's second return distinguishes "known Modern" from "unprobed"
 // (including RevisionLegacy's zero value): only a confirmed Modern result
@@ -326,40 +361,43 @@ type initResult struct {
 	caps   *vmcp.CapabilityList
 }
 
+// initOutcome classifies how one backend's initialisation ended, so
+// makeBaseSession can tell a genuine failure apart from a skip that is not one
+// when deciding what to log.
+type initOutcome int
+
+const (
+	// initConnected: the backend connected and is held by the session.
+	initConnected initOutcome = iota
+	// initFailed: the backend failed on its own account (connector error,
+	// its per-backend timeout, or nil conn/caps); already logged at WARN.
+	initFailed
+	// initSkippedModern: the backend is known Modern and holds no session by
+	// design (see initOneBackend).
+	initSkippedModern
+	// initCutOff: the session's context ended (WithSessionInitTimeout deadline
+	// or caller cancellation) before the backend was started or finished.
+	initCutOff
+)
+
 // initOneBackend attempts to connect and initialise a single backend.
 // It is called from a goroutine inside MakeSession and handles all partial-
 // initialisation cases: connector errors, and nil conn/caps without an error.
-// Returns a non-nil *initResult on success, nil when the backend should be
-// skipped. The second return is true when the skip is a deliberate Modern
-// (2026-07-28 revision) skip rather than a failure.
+// Returns a non-nil *initResult (with initConnected) on success, and nil with
+// the reason otherwise: initSkippedModern for a deliberate Modern (2026-07-28
+// revision) skip, initCutOff when the connector failed because ctx itself has
+// ended, and initFailed for everything else.
 //
-// Why the connect is worth skipping — the sequence fails, but NOT at a Legacy
-// handshake. Measured against a real stateless backend: go-sdk v1.7's Connect
-// is Modern-first, so server/discover SUCCEEDS and Modern is negotiated; no
-// raw Legacy initialize is ever sent. Connect then opens a
-// subscriptions/listen stream, because mcpcompat's Initialize unconditionally
-// installs the three list-changed notification handlers
-// (mcpcompat/client.installNotificationHandlers) and go-sdk opens that stream
-// whenever any of them is set. The stateless server rejects it with
-// "session not found", which fails Connect, tears the connection down, and in
-// turn fails the follow-up tools/list in initAndQueryCapabilities. The connector
-// therefore returns (nil, nil, err).
-//
-// That rejection is a go-sdk v1.7.0-pre.3 artifact, NOT a spec requirement: the
-// Modern revision has no sessions, so nothing in it says subscriptions/listen
-// needs one. Do not read this as "Modern requires a session" — it is the SDK's
-// stateless server refusing a subscribe it has no session to hang the stream on.
-//
-// So the wasted work is a whole sequence (discover, a failed subscribe, a
-// failed tools/list, teardown), not one round-trip, and it ends in a WARN that
-// looks exactly like a genuinely dead backend. Skipping is also correct on its
-// own terms: all three purposes of a persistent per-backend connection are
-// inapplicable to a Modern backend — list_changed propagation (Modern removed
-// server-initiated notifications; its push channel is subscriptions/listen,
-// which vMCP does not implement), backend-session-id resume hints (no
-// Mcp-Session-Id), and identity-binding metadata. The first of those is
-// precisely what makes the connect fail: vMCP asks for a notification stream
-// the backend cannot give it.
+// Why a known Modern backend is skipped. go-sdk can negotiate Modern
+// through server/discover, and its stateful-server rejection is no longer the
+// `session not found` behavior described by the earlier comment. The go-sdk client
+// can open subscriptions/listen when the backend advertises push capabilities;
+// that is a long-lived per-request stream, not a session the vMCP factory needs
+// to retain. This factory holds backend sessions for the Legacy session path
+// (including list_changed forwarding and resume hints), while Modern calls use
+// the request-scoped `modernCall` path and carry their protocol metadata on each
+// request. A confirmed Modern backend therefore has no useful persistent
+// BackendClient session to add to this MultiSession.
 //
 // Known caveat (#5992): the direction that matters here — a backend redeployed
 // stateless→stateful, so a cached Modern label is now wrong — self-corrects only
@@ -375,19 +413,18 @@ type initResult struct {
 //
 // Cold start: the revision cache is populated by the first backend call
 // through dispatch (probeRevision) or, when configured, the health monitor's
-// periodic check — neither is ordered before the first client session. So EVERY
-// session created before the first backend call still pays the failing sequence
-// above for each Modern backend, and its WARN is not suppressed, because the
-// cache is still cold when the post-error re-check below runs. N clients that
-// connect without calling anything each pay it; there is no per-process bound.
-// Sessions created after the cache is warm skip the connect entirely.
+// periodic check — neither is ordered before the first client session. Until
+// that cache is warm, each new session may ask the connector to create a
+// backend client before vMCP knows it is Modern; those sessions can therefore
+// incur unnecessary connection setup. Sessions created after the cache is warm
+// skip the Modern backend connection.
 func (f *defaultMultiSessionFactory) initOneBackend(
 	ctx context.Context,
 	b *vmcp.Backend,
 	identity *auth.Identity,
 	sessionHint string,
 	sink backend.ListChangedSink,
-) (*initResult, bool) {
+) (*initResult, initOutcome) {
 	target := vmcp.BackendToTarget(b)
 
 	if f.isKnownModern(target.WorkloadID) {
@@ -395,13 +432,15 @@ func (f *defaultMultiSessionFactory) initOneBackend(
 			"backendID", b.ID,
 			"backendName", b.Name,
 		)
-		return nil, true
+		return nil, initSkippedModern
 	}
 
 	// A longer per-workload request timeout extends the DEFAULT init allowance
 	// so a slow backend still gets to finish. An explicit backend-init timeout
 	// is a deliberate cap and is never raised: the operator set it precisely
 	// because this backend can stall the handshake past the client's patience.
+	// Either way bCtx derives from ctx, so a session-init deadline that
+	// expires sooner (WithSessionInitTimeout) still wins.
 	initTimeout := f.backendInitTimeout
 	if !f.backendInitTimeoutSet && f.requestTimeoutResolver != nil {
 		if requestTimeout := f.requestTimeoutResolver(target.WorkloadID); requestTimeout > initTimeout {
@@ -438,14 +477,26 @@ func (f *defaultMultiSessionFactory) initOneBackend(
 				"backendName", b.Name,
 				"error", err,
 			)
-			return nil, true
+			return nil, initSkippedModern
+		}
+		// The session's context ended, not just this backend's own timeout:
+		// the backend did not fail so much as run out of session budget (or
+		// the caller left). makeBaseSession logs one line naming every such
+		// backend, so a per-backend WARN here would only repeat it.
+		if ctx.Err() != nil {
+			slog.Debug("Backend initialisation cut off by the session context; skipping",
+				"backendID", b.ID,
+				"backendName", b.Name,
+				"error", err,
+			)
+			return nil, initCutOff
 		}
 		slog.Warn("Failed to initialise backend for session; continuing without it",
 			"backendID", b.ID,
 			"backendName", b.Name,
 			"error", err,
 		)
-		return nil, false
+		return nil, initFailed
 	}
 	if conn == nil || caps == nil {
 		if conn != nil {
@@ -455,9 +506,79 @@ func (f *defaultMultiSessionFactory) initOneBackend(
 			"backendID", b.ID,
 			"backendName", b.Name,
 		)
-		return nil, false
+		return nil, initFailed
 	}
-	return &initResult{target: target, conn: conn, caps: caps}, false
+	return &initResult{target: target, conn: conn, caps: caps}, initConnected
+}
+
+// cutOffOutcome classifies a backend that never reached the connector because
+// the session's context ended first. A known-Modern backend would not have
+// held a session anyway, so it is reported as a Modern skip rather than as a
+// backend that missed the session budget.
+func (f *defaultMultiSessionFactory) cutOffOutcome(b *vmcp.Backend) initOutcome {
+	if f.isKnownModern(b.ID) {
+		return initSkippedModern
+	}
+	return initCutOff
+}
+
+// sessionInitContext derives the context for the backend fan-out, bounded by
+// sessionInitTimeout when one is configured. The returned cancel must always
+// be called.
+func (f *defaultMultiSessionFactory) sessionInitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if f.sessionInitTimeout <= 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, f.sessionInitTimeout)
+}
+
+// logCutOffBackends emits a single line naming the backends that the session's
+// context cut off (see initCutOff), or nothing when there were none. ctx is the
+// caller's context and initCtx the fan-out context derived from it, which has
+// necessarily ended if any backend was cut off.
+//
+// A deadline is logged at WARN: it fires only when backends are too slow, an
+// operator-side condition the operator needs to see, and the cut-off backends
+// log nothing at WARN themselves (initOneBackend narrows them to DEBUG), so a
+// session emits at most this one line in place of the per-backend failure WARN
+// a stalled backend's own timeout produces today. The line names
+// sessionInitTimeout only when that deadline is the one that fired; a deadline
+// inherited from the caller (such as restore's own cap) is reported as such.
+// Caller cancellation is the client walking away, so it stays at DEBUG.
+func (f *defaultMultiSessionFactory) logCutOffBackends(
+	ctx, initCtx context.Context,
+	backends []*vmcp.Backend,
+	outcomes []initOutcome,
+) {
+	var skipped []string
+	for i, o := range outcomes {
+		if o == initCutOff {
+			skipped = append(skipped, backends[i].ID)
+		}
+	}
+	if len(skipped) == 0 {
+		return
+	}
+	if errors.Is(initCtx.Err(), context.DeadlineExceeded) {
+		if f.sessionInitTimeout > 0 && ctx.Err() == nil {
+			slog.Warn("Session initialisation deadline reached; continuing without backends that did not finish in time",
+				"skippedBackendIDs", skipped,
+				"backendCount", len(backends),
+				"sessionInitTimeout", f.sessionInitTimeout,
+			)
+			return
+		}
+		slog.Warn("Caller's deadline reached during session initialisation; continuing without backends that did not finish",
+			"skippedBackendIDs", skipped,
+			"backendCount", len(backends),
+		)
+		return
+	}
+	slog.Debug("Session initialisation cancelled; continuing without backends that did not finish",
+		"skippedBackendIDs", skipped,
+		"backendCount", len(backends),
+		"error", initCtx.Err(),
+	)
 }
 
 // listChangedEnabled reports whether workloadID should be subscribed to. No
@@ -588,20 +709,40 @@ func (f *defaultMultiSessionFactory) makeBaseSession(
 	}
 	backends = filtered
 
+	// The deadline covers the fan-out only. Established connections outlive it,
+	// just as they already outlive initOneBackend's per-backend ctx: the HTTP
+	// connector starts each transport with context.Background().
+	initCtx, cancel := f.sessionInitContext(ctx)
+	defer cancel()
+
 	rawResults := make([]*initResult, len(backends))
-	modernSkipped := make([]bool, len(backends))
+	outcomes := make([]initOutcome, len(backends))
 	sem := make(chan struct{}, f.maxConcurrency)
 	var wg sync.WaitGroup
 	wg.Add(len(backends))
 	for i, b := range backends {
 		go func(i int, b *vmcp.Backend) {
 			defer wg.Done()
-			sem <- struct{}{}
+			// Context-aware acquire: a backend still queued for a slot when
+			// the session's context ends is never started.
+			select {
+			case sem <- struct{}{}:
+			case <-initCtx.Done():
+				outcomes[i] = f.cutOffOutcome(b)
+				return
+			}
 			defer func() { <-sem }()
-			rawResults[i], modernSkipped[i] = f.initOneBackend(ctx, b, identity, sessionHints[b.ID], sink)
+			// select picks at random when both cases are ready, so re-check:
+			// an already-ended context must never reach the connector.
+			if initCtx.Err() != nil {
+				outcomes[i] = f.cutOffOutcome(b)
+				return
+			}
+			rawResults[i], outcomes[i] = f.initOneBackend(initCtx, b, identity, sessionHints[b.ID], sink)
 		}(i, b)
 	}
 	wg.Wait()
+	f.logCutOffBackends(ctx, initCtx, backends, outcomes)
 
 	connections := make(map[string]backend.Session, len(backends))
 	backendSessions := make(map[string]string, len(backends))
@@ -618,13 +759,15 @@ func (f *defaultMultiSessionFactory) makeBaseSession(
 		return results[i].target.WorkloadID < results[j].target.WorkloadID
 	})
 
-	// Only warn when at least one backend was actually expected to hold a
-	// session — a set that skipped every backend as Modern is working as
-	// designed, not a failure. The message deliberately does NOT say the session
+	// Only warn when at least one backend genuinely failed — a set that skipped
+	// every backend as Modern is working as designed, not a failure. Backends cut
+	// off by the session's context are not failures either, and once any were
+	// cut off the "every backend failed" claim would be false; logCutOffBackends
+	// has already reported them. The message deliberately does NOT say the session
 	// has no capabilities: on the Serve path those come from the core, not from
 	// these connections, so a session with zero held connections still lists and
 	// calls tools normally. What is actually lost is list_changed propagation.
-	if len(results) == 0 && len(backends) > 0 && slices.Contains(modernSkipped, false) {
+	if len(results) == 0 && slices.Contains(outcomes, initFailed) && !slices.Contains(outcomes, initCutOff) {
 		slog.Warn("No backend held a session for this session; every non-Modern backend failed to initialise",
 			"backendCount", len(backends))
 	}
@@ -651,9 +794,8 @@ func (f *defaultMultiSessionFactory) makeBaseSession(
 	}
 }
 
-// makeSession is the shared implementation for MakeSession and MakeSessionWithID.
-// It builds the base session via makeBaseSession, then applies the session-binding
-// security wrapper using the caller's identity.
+// makeSession resolves the identity binding once, before initializing any
+// backends, then persists it and applies the session-binding security wrapper.
 func (f *defaultMultiSessionFactory) makeSession(
 	ctx context.Context,
 	sessID string,
@@ -661,12 +803,13 @@ func (f *defaultMultiSessionFactory) makeSession(
 	backends []*vmcp.Backend,
 	sink backend.ListChangedSink,
 ) (MultiSession, error) {
+	bindingID, err := security.ResolveBinding(identity)
+	if err != nil {
+		return nil, err
+	}
 	baseSession := f.makeBaseSession(ctx, sessID, identity, backends, nil, sink)
 
-	// Apply session binding: extracts the (iss, sub) identity tuple, stores it in
-	// session metadata under MetadataKeyIdentityBinding, and wraps the session with
-	// validation logic that checks every subsequent caller against that binding.
-	decorated, err := security.BindSession(baseSession, identity)
+	decorated, err := security.BindSession(baseSession, bindingID)
 	if err != nil {
 		_ = baseSession.Close()
 		return nil, err
@@ -729,7 +872,7 @@ func (f *defaultMultiSessionFactory) RestoreSession(
 	// complete identity on req.Context() from TokenValidator.Middleware. See #5336.
 	if !binding.IsUnauthenticated(storedBinding) {
 		if _, _, ok := binding.Parse(storedBinding); !ok {
-			return nil, fmt.Errorf("RestoreSession: stored identity binding is malformed: %q", storedBinding)
+			return nil, fmt.Errorf("RestoreSession: stored identity binding is malformed")
 		}
 	}
 

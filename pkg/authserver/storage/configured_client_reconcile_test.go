@@ -5,14 +5,18 @@ package storage
 
 import (
 	"context"
+	"crypto/rsa"
 	"log/slog"
+	"math/big"
 	"sync"
 	"testing"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -57,8 +61,7 @@ func testDelegateClient(t *testing.T, id, secret string, scopes, audience []stri
 // claims for a static SPIFFE client, with the given association identity.
 func testPlaceholder(t *testing.T, id, identity string, scopes, resources []string) fosite.Client {
 	t.Helper()
-	spiffe, err := registration.NewSPIFFEClient(id, scopes, []string{"https://api.example.com"}, resources)
-	require.NoError(t, err)
+	spiffe := spiffetest.Client(t, spiffetest.WithID(id), spiffetest.WithScopes(scopes...), spiffetest.WithResources(resources...))
 	return staticClientPlaceholder(testIdentityClient{SPIFFEClient: spiffe, identityFingerprint: identity})
 }
 
@@ -176,7 +179,7 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 			wantScopes: []string{"a"},
 		},
 		{
-			name: "placeholder with changed scopes is refused and the stored row is unchanged",
+			name: "placeholder with changed scopes is replaced",
 			clients: func(t *testing.T) []fosite.Client {
 				t.Helper()
 				return []fosite.Client{
@@ -184,14 +187,12 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 					placeholder(t, "id-a", []string{"openid", "profile"}, nil),
 				}
 			},
-			wantRefused:  true,
-			wantErr:      "SPIFFE-reserved clients must match exactly",
-			wantScopes:   []string{"openid"},
+			wantScopes:   []string{"openid", "profile"},
 			wantReserved: true,
 			wantIdentity: "id-a",
 		},
 		{
-			name: "placeholder with changed resources is refused and the stored row is unchanged",
+			name: "placeholder with changed resources is replaced",
 			clients: func(t *testing.T) []fosite.Client {
 				t.Helper()
 				return []fosite.Client{
@@ -199,15 +200,13 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 					placeholder(t, "id-a", []string{"openid"}, []string{"https://res-b.example"}),
 				}
 			},
-			wantRefused:   true,
-			wantErr:       "SPIFFE-reserved clients must match exactly",
 			wantScopes:    []string{"openid"},
 			wantReserved:  true,
 			wantIdentity:  "id-a",
-			wantResources: []string{"https://res-a.example"},
+			wantResources: []string{"https://res-b.example"},
 		},
 		{
-			name: "placeholder with a different identity is refused",
+			name: "placeholder with a different identity is replaced",
 			clients: func(t *testing.T) []fosite.Client {
 				t.Helper()
 				return []fosite.Client{
@@ -215,11 +214,9 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 					placeholder(t, "id-b", []string{"openid"}, nil),
 				}
 			},
-			wantRefused:  true,
-			wantErr:      "SPIFFE-reserved clients must match exactly",
 			wantScopes:   []string{"openid"},
 			wantReserved: true,
-			wantIdentity: "id-a",
+			wantIdentity: "id-b",
 		},
 		{
 			name: "unchanged placeholder is idempotent",
@@ -345,6 +342,25 @@ func (c *capturedLogs) Handle(_ context.Context, r slog.Record) error {
 	return nil
 }
 
+// recordsAt returns the attributes of every record at the given level.
+func (c *capturedLogs) recordsAt(level slog.Level) []map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []map[string]any
+	for _, r := range c.records {
+		if r.Level != level {
+			continue
+		}
+		attrs := map[string]any{}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.Any()
+			return true
+		})
+		out = append(out, attrs)
+	}
+	return out
+}
+
 // warnsFor returns the attributes of every WARN record keyed on clientID.
 func (c *capturedLogs) warnsFor(clientID string) []map[string]any {
 	c.mu.Lock()
@@ -433,12 +449,200 @@ func TestReconcileConfiguredClient_PolicyChangeWarning(t *testing.T) {
 					return
 				}
 				assert.Equal(t, map[string]any{
-					"client_id":     id,
-					"old_scopes":    tt.oldScopes,
-					"new_scopes":    tt.newScopes,
-					"old_audiences": tt.oldAudience,
-					"new_audiences": tt.newAudience,
+					"client_id":                      id,
+					"old_scopes":                     tt.oldScopes,
+					"new_scopes":                     tt.newScopes,
+					"old_audiences":                  tt.oldAudience,
+					"new_audiences":                  tt.newAudience,
+					"old_grant_types":                []string{oauthproto.GrantTypeTokenExchange},
+					"new_grant_types":                []string{oauthproto.GrantTypeTokenExchange},
+					"old_redirect_uris":              []string(nil),
+					"new_redirect_uris":              []string(nil),
+					"old_token_endpoint_auth_method": "",
+					"new_token_endpoint_auth_method": "",
 				}, warns[0])
+			})
+		}
+	}
+}
+
+func testPinnedJWKS(kid string) *jose.JSONWebKeySet {
+	key := &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), 2047), E: 65537}
+	return &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key, KeyID: kid, Use: "sig", Algorithm: "RS256"}}}
+}
+
+// TestReconcileConfiguredClient_ClientMetadataChangeWarning deliberately does
+// not run in parallel: it swaps the global slog default.
+//
+//nolint:paralleltest // captures the process-global slog default
+func TestReconcileConfiguredClient_ClientMetadataChangeWarning(t *testing.T) {
+	id := reconcileTestClientID
+	base := func(mutate func(*registration.Config)) registration.Config {
+		cfg := registration.Config{
+			ID: id, Secret: "secret", Scopes: []string{"a"}, Audience: []string{"https://api.example"},
+			TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic,
+		}
+		mutate(&cfg)
+		return cfg
+	}
+	keyed := func(kid string) func(*registration.Config) {
+		return func(c *registration.Config) {
+			c.Secret = ""
+			c.TokenEndpointAuthMethod = oauthproto.TokenEndpointAuthMethodPrivateKeyJWT
+			c.JSONWebKeys = testPinnedJWKS(kid)
+		}
+	}
+	noop := func(*registration.Config) {}
+	withRedirects := func(uris ...string) func(*registration.Config) {
+		return func(c *registration.Config) {
+			c.GrantTypes = []string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeTokenExchange}
+			c.RedirectURIs = uris
+		}
+	}
+
+	tests := []struct {
+		name      string
+		old, new  func(*registration.Config)
+		wantWarns int
+		wantKeys  []string
+		wantAttrs map[string]any
+	}{
+		{
+			name: "grant type change warns",
+			old:  noop,
+			new: func(c *registration.Config) {
+				c.GrantTypes = []string{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeJWTBearer}
+			},
+			wantWarns: 1,
+			wantKeys:  []string{"old_grant_types", "new_grant_types"},
+		},
+		{
+			name:      "auth method change warns",
+			old:       noop,
+			new:       keyed("k1"),
+			wantWarns: 1,
+			wantKeys:  []string{"old_token_endpoint_auth_method", "new_token_endpoint_auth_method"},
+		},
+		{
+			name:      "redirect URI change warns",
+			old:       withRedirects("https://app.example/cb"),
+			new:       withRedirects("https://app.example/cb2"),
+			wantWarns: 1,
+			wantAttrs: map[string]any{
+				"old_redirect_uris": []string{"https://app.example/cb"},
+				"new_redirect_uris": []string{"https://app.example/cb2"},
+			},
+		},
+		{
+			name: "redirect URI reorder is silent",
+			old:  withRedirects("https://app.example/a", "https://app.example/b"),
+			new:  withRedirects("https://app.example/b", "https://app.example/a"),
+		},
+		{
+			name: "unchanged redirect URIs are silent",
+			old:  withRedirects("https://app.example/cb"),
+			new:  withRedirects("https://app.example/cb"),
+		},
+		{name: "jwks rotation is silent", old: keyed("k1"), new: keyed("k2")},
+		{name: "unchanged client is silent", old: keyed("k1"), new: keyed("k1")},
+	}
+
+	for _, backend := range configuredClientBackends() {
+		for _, tt := range tests {
+			t.Run(backend.name+"/"+tt.name, func(t *testing.T) {
+				s := backend.new(t)
+				oldClient, err := registration.NewStaticDelegateClient(base(tt.old))
+				require.NoError(t, err)
+				newClient, err := registration.NewStaticDelegateClient(base(tt.new))
+				require.NoError(t, err)
+				require.NoError(t, s.ReconcileConfiguredClient(t.Context(), oldClient))
+
+				logs := captureSlog(t)
+				require.NoError(t, s.ReconcileConfiguredClient(t.Context(), newClient))
+
+				warns := logs.warnsFor(id)
+				require.Len(t, warns, tt.wantWarns)
+				for _, key := range tt.wantKeys {
+					assert.Contains(t, warns[0], key)
+				}
+				for key, want := range tt.wantAttrs {
+					assert.Equal(t, want, warns[0][key], key)
+				}
+
+				stored, err := s.GetClient(t.Context(), id)
+				require.NoError(t, err)
+				assert.Equal(t, fingerprintOfClient(newClient), fingerprintOfClient(stored))
+			})
+		}
+	}
+}
+
+// TestReconcileConfiguredClient_PlaceholderReplacementWarning deliberately does
+// not run in parallel: it swaps the global slog default.
+//
+//nolint:paralleltest // captures the process-global slog default
+func TestReconcileConfiguredClient_PlaceholderReplacementWarning(t *testing.T) {
+	id := reconcileTestClientID
+
+	tests := []struct {
+		name            string
+		oldIdentity     string
+		newIdentity     string
+		oldScopes       []string
+		newScopes       []string
+		oldResources    []string
+		newResources    []string
+		wantIdentityChg bool
+	}{
+		{
+			name:        "scope narrowing logs once",
+			oldIdentity: "id-a", newIdentity: "id-a",
+			oldScopes: []string{"openid", "profile"}, newScopes: []string{"openid"},
+		},
+		{
+			name:        "resources change logs once",
+			oldIdentity: "id-a", newIdentity: "id-a",
+			oldScopes: []string{"openid"}, newScopes: []string{"openid"},
+			oldResources: []string{"https://res-a.example"}, newResources: []string{"https://res-b.example"},
+		},
+		{
+			name:        "identity change logs once without the identity value",
+			oldIdentity: "id-a", newIdentity: "id-b",
+			oldScopes: []string{"openid"}, newScopes: []string{"openid"},
+			wantIdentityChg: true,
+		},
+	}
+
+	for _, backend := range configuredClientBackends() {
+		for _, tt := range tests {
+			t.Run(backend.name+"/"+tt.name, func(t *testing.T) {
+				s := backend.new(t)
+				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
+					testPlaceholder(t, id, tt.oldIdentity, tt.oldScopes, tt.oldResources)))
+
+				logs := captureSlog(t)
+				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
+					testPlaceholder(t, id, tt.newIdentity, tt.newScopes, tt.newResources)))
+
+				warns := logs.warnsFor(id)
+				require.Len(t, warns, 1)
+				assert.Equal(t, tt.oldScopes, warns[0]["old_scopes"])
+				assert.Equal(t, tt.newScopes, warns[0]["new_scopes"])
+				if tt.oldResources != nil || tt.newResources != nil {
+					assert.Equal(t, tt.oldResources, warns[0]["old_resources"])
+					assert.Equal(t, tt.newResources, warns[0]["new_resources"])
+				} else {
+					assert.NotContains(t, warns[0], "old_resources")
+				}
+				if tt.wantIdentityChg {
+					assert.Equal(t, true, warns[0]["identity_changed"])
+				} else {
+					assert.NotContains(t, warns[0], "identity_changed")
+				}
+				for _, v := range warns[0] {
+					assert.NotEqual(t, tt.oldIdentity, v, "the identity hash must not be logged")
+					assert.NotEqual(t, tt.newIdentity, v, "the identity hash must not be logged")
+				}
 			})
 		}
 	}

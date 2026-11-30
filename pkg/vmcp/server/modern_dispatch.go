@@ -16,6 +16,7 @@ import (
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 // Standard JSON-RPC 2.0 reserved error codes (spec-fixed, never change). Kept
@@ -104,15 +105,14 @@ func (s *Server) dispatchModern(w http.ResponseWriter, r *http.Request, parsed *
 		// change that would require gating it.
 		s.dispatchModernSubscriptionsListen(ctx, w, parsed, identity)
 	case "ping":
-		// ping does NOT exist in 2026-07-28: `ping` appears nowhere in
-		// schema/draft/schema.ts, and go-sdk lists it among the methods removed
-		// for this revision (server.go:1880), answering -32601. So answering it
-		// at all is deliberate LENIENCY toward a client that pings anyway, not
-		// spec conformance -- an earlier version of this comment claimed the
-		// latter, which was wrong twice over: the method is gone, and the bare {}
-		// below omits `resultType`, which schema.ts's Result MUSTs on every
-		// result ("Servers implementing this protocol version MUST include this
-		// field").
+		// ping does NOT exist in 2026-07-28: it appears nowhere in the final
+		// schema, and go-sdk removes it for this revision, answering
+		// -32601. So answering it at all is deliberate LENIENCY toward a client
+		// that pings anyway, not spec conformance -- an earlier version of this
+		// comment claimed the latter, which was wrong twice over: the method is
+		// gone, and the bare {} below omits `resultType`, which the 2026-07-28
+		// schema's Result MUSTs on every result ("Servers implementing this
+		// protocol version MUST include this field").
 		//
 		// Kept as-is rather than switched to -32601 because that is a behavior
 		// change to a pre-existing path, out of scope for the change that
@@ -173,6 +173,9 @@ func (s *Server) dispatchModernToolsList(
 	if err != nil {
 		writeModernListError(ctx, w, parsed.ID, parsed.Method, err)
 		return
+	}
+	for i := range result.Tools {
+		s.annotateScopeTool(&result.Tools[i])
 	}
 	writeModernResult(w, parsed.ID, result)
 }
@@ -253,14 +256,13 @@ func (s *Server) dispatchModernPromptsList(
 // this is ungated: there is no separate Check* for discover, since it leaks
 // no more than tools/list already does.
 //
-// This runs ONE backend fan-out per call via core.Discover (aggregatedView is
-// uncached, so calling ListTools/ListResources/ListResourceTemplates/
-// ListPrompts independently here used to cost four -- and those four weren't
-// even a consistent snapshot of the aggregated view). A single fan-out per
-// request is fine for now, but a probe the spec expects to be cheap across
-// requests too. There is no cross-request cache; add a short-TTL per-identity
-// capability cache only if profiling shows the per-request fan-out cost
-// matters (#5761, tracked separately, not blocking here).
+// This derives the view ONCE per call via core.Discover (calling ListTools/
+// ListResources/ListResourceTemplates/ListPrompts independently here used to
+// cost four fan-outs -- and those four weren't even a consistent snapshot of
+// the aggregated view). The aggregator server.New installs caches that view
+// per identity for 30s, keyed on the session binding, platform user ID,
+// forwarded headers and backend IDs; an identity that cannot be bound is
+// swept on every call (#5761).
 func (s *Server) dispatchModernDiscover(
 	ctx context.Context, w http.ResponseWriter, parsed *mcpparser.ParsedMCPRequest, identity *auth.Identity,
 ) {
@@ -285,10 +287,15 @@ func (s *Server) dispatchModernToolCall(
 		writeModernError(w, parsed.ID, jsonRPCCodeInvalidParams, "arguments must be an object")
 		return
 	}
-	if s.authzGateEnabled && gateDenied(ctx, parsed.Method,
-		s.core.CheckToolCall(ctx, identity, parsed.ResourceID, parsed.Arguments)) {
-		writeModernDenied(w, parsed.ID, vmcp.DenyMessageToolCall)
-		return
+	if s.authzGateEnabled || s.config.ScopeAuthorization != nil {
+		checkErr := s.core.CheckToolCall(ctx, identity, parsed.ResourceID, parsed.Arguments)
+		if s.writeScopeChallenge(ctx, w, parsed.ID, checkErr, true, scopeClientInfo(parsed.ClientInfo)) {
+			return
+		}
+		if gateDenied(ctx, parsed.Method, checkErr) {
+			writeModernDenied(w, parsed.ID, vmcp.DenyMessageToolCall)
+			return
+		}
 	}
 	// The refusal recorder classifies a backend tool that demanded mid-call
 	// elicitation/sampling with no downstream session to forward it to — see
@@ -325,7 +332,10 @@ func (s *Server) dispatchModernToolCall(
 			writeModernError(w, parsed.ID, jsonRPCCodeInvalidParams, "unknown tool")
 			return
 		}
-		writeModernCallFailure(w, parsed, refusal, vmcp.DenyMessageToolCall, err)
+		if s.writeScopeChallenge(ctx, w, parsed.ID, err, true, scopeClientInfo(parsed.ClientInfo)) {
+			return
+		}
+		writeModernToolCallFailure(w, parsed, refusal, s.config.Name, s.config.Version, err)
 		return
 	}
 	// Label the audit backend on the success path only. The stateless dispatcher
@@ -400,15 +410,13 @@ func (s *Server) dispatchModernPromptGet(
 }
 
 // modernCompleteWireParams is the completion/complete request params, decoded
-// directly from parsed.Params. It mirrors go-sdk's CompleteParams/
-// CompleteReference/CompleteParamsArgument/CompleteContext field-for-field
-// (protocol.go:577-648 in go-sdk@v1.7.0-pre.3) rather than reusing an SDK
-// type: mcpcompat/mcp (ToolHive's import, now built on go-sdk v1.7.0-pre.3)
-// carries an equivalent CompleteParams, but its Ref field is untyped (any), so
-// there is no strongly-typed Modern reference shape to decode into directly.
-// It stays local rather than adding JSON tags to vmcp.CompletionRef -- the
-// domain type intentionally carries no wire coupling (anti-pattern #5, no
-// mcp-go types crossing the core boundary).
+// directly from parsed.Params. It mirrors go-sdk's CompleteParams,
+// CompleteReference, CompleteParamsArgument, and CompleteContext field-for-field
+// rather than reusing an SDK type. toolhive-core mcpcompat/mcp
+// CompleteParams has an untyped Ref field (any), so there is no strongly-typed
+// Modern reference shape to decode into directly. It stays local rather than
+// adding JSON tags to vmcp.CompletionRef -- the domain type intentionally carries
+// no wire coupling (anti-pattern #5, no mcp-go types crossing the core boundary).
 type modernCompleteWireParams struct {
 	Ref *struct {
 		Type string `json:"type"`
@@ -549,25 +557,30 @@ func writeModernPageError(ctx context.Context, w http.ResponseWriter, id any, me
 // writeModernCallFailure classifies a POST-dispatch error from the three call
 // verbs (tools/call, resources/read, prompts/get), layering the mid-call
 // capability-refusal case on top of writeModernDispatchError's authz/generic
-// classification:
+// classification. tools/call reaches it through writeModernToolCallFailure,
+// which handles the URL elicitation answer first. On resources/read and
+// prompts/get that answer falls through to writeModernDispatchError's generic
+// -32603, whose message (the answer's Error()) never contains the URL.
 //
 //   - Authorization denials keep absolute priority (403 + denyMsg, so the
 //     audit middleware still logs "denied") — a refusal can never mask one.
 //   - A recorded refusal with the capability NOT declared in the request's
-//     _meta clientCapabilities is the draft schema's
+//     _meta clientCapabilities is the 2026-07-28 schema's
 //     MissingRequiredClientCapabilityError: code -32021 with
 //     data.requiredCapabilities naming what the server needed (an actionable
-//     code a client can surface, where -32603 is opaque) — served at HTTP
-//     200, a deliberate, documented deviation from the spec-mandated 400;
-//     see writeModernMissingCapability.
+//     code a client can surface, where -32603 is opaque), served at the
+//     spec-required HTTP 400; see writeModernMissingCapability.
 //   - A recorded refusal with the capability DECLARED is deliberately NOT
 //     -32021: the client did declare it, so blaming the client would be
-//     wrong, and declaring the capability on a retry cannot help. The spec's answer for a declared
-//     capability is resultType "input_required" (multi-round retrieval,
-//     SEP-2322), which this dispatcher does not implement — and the
-//     2026-07-28 error vocabulary has no "operation not supported" code, so
-//     there is no conformant code for this case at all (see the "unavailable
-//     to Modern clients" limitation in
+//     wrong, and declaring the capability on a retry cannot help. The spec's
+//     answer for a declared capability is resultType "input_required"
+//     (multi-round retrieval, SEP-2322), which this dispatcher cannot produce
+//     for a backend's mid-call request: the request arrives over a Legacy
+//     backend session and has nothing to relay it through (vMCP renders
+//     input_required only for the in-process URL elicitation answer, in
+//     writeModernToolCallFailure) — and the 2026-07-28 error vocabulary has
+//     no "operation not supported" code, so there is no conformant code for
+//     this case at all (see the "unavailable to Modern clients" limitation in
 //     docs/arch/10-virtual-mcp-architecture.md). It stays -32603, with a
 //     vMCP-owned message that names the real cause instead of the backend's
 //     laundered error string.
@@ -594,52 +607,157 @@ func writeModernCallFailure(
 	writeModernDispatchError(w, parsed.ID, denyMsg, err)
 }
 
+// writeModernToolCallFailure classifies a tools/call failure, in the same
+// order as legacyToolCallError: an authorization denial (403, through
+// writeModernCallFailure), then the URL elicitation answer
+// (vmcp.URLElicitationRequiredError, below), then a delegated authorization
+// requirement (a complete isError tool result naming only the provider), then
+// an unavailable delegated credential (-32603 with a fixed message, through
+// writeModernDispatchError). Every other error goes to writeModernCallFailure.
+//
+// The URL elicitation answer renders as follows:
+//
+//   - When the client did not declare clientCapabilities.elicitation.url, it
+//     renders as -32021 naming elicitation.url, with the elicitation messages
+//     and without the URL (writeModernURLElicitationUnsupported): the spec
+//     forbids sending a mode the client did not declare, and the URL must not
+//     reach a client that would hand it to a model instead of a user.
+//   - When the request is a retry whose inputResponses decline or cancel one
+//     of the elicitations the answer asks for again, it renders as an isError
+//     tool result carrying the messages, without the URL. The spec requires
+//     servers to handle decline and cancel; asking again would loop the user
+//     through the same prompt until the client's retry cap. vMCP does not pass
+//     inputResponses to the decorator, so the decorator answers the retry the
+//     same way, and this is where the user's refusal is honored.
+//   - Otherwise it renders as resultType "input_required" carrying one
+//     elicitation/create request with mode "url" per elicitation
+//     (writeModernInputRequired). An accept response with the same answer
+//     re-issued asks again: the user finished the page but the decorator
+//     still needs the credential, and the client's retry cap bounds that.
+func writeModernToolCallFailure(
+	w http.ResponseWriter, parsed *mcpparser.ParsedMCPRequest, refusal *capabilityRefusalRecorder,
+	serverName, serverVersion string, err error,
+) {
+	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+		writeModernCallFailure(w, parsed, refusal, vmcp.DenyMessageToolCall, err)
+		return
+	}
+	if answer, ok := vmcp.URLElicitationFromError(err); ok {
+		writeModernURLElicitationAnswer(w, parsed, serverName, serverVersion, answer)
+		return
+	}
+	var authReq *authtypes.DelegatedAuthRequiredError
+	if errors.As(err, &authReq) && authReq != nil {
+		writeModernResult(w, parsed.ID, newModernCallToolResult(&vmcp.ToolCallResult{
+			Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: authReq.Error()}},
+			IsError: true,
+		}, serverName, serverVersion))
+		return
+	}
+	// Explicit, so a recorded capability refusal cannot mask the credential failure.
+	if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
+		writeModernDispatchError(w, parsed.ID, vmcp.DenyMessageToolCall, err)
+		return
+	}
+	writeModernCallFailure(w, parsed, refusal, vmcp.DenyMessageToolCall, err)
+}
+
+// writeModernURLElicitationAnswer renders a URL elicitation answer from a
+// tools/call failure as described on writeModernToolCallFailure.
+func writeModernURLElicitationAnswer(
+	w http.ResponseWriter, parsed *mcpparser.ParsedMCPRequest, serverName, serverVersion string,
+	answer *vmcp.URLElicitationRequiredError,
+) {
+	if !modernClientDeclaredURLElicitation(parsed.Meta) {
+		writeModernURLElicitationUnsupported(w, parsed.ID, answer)
+		return
+	}
+	if modernURLElicitationRefused(parsed.Params, answer) {
+		writeModernResult(w, parsed.ID, newModernCallToolResult(&vmcp.ToolCallResult{
+			Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: answer.Message()}},
+			IsError: true,
+		}, serverName, serverVersion))
+		return
+	}
+	writeModernInputRequired(w, parsed.ID, inputRequiredFromURLElicitation(answer), serverName, serverVersion)
+}
+
 // writeModernMissingCapability writes the MissingRequiredClientCapabilityError
-// (-32021, data.requiredCapabilities typed as a ClientCapabilities object) at
-// HTTP 200.
+// (-32021, data.requiredCapabilities typed as a ClientCapabilities object) for
+// a backend's mid-call refusal, through writeModernMissingCapabilityError.
 //
-// STATUS DEVIATION, deliberate and load-bearing: SEP-2575 MUSTs HTTP 400 for
-// this error, but go-sdk's streamable client (v1.7.0-pre.3) treats any
-// non-transient 4xx as a CONNECTION failure, not a call failure — its
-// transient set is only 500/502/503/504/429, so a 400 falls through
-// checkResponse to fail(), which closes the session permanently. One refused
-// elicitation would kill every subsequent request on the client. The JSON-RPC
-// body below stays fully conformant (which is what a non-go-sdk client
-// parses); only the transport status deviates. Tracked upstream as
-// go-sdk#1117 — revisit the 200 when that is fixed.
-//
-// This is written directly rather than through mcpparser.WriteClassificationError
-// on purpose: that helper hard-codes HTTP 400, which is correct for its other
-// callers (pre-dispatch classification rejections a client never retries on a
-// live session) and must not be changed for this one.
-//
-// The message names both the capability AND the gateway limitation, so a
-// caller that reacts to -32021 by declaring the capability on a retry
-// learns immediately that doing so will not help here (the declared case is served by
-// writeModernCallFailure's -32603 branch, not by MRTR).
+// It serves only a backend's mid-call refusal. The message names both the
+// capability AND the gateway limitation, so a caller that reacts to -32021 by
+// declaring the capability on a retry learns immediately that doing so will
+// not help here: a backend's mid-call request cannot be relayed as
+// input_required (the declared case is served by writeModernCallFailure's
+// -32603 branch). The URL elicitation answer, where declaring the capability
+// does help, has its own writer, writeModernURLElicitationUnsupported.
 //
 // id follows writeModernError (modern_envelope.go): absent (via
 // transportsession.HasJSONRPCID) is encoded by omitting the "id" key, never
 // as null.
 func writeModernMissingCapability(w http.ResponseWriter, id any, capName string) {
+	writeModernMissingCapabilityError(w, id, fmt.Sprintf(
+		"this tool requires the %q client capability mid-call, which the request did not declare; "+
+			"note that declaring it will not help on protocol %s — serving mid-call capability "+
+			"requests needs multi-round retrieval (SEP-2322), which this server does not implement",
+		capName, mcpparser.MCPVersionModern),
+		map[string]any{capName: map[string]any{}})
+}
+
+// writeModernURLElicitationUnsupported writes the fallback for a URL
+// elicitation answer when the Modern client did not declare
+// clientCapabilities.elicitation.url: -32021 with data.requiredCapabilities
+// {elicitation: {url: {}}}, through writeModernMissingCapabilityError.
+//
+// Unlike writeModernMissingCapability, the message tells the client that
+// declaring elicitation.url and retrying will work, because here it does. It
+// leads with the embedder's elicitation messages (answer.Message), which every
+// other fallback shows too. Neither the message nor the data carries the URL:
+// a client that did not declare URL mode may hand the error to a model, which
+// could follow the link and skip the user consent step URL mode exists for.
+func writeModernURLElicitationUnsupported(w http.ResponseWriter, id any, answer *vmcp.URLElicitationRequiredError) {
+	writeModernMissingCapabilityError(w, id,
+		answer.Message()+" (this tool call needs the user to visit a URL, which requires URL-mode elicitation; "+
+			`declare the "elicitation.url" client capability and retry the call)`,
+		map[string]any{capabilityElicitation: map[string]any{elicitationModeURL: map[string]any{}}})
+}
+
+// writeModernMissingCapabilityError writes a MissingRequiredClientCapabilityError
+// (-32021) at HTTP 400, as SEP-2575 requires, with message and
+// data.requiredCapabilities (a ClientCapabilities object). Both -32021 writers
+// go through it, so the status is chosen in one place.
+//
+// The 400 is safe for a current go-sdk client: it decodes the JSON-RPC
+// body of a non-2xx response and wraps it in jsonrpc2.ErrRejected, so the call
+// fails and the session survives (go-sdk#1117, fixed upstream). Earlier
+// go-sdk clients treat a non-transient 4xx as a connection failure and close
+// the session. vMCP's own Modern backend client reads the body of a 400
+// (readModernEnvelope in pkg/vmcp/client).
+//
+// It is written directly rather than through mcpparser.WriteClassificationError
+// because that helper takes its message from a CodedError's Error(), and
+// these messages are built per call.
+//
+// id follows writeModernError (modern_envelope.go): absent (via
+// transportsession.HasJSONRPCID) is encoded by omitting the "id" key, never
+// as null.
+func writeModernMissingCapabilityError(
+	w http.ResponseWriter, id any, message string, requiredCapabilities map[string]any,
+) {
 	envelope := map[string]any{
 		"jsonrpc": "2.0",
 		"error": map[string]any{
-			"code": mcpparser.CodeMissingClientCapability,
-			"message": fmt.Sprintf(
-				"this tool requires the %q client capability mid-call, which the request did not declare; "+
-					"note that declaring it will not help on protocol %s — serving mid-call capability "+
-					"requests needs multi-round retrieval (SEP-2322), which this server does not implement",
-				capName, mcpparser.MCPVersionModern),
-			"data": map[string]any{
-				"requiredCapabilities": map[string]any{capName: map[string]any{}},
-			},
+			"code":    mcpparser.CodeMissingClientCapability,
+			"message": message,
+			"data":    map[string]any{"requiredCapabilities": requiredCapabilities},
 		},
 	}
 	if transportsession.HasJSONRPCID(id) {
 		envelope["id"] = id
 	}
-	writeModernEnvelope(w, http.StatusOK, envelope)
+	writeModernEnvelope(w, http.StatusBadRequest, envelope)
 }
 
 // writeModernDispatchError classifies a POST-dispatch error from
@@ -664,12 +782,11 @@ func writeModernMissingCapability(w http.ResponseWriter, id any, capName string)
 // -32603). Authorization denials are still tested first: a coded error can
 // never mask a denial's 403.
 //
-// The -32603 message reuses err.Error() verbatim. This matches the SDK path's
-// existing posture rather than inventing a new one: conversion.ErrorToToolResult's
-// generic branch, and the resources/read/prompts/get Serve handlers
-// (serve_handlers.go), already surface the raw error text for a non-coded,
-// non-authz error. Re-sanitizing here would just diverge from what the SDK
-// path already exposes for the identical failure.
+// An unavailable delegated credential that no delegated authorization
+// requirement outranks renders as -32603 with the fixed message
+// "upstream credential unavailable", never err.Error(), so no context wrapped
+// around it reaches the client. For other uncoded errors, reuse err.Error() to
+// match the generic behavior on the SDK path.
 func writeModernDispatchError(w http.ResponseWriter, id any, denyMsg string, err error) {
 	// Denial first (matches conversion.ErrorToToolResult): an error that is
 	// both a CodedError and wraps ErrAuthorizationFailed must render as the
@@ -677,6 +794,10 @@ func writeModernDispatchError(w http.ResponseWriter, id any, denyMsg string, err
 	// this ordering is the invariant).
 	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
 		writeModernDenied(w, id, denyMsg)
+		return
+	}
+	if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
+		writeModernError(w, id, jsonRPCCodeInternalError, authtypes.ErrDelegatedCredentialUnavailable.Error())
 		return
 	}
 	var coded mcpparser.CodedError

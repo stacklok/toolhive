@@ -98,20 +98,24 @@ func writeUpstreamSecret(t *testing.T, dir, name, secret string) string {
 	return path
 }
 
-// newFilterTestServer builds the auth server from the RunConfig — exercising
-// the RunConfig -> buildUpstreamFilter -> resolvedCfg wiring this test exists
-// for — and serves it over httptest.
+// newFilterTestServer builds the auth server from the RunConfig and optional
+// runner options, then serves it over httptest. Building the server from the
+// RunConfig through NewEmbeddedAuthServerWithStorage is deliberate, so the
+// resolvedCfg wiring (the upstream filter and the runner options) is what the
+// test exercises.
 func newFilterTestServer(
 	t *testing.T,
 	filter *upstreamfilter.GroupBasedFilterConfig,
 	names []string,
 	ms []*mockoidc.MockOIDC,
+	opts ...EmbeddedAuthServerOption,
 ) *httptest.Server {
 	t.Helper()
 	ctx := context.Background()
 
 	stor := storage.NewMemoryStorage()
-	eas, err := NewEmbeddedAuthServerWithStorage(ctx, newFilterRunConfig(t, filter, names, ms), stor)
+	t.Cleanup(func() { require.NoError(t, stor.Close()) })
+	eas, err := NewEmbeddedAuthServerWithStorage(ctx, newFilterRunConfig(t, filter, names, ms), stor, opts...)
 	require.NoError(t, err)
 
 	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{
@@ -196,6 +200,13 @@ func filterApproveConsent(
 // callback, so the hosts collected here are exactly the chain it selected.
 func walkChain(t *testing.T, serverURL, challenge, clientState string) ([]string, *http.Response) {
 	t.Helper()
+	return walkChainWithDenial(t, serverURL, challenge, clientState, "")
+}
+
+// walkChainWithDenial simulates an OAuth denial at the specified upstream host.
+// An empty deniedHost lets every mock upstream handle its own authorize request.
+func walkChainWithDenial(t *testing.T, serverURL, challenge, clientState, deniedHost string) ([]string, *http.Response) {
+	t.Helper()
 	client := filterNoRedirectClient()
 	parsedServerURL, err := url.Parse(serverURL)
 	require.NoError(t, err)
@@ -223,12 +234,7 @@ func walkChain(t *testing.T, serverURL, challenge, clientState string) ([]string
 	for range maxChainLegs {
 		visited = append(visited, next.Host)
 
-		upstreamResp, err := client.Get(next.String())
-		require.NoError(t, err)
-		require.Equal(t, http.StatusFound, upstreamResp.StatusCode, "expected upstream to redirect to callback")
-		callback, err := upstreamResp.Location()
-		require.NoError(t, err)
-		upstreamResp.Body.Close()
+		callback := filterUpstreamCallback(t, client, next, deniedHost)
 		callback.Scheme = parsedServerURL.Scheme
 		callback.Host = parsedServerURL.Host
 
@@ -236,14 +242,41 @@ func walkChain(t *testing.T, serverURL, challenge, clientState string) ([]string
 		if resp.StatusCode != http.StatusFound {
 			return visited, resp
 		}
-		// Another upstream leg: the callback mints a fresh binding cookie.
 		next, err = resp.Location()
 		require.NoError(t, err)
+		// Another upstream leg: the callback mints a fresh binding cookie.
 		cookies = resp.Cookies()
 		resp.Body.Close()
 	}
 	t.Fatalf("chain did not finish within %d legs", maxChainLegs)
 	return visited, nil
+}
+
+// filterUpstreamCallback returns the callback URL for an upstream authorize URL.
+// For deniedHost it builds an access_denied callback from the authorize URL's
+// own state and redirect_uri, without contacting the upstream.
+func filterUpstreamCallback(t *testing.T, client *http.Client, authorize *url.URL, deniedHost string) *url.URL {
+	t.Helper()
+	if authorize.Host == deniedHost {
+		params := authorize.Query()
+		require.NotEmpty(t, params.Get("state"))
+		callback, err := url.Parse(params.Get("redirect_uri"))
+		require.NoError(t, err)
+		require.True(t, callback.IsAbs(), "expected an absolute upstream redirect URI")
+		query := callback.Query()
+		query.Set("error", "access_denied")
+		query.Set("state", params.Get("state"))
+		callback.RawQuery = query.Encode()
+		return callback
+	}
+
+	resp, err := client.Get(authorize.String())
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusFound, resp.StatusCode, "expected upstream to redirect to callback")
+	callback, err := resp.Location()
+	require.NoError(t, err)
+	return callback
 }
 
 const maxChainLegs = 5
@@ -272,6 +305,63 @@ func TestIntegration_RunConfigUpstreamFilter_UnsetWalksFullChain(t *testing.T) {
 	assert.Equal(t, filterTestRedirectURI, loc.Scheme+"://"+loc.Host+loc.Path)
 	assert.NotEmpty(t, loc.Query().Get("code"))
 	assert.Equal(t, "client-state", loc.Query().Get("state"))
+}
+
+// TestIntegration_EmbeddedAuthServer_NonFatalSecondaryLegs proves the runner
+// passes the option to the callback handler, so a denied second leg is skipped
+// only when the option is set.
+func TestIntegration_EmbeddedAuthServer_NonFatalSecondaryLegs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		opts           []EmbeddedAuthServerOption
+		wantLegs       int
+		wantOAuthError string
+	}{
+		{
+			name:     "enabled continues past denial",
+			opts:     []EmbeddedAuthServerOption{WithNonFatalSecondaryLegs()},
+			wantLegs: 3,
+		},
+		{
+			name:           "default stops at denial",
+			wantLegs:       2,
+			wantOAuthError: "access_denied",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			okta := startFilterUpstream(t, "okta", nil)
+			slack := startFilterUpstream(t, "slack", nil)
+			salesforce := startFilterUpstream(t, "salesforce", nil)
+			names := []string{"okta", "slack", "salesforce"}
+			ms := []*mockoidc.MockOIDC{okta, slack, salesforce}
+			srv := newFilterTestServer(t, nil, names, ms, tt.opts...)
+
+			const clientState = "client-state"
+			hosts := []string{hostOf(t, okta), hostOf(t, slack), hostOf(t, salesforce)}
+			visited, final := walkChainWithDenial(t, srv.URL, "test-challenge", clientState, hosts[1])
+			t.Cleanup(func() { final.Body.Close() })
+
+			assert.Equal(t, hosts[:tt.wantLegs], visited)
+			loc, err := final.Location()
+			require.NoError(t, err)
+			assert.Equal(t, filterTestRedirectURI, loc.Scheme+"://"+loc.Host+loc.Path)
+			query := loc.Query()
+			assert.Equal(t, clientState, query.Get("state"))
+			if tt.wantOAuthError != "" {
+				assert.Equal(t, tt.wantOAuthError, query.Get("error"))
+				assert.Empty(t, query.Get("code"))
+				return
+			}
+			assert.Equal(t, http.StatusSeeOther, final.StatusCode)
+			assert.NotEmpty(t, query.Get("code"))
+			assert.NotContains(t, query, "error")
+		})
+	}
 }
 
 func hostOf(t *testing.T, m *mockoidc.MockOIDC) string {

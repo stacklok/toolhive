@@ -98,6 +98,88 @@ the handler without it (not through net/http), the guard lets the request
 through, as go-sdk does. Embedders serving the handler some other way must
 provide their own Host check.
 
+### Anonymous Usage Metrics
+
+An embedded vMCP sends no anonymous usage metrics and no update checks. Only
+ToolHive's own entry points, `thv vmcp serve` and the `vmcp` binary (which the
+operator deploys), report them, through `pkg/vmcp/cli.Serve`; see the
+[usage metrics middleware](../middleware.md#6-usage-metrics-middleware) for
+what they send. `server.New` and `server.Serve` start no collector, and
+`ServerConfig.UsageMetricsMiddleware` is nil unless the embedder sets it.
+Embedders should leave it unset: reports from an embedding product would reach
+ToolHive under opt-outs that product's users have not been told about.
+
+### Call-bound access tokens
+
+The vMCP always enforces an access token that carries an `authorization_details`
+entry of type `https://toolhive.dev/mcp_tool_call`: with a tool-call entry it may
+start only the one `tools/call` the entry names, once (a retried call needs a fresh
+token); with a list-call entry it may send only the list method the entry names, once,
+answered with only that backend's items.
+`server.Config.CallBinding` (a `*callbinding.Binding`, built by `callbinding.New`
+from a `callbinding.Config`) adds the clients whose tokens
+must carry an entry (matched on `client_id`, or `azp` when `client_id` is absent),
+the maximum call duration, the single-use record, and the `realm`,
+`resource_metadata` and `scope` of the 401 challenge. Set `Challenge` to what the
+token validator in front of the vMCP sends, so a refused token gets the same
+challenge from both: call binding answers a refusal that describes the token with
+401 and `invalid_token`, and a refusal of the request with 403 and no challenge. The
+default record is in memory and covers one replica; with sessions in Redis, supply a
+shared `Record`. Give the same `Binding` to the incoming auth factory
+(`factory.WithCallBinding`). By default `exp` is strict. With
+`callbinding.Config.ExpiredTokenAdmission`, a list of `{Issuer, ClientID, Grace}`
+entries that `vmcp serve` and the operator never set, the token validator accepts,
+for a matching token and for the entry's grace after `exp`, the messages of a call
+that outlives its token (a cancellation, an elicitation answer, a GET or DELETE on
+the call's session); if the factory was not given the `Binding`, they get 401 once
+the token expires, and the vMCP logs a warning when a call-bound tool call starts.
+`Serve` refuses a `Binding` that `callbinding.New` did not build.
+
+Upgrading an embedder from the previous call-binding API:
+
+| Before | After |
+|--------|-------|
+| `ServerConfig.CallBinding: callbinding.Config{...}` | `b, err := callbinding.New(callbinding.Config{...})`, then `ServerConfig.CallBinding: b` |
+| `factory.NewIncomingAuthMiddleware(ctx, cfg, ...)` | `factory.NewIncomingAuthMiddleware(ctx, cfg, ..., factory.WithCallBinding(b))`, with the same `b` | List a client only once the authorization servers
+in front of the vMCP put the entry into that client's access tokens; otherwise every
+call from it is refused. See
+[Call-bound access tokens](10-virtual-mcp-architecture.md#call-bound-access-tokens).
+
+### Delegated upstream credentials
+
+If you build your own outgoing auth registry with
+`vmcpauth.NewDefaultOutgoingAuthRegistry()`, construct and register the
+`upstream_inject` strategy with an `upstreamtoken.UserCredentialReader`:
+
+```go
+registry := vmcpauth.NewDefaultOutgoingAuthRegistry()
+strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
+if err := registry.RegisterStrategy(authtypes.StrategyTypeUpstreamInject, strategy); err != nil {
+	return fmt.Errorf("register upstream_inject strategy: %w", err)
+}
+```
+
+`factory.NewOutgoingAuthRegistry`, and therefore the stock `thv vmcp serve`,
+does not pass a reader yet, so delegated requests to `upstream_inject` backends
+fail closed there. You cannot patch the factory's registry afterwards, because
+`RegisterStrategy` rejects a name that is already registered. Build the registry
+with `NewDefaultOutgoingAuthRegistry` instead.
+
+On `AdmissionRouteDelegated`, a nil reader fails closed with `upstream
+credential unavailable`; the strategy does not fall back to credentials on
+`Identity.UpstreamTokens`. Interactive and unspecified routes still use
+`Identity.UpstreamTokens`.
+
+The reader must read user-keyed storage, because the strategy looks credentials
+up by platform user ID. ToolHive's in-process reader over storage that is not
+user-keyed is refused when you pass it to `WithUserCredentialReader`, and
+delegated requests then fail closed with `upstream credential unavailable`. A
+reader you write yourself must read by user ID; the strategy cannot check this
+unless the reader implements `upstreamtoken.UserKeyedReader`. When using
+ToolHive's in-process reader over user-keyed storage, follow the [incoming validator startup requirements](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
+See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
+for how missing or unavailable credentials affect discovery and tool calls.
+
 ## `pkg/vmcp/` Stability Table
 
 The table below maps every sub-package to its stability level per RFC THV-0059. Verify against the merged RFC if there is a discrepancy.
@@ -116,8 +198,8 @@ The table below maps every sub-package to its stability level per RFC THV-0059. 
 | `pkg/vmcp/status` | Stable | `StatusReporter` interface; CLI and K8s reporter implementations |
 | `pkg/vmcp/optimizer` | Experimental | Optimizer interface and TEI integration; tier API may evolve |
 | `pkg/vmcp/cli` | Experimental | New in Phase 4; `Serve`, `Init`, `Validate` entry points may change before stabilisation |
+| `pkg/vmcp/callbinding` | Experimental | Call-bound access tokens: `Config`, `New` and `Binding` (shared by the server and the token validator through `Binding.TokenValidatorOption`), `ExpiredTokenAdmission` and `ValidateExpiredTokenAdmission` (admission after `exp`, off by default and set only in Go), the `Record` interface and `MemoryRecord`, `FromClaims` and `Token`, `ReadListResponse`, `ListResponse` and `ListParamsCarryCursor`, the refusal reasons. `ArgumentsSHA256` is a wire contract shared with the clients that request these tokens: it changes only with a new entry type |
 | `pkg/vmcp/composer` | Experimental | Composite tool DAG executor; workflow API not yet stable |
-| `pkg/vmcp/cache` | Internal | Token cache; not intended for external use |
 | `pkg/vmcp/conversion` | Internal | CRD-to-config conversion; K8s-specific, not for local embedding |
 | `pkg/vmcp/headerforward` | Internal | Per-backend HTTP header-forwarding round-tripper; the root `headerforward` package only; `pkg/vmcp/headerforward/wirefmt` is a separate wire-format helper used by aggregator/workloads/cli/operator |
 | `pkg/vmcp/k8s` | Internal | Kubernetes-specific discovery; not for local embedding |
@@ -165,6 +247,114 @@ Watch the [ToolHive changelog](https://github.com/stacklok/toolhive/releases) fo
 1. Check the release notes for any changes to packages you import.
 2. Run `go mod tidy` after updating the version.
 3. Ensure your tests cover the vMCP integration paths so breaking changes are caught early.
+
+### Answering a call with a URL elicitation
+
+To send the user to a page of yours (for example, to reconnect one backend's
+credential) and then have the client retry, return the URL elicitation answer
+from a `BackendClient` or `VMCP` decorator's `CallTool` (the two differ in
+telemetry, below). The example is a `BackendClient` decorator, which keys
+off the backend target:
+
+```go
+func (d *connectDecorator) CallTool(ctx context.Context, target *vmcp.BackendTarget,
+	name string, args, meta map[string]any, headers map[string]string,
+) (*vmcp.ToolCallResult, error) {
+	if !d.store.HasCredential(ctx, target.WorkloadID) {
+		e, err := vmcp.NewURLElicitation(target.WorkloadID,
+			"https://connect.example.com/"+target.WorkloadID, "Reconnect "+target.WorkloadName)
+		if err != nil {
+			return nil, err
+		}
+		answer, err := vmcp.NewURLElicitationRequiredError(e)
+		if err != nil {
+			return nil, err
+		}
+		return nil, answer
+	}
+	return d.BackendClient.CallTool(ctx, target, name, args, meta, headers)
+}
+```
+
+A `VMCP` decorator returns the same answer from
+`CallTool(ctx, identity, name, args, meta)`. It has no backend target, so it
+decides from the tool `name` and the caller's `identity`.
+
+vMCP renders the answer per protocol. A client that declared
+`elicitation.url` gets the URL: a Modern client as `input_required`, a Legacy
+(2025-11-25) client as the `-32042` error, which also carries your
+elicitation ID. By default every other client gets a fallback carrying your
+elicitation messages and not the URL, and so does a Legacy session served by
+a replica that did not see its `initialize`. If a Legacy client without URL mode still
+needs a way to reach your page, set your own text for that fallback with
+`answer.WithLegacyFallback(text)`; vMCP renders it as given, so whatever you
+write into it, a link included, is shown to the model. See
+[10-virtual-mcp-architecture.md](10-virtual-mcp-architecture.md#answering-a-call-with-a-url-elicitation)
+for the render table. You own the connect page, its identity check, and the
+credential store; vMCP owns only the protocol rendering. Your obligations:
+
+- **Put nothing sensitive in the URL.** No credentials, tokens, PII, or
+  pre-authenticated links. A client that declared URL mode shows the URL to
+  the user and may log it, and with audit `includeResponseData` on, vMCP's
+  own audit log stores it too.
+- **Expect your decorator to be called on the retry.** vMCP does not pass the
+  client's `inputResponses` to your decorator, so it answers the retry from
+  its own state. If it answers again after the user declined or cancelled,
+  vMCP ends the loop with an `isError` result carrying your message instead
+  of asking again. If it answers again after an accept, the user is asked
+  again, until the client's retry cap.
+- **Verify who opens the page.** The page must check that the user who opens
+  it is the same vMCP-authenticated subject the answer was issued to (for
+  example, by requiring the same sign-in and comparing the issuer and
+  subject), so a forwarded or leaked link cannot bind a credential to the
+  wrong user.
+- **Know how telemetry sees it.** With telemetry enabled
+  (`core.Config.TelemetryProvider` set), vMCP's backend telemetry wraps the
+  `BackendClient` you pass as `core.Config.BackendClient`, so an answer
+  returned from that decorator is recorded as a failed backend call: it
+  increments the error counter and marks the span as an error. The
+  `mcp.client.operation.duration` histogram carries `error.type`, the Go
+  type of the returned error (`*vmcp.URLElicitationRequiredError` when
+  returned unwrapped), and the span's `exception` event carries the same
+  type as `exception.type`, so both tell an answer apart from a real backend
+  failure. `exception.message` is `Error()`, which has no URL. Only the
+  legacy error counter has no type label. A `VMCP` decorator sits above
+  the core, so its answers never reach backend telemetry, and without
+  telemetry nothing is recorded. Count answers in your decorator if you need
+  a dedicated metric.
+
+vMCP meets the spec's requirement to bind the elicitation to the requesting
+user by rendering it in-band, on the same authenticated request, and holding
+no state: there is no elicitation ID to look up later and nothing a different
+caller can resume. The retry is an ordinary `tools/call`, which your decorator
+answers again from its own state.
+
+### Writing a `VMCP` decorator
+
+A `VMCP` decorator usually embeds `core.VMCP` and overrides the methods it
+changes. List calls (call-bound tokens that list one backend) are answered from
+one aggregation through the optional `core.BackendCapabilitiesLookup` interface,
+when the `VMCP` the server serves implements it. Embedding does not promote that
+method, so a decorator that does not implement it gets list calls answered from
+its own `LookupBackend` and `List*` methods: what it filters stays filtered, at the
+cost of separate aggregations that can disagree. To keep the single aggregation:
+
+- If your decorator narrows no list, forward the lookup. When the inner `VMCP`
+  does not implement it either, `core.LookupBackendCapabilities` returns
+  `core.ErrBackendCapabilitiesLookupUnsupported`, and the list call falls back as
+  above.
+
+  ```go
+  func (d *myDecorator) LookupBackendCapabilities(ctx context.Context,
+  	identity *auth.Identity, backendID string,
+  ) (*core.AdmittedBackendCapabilities, error) {
+  	return core.LookupBackendCapabilities(ctx, d.VMCP, identity, backendID)
+  }
+  ```
+
+- If it narrows a list, narrow the same items in the result, or refuse that
+  list method by setting its entry in `ListErrors`, which a list call answers
+  with 503.
 
 ### What ToolHive Does Not Provide for Embedders
 

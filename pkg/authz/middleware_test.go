@@ -79,7 +79,7 @@ func TestMiddleware(t *testing.T) {
 		Policies: []string{
 			`permit(principal, action == Action::"call_tool", resource == Tool::"weather");`,
 			`permit(principal, action == Action::"get_prompt", resource == Prompt::"greeting");`,
-			`permit(principal, action == Action::"read_resource", resource == Resource::"data");`,
+			`permit(principal, action == Action::"read_resource", resource == Resource::"harness://static/data");`,
 		},
 		EntitiesJSON: `[]`,
 	}, "")
@@ -158,7 +158,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Authorized resource read",
 			method: "resources/read",
 			params: map[string]interface{}{
-				"uri": "data",
+				"uri": "harness://static/data",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -171,7 +171,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Unauthorized resource read",
 			method: "resources/read",
 			params: map[string]interface{}{
-				"uri": "secret",
+				"uri": "harness://static/secret",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -251,7 +251,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Resources subscribe requires authorization",
 			method: "resources/subscribe",
 			params: map[string]interface{}{
-				"uri": "data",
+				"uri": "harness://static/data",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -264,7 +264,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Resources unsubscribe requires authorization",
 			method: "resources/unsubscribe",
 			params: map[string]interface{}{
-				"uri": "secret",
+				"uri": "harness://static/secret",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -339,7 +339,7 @@ func TestMiddleware(t *testing.T) {
 			params: map[string]interface{}{
 				"ref": map[string]interface{}{
 					"type": "ref/resource",
-					"uri":  "data",
+					"uri":  "harness://static/data",
 				},
 				"argument": map[string]interface{}{
 					"name":  "name",
@@ -358,7 +358,7 @@ func TestMiddleware(t *testing.T) {
 			method: "subscriptions/listen",
 			params: map[string]interface{}{
 				"notifications": map[string]interface{}{
-					"resourceSubscriptions": []interface{}{"data"},
+					"resourceSubscriptions": []interface{}{"harness://static/data"},
 				},
 			},
 			claims: jwt.MapClaims{
@@ -373,7 +373,7 @@ func TestMiddleware(t *testing.T) {
 			method: "subscriptions/listen",
 			params: map[string]interface{}{
 				"notifications": map[string]interface{}{
-					"resourceSubscriptions": []interface{}{"data", "secret"},
+					"resourceSubscriptions": []interface{}{"harness://static/data", "harness://static/secret"},
 				},
 			},
 			claims: jwt.MapClaims{
@@ -1459,6 +1459,84 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 	}
 }
 
+// TestMiddlewareOptimizerMetaToolHintsDoNotAuthorizeInnerTool verifies that the
+// hints advertised on the optimizer meta-tools never authorize a call_tool whose
+// inner tool_name collides with a meta-tool name. find_tool is advertised as
+// read-only; a backend tool that keeps the name find_tool must not inherit that
+// hint when a hint-based policy authorizes the inner call.
+func TestMiddlewareOptimizerMetaToolHintsDoNotAuthorizeInnerTool(t *testing.T) {
+	t.Parallel()
+
+	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+		Policies: []string{
+			`permit(principal, action == Action::"call_tool", resource) when { resource.readOnlyHint == true };`,
+		},
+		EntitiesJSON: `[]`,
+	}, "")
+	require.NoError(t, err)
+
+	passThroughTools := map[string]struct{}{
+		"call_tool": {},
+		"find_tool": {},
+	}
+
+	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+		Subject: "test-user",
+		Claims:  jwt.MapClaims{"sub": "test-user"},
+	}}
+
+	const toolsListResult = `{"tools":[` +
+		`{"name":"find_tool","inputSchema":{"type":"object"},` +
+		`"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},` +
+		`{"name":"call_tool","inputSchema":{"type":"object"}}]}`
+
+	var toolsCallServed bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parsed := mcpparser.GetParsedMCPRequest(r.Context())
+		require.NotNil(t, parsed)
+		w.Header().Set("Content-Type", "application/json")
+		if parsed.Method == string(mcp.MethodToolsList) {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + toolsListResult + `}`))
+			return
+		}
+		toolsCallServed = true
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[]}}`))
+	})
+	mw := mcpparser.ParsingMiddleware(Middleware(authorizer, handler, passThroughTools))
+
+	makeReq := func(t *testing.T, id int64, method string, params map[string]interface{}) *http.Request {
+		t.Helper()
+		paramsJSON, err := json.Marshal(params)
+		require.NoError(t, err)
+		call, err := jsonrpc2.NewCall(jsonrpc2.Int64ID(id), method, json.RawMessage(paramsJSON))
+		require.NoError(t, err)
+		body, err := jsonrpc2.EncodeMessage(call)
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBuffer(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		return req.WithContext(auth.WithIdentity(req.Context(), identity))
+	}
+
+	// tools/list advertises the annotated meta-tools, which is what would seed
+	// the annotation cache with find_tool's read-only hint.
+	listRR := httptest.NewRecorder()
+	mw.ServeHTTP(listRR, makeReq(t, 1, string(mcp.MethodToolsList), map[string]interface{}{}))
+	require.Equal(t, http.StatusOK, listRR.Code)
+	require.Contains(t, listRR.Body.String(), `"find_tool"`)
+
+	callRR := httptest.NewRecorder()
+	mw.ServeHTTP(callRR, makeReq(t, 2, string(mcp.MethodToolsCall), map[string]interface{}{
+		"name": "call_tool",
+		"arguments": map[string]interface{}{
+			"tool_name":  "find_tool",
+			"parameters": map[string]interface{}{},
+		},
+	}))
+	assert.Equal(t, http.StatusForbidden, callRR.Code)
+	assert.False(t, toolsCallServed, "the inner tool must not run on the meta-tool's hints")
+}
+
 // TestMiddlewareOptimizerCallToolJSONRoundTrip verifies that the middleware correctly
 // extracts tool_name from call_tool arguments that have been serialized via
 // optimizer.CallToolInput. This catches argument key mismatches between the struct's
@@ -1624,7 +1702,7 @@ func TestHandleUnauthorizedScrubsAuthorizerError(t *testing.T) {
 	})
 	middleware := mcpparser.ParsingMiddleware(Middleware(stub, handler, nil))
 
-	reqBody := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"data"}}`
+	reqBody := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"harness://static/data"}}`
 	req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(reqBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
@@ -1639,6 +1717,7 @@ func TestHandleUnauthorizedScrubsAuthorizerError(t *testing.T) {
 	middleware.ServeHTTP(rr, req)
 
 	require.Equal(t, http.StatusForbidden, rr.Code)
+	require.Equal(t, 1, stub.calls, "the request must reach the authorizer, not be refused earlier")
 	assert.JSONEq(t, `{"jsonrpc":"2.0","id":1,"error":{"code":403,"message":"Unauthorized"}}`, rr.Body.String())
 	assert.NotContains(t, rr.Body.String(), "secret-backend-url",
 		"authorizer error text must not leak to the client")

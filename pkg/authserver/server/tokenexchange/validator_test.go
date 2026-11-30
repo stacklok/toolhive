@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"testing"
 	"time"
 
@@ -31,12 +32,20 @@ type testJWKS struct {
 func newTestJWKS(t *testing.T) *testJWKS {
 	t.Helper()
 
+	return newTestJWKSWithKID(t, "test-key-1")
+}
+
+// newTestJWKSWithKID is newTestJWKS with a caller-chosen kid, for tests that
+// need a key the served JWKS does not contain.
+func newTestJWKSWithKID(t *testing.T, kid string) *testJWKS {
+	t.Helper()
+
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
 	jwk := jose.JSONWebKey{
 		Key:       privateKey,
-		KeyID:     "test-key-1",
+		KeyID:     kid,
 		Algorithm: string(jose.ES256),
 		Use:       "sig",
 	}
@@ -48,7 +57,7 @@ func newTestJWKS(t *testing.T) *testJWKS {
 	}
 }
 
-// publicJWKS returns the public-only JWKS, mirroring how Factory constructs
+// publicJWKS returns the public-only JWKS, mirroring how the token-exchange factory constructs
 // the validator from AuthorizationServerConfig.PublicJWKS().
 func (tj *testJWKS) publicJWKS() *jose.JSONWebKeySet {
 	return &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{tj.jwk.Public()}}
@@ -57,11 +66,19 @@ func (tj *testJWKS) publicJWKS() *jose.JSONWebKeySet {
 // signToken creates a signed JWT with the given claims using the test JWKS key.
 func (tj *testJWKS) signToken(t *testing.T, claims jwt.Claims, extraClaims map[string]any) string {
 	t.Helper()
+	return tj.signTokenWithType(t, "JWT", claims, extraClaims)
+}
 
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.ES256, Key: tj.jwk},
-		(&jose.SignerOptions{}).WithType("JWT"),
-	)
+// signTokenWithType is signToken with the JOSE typ header set to typ, or left
+// out when typ is empty.
+func (tj *testJWKS) signTokenWithType(t *testing.T, typ string, claims jwt.Claims, extraClaims map[string]any) string {
+	t.Helper()
+
+	options := &jose.SignerOptions{}
+	if typ != "" {
+		options.WithType(jose.ContentType(typ))
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: tj.jwk}, options)
 	require.NoError(t, err)
 
 	builder := jwt.Signed(signer).Claims(claims)
@@ -442,6 +459,56 @@ func TestSelfIssuedTokenValidator_AudienceValidation(t *testing.T) {
 	}
 }
 
+// TestSelfIssuedTokenValidator_IDJAGType pins that an ID-JAG signed by this
+// server's key is refused as a subject token even when its audience is allowed,
+// so only the typ stops it (RFC 8725 Section 3.12).
+func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
+	t.Parallel()
+
+	tj := newTestJWKS(t)
+	validator, err := NewSelfIssuedTokenValidator(tj.publicJWKS(), testIssuer, []string{testIssuer})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name    string
+		typ     string
+		wantErr bool
+	}{
+		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "absent typ", typ: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw := tj.signTokenWithType(t, tt.typ, validClaims(), validExtraClaims())
+
+			result, err := validator.Validate(context.Background(), raw)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "ID-JAG")
+				assert.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+		})
+	}
+}
+
+// TestRejectIDJAGType pins that rejectIDJAGType accepts a non-string typ header,
+// since it cannot name the ID-JAG type. The signature is never checked there,
+// so the hand-built token carries a bogus one.
+func TestRejectIDJAGType(t *testing.T) {
+	t.Parallel()
+
+	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	token := b64(`{"alg":"ES256","typ":123}`) + "." + b64(`{"iss":"x"}`) + "." + b64("bogus-signature")
+
+	parsed, err := jwt.ParseSigned(token, allowedSignatureAlgorithms)
+	require.NoError(t, err)
+	require.NoError(t, rejectIDJAGType(parsed))
+}
+
 // newECDSAJWK generates a fresh ECDSA P-256 key with the given key ID. The
 // returned JWK carries the private key (in its Key field), so it can be used
 // directly for both signing (signWithJWK) and JWKS construction.
@@ -458,7 +525,7 @@ func newECDSAJWK(t *testing.T, kid string) jose.JSONWebKey {
 }
 
 // publicJWKSOf builds a JWKS containing only the public portion of each key,
-// mirroring how Factory constructs the validator from PublicJWKS().
+// mirroring how the token-exchange factory constructs the validator from PublicJWKS().
 func publicJWKSOf(keys ...jose.JSONWebKey) *jose.JSONWebKeySet {
 	public := make([]jose.JSONWebKey, len(keys))
 	for i, k := range keys {

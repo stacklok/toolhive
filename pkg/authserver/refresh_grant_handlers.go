@@ -6,7 +6,6 @@ package authserver
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 
 	"github.com/ory/fosite"
@@ -14,8 +13,10 @@ import (
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 )
 
-// refreshGrantValidators runs the embedder-supplied token endpoint handlers
-// (Config.RefreshGrantHandlers) as validators of the refresh_token grant.
+// refreshGrantValidators runs the refresh-grant validators as validators of
+// the refresh_token grant: the built-in upstream refresh guard, when enabled,
+// followed by the embedder-supplied token endpoint handlers
+// (Config.RefreshGrantHandlers).
 //
 // All handlers live in one registered value because fosite's
 // TokenEndpointHandlers.Append drops a handler whose concrete type is already
@@ -85,21 +86,9 @@ func isRefreshTokenGrant(requester fosite.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(string(fosite.GrantTypeRefreshToken))
 }
 
-// isNilHandler reports whether h is nil, including a nil pointer (or other
-// nilable value) of a concrete type, which a plain h == nil misses and which
-// would panic on the first refresh grant.
-func isNilHandler(h fosite.TokenEndpointHandler) bool {
-	if h == nil {
-		return true
-	}
-	v := reflect.ValueOf(h)
-	nilable := []reflect.Kind{reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface}
-	return slices.Contains(nilable, v.Kind()) && v.IsNil()
-}
-
 // refreshGrantHandlerFactories returns the factory that registers the
-// embedder's refresh-grant handlers with createProvider, or none when there
-// are no handlers.
+// refresh-grant validators (see refreshGrantValidatorChain) with
+// createProvider, or none when there are no validators.
 func refreshGrantHandlerFactories(handlers []fosite.TokenEndpointHandler) []oauthserver.Factory {
 	if len(handlers) == 0 {
 		return nil

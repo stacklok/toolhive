@@ -28,6 +28,192 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestExchangeGrantLive(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+
+	tests := []struct {
+		name    string
+		grant   ExchangeGrant
+		wantErr error
+	}{
+		{
+			name:  "live",
+			grant: ExchangeGrant{ExpiresAt: future},
+		},
+		{
+			name:    "expired",
+			grant:   ExchangeGrant{ExpiresAt: past},
+			wantErr: ErrExpired,
+		},
+		{
+			name:    "revoked",
+			grant:   ExchangeGrant{ExpiresAt: future, RevokedAt: past},
+			wantErr: ErrRevoked,
+		},
+		{
+			name:    "revoked and expired reports revoked",
+			grant:   ExchangeGrant{ExpiresAt: past, RevokedAt: past},
+			wantErr: ErrRevoked,
+		},
+		{
+			name:    "zero expiry counts as expired",
+			grant:   ExchangeGrant{},
+			wantErr: ErrExpired,
+		},
+		{
+			name:  "now equal to expiry is still live",
+			grant: ExchangeGrant{ExpiresAt: now},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tt.grant.Live(now)
+			if tt.wantErr == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, tt.wantErr)
+		})
+	}
+}
+
+// grantMapStore is an ExchangeGrantStorage that serves grants from a map. A
+// signature in errs fails with that error; one in neither map is not found.
+// Only GetExchangeGrant is implemented.
+type grantMapStore struct {
+	ExchangeGrantStorage
+	grants map[string]*ExchangeGrant
+	errs   map[string]error
+}
+
+func (s grantMapStore) GetExchangeGrant(_ context.Context, signature string) (*ExchangeGrant, error) {
+	if err := s.errs[signature]; err != nil {
+		return nil, err
+	}
+	g, ok := s.grants[signature]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return g, nil
+}
+
+func TestLiveExchangeGrant(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	future := now.Add(time.Hour)
+	past := now.Add(-time.Hour)
+	errStore := errors.New("store down")
+
+	child := func(expiresAt, revokedAt time.Time) *ExchangeGrant {
+		return &ExchangeGrant{Signature: "child", ParentSignature: "parent", ExpiresAt: expiresAt, RevokedAt: revokedAt}
+	}
+	parent := func(expiresAt, revokedAt time.Time) *ExchangeGrant {
+		return &ExchangeGrant{Signature: "parent", ExpiresAt: expiresAt, RevokedAt: revokedAt}
+	}
+
+	tests := []struct {
+		name      string
+		grants    map[string]*ExchangeGrant
+		errs      map[string]error
+		wantErr   error
+		wantGrant bool
+	}{
+		{
+			name:      "child and parent live",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(future, time.Time{})},
+			wantGrant: true,
+		},
+		{
+			name:      "no parent",
+			grants:    map[string]*ExchangeGrant{"child": {Signature: "child", ExpiresAt: future}},
+			wantGrant: true,
+		},
+		{
+			name:      "child expired",
+			grants:    map[string]*ExchangeGrant{"child": child(past, time.Time{}), "parent": parent(future, time.Time{})},
+			wantErr:   ErrExpired,
+			wantGrant: true,
+		},
+		{
+			name:      "child revoked",
+			grants:    map[string]*ExchangeGrant{"child": child(future, past), "parent": parent(future, time.Time{})},
+			wantErr:   ErrRevoked,
+			wantGrant: true,
+		},
+		{
+			name:      "child revoked and expired reports expired",
+			grants:    map[string]*ExchangeGrant{"child": child(past, past), "parent": parent(future, time.Time{})},
+			wantErr:   ErrExpired,
+			wantGrant: true,
+		},
+		{
+			name:      "parent missing",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{})},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:      "parent revoked",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(future, past)},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:      "parent expired",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{}), "parent": parent(past, time.Time{})},
+			wantErr:   ErrParentNotLive,
+			wantGrant: true,
+		},
+		{
+			name:    "child missing",
+			grants:  map[string]*ExchangeGrant{},
+			wantErr: ErrNotFound,
+		},
+		{
+			name:    "child store error passes through",
+			errs:    map[string]error{"child": errStore},
+			wantErr: errStore,
+		},
+		{
+			name:      "parent store error passes through",
+			grants:    map[string]*ExchangeGrant{"child": child(future, time.Time{})},
+			errs:      map[string]error{"parent": errStore},
+			wantErr:   errStore,
+			wantGrant: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := LiveExchangeGrant(t.Context(), grantMapStore{grants: tt.grants, errs: tt.errs}, "child", now)
+			if tt.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+				if !errors.Is(tt.wantErr, ErrParentNotLive) {
+					assert.NotErrorIs(t, err, ErrParentNotLive)
+				}
+			}
+			if tt.wantGrant {
+				require.NotNil(t, got)
+				assert.Equal(t, "child", got.Signature)
+			} else {
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
+
 func TestNotFoundRFC6749Error(t *testing.T) {
 	t.Parallel()
 
@@ -179,49 +365,41 @@ func TestUpstreamTokenRowIDResolution(t *testing.T) {
 	}
 }
 
-func TestDefaultConfig(t *testing.T) {
-	t.Parallel()
-
-	cfg := DefaultConfig()
-
-	if cfg == nil {
-		t.Fatal("DefaultConfig() returned nil")
-		return
-	}
-
-	if cfg.Type != TypeMemory {
-		t.Errorf("DefaultConfig().Type = %q, want %q", cfg.Type, TypeMemory)
-	}
+// equal is the Redis round-trip oracle: whether f and o represent the same
+// logical client configuration: equal scope, audience, grant-type, response-type, resource
+// and redirect URI sets, token endpoint auth method, identity,
+// public/confidential class, and reserved kind.
+func (f clientFingerprint) equal(o clientFingerprint) bool {
+	return sameStringSet(f.scopes, o.scopes) &&
+		sameStringSet(f.audience, o.audience) &&
+		sameStringSet(f.grantTypes, o.grantTypes) &&
+		sameStringSet(f.responseTypes, o.responseTypes) &&
+		sameStringSet(f.resources, o.resources) &&
+		sameStringSet(f.redirectURIs, o.redirectURIs) &&
+		f.tokenEndpointAuthMethod == o.tokenEndpointAuthMethod &&
+		f.identityFingerprint == o.identityFingerprint &&
+		f.public == o.public &&
+		f.reserved == o.reserved
 }
 
-// TestClientFingerprintFieldsAreJustified is a drift guard over
-// clientFingerprint's field set: every field must carry a one-sentence
-// justification here, so a field added to clientFingerprint without a
-// matching entry fails loudly instead of silently compiling green. Unlike a
-// bare []string of names, an unjustified addition can't be satisfied by
-// just appending the name — the reviewer has to say why the field belongs in
-// equal(). Only reserved SPIFFE placeholders compare in full with equal();
-// other configured clients are decided by configuredClientConflict.
-//
-// Listing a field here is not enough on its own: a field added to the struct
-// and to this map, but never wired into equal(), previously still passed
-// this test (only a memory-backend collision test happened to catch it).
-// The second half of this test closes that gap by constructing, for every
-// justified field, two fingerprints that differ ONLY in that field and
-// asserting equal() reports them as different -- proving each field actually
-// participates in the comparison, not just that it exists on the struct.
+// TestClientFingerprintFieldsAreJustified is a drift guard: every
+// clientFingerprint field needs a justification here, and a fingerprint
+// differing only in that field must trip policyChanged (the replacement WARN)
+// or, for public and reserved, configuredClientConflict.
 func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 	t.Parallel()
 
 	justifications := map[string]string{
-		"scopes":        "placeholders must not roll to a different OAuth scope set without a manual delete",
-		"audience":      "placeholders must not roll to a different RFC 8707/8693 audience allowlist",
-		"grantTypes":    "placeholders must not roll to a different grant-type set",
-		"responseTypes": "placeholders must not roll to a different response-type set",
-		"resources":     "placeholders must not roll to a different RFC 8707 resource allowlist (#6473)",
-		"identityFingerprint": "a different SPIFFE association identity (trust domain, principal, methods) " +
-			"behind the same placeholder ID is a different association",
-		"public": "public vs. confidential is a different client class",
+		"scopes":                  "a changed scope set is a changed client policy, reported in the replacement WARN",
+		"audience":                "a changed audience allowlist is a changed client policy, reported in the replacement WARN",
+		"grantTypes":              "a changed grant-type set is a changed client policy, reported in the replacement WARN",
+		"responseTypes":           "deliberately ignored: no conflict or WARN acts on a response-type change",
+		"redirectURIs":            "placeholders carry no redirect URIs; one appearing is a different client",
+		"tokenEndpointAuthMethod": "placeholders never carry an auth method; one appearing is a different client",
+		"resources":               "a changed RFC 8707 resource allowlist is reported in the replacement WARN",
+		"identityFingerprint": "a different SPIFFE association identity (trust domain, principal, grant types, methods) " +
+			"behind the same placeholder ID is reported in the replacement WARN",
+		"public": "public vs. confidential is a different client class, refused for non-reserved clients",
 		"reserved": "a SPIFFE-reserved placeholder and an ordinary configured client at the same ID " +
 			"are different kinds of client, whatever their other fields say",
 	}
@@ -247,6 +425,7 @@ func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 		audience:            []string{"audience-a"},
 		grantTypes:          []string{"grant-a"},
 		responseTypes:       []string{"response-a"},
+		redirectURIs:        []string{"https://a.example/cb"},
 		resources:           []string{"resource-a"},
 		identityFingerprint: "identity-a",
 		public:              false,
@@ -258,6 +437,7 @@ func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 			t.Parallel()
 
 			other := base
+			conflict := false
 			switch name {
 			case "scopes":
 				other.scopes = []string{"scope-b"}
@@ -267,20 +447,30 @@ func TestClientFingerprintFieldsAreJustified(t *testing.T) {
 				other.grantTypes = []string{"grant-b"}
 			case "responseTypes":
 				other.responseTypes = []string{"response-b"}
+			case "redirectURIs":
+				other.redirectURIs = []string{"https://b.example/cb"}
+			case "tokenEndpointAuthMethod":
+				other.tokenEndpointAuthMethod = "private_key_jwt"
 			case "resources":
 				other.resources = []string{"resource-b"}
 			case "identityFingerprint":
 				other.identityFingerprint = "identity-b"
 			case "public":
 				other.public = !base.public
+				conflict = true
 			case "reserved":
 				other.reserved = !base.reserved
+				conflict = true
 			default:
 				t.Fatalf("field %q has a justification but no wiring check in this test -- add one", name)
 			}
 
-			assert.False(t, base.equal(other),
-				"clientFingerprint.equal() must report a mismatch when only %q differs", name)
+			if conflict {
+				require.ErrorIs(t, configuredClientConflict("client-1", base, other), ErrAlreadyExists)
+				return
+			}
+			assert.Equal(t, name != "responseTypes", base.policyChanged(other),
+				"policyChanged() must report a change when only %q differs", name)
 		})
 	}
 }
@@ -330,16 +520,13 @@ func TestConfiguredClientConflict(t *testing.T) {
 			incoming: placeholder,
 		},
 		{
-			name:     "placeholder scope change is refused",
+			name:     "reserved placeholders replace each other whatever differs",
 			existing: placeholder,
-			incoming: with(placeholder, func(f *clientFingerprint) { f.scopes = []string{"a", "b"} }),
-			wantErr:  "SPIFFE-reserved clients must match exactly",
-		},
-		{
-			name:     "placeholder identity change is refused",
-			existing: placeholder,
-			incoming: with(placeholder, func(f *clientFingerprint) { f.identityFingerprint = "id-b" }),
-			wantErr:  "SPIFFE-reserved clients must match exactly",
+			incoming: with(placeholder, func(f *clientFingerprint) {
+				f.scopes = []string{"a", "b"}
+				f.resources = []string{"res-b"}
+				f.identityFingerprint = "id-b"
+			}),
 		},
 		{
 			name:     "identical delegates are idempotent",
@@ -413,9 +600,44 @@ func TestClientFingerprintPolicyChanged(t *testing.T) {
 			want:  true,
 		},
 		{
-			name: "grant type change alone is not a policy change",
+			name: "grant type change is a policy change",
 			other: clientFingerprint{
 				scopes: []string{"a", "b"}, audience: []string{"x"}, grantTypes: []string{"g"},
+			},
+			want: true,
+		},
+		{
+			name: "auth method change is a policy change",
+			other: clientFingerprint{
+				scopes: []string{"a", "b"}, audience: []string{"x"}, tokenEndpointAuthMethod: "private_key_jwt",
+			},
+			want: true,
+		},
+		{
+			name: "redirect URI change is a policy change",
+			other: clientFingerprint{
+				scopes: []string{"a", "b"}, audience: []string{"x"}, redirectURIs: []string{"https://a.example/cb"},
+			},
+			want: true,
+		},
+		{
+			name: "resources change is a policy change",
+			other: clientFingerprint{
+				scopes: []string{"a", "b"}, audience: []string{"x"}, resources: []string{"https://r.example"},
+			},
+			want: true,
+		},
+		{
+			name: "SPIFFE identity change is a policy change",
+			other: clientFingerprint{
+				scopes: []string{"a", "b"}, audience: []string{"x"}, identityFingerprint: "id-b",
+			},
+			want: true,
+		},
+		{
+			name: "response type change alone is not a policy change",
+			other: clientFingerprint{
+				scopes: []string{"a", "b"}, audience: []string{"x"}, responseTypes: []string{"code"},
 			},
 			want: false,
 		},
@@ -427,6 +649,55 @@ func TestClientFingerprintPolicyChanged(t *testing.T) {
 			assert.Equal(t, tt.want, base.policyChanged(tt.other))
 		})
 	}
+}
+
+func TestClientFingerprintPolicyChanged_RedirectURIs(t *testing.T) {
+	t.Parallel()
+
+	base := clientFingerprint{redirectURIs: []string{"https://a.example/cb", "https://b.example/cb"}}
+
+	assert.False(t, base.policyChanged(clientFingerprint{
+		redirectURIs: []string{"https://b.example/cb", "https://a.example/cb", "https://a.example/cb"},
+	}), "reordering or duplicating redirect URIs is not a change")
+	assert.True(t, base.policyChanged(clientFingerprint{redirectURIs: []string{"https://a.example/cb"}}))
+	assert.True(t, base.policyChanged(clientFingerprint{}))
+}
+
+func TestProviderIdentityBindingHelpers(t *testing.T) {
+	t.Parallel()
+
+	const (
+		iss = "https://idp.example.com"
+		sub = "sub"
+	)
+
+	tests := []struct {
+		name          string
+		identity      *ProviderIdentity
+		wantUnstamped bool
+		wantMatches   bool
+	}{
+		{name: "nil identity", identity: nil},
+		{name: "unstamped", identity: &ProviderIdentity{}, wantUnstamped: true},
+		{name: "half-stamped issuer only", identity: &ProviderIdentity{Issuer: iss}},
+		{name: "half-stamped claim only", identity: &ProviderIdentity{SubjectClaim: sub}},
+		{name: "matching binding", identity: &ProviderIdentity{Issuer: iss, SubjectClaim: sub}, wantMatches: true},
+		{name: "different issuer", identity: &ProviderIdentity{Issuer: "https://other.example.com", SubjectClaim: sub}},
+		{name: "different claim", identity: &ProviderIdentity{Issuer: iss, SubjectClaim: "oid"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.wantUnstamped, tt.identity.IsUnstamped())
+			assert.Equal(t, tt.wantMatches, tt.identity.MatchesBinding(iss, sub))
+		})
+	}
+
+	// Empty expected issuer or claim never matches, even an unstamped row.
+	assert.False(t, (&ProviderIdentity{}).MatchesBinding("", ""))
+	assert.False(t, (&ProviderIdentity{Issuer: iss, SubjectClaim: sub}).MatchesBinding("", sub))
+	assert.False(t, (&ProviderIdentity{Issuer: iss, SubjectClaim: sub}).MatchesBinding(iss, ""))
 }
 
 // resourceIdentityClient is a non-placeholder client that implements both

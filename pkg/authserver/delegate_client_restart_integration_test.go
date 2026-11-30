@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
@@ -27,7 +25,6 @@ import (
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/test/integration/authserver/helpers"
 )
 
 const restartKeyPrefix = "test:restart:auth:"
@@ -73,8 +70,7 @@ func (w *warnRecorder) policyWarnsFor(clientID string) []map[string]any {
 	return out
 }
 
-// startRestartableDelegateAuthServer is separate from startConfiguredDelegateAuthServer
-// because it needs shared storage across restarts and an idempotent stop. It starts an embedded auth server whose
+// startRestartableDelegateAuthServer starts an embedded auth server whose
 // storage is the shared miniredis, with one delegate client holding the given
 // scopes. The returned stop func is idempotent and also registered with
 // t.Cleanup, so a test can stop the server mid-way to model a restart.
@@ -83,51 +79,23 @@ func startRestartableDelegateAuthServer(
 ) (serverURL string, embedded *authserverrunner.EmbeddedAuthServer, issuer string, stop func()) {
 	t.Helper()
 
-	upstream := helpers.NewMockUpstreamIDP(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	issuer = "http://" + listener.Addr().String()
-
 	secretFile := t.TempDir() + "/delegate-client-secret"
 	require.NoError(t, os.WriteFile(secretFile, []byte(delegateClientSecret), 0o600))
 
-	cfg := helpers.NewTestAuthServerConfig(t, upstream.URL(),
-		helpers.WithScopesSupported([]string{"scope-a", "scope-b", "scope-c"}))
-	cfg.Issuer = issuer
-	cfg.Upstreams[0].OAuth2Config.RedirectURI = issuer + "/oauth/callback"
-	cfg.AllowedAudiences = []string{delegateAudience}
-	cfg.InsecureAllowConfidentialOverLoopbackHTTP = true
-	cfg.Storage = &storage.RunConfig{
-		Type:        string(storage.TypeRedis),
-		RedisConfig: &storage.RedisRunConfig{Addr: mr.Addr(), KeyPrefix: restartKeyPrefix},
-	}
-	cfg.DelegateClients = []authserver.DelegateClientRunConfig{{
-		ClientID:         delegateClientID,
-		ClientSecretFile: secretFile,
-		Scopes:           delegateScopes,
-		Audiences:        []string{delegateAudience},
-	}}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	t.Cleanup(cancel)
-	embedded, err = authserverrunner.NewEmbeddedAuthServer(ctx, cfg)
-	if err != nil {
-		_ = listener.Close()
-		require.NoError(t, err)
-	}
-
-	server := httptest.NewUnstartedServer(embedded.Handler())
-	server.Listener = listener
-	server.Start()
-
-	var once sync.Once
-	stop = func() {
-		once.Do(func() {
-			server.Close()
-			assert.NoError(t, embedded.Close())
-		})
-	}
-	t.Cleanup(stop)
+	server, issuer, embedded, stop := startEmbeddedAuthServer(t, func(cfg *authserver.RunConfig, _ string) {
+		cfg.ScopesSupported = []string{"scope-a", "scope-b", "scope-c"}
+		cfg.AllowedAudiences = []string{delegateAudience}
+		cfg.Storage = &storage.RunConfig{
+			Type:        string(storage.TypeRedis),
+			RedisConfig: &storage.RedisRunConfig{Addr: mr.Addr(), KeyPrefix: restartKeyPrefix},
+		}
+		cfg.DelegateClients = []authserver.DelegateClientRunConfig{{
+			ClientID:         delegateClientID,
+			ClientSecretFile: secretFile,
+			Scopes:           delegateScopes,
+			Audiences:        []string{delegateAudience},
+		}}
+	}, nil)
 	return server.URL, embedded, issuer, stop
 }
 
@@ -171,8 +139,8 @@ func spiffeTrustForScope(t *testing.T, scope string) *authserver.SPIFFETrustConf
 			TrustDomain: "example.org",
 			Methods:     []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			BundleSource: authserver.SPIFFEBundleSourceRunConfig{
-				Type:        authserver.SPIFFEBundleSourceTypeWorkloadAPI,
-				WorkloadAPI: &authserver.SPIFFEWorkloadAPIBundleSourceRunConfig{},
+				Type: authserver.SPIFFEBundleSourceTypeFile,
+				File: &authserver.SPIFFEFileBundleSourceRunConfig{Path: "/etc/spiffe/bundle.json"},
 			},
 		}},
 		&authserver.InboundGrantsRunConfig{SPIFFEClientAuth: []authserver.SPIFFEClientAuthRunConfig{{
@@ -182,7 +150,8 @@ func spiffeTrustForScope(t *testing.T, scope string) *authserver.SPIFFETrustConf
 			Methods:          []authserver.SPIFFEAuthenticationMethod{authserver.SPIFFEAuthenticationMethodX509},
 			Scopes:           []string{scope},
 			Audiences:        []string{delegateAudience},
-			GrantTypes:       []string{authserver.SPIFFEGrantTypeTokenExchange},
+			Resources:        []string{delegateAudience},
+			GrantTypes:       []string{oauthproto.GrantTypeTokenExchange},
 		}}},
 		[]string{"scope-a", "scope-b", "scope-c"},
 		[]string{delegateAudience},
@@ -193,12 +162,11 @@ func spiffeTrustForScope(t *testing.T, scope string) *authserver.SPIFFETrustConf
 
 // TestConfiguredDelegateClientPolicyChangeAcrossRestarts restarts the auth
 // server against one shared Redis. A changed delegate policy must roll out on
-// restart, while a changed SPIFFE placeholder policy must still be refused.
+// restart, and so must a changed SPIFFE placeholder policy, each with one WARN.
 //
 // The final SPIFFE step enters at authserver.PreflightSPIFFEStaticClientCollisions,
 // the exported function NewEmbeddedAuthServerWithStorage runs before building
-// the server. A full server start cannot be used there: RunConfig.Validate
-// rejects any SPIFFE trust configuration in this build.
+// the server, so it needs no listener certificates or bundle files.
 //
 // The test captures the process-global slog default, so it cannot run in parallel.
 //
@@ -245,7 +213,7 @@ func TestConfiguredDelegateClientPolicyChangeAcrossRestarts(t *testing.T) {
 	stop()
 
 	// 5. A SPIFFE placeholder at the same Redis: the first claim succeeds, a
-	// changed association policy at the same client ID is refused.
+	// changed association policy at the same client ID replaces it with a WARN.
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	base := storage.NewRedisStorageWithClient(redisClient, restartKeyPrefix)
 	t.Cleanup(func() { _ = base.Close() })
@@ -255,8 +223,10 @@ func TestConfiguredDelegateClientPolicyChangeAcrossRestarts(t *testing.T) {
 	require.NoError(t, authserver.PreflightSPIFFEStaticClientCollisions(ctx, base, spiffeTrustForScope(t, "scope-a")),
 		"an unchanged SPIFFE association is idempotent")
 
-	err := authserver.PreflightSPIFFEStaticClientCollisions(ctx, base, spiffeTrustForScope(t, "scope-b"))
-	require.ErrorIs(t, err, storage.ErrAlreadyExists)
-	assert.Contains(t, err.Error(), "different configured client")
-	assert.Contains(t, err.Error(), "SPIFFE-reserved clients must match exactly")
+	require.NoError(t, authserver.PreflightSPIFFEStaticClientCollisions(ctx, base, spiffeTrustForScope(t, "scope-b")),
+		"a changed SPIFFE association replaces its placeholder")
+	spiffeWarns := logs.policyWarnsFor("spiffe-client")
+	require.Len(t, spiffeWarns, 1, "only the changed association logs the WARN")
+	assert.Equal(t, []string{"scope-a"}, spiffeWarns[0]["old_scopes"])
+	assert.Equal(t, []string{"scope-b"}, spiffeWarns[0]["new_scopes"])
 }

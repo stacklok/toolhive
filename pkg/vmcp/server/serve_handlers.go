@@ -16,6 +16,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/conversion"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 	sessiontypes "github.com/stacklok/toolhive/pkg/vmcp/session/types"
@@ -28,8 +29,9 @@ import (
 // handlers that route invocations through core.CallTool / core.ReadResource with
 // an explicit *auth.Identity. The session factory does NOT aggregate on this path,
 // so there is no second aggregation and no drift between the advertised set and
-// the call path. Identity binding is still enforced by the session layer via
-// enforceSessionBinding before each call reaches the core.
+// the call path. Identity binding is enforced on every session-bearing request by
+// sessionOwnershipMiddleware, and again by enforceSessionBinding before each call
+// reaches the core.
 //
 // The legacy server.New path (s.core == nil) is untouched: it sources capabilities
 // from the session factory's aggregation via Manager.GetAdaptedTools/Resources and
@@ -141,6 +143,7 @@ func (s *Server) coreSessionTools(
 
 		tool := mcp.Tool{
 			Name:           domainTool.Name,
+			Title:          domainTool.Title,
 			Description:    domainTool.Description,
 			RawInputSchema: schemaJSON,
 			Annotations:    conversion.ToMCPToolAnnotations(domainTool.Annotations),
@@ -156,6 +159,7 @@ func (s *Server) coreSessionTools(
 			}
 		}
 
+		s.annotateScopeTool(&tool)
 		sdkTools = append(sdkTools, server.ServerTool{
 			Tool:    tool,
 			Handler: s.coreToolHandler(sessionID, domainTool.Name, s.backendDisplayName(ctx, domainTool.BackendID)),
@@ -265,6 +269,9 @@ func (s *Server) coreSessionPrompts(
 // caller's explicit identity. Admission (authorization) is the core's responsibility.
 func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ctx, end := s.openRequests.begin(ctx, sessionID)
+		defer end()
+
 		// Label the audit event with the backend serving this tool. The audit
 		// middleware created the BackendInfo upstream and reads it after this handler
 		// returns (auditor.Middleware), so writing the pre-resolved name here — where
@@ -272,6 +279,11 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server
 		// backend-enrichment middleware and its per-request lookup (#5512 review).
 		if bi, ok := audit.BackendInfoFromContext(ctx); ok && bi != nil {
 			bi.BackendName = backendName
+		}
+		// The session's DELETE is already in progress: skip the binding check,
+		// which would load the session again and may find it gone.
+		if ctx.Err() != nil {
+			return legacyToolCallError(server.ClientSessionFromContext(ctx), context.Cause(ctx))
 		}
 
 		// Shape-check on the SDK decode first: a non-object payload is rejected before the
@@ -301,15 +313,21 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server
 			return mcp.NewToolResultError(fmt.Sprintf("Unauthorized: %v", err)), nil
 		}
 
-		result, err := s.core.CallTool(ctx, caller, toolName, args, conversion.FromMCPMeta(req.Params.Meta))
+		// A call-bound token's call stays open while this dispatch runs, even
+		// after the client closes the call's POST, so its cancellation is
+		// still admitted (see callBinding.dispatching).
+		result, err := func() (*vmcp.ToolCallResult, error) {
+			defer s.callBinding.dispatching(caller)()
+			return s.core.CallTool(ctx, caller, toolName, args, conversion.FromMCPMeta(req.Params.Meta))
+		}()
 		if err != nil {
-			return conversion.ErrorToToolResult(err), nil
+			return legacyToolCallError(server.ClientSessionFromContext(ctx), err)
 		}
 
 		return &mcp.CallToolResult{
 			Result:            mcp.Result{Meta: conversion.ToMCPMeta(result.Meta)},
 			Content:           conversion.ToMCPContents(result.Content),
-			StructuredContent: result.StructuredContent,
+			StructuredContent: conversion.ToMCPStructuredContent(result.StructuredContent),
 			IsError:           result.IsError,
 		}, nil
 	}
@@ -338,12 +356,20 @@ func gateParsedArgs(ctx context.Context, toolName string) map[string]any {
 // The result-returning shape forwards the backend's non-reserved _meta (trace ids,
 // custom fields) onto the wire result — reserved io.modelcontextprotocol/* keys are
 // stripped by conversion.ToMCPMeta, matching every other Legacy egress (#5986).
+// An unavailable delegated credential returns a bare -32603 with a fixed message,
+// as Modern resources/read does; other errors keep the SDK's default rendering.
 func (s *Server) coreResourceHandler(
 	sessionID, uri, backendName string,
 ) server.ResourceResultHandlerFunc {
 	return func(ctx context.Context, _ mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		ctx, end := s.openRequests.begin(ctx, sessionID)
+		defer end()
+
 		if bi, ok := audit.BackendInfoFromContext(ctx); ok && bi != nil {
 			bi.BackendName = backendName
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
 		}
 
 		caller, _ := auth.IdentityFromContext(ctx)
@@ -356,6 +382,9 @@ func (s *Server) coreResourceHandler(
 		if err != nil {
 			if errors.Is(err, vmcp.ErrAuthorizationFailed) {
 				return nil, errors.New(vmcp.DenyMessageResourceRead)
+			}
+			if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
+				return nil, delegatedCredentialUnavailableError()
 			}
 			return nil, err
 		}
@@ -384,12 +413,19 @@ func (s *Server) coreResourceTemplateHandler(
 // coreResourceHandler: audit label, binding check, then core.GetPrompt with explicit
 // identity. The request's string-typed prompt arguments are widened to map[string]any
 // for the domain call, and the domain result is converted to *mcp.GetPromptResult.
+// Errors are rendered as in coreResourceHandler.
 func (s *Server) corePromptHandler(
 	sessionID, promptName, backendName string,
 ) server.PromptHandlerFunc {
 	return func(ctx context.Context, req mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		ctx, end := s.openRequests.begin(ctx, sessionID)
+		defer end()
+
 		if bi, ok := audit.BackendInfoFromContext(ctx); ok && bi != nil {
 			bi.BackendName = backendName
+		}
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
 		}
 
 		caller, _ := auth.IdentityFromContext(ctx)
@@ -407,6 +443,9 @@ func (s *Server) corePromptHandler(
 		if err != nil {
 			if errors.Is(err, vmcp.ErrAuthorizationFailed) {
 				return nil, errors.New(vmcp.DenyMessagePromptGet)
+			}
+			if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
+				return nil, delegatedCredentialUnavailableError()
 			}
 			return nil, err
 		}
@@ -441,6 +480,11 @@ func (s *Server) coreCompletionHandler(
 	sessionID := ""
 	if sess := server.ClientSessionFromContext(ctx); sess != nil {
 		sessionID = sess.SessionID()
+	}
+	ctx, end := s.openRequests.begin(ctx, sessionID)
+	defer end()
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 
 	caller, _ := auth.IdentityFromContext(ctx)
@@ -492,6 +536,12 @@ func (s *Server) coreSubscribeHandler(ctx context.Context, capability, uri strin
 	if sess := server.ClientSessionFromContext(ctx); sess != nil {
 		sessionID = sess.SessionID()
 	}
+	// LookupResource may list the backends when the capability cache is cold.
+	ctx, end := s.openRequests.begin(ctx, sessionID)
+	defer end()
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 
 	caller, _ := auth.IdentityFromContext(ctx)
 	if err := s.enforceSessionBinding(ctx, sessionID, caller); err != nil {
@@ -541,11 +591,13 @@ func completionDenyMessage(refType string) string {
 }
 
 // enforceSessionBinding validates caller against the session's stored identity
-// binding. It is the SOLE identity-binding enforcement point on the Serve call
+// binding. It is the call-path layer of identity-binding enforcement on the Serve
 // path: requests reach the core directly, bypassing the BindSession decorator that
-// performs this check on MultiSession.CallTool on the legacy path. The SDK's
-// SessionIdManager.Validate only gates session existence/termination, not caller
-// identity, so without this check a different principal could reuse the session ID.
+// performs this check on MultiSession.CallTool on the legacy path. Handler rejects a
+// foreign caller earlier, on every session-bearing request (sessionOwnershipMiddleware);
+// this check remains for embedders that mount the MCP server without that middleware.
+// The SDK's SessionIdManager.Validate only gates session existence/termination, not
+// caller identity.
 //
 // It fails closed in two ways: a missing session record (already terminated/expired)
 // rejects the caller, and ValidateCaller rejects an empty/unparsable binding with

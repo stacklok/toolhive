@@ -29,7 +29,7 @@ func startProxy(t *testing.T, targetURL string, options ...Option) (proxy *Trans
 		"127.0.0.1", 0, targetURL,
 		nil, nil, nil,
 		false, false, "streamable-http",
-		nil, nil, "", false,
+		nil, nil, nil, "", false,
 		nil,
 		options...,
 	)
@@ -316,7 +316,7 @@ func TestRoundTripReturns404ForUnknownSession(t *testing.T) {
 		"localhost", 0, backend.URL,
 		nil, nil, nil,
 		false, false, "sse",
-		nil, nil, "", false,
+		nil, nil, nil, "", false,
 		nil,
 	))
 
@@ -396,7 +396,7 @@ func TestRoundTrip404EchoesRequestID(t *testing.T) {
 				"localhost", 0, backend.URL,
 				nil, nil, nil,
 				false, false, "sse",
-				nil, nil, "", false,
+				nil, nil, nil, "", false,
 				nil,
 			))
 
@@ -449,7 +449,7 @@ func TestRoundTripAllowsInitializeWithUnknownSession(t *testing.T) {
 		"localhost", 0, backend.URL,
 		nil, nil, nil,
 		false, false, "streamable-http",
-		nil, nil, "", false,
+		nil, nil, nil, "", false,
 		nil,
 	))
 
@@ -509,7 +509,7 @@ func TestRoundTripRejectsBatch(t *testing.T) {
 				"localhost", 0, backend.URL,
 				nil, nil, nil,
 				false, false, "sse",
-				nil, nil, "", false,
+				nil, nil, nil, "", false,
 				nil,
 			))
 
@@ -818,11 +818,6 @@ func TestRoundTripReinitializesAfterPriorReinit(t *testing.T) {
 func TestRoundTripReinitializesOnDialError(t *testing.T) {
 	t.Parallel()
 
-	// Create a server and immediately close it so its URL refuses connections.
-	dead := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-	deadURL := dead.URL
-	dead.Close()
-
 	freshSessionID := uuid.New().String()
 	var freshHit atomic.Int32
 	freshBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -839,7 +834,7 @@ func TestRoundTripReinitializesOnDialError(t *testing.T) {
 
 	clientSessionID := uuid.New().String()
 	sess := session.NewProxySession(clientSessionID)
-	sess.SetMetadata(sessionMetadataBackendURL, deadURL)
+	sess.SetMetadata(sessionMetadataBackendURL, unreachableURL)
 	sess.SetMetadata(sessionMetadataInitBody, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
 	sess.SetMetadata(session.MetadataKeyIdentityBinding, "unauthenticated") // Auth-disabled fixture.
 	require.NoError(t, proxy.sessionManager.AddSession(sess))
@@ -932,11 +927,6 @@ func TestRoundTripStripsSessionIDFromInitialize(t *testing.T) {
 func TestInitializeDoesNotConsultSuppliedSession(t *testing.T) {
 	t.Parallel()
 
-	// A server closed immediately after creation: its URL refuses connections.
-	dead := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-	deadURL := dead.URL
-	dead.Close()
-
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetHits.Add(1)
@@ -949,7 +939,7 @@ func TestInitializeDoesNotConsultSuppliedSession(t *testing.T) {
 
 	clientSessionID := uuid.New().String()
 	sess := session.NewProxySession(clientSessionID)
-	sess.SetMetadata(sessionMetadataBackendURL, deadURL)
+	sess.SetMetadata(sessionMetadataBackendURL, unreachableURL)
 	sess.SetMetadata(sessionMetadataInitBody, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
 	sess.SetMetadata(session.MetadataKeyIdentityBinding, "unauthenticated") // Auth-disabled fixture.
 	require.NoError(t, proxy.sessionManager.AddSession(sess))
@@ -977,6 +967,6 @@ func TestInitializeDoesNotConsultSuppliedSession(t *testing.T) {
 	require.True(t, ok, "supplied session must remain untouched")
 	backendURL, exists := updated.GetMetadataValue(sessionMetadataBackendURL)
 	require.True(t, exists, "backend_url should still be set")
-	assert.Equal(t, deadURL, backendURL,
+	assert.Equal(t, unreachableURL, backendURL,
 		"initialize must not mutate the owner session even when its pin is stale")
 }

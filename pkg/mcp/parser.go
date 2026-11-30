@@ -11,10 +11,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -43,7 +41,8 @@ type ParsedMCPRequest struct {
 	// such as progress tokens, trace IDs, or custom namespaced metadata
 	Meta map[string]interface{}
 	// MCPMethodHeader is the value of the Modern (stateless MCP) "Mcp-Method"
-	// request header, if present. Mandatory on every Modern POST per the draft spec.
+	// request header, if present. Mandatory on every Modern POST per the final
+	// 2026-07-28 MCP specification.
 	MCPMethodHeader string
 	// MCPNameHeader is the raw, as-received value of the Modern (stateless MCP)
 	// "Mcp-Name" request header, if present. Required for tools/call,
@@ -236,14 +235,20 @@ func ParsedRequestHolderFromContext(ctx context.Context) (*ParsedRequestHolder, 
 // authzDenialMarkerContextKey is the context key for AuthzDenialMarker.
 type authzDenialMarkerContextKey struct{}
 
-// AuthzDenialMarker is a mutable carrier that lets the authorization
-// middleware (pkg/authz), which runs INSIDE the audit middleware, flag a
-// request it refused before message-level authorization could run, such as a
-// client response or a POST reaching authz without parsing middleware. It follows the same
-// propagation pattern as ParsedRequestHolder: the audit wrapper injects an
-// empty marker via WithAuthzDenialMarker, the inner middleware fills it, and
-// the wrapper reads it back after the inner chain returns so the refusal is
-// audited as a denial rather than a generic 400 failure. The type lives in
+// AuthzDenialMarker is a mutable carrier that lets a check running INSIDE the
+// audit middleware flag a request it refused, so the audit middleware records
+// it as a denial. Two checks write it:
+//   - the authorization middleware (pkg/authz), for a request it refuses with
+//     400 before message-level authorization could run, such as a client
+//     response or a POST reaching authz without parsing middleware; without
+//     the marker that 400 would be audited as a generic failure;
+//   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
+//     after parsing with 401 or 403; it also sets Reason.
+//
+// It follows the same propagation pattern as ParsedRequestHolder: the audit
+// wrapper injects an empty marker via WithAuthzDenialMarker, the inner
+// middleware fills it, and the wrapper reads it back after the inner chain
+// returns (or, for a stream open, when the response starts). The type lives in
 // this package because pkg/authz already depends on pkg/audit transitively,
 // so the carrier cannot live in either of those two packages.
 //
@@ -251,6 +256,10 @@ type authzDenialMarkerContextKey struct{}
 // request goroutine, so no synchronization is needed.
 type AuthzDenialMarker struct {
 	Denied bool
+	// Reason optionally names why the request was refused, as a fixed string
+	// that carries no request data. The audit middleware records it as
+	// denial_reason.
+	Reason string
 }
 
 // WithAuthzDenialMarker returns a new context carrying the given marker.
@@ -263,22 +272,6 @@ func WithAuthzDenialMarker(ctx context.Context, marker *AuthzDenialMarker) conte
 func AuthzDenialMarkerFromContext(ctx context.Context) (*AuthzDenialMarker, bool) {
 	marker, ok := ctx.Value(authzDenialMarkerContextKey{}).(*AuthzDenialMarker)
 	return marker, ok && marker != nil
-}
-
-// RequestHasJSONContentType reports whether r declares an application/json
-// Content-Type. Media types are case-insensitive per RFC 9110 8.3.1, so the
-// header is parsed with mime.ParseMediaType and compared with EqualFold; the
-// case-sensitive prefix match this replaces also wrongly accepted longer
-// types such as "application/jsonx".
-//
-// Deprecated: Content-Type must not gate MCP admission. Use DecodeMessage or
-// ParsingMiddleware to validate every POST in an MCP chain instead.
-func RequestHasJSONContentType(r *http.Request) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(mediaType, "application/json")
 }
 
 // GetParsedMCPRequest retrieves the parsed MCP request from the request context.
@@ -676,43 +669,6 @@ func GetMCPMethod(ctx context.Context) string {
 func GetMCPResourceID(ctx context.Context) string {
 	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
 		return parsed.ResourceID
-	}
-	return ""
-}
-
-// GetMCPArguments is a convenience function to get the MCP arguments from the context.
-func GetMCPArguments(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.Arguments
-	}
-	return nil
-}
-
-// GetMCPMeta is a convenience function to get the MCP _meta field from the context.
-// Returns nil if no parsed request is available or if _meta field is not present.
-func GetMCPMeta(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.Meta
-	}
-	return nil
-}
-
-// GetMCPClientInfo is a convenience function to get the Modern (stateless MCP)
-// per-request clientInfo from the context.
-// Returns nil if no parsed request is available or clientInfo is not present.
-func GetMCPClientInfo(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.ClientInfo
-	}
-	return nil
-}
-
-// GetMCPProtocolVersion is a convenience function to get the Modern (stateless
-// MCP) per-request protocol version from the context.
-// Returns "" if no parsed request is available or protocolVersion is not present.
-func GetMCPProtocolVersion(ctx context.Context) string {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.ProtocolVersion
 	}
 	return ""
 }

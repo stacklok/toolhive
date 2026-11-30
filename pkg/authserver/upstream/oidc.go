@@ -4,6 +4,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -128,8 +129,10 @@ type OIDCProviderImpl struct {
 	*BaseOAuth2Provider                                   // Embed for shared OAuth 2.0 logic
 	oidcConfig          *OIDCConfig                       // Store original OIDC config (Issuer + common OAuth fields)
 	endpoints           *oauthproto.OIDCDiscoveryDocument // Discovered endpoints for security validation
-	forceConsentScreen  bool                              // Force consent screen on auth requests
-	verifier            *oidc.IDTokenVerifier             // ID token verifier from go-oidc
+	// idp builds the ID token verifier for a replacement client_id; the
+	// verifier itself lives in the embedded client state, paired with the
+	// client whose aud it checks.
+	idp *oidc.Provider
 }
 
 // Compile-time check that the embedded *BaseOAuth2Provider keeps promoting
@@ -157,22 +160,6 @@ func WithHTTPClient(client *http.Client) OIDCProviderOption {
 // prevent replay attacks. See OIDC Core Section 3.1.2.1.
 func WithNonce(nonce string) AuthorizationOption {
 	return WithAdditionalParams(map[string]string{"nonce": nonce})
-}
-
-// WithForceConsentScreen configures the provider to always request the consent screen
-// from the identity provider. When enabled, the "prompt=consent" parameter is added
-// to authorization requests, forcing the user to re-consent even if they have
-// previously authorized the application.
-//
-// This is useful for:
-//   - Testing OAuth flows to verify consent screen behavior
-//   - Obtaining a new refresh token when the original has been lost or revoked
-//   - Ensuring the user explicitly confirms permissions after scope changes
-//   - Applications that require explicit user consent on every authentication
-func WithForceConsentScreen(force bool) OIDCProviderOption {
-	return func(p *OIDCProviderImpl) {
-		p.forceConsentScreen = force
-	}
 }
 
 // NewOIDCProvider creates a new OIDC provider.
@@ -290,7 +277,7 @@ func NewOIDCProvider(
 	// to ensure client credentials are sent in the request body (not Basic auth header)
 	// for consistent behavior across different IDP implementations.
 	providerEndpoint := oidcProvider.Endpoint()
-	p.oauth2Config = &oauth2.Config{
+	clientCfg := &oauth2.Config{
 		ClientID:     config.ClientID,
 		ClientSecret: config.ClientSecret,
 		RedirectURL:  config.RedirectURI,
@@ -303,17 +290,34 @@ func NewOIDCProvider(
 	}
 
 	// Use go-oidc's built-in verifier for ID token validation
-	p.verifier = oidcProvider.Verifier(&oidc.Config{
-		ClientID: config.ClientID,
+	p.idp = oidcProvider
+	p.client.Store(&clientState{
+		oauth2:   clientCfg,
+		verifier: oidcProvider.Verifier(&oidc.Config{ClientID: config.ClientID}),
 	})
 
 	slog.Debug("oidc provider created successfully",
 		"issuer", p.endpoints.Issuer,
 		"pkce_supported", p.supportsPKCE(),
-		"id_token_validation_enabled", p.verifier != nil,
+		"id_token_validation_enabled", p.client.Load().verifier != nil,
 	)
 
 	return p, nil
+}
+
+// UpdateClientCredentials replaces the client and the ID token verifier,
+// whose audience check is bound to the client_id, as one state, so a request
+// that loaded the previous client checks its ID token with the previous
+// verifier. Credentials stay in the request body whatever the negotiated
+// method, as in NewOIDCProvider, and the endpoints stay the discovered ones.
+func (p *OIDCProviderImpl) UpdateClientCredentials(creds ClientCredentials) error {
+	var newVerifier func(string) *oidc.IDTokenVerifier
+	if p.idp != nil {
+		newVerifier = func(clientID string) *oidc.IDTokenVerifier {
+			return p.idp.Verifier(&oidc.Config{ClientID: clientID})
+		}
+	}
+	return p.swapClient(creds, oauth2.AuthStyleInParams, false, newVerifier)
 }
 
 // Type returns the provider type.
@@ -341,7 +345,8 @@ func (p *OIDCProviderImpl) ExchangeCodeForIdentity(
 	if p.config.IdentityFromToken != nil {
 		slog.Debug("OIDC provider ignoring IdentityFromToken; identity is resolved from the validated ID token")
 	}
-	exchanged, err := p.exchangeCodeForTokens(ctx, code, codeVerifier)
+	client := p.client.Load()
+	exchanged, err := p.exchangeCodeForTokensWith(ctx, client, code, codeVerifier)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +357,7 @@ func (p *OIDCProviderImpl) ExchangeCodeForIdentity(
 	}
 
 	// Validate ID token with nonce in a single pass — no double-validation.
-	validatedToken, err := p.validateIDToken(ctx, exchanged.tokens.IDToken, nonce)
+	validatedToken, err := p.validateIDToken(ctx, client, exchanged.tokens.IDToken, nonce)
 	if err != nil {
 		slog.Debug("id token validation failed", "error", err)
 		return nil, fmt.Errorf("%w: %w", ErrIdentityResolutionFailed, err)
@@ -404,12 +409,13 @@ func (p *OIDCProviderImpl) ExchangeCodeForIdentity(
 	}, nil
 }
 
+// DefaultSubjectClaim is the ID-token claim an OIDC upstream keys users on when
+// no subject claim is configured.
+const DefaultSubjectClaim = "sub"
+
 // subjectClaimName returns the ID-token claim this upstream keys users on.
 func (p *OIDCProviderImpl) subjectClaimName() string {
-	if p.oidcConfig.SubjectClaim == "" {
-		return "sub"
-	}
-	return p.oidcConfig.SubjectClaim
+	return cmp.Or(p.oidcConfig.SubjectClaim, DefaultSubjectClaim)
 }
 
 // resolveSubject returns the upstream subject for the validated ID token.
@@ -419,7 +425,7 @@ func (p *OIDCProviderImpl) subjectClaimName() string {
 // "sub" — a silent fallback would key the user under the wrong identifier.
 func (p *OIDCProviderImpl) resolveSubject(token *oidc.IDToken) (string, error) {
 	claim := p.subjectClaimName()
-	if claim == "sub" {
+	if claim == DefaultSubjectClaim {
 		return token.Subject, nil
 	}
 
@@ -449,10 +455,12 @@ func (p *OIDCProviderImpl) resolveSubject(token *oidc.IDToken) (string, error) {
 // (nil, nil) is returned so the caller can keep the new access/refresh tokens
 // (the storage layer already carries forward the previous ID token when the
 // new one is empty). Permanent verification failures still fail closed.
-func (p *OIDCProviderImpl) validateRefreshedIDToken(ctx context.Context, tokens *Tokens) (*oidc.IDToken, error) {
+func (p *OIDCProviderImpl) validateRefreshedIDToken(
+	ctx context.Context, client *clientState, tokens *Tokens,
+) (*oidc.IDToken, error) {
 	var lastErr error
 	for attempt := 1; attempt <= idTokenValidationAttempts; attempt++ {
-		token, err := p.validateIDToken(ctx, tokens.IDToken, "")
+		token, err := p.validateIDToken(ctx, client, tokens.IDToken, "")
 		if err == nil {
 			return token, nil
 		}
@@ -501,13 +509,17 @@ func isTransientIDTokenValidationError(err error) bool {
 	return strings.Contains(msg, "fetching keys") || strings.Contains(msg, "get keys failed")
 }
 
-// validateIDToken validates an ID token and returns the parsed token.
-func (p *OIDCProviderImpl) validateIDToken(ctx context.Context, idToken, nonce string) (*oidc.IDToken, error) {
-	if p.verifier == nil {
+// validateIDToken validates an ID token with the verifier of the client that
+// obtained it and returns the parsed token.
+func (*OIDCProviderImpl) validateIDToken(
+	ctx context.Context, client *clientState, idToken, nonce string,
+) (*oidc.IDToken, error) {
+	verifier := client.verifier
+	if verifier == nil {
 		return nil, errors.New("ID token verifier not initialized")
 	}
 
-	token, err := p.verifier.Verify(ctx, idToken)
+	token, err := verifier.Verify(ctx, idToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify ID token: %w", err)
 	}
@@ -536,8 +548,8 @@ func (p *OIDCProviderImpl) supportsPKCE() bool {
 }
 
 // AuthorizationURL builds the URL to redirect the user to the upstream IDP.
-// This overrides the base implementation to add OIDC-specific parameters (nonce, prompt)
-// and use discovered endpoints.
+// This overrides the base implementation to require discovered endpoints and
+// log OIDC-specific parameters (nonce).
 func (p *OIDCProviderImpl) AuthorizationURL(state, codeChallenge string, opts ...AuthorizationOption) (string, error) {
 	if p.endpoints == nil {
 		return "", errors.New("OIDC endpoints not discovered")
@@ -568,23 +580,8 @@ func (p *OIDCProviderImpl) AuthorizationURL(state, codeChallenge string, opts ..
 		slog.Debug("sending PKCE to provider that does not advertise S256 support (per RFC 7636 Section 5)")
 	}
 
-	// Merge caller's opts with OIDC-specific params
-	allOpts := append(opts, WithAdditionalParams(p.buildOIDCParams())) //nolint:gocritic // intentionally appending single element
-
 	// Use the base implementation which uses oauth2Config (scopes already configured)
-	return p.buildAuthorizationURL(state, codeChallenge, allOpts...)
-}
-
-// buildOIDCParams builds the OIDC-specific authorization parameters.
-func (p *OIDCProviderImpl) buildOIDCParams() map[string]string {
-	params := make(map[string]string)
-
-	// Add prompt=consent if configured to force the consent screen
-	if p.forceConsentScreen {
-		params["prompt"] = "consent"
-	}
-
-	return params
+	return p.buildAuthorizationURL(state, codeChallenge, opts...)
 }
 
 // RefreshTokens refreshes the upstream IDP tokens.
@@ -603,8 +600,10 @@ func (p *OIDCProviderImpl) RefreshTokens(ctx context.Context, refreshToken, expe
 		"token_endpoint", p.endpoints.TokenEndpoint,
 	)
 
-	// Use base provider's implementation for token refresh
-	tokens, err := p.BaseOAuth2Provider.RefreshTokens(ctx, refreshToken, expectedSubject)
+	// Use base provider's implementation for token refresh, with the client
+	// whose verifier checks the refreshed ID token.
+	client := p.client.Load()
+	tokens, err := p.refreshTokensWith(ctx, client, refreshToken)
 	if err != nil {
 		return nil, err
 	}
@@ -616,8 +615,8 @@ func (p *OIDCProviderImpl) RefreshTokens(ctx context.Context, refreshToken, expe
 	// refreshed ID tokens SHOULD NOT contain a nonce claim, and no new
 	// authorization request exists to provide an expected nonce value.
 	// Full nonce validation occurs in ExchangeCodeForIdentity during the initial auth flow.
-	if tokens.IDToken != "" && p.verifier != nil {
-		token, err := p.validateRefreshedIDToken(ctx, tokens)
+	if tokens.IDToken != "" && client.verifier != nil {
+		token, err := p.validateRefreshedIDToken(ctx, client, tokens)
 		if err != nil {
 			return nil, err
 		}

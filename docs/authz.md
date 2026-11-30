@@ -943,6 +943,12 @@ Cedar in two forms: `claim_<name>` as a space-delimited string and
 }
 ```
 
+Only list claims whose elements never contain spaces, such as OAuth scopes.
+Do not list group or role claims: a string value is split on spaces, so a
+`groups` claim of `"Domain Admins"` becomes the elements `Domain` and `Admins`,
+and `principal.claimset_groups.contains("Admins")` would permit a caller who is
+not in `Admins`.
+
 Prefer `claimset_<name>` with `.contains`, `.containsAll`, or `.containsAny`
 for exact-element membership. A `like` pattern on the joined `claim_<name>`
 string can substring-match (`"*Mail.Read*"` also matches `Mail.ReadWrite`).
@@ -954,15 +960,24 @@ spec list replaces the ConfigMap's `multi_valued_claims`; an empty or unset
 spec list leaves the ConfigMap value in place.
 
 Earlier releases silently ignored `multi_valued_claims` for VirtualMCPServer.
-Deployments that already list it see two changes on upgrade:
+Deployments that already list it (for example through an `MCPAuthzConfig` or
+ConfigMap shared with an MCPServer) see these changes on upgrade:
 
 - Policies on `claimset_<name>`, which previously always denied, start
   permitting as written.
 - For IdPs that emit a listed claim as a JSON array (for example Okta `scp`),
   `claim_<name>` changes from a Cedar Set to a space-joined string. Claims
   already emitted as space-delimited strings (Entra `scp`, Keycloak `scope`)
-  are unchanged. Audit any `like`/substring policies on a listed array claim
-  before upgrading.
+  are unchanged. Two kinds of policy on a listed array claim are affected:
+  - Set operations such as `principal.claim_scp.contains("x")`,
+    `.containsAll`, `.containsAny`, or `.isEmpty()` now hit a Cedar type error
+    and deny. Move them to `claimset_<name>` before upgrading.
+  - `like`/substring patterns now match against the joined string and can
+    grant more than intended. Audit them before upgrading.
+- The vmcp config loader rejects unknown keys. If the operator is upgraded
+  while a VirtualMCPServer pins an older vmcp image and the list is set, the
+  older vmcp fails to start on the new `multiValuedClaims` key. Upgrade the
+  vmcp image together with the operator.
 
 #### Knowing where a claim came from
 

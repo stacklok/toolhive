@@ -891,15 +891,21 @@ agree on the entity type. The configuration fields live on
 * `groupEntityType`: Cedar entity type used for principal parent UIDs.
   Must match the entity type used in `entitiesJson` (e.g. `ClaimGroup`
   rather than the default `THVGroup`).
-* `multiValuedClaims`: JWT claim names (e.g. `scope`) exposed to Cedar
-  as `claimset_<name>` (a Cedar Set) in addition to `claim_<name>`.
-  Policies using `principal.claimset_<name>` deny unless the claim is
-  listed here or in the authz payload.
 
 For configMap-sourced authz, the same fields can be set in the
 ConfigMap payload (`cedar.group_claim_name`, `cedar.role_claim_name`,
-`cedar.group_entity_type`, `cedar.multi_valued_claims`); spec-level
-values on `authzConfig` override the ConfigMap when set.
+`cedar.group_entity_type`); spec-level values on `authzConfig` override
+the ConfigMap when set.
+
+**Scope policies that deny every request**: policies that test
+`principal.claimset_<name>` (for example
+`principal.claimset_scope.contains("weather:read")`) deny unless the
+claim is listed in `spec.incomingAuth.authzConfig.multiValuedClaims` or
+in the authz payload's `cedar.multi_valued_claims`. Only list claims
+whose elements never contain spaces, such as OAuth scopes. Do not list
+group or role claims: a string value is split on spaces, so
+`"Domain Admins"` becomes `Domain` and `Admins`. See
+[Multi-valued claims](../authz.md#multi-valued-claims).
 
 ### Backend Discovery Issues
 

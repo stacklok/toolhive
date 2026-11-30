@@ -376,7 +376,9 @@ type AuthzConfig struct {
 	// MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
 	// whose value is exposed to Cedar in two normalized forms: "claim_<name>"
 	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
-	// claim's elements. See cedar.ConfigOptions.MultiValuedClaims.
+	// claim's elements. Only list claims whose elements never contain spaces,
+	// such as OAuth scopes; do not list group or role claims, because a string
+	// value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
 	// +optional
 	// +listType=atomic
 	MultiValuedClaims []string `json:"multiValuedClaims,omitempty" yaml:"multiValuedClaims,omitempty"`

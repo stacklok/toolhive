@@ -18,7 +18,8 @@ import (
 
 // unreachableURL refuses connections. A closed test server's URL would not: a
 // parallel test's server can be given the freed port before the dial. Port 1
-// is privileged and below the ephemeral range, so nothing gets it.
+// is below the ephemeral range that test servers listening on :0 are assigned,
+// so no parallel test can be given it.
 const unreachableURL = "http://127.0.0.1:1"
 
 func TestStatelessMCPPinger_Ping(t *testing.T) {

@@ -3531,17 +3531,17 @@ back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
 unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
 
 If the read says the user must authorize the provider while vMCP lists a
-backend's tools, the backend stays in the view with no capabilities, and the
-view is cached like any other. An embedder that enables sign-in tools lists a
-sign-in tool for it and does not cache such a view; see
+backend's tools, the backend stays in the view with no capabilities. An embedder
+can list a sign-in tool for it; see
 [Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
 Any other failure while listing tools omits the backend from
 discovery. On a Modern backend, a failure on an optional list (resources,
 resource templates, prompts) after `tools/list` succeeded leaves the tools
 available, and only that list is empty. A direct call to a tool that is not in
-the view cannot reach the backend, so unless sign-in tools are enabled it does
-not get the provider-named `isError` result that an already-advertised tool can
-return after a refresh failure. See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
+the view cannot reach the backend, so it does not get the provider-named
+`isError` result that an already-advertised tool can return after a refresh
+failure. A sign-in tool, when enabled, is in the view. See
+[delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for the wire responses and when newly connected providers become visible.
 
 ## Implementation

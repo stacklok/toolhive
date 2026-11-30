@@ -6,7 +6,9 @@ package aggregator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -423,36 +425,39 @@ func TestSignInTools_FailedDiscoveryBackendIsNamedNotPending(t *testing.T) {
 	assert.Equal(t, []string{"gitlab_search"}, toolNames(got))
 }
 
-func TestSignInTools_SharedNameHasOneOwner(t *testing.T) {
+func TestSignInTools_SharedNameHasNoOwner(t *testing.T) {
 	t.Parallel()
 
-	shared := WithSignInTools(func(string) string { return "connect" })
+	shared := WithSignInTools(func(id string) string {
+		if id == "d" {
+			return "d_connect"
+		}
+		return "connect"
+	})
 	tests := []struct {
 		name      string
 		be        signInBackends
-		wantOwner string
+		wantNames map[string]string
 		wantTools []string
 	}{
 		{
-			name: "pending backend owns it over an earlier connected one",
+			name: "pending and connected backend share a name",
 			be: signInBackends{
 				tools:   map[string][]string{"a": {"search"}},
 				pending: map[string]string{"b": "idp"},
 			},
-			wantOwner: "b",
-			wantTools: []string{"a_search", "connect"},
+			wantTools: []string{"a_search"},
 		},
 		{
-			name:      "first sorted of several pending owns it",
+			name:      "several pending backends share a name",
 			be:        signInBackends{pending: map[string]string{"c": "idp", "b": "idp"}},
-			wantOwner: "b",
-			wantTools: []string{"connect"},
+			wantTools: []string{},
 		},
 		{
-			name:      "first sorted owns it when none is pending",
-			be:        signInBackends{tools: map[string][]string{"c": {"x"}, "b": {"y"}}},
-			wantOwner: "b",
-			wantTools: []string{"b_y", "c_x"},
+			name:      "a backend with its own name keeps its sign-in tool",
+			be:        signInBackends{pending: map[string]string{"c": "idp", "b": "idp", "d": "idp"}},
+			wantNames: map[string]string{"d": "d_connect"},
+			wantTools: []string{"d_connect"},
 		},
 	}
 	for _, tt := range tests {
@@ -460,15 +465,83 @@ func TestSignInTools_SharedNameHasOneOwner(t *testing.T) {
 			t.Parallel()
 			got := aggregateSignIn(t, prefixCfg(""), tt.be, shared)
 
-			assert.Equal(t, map[string]string{tt.wantOwner: "connect"}, got.SignInNames)
-			assert.Equal(t, tt.wantTools, toolNames(got))
-			for _, tool := range got.Tools {
-				if tool.Name == "connect" {
-					assert.Equal(t, tt.wantOwner, tool.BackendID)
-				}
+			wantNames := tt.wantNames
+			if wantNames == nil {
+				wantNames = map[string]string{}
 			}
+			assert.Equal(t, wantNames, got.SignInNames)
+			assert.ElementsMatch(t, tt.wantTools, toolNames(got))
 		})
 	}
+}
+
+func TestSignInTools_SharedNameStaysReserved(t *testing.T) {
+	t.Parallel()
+
+	be := signInBackends{
+		tools:   map[string][]string{"a": {"search"}, "b": {"x"}},
+		pending: map[string]string{"c": "idp"},
+	}
+	// "a" and "b" share the name "a_search", which is also a real tool name of a.
+	got := aggregateSignIn(t, prefixCfg(""), be,
+		WithSignInTools(func(id string) string {
+			if id == "c" {
+				return "c_sign_in"
+			}
+			return "a_search"
+		}))
+
+	assert.Equal(t, map[string]string{"c": "c_sign_in"}, got.SignInNames)
+	assert.ElementsMatch(t, []string{"b_x", "c_sign_in"}, toolNames(got))
+}
+
+func TestSignInTools_InvalidNameIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	for _, invalid := range []string{"", "has space", strings.Repeat("x", 129)} {
+		t.Run(fmt.Sprintf("%.12q", invalid), func(t *testing.T) {
+			t.Parallel()
+			be := signInBackends{
+				tools:   map[string][]string{"a": {"search"}},
+				pending: map[string]string{"b": "idp"},
+			}
+			got := aggregateSignIn(t, prefixCfg(""), be, WithSignInTools(func(id string) string {
+				if id == "b" {
+					return invalid
+				}
+				return id + "_sign_in"
+			}))
+
+			assert.Equal(t, map[string]string{"a": "a_sign_in"}, got.SignInNames)
+			assert.Equal(t, []string{"a_search"}, toolNames(got))
+		})
+	}
+}
+
+// nilToolsResolver resolves every tool conflict to a nil map.
+type nilToolsResolver struct{}
+
+func (nilToolsResolver) ResolveToolConflicts(context.Context, map[string][]vmcp.Tool) (map[string]*ResolvedTool, error) {
+	return nil, nil
+}
+
+func TestSignInTools_ResolverReturningNilMap(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	client := mocks.NewMockBackendClient(ctrl)
+	client.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(
+		nil, authtypes.NewDelegatedAuthRequiredError("idp", nil)).AnyTimes()
+
+	agg := NewDefaultAggregator(client, nilToolsResolver{}, prefixCfg(""), nil, WithSignInTools(nil))
+	var got *AggregatedCapabilities
+	require.NotPanics(t, func() {
+		var err error
+		got, err = agg.AggregateCapabilities(context.Background(), []vmcp.Backend{newTestBackend("github")})
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, []string{"github_sign_in"}, toolNames(got))
 }
 
 func TestWithSignInTools_NilNameBindsToEachAggregator(t *testing.T) {

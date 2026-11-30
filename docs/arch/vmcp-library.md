@@ -197,7 +197,13 @@ The option is off unless you pass it, and there is no config field or CRD
 setting for it. The default name is the backend's prefix format applied to
 `sign_in` (for example `github_sign_in`) under the `prefix` strategy, and
 `<backend ID>_sign_in` under `priority` and `manual`. If you prefix backend
-tools yourself, pass a function so the sign-in names follow your prefix:
+tools yourself, pass a function so the sign-in names follow your prefix. The
+same applies if you build your own prefix conflict resolver or name tools
+differently from the aggregation config: the default naming reads the prefix
+format of the aggregation config, so it would not match your tool names. If two
+or more backends map to the same sign-in name, none of them gets a sign-in tool
+for it, but the name stays reserved. A name that is not 1 to 128 characters of
+letters, digits, underscore, dot and hyphen is skipped.
 
 ```go
 aggregator.WithSignInTools(func(backendID string) string {
@@ -205,21 +211,15 @@ aggregator.WithSignInTools(func(backendID string) string {
 })
 ```
 
-Each sign-in name is reserved, so a real tool or composite tool with the same
-name is not listed or run. A call to a sign-in tool returns the backend's
-delegated authorization error from `VMCP.CallTool` and never reaches a
+A call to a sign-in tool returns the backend's delegated authorization error
+from `VMCP.CallTool` while the backend is pending, and never reaches a
 `BackendClient`. To answer it with your own link, decorate `VMCP.CallTool` as
 described in [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
-If you call `QueryAllCapabilities`, `ResolveConflicts` and `MergeCapabilities`
-yourself instead of `AggregateCapabilities`, only backends that answered have
-their names reserved. Even with `AggregateCapabilities`, only backends in the
-current view are reserved, so one the health monitor filters out is not. List items of a sign-in tool carry
-`_meta["com.stacklok.toolhive/sign_in"]`; read it from list items only, never from
-a call result. For the tool's fields, call answers, and behaviour after a
-connect, see
+For the name reservation, caching, the marker on list items, and what happens
+after a connect, see
 [Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
 
-`NewDefaultAggregator` now takes a trailing `opts ...Option` parameter. Calls
+`NewDefaultAggregator` takes a trailing `opts ...Option` parameter. Calls
 that pass the four existing arguments compile unchanged. Code that assigns the
 function to a variable or field of a non-variadic function type no longer
 compiles; wrap it in a closure.

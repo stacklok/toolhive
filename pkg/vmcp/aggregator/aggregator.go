@@ -144,8 +144,11 @@ type ResolvedCapabilities struct {
 
 	// Pending maps a backend ID to the authorization it needs, for each queried
 	// backend that answered with no capabilities because the caller has not
-	// connected the upstream provider. It is nil when no backend is pending and
-	// is carried onto AggregatedCapabilities by MergeCapabilities.
+	// connected the upstream provider. It is for consumers that need to know
+	// which backends are waiting for the user to connect a provider. It is
+	// filled before admission, so a consumer must filter it by admission before
+	// exposing it to a caller. It is nil when no backend is pending and is
+	// carried onto AggregatedCapabilities by MergeCapabilities.
 	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
@@ -178,8 +181,8 @@ type ResolvedTool struct {
 	// ConflictResolutionApplied indicates which strategy was used.
 	ConflictResolutionApplied vmcp.ConflictResolutionStrategy
 
-	// SignIn is carried to vmcp.Tool.SignIn. Only vMCP's own sign-in tool
-	// construction sets it, never backend data.
+	// SignIn is carried to vmcp.Tool.SignIn. Set only by vMCP itself, never
+	// from backend data.
 	SignIn *vmcp.SignInMarker
 }
 
@@ -240,10 +243,13 @@ type AggregatedCapabilities struct {
 	// Pending maps a backend ID to the authorization it needs. A backend
 	// listed here answered with no capabilities because the caller has not
 	// connected the upstream provider, so it contributes nothing to this view.
-	// A pending backend is never in UnavailableLists. When sign-in tools
-	// are on (SignInNames non-nil), a view with a non-empty Pending describes
-	// one caller at one moment and must not be cached.
-	// It is nil when no backend is pending.
+	// It is for consumers that need to know which backends are waiting for the
+	// user to connect a provider. It is filled before admission, so a consumer
+	// must filter it by admission before exposing it to a caller. A pending
+	// backend is never in UnavailableLists. When sign-in tools are on
+	// (SignInNames non-nil), a view with a non-empty Pending describes one
+	// caller at one moment and must not be cached. It is nil when no backend
+	// is pending.
 	Pending map[string]*authtypes.DelegatedAuthRequiredError
 
 	// SignInNames maps the ID of every backend in the view, pending or not, to

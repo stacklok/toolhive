@@ -434,18 +434,10 @@ func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (Disco
 // same health/advertising AND visibility view: a name that is unknown, unadvertised,
 // or not visible to identity returns vmcp.ErrNotFound. A visible tool can still be
 // refused when called, because CallTool runs its own tool:call check.
-//
-// A name it does not resolve but CallTool answers without calling a backend
-// returns an *UnadvertisedCallError, decided by the same unadvertisedCall on
-// the same aggregation as the lookup.
 func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name string) (*vmcp.Tool, error) {
 	ctx = withExplicitIdentity(ctx, identity)
 
-	agg, err := c.aggregatedView(ctx)
-	if err != nil {
-		return nil, err
-	}
-	tools, err := c.admission.FilterTools(ctx, identity, c.advertisedTools(agg))
+	tools, err := c.ListTools(ctx, identity)
 	if err != nil {
 		return nil, err
 	}
@@ -454,13 +446,6 @@ func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name
 			tool := tools[i]
 			return &tool, nil
 		}
-	}
-	backendID, _, err := c.unadvertisedCall(ctx, identity, agg, name)
-	switch {
-	case err != nil:
-		return nil, err
-	case backendID != "":
-		return nil, &UnadvertisedCallError{Name: name, BackendID: backendID}
 	}
 	return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
 }

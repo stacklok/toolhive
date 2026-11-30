@@ -32,9 +32,8 @@ import (
 // With sign-in tools enabled (aggregator.WithSignInTools), a backend whose
 // upstream provider identity has not connected is answered without calling it:
 // its sign-in tool returns the backend's *authtypes.DelegatedAuthRequiredError,
-// and some unadvertised names are answered too (see unadvertisedCall): the
-// sign-in name of a backend that is no longer pending gets a text result, and
-// a call-bound token naming a pending backend gets its delegated error.
+// and the sign-in name of a backend that is no longer pending, called without
+// a call-bound token, gets a text result (see unadvertisedCall).
 //
 // "Unadvertised" here means the AGGREGATION view that ListTools filters — NOT
 // the routing table, which intentionally holds more (see the advertised-view
@@ -102,7 +101,7 @@ func (c *coreVMCP) CallTool(
 	// advertised name. That alias exists for workflow step definitions and keeps
 	// working there, inside the composer.
 	if tool == nil {
-		return c.answerUnadvertised(ctx, identity, agg, name)
+		return c.answerUnadvertised(ctx, identity, agg, name, argsCopy)
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
@@ -125,6 +124,9 @@ func (c *coreVMCP) CallTool(
 	// the call binding is checked against the tool's own backend, then answered.
 	if tool.SignIn != nil {
 		if err := checkCallBinding(ctx, identity, name, &vmcp.BackendTarget{WorkloadID: tool.BackendID}); err != nil {
+			return nil, err
+		}
+		if err := requireNoSignInArgs(name, argsCopy); err != nil {
 			return nil, err
 		}
 		return answerSignIn(agg, tool.BackendID)

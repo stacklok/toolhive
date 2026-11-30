@@ -138,7 +138,9 @@ When that backend is the only one, `initialize` (Legacy) and `server/discover`
 (Modern) succeed, the tool list is empty, and Modern `server/discover` does not
 advertise `tools`. A call-bound per-server list call for it gets 403
 `server_not_found`, because a pending backend offers the caller nothing; it used
-to get 503 when no backend answered.
+to get 503 when no backend answered. These hold without sign-in tools. With
+sign-in tools, the list holds the sign-in tool and the per-server list call
+returns it.
 
 Any other credential failure while listing, such as an unavailable credential
 or a refresh that failed for a temporary reason, still leaves the backend out
@@ -149,7 +151,7 @@ succeeded, that list is empty and vMCP logs a warning that names the credential
 failure. A Modern backend with no tools capability whose optional lists fail the
 delegated credential read is reported with unavailable lists, not as pending.
 
-The view is cached for 30 seconds like any other. On Modern, the next request
+Without sign-in tools, the view is cached for 30 seconds like any other. On Modern, the next request
 after that window shows the newly connected backend. On Legacy, a session whose
 tool store is empty (for example, every backend was pending) picks up the tools
 on its next `tools/list` or `tools/call` after the window, with no
@@ -160,12 +162,14 @@ from an eligible backend can also update a live session, but connecting a
 provider does not trigger one.
 
 An embedder can turn on sign-in tools (`aggregator.WithSignInTools`). Then the
-backend lists a sign-in tool, and a call to it, or a call-bound call to one of
-the backend's tools, gets the delegated authorization error that names the
-provider instead of an unknown-tool error. A view with a pending backend is not
-cached, so the next request sees a new connection. On Legacy, a call to the
-sign-in name after the user connected answers "No sign-in is pending" and
-resyncs that session's tools, so the next list shows the real tools. See
+backend lists a sign-in tool, and a call to it gets the delegated authorization
+error that names the provider. A call to one of the backend's other tools is
+still an unknown tool, and for a call-bound token it is a 403 `tool_not_found`
+(`error.data.reason`), after which the client should list tools again. A view
+with a pending backend is not cached, so the next request sees a new connection.
+On Legacy, a call to the sign-in name after the user connected answers "No
+sign-in is pending" for a caller without a call-bound token, and resyncs that
+session's tools, so the next list shows the real tools. See
 [Sign-in tools for pending backends](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
 
 In code mode, a script's tool call (`execute_tool_script`) does not go through

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +24,7 @@ import (
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
+	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/health"
 	"github.com/stacklok/toolhive/pkg/vmcp/server"
 )
@@ -32,10 +32,12 @@ import (
 const (
 	providerB      = "provider-b"
 	providerBToken = "user-upstream-b"
+	// The sign-in tool is named <backend ID>_sign_in by the priority resolver,
+	// and the backend's ID is its provider's name.
 	signInToolName = credentialProvider + "_sign_in"
 )
 
-// credentialFixtureOpts selects the arrangement of a delegatedFixture. Provider
+// credentialFixtureOpts selects the arrangement of a credentialFixture. Provider
 // A is the backend whose user has not connected it unless connectedA is set.
 type credentialFixtureOpts struct {
 	// signIn lists a sign-in tool for each pending backend.
@@ -53,6 +55,9 @@ type credentialFixtureOpts struct {
 	fault error
 	// health turns health monitoring on and waits for a probe of backend A.
 	health bool
+	// prefixFormat names tools with the prefix conflict strategy and this
+	// format, for example "{workload}.". It applies only with signIn.
+	prefixFormat string
 	// claims builds the token claims; nil means a delegated token.
 	claims func() map[string]any
 }
@@ -86,9 +91,7 @@ func newCredentialFixture(t *testing.T, o credentialFixtureOpts) *credentialFixt
 
 	readerStore := storage.UpstreamTokenStorage(stor)
 	if o.fault != nil {
-		on := &atomic.Bool{}
-		on.Store(true)
-		readerStore = &canonicalUserFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: on, cause: o.fault}
+		readerStore = &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, cause: o.fault}
 	}
 	reader := upstreamtoken.NewInProcessService(readerStore, as.UpstreamTokenRefresher())
 	incoming := credentialIncoming(t, as, reader, credentialIssuer)
@@ -104,9 +107,20 @@ func newCredentialFixture(t *testing.T, o credentialFixtureOpts) *credentialFixt
 		for _, b := range backends {
 			names = append(names, b.Name)
 		}
-		resolver, err := aggregator.NewPriorityConflictResolver(names)
-		require.NoError(t, err)
-		view = aggregator.NewDefaultAggregator(client, resolver, nil, nil, aggregator.WithSignInTools(nil))
+		var resolver aggregator.ConflictResolver
+		var aggConfig *config.AggregationConfig
+		if o.prefixFormat != "" {
+			resolver = aggregator.NewPrefixConflictResolver(o.prefixFormat)
+			aggConfig = &config.AggregationConfig{
+				ConflictResolution:       vmcp.ConflictStrategyPrefix,
+				ConflictResolutionConfig: &config.ConflictResolutionConfig{PrefixFormat: o.prefixFormat},
+			}
+		} else {
+			priority, err := aggregator.NewPriorityConflictResolver(names)
+			require.NoError(t, err)
+			resolver = priority
+		}
+		view = aggregator.NewDefaultAggregator(client, resolver, aggConfig, nil, aggregator.WithSignInTools(nil))
 	}
 	mutate := func(cfg *server.Config) {
 		if o.uncached {
@@ -121,10 +135,18 @@ func newCredentialFixture(t *testing.T, o credentialFixtureOpts) *credentialFixt
 			}
 		}
 	}
-	f.handler = newCredentialVMCPConfigured(t, mutate, incoming, strategy, view, backends...)
+	srv, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, view, backends...)
+	f.handler = handler
 	if o.health {
-		// Wait for a probe to reach the backend, so the health result is in force.
-		require.Eventually(t, func() bool { return len(f.a.headers()) > 0 }, 5*time.Second, 20*time.Millisecond)
+		// Backend A answers its credential-less probes with 401. Wait until the
+		// monitor has published a status for every backend, so a health result
+		// exists before the session opens.
+		for _, backend := range backends {
+			require.Eventually(t, func() bool {
+				status, err := srv.GetBackendHealthStatus(backend.ID)
+				return err == nil && status != vmcp.BackendUnknown
+			}, 5*time.Second, 20*time.Millisecond, "no health status for %s", backend.ID)
+		}
 	}
 	return f
 }
@@ -209,6 +231,18 @@ func listenForListChanged(t *testing.T, f *credentialFixture, rpc credentialRPC)
 	case <-time.After(time.Second):
 	}
 	return stream
+}
+
+// drain discards the notifications queued so far, so a late one (such as the
+// registration broadcast) cannot satisfy a later next.
+func (s *listChangedStream) drain() {
+	for {
+		select {
+		case <-s.notified:
+		default:
+			return
+		}
+	}
 }
 
 // next waits for the next notification on the stream.

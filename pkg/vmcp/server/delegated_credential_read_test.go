@@ -146,7 +146,7 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 }
 
 // unconnectedCase describes one user/backend arrangement for a backend whose
-// user has not connected its provider, with sign-in tools off or on.
+// user has not connected its provider.
 type unconnectedCase struct {
 	name string
 	// signInTools lists a sign-in tool for the unconnected backend.
@@ -461,14 +461,18 @@ func seedCredential(t *testing.T, stor storage.UpstreamTokenStorage, user, provi
 type credentialBackend struct {
 	backend vmcp.Backend
 	tool    string
+	sdk     *mcp.Server
 	mu      sync.Mutex
 	authz   [][]string
+	// down makes the backend answer every request with 503.
+	down atomic.Bool
 }
 
 func newCredentialBackend(t *testing.T, provider, tool string) *credentialBackend {
 	t.Helper()
 	b := &credentialBackend{tool: tool}
 	sdk := mcp.NewServer(&mcp.Implementation{Name: provider, Version: "1.0.0"}, nil)
+	b.sdk = sdk
 	sdk.AddTool(&mcp.Tool{Name: tool, InputSchema: map[string]any{"type": "object"}},
 		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "called " + tool}}}, nil
@@ -479,6 +483,10 @@ func newCredentialBackend(t *testing.T, provider, tool string) *credentialBacken
 		b.mu.Lock()
 		b.authz = append(b.authz, r.Header.Values("Authorization"))
 		b.mu.Unlock()
+		if b.down.Load() {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if r.Header.Get("Authorization") == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -495,6 +503,9 @@ func newCredentialBackend(t *testing.T, provider, tool string) *credentialBacken
 	}
 	return b
 }
+
+// hideTools makes the backend list no tools from now on.
+func (b *credentialBackend) hideTools() { b.sdk.RemoveTools(b.tool) }
 
 func (b *credentialBackend) headers() [][]string {
 	b.mu.Lock()

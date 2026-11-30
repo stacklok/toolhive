@@ -27,7 +27,6 @@ const githubPermit = `permit(principal, action in [Action::"call_tool", Action::
 func TestSignInAnswers_AuthorizedWithTheirBackend(t *testing.T) {
 	t.Parallel()
 
-	pending := authtypes.NewDelegatedAuthRequiredError("gh", nil)
 	githubTarget := &vmcp.BackendTarget{WorkloadID: "github", BaseURL: "http://github:8080"}
 	connectedView := func() *aggregator.AggregatedCapabilities {
 		return &aggregator.AggregatedCapabilities{
@@ -36,18 +35,6 @@ func TestSignInAnswers_AuthorizedWithTheirBackend(t *testing.T) {
 			SignInNames:  map[string]string{"github": "github_sign_in"},
 		}
 	}
-	pendingView := func() *aggregator.AggregatedCapabilities {
-		return &aggregator.AggregatedCapabilities{
-			Tools: []vmcp.Tool{{
-				Name: "github_sign_in", BackendID: "github",
-				SignIn: &vmcp.SignInMarker{Server: "github", Provider: "gh"},
-			}},
-			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{}},
-			SignInNames:  map[string]string{"github": "github_sign_in"},
-			Pending:      map[string]*authtypes.DelegatedAuthRequiredError{"github": pending},
-		}
-	}
-
 	tests := []struct {
 		name     string
 		view     func() *aggregator.AggregatedCapabilities
@@ -63,19 +50,8 @@ func TestSignInAnswers_AuthorizedWithTheirBackend(t *testing.T) {
 			wantText: "No sign-in is pending for github.",
 		},
 		{
-			name: "call-bound token for a pending backend", view: pendingView,
-			identity: callBoundIdentity("github", "github_create_issue", nil),
-			tool:     "github_create_issue", policy: githubPermit, wantErr: pending,
-		},
-		{
 			name: "sign-in name of a connected backend, policy for another backend", view: connectedView,
 			identity: cedarIdentity(), tool: "github_sign_in",
-			policy:  `permit(principal, action in [Action::"call_tool", Action::"read_tool"], resource in Backend::"slack");`,
-			wantErr: vmcp.ErrAuthorizationFailed,
-		},
-		{
-			name: "call-bound token for a pending backend, policy for another backend", view: pendingView,
-			identity: callBoundIdentity("github", "github_create_issue", nil), tool: "github_create_issue",
 			policy:  `permit(principal, action in [Action::"call_tool", Action::"read_tool"], resource in Backend::"slack");`,
 			wantErr: vmcp.ErrAuthorizationFailed,
 		},
@@ -94,21 +70,15 @@ func TestSignInAnswers_AuthorizedWithTheirBackend(t *testing.T) {
 			result, callErr := c.CallTool(context.Background(), tc.identity, tc.tool, nil, nil)
 			checkErr := c.CheckToolCall(context.Background(), tc.identity, tc.tool, nil)
 
-			switch {
-			case errors.Is(tc.wantErr, vmcp.ErrAuthorizationFailed):
-				require.ErrorIs(t, callErr, vmcp.ErrAuthorizationFailed)
-				require.ErrorIs(t, checkErr, vmcp.ErrAuthorizationFailed)
-			case tc.wantErr != nil:
-				var got *authtypes.DelegatedAuthRequiredError
-				require.ErrorAs(t, callErr, &got)
-				assert.Same(t, pending, got)
-				require.NoError(t, checkErr)
-			default:
-				require.NoError(t, callErr)
-				require.Len(t, result.Content, 1)
-				assert.Contains(t, result.Content[0].Text, tc.wantText)
-				require.NoError(t, checkErr)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, callErr, tc.wantErr)
+				require.ErrorIs(t, checkErr, tc.wantErr)
+				return
 			}
+			require.NoError(t, callErr)
+			require.Len(t, result.Content, 1)
+			assert.Contains(t, result.Content[0].Text, tc.wantText)
+			require.NoError(t, checkErr)
 		})
 	}
 }

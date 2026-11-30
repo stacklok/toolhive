@@ -88,7 +88,8 @@ const ReservedMetaPrefix = "io.modelcontextprotocol/"
 
 // ToolHiveMetaPrefix is the _meta key namespace vMCP itself writes on what it
 // serves (for example the sign-in marker on tool list items). StripReservedMeta
-// removes every key carrying it, so a backend cannot plant one in a result.
+// removes every key carrying it, so a backend cannot plant one in a result and
+// a client cannot forward one to a backend.
 const ToolHiveMetaPrefix = "com.stacklok.toolhive/"
 
 // passthroughMetaKeys are the reserved keys StripReservedMeta must NOT remove.
@@ -147,9 +148,9 @@ var modernSignalMetaKeys = []string{
 
 // StripReservedMeta returns a copy of meta with every ReservedMetaPrefix key
 // removed except the passthroughMetaKeys, and every ToolHiveMetaPrefix key
-// removed, leaving all other caller-supplied keys
-// (progressToken, trace context, backend-custom fields) untouched. The input is
-// never mutated (maps.Clone).
+// removed, leaving all other caller-supplied keys (progressToken, trace
+// context, backend-custom fields) untouched. The input is never mutated
+// (maps.Clone).
 //
 // Use it on BOTH hops, in both directions, wherever a _meta map crosses vMCP:
 //

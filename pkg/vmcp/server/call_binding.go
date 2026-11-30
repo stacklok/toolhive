@@ -129,18 +129,11 @@ func newCallBinding(
 // The decision follows what a name resolves to, so a new kind of tool that
 // dispatches further calls is refused as long as it has no BackendID. The core
 // checks the backend again on the view it dispatches from (core.CallTool).
-//
-// A name the core does not resolve but answers itself without calling a
-// backend (core.UnadvertisedCallError, such as a call while the token's server
-// waits for its user to sign in) routes to the backend the answer is about.
 func (s *Server) callBindingRoute(ctx context.Context, identity *auth.Identity, name string) (string, error) {
 	if s.optimizerFactory != nil {
 		return "", nil
 	}
 	tool, err := s.core.LookupTool(ctx, identity, name)
-	if answered, ok := errors.AsType[*core.UnadvertisedCallError](err); ok {
-		return answered.BackendID, nil
-	}
 	if err != nil {
 		return "", err
 	}
@@ -163,8 +156,7 @@ func (s *Server) callBindingRoute(ctx context.Context, identity *auth.Identity, 
 // It returns errListServerNotFound, which the caller answers with 403
 // server_not_found, when server is unknown, hidden from identity by
 // authorization, offers identity nothing, or contributes nothing to the view
-// (its discovery fails, or it is pending the user's connection of its
-// provider), as checkToolCall answers tool_not_found: AS-1 signs
+// (it is pending, or its discovery fails), as checkToolCall answers tool_not_found: AS-1 signs
 // any server name, so the answer must not tell whether a backend the caller
 // cannot see exists. It returns another error, which the caller answers with
 // 503, when server is in identity's view but the core's lists leave it out for

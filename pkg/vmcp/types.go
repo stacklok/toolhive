@@ -398,10 +398,10 @@ type Tool struct {
 	BackendID string
 
 	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
-	// connected. Only vMCP's sign-in tool construction sets it, never backend
-	// data. It is rendered only on list items, under SignInMetaKey. If backend
-	// tool _meta is ever passed through to list items, the
-	// com.stacklok.toolhive/ keys must be stripped from it first.
+	// connected. Set only by vMCP itself, never from backend data. It is
+	// rendered only on list items, under SignInMetaKey. If backend tool _meta
+	// is ever passed through to list items, the com.stacklok.toolhive/ keys
+	// must be stripped from it first.
 	SignIn *SignInMarker
 }
 

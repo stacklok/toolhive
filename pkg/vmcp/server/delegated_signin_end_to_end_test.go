@@ -133,6 +133,9 @@ func TestDelegatedSignInConnectAndLapse(t *testing.T) {
 					stream = listenForListChanged(t, f, rpc)
 				}
 
+				if legacy {
+					stream.drain()
+				}
 				f.connectA(t)
 				response := rpc.call(t, signInToolName, nil)
 				require.Equal(t, http.StatusOK, response.Code, response.Body.String())
@@ -183,8 +186,10 @@ func TestDelegatedSignInTool_Modern(t *testing.T) {
 
 		f.removeCredential(t)
 		before := len(f.a.headers())
-		requireSignInPrompt(t, f.boundCall(t, "tool-a"))
-		assert.Equal(t, before, len(f.a.headers()), "the answered call must not reach the backend")
+		response := f.boundCall(t, "tool-a")
+		require.Equal(t, http.StatusForbidden, response.Code, response.Body.String())
+		assert.Contains(t, response.Body.String(), `"reason":"tool_not_found"`)
+		assert.Equal(t, before, len(f.a.headers()), "the refused call must not reach the backend")
 	})
 
 	t.Run("call-bound list and sign-in call", func(t *testing.T) {

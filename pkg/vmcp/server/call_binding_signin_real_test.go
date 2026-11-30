@@ -132,13 +132,6 @@ func modernToolCall(t *testing.T, url, serverID, tool string) (int, string) {
 	return modernRequest(t, url, serverID, tool, "tools/call", `"name":"`+tool+`","arguments":{},`)
 }
 
-// modernList sends a Modern list request under a token bound to that list on
-// serverID.
-func modernList(t *testing.T, url, serverID, method string) (int, string) {
-	t.Helper()
-	return modernRequest(t, url, serverID, method, method, "")
-}
-
 func modernRequest(t *testing.T, url, serverID, bound, method, params string) (int, string) {
 	t.Helper()
 	body := `{"jsonrpc":"2.0","id":7,"method":"` + method + `","params":{` + params +
@@ -164,8 +157,11 @@ func modernRequest(t *testing.T, url, serverID, bound, method, params string) (i
 }
 
 // TestCallBindingReal_SignIn checks, against the real core, which call-bound
-// calls of a name the view does not advertise the call-binding middleware
-// lets through to the core, and that none of them reaches a backend.
+// calls the call-binding middleware lets through to the core. A call-bound
+// token is refused with tool_not_found for any name the caller's listing does
+// not carry, such as a real tool of a pending server or the sign-in name of a
+// connected one; the refusal does not spend the token and no call reaches a
+// backend.
 func TestCallBindingReal_SignIn(t *testing.T) {
 	t.Parallel()
 
@@ -176,19 +172,23 @@ func TestCallBindingReal_SignIn(t *testing.T) {
 		tool        string
 		wantStatus  int
 		wantBody    string
+		wantReason  string
 	}{
-		{name: "a pending server's tool gets the provider prompt", signInTools: true,
-			server: "github", tool: "github_create_issue", wantStatus: http.StatusOK,
+		{name: "a pending server's listed sign-in tool gets the provider prompt", signInTools: true,
+			server: "github", tool: "github_sign_in", wantStatus: http.StatusOK,
 			wantBody: `provider \"gh\" requires upstream authorization`},
+		{name: "a pending server's real tool is not found", signInTools: true,
+			server: "github", tool: "github_create_issue", wantStatus: http.StatusForbidden,
+			wantReason: callbinding.ReasonToolNotFound},
 		{name: "a connected server's unknown tool is not found", signInTools: true,
 			server: "slack", tool: "slack_missing", wantStatus: http.StatusForbidden,
-			wantBody: callbinding.ReasonToolNotFound},
-		{name: "a connected server's sign-in name has no sign-in pending", signInTools: true,
-			server: "slack", tool: "slack_sign_in", wantStatus: http.StatusOK,
-			wantBody: "No sign-in is pending for slack."},
+			wantReason: callbinding.ReasonToolNotFound},
+		{name: "a connected server's sign-in name is not found", signInTools: true,
+			server: "slack", tool: "slack_sign_in", wantStatus: http.StatusForbidden,
+			wantReason: callbinding.ReasonToolNotFound},
 		{name: "off: a pending server's tool is not found",
 			server: "github", tool: "github_create_issue", wantStatus: http.StatusForbidden,
-			wantBody: callbinding.ReasonToolNotFound},
+			wantReason: callbinding.ReasonToolNotFound},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,27 +196,49 @@ func TestCallBindingReal_SignIn(t *testing.T) {
 			url := newSignInServer(t, tc.signInTools)
 			status, body := modernToolCall(t, url, tc.server, tc.tool)
 			require.Equal(t, tc.wantStatus, status, "body: %s", body)
-			assert.Contains(t, body, tc.wantBody)
+			if tc.wantReason == "" {
+				assert.Contains(t, body, tc.wantBody)
+				return
+			}
+			var parsed struct {
+				Error struct {
+					Data struct {
+						Reason string `json:"reason"`
+					} `json:"data"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(body), &parsed), "body: %s", body)
+			assert.Equal(t, tc.wantReason, parsed.Error.Data.Reason)
+
+			// The refusal does not spend the token: the same call is refused
+			// again as not found, not as a reused token.
+			status, body = modernToolCall(t, url, tc.server, tc.tool)
+			require.Equal(t, http.StatusForbidden, status, "body: %s", body)
+			assert.Contains(t, body, tc.wantReason)
 		})
 	}
 }
 
-// With sign-in tools off and every backend waiting for its user, no backend
-// is in the caller's view, so a list call bound to one gets the same
-// server_not_found as an unknown server.
-func TestCallBindingReal_SignInOffAllPendingList(t *testing.T) {
+// TestCallBindingReal_SignInListCall checks that with sign-in tools on, a
+// list call bound to a pending server returns that server's sign-in tool
+// instead of refusing the server as unknown.
+func TestCallBindingReal_SignInListCall(t *testing.T) {
 	t.Parallel()
-	view := &aggregator.AggregatedCapabilities{
-		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{}},
-		Pending: map[string]*authtypes.DelegatedAuthRequiredError{
-			"github": authtypes.NewDelegatedAuthRequiredError("gh", nil),
-			"slack":  authtypes.NewDelegatedAuthRequiredError("sl", nil),
-		},
+
+	url := newSignInServer(t, true)
+	status, body := modernRequest(t, url, "github", "tools/list", "tools/list", "")
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+
+	var parsed struct {
+		Result struct {
+			Tools []struct {
+				Name string         `json:"name"`
+				Meta map[string]any `json:"_meta"`
+			} `json:"tools"`
+		} `json:"result"`
 	}
-	url := newSignInServerOver(t, view)
-	for _, backend := range []string{"github", "slack"} {
-		status, body := modernList(t, url, backend, "tools/list")
-		require.Equal(t, http.StatusForbidden, status, "body: %s", body)
-		assert.Contains(t, body, callbinding.ReasonServerNotFound)
-	}
+	require.NoError(t, json.Unmarshal([]byte(body), &parsed), "body: %s", body)
+	require.Len(t, parsed.Result.Tools, 1, "body: %s", body)
+	assert.Equal(t, "github_sign_in", parsed.Result.Tools[0].Name)
+	assert.Contains(t, parsed.Result.Tools[0].Meta, "com.stacklok.toolhive/sign_in")
 }

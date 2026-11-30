@@ -635,14 +635,11 @@ whose user has not connected their account (see
 [Virtual MCP](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends)).
 Cedar sees it as any other tool: `Tool::"github_sign_in"` with the parent
 `Backend::"github"`. It has no annotations. Listing it needs `read_tool` and
-calling it needs `call_tool`, as for any tool. The answers vMCP gives to a call
-for a sign-in name that is not listed, such as "No sign-in is pending", are
-authorized the same way, as a tool of the backend, so the permits below cover
-them. A caller with nothing admitted on the backend gets the unknown-tool
-answer unless a policy refuses the call. A call-bound call to a real tool of a
-pending backend is authorized as a tool of that backend with no annotations, so
-an annotation-gated permit refuses it and the caller gets an authorization error
-instead of the sign-in prompt.
+calling it needs `call_tool`, as for any tool. The answer vMCP gives to a call
+without a call-bound token for the sign-in name of a backend that is no longer
+pending ("No sign-in is pending") is authorized the same way, as a tool of the
+backend, so the permits below cover it. A caller with nothing admitted on the
+backend gets the unknown-tool answer unless a policy refuses the call.
 
 Prefer a permit scoped to the backend. It covers the backend's real tools and its
 sign-in tool, and only for the users you name:

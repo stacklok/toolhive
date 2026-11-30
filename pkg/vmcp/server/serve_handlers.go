@@ -275,7 +275,7 @@ func (s *Server) coreSessionPrompts(
 // signIn is true for a backend's sign-in tool. The SDK serves tools/list and
 // tools/call from the session's own stores, filled at registration, so a
 // sign-in call that finds nothing pending is followed by a synchronous resync
-// of them (see resyncStaleSessionTools).
+// of its tool store (see resyncStaleSessionTools).
 func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		ctx, end := s.openRequests.begin(ctx, sessionID)
@@ -329,7 +329,7 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn
 			defer s.callBinding.dispatching(caller)()
 			return s.core.CallTool(ctx, caller, toolName, args, conversion.FromMCPMeta(req.Params.Meta))
 		}()
-		if signIn && err == nil {
+		if signIn && (err == nil || errors.Is(err, vmcp.ErrNotFound)) {
 			s.resyncStaleSessionTools(ctx, sessionID, caller)
 		}
 		if err != nil {
@@ -346,14 +346,16 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn
 }
 
 // resyncStaleSessionTools replaces the session's tool store from what the core
-// advertises now. It runs after a sign-in tool's call returned without error, which means
-// no sign-in is pending: the user connected the backend since the stores were
-// filled. It runs before the call returns so the client's next list is correct,
-// and the SDK then sends the list_changed notification. Resources and prompts
-// are not resynced. A failure is logged once and does not change the call's
-// result. A call that finds a tool gone
-// (vmcp.ErrNotFound) does not resync: a lapsed credential is recovered by a
-// reconnect, not by this call.
+// advertises now. It runs after a sign-in tool's call returned without error,
+// which means no sign-in is pending: the user connected the backend since the
+// stores were filled. It also runs when a sign-in tool's call returned
+// vmcp.ErrNotFound: the backend is connected but offers this caller nothing, so
+// the stale sign-in entry must go. It runs before the call returns so the
+// client's next list is correct, and the SDK then sends the list_changed
+// notification. Resources and prompts are not resynced. A failure is logged
+// once and does not change the call's result. A not-found call to any other
+// tool does not resync: a lapsed credential is recovered by a reconnect, not by
+// this call.
 //
 // An optimizer session is resynced like any other: the tools resync rebuilds
 // the optimizer over the fresh core tools, so find_tool searches the new set.

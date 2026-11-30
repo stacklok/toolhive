@@ -252,10 +252,7 @@ type VMCP interface {
 	// unadvertised name — the validation seam for the call path. Lookups apply
 	// the same visibility filter as ListTools, so they never resolve a capability the
 	// caller cannot see. Visibility is the read check, so a visible tool can still be
-	// refused when called. A name it does not resolve but CallTool answers
-	// itself, without calling a backend, returns an *UnadvertisedCallError (it
-	// unwraps to vmcp.ErrNotFound) whose BackendID is the backend the answer is
-	// about. A decorator that returns inner's error, wrapped or not, keeps it.
+	// refused when called.
 	LookupTool(ctx context.Context, identity *auth.Identity, name string) (*vmcp.Tool, error)
 
 	// LookupResource resolves an advertised resource URI to its capability

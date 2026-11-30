@@ -21,7 +21,9 @@ import (
 // The gated allowed-call flow thus aggregates twice (once here, once in CallTool);
 // this is intentional and cheap in practice — the Serve-layer CachingAggregator
 // (30s TTL) turns the second view into a cache hit (vmcp anti-patterns #8/#9: the
-// core does not cache, Serve does). identity is never logged.
+// core does not cache, Serve does). That does not hold while a backend is
+// pending and sign-in tools are on: such a view is not cached, so each of the
+// two aggregations queries every backend. identity is never logged.
 func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, name string, args map[string]any) error {
 	ctx = withExplicitIdentity(ctx, identity)
 
@@ -74,9 +76,9 @@ func (c *coreVMCP) CheckPromptGet(ctx context.Context, identity *auth.Identity, 
 // tool is nil when name is absent from the advertised set and no sign-in answer
 // is possible for it; the decision then runs against a bare stub carrying only
 // the name, so an annotation-gated policy evaluates with no hints (and may
-// deny). For a name that is not advertised but that CallTool may answer for a
-// backend (toolForAuthorization), tool is a stub that carries that backend, and
-// the scope check runs as for an advertised tool. CallTool rejects an absent name outright
+// deny). For the sign-in name of a backend that is no longer pending
+// (toolForAuthorization), tool is a stub that carries that backend, and the
+// scope check runs as for an advertised tool. CallTool rejects an absent name outright
 // but only AFTER this call: the denial must win over not-found (see CallTool).
 func (c *coreVMCP) authorizeToolCall(
 	ctx context.Context,

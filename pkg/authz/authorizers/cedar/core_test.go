@@ -2857,13 +2857,23 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 
 // TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims pins an
 // accepted trade-off, documented in resolveClaims and in the "Upgrading: opaque
-// upstream access tokens" notes of docs/authz.md and the vMCP operator guide.
+// upstream access tokens" notes of docs/authz.md and the vMCP operator guide,
+// and the migration path for it.
+//
 // When an opaque access token's provider has an id_token, that id_token is the
 // whole claim source, so the claims only the ToolHive-issued token carries
-// (`client_id`, its internal-user-ID `sub`, and others) are no longer visible —
-// as on the JWT branch, which never had them. A forbid keyed on them therefore
-// STOPS FIRING: a request it denied before #6048 is now permitted. The
-// no-id_token cases show the same forbid still firing on the fallback path.
+// (`client_id`, `scp`, its internal-user-ID `sub`, and others) are no longer
+// visible as claim_* — as on the JWT branch, which never had them. A forbid
+// keyed on them therefore STOPS FIRING: a request it denied before #6048 is now
+// permitted. The no-id_token cases show the same forbid still firing on the
+// fallback path.
+//
+// The same forbid rewritten against thv_client_id or thv_scopes, which carry the
+// presented token's values on every path, denies on all three branches. On the
+// JWT branch the upstream access token carries its own, different `client_id`,
+// so claim_client_id is present there but names the auth server's registration
+// at the upstream, not the MCP client: the forbid keyed on it still does not
+// fire.
 func TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims(t *testing.T) {
 	t.Parallel()
 
@@ -2876,39 +2886,93 @@ func TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims(t *testi
 		"sub":       internalUser,
 		"email":     "alice@example.com",
 		"client_id": "banned-client",
+		"scp":       []any{"openid", "mcp:admin"},
 	}
 	idToken := makeUnsignedJWT(jwt.MapClaims{"sub": "google|alice", "email": "alice@example.com"})
+	upstreamJWT := makeUnsignedJWT(jwt.MapClaims{
+		"sub":       "google|alice",
+		"client_id": "thv-auth-server-at-google",
+	})
 
 	forbidClientID := `forbid(principal, action, resource)
 		when { principal has claim_client_id && principal.claim_client_id == "banned-client" };`
 	forbidInternalUser := `forbid(principal == Client::"` + internalUser + `", action, resource);`
+	forbidPresentedClientID := `forbid(principal, action, resource)
+		when { principal has thv_client_id && principal.thv_client_id == "banned-client" };`
+	forbidPresentedScope := `forbid(principal, action, resource)
+		when { principal has thv_scopes && principal.thv_scopes.contains("mcp:admin") };`
+
+	// upstream shapes the pinned provider's credentials.
+	const (
+		opaqueWithIDToken = "opaque_with_id_token"
+		opaqueNoIDToken   = "opaque_no_id_token"
+		jwtAccessToken    = "jwt_access_token"
+	)
 
 	tests := []struct {
 		name          string
 		forbid        string
-		withIDToken   bool
+		upstream      string
 		wantAuthorize bool
 	}{
 		{
 			name:          "client_id_forbid_does_not_fire_when_the_id_token_is_the_source",
 			forbid:        forbidClientID,
-			withIDToken:   true,
+			upstream:      opaqueWithIDToken,
 			wantAuthorize: true,
 		},
 		{
 			name:          "client_id_forbid_still_fires_on_the_no_id_token_fallback",
 			forbid:        forbidClientID,
+			upstream:      opaqueNoIDToken,
 			wantAuthorize: false,
+		},
+		{
+			name:          "client_id_forbid_sees_the_upstream_registration_on_the_jwt_branch",
+			forbid:        forbidClientID,
+			upstream:      jwtAccessToken,
+			wantAuthorize: true,
 		},
 		{
 			name:          "internal_user_forbid_does_not_fire_when_the_id_token_is_the_source",
 			forbid:        forbidInternalUser,
-			withIDToken:   true,
+			upstream:      opaqueWithIDToken,
 			wantAuthorize: true,
 		},
 		{
 			name:          "internal_user_forbid_still_fires_on_the_no_id_token_fallback",
 			forbid:        forbidInternalUser,
+			upstream:      opaqueNoIDToken,
+			wantAuthorize: false,
+		},
+		{
+			name:          "presented_client_id_forbid_fires_when_the_id_token_is_the_source",
+			forbid:        forbidPresentedClientID,
+			upstream:      opaqueWithIDToken,
+			wantAuthorize: false,
+		},
+		{
+			name:          "presented_client_id_forbid_fires_on_the_no_id_token_fallback",
+			forbid:        forbidPresentedClientID,
+			upstream:      opaqueNoIDToken,
+			wantAuthorize: false,
+		},
+		{
+			name:          "presented_client_id_forbid_fires_on_the_jwt_branch",
+			forbid:        forbidPresentedClientID,
+			upstream:      jwtAccessToken,
+			wantAuthorize: false,
+		},
+		{
+			name:          "presented_scope_forbid_fires_when_the_id_token_is_the_source",
+			forbid:        forbidPresentedScope,
+			upstream:      opaqueWithIDToken,
+			wantAuthorize: false,
+		},
+		{
+			name:          "presented_scope_forbid_fires_on_the_jwt_branch",
+			forbid:        forbidPresentedScope,
+			upstream:      jwtAccessToken,
 			wantAuthorize: false,
 		},
 	}
@@ -2931,7 +2995,11 @@ func TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims(t *testi
 				PrincipalInfo:  auth.PrincipalInfo{Subject: internalUser, Claims: asIssuedClaims},
 				UpstreamTokens: map[string]string{providerName: "ya29.opaque-google-style-token"},
 			}
-			if tt.withIDToken {
+			switch tt.upstream {
+			case opaqueWithIDToken:
+				identity.UpstreamIDTokens = map[string]string{providerName: idToken}
+			case jwtAccessToken:
+				identity.UpstreamTokens = map[string]string{providerName: upstreamJWT}
 				identity.UpstreamIDTokens = map[string]string{providerName: idToken}
 			}
 
@@ -5831,6 +5899,311 @@ func TestAuthorizeWithJWTClaims_ClaimSourceAttribute(t *testing.T) {
 			)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantAuthorize, authorized)
+		})
+	}
+}
+
+// TestAuthorizeWithJWTClaims_PresentedTokenAttributes pins thv_client_id and
+// thv_scopes on every path that reaches policy evaluation: they carry the
+// presented token's `client_id` and granted scopes whichever token claim_*
+// came from, cannot be set by a claim of either token, and are absent when the
+// presented token does not carry them. Cedar cannot return an attribute, so
+// each case carries a policy that permits only on the exact expected shape,
+// read from both the principal and the context.
+func TestAuthorizeWithJWTClaims_PresentedTokenAttributes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		providerName = "google"
+		mcpClient    = "mcp-client"
+	)
+
+	// thv_scopes is compared as a Set, so element order does not matter, and
+	// thv_client_id as a String, so a type mismatch denies.
+	presentPolicy := `permit(principal, action == Action::"call_tool", resource) when {
+		principal.thv_client_id == "mcp-client" &&
+		context.thv_client_id == "mcp-client" &&
+		principal.thv_scopes == ["mcp:tools", "openid"] &&
+		context.thv_scopes == ["mcp:tools", "openid"]
+	};`
+	absentPolicy := `permit(principal, action == Action::"call_tool", resource) when {
+		!(principal has thv_client_id) && !(context has thv_client_id) &&
+		!(principal has thv_scopes) && !(context has thv_scopes)
+	};`
+	// The upstream access token's own client_id lands in claim_client_id on the
+	// JWT branch; thv_client_id must still be the presented token's.
+	jwtBranchPolicy := `permit(principal, action == Action::"call_tool", resource) when {
+		principal.claim_client_id == "thv-auth-server-at-google" &&
+		principal.thv_client_id == "mcp-client"
+	};`
+	// A claim named like the attribute is prefixed like every other claim.
+	spoofLandsPolicy := `permit(principal, action == Action::"call_tool", resource) when {
+		principal.claim_thv_client_id == "mcp-client" &&
+		principal.claim_thv_scopes == "mcp:tools openid"
+	};`
+
+	presented := func(extra map[string]any) map[string]any {
+		claims := map[string]any{"sub": "thv-user"}
+		for k, v := range extra {
+			claims[k] = v
+		}
+		return claims
+	}
+	withClientAndScopes := presented(map[string]any{
+		"client_id": mcpClient,
+		"scp":       []any{"openid", "mcp:tools"},
+	})
+
+	idToken := makeUnsignedJWT(jwt.MapClaims{"sub": "google|alice"})
+	upstreamJWT := makeUnsignedJWT(jwt.MapClaims{
+		"sub":       "google|alice",
+		"client_id": "thv-auth-server-at-google",
+		"scp":       []any{"https://www.googleapis.com/auth/drive"},
+	})
+	spoofingUpstreamJWT := makeUnsignedJWT(jwt.MapClaims{
+		"sub":           "google|alice",
+		"thv_client_id": mcpClient,
+		"thv_scopes":    "mcp:tools openid",
+	})
+
+	tests := []struct {
+		name          string
+		provider      string
+		identity      *auth.Identity
+		policy        string
+		wantAuthorize bool
+	}{
+		{
+			name:          "default_path",
+			identity:      &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "thv-user", Claims: withClientAndScopes}},
+			policy:        presentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "pinned_jwt_access_token",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:    auth.PrincipalInfo{Subject: "thv-user", Claims: withClientAndScopes},
+				UpstreamTokens:   map[string]string{providerName: upstreamJWT},
+				UpstreamIDTokens: map[string]string{providerName: idToken},
+			},
+			policy:        presentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "pinned_jwt_access_token_keeps_upstream_client_id_separate",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: "thv-user", Claims: withClientAndScopes},
+				UpstreamTokens: map[string]string{providerName: upstreamJWT},
+			},
+			policy:        jwtBranchPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "pinned_opaque_access_token_with_id_token",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:    auth.PrincipalInfo{Subject: "thv-user", Claims: withClientAndScopes},
+				UpstreamTokens:   map[string]string{providerName: "ya29.opaque"},
+				UpstreamIDTokens: map[string]string{providerName: idToken},
+			},
+			policy:        presentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "pinned_opaque_access_token_without_id_token",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: "thv-user", Claims: withClientAndScopes},
+				UpstreamTokens: map[string]string{providerName: "ya29.opaque"},
+			},
+			policy:        presentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			// RFC 8693/9068 tokens carry `scope` as a space-delimited string.
+			name:     "session_less_grant_with_scope_string",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "machine-user", Claims: map[string]any{
+					"sub":                           "machine-user",
+					"client_id":                     mcpClient,
+					"scope":                         "openid mcp:tools",
+					claimnames.NoUpstreamSessionKey: true,
+				}},
+				SessionlessGrant: true,
+			},
+			policy:        presentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "presented_token_claims_cannot_set_the_attributes",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "thv-user", Claims: presented(map[string]any{
+					"thv_client_id": mcpClient,
+					"thv_scopes":    "mcp:tools openid",
+				})},
+				UpstreamTokens:   map[string]string{providerName: "ya29.opaque"},
+				UpstreamIDTokens: map[string]string{providerName: idToken},
+			},
+			policy:        absentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name: "presented_token_spoof_claims_land_under_claim_prefix",
+			identity: &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "thv-user", Claims: presented(map[string]any{
+				"thv_client_id": mcpClient,
+				"thv_scopes":    "mcp:tools openid",
+			})}},
+			policy:        spoofLandsPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "upstream_token_claims_cannot_set_the_attributes",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: "thv-user", Claims: presented(nil)},
+				UpstreamTokens: map[string]string{providerName: spoofingUpstreamJWT},
+			},
+			policy:        absentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name:     "upstream_spoof_claims_land_under_claim_prefix",
+			provider: providerName,
+			identity: &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: "thv-user", Claims: presented(nil)},
+				UpstreamTokens: map[string]string{providerName: spoofingUpstreamJWT},
+			},
+			policy:        spoofLandsPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name: "absent_when_presented_token_has_neither",
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "thv-user", Claims: presented(nil)},
+			},
+			policy:        absentPolicy,
+			wantAuthorize: true,
+		},
+		{
+			name: "absent_when_client_id_is_not_a_string_and_scopes_unrecognized",
+			identity: &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "thv-user", Claims: presented(map[string]any{
+				"client_id": float64(42),
+				"scp":       map[string]any{"mcp": "tools"},
+			})}},
+			policy:        absentPolicy,
+			wantAuthorize: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			authorizer, err := NewCedarAuthorizer(ConfigOptions{
+				Policies:                []string{tt.policy},
+				EntitiesJSON:            `[]`,
+				PrimaryUpstreamProvider: tt.provider,
+			}, "")
+			require.NoError(t, err)
+
+			before := maps.Clone(tt.identity.Claims)
+			authorized, err := authorizer.AuthorizeWithJWTClaims(
+				auth.WithIdentity(context.Background(), tt.identity),
+				authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "deploy", nil,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAuthorize, authorized)
+			assert.Equal(t, before, tt.identity.Claims,
+				"authorizer must not mutate Identity.Claims")
+		})
+	}
+}
+
+// TestAddPresentedTokenAttrs pins the Go values addPresentedTokenAttrs adds —
+// a string for thv_client_id, a []string (a Cedar Set) for thv_scopes — and
+// the precedence between `scope` and `scp`.
+func TestAddPresentedTokenAttrs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		presented map[string]any
+		want      map[string]interface{}
+	}{
+		{
+			name:      "nil_claims_add_nothing",
+			presented: nil,
+			want:      map[string]interface{}{},
+		},
+		{
+			name:      "client_id_string",
+			presented: map[string]any{"client_id": "mcp-client"},
+			want:      map[string]interface{}{presentedClientIDAttr: "mcp-client"},
+		},
+		{
+			name:      "empty_client_id_is_absent",
+			presented: map[string]any{"client_id": ""},
+			want:      map[string]interface{}{},
+		},
+		{
+			name:      "non_string_client_id_is_absent",
+			presented: map[string]any{"client_id": []any{"mcp-client"}},
+			want:      map[string]interface{}{},
+		},
+		{
+			name:      "scp_array_skips_non_string_elements",
+			presented: map[string]any{"scp": []any{"openid", 7.0, "mcp:tools"}},
+			want:      map[string]interface{}{presentedScopesAttr: []string{"openid", "mcp:tools"}},
+		},
+		{
+			name:      "scope_string_is_split",
+			presented: map[string]any{"scope": " openid  mcp:tools "},
+			want:      map[string]interface{}{presentedScopesAttr: []string{"openid", "mcp:tools"}},
+		},
+		{
+			name: "scope_wins_over_scp",
+			presented: map[string]any{
+				"scope": "openid",
+				"scp":   []any{"openid", "mcp:admin"},
+			},
+			want: map[string]interface{}{presentedScopesAttr: []string{"openid"}},
+		},
+		{
+			name: "empty_scope_does_not_fall_through_to_scp",
+			presented: map[string]any{
+				"scope": "",
+				"scp":   []any{"mcp:admin"},
+			},
+			want: map[string]interface{}{presentedScopesAttr: []string{}},
+		},
+		{
+			name: "unrecognized_scope_falls_through_to_scp",
+			presented: map[string]any{
+				"scope": 42.0,
+				"scp":   []string{"mcp:tools"},
+			},
+			want: map[string]interface{}{presentedScopesAttr: []string{"mcp:tools"}},
+		},
+		{
+			name:      "unrecognized_scp_is_absent",
+			presented: map[string]any{"scp": true},
+			want:      map[string]interface{}{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			before := maps.Clone(tt.presented)
+			processed := map[string]interface{}{}
+			addPresentedTokenAttrs(processed, tt.presented)
+			assert.Equal(t, tt.want, processed)
+			assert.Equal(t, before, tt.presented, "presented claims must not be mutated")
 		})
 	}
 }

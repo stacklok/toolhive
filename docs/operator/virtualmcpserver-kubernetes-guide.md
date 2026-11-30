@@ -851,7 +851,8 @@ upstream's scopes.
 >   audience opt-in applies — `claim_sub_id` and
 >   `claim_https://toolhive.dev/upstream_subject`. Those claims were never
 >   available when the pinned upstream issued a JWT access token either, so this
->   makes the two behave alike;
+>   makes the two behave alike. The presented token's client and scopes remain
+>   readable as `thv_client_id` and `thv_scopes` on every path;
 > * `thv_claim_source` changes from `request:upstream-opaque` to
 >   `upstream:<provider>`.
 >
@@ -859,8 +860,14 @@ upstream's scopes.
 > no longer visible stops matching and denies, but a `forbid` keyed on one — for
 > example `when { principal has claim_client_id && principal.claim_client_id ==
 > "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
-> was denied can now be permitted. Rewrite such rules against the `id_token`'s
-> `sub` or a claim the upstream asserts.
+> was denied can now be permitted. Rewrite rules keyed on `claim_client_id` as
+> `principal has thv_client_id && principal.thv_client_id == "x"` and rules keyed
+> on `claim_scp` as `principal has thv_scopes &&
+> principal.thv_scopes.contains("x")`; both read the token the client presented,
+> on every path (see [The calling client and its
+> scopes](../authz.md#the-calling-client-and-its-scopes)). Rewrite rules keyed on
+> the internal user ID against the `id_token`'s `sub` or a claim the upstream
+> asserts.
 
 There are two exceptions, where Cedar evaluates the ToolHive-issued token's own
 claims instead:
@@ -886,6 +893,12 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
   principal has claim_email
 };
 ```
+
+Every request also carries `thv_client_id` and `thv_scopes`, the `client_id`
+and granted scopes of the token the MCP client presented, on every path. Use
+them, not `claim_client_id` or `claim_scp`, to write rules about which client
+is calling; see [The calling client and its
+scopes](../authz.md#the-calling-client-and-its-scopes).
 
 On both fallback paths the token carries no upstream attributes, so policies
 keyed on `groups`, `roles` or similar will not match. What `email` and `name`

@@ -173,6 +173,43 @@ const (
 // same reason.
 const claimSourceAttr = "thv_claim_source"
 
+// presentedClientIDAttr and presentedScopesAttr are principal attributes and
+// context keys holding the client identity and granted scopes of the token the
+// client PRESENTED — the one TokenValidator validated, Identity.Claims — on
+// every path, whatever claimSourceAttr says. presentedClientIDAttr is that
+// token's `client_id` as a Cedar String; presentedScopesAttr is its granted
+// scopes as a Cedar Set of Strings (see presentedScopes for how `scope` and
+// `scp` are read). Each is absent when the token does not carry it in a usable
+// form, so a `principal has thv_client_id` guard fails as authored.
+//
+// They exist because the claim_* attributes cannot answer "which MCP client is
+// calling" once a provider is pinned. Under primaryUpstreamProvider the claim_*
+// attributes come from the pinned upstream's tokens, which never carry the
+// ToolHive-issued token's `client_id` (session.New in
+// pkg/authserver/server/session) or its fosite `scp`, so a
+// `forbid ... when { principal has claim_client_id && ... }` silently stops
+// firing and lifts the restriction. Worse, on the JWT branch claim_client_id
+// can be present with a different meaning: the upstream access token's own
+// `client_id` is the auth server's registration at that upstream, not the MCP
+// client. These attributes give policies one name that means the same thing on
+// every path.
+//
+// Like claimSourceAttr, the names do not start with claimPrefix or
+// claimSetPrefix and are written after preprocessClaims, so no claim in either
+// the presented or an upstream token can produce or overwrite them; arguments
+// are namespaced under "arg_", so they cannot collide in the context either.
+//
+// Trust caveat: the values are whatever the validated presented token asserts.
+// Under the embedded auth server that is ToolHive's own token and `client_id`
+// is the registered MCP client. On the default (unpinned) path the presented
+// token may be a third-party IdP's, so `client_id` is that IdP's notion of the
+// client, under that IdP's naming — some IdPs put it in `azp` or `cid`, in which
+// case thv_client_id is absent.
+const (
+	presentedClientIDAttr = "thv_client_id"
+	presentedScopesAttr   = "thv_scopes"
+)
+
 // Claim-source values. Each names the trust root behind the claims Cedar saw, so
 // a policy can tell an upstream assertion from the request token's own word for
 // it. The upstream case carries the provider name, since which upstream asserted
@@ -703,7 +740,9 @@ func (a *Authorizer) evaluate(
 // claim source here, even though it mirrors a name/email — in a multi-upstream chain
 // those belong to the first configured upstream, which need not be the pinned
 // provider, so using them could attribute one IdP's email to another. The one
-// other exception is the last-resort opaque case below.
+// other exception is the last-resort opaque case below. (AuthorizeWithJWTClaims
+// does read that token's `client_id` and scopes, but only into the separately
+// named presentedClientIDAttr and presentedScopesAttr, never as claim_*.)
 //
 // # Opaque access tokens
 //
@@ -733,7 +772,10 @@ func (a *Authorizer) evaluate(
 // when { principal has claim_client_id && principal.claim_client_id == "x" }` —
 // or a `forbid(principal == Client::"<internal-user-id>", ...)` stops firing, so
 // a request that used to be denied can now be permitted. Pinned by
-// TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims.
+// TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims. The
+// migration path is presentedClientIDAttr and presentedScopesAttr
+// (thv_client_id, thv_scopes), which carry the presented token's client and
+// scopes on every path, this one included; rewrite such a forbid against them.
 //
 // A stored id_token that does not parse denies, just as a JWT-shaped access token
 // that does not parse does, since falling back would change the principal.
@@ -1335,7 +1377,7 @@ func normalizeMultiValuedClaims(claims jwt.MapClaims, names []string) jwt.MapCla
 			// of claims), so this is intentionally a no-op. The explicit branch
 			// documents the string contract and, importantly, keeps a string
 			// value out of the default "unrecognized type" log below. This is the
-			// one place the string handling diverges from addMultiValuedClaimSets,
+			// one place the string handling diverges from multiValuedClaimElements,
 			// which collapses whitespace via strings.Fields for the Set form.
 			out[name] = val
 		case []interface{}:
@@ -1369,28 +1411,90 @@ func addMultiValuedClaimSets(processed map[string]interface{}, raw jwt.MapClaims
 			continue
 		}
 
-		// The array path shares multiValuedTokens with normalizeMultiValuedClaims
-		// (string-only elements) so the Set and the joined string stay in sync.
-		// The string path deliberately differs: normalize passes the string
-		// through verbatim, whereas here strings.Fields splits it into exact
-		// elements (collapsing irregular whitespace) — the two cannot share one
-		// coercion for that reason.
-		switch val := v.(type) {
-		case string:
-			processed[claimSetPrefix+name] = strings.Fields(val)
-		case []interface{}:
-			processed[claimSetPrefix+name] = multiValuedTokens(name, val)
-		case []string:
-			processed[claimSetPrefix+name] = slices.Clone(val)
-		default:
+		elems, recognized := multiValuedClaimElements(name, v)
+		if !recognized {
 			slog.Debug("multi-valued claim has unrecognized type, omitting claimset set",
 				"claim", name, "type", fmt.Sprintf("%T", v))
+			continue
 		}
+		processed[claimSetPrefix+name] = elems
 	}
 }
 
+// multiValuedClaimElements returns the exact elements of a multi-valued claim
+// value, for the Set forms (addMultiValuedClaimSets, presentedScopes): a string
+// is split with strings.Fields, an array keeps its string elements. recognized
+// is false for any other type. The result never aliases v.
+//
+// The array path shares multiValuedTokens with normalizeMultiValuedClaims
+// (string-only elements) so the Set and the joined string stay in sync. The
+// string path deliberately differs: normalize passes the string through
+// verbatim, whereas here strings.Fields splits it into exact elements
+// (collapsing irregular whitespace) — the two cannot share one coercion for
+// that reason.
+func multiValuedClaimElements(name string, v interface{}) (elems []string, recognized bool) {
+	switch val := v.(type) {
+	case string:
+		return strings.Fields(val), true
+	case []interface{}:
+		return multiValuedTokens(name, val), true
+	case []string:
+		return slices.Clone(val), true
+	default:
+		return nil, false
+	}
+}
+
+// addPresentedTokenAttrs adds presentedClientIDAttr and presentedScopesAttr to
+// processed from presented, the claims of the token the client presented
+// (Identity.Claims). Each key is added only when presented carries a usable
+// value, so an absent value stays absent for `has` guards. processed must
+// already have the "claim_" prefix applied, as for claimSourceAttr. presented
+// is not mutated.
+func addPresentedTokenAttrs(processed map[string]interface{}, presented map[string]any) {
+	if clientID, ok := presented["client_id"].(string); ok && clientID != "" {
+		processed[presentedClientIDAttr] = clientID
+	}
+	if scopes, ok := presentedScopes(presented); ok {
+		processed[presentedScopesAttr] = scopes
+	}
+}
+
+// presentedScopes returns the granted scopes of the presented token's claims,
+// read from RFC 8693/9068 `scope` (a space-delimited string) or fosite's `scp`
+// (a JSON array — what ToolHive's embedded auth server emits, since it leaves
+// fosite's JWTScopeClaimKey at its list default). Either name is accepted in
+// either shape, through the same decoder as the claimset_ Sets. ok is false when
+// neither claim is present in a recognized shape. A recognized but empty claim
+// yields an empty Set and does not fall through to the other name: the token
+// asserted an empty grant. (The token-exchange validator does fall through on an
+// empty `scope`; not doing so here can only narrow the Set.)
+//
+// When both are present `scope` wins and `scp` is ignored, rather than taking
+// their union. A union is a set that neither claim asserted, so a permit on
+// thv_scopes.contains(...) could match authority the token never stated in one
+// place; preferring one claim keeps the Set to a single assertion, and a token
+// that emits both from one grant (fosite's JWTScopeFieldBoth) carries the same
+// scopes in each, so nothing is lost. `scope` is the one preferred because it
+// is the RFC 9068 name and because the token-exchange validator
+// (buildValidatedClaims in pkg/authserver/server/tokenexchange) already prefers
+// it over `scp`, so the scopes a policy sees match the scopes token exchange
+// treats the same token as holding.
+func presentedScopes(presented map[string]any) (scopes []string, ok bool) {
+	for _, name := range []string{"scope", "scp"} {
+		v, present := presented[name]
+		if !present {
+			continue
+		}
+		if elems, recognized := multiValuedClaimElements(name, v); recognized {
+			return elems, true
+		}
+	}
+	return nil, false
+}
+
 // multiValuedTokens extracts the string elements of a []interface{} claim value
-// for normalizeMultiValuedClaims and addMultiValuedClaimSets. Only string
+// for normalizeMultiValuedClaims and multiValuedClaimElements. Only string
 // elements are kept: OAuth scope tokens are strings (RFC 6749 §3.3), so a
 // non-string element (number, bool, null, or a nested array/object) is
 // malformed and is skipped with a slog.Debug rather than stringified. Skipping
@@ -1751,6 +1855,9 @@ func (a *Authorizer) AuthorizeWithJWTClaims(
 	// becomes both the principal's attributes and the Cedar context, so the value
 	// is readable as principal.thv_claim_source and context.thv_claim_source.
 	processedClaims[claimSourceAttr] = claimSource
+	// The presented token's client and scopes, on every path and from
+	// identity.Claims rather than resolvedClaims; see presentedClientIDAttr.
+	addPresentedTokenAttrs(processedClaims, identity.Claims)
 	processedArgs := preprocessArguments(arguments)
 
 	// Authorize based on the feature and operation.

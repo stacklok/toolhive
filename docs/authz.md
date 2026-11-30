@@ -955,6 +955,45 @@ The attribute is written after claim prefixing and its name does not start with
 `claim_`, so a token carrying a claim named `thv_claim_source` becomes
 `claim_thv_claim_source` and cannot spoof its own provenance.
 
+##### The calling client and its scopes
+
+Under a pinned `primaryUpstreamProvider`, the `claim_` attributes come from the
+upstream's tokens, which do not carry the `client_id` or the granted scopes of
+the token the MCP client presented. Worse, an upstream JWT access token can carry
+a `client_id` of its own — ToolHive's registration at that upstream, not the MCP
+client — so `claim_client_id` is either absent or means something else. Two
+attributes therefore always describe the token the client presented, on the
+principal and the context, whatever `thv_claim_source` says:
+
+| Attribute | Type | Value |
+| --- | --- | --- |
+| `thv_client_id` | String | The presented token's `client_id` claim. Absent when the claim is missing, empty, or not a string. |
+| `thv_scopes` | Set of String | The presented token's granted scopes, from `scope` (a space-delimited string) or `scp` (a list, which is what ToolHive's authorization server issues). When both are present, `scope` is used and `scp` is ignored. Absent when neither is present as a string or list. |
+
+They work identically on every path, so rules about which client is calling
+belong on them rather than on `claim_client_id` or `claim_scp`:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  principal has thv_client_id && principal.thv_client_id == "untrusted-cli"
+};
+
+permit(principal, action == Action::"call_tool", resource == Tool::"deploy") when {
+  principal has thv_scopes && principal.thv_scopes.contains("mcp:deploy")
+};
+```
+
+Like `thv_claim_source`, they are written after claim prefixing, so a claim
+named `thv_client_id` in either the presented or an upstream token becomes
+`claim_thv_client_id` and cannot set them.
+
+The values are whatever the validated presented token asserts. With the
+embedded authorization server that is ToolHive's own token, and `client_id` is
+the registered MCP client. With no `primaryUpstreamProvider` the presented token
+may come from a third-party IdP, so `thv_client_id` is that IdP's `client_id`
+claim; an IdP that names the client in another claim (`azp`, `cid`) leaves it
+absent.
+
 ##### Claims from the upstream id_token
 
 On the `upstream:<provider>` path, any claim the upstream's access token omits is
@@ -1053,7 +1092,8 @@ than adding `openid` to an `oauth2` upstream's scopes.
 >   `claim_client_id`, `claim_scp`, that token's own `claim_iss`, `claim_aud`,
 >   `claim_exp`, `claim_iat` and `claim_jti`, and — where the subject-identifier
 >   audience opt-in applies — `claim_sub_id` and
->   `claim_https://toolhive.dev/upstream_subject`.
+>   `claim_https://toolhive.dev/upstream_subject`. The client and scopes remain
+>   readable as `thv_client_id` and `thv_scopes`.
 > - `thv_claim_source` changes from `request:upstream-opaque` to
 >   `upstream:<provider>`.
 > - An unparsable stored id_token denies.
@@ -1062,8 +1102,13 @@ than adding `openid` to an `oauth2` upstream's scopes.
 > no longer visible stops matching and denies, but a `forbid` keyed on one — for
 > example `when { principal has claim_client_id && principal.claim_client_id ==
 > "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
-> was denied can now be permitted. Rewrite such rules against the id_token's
-> `sub` or a claim the upstream asserts.
+> was denied can now be permitted. Rewrite rules keyed on `claim_client_id` as
+> `principal has thv_client_id && principal.thv_client_id == "x"`, and rules
+> keyed on `claim_scp` as `principal has thv_scopes &&
+> principal.thv_scopes.contains("x")`; both read the presented token on every
+> path (see [The calling client and its
+> scopes](#the-calling-client-and-its-scopes)). Rewrite rules keyed on the
+> internal user ID against the id_token's `sub` or a claim the upstream asserts.
 
 > **Upgrading: claims from the id_token**
 >
@@ -1158,7 +1203,7 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.claim_client_id` instead, because every workload that shares the client ID has the same `client_id` claim. See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied
@@ -1730,6 +1775,9 @@ solutions:
 - Check that the JWT token contains the expected claims.
 - Remember that JWT claims are added with a `claim_` prefix (e.g., `claim_sub`,
   `claim_roles`).
+- With `primaryUpstreamProvider` set, `claim_` attributes come from the
+  upstream's tokens, not the token the client presented. Use `thv_client_id`
+  and `thv_scopes` for that token's client and scopes.
 
 ### Tool arguments are not available in policies
 

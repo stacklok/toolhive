@@ -1536,7 +1536,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 
 	entry, ok := s.upstreamTokens[upstreamKey{sessionID, providerName}]
 	if !ok {
-		slog.Debug("upstream tokens not found", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens not found", "provider_name", providerName)
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
 	}
 
@@ -1550,7 +1550,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 	// (storage TTL which includes DefaultRefreshTokenTTL buffer for refresh token survival).
 	// Return tokens along with ErrExpired so callers can use the refresh token.
 	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
-		slog.Debug("upstream tokens expired", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens expired", "provider_name", providerName)
 		return result, ErrExpired
 	}
 

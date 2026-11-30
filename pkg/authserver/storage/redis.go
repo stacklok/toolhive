@@ -91,11 +91,13 @@ func filterIndexMembersByPrefix(prefix string, members []string) (kept, dropped 
 
 // warnDroppedIndexMembers emits a warning for each foreign member returned by
 // filterIndexMembersByPrefix so operators can identify the source of cluster-
-// incompatible entries.
-func warnDroppedIndexMembers(operation, indexKey, expectedPrefix string, dropped []string) {
+// incompatible entries. The index key itself is not logged because it embeds
+// the session or user ID the index belongs to; the operation name identifies
+// which index was read.
+func warnDroppedIndexMembers(operation, expectedPrefix string, dropped []string) {
 	for _, m := range dropped {
 		slog.Warn("dropping foreign index member to prevent CROSSSLOT",
-			"operation", operation, "indexKey", indexKey,
+			"operation", operation,
 			"expectedPrefix", expectedPrefix, "member", m)
 	}
 }
@@ -1836,7 +1838,7 @@ func (s *RedisStorage) GetAllUpstreamTokens(ctx context.Context, sessionID strin
 	}
 
 	providerKeys, dropped := filterIndexMembersByPrefix(s.keyPrefix, providerKeys)
-	warnDroppedIndexMembers("GetAllUpstreamTokens", idxKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("GetAllUpstreamTokens", s.keyPrefix, dropped)
 
 	if len(providerKeys) == 0 {
 		return result, nil
@@ -1901,7 +1903,7 @@ func (s *RedisStorage) DeleteUpstreamTokens(ctx context.Context, sessionID strin
 	}
 
 	providerKeys, dropped := filterIndexMembersByPrefix(s.keyPrefix, providerKeys)
-	warnDroppedIndexMembers("DeleteUpstreamTokens", idxKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("DeleteUpstreamTokens", s.keyPrefix, dropped)
 
 	if len(providerKeys) == 0 {
 		return notFoundRFC6749Error("Upstream tokens not found")
@@ -2041,7 +2043,7 @@ func (s *RedisStorage) GetLatestUpstreamTokensForUser(ctx context.Context, userI
 	}
 
 	members, dropped := filterIndexMembersByPrefix(s.keyPrefix, members)
-	warnDroppedIndexMembers("GetLatestUpstreamTokensForUser", setKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("GetLatestUpstreamTokensForUser", s.keyPrefix, dropped)
 
 	if len(members) == 0 {
 		return nil, notFoundRFC6749Error("Upstream tokens not found")

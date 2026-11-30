@@ -745,12 +745,11 @@ func TestResolveCredentials_AuthorizationProbeTransportErrorKeepsRegistration(t 
 	t.Parallel()
 
 	upstream := newProbeUpstream(t, oauthErrorResponse(http.StatusUnauthorized, "invalid_client"), http.StatusCreated)
-	unreachable := httptest.NewServer(http.NotFoundHandler())
-	unreachableURL := unreachable.URL
-	unreachable.Close()
 	cache := newMemoryDCRStore(t)
 	req := preloadForAuthorizationProbe(t, cache, upstream)
-	req.AuthorizationEndpoint = unreachableURL + "/authorize"
+	// Port 1 refuses connections. A closed test server's URL would not: a
+	// parallel test's server can be given the freed port before the dial.
+	req.AuthorizationEndpoint = "http://127.0.0.1:1/authorize"
 
 	got, err := ResolveCredentials(context.Background(), req, cache)
 	require.NoError(t, err)

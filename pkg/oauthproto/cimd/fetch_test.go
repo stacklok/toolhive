@@ -291,7 +291,7 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 
 	tests := []struct {
 		name string
-		// handler answers the fetch; nil means the host is closed before the fetch.
+		// handler answers the fetch.
 		handler http.HandlerFunc
 		// ctxTimeout, when set, bounds the fetch so a handler that never answers times out.
 		ctxTimeout time.Duration
@@ -299,7 +299,9 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 		rawURL          string
 		wantUnavailable bool
 	}{
-		{name: "connection refused", handler: nil, wantUnavailable: true},
+		// Port 1 refuses connections. A closed test server's URL would not: a
+		// parallel test's server can be given the freed port before the dial.
+		{name: "connection refused", rawURL: "http://127.0.0.1:1/metadata.json", wantUnavailable: true},
 		{name: "SSRF guard refuses a private address", rawURL: "https://10.255.255.1/metadata.json", wantUnavailable: true},
 		{name: "200 whose body is cut short", handler: truncatedBody(http.StatusOK), wantUnavailable: true},
 		{name: "200 whose body stalls past the fetch timeout", handler: stalledBody(http.StatusOK),
@@ -339,9 +341,6 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 				server := httptest.NewServer(tt.handler)
 				t.Cleanup(server.Close)
 				rawURL = server.URL + "/metadata.json"
-				if tt.handler == nil {
-					server.Close()
-				}
 			}
 
 			ctx := context.Background()

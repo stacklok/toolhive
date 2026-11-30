@@ -88,10 +88,6 @@ func TestRedisEmbeddingCache_RoundTrip(t *testing.T) {
 func TestNewRedisEmbeddingCache_Rejects(t *testing.T) {
 	t.Parallel()
 
-	closed := miniredis.RunT(t)
-	closedAddr := closed.Addr()
-	closed.Close()
-
 	for _, tc := range []struct {
 		name      string
 		addr      string
@@ -100,7 +96,9 @@ func TestNewRedisEmbeddingCache_Rejects(t *testing.T) {
 	}{
 		{name: "prefix without separator", addr: "127.0.0.1:6379", keyPrefix: "thv", wantErr: "must end with ':'"},
 		{name: "empty prefix", addr: "127.0.0.1:6379", keyPrefix: "", wantErr: "must end with ':'"},
-		{name: "unreachable redis", addr: closedAddr, keyPrefix: testSharedPrefix, wantErr: "failed to connect"},
+		// Port 1 refuses connections. A closed server's address would not: a
+		// parallel test's server can be given the freed port before the dial.
+		{name: "unreachable redis", addr: "127.0.0.1:1", keyPrefix: testSharedPrefix, wantErr: "failed to connect"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -16,6 +16,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// unreachableURL refuses connections. A closed test server's URL would not: a
+// parallel test's server can be given the freed port before the dial. Port 1
+// is privileged and below the ephemeral range, so nothing gets it.
+const unreachableURL = "http://127.0.0.1:1"
+
 func TestStatelessMCPPinger_Ping(t *testing.T) {
 	t.Parallel()
 
@@ -82,13 +87,7 @@ func TestStatelessMCPPinger_Ping(t *testing.T) {
 func TestStatelessMCPPinger_Ping_ConnectionRefused(t *testing.T) {
 	t.Parallel()
 
-	// Point at a port where nothing is listening. Use a server, start it,
-	// close it immediately so the port is definitely not in use.
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-	addr := srv.URL
-	srv.Close()
-
-	pinger := NewStatelessMCPPingerWithTimeout(addr, 2*time.Second)
+	pinger := NewStatelessMCPPingerWithTimeout(unreachableURL, 2*time.Second)
 	_, err := pinger.Ping(context.Background())
 	require.Error(t, err, "should return error when connection is refused")
 }

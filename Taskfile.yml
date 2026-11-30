@@ -70,11 +70,14 @@ tasks:
 
   swagger-install:
     desc: Install the swag tool for OpenAPI/Swagger generation
+    vars:
+      # Derived from go.mod rather than pinned here, so the generator always
+      # matches the swag module the code builds against and Renovate bumps to
+      # go.mod flow through automatically. CI gets swag via this task too.
+      SWAG_VERSION:
+        sh: go list -m github.com/swaggo/swag/v2 | awk '{print $2}'
     cmds:
-      # Pinned to the version go.mod already requires, so @latest can't
-      # silently drift onto a newer/older swag release.
-      # Keep in sync with .github/workflows/verify-docgen.yml.
-      - go install github.com/swaggo/swag/v2/cmd/swag@v2.0.0-rc5
+      - go install github.com/swaggo/swag/v2/cmd/swag@{{.SWAG_VERSION}}
 
   helm-docs:
     desc: Generate Helm chart documentation

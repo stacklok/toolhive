@@ -180,6 +180,50 @@ ToolHive's in-process reader over user-keyed storage, follow the [incoming valid
 See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for how missing or unavailable credentials affect discovery and tool calls.
 
+### Sign-in tools for pending backends
+
+When a delegated user has not connected a backend's provider, vMCP keeps the
+backend in the view with no tools. To list a sign-in tool for it instead, pass
+`aggregator.WithSignInTools` as an option to `NewDefaultAggregator`:
+
+```go
+agg := aggregator.NewDefaultAggregator(
+	backendClient, resolver, aggCfg, tracerProvider,
+	aggregator.WithSignInTools(nil), // nil: default naming
+)
+```
+
+The option is off unless you pass it, and there is no config field or CRD
+setting for it. The default name is the backend's prefix format applied to
+`sign_in` (for example `github_sign_in`) under the `prefix` strategy, and
+`<backend ID>_sign_in` under `priority` and `manual`. If you prefix backend
+tools yourself, pass a function so the sign-in names follow your prefix:
+
+```go
+aggregator.WithSignInTools(func(backendID string) string {
+	return myServedToolName(backendID, "sign_in")
+})
+```
+
+Each sign-in name is reserved, so a real tool or composite tool with the same
+name is not listed or run. A call to a sign-in tool returns the backend's
+delegated authorization error from `VMCP.CallTool` and never reaches a
+`BackendClient`. To answer it with your own link, decorate `VMCP.CallTool` as
+described in [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
+If you call `QueryAllCapabilities`, `ResolveConflicts` and `MergeCapabilities`
+yourself instead of `AggregateCapabilities`, only backends that answered have
+their names reserved. Even with `AggregateCapabilities`, only backends in the
+current view are reserved, so one the health monitor filters out is not. List items of a sign-in tool carry
+`_meta["com.stacklok.toolhive/sign_in"]`; read it from list items only, never from
+a call result. For the tool's fields, call answers, and behaviour after a
+connect, see
+[Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
+
+`NewDefaultAggregator` now takes a trailing `opts ...Option` parameter. Calls
+that pass the four existing arguments compile unchanged. Code that assigns the
+function to a variable or field of a non-variadic function type no longer
+compiles; wrap it in a closure.
+
 ## `pkg/vmcp/` Stability Table
 
 The table below maps every sub-package to its stability level per RFC THV-0059. Verify against the merged RFC if there is a discrepancy.

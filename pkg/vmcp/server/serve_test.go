@@ -399,6 +399,7 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		"RateLimiter":         {}, // consumed by New to wrap the core (rate-limit decorator) before Serve; not a transport field
 		"Aggregator":          {}, // core collaborator: fed to core.New via deriveCoreConfig, not the transport
 		"Authz":               {}, // core collaborator: fed to the core admission seam via deriveCoreConfig
+		"capabilityCacheTTL":  {}, // test-only override set through export_test.go; Serve always uses the default
 		"CallBinding":         {}, // Serve builds the enforcement from ServerConfig.CallBinding; Config.CallBinding is only read by New
 	}
 

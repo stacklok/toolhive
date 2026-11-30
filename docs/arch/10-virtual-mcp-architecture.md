@@ -137,15 +137,10 @@ backend is **pending**:
 - It counts as having answered, so the session survives even when it is the only
   backend. `initialize` on 2025-11-25 and `server/discover` on 2026-07-28
   succeed, and the tool list is empty.
-- It is not reported as a failed or unavailable list, because a retry would
-  not change the answer until the user connects the provider.
-- The view is cached for 30 seconds like any other. On 2026-07-28, the next
-  request after that window shows the newly connected backend. On 2025-11-25, a
-  session whose tool store is empty (for example, every backend was pending)
-  picks up the tools on its next `tools/list` or `tools/call` after the window,
-  with no `list_changed` notification. A session that already has tools keeps
-  them until a new session starts. Resources, resource templates, and prompts
-  are not refreshed in either case.
+- It is not reported as a failed or unavailable list, because a retry without a
+  sign-in would not change the answer.
+- Without sign-in tools (below), the view is cached for 30 seconds like any
+  other, so a newly connected provider can take up to that long to show.
 - When every backend in the group is pending, a call-bound per-server list call
   (see [Call-bound access tokens](#call-bound-access-tokens)) gets 403
   `server_not_found`, because a pending backend offers the caller nothing. It
@@ -175,6 +170,111 @@ field count only the backends that are not pending.
 backends are waiting for the user to connect a provider. It is filled before
 admission, so a consumer must filter it by admission before exposing it to a
 caller.
+
+### Sign-in tools for pending backends
+
+This section is opt-in and for embedders. Without it a pending backend lists
+nothing, so a client cannot tell that the user has something to connect. An
+embedder passes `aggregator.WithSignInTools(name)` to `NewDefaultAggregator`;
+vMCP's own server does not enable it. The option lists one sign-in tool for each
+pending backend. Passing a nil `name` uses the default naming. See
+[the embedder guide](vmcp-library.md#sign-in-tools-for-pending-backends).
+
+**What is listed**
+
+- One tool per pending backend. The default name is the backend's prefix format
+  applied to `sign_in` (for example `github_sign_in`) under the `prefix`
+  strategy, and `<backend ID>_sign_in` under `priority` and `manual`.
+- The title is `Connect <backend ID>`. The description is built only from the
+  operator-set backend ID, never from anything the backend reports.
+- The input schema is `{"type":"object","additionalProperties":false}`. The tool
+  has no annotations, so policies that admit tools by annotation do not match it.
+- The tool is added after conflict resolution and is not removed by tool
+  filters, `excludeAll`, or the default tool visibility. Authorization still
+  applies to it like to any tool.
+- It is not in the routing table, so a composite workflow step cannot reach it.
+- The sign-in name of every backend in the current view, pending or not and
+  including one whose discovery failed, is reserved while the option is on. A real tool or a composite tool with a reserved name
+  is neither listed nor run. When several backends map to the same name, one
+  owns it: the first in sorted ID order among the pending backends, else the
+  first in sorted order. A pending backend that loses its name gets no sign-in
+  tool, and the clash is logged at `DEBUG`.
+- An embedder that runs `QueryAllCapabilities`, `ResolveConflicts` and
+  `MergeCapabilities` itself, instead of `AggregateCapabilities`, reserves only
+  the names of backends that answered.
+
+**The marker.** The sign-in tool's list item carries
+`_meta["com.stacklok.toolhive/sign_in"] = {"server": "<backend ID>", "provider": "<provider>"}`
+so a client can recognise it. vMCP sets the marker only on list items. It strips
+every `com.stacklok.toolhive/*` key from `_meta` in both directions: from the
+`_meta` of backend call results, so a backend cannot plant one, and from the
+client's request `_meta` before it reaches a backend.
+
+**Call answers.** Admission runs first, and a sign-in call is authorized as a
+tool of its backend, so a permit scoped to the backend covers it. A name the
+caller may not call keeps returning an authorization failure. A caller with
+nothing admitted on the backend gets the unknown-tool answer unless a policy
+refuses the call.
+
+1. The sign-in tool of a backend that is still pending returns the backend's
+   delegated authorization error without contacting the backend. A client
+   renders it as the sign-in prompt, or as an error result that names the
+   provider.
+2. The sign-in name of a backend that is no longer pending returns a text
+   result: "No sign-in is pending for <backend ID>. ...". Plain callers get this
+   for any backend they are admitted to. Names are never matched by prefix.
+3. A call-bound token for a real tool of a pending backend, whose credential
+   lapsed after the client listed the tool, also returns the delegated
+   authorization error. The call-binding middleware lets the call through only
+   when the token names that server, the server is pending, and the caller is
+   admitted to the backend. The answer uses up the token, so the client needs a
+   new one after it connects. Only a call-bound token gets this answer. Any
+   other call to such a tool is an unknown tool.
+
+**Caching.** With the option on, a view with a pending backend is not cached, so
+the next request sees a connect straight away. A view with every backend
+connected is cached for 30 seconds as usual.
+
+**After a connect**
+
+- On 2026-07-28, `tools/list` is answered from the core and carries `ttlMs: 0`
+  and `cacheScope: "private"`, so the next list shows the real tools. vMCP sends
+  no `list_changed` on a `subscriptions/listen` stream.
+- On 2025-11-25, the SDK answers `tools/list` and `tools/call` from the
+  session's own stores. When a call to a sign-in name gets answer 2 ("no sign-in
+  is pending"), vMCP rebuilds that session's tools before it replies, using the identity of the current
+  call. An optimizer session rebuilds its index over the new tools. The next
+  `tools/list` is correct, and the SDK sends `notifications/tools/list_changed`
+  on the session's GET stream if the client opened one. No other call resyncs
+  the session.
+
+**After a lapse**
+
+- On 2026-07-28, the cached view of a connected user lasts 30 seconds, so the
+  sign-in tool can take up to that long to appear in a list. Until then the
+  cached view still lists the real tools, and a call goes to the credential read
+  and gets the delegated authorization error. After the window, a call to a real
+  tool that is no longer listed is an unknown tool, and the next list shows the
+  sign-in tool.
+- A plain 2025-11-25 session does not notice a lapse. Its store still lists the
+  real tools, and a call to one gets a "not found" error result until the client
+  reconnects.
+
+**Known limits**
+
+- A backend the health monitor marks unhealthy is not in the view, so its
+  sign-in name is not reserved while it is unhealthy. This matters only when
+  another backend's tool or a composite tool has exactly that name, which the
+  `prefix` strategy prevents.
+- Only tools are resynced after a connect. The resources and prompts of a newly
+  connected backend appear on a 2025-11-25 session only after the client
+  reconnects, or after a backend `list_changed` or health resync.
+- A background `list_changed` resync that races the sign-in resync can briefly
+  restore the sign-in tool in a session's tool store. The next sign-in call
+  heals it.
+- If a provider grant is revoked while its access token is still valid, the
+  reader keeps returning that token. The backend answers 401 until the token
+  expires, with no sign-in prompt.
 
 ### Conflict Resolution
 
@@ -474,7 +574,10 @@ vMCP is the client's MCP peer and the backends' MCP peer on two different hops,
 so the reserved `io.modelcontextprotocol/*` `_meta` keys are vMCP's to own in
 both directions. A single helper, `mcp.StripReservedMeta`, removes every key
 under that prefix (except the end-to-end passthrough keys — `related-task`,
-`model-immediate-response`) wherever a `_meta` map crosses vMCP:
+`model-immediate-response`) wherever a `_meta` map crosses vMCP. It also removes
+every key under `com.stacklok.toolhive/*`, the namespace vMCP writes itself (for
+example the [sign-in marker](#sign-in-tools-for-pending-backends)), so a backend
+cannot plant one in a result and a client cannot forward one to a backend:
 
 - **Request egress** — before any Legacy backend call (`pkg/vmcp/client`,
   `pkg/vmcp/session/internal/backend`) and on the Modern request path, which
@@ -488,7 +591,7 @@ under that prefix (except the end-to-end passthrough keys — `related-task`,
   This stops a backend fabricating the client's own identity (`serverInfo`,
   `protocolVersion`, `clientInfo`).
 
-Non-reserved caller/backend keys (progress tokens, W3C trace context) are
+Other caller/backend keys (progress tokens, W3C trace context) are
 preserved throughout.
 
 ### Observability
@@ -1718,9 +1821,11 @@ another path that goes through the authenticated MCP chain is refused; `/health`
   backend's optional list, which the lists report as empty), or code mode refuses the
   backend's `tools/list` because it advertises `execute_tool_script`. One the caller
   could see only through a list that failed is not known to be in view, so it gets
-  403. A pending backend answers discovery but offers nothing, so with every backend
-  pending a per-server list gets 403 `server_not_found`. While no backend in a
-  non-empty group answers discovery, a list call that
+  403. A backend [pending](#backends-the-user-has-not-connected) for a sign-in
+  counts as answering, so when every backend is pending and sign-in tools are off
+  the answer is 403, not 503. With sign-in tools on, the sign-in tool is the
+  backend's item and the list call returns it.
+  While no backend in a non-empty group answers discovery, a list call that
   reaches the check on a capability-cache miss gets 503, whatever its `server`, so the
   outage tells nothing about which backends exist; an empty group has no backend to
   find, so every `server` gets 403. The check and the items come from one aggregation

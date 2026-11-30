@@ -40,7 +40,6 @@ import (
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
-	"github.com/stacklok/toolhive/pkg/vmcp/health"
 	"github.com/stacklok/toolhive/pkg/vmcp/mocks"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
 	"github.com/stacklok/toolhive/pkg/vmcp/server"
@@ -147,9 +146,11 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 }
 
 // unconnectedCase describes one user/backend arrangement for a backend whose
-// user has not connected its provider.
+// user has not connected its provider, with sign-in tools off or on.
 type unconnectedCase struct {
 	name string
+	// signInTools lists a sign-in tool for the unconnected backend.
+	signInTools bool
 	// connectedB adds a second backend whose provider the user has connected.
 	connectedB bool
 	// fault makes provider A's credential read fail with this error.
@@ -178,6 +179,9 @@ func TestDelegatedUnconnectedBackend(t *testing.T) {
 			fault: errors.New("storage timeout"), wantTools: []string{"tool-b"}},
 		{name: "token without the delegated marker", claims: func() map[string]any { return map[string]any{} },
 			openFails: true},
+		{name: "sign-in tool: only backend unconnected", signInTools: true, wantTools: []string{signInToolName}},
+		{name: "sign-in tool: next to a connected backend", signInTools: true, connectedB: true,
+			wantTools: []string{"tool-b", signInToolName}},
 	}
 	for _, version := range []string{mcpparser.MCPVersionLegacy, mcpparser.MCPVersionModern} {
 		t.Run(version, func(t *testing.T) {
@@ -194,49 +198,10 @@ func TestDelegatedUnconnectedBackend(t *testing.T) {
 
 func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
 	t.Helper()
-	as, _ := newCredentialAuthServer(t, credentialIssuer, runner.WithUserKeyedUpstreamStorage())
-	stor := as.IDPTokenStorage()
 	// Provider A is never connected; provider B is connected when the case asks.
-	backendA := newCredentialBackend(t, credentialProvider, "tool-a")
-	backends := []vmcp.Backend{backendA.backend}
-	var backendB *credentialBackend
-	if tc.connectedB {
-		seedCredential(t, stor, credentialUser, "provider-b", "user-upstream-b")
-		backendB = newCredentialBackend(t, "provider-b", "tool-b")
-		backends = append(backends, backendB.backend)
-	}
-	readerStore := storage.UpstreamTokenStorage(stor)
-	if tc.fault != nil {
-		readerStore = &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, cause: tc.fault}
-	}
-	reader := upstreamtoken.NewInProcessService(readerStore, as.UpstreamTokenRefresher())
-	incoming := credentialIncoming(t, as, reader, credentialIssuer)
-	strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
-	var mutate func(*server.Config)
-	if tc.health {
-		mutate = func(cfg *server.Config) {
-			cfg.HealthMonitorConfig = &health.MonitorConfig{
-				CheckInterval: 50 * time.Millisecond, UnhealthyThreshold: 1, Timeout: 2 * time.Second,
-			}
-		}
-	}
-	srv, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, nil, backends...)
-	claims := delegatedClaims
-	if tc.claims != nil {
-		claims = tc.claims
-	}
-	rpc := credentialRPC{handler: handler, token: signCredentialToken(t, as, credentialIssuer, claims()), version: version}
-	if tc.health {
-		// Backend A answers its credential-less probes with 401. Wait until the
-		// monitor has published a status for every backend, so a health result
-		// exists before the session opens.
-		for _, backend := range backends {
-			require.Eventually(t, func() bool {
-				status, err := srv.GetBackendHealthStatus(backend.ID)
-				return err == nil && status != vmcp.BackendUnknown
-			}, 5*time.Second, 20*time.Millisecond, "no health status for %s", backend.ID)
-		}
-	}
+	f := newCredentialFixture(t, credentialFixtureOpts{signIn: tc.signInTools, connectedB: tc.connectedB,
+		fault: tc.fault, health: tc.health, claims: tc.claims})
+	rpc := f.rpc(t, version)
 
 	opened := rpc.open(t)
 	if tc.openFails {
@@ -246,7 +211,7 @@ func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
 		} else {
 			assertCredentialRPCError(t, opened, -32603, "internal error")
 		}
-		assertNoCredentialReached(t, backendA)
+		assertNoCredentialReached(t, f.a)
 		return
 	}
 	require.Equal(t, http.StatusOK, opened.Code, opened.Body.String())
@@ -256,24 +221,27 @@ func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
 	}
 
 	// On Legacy this is the second request on the session: it must not be a 404.
-	list := rpc.post(t, "tools/list", "", nil)
-	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
-	assert.ElementsMatch(t, tc.wantTools, listedToolNames(t, list))
-	assertNoCredentialReached(t, backendA)
-
-	assertCredentialRPCError(t, rpc.call(t, backendA.tool, nil), -32602, unknownToolMessage(version, backendA.tool))
-	if backendB != nil {
-		rpc.requireSuccess(t, backendB.tool, nil)
-		// A health probe carries no credential; every request that does carries B's token.
-		var credentialed [][]string
-		for _, values := range backendB.headers() {
-			if len(values) > 0 {
-				credentialed = append(credentialed, values)
-			}
+	listResponse := rpc.post(t, "tools/list", "", nil)
+	list := parseToolsList(t, listResponse)
+	assert.ElementsMatch(t, tc.wantTools, list.names())
+	assertNoCredentialReached(t, f.a)
+	if tc.signInTools {
+		requireSignInEntry(t, list)
+		if version == mcpparser.MCPVersionModern {
+			// A view with a pending backend must not be reused by the client.
+			require.NotNil(t, list.TTLMs)
+			assert.Zero(t, *list.TTLMs)
+			assert.Equal(t, "private", list.CacheScope)
 		}
-		assertCredentialHeaders(t, credentialed, "user-upstream-b")
+		requireSignInPrompt(t, rpc.call(t, signInToolName, nil))
 	}
-	assertNoCredentialReached(t, backendA)
+
+	assertCredentialRPCError(t, rpc.call(t, f.a.tool, nil), -32602, unknownToolMessage(version, f.a.tool))
+	if f.b != nil {
+		rpc.requireSuccess(t, f.b.tool, nil)
+		assertCredentialHeaders(t, credentialedHeaders(f.b), providerBToken)
+	}
+	assertNoCredentialReached(t, f.a)
 }
 
 func assertCredentialToolHidden(t *testing.T, rpc credentialRPC, hidden, present string) {

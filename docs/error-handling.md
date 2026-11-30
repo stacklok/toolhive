@@ -159,6 +159,15 @@ refreshed in either case. A `list_changed` resync triggered by a notification
 from an eligible backend can also update a live session, but connecting a
 provider does not trigger one.
 
+An embedder can turn on sign-in tools (`aggregator.WithSignInTools`). Then the
+backend lists a sign-in tool, and a call to it, or a call-bound call to one of
+the backend's tools, gets the delegated authorization error that names the
+provider instead of an unknown-tool error. A view with a pending backend is not
+cached, so the next request sees a new connection. On Legacy, a call to the
+sign-in name after the user connected answers "No sign-in is pending" and
+resyncs that session's tools, so the next list shows the real tools. See
+[Sign-in tools for pending backends](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
+
 In code mode, a script's tool call (`execute_tool_script`) does not go through
 these renderers. The script receives the error text, which is the same text
 named above and carries no backend or transport detail, and the outer call

@@ -1365,9 +1365,14 @@ func TestIntegrationUpstreamJWTWithoutEmailClaim(t *testing.T) {
 		{
 			// A JWT-shaped but unparsable upstream token must stay a hard deny:
 			// silently degrading a tampered token to other claims would let it
-			// bypass policy.
+			// bypass policy. The request-token claims here pass the gate, so a
+			// permit would mean the fallback had been taken.
 			name:          "tampered_upstream_jwt_still_denies",
 			upstreamToken: "not-base64.not-base64.not-base64",
+			requestClaims: jwt.MapClaims{
+				"sub":   "7f3c1e64-9b2a-4d51-8e77-1c0a5f3b9d42",
+				"email": "alice@example.com",
+			},
 			expectAllowed: false,
 		},
 	}

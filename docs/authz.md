@@ -1021,8 +1021,10 @@ roles and client scopes on that registration.
 
 **Opaque access tokens.** When the upstream's access token is not a JWT
 (Google's `ya29.…`, GitHub's `gho_…`), it has no claims to fill, so the same
-upstream's id_token is the whole claim source: its `sub` becomes the principal,
-and its other claims pass the same "never filled" list. The request is still
+upstream's id_token is the whole claim source: its `sub` claim becomes the
+principal, and its other claims pass the same "never filled" list. That is the raw
+`sub` claim, as on the JWT path, even for an `oidc` upstream whose `subjectClaim`
+(for example `oid`) keys users by another claim. The request is still
 labelled `upstream:<provider>`, and the id_token is still used after it expires.
 A stored id_token that cannot be parsed denies the request rather than falling
 back, since falling back would silently change the principal. Only an upstream
@@ -1037,13 +1039,31 @@ than adding `openid` to an `oauth2` upstream's scopes.
 > **Upgrading: opaque upstream access tokens**
 >
 > Earlier releases evaluated the ToolHive-issued token whenever the access token
-> was opaque. With an id_token stored, the principal is now the upstream subject
-> rather than ToolHive's internal user ID, `claim_email` is the pinned upstream's,
-> group and role claims from the id_token reach Cedar, `claim_client_id` and the
-> ToolHive-issued token's own `claim_iss`, `claim_aud` and `claim_exp` are no
-> longer visible, `thv_claim_source` changes from `request:upstream-opaque` to
-> `upstream:<provider>`, and an unparsable stored id_token denies. Review rules
-> keyed on any of these before upgrading.
+> was opaque. This affects every workload using the embedded authorization server
+> (`MCPServer`, `MCPRemoteProxy` and `VirtualMCPServer`) whose pinned upstream is
+> an OIDC provider that issues opaque access tokens, such as Google — not only
+> multi-upstream `VirtualMCPServer` deployments, since a single-upstream workload
+> pins its one upstream. With an id_token stored:
+>
+> - The principal is now the id_token's `sub` claim rather than ToolHive's
+>   internal user ID.
+> - `claim_email` is the pinned upstream's, and group and role claims from the
+>   id_token reach Cedar.
+> - Claims only the ToolHive-issued token carried are no longer visible:
+>   `claim_client_id`, `claim_scp`, that token's own `claim_iss`, `claim_aud`,
+>   `claim_exp`, `claim_iat` and `claim_jti`, and — where the subject-identifier
+>   audience opt-in applies — `claim_sub_id` and
+>   `claim_https://toolhive.dev/upstream_subject`.
+> - `thv_claim_source` changes from `request:upstream-opaque` to
+>   `upstream:<provider>`.
+> - An unparsable stored id_token denies.
+>
+> **Audit `forbid` rules before upgrading.** A `permit` keyed on a claim that is
+> no longer visible stops matching and denies, but a `forbid` keyed on one — for
+> example `when { principal has claim_client_id && principal.claim_client_id ==
+> "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
+> was denied can now be permitted. Rewrite such rules against the id_token's
+> `sub` or a claim the upstream asserts.
 
 > **Upgrading: claims from the id_token**
 >
@@ -1184,9 +1204,10 @@ JWT-bearer grant.
 
 Deployments that scrape the authorizer's DEBUG logs should note that the
 `source` field now uses the same vocabulary as `thv_claim_source`: the former
-`token`, `token-fallback` and `upstream` values are now `request`,
-`request:upstream-opaque` and `upstream:<provider>`, and the session-less path
-that previously denied now logs `request:no-upstream-session`.
+`token` and `upstream` values are now `request` and `upstream:<provider>`; the
+former `token-fallback` is now `request:upstream-opaque` when the upstream has no
+stored id_token, or `upstream:<provider>` when it has one; and the session-less
+path that previously denied now logs `request:no-upstream-session`.
 
 #### Using tool arguments in policies
 

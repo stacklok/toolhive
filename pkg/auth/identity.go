@@ -194,6 +194,14 @@ type Identity struct {
 	// (OIDC Core 1.0 §12.2), otherwise the original JWT captured at the initial
 	// OIDC login.
 	//
+	// An OIDC upstream verified that token when it was received. A `type: oauth2`
+	// upstream stores whatever id_token its token response carried, unvalidated:
+	// no signature, `iss`, `aud` or nonce check, and no comparison of its `sub`
+	// with the subject resolved from userinfo (convertOAuth2Token in
+	// pkg/authserver/upstream/oauth2.go). The Cedar authorizer takes its principal
+	// from this token's `sub` when the provider's access token is opaque, so treat
+	// an entry for such an upstream as no more trustworthy than that response.
+	//
 	// State semantics:
 	//   - nil            — no tsid claim was present on the incoming JWT, or the
 	//                      token was accepted after it expired (middleware did

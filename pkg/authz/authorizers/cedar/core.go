@@ -715,15 +715,25 @@ func (a *Authorizer) evaluate(
 // keeps the principal on the upstream subject and every claim attributed to the
 // pinned provider, which the two branches used to disagree about (#6048).
 //
-// A consequence worth stating: the claims the ToolHive-issued token carries in its
-// own right — `client_id` (see session.New in pkg/authserver/server/session) plus
-// fosite's `iss`/`aud`/`exp`/`iat`/`jti` — are no longer visible to policies on
-// this path, so a rule gating on `claim_client_id` stops matching. That removes an
-// asymmetry rather than creating one: the JWT branch never had those either, since
-// neither the upstream access token nor its id_token carries this auth server's
-// client_id, and any `client_id` an upstream access token does assert is the auth
-// server's own registration at that upstream, not the calling MCP client. The loss
-// also fails toward deny, since `principal has claim_client_id` becomes false.
+// A deliberate trade-off: the claims only the ToolHive-issued token carries are no
+// longer visible to policies on this path. Those are `client_id` (session.New in
+// pkg/authserver/server/session), fosite's `scp` (the granted scopes) and its
+// `iss`/`aud`/`exp`/`iat`/`jti`, and — when the subject-identifier audience
+// opt-in applies (applySubjectIdentifier in pkg/authserver/server/handlers) —
+// `sub_id` and `https://toolhive.dev/upstream_subject`. (`tsid` never reached
+// Cedar: claimsToIdentity strips it. `authorization_details` appears only on
+// token-exchange and ID-JAG grants, which carry no token session and so never take
+// this path.) That matches the JWT branch, which never had those either: neither
+// upstream token carries this auth server's client_id, and any `client_id` an
+// upstream access token asserts is the auth server's own registration at that
+// upstream, not the calling MCP client.
+//
+// The loss does NOT uniformly fail toward deny. A permit gated on one of those
+// claims stops matching, which denies. But a forbid gated on one — `forbid ...
+// when { principal has claim_client_id && principal.claim_client_id == "x" }` —
+// or a `forbid(principal == Client::"<internal-user-id>", ...)` stops firing, so
+// a request that used to be denied can now be permitted. Pinned by
+// TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims.
 //
 // A stored id_token that does not parse denies, just as a JWT-shaped access token
 // that does not parse does, since falling back would change the principal.
@@ -1235,9 +1245,12 @@ func (a *Authorizer) logClaimKeys(source string, claims jwt.MapClaims) {
 	})
 }
 
-// parseUpstreamJWTClaims parses JWT claims from an upstream access token without
-// verifying the signature. The token was already validated by the upstream IDP
-// during the OAuth 2.0 code exchange; we only need its claims for Cedar evaluation.
+// parseUpstreamJWTClaims parses the claims of an upstream access token or id_token
+// without verifying the signature. Neither is re-validated here: both were
+// received from the upstream's token endpoint during the code exchange or a
+// refresh. An OIDC upstream verified the id_token at that point; a pure OAuth 2.0
+// upstream verified neither token (see claimsForOpaqueUpstreamToken), so the
+// claims are trusted only as far as that TLS response is.
 // Returns an error if the token is not a parseable JWT (e.g. opaque token).
 func parseUpstreamJWTClaims(tokenStr string) (jwt.MapClaims, error) {
 	parser := jwt.NewParser()

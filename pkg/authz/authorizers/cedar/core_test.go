@@ -2236,10 +2236,13 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 	tests := []struct {
 		name string
 		// idTokens is the identity's UpstreamIDTokens map, verbatim.
-		idTokens   map[string]string
-		wantClaims jwt.MapClaims
-		wantSource string
-		wantErr    string
+		idTokens map[string]string
+		// requestClaims, when set, replaces asIssuedClaims as the claims of the
+		// token the client presented.
+		requestClaims map[string]any
+		wantClaims    jwt.MapClaims
+		wantSource    string
+		wantErr       string
 	}{
 		{
 			// The principal becomes the upstream subject, and the profile claims
@@ -2254,6 +2257,34 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 				"sub":   "google|alice",
 				"email": "alice@example.com",
 				"name":  "Alice",
+			},
+			wantSource: "upstream:" + providerName,
+		},
+		{
+			// #6048's provenance case: a multi-upstream chain [okta, google] pinned
+			// to google. The auth server mirrors the FIRST upstream's profile into
+			// its own token, so the request token carries okta's email, and okta's
+			// id_token is stored beside google's. Only the pinned provider's
+			// id_token may be read, so the principal and email are google's.
+			name: "pinned_providers_id_token_wins_in_a_multi_upstream_chain",
+			idTokens: map[string]string{
+				"okta": makeUnsignedJWT(jwt.MapClaims{
+					"sub":   "okta|alice",
+					"email": "alice@corp.example",
+				}),
+				providerName: makeUnsignedJWT(jwt.MapClaims{
+					"sub":   "google|alice",
+					"email": "alice@gmail.example",
+				}),
+			},
+			requestClaims: map[string]any{
+				"sub":       "7f3c1e64-9b2a-4d51-8e77-1c0a5f3b9d42",
+				"email":     "alice@corp.example",
+				"client_id": "leaked-from-as-token-vscode",
+			},
+			wantClaims: jwt.MapClaims{
+				"sub":   "google|alice",
+				"email": "alice@gmail.example",
 			},
 			wantSource: "upstream:" + providerName,
 		},
@@ -2369,17 +2400,21 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 			}, "")
 			require.NoError(t, err)
 
+			requestClaims := tt.requestClaims
+			if requestClaims == nil {
+				requestClaims = asIssuedClaims
+			}
 			identity := &auth.Identity{
-				PrincipalInfo:    auth.PrincipalInfo{Subject: "7f3c1e64-uuid", Claims: asIssuedClaims},
+				PrincipalInfo:    auth.PrincipalInfo{Subject: "7f3c1e64-uuid", Claims: requestClaims},
 				UpstreamTokens:   map[string]string{providerName: opaqueToken},
 				UpstreamIDTokens: tt.idTokens,
 			}
-			claimsBefore := maps.Clone(asIssuedClaims)
+			claimsBefore := maps.Clone(requestClaims)
 
 			resolved, source, err := authorizer.(*Authorizer).resolveClaims(identity)
 			// Identity MUST NOT be modified after it is placed in the request
 			// context, since it is read concurrently.
-			assert.Equal(t, claimsBefore, asIssuedClaims, "identity claims must not be mutated")
+			assert.Equal(t, claimsBefore, requestClaims, "identity claims must not be mutated")
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				assert.Nil(t, resolved)
@@ -2752,6 +2787,19 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 			wantErr:       ErrMissingPrincipal.Error(),
 		},
 		{
+			// A present but empty `sub` names no one, so it is no principal either.
+			name:          "id_token_with_empty_sub_fails_closed",
+			idTokenClaims: jwt.MapClaims{"sub": "", "email": "bob@example.com"},
+			wantErr:       ErrMissingPrincipal.Error(),
+		},
+		{
+			// OIDC Core 1.0 §2 makes `sub` a string. A numeric one is rejected
+			// rather than stringified into a principal.
+			name:          "id_token_with_non_string_sub_fails_closed",
+			idTokenClaims: jwt.MapClaims{"sub": 12345, "email": "bob@example.com"},
+			wantErr:       ErrMissingPrincipal.Error(),
+		},
+		{
 			// A stored id_token that does not parse denies outright. Falling back
 			// to the ToolHive-issued token instead would make the principal
 			// asSubject, so the forbid on the upstream subject could never match.
@@ -2801,6 +2849,96 @@ func TestAuthorizeWithJWTClaims_OpaqueUpstreamTokenPrincipal(t *testing.T) {
 				return
 			}
 
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAuthorize, authorized)
+		})
+	}
+}
+
+// TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims pins an
+// accepted trade-off, documented in resolveClaims and in the "Upgrading: opaque
+// upstream access tokens" notes of docs/authz.md and the vMCP operator guide.
+// When an opaque access token's provider has an id_token, that id_token is the
+// whole claim source, so the claims only the ToolHive-issued token carries
+// (`client_id`, its internal-user-ID `sub`, and others) are no longer visible —
+// as on the JWT branch, which never had them. A forbid keyed on them therefore
+// STOPS FIRING: a request it denied before #6048 is now permitted. The
+// no-id_token cases show the same forbid still firing on the fallback path.
+func TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims(t *testing.T) {
+	t.Parallel()
+
+	const (
+		providerName = "google"
+		internalUser = "7f3c1e64-9b2a-4d51-8e77-1c0a5f3b9d42"
+	)
+
+	asIssuedClaims := map[string]any{
+		"sub":       internalUser,
+		"email":     "alice@example.com",
+		"client_id": "banned-client",
+	}
+	idToken := makeUnsignedJWT(jwt.MapClaims{"sub": "google|alice", "email": "alice@example.com"})
+
+	forbidClientID := `forbid(principal, action, resource)
+		when { principal has claim_client_id && principal.claim_client_id == "banned-client" };`
+	forbidInternalUser := `forbid(principal == Client::"` + internalUser + `", action, resource);`
+
+	tests := []struct {
+		name          string
+		forbid        string
+		withIDToken   bool
+		wantAuthorize bool
+	}{
+		{
+			name:          "client_id_forbid_does_not_fire_when_the_id_token_is_the_source",
+			forbid:        forbidClientID,
+			withIDToken:   true,
+			wantAuthorize: true,
+		},
+		{
+			name:          "client_id_forbid_still_fires_on_the_no_id_token_fallback",
+			forbid:        forbidClientID,
+			wantAuthorize: false,
+		},
+		{
+			name:          "internal_user_forbid_does_not_fire_when_the_id_token_is_the_source",
+			forbid:        forbidInternalUser,
+			withIDToken:   true,
+			wantAuthorize: true,
+		},
+		{
+			name:          "internal_user_forbid_still_fires_on_the_no_id_token_fallback",
+			forbid:        forbidInternalUser,
+			wantAuthorize: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			authorizer, err := NewCedarAuthorizer(ConfigOptions{
+				Policies: []string{
+					`permit(principal, action == Action::"call_tool", resource);`,
+					tt.forbid,
+				},
+				EntitiesJSON:            `[]`,
+				PrimaryUpstreamProvider: providerName,
+			}, "")
+			require.NoError(t, err)
+
+			identity := &auth.Identity{
+				PrincipalInfo:  auth.PrincipalInfo{Subject: internalUser, Claims: asIssuedClaims},
+				UpstreamTokens: map[string]string{providerName: "ya29.opaque-google-style-token"},
+			}
+			if tt.withIDToken {
+				identity.UpstreamIDTokens = map[string]string{providerName: idToken}
+			}
+
+			authorized, err := authorizer.AuthorizeWithJWTClaims(
+				auth.WithIdentity(context.Background(), identity),
+				authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "deploy", nil,
+			)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantAuthorize, authorized)
 		})

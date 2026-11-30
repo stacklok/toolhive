@@ -807,9 +807,10 @@ using them could attribute one IdP's claims to another.
 **Opaque upstream access tokens**: some providers (Google's `ya29.…`, GitHub's
 `gho_…`) issue access tokens that are not JWTs at all, so there are no claims in
 them to read. For those, that same provider's `id_token` is the whole claim
-source instead: its `sub` is the principal, so a rule keyed on
-`Client::"<upstream-subject>"` matches the upstream identity here exactly as it
-does for a JWT access token, and its other claims pass the same "never taken"
+source instead: the `id_token`'s `sub` claim is the principal, so a rule keyed on
+`Client::"<sub>"` matches here exactly as it does for a JWT access token. That is
+the raw `sub` claim even when an `oidc` upstream's `subjectClaim` (for example
+`oid`) keys users by another claim. Its other claims pass the same "never taken"
 list above — so `email`, `name` and group or role claims come through, and
 `iss`, `aud`, `nonce`, `scope` and `client_id` do not. These requests are labelled
 `upstream:<provider>`, like the JWT path. As on that path the `id_token` is used
@@ -829,25 +830,37 @@ upstream's scopes.
 >
 > Earlier releases evaluated the ToolHive-issued token on this path instead, so a
 > policy written against that token's values needs re-checking against the pinned
-> provider's `id_token`:
+> provider's `id_token`. This is not specific to multi-upstream
+> `VirtualMCPServer`s: every workload using the embedded auth server pins an
+> upstream (a single-upstream `MCPServer` or `MCPRemoteProxy` pins its only one),
+> so any whose pinned upstream is an OIDC provider with opaque access tokens, such
+> as Google, is affected.
 >
-> * the principal is now the upstream subject rather than ToolHive's internal user
->   ID, so a rule keyed on `Client::"<internal-user-id>"` stops matching and one
->   keyed on `Client::"<upstream-subject>"` starts;
+> * the principal is now the `id_token`'s `sub` claim rather than ToolHive's
+>   internal user ID, so a rule keyed on `Client::"<internal-user-id>"` stops
+>   matching and one keyed on `Client::"<sub>"` starts;
 > * in a multi-upstream chain `claim_email` now names the pinned provider's email
 >   rather than the first configured upstream's;
 > * group and role claims the `id_token` asserts now reach Cedar, so `permit` and
 >   `forbid` rules keyed on `THVGroup` can start matching;
 > * a stored `id_token` that cannot be parsed now denies the request instead of
 >   being ignored;
-> * claims that only the ToolHive-issued token carried — `claim_client_id`, plus
->   its own `claim_iss`, `claim_aud` and `claim_exp` — are no longer visible, so a
->   policy gating tool access on a specific OAuth client via `claim_client_id`
->   silently stops matching. Those claims were never available when the pinned
->   upstream issued a JWT access token either, so this makes the two behave
->   alike; gate on the upstream subject or a claim the upstream asserts instead;
+> * claims that only the ToolHive-issued token carried are no longer visible:
+>   `claim_client_id`, `claim_scp`, that token's own `claim_iss`, `claim_aud`,
+>   `claim_exp`, `claim_iat` and `claim_jti`, and — where the subject-identifier
+>   audience opt-in applies — `claim_sub_id` and
+>   `claim_https://toolhive.dev/upstream_subject`. Those claims were never
+>   available when the pinned upstream issued a JWT access token either, so this
+>   makes the two behave alike;
 > * `thv_claim_source` changes from `request:upstream-opaque` to
 >   `upstream:<provider>`.
+>
+> **Audit `forbid` rules before upgrading.** A `permit` keyed on a claim that is
+> no longer visible stops matching and denies, but a `forbid` keyed on one — for
+> example `when { principal has claim_client_id && principal.claim_client_id ==
+> "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
+> was denied can now be permitted. Rewrite such rules against the `id_token`'s
+> `sub` or a claim the upstream asserts.
 
 There are two exceptions, where Cedar evaluates the ToolHive-issued token's own
 claims instead:

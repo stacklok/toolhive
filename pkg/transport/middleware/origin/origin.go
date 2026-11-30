@@ -162,6 +162,16 @@ func NewHandler(allowedOrigins []string) types.MiddlewareFunction {
 	}
 }
 
+// CanonicalizeOrigin exposes the canonical form used for exact-match Origin
+// comparison (see canonicalizeOrigin) so that sibling middleware — notably the
+// cors package — can match request Origins against the same allowlist using
+// identical semantics. This keeps CORS a strict subset of what Origin
+// validation permits: an Origin the cors package treats as allowed is, by
+// construction, one this validator also accepts.
+func CanonicalizeOrigin(raw string) string {
+	return canonicalizeOrigin(raw)
+}
+
 // canonicalizeOrigin normalizes an Origin value for exact-match comparison.
 // It parses the value with net/url.Parse and rebuilds it as
 // "scheme://host[:port]" with the scheme and host lowercased (RFC 6454 §4

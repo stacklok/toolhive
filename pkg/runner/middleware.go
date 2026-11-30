@@ -28,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/recovery"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	headerfwd "github.com/stacklok/toolhive/pkg/transport/middleware"
+	"github.com/stacklok/toolhive/pkg/transport/middleware/cors"
 	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/usagemetrics"
@@ -57,6 +58,7 @@ func GetSupportedMiddlewareFactories() map[string]types.MiddlewareFactory {
 		headerfwd.HeaderForwardMiddlewareName: headerfwd.CreateMiddleware,
 		headerfwd.StripAuthMiddlewareName:     headerfwd.CreateStripAuthMiddleware,
 		origin.MiddlewareType:                 origin.CreateMiddleware,
+		cors.MiddlewareType:                   cors.CreateMiddleware,
 		validating.MiddlewareType:             validating.CreateMiddleware,
 		mutating.MiddlewareType:               mutating.CreateMiddleware,
 	}
@@ -884,6 +886,35 @@ func prependOriginMiddleware(middlewares []types.MiddlewareConfig, config *RunCo
 	// Prepend so Origin validation is the outermost wrapper (runs first at
 	// request time). Build a new slice to avoid mutating the caller's backing
 	// array.
+	return append([]types.MiddlewareConfig{*mwCfg}, middlewares...), nil
+}
+
+// prependCorsMiddleware prepends opt-in CORS handling for the MCP proxy
+// endpoint, derived from the same effective allowlist as Origin validation
+// (origin.ResolveAllowedOrigins). It is called from runner.Run immediately
+// after prependOriginMiddleware so CORS sits just OUTSIDE the origin validator
+// in the final chain (body-limit is prepended afterwards and remains
+// outermost): a genuine browser preflight carrying an allowed Origin is
+// answered here before the validator would reject the OPTIONS with 403, while
+// every other request falls through to the validator unchanged.
+//
+// When the effective allowlist is empty the middleware is skipped entirely —
+// CORS stays off, which is the correct default when no browser origin is
+// trusted. No warning is logged here because prependOriginMiddleware already
+// logs the empty-allowlist case for the same inputs.
+func prependCorsMiddleware(middlewares []types.MiddlewareConfig, config *RunConfig) ([]types.MiddlewareConfig, error) {
+	allowed := origin.ResolveAllowedOrigins(config.Host, config.Port, config.AllowedOrigins)
+	if len(allowed) == 0 {
+		return middlewares, nil
+	}
+
+	params := cors.MiddlewareParams{AllowedOrigins: allowed}
+	mwCfg, err := types.NewMiddlewareConfig(cors.MiddlewareType, params)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create cors middleware config: %w", err)
+	}
+	// Prepend so CORS wraps the origin validator (runs first at request time).
+	// Build a new slice to avoid mutating the caller's backing array.
 	return append([]types.MiddlewareConfig{*mwCfg}, middlewares...), nil
 }
 

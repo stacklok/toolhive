@@ -25,6 +25,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
+	"github.com/stacklok/toolhive/pkg/transport/middleware/cors"
 	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 	"github.com/stacklok/toolhive/pkg/transport/proxy/transparent"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -247,21 +248,10 @@ func proxyCmdFunc(cmd *cobra.Command, args []string) error {
 		Function: bodylimit.Middleware(proxyMaxRequestBodySize),
 	})
 
-	// Origin-header validation (DNS-rebinding protection per MCP 2025-11-25
-	// §"Security Warning"). Added after body-limit so disallowed Origins are
-	// rejected before authentication or any outbound token acquisition runs.
-	if allowed := origin.ResolveAllowedOrigins(proxyHost, port, proxyAllowedOrigins); len(allowed) > 0 {
-		middlewares = append(middlewares, types.NamedMiddleware{
-			Name:     origin.MiddlewareType,
-			Function: origin.NewHandler(allowed),
-		})
-	} else {
-		slog.Warn("Origin validation disabled — no allowlist configured for non-loopback bind",
-			"host", proxyHost,
-			"port", port,
-			"hint", "pass --allowed-origins=https://your-client.example to enable DNS-rebind protection",
-		)
-	}
+	// Opt-in CORS (derived from --allowed-origins) and Origin-header validation
+	// (DNS-rebinding protection per MCP 2025-11-25 §"Security Warning"). Added
+	// after body-limit; CORS is ordered before Origin validation so it wraps it.
+	middlewares = appendOriginMiddlewares(middlewares, proxyHost, port, proxyAllowedOrigins)
 
 	// Get OIDC configuration if enabled (for protecting the proxy endpoint)
 	oidcConfig := getProxyOIDCConfig(cmd)
@@ -487,6 +477,36 @@ func resolveClientSecret() (string, error) {
 // createTokenInjectionMiddleware creates a middleware that injects the OAuth token into requests
 func createTokenInjectionMiddleware(tokenSource oauth2.TokenSource) types.MiddlewareFunction {
 	return middleware.CreateTokenInjectionMiddleware(tokenSource)
+}
+
+// appendOriginMiddlewares appends the opt-in CORS handler followed by the
+// Origin-validation handler, both derived from the same effective allowlist
+// (origin.ResolveAllowedOrigins). CORS is appended first so it wraps Origin
+// validation (runs first at request time): a genuine browser preflight carrying
+// an allowed Origin is answered by CORS before the validator would reject the
+// OPTIONS request with 403. When the allowlist is empty both are skipped and a
+// WARN is logged, since Origin validation (and therefore CORS) is disabled.
+func appendOriginMiddlewares(
+	middlewares []types.NamedMiddleware, host string, port int, explicit []string,
+) []types.NamedMiddleware {
+	allowed := origin.ResolveAllowedOrigins(host, port, explicit)
+	if len(allowed) == 0 {
+		slog.Warn("Origin validation disabled — no allowlist configured for non-loopback bind",
+			"host", host,
+			"port", port,
+			"hint", "pass --allowed-origins=https://your-client.example to enable DNS-rebind protection",
+		)
+		return middlewares
+	}
+	middlewares = append(middlewares, types.NamedMiddleware{
+		Name:     cors.MiddlewareType,
+		Function: cors.NewHandler(allowed),
+	})
+	middlewares = append(middlewares, types.NamedMiddleware{
+		Name:     origin.MiddlewareType,
+		Function: origin.NewHandler(allowed),
+	})
+	return middlewares
 }
 
 // addExternalTokenMiddleware adds token exchange or token injection middleware to the middleware chain

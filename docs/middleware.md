@@ -960,6 +960,54 @@ Like the tool filter, the middleware forwards a request whose response it reads 
 
 **Placement**: Inside the MCP Parser, whose parse names the `initialize` and `server/discover` requests, so the middleware outside it, such as audit and the tool filter, sees the rewritten result. Behind the stdio streamable HTTP proxy, a later handshake is answered from the cached InitializeResult. The cache holds the backend's own result and the middleware rewrites each response, so every client receives the configured text once.
 
+### 14. Origin Validation and CORS Middleware
+
+**Purpose**: Protect the MCP proxy endpoint against DNS-rebinding attacks (Origin validation, per MCP 2025-11-25 §"Security Warning") and let browser-based MCP clients (e.g. the MCP Inspector) reach it (CORS).
+
+**Location**: `pkg/transport/middleware/origin` and `pkg/transport/middleware/cors`
+
+**Availability**: `thv run` (all transports, including the stdio streamable-HTTP proxy) and `thv proxy`. Both are wired centrally — `thv run` via `prependOriginMiddleware`/`prependCorsMiddleware` in `pkg/runner`, `thv proxy` via `appendOriginMiddlewares` in `cmd/thv/app/proxy.go`.
+
+**The shared allowlist**: Both middlewares derive from the same effective allowlist, resolved once by `origin.ResolveAllowedOrigins(host, port, --allowed-origins)`:
+
+- An explicit `--allowed-origins` list is used verbatim.
+- Otherwise, for a loopback bind (`localhost`/`127.0.0.1`/`::1`), the allowlist defaults to the proxy's own origin only (`http://localhost:PORT`, `http://127.0.0.1:PORT`, `http://[::1]:PORT`).
+- Otherwise (a non-loopback bind with no explicit list) the allowlist is empty and both middlewares are disabled, logged at WARN.
+
+Because CORS reads the same list, it can never grant an origin that Origin validation would reject — CORS is a strict subset. There is no separate CORS flag.
+
+**Origin validation**: When a request carries an `Origin` header not in the allowlist, it is rejected with `403` and a JSON-RPC error. Requests without an `Origin` header (non-browser clients) pass through.
+
+**CORS**: Placed just outside Origin validation so it runs first.
+
+- A **genuine preflight** — `OPTIONS` carrying `Access-Control-Request-Method` — from an **allowed** origin is answered directly with `204` and the CORS headers below; it never reaches Origin validation. (Previously these returned `405 Method Not Allowed`, the bug in #4297.)
+- A preflight from a **disallowed** origin, a bare `OPTIONS`, and every non-preflight request pass through unchanged. A preflight from a disallowed origin therefore still reaches Origin validation and gets `403`.
+- For a non-preflight request from an allowed origin, the response is decorated with `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials`, `Access-Control-Expose-Headers` and `Vary: Origin`. These are set only if an upstream handler or reverse-proxied backend has not already set `Access-Control-Allow-Origin`, so an upstream CORS policy is preserved rather than double-set.
+
+Preflight response headers:
+
+| Header | Value |
+|--------|-------|
+| `Access-Control-Allow-Origin` | the (allowed) request `Origin` |
+| `Access-Control-Allow-Methods` | `GET, POST, DELETE, OPTIONS` |
+| `Access-Control-Allow-Headers` | `Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID` |
+| `Access-Control-Expose-Headers` | `Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate` |
+| `Access-Control-Allow-Credentials` | `true` |
+| `Access-Control-Max-Age` | `86400` |
+| `Vary` | `Origin` |
+
+`WWW-Authenticate` is exposed so a browser client can read the OAuth challenge on a `401` and begin the auth flow.
+
+**CLI Usage**:
+
+```bash
+# Allow the MCP Inspector (served on :6274) to reach a proxy on loopback.
+# The loopback default only covers the proxy's own origin, so the browser
+# origin must be named explicitly.
+thv run --allowed-origins http://localhost:6274 my-server
+thv proxy my-server --target-uri http://localhost:9000 --allowed-origins http://localhost:6274
+```
+
 ## Data Flow Through Context
 
 The middleware chain uses Go's `context.Context` to pass data between components:
@@ -1378,7 +1426,7 @@ The middleware chain execution order is critical and controlled by the order in 
 - Header Forward executes close to the backend handler (innermost position)
 - OBO comes after Header Forward and before Recovery, so it has the final say on the outbound `Authorization` header; it needs the identity the Authentication Middleware publishes, which is why the operator requires `oidcConfigRef` alongside an `obo` config
 - Recovery is always last in config, making it the innermost wrapper (the chain wraps in reverse config order, so the first entry is the outermost and runs first)
-- Body-size limit and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (400/413/403) are the only ones not audited.
+- Body-size limit, CORS, and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. CORS is ordered just outside Origin validation (body-size limit remains outermost) so a genuine browser preflight from an allowed origin is answered before the Origin guard would reject the `OPTIONS` request; a `204` preflight it answers and the Origin guard's `403` are not audited. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (204/400/413/403) are the only ones not audited.
 - The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment in `WithMiddlewareFromFlags`) — both paths still run Mutating before Validating webhooks and both before Authorization.
 
 ### Client `Connection` header

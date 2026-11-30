@@ -35,7 +35,7 @@ Two webhook types are supported:
 
 A mutating webhook therefore steers what authorization (and audit, telemetry, and usage metrics) evaluates, such as the tool arguments a Cedar policy conditions on. This is intended: an operator who configures a mutating webhook — including a fail-open one — is deliberately giving it influence over policy input, not introducing an accident.
 
-A mutating webhook cannot change which call is made. The tool-call filter and the rate limiter decide on the request before mutation, so the proxy rejects a patch that changes the JSON-RPC `method` or `params.name` of the request, whichever paths the patch targets (replacing the whole `params` object with a different `name` is rejected too). Under `failurePolicy: fail` the request fails with HTTP 500 and a JSON-RPC error; under `failurePolicy: ignore` the whole patch is dropped and the request continues as received.
+A mutating webhook cannot change which call is made. The tool-call filter and the rate limiter decide on the request before mutation, so the proxy rejects a patch that changes the JSON-RPC `method` or `params.name` of the request, whichever paths the patch targets (replacing the whole `params` object with a different `name` is rejected too). The request fails with HTTP 500 and a JSON-RPC error under either failure policy: like an explicit denial, the rename is the webhook's decision rather than an operational error, so `failurePolicy: ignore` does not drop the patch and run the original call. To expose a tool under another name, use tool overrides, which rename before the tool filter decides.
 
 When configured together, the effective order is:
 

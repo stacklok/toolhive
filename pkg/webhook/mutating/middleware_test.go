@@ -519,11 +519,10 @@ func TestMutatingMiddleware_RequestIdentityChange(t *testing.T) {
 			wantStatus:    http.StatusInternalServerError,
 		},
 		{
-			name:          "rename dropped under ignore policy",
+			name:          "rename rejected under ignore policy",
 			patch:         renameToolPatch,
 			failurePolicy: webhook.FailurePolicyIgnore,
-			wantNext:      true,
-			wantStatus:    http.StatusOK,
+			wantStatus:    http.StatusInternalServerError,
 		},
 		{
 			name: "replace params object keeping the tool name",
@@ -598,6 +597,10 @@ func TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument(t *testing.T) {
 		parsed := mcp.GetParsedMCPRequest(r.Context())
 		require.NotNil(t, parsed)
 		assert.Equal(t, "DROP TABLE users", parsed.Arguments["query"], "cached parse must reflect the patched argument")
+
+		bodyBytes, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		assert.EqualValues(t, len(bodyBytes), r.ContentLength, "ContentLength must match the mutated body actually readable from r.Body")
 	})))
 
 	rr := httptest.NewRecorder()

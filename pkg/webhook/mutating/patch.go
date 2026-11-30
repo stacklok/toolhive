@@ -6,6 +6,7 @@ package mutating
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
@@ -98,4 +99,35 @@ func ApplyPatch(original []byte, patch []JSONPatchOp) ([]byte, error) {
 	}
 
 	return patched, nil
+}
+
+// changedRequestIdentity reports which member of the MCP request's identity a
+// patch changed between original and patched: "method", "params.name", or ""
+// when both are unchanged. Tool-call filtering and rate limiting decide on the
+// request before mutating webhooks run, so a webhook that changed either member
+// would execute a call those controls never evaluated. Comparing the decoded
+// requests rather than patch paths also catches a change made through an
+// ancestor, such as a replacement of the whole params object.
+func changedRequestIdentity(original, patched []byte) string {
+	originalMethod, originalName := requestIdentity(original)
+	patchedMethod, patchedName := requestIdentity(patched)
+	if !reflect.DeepEqual(originalMethod, patchedMethod) {
+		return "method"
+	}
+	if !reflect.DeepEqual(originalName, patchedName) {
+		return "params.name"
+	}
+	return ""
+}
+
+// requestIdentity decodes the method and params.name members of an MCP request.
+// A member that is absent, or a body that is not a JSON object, decodes as nil,
+// so adding or removing a member counts as a change.
+func requestIdentity(body []byte) (method, name any) {
+	var msg map[string]any
+	if err := json.Unmarshal(body, &msg); err != nil {
+		return nil, nil
+	}
+	params, _ := msg["params"].(map[string]any)
+	return msg["method"], params["name"]
 }

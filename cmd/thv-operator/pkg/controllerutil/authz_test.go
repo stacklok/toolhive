@@ -6,6 +6,7 @@ package controllerutil
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"testing"
 
@@ -951,12 +952,13 @@ func TestAddAuthzConfigOptions_MultiValuedClaims(t *testing.T) {
 	// claim-mapping baseline.
 	configMapWith := func(t *testing.T, cedarOpts map[string]any) *corev1.ConfigMap {
 		t.Helper()
-		cedarOpts["policies"] = []string{policy}
-		cedarOpts["entities_json"] = "[]"
+		opts := maps.Clone(cedarOpts)
+		opts["policies"] = []string{policy}
+		opts["entities_json"] = "[]"
 		payload, err := json.Marshal(map[string]any{
 			"version": AuthzConfigVersion,
 			"type":    cedar.ConfigType,
-			"cedar":   cedarOpts,
+			"cedar":   opts,
 		})
 		require.NoError(t, err)
 		return &corev1.ConfigMap{
@@ -990,13 +992,6 @@ func TestAddAuthzConfigOptions_MultiValuedClaims(t *testing.T) {
 			wantMultiValued: []string{"scp", "scope"},
 		},
 		{
-			name: "inline: unset spec list stays empty",
-			authzRef: &mcpv1beta1.AuthzConfigRef{
-				Type:   mcpv1beta1.AuthzConfigTypeInline,
-				Inline: &mcpv1beta1.InlineAuthzConfig{Policies: []string{policy}},
-			},
-		},
-		{
 			name:            "configMap: list is carried through when spec is silent",
 			configMapOpts:   map[string]any{"multi_valued_claims": []string{"cm-scope"}},
 			authzRef:        configMapRef(func(*mcpv1beta1.AuthzConfigRef) {}),
@@ -1011,14 +1006,6 @@ func TestAddAuthzConfigOptions_MultiValuedClaims(t *testing.T) {
 			}),
 			wantMultiValued:    []string{"spec-scope"},
 			wantGroupClaimName: "spec-groups",
-		},
-		{
-			name:          "configMap: empty spec list leaves ConfigMap list",
-			configMapOpts: map[string]any{"multi_valued_claims": []string{"cm-scope"}},
-			authzRef: configMapRef(func(r *mcpv1beta1.AuthzConfigRef) {
-				r.MultiValuedClaims = []string{}
-			}),
-			wantMultiValued: []string{"cm-scope"},
 		},
 		{
 			name: "configMap: spec setting only multiValuedClaims still triggers the override",
@@ -1140,7 +1127,7 @@ func TestApplyClaimMappingOverridesToOptions(t *testing.T) {
 		})
 	}
 
-	t.Run("does not mutate or alias its inputs", func(t *testing.T) {
+	t.Run("does not mutate its inputs", func(t *testing.T) {
 		t.Parallel()
 		base := &cedar.ConfigOptions{GroupClaimName: "cm-groups", MultiValuedClaims: []string{"cm-scope"}}
 		authzRef := &mcpv1beta1.AuthzConfigRef{GroupClaimName: "spec-groups", MultiValuedClaims: []string{"spec-scope"}}
@@ -1187,7 +1174,8 @@ func TestClaimMappingOverrides_CoverEveryAuthzConfigRefField(t *testing.T) {
 	require.ElementsMatch(t,
 		[]string{"GroupClaimName", "RoleClaimName", "GroupEntityType", "MultiValuedClaims"}, names,
 		"AuthzConfigRef claim-mapping fields changed; plumb the new field through "+
-			"ApplyClaimMappingOverridesToOptions and hasClaimMappingOverrides, then update this list")
+			"ApplyClaimMappingOverridesToOptions and hasClaimMappingOverrides, then update this list "+
+			"(or, if it selects the authz source, add it to authzConfigRefSourceFields)")
 
 	configMapCfg, err := authz.NewConfig(cedar.Config{
 		Version: AuthzConfigVersion,

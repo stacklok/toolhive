@@ -891,7 +891,6 @@ agree on the entity type. The configuration fields live on
 * `groupEntityType`: Cedar entity type used for principal parent UIDs.
   Must match the entity type used in `entitiesJson` (e.g. `ClaimGroup`
   rather than the default `THVGroup`).
-
 * `multiValuedClaims`: JWT claim names (e.g. `scope`) exposed to Cedar
   as `claimset_<name>` (a Cedar Set) in addition to `claim_<name>`.
   Policies using `principal.claimset_<name>` deny unless the claim is

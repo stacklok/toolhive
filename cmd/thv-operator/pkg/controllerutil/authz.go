@@ -306,8 +306,9 @@ func ExtractCedarAuthzOptions(cfg *authz.Config) (*cedar.ConfigOptions, error) {
 // ApplyClaimMappingOverridesToOptions is the single home of the
 // spec-over-source precedence rules for the JWT-claim mapping fields on
 // AuthzConfigRef (GroupClaimName, RoleClaimName, GroupEntityType,
-// MultiValuedClaims). It returns a new *cedar.ConfigOptions holding a copy of
-// base with every non-empty spec-level field from authzRef applied on top.
+// MultiValuedClaims). It returns a new *cedar.ConfigOptions holding a shallow
+// copy of base with every non-empty spec-level field from authzRef applied on
+// top; slices not overridden by the spec are shared with base.
 // Empty spec-level fields (an empty string, or a nil or empty
 // MultiValuedClaims list) do not override base, so a ConfigMap-supplied value
 // cannot be cleared from the spec.

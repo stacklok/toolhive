@@ -814,8 +814,13 @@ type AuthzConfigRef struct {
 	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
 	// claim's elements. When Type is "configMap", a multi_valued_claims entry
 	// in the referenced ConfigMap is overridden by this field if both are set.
+	// The override applies only when this list is non-empty: leaving it unset
+	// or setting it to an empty list keeps the ConfigMap-supplied list, so it
+	// cannot be used to clear multi_valued_claims from the ConfigMap.
 	// +optional
 	// +listType=atomic
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
 	MultiValuedClaims []string `json:"multiValuedClaims,omitempty"`
 }
 

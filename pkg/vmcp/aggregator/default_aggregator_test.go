@@ -6,6 +6,7 @@ package aggregator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/mocks"
 )
@@ -991,5 +993,147 @@ func TestDefaultAggregator_WarnsOnUnmatchedToolConfig(t *testing.T) {
 		da, ok := agg.(*defaultAggregator)
 		require.True(t, ok)
 		assert.Empty(t, da.unmatchedToolConfigWorkloads(backends))
+	})
+}
+
+func TestDefaultAggregator_PendingBackend(t *testing.T) {
+	t.Parallel()
+
+	needsAuth := authtypes.NewDelegatedAuthRequiredError("github", errors.New("needs authorization"))
+
+	t.Run("QueryCapabilities marks the backend pending", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name string
+			err  error
+			cfg  *config.AggregationConfig
+		}{
+			{name: "bare", err: needsAuth},
+			{name: "wrapped", err: fmt.Errorf("auth failed for backend: %w", needsAuth)},
+			{
+				name: "with tool overrides configured",
+				err:  needsAuth,
+				cfg: &config.AggregationConfig{Tools: []*config.WorkloadToolConfig{{
+					Workload:  "backend1",
+					Overrides: map[string]*config.ToolOverride{"x": {Name: "y"}},
+				}}},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+
+				agg := NewDefaultAggregator(mockClient, nil, tt.cfg, nil)
+				result, err := agg.QueryCapabilities(context.Background(), newTestBackend("backend1"))
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.Equal(t, "backend1", result.BackendID)
+				assert.Same(t, needsAuth, result.Pending)
+				assert.Empty(t, result.Tools)
+				assert.Empty(t, result.Resources)
+				assert.Empty(t, result.Prompts)
+			})
+		}
+	})
+
+	t.Run("other errors still drop the backend", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name string
+			err  error
+		}{
+			{name: "credential unavailable", err: authtypes.ErrDelegatedCredentialUnavailable},
+			{
+				name: "upstream token not found",
+				err:  fmt.Errorf("provider %q: %w", "github", authtypes.ErrUpstreamTokenNotFound),
+			},
+			{name: "plain error", err: errors.New("connection failed")},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+
+				agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+				result, err := agg.QueryCapabilities(context.Background(), newTestBackend("backend1"))
+				require.ErrorIs(t, err, tt.err)
+				assert.Nil(t, result)
+
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).Return(nil, tt.err)
+				_, err = agg.AggregateCapabilities(context.Background(), []vmcp.Backend{newTestBackend("backend1")})
+				require.ErrorIs(t, err, ErrNoBackendCapabilities)
+			})
+		}
+	})
+
+	t.Run("AggregateCapabilities reports pending backends", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name        string
+			pending     []string
+			healthy     []string
+			wantTools   []string
+			wantPending map[string]*authtypes.DelegatedAuthRequiredError
+		}{
+			{
+				name:        "pending-only set returns a view",
+				pending:     []string{"backend1"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"backend1": needsAuth},
+			},
+			{
+				name:        "mixed pending and healthy backends",
+				pending:     []string{"pending"},
+				healthy:     []string{"healthy"},
+				wantTools:   []string{"healthy_tool"},
+				wantPending: map[string]*authtypes.DelegatedAuthRequiredError{"pending": needsAuth},
+			},
+			{
+				name:      "no pending backend leaves Pending nil",
+				healthy:   []string{"backend1"},
+				wantTools: []string{"backend1_tool"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+				mockClient := mocks.NewMockBackendClient(ctrl)
+				isPending := map[string]bool{}
+				var backends []vmcp.Backend
+				for _, id := range tt.pending {
+					isPending[id] = true
+					backends = append(backends, newTestBackend(id))
+				}
+				for _, id := range tt.healthy {
+					backends = append(backends, newTestBackend(id))
+				}
+				mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+						if isPending[target.WorkloadID] {
+							return nil, needsAuth
+						}
+						return newTestCapabilityList(withTools(newTestTool(target.WorkloadID+"_tool", target.WorkloadID))), nil
+					}).Times(len(backends))
+
+				agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+				result, err := agg.AggregateCapabilities(context.Background(), backends)
+
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				var gotTools []string
+				for _, tool := range result.Tools {
+					gotTools = append(gotTools, tool.Name)
+				}
+				assert.Equal(t, tt.wantTools, gotTools)
+				assert.Equal(t, tt.wantPending, result.Pending)
+				assert.Nil(t, result.UnavailableLists, "a pending backend is not a failed listing")
+			})
+		}
 	})
 }

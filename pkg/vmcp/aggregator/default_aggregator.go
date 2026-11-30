@@ -5,6 +5,7 @@ package aggregator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -19,6 +20,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
@@ -112,6 +114,13 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 	// Query capabilities using the backend client
 	capabilities, err := a.backendClient.ListCapabilities(ctx, target)
 	if err != nil {
+		var dar *authtypes.DelegatedAuthRequiredError
+		if errors.As(err, &dar) {
+			slog.Debug("backend pending upstream authorization",
+				"backend", backend.ID, "provider", dar.Provider)
+			span.SetAttributes(attribute.Bool("backend.pending", true))
+			return &BackendCapabilities{BackendID: backend.ID, Pending: dar}, nil
+		}
 		return nil, fmt.Errorf("%w: %s: %w", ErrBackendQueryFailed, backend.ID, err)
 	}
 
@@ -204,13 +213,16 @@ func (a *defaultAggregator) QueryAllCapabilities(
 		return nil, ErrNoBackendCapabilities
 	}
 
+	pending := len(pendingBackends(capabilities))
 	span.SetAttributes(
 		attribute.Int("successful.backends", len(capabilities)),
+		attribute.Int("pending.backends", pending),
 	)
 
 	a.warnUnmatchedToolConfigs(backends)
 
-	slog.Info("successfully queried backends", "successful", len(capabilities), "total", len(backends))
+	slog.Info("successfully queried backends",
+		"successful", len(capabilities), "pending", pending, "total", len(backends))
 	return capabilities, nil
 }
 
@@ -503,6 +515,22 @@ func unavailableLists(capabilities map[string]*BackendCapabilities) map[string][
 	return out
 }
 
+// pendingBackends maps each queried backend that is pending upstream
+// authorization to its error, or returns nil when none is.
+func pendingBackends(capabilities map[string]*BackendCapabilities) map[string]*authtypes.DelegatedAuthRequiredError {
+	var out map[string]*authtypes.DelegatedAuthRequiredError
+	for id, caps := range capabilities {
+		if caps.Pending == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*authtypes.DelegatedAuthRequiredError)
+		}
+		out[id] = caps.Pending
+	}
+	return out
+}
+
 // AggregateCapabilities is a convenience method that performs the full aggregation pipeline:
 // 1. Create backend registry
 // 2. Query all backends
@@ -552,6 +580,7 @@ func (a *defaultAggregator) AggregateCapabilities(
 	// Update metadata with backend count
 	aggregated.Metadata.BackendCount = len(backends)
 	aggregated.UnavailableLists = unavailableLists(capabilities)
+	aggregated.Pending = pendingBackends(capabilities)
 
 	span.SetAttributes(
 		attribute.Int("aggregated.backends", aggregated.Metadata.BackendCount),

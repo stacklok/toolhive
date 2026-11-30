@@ -103,7 +103,7 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - Apply middleware chain
 - Handle sessions
 - Forward requests/responses
-- Health checking (for containers)
+- Health checking (always for containers; on by default for remote servers)
 - Expose telemetry and auth info endpoints
 
 **Implementation:**
@@ -125,8 +125,9 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - **MCP Parser** (`mcp-parser`) - JSON-RPC parsing
 - **Tool Filter** (`tool-filter`) - Filter and override tools in `tools/list` responses
 - **Tool Call Filter** (`tool-call-filter`) - Validate and map `tools/call` requests
+- **Instructions** (`instructions`) - Set the instructions of `initialize` and `server/discover` results
 - **Rate Limit** (`ratelimit`) - Per-client request rate limiting
-- **Usage Metrics** (`usagemetrics`) - Anonymous usage metrics for ToolHive development (opt-out: `thv config usage-metrics disable`)
+- **Usage Metrics** (`usagemetrics`) - Anonymous usage metrics for ToolHive development, also reported by vMCP; the fields are listed in the [middleware docs](../middleware.md#6-usage-metrics-middleware) (opt-out: `thv config usage-metrics disable`)
 - **Telemetry** (`telemetry`) - OpenTelemetry instrumentation
 - **Authorization** (`authorization`) - Cedar policy evaluation
 - **Audit** (`audit`) - Request logging
@@ -154,7 +155,7 @@ Middleware is applied in reverse configuration order, and the chain composed for
 - **Networking**: `host`, `port`, `targetPort`, `targetHost`, `isolateNetwork`, `proxyMode`
 - **Security**: `permissionProfile`, `secrets`, `oidcConfig`, `authzConfig`, `trustProxyHeaders`
 - **Observability**: `auditConfig`, `telemetryConfig`, `debug`
-- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `ignoreConfig`
+- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `instructions`, `ignoreConfig`
 - **Organization**: `group`, `containerLabels`
 - **Middleware**: `middlewareConfigs` - Dynamic middleware chain configuration
 - **Remote servers**: `remoteURL`, `remoteAuthConfig`

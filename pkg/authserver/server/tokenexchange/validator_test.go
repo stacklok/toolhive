@@ -32,12 +32,20 @@ type testJWKS struct {
 func newTestJWKS(t *testing.T) *testJWKS {
 	t.Helper()
 
+	return newTestJWKSWithKID(t, "test-key-1")
+}
+
+// newTestJWKSWithKID is newTestJWKS with a caller-chosen kid, for tests that
+// need a key the served JWKS does not contain.
+func newTestJWKSWithKID(t *testing.T, kid string) *testJWKS {
+	t.Helper()
+
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
 	jwk := jose.JSONWebKey{
 		Key:       privateKey,
-		KeyID:     "test-key-1",
+		KeyID:     kid,
 		Algorithm: string(jose.ES256),
 		Use:       "sig",
 	}
@@ -49,7 +57,7 @@ func newTestJWKS(t *testing.T) *testJWKS {
 	}
 }
 
-// publicJWKS returns the public-only JWKS, mirroring how Factory constructs
+// publicJWKS returns the public-only JWKS, mirroring how the token-exchange factory constructs
 // the validator from AuthorizationServerConfig.PublicJWKS().
 func (tj *testJWKS) publicJWKS() *jose.JSONWebKeySet {
 	return &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{tj.jwk.Public()}}
@@ -517,7 +525,7 @@ func newECDSAJWK(t *testing.T, kid string) jose.JSONWebKey {
 }
 
 // publicJWKSOf builds a JWKS containing only the public portion of each key,
-// mirroring how Factory constructs the validator from PublicJWKS().
+// mirroring how the token-exchange factory constructs the validator from PublicJWKS().
 func publicJWKSOf(keys ...jose.JSONWebKey) *jose.JSONWebKeySet {
 	public := make([]jose.JSONWebKey, len(keys))
 	for i, k := range keys {

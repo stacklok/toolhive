@@ -4,14 +4,22 @@
 package authserver
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,8 +30,8 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
+	"github.com/stacklok/toolhive/pkg/authserver/server/clientcredentials"
 	"github.com/stacklok/toolhive/pkg/authserver/server/deviceflow"
 	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
@@ -31,6 +39,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/authserver/subject"
+	"github.com/stacklok/toolhive/pkg/authserver/subjectresolver"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/bodylimit/httplimit"
@@ -56,10 +66,11 @@ type server struct {
 	// is rejected at boot rather than at first DCR resolve.
 	dcrStore storage.DCRCredentialStore
 	// upstreamRefresher is the single shared refresher instance constructed in
-	// newServer. Storing the interface type (not *upstreamTokenRefresher) keeps
-	// the nil-return contract: newUpstreamTokenRefresher returns a true nil
-	// interface when there are no upstreams, so callers can check == nil safely.
-	upstreamRefresher storage.UpstreamTokenRefresher
+	// newServer, nil when there are no upstreams. It is kept as the concrete
+	// type so a client registration switch can bump its generation; consumers
+	// of the storage.UpstreamTokenRefresher interface get it through
+	// refresherInterface.
+	upstreamRefresher *upstreamTokenRefresher
 	upstreams         []handlers.NamedUpstream
 	// trustedIssuerValidator is the single MultiIssuerTokenValidator shared by
 	// the token-exchange and JWT-bearer handlers, built in buildProvider when
@@ -114,12 +125,106 @@ func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, 
 			closeUpstreamIdleConnections(upstreams)
 			return nil, fmt.Errorf("upstream factory returned a nil provider for upstream %q", upCfg.Name)
 		}
+		issuer, subjectClaim := upstreamIdentityBinding(upCfg)
 		upstreams = append(upstreams, handlers.NamedUpstream{
 			Name: upCfg.Name, DisplayName: upCfg.DisplayName, Provider: provider,
+			Issuer: issuer, SubjectClaim: subjectClaim,
 		})
 		slog.Debug("upstream IDP provider configured", "type", upCfg.Type, "name", upCfg.Name)
 	}
 	return upstreams, nil
+}
+
+// upstreamIdentityBinding returns the (issuer, subjectClaim) stamped onto
+// provider-identity rows for upCfg. Every valid upstream gets a non-empty pair
+// so stamped rows are always distinct from legacy unstamped rows:
+//   - OIDC: the exact configured Issuer URL and SubjectClaim (default "sub"),
+//     matching the validated ID token. Config.signInUpstream and
+//     the run-config validation derive the same pair through oidcIdentityBinding.
+//   - Plain OAuth 2.0: "oauth2:<mode>:sha256:<hex>", where mode is token,
+//     userinfo or synthetic and the hash covers the lower-cased hostname of
+//     the endpoint that defines the subject (the token endpoint for token
+//     and synthetic, the userinfo endpoint for userinfo), plus the port only
+//     when it is not the scheme's default (443 for https, 80 for http). The
+//     subject claim is the extraction rule: "token:<path>",
+//     "userinfo:<json-fields>" (field order matters, the first non-empty field
+//     wins) or "synthetic".
+//
+// Only the host is hashed so that a change to the path, query, trailing slash,
+// host case, a written-out default port or a same-host endpoint move does not
+// give users new accounts, while moving to another host or a non-default port
+// does. Hashing keeps endpoint addresses out of storage and logs. The mode
+// prefix keeps plain OAuth 2.0 rows disjoint from OIDC issuers
+// and detects mode changes on the same upstream name. Synthesis mode sets
+// Identity.Synthetic=true and bypasses UserResolver, so it never writes
+// provider-identity rows; populating a distinct pair keeps the mapping total
+// across all valid configs.
+//
+// Returns ("", "") for unpopulated test-stub configs, or when the endpoint
+// cannot be parsed or has no host.
+func upstreamIdentityBinding(upCfg *UpstreamConfig) (issuer, subjectClaim string) {
+	if upCfg == nil {
+		return "", ""
+	}
+	switch {
+	case upCfg.OIDCConfig != nil && upCfg.OIDCConfig.Issuer != "":
+		return oidcIdentityBinding(upCfg.OIDCConfig.Issuer, upCfg.OIDCConfig.SubjectClaim)
+	case upCfg.OAuth2Config != nil:
+		oa := upCfg.OAuth2Config
+		mode, endpoint, claim := func() (string, string, string) {
+			switch {
+			case oa.IdentityFromToken != nil && oa.TokenEndpoint != "" && oa.IdentityFromToken.SubjectPath != "":
+				return "token", oa.TokenEndpoint, "token:" + oa.IdentityFromToken.SubjectPath
+			case oa.UserInfo != nil && oa.UserInfo.EndpointURL != "":
+				encoded, err := json.Marshal(oa.UserInfo.FieldMapping.GetSubjectFields())
+				if err != nil {
+					return "", "", ""
+				}
+				return "userinfo", oa.UserInfo.EndpointURL, "userinfo:" + string(encoded)
+			case oa.TokenEndpoint != "":
+				return "synthetic", oa.TokenEndpoint, "synthetic"
+			}
+			return "", "", ""
+		}()
+		if mode == "" {
+			return "", ""
+		}
+		issuer = oauth2BindingIssuer(mode, endpoint)
+		if issuer == "" {
+			return "", ""
+		}
+		return issuer, claim
+	}
+	return "", ""
+}
+
+// oidcIdentityBinding is the binding an OIDC upstream stamps: its issuer and
+// subject claim, which defaults to "sub". Stamping, the subject resolver and
+// the run-config validation (whose issuer field is IssuerURL) all derive the
+// binding here, so they cannot disagree on the default.
+func oidcIdentityBinding(issuer, subjectClaim string) (string, string) {
+	return issuer, cmp.Or(subjectClaim, upstream.DefaultSubjectClaim)
+}
+
+// defaultPorts maps a URL scheme to its default port, which the OAuth 2.0
+// binding ignores.
+var defaultPorts = map[string]string{"https": "443", "http": "80"}
+
+// oauth2BindingIssuer builds the stamped issuer for a plain OAuth 2.0 upstream
+// from the mode and the host of the endpoint that defines the subject. The
+// hash covers the lower-cased hostname, plus the port only when it is not the
+// scheme's default. It returns "" when the endpoint has no parseable host.
+func oauth2BindingIssuer(mode, endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if port := u.Port(); port != "" && port != defaultPorts[strings.ToLower(u.Scheme)] {
+		host = net.JoinHostPort(host, port)
+	}
+	sum := sha256.Sum256([]byte(host))
+	return "oauth2:" + mode + ":sha256:" + hex.EncodeToString(sum[:])
 }
 
 // isNilProvider reports whether an OAuth2Provider is unusable — either a nil
@@ -162,9 +267,7 @@ func closeSPIFFEBundleSourceOnConstructionError(source *spiffeMultiDomainBundleS
 	if *retErr == nil || source == nil {
 		return
 	}
-	if err := source.Close(); err != nil {
-		slog.Warn("failed to shut down SPIFFE bundle source during server construction cleanup", "error", err)
-	}
+	_ = source.Close()
 }
 
 func spiffeX509BundleSource(source *spiffeMultiDomainBundleSource) x509bundle.Source {
@@ -204,7 +307,7 @@ func loadKeyMaterial(ctx context.Context, provider keys.KeyProvider) (*keys.Sign
 // bundleSource may be nil.
 func authorizationServerParams(
 	cfg Config, signingKey *keys.SigningKeyData, additionalPublicKeys []*keys.PublicKeyData,
-	spiffeRegistry *SPIFFEAssociationRegistry, bundleSource *spiffeMultiDomainBundleSource, stor storage.Storage,
+	spiffeRegistry *SPIFFEAssociationRegistry, bundleSource *spiffeMultiDomainBundleSource,
 ) *oauthserver.AuthorizationServerParams {
 	return &oauthserver.AuthorizationServerParams{
 		Issuer:                                    cfg.Issuer,
@@ -225,18 +328,23 @@ func authorizationServerParams(
 		CIMDEnabled:                               cfg.CIMDEnabled,
 		AllowConfidentialClientRegistration:       cfg.AllowConfidentialClientRegistration,
 		AllowPrivateKeyJWTRegistration:            cfg.AllowPrivateKeyJWTRegistration,
-		HasStaticDelegateClients:                  len(cfg.DelegateClients) > 0,
+		HasStaticConfidentialClients:              cfg.hasStaticConfidentialClients(),
 		HasStaticSecretClients:                    hasSecretDelegateClient(cfg.DelegateClients),
 		InsecureAllowHTTP:                         cfg.InsecureAllowHTTP,
 		InsecureAllowConfidentialOverLoopbackHTTP: cfg.InsecureAllowConfidentialOverLoopbackHTTP,
 		ForceConfidentialRedirectURIs:             cfg.ForceConfidentialRedirectURIs,
 		HasStaticPrivateKeyJWTClients:             hasPrivateKeyJWTDelegateClient(cfg.DelegateClients),
+		SupportsSPIFFEX509ClientAuthentication:    cfg.SPIFFETrust.permitsMethod(SPIFFEAuthenticationMethodX509),
+		SupportsSPIFFEJWTClientAuthentication:     cfg.SPIFFETrust.permitsMethod(SPIFFEAuthenticationMethodJWT),
+		SupportsSPIFFEClientCredentialsGrant:      cfg.SPIFFETrust.permitsGrant(oauthproto.GrantTypeClientCredentials),
 		DisableTokenExchange:                      cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     JWTBearerGrantEnabled(cfg.TrustedIssuers),
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
+		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,
-		SPIFFEClientResolver:                      newSPIFFEClientResolver(spiffeRegistry, stor),
+		SPIFFEClientResolver:                      newSPIFFEClientResolver(spiffeRegistry),
 		SPIFFEX509BundleSource:                    spiffeX509BundleSource(bundleSource),
+		SPIFFEX509ClientMatcher:                   newSPIFFEX509ClientMatcher(spiffeRegistry),
 		SPIFFEJWTBundleSource:                     spiffeJWTBundleSource(bundleSource),
 	}
 }
@@ -271,7 +379,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 		return nil, err
 	}
 
-	oauthParams := authorizationServerParams(cfg, signingKey, additionalPublicKeys, spiffeRegistry, bundleSource, stor)
+	oauthParams := authorizationServerParams(cfg, signingKey, additionalPublicKeys, spiffeRegistry, bundleSource)
 	authServerConfig, err := oauthserver.NewAuthorizationServerConfig(oauthParams)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OAuth2 config: %w", err)
@@ -318,16 +426,17 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	// and handed to the upstream refresh guard, ensuring every path shares one
 	// process-local singleflight.Group keyed by opaque storage-row identity.
 	refresher := newUpstreamTokenRefresher(upstreams, stor, cfg.RefreshTokenLifespan)
+	refresherIface := refresherInterface(refresher)
 
 	// Create fosite provider with the configured storage decorators.
 	slog.Debug("creating fosite OAuth2 provider")
-	fositeProvider, trustedIssuerValidator, err := buildProvider(cfg, authServerConfig, stor, refresher, upstreams)
+	fositeProvider, trustedIssuerValidator, err := buildProvider(cfg, authServerConfig, stor, refresherIface, upstreams)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create fosite OAuth2 provider: %w", err)
 	}
 
 	handlerInstance, err := handlers.NewHandler(fositeProvider, authServerConfig, stor, upstreams,
-		buildHandlerOptions(refresher, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs)...)
+		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
@@ -366,6 +475,10 @@ func prepareServerStorageAndRegisterClients(
 ) {
 	if stor == nil {
 		return nil, nil, nil, nil, fmt.Errorf("storage is required")
+	}
+	if storage.IsUserKeyed(stor) {
+		return nil, nil, nil, nil, errors.New("storage already contains the user-keyed upstream storage layer: " +
+			"the server adds it itself when UserKeyedUpstreamStorage is set, so pass storage without it")
 	}
 
 	// Storage no longer embeds DCRCredentialStore (the embed widened secret
@@ -407,7 +520,16 @@ func prepareServerStorageAndRegisterClients(
 	if retErr = registerDelegateClients(ctx, prepared, delegates); retErr != nil {
 		return nil, nil, nil, nil, retErr
 	}
-	warnBlanketSelfIssuedExchange(cfg.DelegateClients, JWTBearerGrantEnabled(cfg.TrustedIssuers))
+	warnBlanketSelfIssuedExchange(cfg.DelegateClients, idJAGRedeemable(cfg.TrustedIssuers))
+	if cfg.UserKeyedUpstreamStorage {
+		// Outermost, so every consumer of the returned storage (refresher,
+		// handlers, fosite stores) reads and writes upstream rows by user.
+		wrapped, err := storage.NewUserKeyedUpstreamStorage(prepared)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		prepared = wrapped
+	}
 	return prepared, dcrStore, bundleSource, spiffeRegistry, nil
 }
 
@@ -421,8 +543,8 @@ func delegateClientIDs(delegateClients []DelegateClient) []string {
 }
 
 // explicitGrantClientIDs lists the IDs of delegate clients that set
-// grant_types explicitly. The ID-JAG handler gates these clients on the
-// jwt-bearer grant.
+// grant_types explicitly. See idJAGExplicitGrantClientIDs for the full set the
+// ID-JAG handler gates on the jwt-bearer grant.
 func explicitGrantClientIDs(clients []DelegateClient) []string {
 	var ids []string
 	for _, c := range clients {
@@ -433,11 +555,43 @@ func explicitGrantClientIDs(clients []DelegateClient) []string {
 	return ids
 }
 
+// delegateAccessTokenLifespans maps each delegate client that sets its own
+// access-token lifespan to that lifespan. It is nil when none does.
+func delegateAccessTokenLifespans(clients []DelegateClient) map[string]time.Duration {
+	var lifespans map[string]time.Duration
+	for _, c := range clients {
+		if c.AccessTokenLifespan == 0 {
+			continue
+		}
+		if lifespans == nil {
+			lifespans = make(map[string]time.Duration)
+		}
+		lifespans[c.ClientID] = c.AccessTokenLifespan
+	}
+	return lifespans
+}
+
+// idJAGExplicitGrantClientIDs lists the clients whose registered grant_types
+// the ID-JAG handler enforces: delegate clients that set grant_types
+// explicitly, and every configured SPIFFE association client. SPIFFE
+// associations are gated too because their static clients carry only the
+// grants the association declares, never jwt-bearer; without this, a
+// jwt-bearer ID-JAG bound to such a client_id would redeem despite the
+// association's grant policy. DCR and CIMD clients
+// are deliberately not in the set and are not held to their grant types.
+func idJAGExplicitGrantClientIDs(cfg Config) []string {
+	ids := explicitGrantClientIDs(cfg.DelegateClients)
+	for _, association := range cfg.SPIFFETrust.Associations() {
+		ids = append(ids, association.ClientID())
+	}
+	return ids
+}
+
 // newClientAdmissionStorage wraps stor so a configured client is served only
 // while cfg declares it. Consent-exempt IDs deliberately do not vouch. It must
-// sit below the CIMD decorator: callbackClient's fallback (ClientStoreBelowCIMD)
-// and CIMD's persisted-row fallback read below that decorator and must still
-// pass admission.
+// sit below the CIMD decorator: the continuation fallback NewHandler selects
+// (ClientStoreBelowCIMD) and CIMD's persisted-row fallback read below that
+// decorator and must still pass admission.
 func newClientAdmissionStorage(cfg Config, stor storage.Storage) (storage.Storage, error) {
 	admission, err := storage.NewClientAdmissionStorage(stor, delegateClientIDs(cfg.DelegateClients))
 	if err != nil {
@@ -525,8 +679,9 @@ func registerDelegateClients(ctx context.Context, stor storage.Storage, clients 
 
 // warnBlanketSelfIssuedExchange logs a startup WARN for every delegate client
 // that may exchange any user's self-issued token, i.e. one whose token_exchange
-// block does not restrict self_issued_subject_tokens.
-func warnBlanketSelfIssuedExchange(delegateClients []DelegateClient, jwtBearerEnabled bool) {
+// block does not restrict self_issued_subject_tokens. idJAGRedeemable reports
+// whether a trusted issuer accepts id_jag assertions.
+func warnBlanketSelfIssuedExchange(delegateClients []DelegateClient, idJAGRedeemable bool) {
 	for _, delegateClient := range delegateClients {
 		if delegateClient.TokenExchange.Restricted() {
 			continue
@@ -536,12 +691,12 @@ func warnBlanketSelfIssuedExchange(delegateClients []DelegateClient, jwtBearerEn
 		}
 		// A client with grant_types or private_key_jwt must declare its mode,
 		// so reaching here means it chose any explicitly. A client without
-		// grant_types can also redeem an ID-JAG when jwt-bearer is enabled,
-		// minting its own self-issued tokens to exchange.
+		// grant_types can also redeem an ID-JAG when a trusted issuer accepts
+		// id_jag assertions, minting its own self-issued tokens to exchange.
 		if trustModeRequired(delegateClient.GrantTypes, delegateClient.TokenEndpointAuthMethod) {
 			attrs = append(attrs, "explicit_any", true)
 		}
-		if len(delegateClient.GrantTypes) == 0 && jwtBearerEnabled {
+		if len(delegateClient.GrantTypes) == 0 && idJAGRedeemable {
 			attrs = append(attrs, "redeems_id_jag", true)
 		}
 		slog.Warn("delegate client has blanket self-issued token exchange rights: "+
@@ -553,11 +708,10 @@ func warnBlanketSelfIssuedExchange(delegateClients []DelegateClient, jwtBearerEn
 
 // decorateStorageForSPIFFE resolves the immutable association registry from the
 // validated SPIFFE trust model and installs the static overlay outside CIMD.
-// A nil cfg.SPIFFETrust means no SPIFFE associations are configured, which
-// yields a nil registry and leaves the storage chain unchanged. The returned
+// The registry is nil when no SPIFFE trust is configured or the trust config has
+// no associations, and the storage chain is then left unchanged. The returned
 // registry is also wired onto the fosite client-authentication strategy by the
-// caller (see newSPIFFEClientResolver); it is nil when no SPIFFE trust is
-// configured.
+// caller (see newSPIFFEClientResolver).
 func decorateStorageForSPIFFE(
 	ctx context.Context, cfg Config, stor storage.Storage,
 ) (storage.Storage, *SPIFFEAssociationRegistry, error) {
@@ -572,11 +726,7 @@ func decorateStorageForSPIFFE(
 	if err != nil {
 		return nil, nil, err
 	}
-	clients, err := registry.staticClients()
-	if err != nil {
-		return nil, nil, fmt.Errorf("build SPIFFE static clients: %w", err)
-	}
-	stor, err = storage.NewSPIFFEStorageDecorator(ctx, stor, clients)
+	stor, err = storage.NewSPIFFEStorageDecorator(ctx, stor, registry.staticClients())
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize SPIFFE client overlay: %w", err)
 	}
@@ -589,28 +739,39 @@ func decorateStorageForSPIFFE(
 // X.509-SVID and a JWT-SVID for the same association cannot reach different
 // authorization outcomes.
 //
-// It returns a nil resolver when no SPIFFE trust is configured. Returning a
-// non-nil func closing over a nil registry would make the strategy's
-// resolver != nil check pass when nothing is actually configured.
+// It returns a nil resolver when no SPIFFE trust or no SPIFFE association is
+// configured. Returning a non-nil func closing over a nil registry would make
+// the strategy's resolver != nil check pass when nothing is actually
+// configured.
 //
 // Method uses the shared leaf-package type because package server cannot
 // import authserver (authserver imports server). Package authserver aliases
 // that type, so both sides share one set of method values.
-func newSPIFFEClientResolver(
-	registry *SPIFFEAssociationRegistry, stor storage.Storage,
-) oauthserver.SPIFFEClientResolver {
+func newSPIFFEClientResolver(registry *SPIFFEAssociationRegistry) oauthserver.SPIFFEClientResolver {
 	if registry == nil {
 		return nil
 	}
 	return func(
-		ctx context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
+		_ context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
+		credentialExpiry time.Time,
 	) (fosite.Client, error) {
-		principal, err := registry.Resolve(spiffeID, clientID, method)
+		client, err := registry.Resolve(spiffeID, clientID, method, credentialExpiry)
 		if err != nil {
 			return nil, err
 		}
-		return stor.GetClient(ctx, principal.ClientID())
+		return client, nil
 	}
+}
+
+// newSPIFFEX509ClientMatcher returns the matcher the client-authentication
+// strategy uses to select the X.509 arm, or nil when no SPIFFE trust or no
+// SPIFFE association is configured, like newSPIFFEClientResolver. A method
+// value on a nil registry would be non-nil.
+func newSPIFFEX509ClientMatcher(registry *SPIFFEAssociationRegistry) oauthserver.SPIFFEX509ClientMatcher {
+	if registry == nil {
+		return nil
+	}
+	return registry.usesX509
 }
 
 // decorateStorageForCIMD wraps stor with the CIMD decorator when CIMD is
@@ -661,6 +822,12 @@ func JWTBearerGrantEnabled(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 	return false
 }
 
+// idJAGRedeemable reports whether any trusted issuer accepts id_jag assertions.
+func idJAGRedeemable(trustedIssuers []tokenexchange.TrustedIssuer) bool {
+	return len(tokenexchange.IssuersAcceptingAssertionType(
+		trustedIssuers, tokenexchange.JWTBearerAssertionTypeIDJAG)) > 0
+}
+
 // exchangeRefreshTokenCaps converts a delegate client's exchange_refresh_tokens
 // block into the lifetime caps of its token-exchange policy, keyed by the
 // token-type URN of the grant. A nil block gives nil; an empty cap is left out.
@@ -690,9 +857,15 @@ func exchangeRefreshTokenCaps(block *DelegateClientExchangeRefreshTokens) (map[s
 // configuredClientPolicies builds the token-exchange policy of every delegate
 // client whose self_issued_subject_tokens is restricted, keyed by client_id; an
 // entry means restricted. A client with any, or without a token_exchange block,
-// gets no entry and so keeps blanket trust of self-issued subject tokens.
+// gets no entry and so keeps blanket trust of self-issued subject tokens. It binds
+// each restricted client's actor_profile to its registered validator. It relies
+// on Config.Validate having refused an unregistered or nil validator.
+//
+// It also logs once, at DEBUG, for every client that can hold ID-JAG grants
+// but has no id_jag.targets. It runs once per start, unlike config validation,
+// which can run on both the RunConfig and the Config path.
 func configuredClientPolicies(
-	clients []DelegateClient,
+	clients []DelegateClient, validators map[string]tokenexchange.ActorValidatorRegistration,
 ) (map[string]tokenexchange.ConfiguredClientPolicy, error) {
 	var policies map[string]tokenexchange.ConfiguredClientPolicy
 	for _, c := range clients {
@@ -706,13 +879,63 @@ func configuredClientPolicies(
 		if err != nil {
 			return nil, fmt.Errorf("delegate client %q: %w", c.ClientID, err)
 		}
+		idJAGTargets, err := idJAGTargetPolicies(c.TokenExchange.IDJAG)
+		if err != nil {
+			return nil, fmt.Errorf("delegate client %q: %w", c.ClientID, err)
+		}
+		if _, holdsIDJAGGrants := refreshCaps[oauthproto.TokenTypeIDJAG]; holdsIDJAGGrants && len(idJAGTargets) == 0 {
+			slog.Debug("delegate client can hold ID-JAG grants but has no id_jag.targets; it cannot mint ID-JAGs",
+				"client_id", c.ClientID)
+		}
 		policies[c.ClientID] = tokenexchange.ConfiguredClientPolicy{
 			AllowedSourceClients:  slices.Clone(c.TokenExchange.AllowedSourceClients),
 			SubjectTokenAudiences: slices.Clone(c.TokenExchange.SubjectTokenAudiences),
 			ExchangeRefreshTokens: refreshCaps,
+			IDJAGTargets:          idJAGTargets,
+			ActorProfile:          resolveActorProfile(c.TokenExchange.ActorProfile, validators),
 		}
 	}
 	return policies, nil
+}
+
+// idJAGTargetPolicies builds the runtime targets of an id_jag block, keyed by
+// the issuer exactly as configured, with the default lifetime applied. A nil block gives nil.
+func idJAGTargetPolicies(block *DelegateClientIDJAG) (map[string]tokenexchange.IDJAGTarget, error) {
+	if block == nil {
+		return nil, nil
+	}
+	targets := make(map[string]tokenexchange.IDJAGTarget, len(block.Targets))
+	for i, target := range block.Targets {
+		lifetime, err := idJAGTargetLifetime(target.Lifetime)
+		if err != nil {
+			return nil, fmt.Errorf("token_exchange.id_jag.targets[%d]: %w", i, err)
+		}
+		targets[target.Issuer] = tokenexchange.IDJAGTarget{
+			Issuer:                target.Issuer,
+			ClientID:              target.ClientID,
+			Resources:             slices.Clone(target.Resources),
+			Lifetime:              lifetime,
+			RequiredSubjectClaims: slices.Clone(target.RequiredSubjectClaims),
+		}
+	}
+	return targets, nil
+}
+
+// resolveActorProfile binds a client's actor_profile to its registration, which
+// carries the validator and the ActIssuer. It returns nil for a client without a
+// profile. It does not check that the registration exists: Config.Validate has
+// already refused a profile naming a missing or nil validator.
+func resolveActorProfile(
+	profile *DelegateClientActorProfile, validators map[string]tokenexchange.ActorValidatorRegistration,
+) *tokenexchange.ActorProfile {
+	if profile == nil {
+		return nil
+	}
+	return &tokenexchange.ActorProfile{
+		Name:                       profile.Validator,
+		ActorTokenType:             profile.ActorTokenType,
+		ActorValidatorRegistration: validators[profile.Validator],
+	}
 }
 
 // discoverExchangeGrantStorage finds the optional ExchangeGrantStorage
@@ -737,10 +960,12 @@ func discoverExchangeGrantStorage(
 }
 
 // buildProvider assembles the fosite OAuth2 provider, registering the RFC 8693
-// token-exchange handler and/or the RFC 7523 JWT-bearer handler as extension
-// grants alongside the standard grants -- whichever of the two are enabled
-// for cfg (token exchange can be disabled via canonical inbound grants
-// configuration; JWT-bearer is enabled per JWTBearerGrantEnabled).
+// token-exchange handler, the RFC 7523 JWT-bearer handler, and the SPIFFE
+// client-credentials handler as extension grants alongside the standard
+// grants -- each registered only when cfg enables it (token exchange can be
+// disabled via canonical inbound grants configuration; JWT-bearer is enabled
+// per JWTBearerGrantEnabled; client credentials when a SPIFFE association
+// permits it, see SPIFFETrustConfig.permitsGrant).
 //
 // refresher is the server's shared upstream token refresher (nil without
 // upstreams) and upstreams are the resolved upstreams it refreshes, both used
@@ -756,11 +981,11 @@ func buildProvider(
 	refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
 ) (_ fosite.OAuth2Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
 	delegateIDs := delegateClientIDs(cfg.DelegateClients)
-	clientPolicies, policyErr := configuredClientPolicies(cfg.DelegateClients)
+	clientPolicies, policyErr := configuredClientPolicies(cfg.DelegateClients, cfg.ActorTokenValidators)
 	if policyErr != nil {
 		return nil, nil, policyErr
 	}
-	jwtBearerEnabled := JWTBearerGrantEnabled(cfg.TrustedIssuers)
+	jwtBearerEnabled := authServerConfig.JWTBearerGrantEnabled
 	exchangeGrantStore, storeErr := discoverExchangeGrantStorage(cfg.DelegateClients, stor)
 	if storeErr != nil {
 		return nil, nil, storeErr
@@ -799,14 +1024,16 @@ func buildProvider(
 		}
 	}()
 
+	signer := oauthserver.NewSigner(authServerConfig.SigningKey)
 	factories := make([]oauthserver.Factory, 0, 4)
-	tokenExchangeFactories, err := buildTokenExchangeFactories(cfg, delegateIDs, clientPolicies, shared, exchangeGrantStore)
+	tokenExchangeFactories, err := buildTokenExchangeFactories(
+		cfg, delegateIDs, clientPolicies, shared, exchangeGrantStore, signer)
 	if err != nil {
 		return nil, nil, err
 	}
 	factories = append(factories, tokenExchangeFactories...)
 	if jwtBearerEnabled {
-		jwtBearerFactories, err := buildJWTBearerFactories(cfg.TrustedIssuers, shared, explicitGrantClientIDs(cfg.DelegateClients))
+		jwtBearerFactories, err := buildJWTBearerFactoriesForConfig(cfg, shared, stor)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -819,6 +1046,7 @@ func buildProvider(
 		}
 		factories = append(factories, deviceFlowFactory)
 	}
+	factories = append(factories, buildSPIFFEGrantFactories(authServerConfig.SupportsSPIFFEClientCredentialsGrant)...)
 	// Refresh-grant validators go last so each runs after the built-in refresh
 	// handler has validated the grant.
 	validators, err := refreshGrantValidatorChain(cfg, stor, refresher, upstreams)
@@ -826,11 +1054,21 @@ func buildProvider(
 		return nil, nil, err
 	}
 	factories = append(factories, refreshGrantHandlerFactories(validators)...)
-	provider, err := createProvider(authServerConfig, stor, factories...)
+	provider, err := createProvider(authServerConfig, stor, signer, factories...)
 	if err != nil {
 		return nil, nil, err
 	}
 	return provider, shared, nil
+}
+
+// buildSPIFFEGrantFactories returns the grant factories SPIFFE associations
+// need beyond token exchange: the client_credentials handler, only when an
+// association grants it.
+func buildSPIFFEGrantFactories(clientCredentials bool) []oauthserver.Factory {
+	if !clientCredentials {
+		return nil
+	}
+	return []oauthserver.Factory{clientcredentials.Factory()}
 }
 
 // buildTokenExchangeFactories builds the RFC 8693 token-exchange factory
@@ -839,6 +1077,7 @@ func buildProvider(
 func buildTokenExchangeFactories(
 	cfg Config, delegateIDs []string, clientPolicies map[string]tokenexchange.ConfiguredClientPolicy,
 	shared *tokenexchange.MultiIssuerTokenValidator, exchangeGrantStore storage.ExchangeGrantStorage,
+	signer *oauthserver.Signer,
 ) ([]oauthserver.Factory, error) {
 	if cfg.DisableTokenExchange {
 		return nil, nil
@@ -854,7 +1093,8 @@ func buildTokenExchangeFactories(
 	// Registered with token exchange so a request for a refresh token
 	// always reaches it, even for a client that has not enabled the feature.
 	refreshTokenFactory, err := tokenexchange.RefreshTokenFactory(
-		clientPolicies, tokenexchange.WithExchangeGrantStorage(exchangeGrantStore))
+		clientPolicies, signer, tokenexchange.WithExchangeGrantStorage(exchangeGrantStore),
+		tokenexchange.WithIDJAGAuthorizationDetailsRegistry(cfg.AuthorizationDetailsRegistry))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create refresh token exchange factory: %w", err)
 	}
@@ -865,7 +1105,9 @@ func buildTokenExchangeFactories(
 // order: the built-in upstream refresh guard (unless disabled or there is no
 // refresher, because no upstreams are configured), then the embedder's
 // Config.RefreshGrantHandlers. The guard's set of configured providers comes
-// from upstreams, the same resolved list the refresher was built from.
+// from upstreams, the same resolved list the refresher was built from. With
+// user-keyed storage (stor is, or decorates, the user-keyed layer) the guard
+// checks only the first upstream, the identity provider.
 func refreshGrantValidatorChain(
 	cfg Config, stor storage.Storage, refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
 ) ([]fosite.TokenEndpointHandler, error) {
@@ -876,32 +1118,113 @@ func refreshGrantValidatorChain(
 	for i, u := range upstreams {
 		upstreamNames[i] = u.Name
 	}
-	guard, err := newUpstreamRefreshGuard(stor, refresher, upstreamNames)
+	newGuard := newUpstreamRefreshGuard
+	if storage.IsUserKeyed(stor) {
+		newGuard = newUserKeyedUpstreamRefreshGuard
+	}
+	guard, err := newGuard(stor, refresher, upstreamNames)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upstream refresh guard: %w", err)
 	}
 	return append([]fosite.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
 }
 
+// buildJWTBearerFactoriesForConfig builds the JWT-bearer and ID-JAG factories
+// for cfg, giving the ID-JAG factory the subject resolver when a trusted
+// issuer has subject_mode resolve, and the authorization details registry.
+func buildJWTBearerFactoriesForConfig(
+	cfg Config, shared *tokenexchange.MultiIssuerTokenValidator, stor storage.Storage,
+) ([]oauthserver.Factory, error) {
+	resolver, err := newSubjectResolver(cfg, stor)
+	if err != nil {
+		return nil, err
+	}
+	return buildJWTBearerFactories(cfg.TrustedIssuers, shared, idJAGExplicitGrantClientIDs(cfg), resolver,
+		tokenexchange.WithClientAccessTokenLifespans(delegateAccessTokenLifespans(cfg.DelegateClients)),
+		tokenexchange.WithAuthorizationDetailsRegistry(cfg.AuthorizationDetailsRegistry))
+}
+
 // buildJWTBearerFactories builds the RFC 7523 JWT-bearer factory together
-// with the bound ID-JAG factory. The bound ID-JAG handler rides the same
-// per-issuer JWT-bearer policy: enabling the grant enables both assertion
-// forms, split by JOSE typ (plain assertions to JWTBearerHandler,
-// oauth-id-jag+jwt to IDJAGHandler). explicitGrantClientIDs names the clients
-// whose registered grant_types the ID-JAG handler enforces.
+// with the bound ID-JAG factory. Both handlers are always registered with
+// JWT-bearer enabled, each tolerating an empty per-issuer policy map: an
+// assertion from an issuer that excludes its form gets the precise "issuer is
+// not enabled for this grant" rejection instead of falling through to fosite's
+// generic invalid_request. Both ride the same per-issuer JWT-bearer policy,
+// split by JOSE typ (plain assertions to JWTBearerHandler, oauth-id-jag+jwt to
+// IDJAGHandler). explicitGrantClientIDs names the clients whose registered
+// grant_types the ID-JAG handler enforces. resolver and idJAGOptions go to the
+// ID-JAG factory only.
 func buildJWTBearerFactories(
 	trustedIssuers []tokenexchange.TrustedIssuer, shared *tokenexchange.MultiIssuerTokenValidator,
-	explicitGrantClientIDs []string,
+	explicitGrantClientIDs []string, resolver subject.Resolver, idJAGOptions ...tokenexchange.FactoryOption,
 ) ([]oauthserver.Factory, error) {
 	jwtBearerFactory, err := tokenexchange.JWTBearerIssuanceFactory(trustedIssuers, shared)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create JWT-bearer factory: %w", err)
 	}
-	idJAGFactory, err := tokenexchange.IDJAGIssuanceFactory(trustedIssuers, shared, explicitGrantClientIDs)
+	idJAGFactory, err := tokenexchange.IDJAGIssuanceFactory(trustedIssuers, shared, explicitGrantClientIDs, resolver,
+		idJAGOptions...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create ID-JAG factory: %w", err)
 	}
 	return []oauthserver.Factory{jwtBearerFactory, idJAGFactory}, nil
+}
+
+// newSubjectResolver builds the resolver for resolve issuers from the first
+// (sign-in) upstream: its issuer and subject claim are the only upstream_subject
+// values the resolver accepts. It returns a nil interface, not a nil
+// *subjectresolver.Resolver, when no trusted issuer has subject_mode resolve.
+// It logs once, at WARN, when the subject claim is sub on an Okta custom
+// authorization server.
+func newSubjectResolver(cfg Config, store subjectresolver.IdentityStore) (subject.Resolver, error) {
+	if !tokenexchange.HasResolveIssuer(cfg.TrustedIssuers) {
+		return nil, nil
+	}
+	signIn := cfg.signInUpstream()
+	if signIn == nil {
+		return nil, errors.New(
+			"subject_mode resolve needs an OIDC identity provider as the first upstream")
+	}
+	providers := map[string]subjectresolver.Provider{
+		signIn.issuer: {
+			Name:         ResolveUpstreamName(cfg.Upstreams[0].Name),
+			SubjectClaim: signIn.subjectClaim,
+		},
+	}
+	if err := validateSingleIssuerPerProvider(providers); err != nil {
+		return nil, err
+	}
+	resolver, err := subjectresolver.New(providers, store)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create subject resolver: %w", err)
+	}
+	if warning, err := subject.ValidateBindingClaim(signIn.issuer, signIn.subjectClaim); err == nil && warning != "" {
+		slog.Warn(warning, "issuer", signIn.issuer, "subject_claim", signIn.subjectClaim)
+	}
+	return resolver, nil
+}
+
+// validateSingleIssuerPerProvider refuses a resolver mapping in which one
+// provider name has more than one issuer. Rows are stamped with the sign-in
+// issuer and the resolver compares them with the token's issuer, so a second
+// issuer for the same provider would never match its rows.
+func validateSingleIssuerPerProvider(providers map[string]subjectresolver.Provider) error {
+	issuersByProvider := make(map[string][]string, len(providers))
+	for issuer, p := range providers {
+		issuersByProvider[p.Name] = append(issuersByProvider[p.Name], issuer)
+	}
+	for _, name := range slices.Sorted(maps.Keys(issuersByProvider)) {
+		issuers := issuersByProvider[name]
+		if len(issuers) < 2 {
+			continue
+		}
+		slices.Sort(issuers)
+		return fmt.Errorf(
+			"subject resolver: provider %q maps to more than one issuer (%s); "+
+				"a second issuer for one provider is not supported yet because rows are stamped with the sign-in issuer",
+			name, strings.Join(issuers, ", "))
+	}
+	return nil
 }
 
 // buildDeviceFlowFactory builds the RFC 8628 device authorization grant
@@ -965,7 +1288,17 @@ func (s *server) DCRStore() storage.DCRCredentialStore {
 // path use this instance, ensuring concurrent refreshes for the same logical
 // upstream-token row are deduplicated by one process-local singleflight.Group.
 func (s *server) UpstreamTokenRefresher() storage.UpstreamTokenRefresher {
-	return s.upstreamRefresher
+	return refresherInterface(s.upstreamRefresher)
+}
+
+// refresherInterface returns r as the storage.UpstreamTokenRefresher interface,
+// or a nil interface when r is nil. A plain conversion would wrap a nil
+// pointer in a non-nil interface and defeat the `== nil` checks of consumers.
+func refresherInterface(r *upstreamTokenRefresher) storage.UpstreamTokenRefresher {
+	if r == nil {
+		return nil
+	}
+	return r
 }
 
 // newUpstreamTokenRefresher builds a refresher over the given upstreams, or nil
@@ -975,7 +1308,7 @@ func newUpstreamTokenRefresher(
 	upstreams []handlers.NamedUpstream,
 	stor storage.UpstreamTokenStorage,
 	refreshTokenLifespan time.Duration,
-) storage.UpstreamTokenRefresher {
+) *upstreamTokenRefresher {
 	if len(upstreams) == 0 {
 		return nil
 	}
@@ -983,10 +1316,17 @@ func newUpstreamTokenRefresher(
 	for _, u := range upstreams {
 		providers[u.Name] = u.Provider
 	}
+	rejected, err := newRejectedRefreshes(rejectedRefreshesMaxEntries, rejectedRefreshesTTL, time.Now)
+	if err != nil {
+		// Only reachable if the rejectedRefreshes* constants are changed to invalid values.
+		panic(err)
+	}
 	return &upstreamTokenRefresher{
 		providers:            providers,
 		storage:              stor,
 		refreshTokenLifespan: refreshTokenLifespan,
+		rejected:             rejected,
+		userKeyed:            storage.IsUserKeyed(stor),
 	}
 }
 
@@ -1012,6 +1352,11 @@ func (s *server) CloseIdleConnections() {
 }
 
 // UpdateUpstreamClientCredentials implements UpstreamCredentialsUpdater.
+//
+// A switch must go through this method for the refresher to forget the
+// refresh rejections it remembers: calling a provider's UpdateClientCredentials
+// directly bypasses that, and a rejection received under the old client keeps
+// being replayed until it expires.
 func (s *server) UpdateUpstreamClientCredentials(name string, creds upstream.ClientCredentials) error {
 	name = ResolveUpstreamName(name)
 	for _, u := range s.upstreams {
@@ -1022,15 +1367,20 @@ func (s *server) UpdateUpstreamClientCredentials(name string, creds upstream.Cli
 		if !ok {
 			return fmt.Errorf("upstream %q cannot replace its client registration", name)
 		}
-		return updater.UpdateClientCredentials(creds)
+		if err := updater.UpdateClientCredentials(creds); err != nil {
+			return err
+		}
+		// Bump after the provider has swapped; see bumpClientGeneration.
+		if s.upstreamRefresher != nil {
+			s.upstreamRefresher.bumpClientGeneration()
+		}
+		return nil
 	}
 	return fmt.Errorf("unknown upstream %q", name)
 }
 
-// Close releases resources held by the server: it drains upstream idle
-// connections, unregisters the handler's metric callback, shuts down its
-// SPIFFE bundle and trusted-issuer refresh workers, and closes storage. Shutdown
-// errors are joined and the result is retained for subsequent calls.
+// Close releases instance-owned resources, but never the borrowed storage.
+// Concurrent and repeated calls return the same joined shutdown errors.
 func (s *server) Close() error {
 	s.closeOnce.Do(func() {
 		slog.Debug("closing OAuth authorization server")
@@ -1050,9 +1400,6 @@ func (s *server) Close() error {
 			if err := s.trustedIssuerValidator.Close(); err != nil {
 				errs = append(errs, fmt.Errorf("failed to shut down trusted-issuer validator: %w", err))
 			}
-		}
-		if err := s.storage.Close(); err != nil {
-			errs = append(errs, err)
 		}
 		s.closeErr = errors.Join(errs...)
 	})
@@ -1074,9 +1421,12 @@ func (s *server) Close() error {
 //   - PKCE (RFC 7636) for public client security
 //   - Any extra factories passed in (e.g., RFC 8693 token exchange, or the
 //     embedder's Config.RefreshGrantHandlers), registered after the built-ins
+//
+// signer is the server's signer, which supplies the access-token strategy.
 func createProvider(
 	authServerConfig *oauthserver.AuthorizationServerConfig,
 	stor storage.Storage,
+	signer *oauthserver.Signer,
 	extraFactories ...oauthserver.Factory,
 ) (fosite.OAuth2Provider, error) {
 	slog.Debug("configuring fosite OAuth2 provider",
@@ -1084,33 +1434,16 @@ func createProvider(
 		"algorithm", authServerConfig.SigningKey.Algorithm,
 	)
 
-	// Convert go-jose/v4 JWK to go-jose/v3 JWK for fosite compatibility.
-	// Fosite v0.49.0 depends on go-jose/v3, while we use v4 internally.
-	// This ensures the "kid" (key ID) is included in JWT headers so resource
-	// servers can look up the correct public key from our JWKS endpoint.
-	signingKeyV3 := fositejose.ToFositeKey(authServerConfig.SigningKey)
-
 	// Create a composed token strategy:
 	// - JWT strategy (outer): signs access tokens as JWTs using the asymmetric signing key
 	// - HMAC strategy (inner): signs authorization codes and refresh tokens using HMACSecret
 	//
 	// Access tokens are JWTs so resource servers can validate them without calling us.
 	// Auth codes and refresh tokens are opaque HMAC tokens since only we validate them.
-	jwtStrategy := compose.NewOAuth2JWTStrategy(
-		func(_ context.Context) (interface{}, error) { return signingKeyV3, nil },
-		compose.NewOAuth2HMACStrategy(authServerConfig.Config),
-		authServerConfig.Config,
-	)
-	// This signer signs only access tokens: auth codes and refresh tokens use
-	// the HMAC strategy, and no ID-token strategy is registered. The type is
-	// set at signing time, not in the session, because storage persists the
-	// session's JWT header and a per-session typ would survive a configuration
-	// change across refreshes. Tokens signed through this signer get typ: at+jwt
-	// unless they set their own typ, so any future JWT that is not an access
-	// token, such as an ID-JAG (#6898), must set its own typ or sign with its
-	// own signer.
-	if authServerConfig.AccessTokenType == oauthserver.AccessTokenTypeATJWT {
-		jwtStrategy.Signer = oauthserver.NewATJWTAccessTokenSigner(jwtStrategy.Signer)
+	jwtStrategy, err := signer.AccessTokenStrategy(
+		authServerConfig.Config, authServerConfig.AccessTokenType == oauthserver.AccessTokenTypeATJWT)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build the access token strategy: %w", err)
 	}
 
 	commonStrategy := &compose.CommonStrategy{CoreStrategy: jwtStrategy}

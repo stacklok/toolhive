@@ -45,6 +45,31 @@ graph TB
     style Sentinel fill:#e8f5e9
 ```
 
+## Storage lifecycle
+
+`authserver.New` and `runner.NewEmbeddedAuthServerWithStorage` borrow supplied
+storage on both success and failure. Previously, closing either server closed
+the supplied backend, and the runner also closed it on construction errors.
+Callers must now explicitly close storage after every server and other user has
+stopped. The DCR store accessor is borrowed too; its lifetime follows the storage
+owner rather than the server instance. Construction is not transactional: a
+failure may leave writes in the borrowed backend, even though instance-owned
+runtime resources are released.
+
+`Server.Close` is safe to call concurrently or repeatedly and returns the same
+joined cleanup errors. It releases instance-owned upstream idle connections,
+metric callbacks, SPIFFE bundle workers, and trusted-issuer JWKS workers, but never
+storage. Stop accepting requests and drain in-flight requests before closing a
+superseded instance, even when its replacement shares the same backend.
+`CloseIdleConnections` remains safe on a live server, but is not a retirement
+operation: it does not stop background workers or runner DCR re-check loops.
+
+`runner.NewEmbeddedAuthServer`, which creates its own backend, retains ownership.
+It closes that backend exactly once on construction failure or shutdown, after
+runtime cleanup, even if runtime cleanup reports an error. Its `Close` also stops
+the listener and DCR re-check loops. This does not change `RedisStorage`'s own
+ownership of injected versus internally created Redis clients.
+
 ## Storage Interface
 
 The storage layer implements multiple interfaces from the [fosite](https://github.com/ory/fosite) OAuth 2.0 framework, plus ToolHive-specific extensions:
@@ -62,12 +87,17 @@ The storage layer implements multiple interfaces from the [fosite](https://githu
 - `PendingAuthorizationStorage` — In-flight authorization tracking. Interactive requests have a single-use `awaiting` consent stage before upstream login; only an `approved` record can complete a callback. Each `PendingAuthorization` carries a `BrowserBindingHash`, the SHA-256 of a random cookie value set on the user agent. The consent POST and `/oauth/callback` require the matching cookie before consuming their respective records. Only the hash is stored; an older row without a binding or approval stage cannot complete the flow and must be restarted. `PendingDeviceLogin` carries the same browser binding for the separate device-flow verification-page login, which shares `/oauth/callback`.
 - `RememberedConsentStorage` — Optional server-side browser sessions and one approval per `(userID, clientID)`. The browser holds only a random `__Host-thv_consent_<sha256>` secret; storage holds its SHA-256 digest. Each approval records the redirect URI, scopes, and resource selected for that client. Memory and Redis implement this capability; decorators expose the underlying backend via `storage.Unwrap`. See [Interactive client approval](#interactive-client-approval).
 - `UserStorage` — Internal user accounts and provider identity linking
-- `DCRCredentialStore` — DCR client metadata and credential persistence; intentionally NOT embedded in `Storage` (each backend implements it separately and call sites reach it via an explicit `stor.(DCRCredentialStore)` type assertion). Secret-based clients store hashed secrets; `private_key_jwt` clients store their inline public JWKS and signing algorithm. Outbound (upstream) registrations resolved by `pkg/auth/dcr` are keyed by `(Issuer, UpstreamID, RedirectURI, ScopesHash)` plus the optional operator-set `dcrConfig.rotationKey`. Changing the rotation key addresses a new row, so the next start registers a fresh upstream client; the previous row stays in place and carries no TTL unless the upstream asserted `client_secret_expires_at`. The client registers with the token endpoint auth method the resolver prefers among those the upstream advertises (`client_secret_basic`, then `client_secret_post`, then `none`), or with the OAuth2 upstream's `tokenEndpointAuthMethod` when it is set, for an upstream whose token endpoint does not accept the preferred method. A registration response that names another method than the configured one is refused, and so is a resolution that still names one, such as a row a replica on an older configuration stored first; the next start or recheck replaces that row. On a cache hit the resolver also checks the cached client against the upstream and replaces the row when the upstream rejects it, or when the row was registered with another method than the configured `tokenEndpointAuthMethod`, provided the store implements `dcr.Replacer`. `dcrConfig.registrationProbe` selects the check: `tokenEndpoint` (default) redeems a random authorization code and reads `invalid_client` as "gone"; `authorizationEndpoint` sends an authorization request without following redirects and reads a direct 400/401/403 carrying an RFC 6749 JSON error object with `error` `invalid_client`, `unauthorized_client` or `invalid_request` as "gone" (RFC 6749 §4.1.2.1); `none` skips the upstream check but not the method check above. Each setting has a blind spot the rotation key covers: `tokenEndpoint` misses an upstream that validates the grant before authenticating a public client (it then answers `invalid_grant` for any client_id) and skips `private_key_jwt` clients, which it cannot sign for; `authorizationEndpoint` misses an upstream that renders its unknown-client error with 200, a redirect, or a page rather than a JSON error object; with `none` only the rotation key, or a change of the configured method, retires a registration. A false rejection by either probe re-registers at every start and, when registration also fails, fails startup. The check runs at start; `dcrConfig.registrationProbeInterval` (a Go duration of at least `1m`) repeats it while the server runs. Each tick re-runs the resolution against the stored row: a rejected registration is replaced, a missing one is registered, and when the result names a different client than the one in use, including a row another replica replaced, the upstream provider switches to it in place (`upstream.ClientCredentialsUpdater`; OIDC providers also replace their ID token verifier). A failed tick is logged and leaves the provider on its current client. An authorization started under the previous client and completed after the switch redeems its code with the new client, and upstream refresh tokens bound to the previous client stop refreshing, as with a restart. Each tick sends at most one probe request to the upstream from every replica (none with `registrationProbe: none`), plus a registration request when the probe rejects the client; the `tokenEndpoint` probe appears in upstream logs as a failed code redemption, so an interval of 5m to 15m suits most upstreams. Endpoints the run config leaves to discovery follow the new registration, and each replica waits a random part of the interval before its first tick and the interval ±10% after that.
+- `DCRCredentialStore` — DCR client metadata and credential persistence; intentionally NOT embedded in `Storage` (each backend implements it separately and call sites reach it via an explicit `stor.(DCRCredentialStore)` type assertion). Secret-based clients store hashed secrets; `private_key_jwt` clients store their inline public JWKS and signing algorithm. Outbound (upstream) registrations resolved by `pkg/auth/dcr` are keyed by `(Issuer, UpstreamID, RedirectURI, ScopesHash)` plus the optional operator-set `dcrConfig.rotationKey`. `dcrConfig.clientName` sets the RFC 7591 `client_name` sent at registration; when empty, ToolHive registers as "ToolHive MCP Client". It is display-only metadata shown on the upstream's authorization screen and is never part of the registration's cache key, so changing it does not rename an already-registered client: the new value applies only the next time ToolHive registers a fresh client, for example after rotating via `rotationKey`. It is capped at 256 characters. Names with leading or trailing whitespace, or containing control or format characters, are rejected. Changing the rotation key addresses a new row, so the next start registers a fresh upstream client; the previous row stays in place and carries no TTL unless the upstream asserted `client_secret_expires_at`. The client registers with the token endpoint auth method the resolver prefers among those the upstream advertises (`client_secret_basic`, then `client_secret_post`, then `none`), or with the OAuth2 upstream's `tokenEndpointAuthMethod` when it is set, for an upstream whose token endpoint does not accept the preferred method. A registration response that names another method than the configured one is refused, and so is a resolution that still names one, such as a row a replica on an older configuration stored first; the next start or recheck replaces that row. On a cache hit the resolver also checks the cached client against the upstream and replaces the row when the upstream rejects it, or when the row was registered with another method than the configured `tokenEndpointAuthMethod`, provided the store implements `dcr.Replacer`. `dcrConfig.registrationProbe` selects the check: `tokenEndpoint` (default) redeems a random authorization code and reads `invalid_client` as "gone"; `authorizationEndpoint` sends an authorization request without following redirects and reads a direct 400/401/403 carrying an RFC 6749 JSON error object with `error` `invalid_client`, `unauthorized_client` or `invalid_request` as "gone" (RFC 6749 §4.1.2.1); `none` skips the upstream check but not the method check above. Each setting has a blind spot the rotation key covers: `tokenEndpoint` misses an upstream that validates the grant before authenticating a public client (it then answers `invalid_grant` for any client_id) and skips `private_key_jwt` clients, which it cannot sign for; `authorizationEndpoint` misses an upstream that renders its unknown-client error with 200, a redirect, or a page rather than a JSON error object; with `none` only the rotation key, or a change of the configured method, retires a registration. A false rejection by either probe re-registers at every start and, when registration also fails, fails startup. The check runs at start; `dcrConfig.registrationProbeInterval` (a Go duration of at least `1m`) repeats it while the server runs. Each tick re-runs the resolution against the stored row: a rejected registration is replaced, a missing one is registered, and when the result names a different client than the one in use, including a row another replica replaced, the upstream provider switches to it in place (`upstream.ClientCredentialsUpdater`; OIDC providers also replace their ID token verifier). A failed tick is logged and leaves the provider on its current client. An authorization started under the previous client and completed after the switch redeems its code with the new client, and upstream refresh tokens bound to the previous client stop refreshing, as with a restart. Each tick sends at most one probe request to the upstream from every replica (none with `registrationProbe: none`), plus a registration request when the probe rejects the client; the `tokenEndpoint` probe appears in upstream logs as a failed code redemption, so an interval of 5m to 15m suits most upstreams. Endpoints the run config leaves to discovery follow the new registration, and each replica waits a random part of the interval before its first tick and the interval ±10% after that.
 - `AssertionJWTConsumer` — atomic single-use consumption for validated JWT assertions. It is deliberately separate from `Storage`, so only assertion-grant composition requires replay protection.
 - `ExchangeGrantStorage` — optional server-side records behind refresh tokens issued through RFC 8693 token exchange. A callable discovers it with `storage.Unwrap(stor).(ExchangeGrantStorage)`. Memory and Redis implement it. See [Exchange grant storage](#exchange-grant-storage).
 
 **Implementation:**
 - Interface definitions: `pkg/authserver/storage/types.go`
+- Outbound DCR cache key and scope hash: `pkg/oauthproto/dcrkey` (standard library only). `storage.DCRKey` and `storage.ScopesHash` are deprecated aliases.
+- Outbound DCR persistence contract: `pkg/oauthproto/dcrstore` owns `Credentials`, the four-method `Store`, `Validate`, and the concurrent-change sentinel. The shared not-found sentinel lives in `pkg/storageerr`; `storage.ErrNotFound` is the same value, and stores signal a miss by matching it with `errors.Is`. `storage.DCRCredentials` and `storage.DCRCredentialStore` are aliases of the `dcrstore` types.
+- OAuth token-endpoint error classification: `pkg/oauthproto/oautherr` owns the transient, permanent, rejected-refresh-grant, and parse-error predicates. DCR probes, authserver upstream providers, and client token sources import it directly. Its implementation and tests have no dependency on `pkg/auth` or `pkg/authserver`. Caller-specific error wrappers, sentinels, redaction, and HTTP response mappings remain with their existing owners, unchanged.
+- Resolver boundary: `pkg/auth/dcr` must not import `pkg/authserver`. `dcr.NewStorageBackedStore` adapts any `dcrstore.Store`, including the memory and Redis backends here, and never closes or unwraps it. `dcr.NewInMemoryStore` is an operation-scoped map for CLI flows, with no sweeper or capacity limit.
+- Global resolver singleflight remains process-wide and keyed by the existing five-field encoding, not by store identity. Isolation between independent stores with identical keys is deferred; shared storage also does not provide distributed singleflight.
 - Memory backend: `pkg/authserver/storage/memory.go`
 - Redis backend: `pkg/authserver/storage/redis.go`
 
@@ -135,6 +165,56 @@ Some IdPs issue a `sub` that is unique per application. Microsoft Entra ID (work
 
 The upstream subject claim stays the same across app registrations when `subject_claim` names a cross-app claim such as Entra's `oid`. It still changes when `iss` changes, and at the user's next login after `subject_claim` is changed.
 
+### One upstream identity, one user
+
+The auth server keeps one user per identity link. Two different values describe an upstream identity, and they are not the same key:
+
+- The **link key** finds the local user. It is the upstream's `name` (the provider ID) plus the value of its `subject_claim` (`sub` when the setting is not set).
+- The **`sub_id`** records the raw `iss` and `sub` of the upstream login. It is not used to find users.
+
+Two users carry the same `sub_id` when the link key changes while the raw `iss` and `sub` stay the same. Two different `sub_id` values can also end up on one user. That happens in only two cases: for a row that carries no issuer and subject claim yet (see "Pre-upgrade unstamped rows" below), and when the raw `sub` changes under a `subject_claim` other than `sub`, because the link key (the other claim's value) stays the same. A changed issuer or subject claim on a row that already carries them is not this case: it is a binding mismatch and gives a new user.
+
+Only the first configured upstream creates users. Every login chain starts there, and later upstreams in a chain carry the user already resolved by the first one. A later upstream never creates a user or a link. If a login reaches user resolution through a later upstream without a carried user (for example a `SingleLeg` authorization that sets no `ResolvedUserID`), the auth server looks the identity link up. It resolves to the linked user when a link exists. When none does, the browser callback refuses with `access_denied` and the device flow shows a 403 page. The subject resolver for ID-JAG redemption is built from the first upstream only.
+
+Today only the browser callback and the device flow create users, both through `UserResolver.ResolveUser`. Token exchange, JWT bearer, ID-JAG redemption, delegate clients and SPIFFE client credentials only look users up, and synthetic identities skip the resolver. Any future path that creates users (for example provisioning on peer-issuer ID-JAG redemption) must go through `UserResolver` so it shares the behaviour below.
+
+A login that is in flight when the upstreams are reordered is refused if it would create a user through an upstream that is no longer first, and succeeds if that upstream's identity is already linked. A login in flight when its upstream is renamed fails earlier, with `server_error`, because the old name is no longer configured. In both cases the person starts the login again.
+
+When two first logins for the same identity run at the same time, the identity link is written only if no link exists yet, on both the memory and Redis backends. The login that loses reads the link the winner wrote, rolls back the user it created, and returns the winner's user, so both logins get the same user. If reading the winner's user fails, the losing login fails with `server_error` and the person signs in again. Every failed link write is settled by reading the link before anything is deleted, because the error may not say whether the write committed (for example a lost reply from Redis). The resolver keeps its own user if the link points at it. It adopts the owner's user if the link points elsewhere and that row's binding matches or the row is unstamped; a row bound to another issuer or subject claim is never adopted. If the link is gone, or still bound to another issuer or subject claim, it deletes its own user only when the error proves its write did not land (the link already existed, or the row changed before a replacement), and returns the error. If the link cannot be read, it deletes nothing and returns the error: a write that timed out can still commit after the read. A user row left without a link is harmless, because nothing resolves to it.
+
+Which key a change affects decides what happens:
+
+- **Link key changes, raw `iss` and `sub` stay the same.** The next login creates a new user, so one person has two users with the same `sub_id`. This happens when:
+  - the value of `subject_claim` changes for one person (for example `subject_claim` is `email` or `preferred_username` and the user's email changes);
+  - `subject_claim` itself is changed to a claim with a different value for that person (this also gives a new ToolHive `sub`);
+  - the first upstream is renamed, because the link key uses the upstream name and existing links no longer match;
+  - the upstreams are reordered so that another upstream is first. Existing links are kept, but the new first upstream has no links of its own, so it creates new users.
+- **Link key stays the same, `iss` or `subject_claim` changes.** Each `ProviderIdentity` row records the `Issuer` and `SubjectClaim` that created it alongside `UserID`, `ProviderID`, and `ProviderSubject`.
+  - For OIDC upstreams, `Issuer` is the exact configured issuer URL and `SubjectClaim` is `subject_claim` (`sub` when unset).
+  - For plain OAuth 2.0 upstreams, `Issuer` is `oauth2:<mode>:sha256:<hex>`, where `<mode>` is `token` (`identity_from_token`), `userinfo` or `synthetic`, and `<hex>` is the SHA-256 of the lower-cased hostname of the endpoint, followed by the port only when it is not the scheme's default (443 for `https`, 80 for `http`). The endpoint is the one that defines the subject: the token endpoint for `token` and `synthetic`, the userinfo endpoint for `userinfo`. `SubjectClaim` is the extraction rule (`token:<subject_path>`, `userinfo:<json-subject-fields>`, or `synthetic`). Only the host and a non-default port are used. A change to an endpoint's path, query string, trailing slash or host case, writing out the scheme's default port, a change of scheme on an endpoint with no explicit port, or a move to another endpoint on the same host does not give users new accounts. A different host or a non-default port does. No endpoint address is written to storage or logs. The `oauth2:` prefix keeps plain OAuth 2.0 rows disjoint from OIDC `http://`/`https://` issuers. Synthesis mode bypasses `UserResolver` and writes no rows. These edits to a plain OAuth 2.0 upstream give users new accounts:
+    - the host of the identity endpoint, or its port when the port is not the scheme's default;
+    - the mode (for example adding `identity_from_token` to an upstream that used `userinfo`);
+    - `subject_path`;
+    - the `subject_fields` list or its order, including adding a fallback field (the first non-empty field wins, so order matters).
+  - A lookup matches only when the row's stored `Issuer` and `SubjectClaim` equal the upstream's current values (exact string comparison). Half-stamped rows fail closed.
+  - **Mismatch at sign-in:** Treated as not found. For the first upstream, sign-in creates a new local user and atomically replaces the row via the optional `ProviderIdentitySwapper.CompareAndSwapProviderIdentity` capability (keeping the `(provider, subject)` key shape, detaching the old user's reverse index, and leaving the old user untouched). Concurrent sign-ins under the new configuration still settle on one new user, and the resolver never adopts a row carrying a different issuer or subject claim. Storage without the capability refuses instead, because adopting the old row's user would hand the old account to a different person. Both refusals use the same error (`ErrIdentityBindingMismatch`): the browser callback answers `access_denied` with a hint that the account's identity link was created under a different issuer or subject claim, and the device flow shows a 403 page. The server logs one `WARN` naming the provider, without the subject or user ID.
+  - **Mismatch on a later upstream:** Chained later legs carry the first leg's user and never check their own rows. Only a `SingleLeg` authorization through a later upstream checks the binding. A mismatch there is refused with `access_denied` until the row is removed, and the row is not modified. The device flow always uses the first upstream, so it never reaches this case.
+  - **Mismatch on a remembered approval:** The callback reads the identity once, through a lookup that never creates or replaces a user or a link. It accepts the row only when its binding matches (or it is unstamped), it belongs to the user the approval was granted to, and that user exists. Otherwise it deletes the server-side remembered consent session and returns `access_denied`; the next attempt shows the consent screen. An unstamped row with the right owner is accepted and stamped. A storage read failure returns `server_error` and deletes nothing.
+  - **Mismatch at ID-JAG subject resolution:** Refused with `subject_unknown` without writing to storage. The resolver compares the row with the issuer and subject claim of the token being resolved, which for the sign-in upstream are the values sign-in stamps.
+  - **Pre-upgrade unstamped rows (both `Issuer` and `SubjectClaim` empty):** Treated as created under the current configuration on first match. Rows are stamped only at an interactive sign-in: the resolver loads the existing user, atomically stamps `Issuer` and `SubjectClaim` in place (preserving `LinkedAt` and `LastUsedAt`), and emits a single `WARN` per resolver (there is one resolver per server instance) without subject or user identifiers. If the stamp loses a race with a concurrent write, the row is read again and the decision is made once more; a second loss is an error, never the user loaded before the stamp. A transient storage error while stamping is logged at `WARN` and the sign-in continues unstamped. A storage wrapper that sits over real provider-identity rows should forward `ProviderIdentitySwapper`. A plain `struct{ storage.Storage }` embed does not, and `ProviderIdentitySwapperFor` follows `Unwrap()` only through types that carry the package's decorator marker, so an outside wrapper must implement the method itself. Storage that serves identity rows itself (for example one that builds each row from a directory service and refuses writes) should leave it unimplemented, and must not fill in `Issuer` or `SubjectClaim` on the rows it returns unless it computes them exactly as the auth server does, because a differing value is refused as a binding mismatch. External storage decorators that do not implement `ProviderIdentitySwapper` are never unwrapped past by `ProviderIdentitySwapperFor`; they match unstamped rows without writing and refuse stamped mismatches. The first unstamped match per resolver on such storage is logged once at `INFO`, naming only the provider ID; later ones are logged at `DEBUG`. ID-JAG subject resolution accepts unstamped rows read-only and logs once per resolver at `WARN` that the row was accepted read-only and that sign-in stamps it when the storage supports compare-and-swap.
+
+### Migrating identity providers or subject claims
+
+A row written before the upgrade stays unstamped until its user signs in interactively. Stamping never finishes by itself, and the auth server has no way to show how many rows are still unstamped. If an upstream's issuer or subject claim changes while such rows remain, the first person at the new configuration who presents the same subject value takes over that account, through both sign-in and, once enabled, ID-JAG resolution. To avoid this, do the upgrade and any repoint in separate rollouts, with enough time between them for users to sign in. If old accounts must not carry over at all, use a fresh store. The statements below about new local accounts and `subject_unknown` apply only to rows that were stamped under the old configuration.
+
+1. **Upgrade first, migrate second.** Roll out a binary that stamps `Issuer` and `SubjectClaim` in one rollout, and change an upstream's `issuer` or `subject_claim` in a later one. An unstamped row matches whichever configuration sees it first.
+2. **Expect new local accounts for stamped rows.** Each such user's next sign-in creates a new ToolHive `User.ID` and atomically replaces the `(provider, subject)` link; the old user record stays untouched in storage. Downstream provider connections tied to the old user do not carry over, so users must reconnect them.
+3. **Existing tokens and refresh.** Existing access and refresh tokens keep the old account. Refresh grants keep working until the upstream rejects the refresh, which may never happen after a claim-only change, and a stored upstream refresh token can also be sent to the new identity provider. Revoke existing sessions before repointing an upstream. See the issue "Refresh tokens are sent to a repointed upstream's new IdP" (#7333).
+4. **Remembered consent and ID-JAG.** A browser with a remembered consent session receives one `access_denied` that deletes the server-side session, so the next attempt shows the consent screen. Once delegated access is turned on (`subject_mode: resolve` is refused earlier, before the resolver runs, until then), ID-JAG redemptions return `subject_unknown` for the new issuer or claim until each user completes an interactive sign-in under the new configuration.
+5. **In-flight flows.** A device confirmation or browser authorization that starts before a cutover and finishes after it completes for the user it resolved when it started.
+6. **Stop all replicas before repointing.** During a repoint, replicas on the old configuration and replicas on the new one that share one Redis store replace each other's rows and mint extra users. This orphans users and drops their upstream connections; it does not let one person take over another's account. Stop all replicas before changing the upstream configuration, then start them with the new one. For a manual deployment, scale to zero, change the configuration, and scale back up. For an operator-managed deployment, the operator does not set a Deployment strategy and exposes no setting for one, so a config change rolls out with the Kubernetes default rolling update. Set `spec.replicas` to `0` on the `MCPServer` (proxy runner), `VirtualMCPServer` or `MCPRemoteProxy` that serves the auth server (pause any HPA that manages the replicas first), wait for the pods to terminate, change the upstream configuration, then set `spec.replicas` back.
+7. **Renaming is not isolation.** At every startup the legacy-data migration copies rows stored under the old protocol-name keys (`oidc`, `oauth2`) to each upstream's current name, unstamped. A new upstream name can therefore still inherit old accounts. The way to isolate is a fresh Redis store. A new `keyPrefix` works only with a hand-written RunConfig; operator-managed workloads cannot set it.
+
 ### Upstream IdP notes
 
 **Microsoft Entra ID.**
@@ -176,7 +256,7 @@ Every JWT has a JOSE header, and its `typ` member says what kind of JWT it is. B
 
 The setting is Go-only. Set `authserver.Config.AccessTokenType`, or pass `runner.WithAccessTokenType`. The accepted values are `""` and `"JWT"` (the default) and `"at+jwt"`. Any other value makes server construction fail. The setting is not a RunConfig field, so config files, the CLI and operator CRDs cannot set it yet.
 
-When the value is `at+jwt`, every JWT access token the server issues gets that type. This covers the authorization code grant (with PKCE), the refresh grant, the device code grant, RFC 8693 token exchange, the RFC 7523 JWT-bearer grant and ID-JAG redemption. This server has no client credentials grant. Refresh tokens and authorization codes are opaque HMAC tokens, not JWTs, so the setting does not change them. An ID-JAG this server may issue in the future keeps its own type, `oauth-id-jag+jwt`.
+When the value is `at+jwt`, every JWT access token the server issues gets that type. This covers the authorization code grant (with PKCE), the refresh grant, the device code grant, RFC 8693 token exchange, the RFC 7523 JWT-bearer grant, ID-JAG redemption and the SPIFFE client credentials grant. The client credentials grant uses the same access-token strategy as the others, so it gets the same `typ`. Refresh tokens and authorization codes are opaque HMAC tokens, not JWTs, so the setting does not change them. An ID-JAG this server may issue in the future keeps its own type, `oauth-id-jag+jwt`.
 
 The type is written when a token is signed. It is not stored with the session. A change therefore takes effect at the next refresh, including for sessions created before the change.
 
@@ -190,6 +270,20 @@ Compatibility warning: some resource servers reject `at+jwt` by default. Java re
 
 The default may switch to `at+jwt` in a later release, once the setting is also a RunConfig field.
 
+## Non-fatal secondary chain legs
+
+By default, a failed leg of a multi-upstream authorization chain ends the authorization with an error to the client. An embedder can opt in to treating a failed leg after the first as skipped. When using the runner, pass `runner.WithNonFatalSecondaryLegs()`. When calling `authserver.New` directly, set `authserver.Config.NonFatalSecondaryLegs`. It is not a RunConfig field, so config files, the CLI and operator CRDs cannot set it.
+
+With the option on, these failures on a non-first leg are recorded and the walk goes on to the next missing leg: an error the upstream IdP returns in place of a code, a failed code exchange or identity resolution (ID token, userinfo, or token-derived subject) at the leg's callback, and a failure to build the leg's authorization URL. Each skipped leg is logged once at WARN with the provider name and failure class. The walk stores nothing for the skipped leg. A credential stored by an earlier authorization is left in place.
+
+These stay fatal whatever the setting is: any failure on the first (identity) leg, a `SingleLeg` authorization, a missing, unknown, expired or replayed state, a failed browser-binding check, the consent-stage check, a pending whose stored redirect URI cannot be parsed, an upstream provider that is not configured, and any storage failure.
+
+Skipped legs are carried in the `skipped_upstreams` field of the stored `PendingAuthorization` (Redis JSON, omitted when empty), so the next leg's callback does not prompt for them again. The handler validates the field when it loads the pending: every entry must be a member of the carried chain, must not be the first upstream, and must not repeat. A first-leg pending that carries a chain or skipped legs is rejected too. A pending that fails validation ends the authorization with a server error.
+
+Because a kept credential may be unusable, the option has a caveat. ToolHive's token validator and the upstream refresh guard treat an unusable stored credential as fatal for the whole session. With storage that keeps credentials across authorizations, a kept credential that cannot be refreshed makes the issued token unusable until the credential is replaced.
+
+During a rolling upgrade, an older replica does not know `skipped_upstreams`. If it handles the callback of a leg that carries the field, it drops the field when it stores the next pending, and it then prompts the skipped leg again. A second failure on that leg is fatal. A replica with the option off still honours skips that another replica recorded, for the life of that pending (10 minutes). Upgrade every replica before enabling the option. Before rolling back to an older version, turn the option off and let in-flight authorizations drain.
+
 ## Callback identity and storage context
 
 The first upstream callback passes an `upstreamfilter.FilterPrincipal` to `upstreamfilter.UpstreamFilter`. Both contracts are owned by `pkg/authserver/upstreamfilter`, which does not depend on the root authserver, server, or storage packages. Go embedders implement this contract and set `authserver.Config.UpstreamFilter` without importing HTTP handlers. Previously these contracts were owned by `pkg/authserver/server/handlers`; `handlers.FilterPrincipal` and `handlers.UpstreamFilter` remain type aliases, so existing implementations and `handlers.WithUpstreamFilter` calls remain source-compatible. This changes import ownership only, not authorization behavior.
@@ -201,6 +295,13 @@ The first upstream callback passes an `upstreamfilter.FilterPrincipal` to `upstr
 The server owns the credential-free canonical-user context contract in `pkg/authserver/identity`: `WithCanonicalUser` writes the explicit storage user and `CanonicalUserFromContext` reads only that key. An empty setter value leaves the context unchanged. This context value identifies which user storage should key on; it is not bearer authentication and does not establish an authenticated principal. The server getter intentionally does not interpret host identity-only contexts.
 
 ToolHive bridges its host API to this contract: `auth.PlatformUserContextKey` aliases the server key, `auth.WithPlatformUser` and `auth.PlatformUserFromContext` wrap the server helpers, and `auth.CanonicalUserFromContext` checks the explicit key first, then falls back to the host `Identity.PlatformUserID`, typically attached on authenticated request paths. Context lookup alone is not proof of authentication. A direct explicit value, including an empty string, takes precedence. Host storage decorators that require this identity fallback must use the host getter or provide an explicit adapter; using the server getter alone on an identity-only host context will not resolve a user.
+
+The device flow sets the canonical user to the resolved user of the confirmed
+device code before it stores upstream tokens, with the option on or off. With
+the option on, the refresher reads only through the user-keyed layer, which
+refuses a row owned by another user with `ErrInvalidBinding`.
+
+On the token validator's upstream load path for tokens of the embedded issuer, the explicit key is always set and the identity fallback is not used; see [Validator rule for embedded-issuer tokens](#validator-rule-for-embedded-issuer-tokens).
 
 The group-based implementation in `pkg/authserver/upstreamfilter` strictly decodes claims with `pkg/oauthproto/claims.DecodeStringArray`; absent, malformed, or mixed-type group claims fail closed. The decoder belongs to the OAuth protocol claims package, not ToolHive's general `pkg/auth` package.
 
@@ -220,7 +321,7 @@ An operator opt-in path that extracts identity claims directly from the token en
 
 **`UserResolver` interaction.** Because `Identity.Synthetic` is false, `callback.go` takes the normal path: `UserResolver.ResolveUser` runs, a row is created (or looked up) in `UserStorage`, a provider-identities entry is written, and `UpdateLastAuthenticated` is called. `UpstreamTokens.UserID` carries the resolved internal user UUID, not the raw operator-supplied subject string.
 
-**Reverse-index implication (Redis backend).** Stable user IDs mean `KeyTypeUserUpstream` works as designed — one set per user accumulates session IDs across re-authentications. No set churn.
+**Reverse-index implication (Redis backend).** Stable user IDs mean `KeyTypeUserUpstream` works as designed — one set per user accumulates that user's upstream row keys across re-authentications. No set churn.
 
 **Operator visibility.** The `IdentitySynthesized` condition does not fire for upstreams using `IdentityFromToken`. `SyntheticIdentityUpstreams()` (the controller-side predicate that drives the condition) skips upstreams where either `userInfo` or `identityFromToken` is configured — only the dual-unconfigured case is reported as synthesis-mode.
 
@@ -243,7 +344,7 @@ Reached when both `IdentityFromToken` is unconfigured AND `userInfo` is absent. 
 
 **`UserResolver` bypass.** The bypass is gated on `Identity.Synthetic` in `callback.go` — synthesis is the only path that sets this field. Synthetic identities skip `UserResolver.ResolveUser` entirely — no row is created in `UserStorage`, no entry is written to provider-identities, and `UpdateLastAuthenticated` is not called. The synthesized subject rotates per access token, so persisting it would create a fresh `users` row on every re-authentication. `UpstreamTokens.UserID` therefore carries the `tk-…` value directly rather than a stable internal UUID.
 
-**Reverse-index implication (Redis backend).** The `KeyTypeUserUpstream` secondary-index set under `thv:auth:{ns:name}:user:upstream:{userID}` is designed around stable user IDs — one set per user, holding all of that user's session IDs. Under synthesis the userID rotates with every re-authentication, so each session lands in its own one-element set. Reads continue to work, but set churn is much higher than under OIDC. The existing TODO in `pkg/authserver/storage/redis.go` (on `warnOnCleanupErr`) to scan and clean up stale secondary-index entries applies, and synthesis-mode workloads make a periodic scan more important.
+**Reverse-index implication (Redis backend).** The `KeyTypeUserUpstream` secondary-index set under `thv:auth:{ns:name}:user:upstream:{userID}` is designed around stable user IDs — one set per user, holding the keys of all of that user's upstream token rows (one per session and provider). Under synthesis the userID rotates with every re-authentication, so each session lands in its own one-element set. Reads continue to work, but set churn is much higher than under OIDC. The existing TODO in `pkg/authserver/storage/redis.go` (on `warnOnCleanupErr`) to scan and clean up stale secondary-index entries applies, and synthesis-mode workloads make a periodic scan more important.
 
 **Operator visibility.** When at least one configured OAuth2 upstream has both `userInfo` and `identityFromToken` unconfigured, the controller surfaces the `IdentitySynthesized` condition on the `MCPExternalAuthConfig` and `VirtualMCPServer` status (Reason `IdentitySynthesizedActive`, naming the affected upstreams). The condition flips to `False` (Reason `IdentitySynthesizedInactive`) once every upstream has either `userInfo` or `identityFromToken` configured.
 
@@ -377,8 +478,16 @@ Secondary indexes use Redis Sets to enable reverse lookups:
 
 ```
 thv:auth:{default:my-server}:reqid:access:{request-id}  → {sig1, sig2}
-thv:auth:{default:my-server}:user:upstream:{user-id}     → {session1, session2}
+thv:auth:{default:my-server}:user:upstream:{user-id}     → {thv:auth:{default:my-server}:upstream:session1:github, ...}
 ```
+
+With user-keyed storage, upstream rows are keyed `{prefix}upstream:user:{escaped user ID}:{provider}`
+and the per-user index key is `{prefix}upstream:idx:user:{escaped user ID}`.
+The set `{prefix}user:upstream:{user ID}` holds the full row keys, one per
+provider, such as `{prefix}upstream:user:{escaped user ID}:{provider}`, instead
+of one key per session and provider. `DeleteUser` deletes each key in the set,
+then the wrapper deletes the per-user index, so an index left without a TTL by a
+token that never expires does not outlive the user.
 
 ### Exchange grant storage
 
@@ -458,7 +567,9 @@ resurrect the deleted row.
 
 An upstream refresh fails in one of three ways. In a definitive rejection, the
 IdP answers with the OAuth `invalid_grant` code on anything but a 5xx or 429,
-and that upstream refresh token will never work again. In another structured
+and ToolHive treats that upstream refresh token as dead. Some IdPs also use
+the code for account or policy state that can clear without a new sign-in; see
+the [trade-offs](#remembered-rejections) below. In another structured
 verdict, the IdP answers with a different OAuth error code (for example
 `invalid_client`) on a 4xx: retrying will not help, but the refresh token is
 not what was rejected. Any other failure (a network error, a 5xx, a 429, a 4xx
@@ -476,6 +587,69 @@ lost race rather than a dead credential. The refresher and
 `errors.Is` on the error from `GetValidTokens`. It can also be detected on the
 per-provider errors that `GetAllUpstreamCredentials` returns in its `failed`
 map.
+
+#### Remembered rejections
+
+Each auth server process remembers the refresh tokens its IdP rejected with a
+definitive `invalid_grant` for 5 minutes (at most 10,000 entries). While an
+entry exists, the refresher answers a refresh of that token without calling
+the IdP, except when the [refresh grant guard](#upstream-refresh-guard) is
+asking: it skips the memory and asks the IdP (see the guard section for a
+refresh already in flight), and still adds a fresh rejection to the memory. Without the memory, a row that holds an expired access token and a
+dead refresh token would cost one IdP call on every request that reads it.
+After the first rejection, the refresh failures behind the repeated WARN lines
+are answered from this memory and do not reach the IdP; a DEBUG line says so.
+
+An entry is keyed on the storage row, a client registration generation, and a
+SHA-256 digest of the row's refresh token, access token and access token
+expiry. It stops matching when:
+
+- another replica or a new sign-in stores a different refresh token in the row;
+- another replica refreshes successfully without rotating the refresh token,
+  which stores a new access token, or the same access token with a new expiry,
+  next to the same refresh token;
+- the upstream's client registration is replaced through the server
+  (`UpdateUpstreamClientCredentials`, used by the DCR recheck), because an IdP
+  may answer `invalid_grant` for a refresh token issued to another client.
+  Replacing a registration directly on a provider does not do this.
+
+The generation is one counter for all providers, so a switch costs the other
+providers one IdP call each. Nothing removes entries by hand. The memory never
+writes to storage, so a replica that wins a refresh race after this one's
+rejection can still store its rotated token. Only definitive rejections are
+remembered: a 5xx, a 429, a network error, a storage error, or any other OAuth
+error code is not remembered and is retried on every request (the ID-token
+path has its own backoff). A rejection is also not remembered when the
+provider's error carries no `*oauth2.RetrieveError` with a response, which a
+third-party provider implementation may return.
+
+An entry keeps only the OAuth error code and the HTTP status, never the
+provider's error text or body. Each hit builds a new error that still matches
+`upstream.ErrGrantRejected` and carries a `*oauth2.RetrieveError` with that
+code and status, and its message says the rejection was remembered and the
+provider was not called, so logs tell it from a fresh rejection.
+
+Trade-offs:
+
+- Some IdPs answer `invalid_grant` for account or policy state, for example a
+  disabled account, a lockout, a Conditional Access block or missing consent
+  on Microsoft Entra. This can clear without a new sign-in. After an
+  administrator fixes it, bearer requests on the same replica can keep failing
+  for up to 5 minutes, where before they recovered on the next request. The
+  client's next refresh grant asks the IdP again (see
+  [Upstream refresh guard](#upstream-refresh-guard)), so a client that answers
+  the 401 with a refresh grant recovers as soon as the IdP accepts. Only a
+  client that never sends a refresh grant waits out the 5 minutes.
+- Losing an entry (eviction, restart, another replica) costs one more IdP
+  call, which remembers the rejection again.
+- Each bearer request in this state still logs three WARN lines for the failed
+  refresh: two from the token service (`upstream token refresh failed` where
+  it refreshes, and `upstream token refresh failed; provider will require
+  re-authentication` where it collects credentials) and one from the auth
+  middleware (`upstream token refresh failed; returning 401`). The error text
+  in the first two says the rejection was remembered.
+- GitHub answers a dead refresh token with HTTP 200 and `bad_refresh_token`,
+  which is not a definitive rejection, so nothing is remembered there.
 
 Every answer from the token endpoint, on refresh and on the authorization code
 exchange alike, also keeps its `*oauth2.RetrieveError` in the same chain,
@@ -509,6 +683,10 @@ handler of the same concrete type.
 
 #### Upstream refresh guard
 
+This section describes the default session-keyed storage. With user-keyed
+storage the guard works differently; see
+[Upstream refresh guard under user-keyed storage](#upstream-refresh-guard-under-user-keyed-storage).
+
 The guard is registered whenever at least one upstream is configured, ahead
 of the embedder's handlers, which therefore see only grants it accepted. It
 refuses the grant with `invalid_grant` when the token session's upstream
@@ -521,8 +699,8 @@ other docs link here.
 | Rows exist but none holds an access token | Yes |
 | A row's access token is expired and its provider is no longer configured, so nothing can refresh it | No |
 | A row's access token is expired and the row has no refresh token | Yes |
-| The row was deleted while the guard refreshed it | No |
-| The IdP rejects the row's refresh with `invalid_grant` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted) |
+| The row was deleted while the guard refreshed it, including by the refresher itself when the IdP rotated the refresh token and the new one could not be saved | No |
+| The IdP rejects the row's refresh with `invalid_grant` (`upstream.ErrGrantRejected`) | No (the session's upstream rows are deleted; session-keyed storage) |
 
 A revoking refusal also revokes the grant's access tokens, as an RFC 7009
 revocation of the refresh token would. It applies only when the stored rows
@@ -562,19 +740,54 @@ to sign in again. Any other outcome is uncertain and grants the refresh, since
 the bearer validator answers those with 503 or a retryable 401 anyway:
 
 - a transient upstream failure (network, 5xx, 429);
-- a storage error;
+- a storage error, unless the refresher removed the connection because it could
+  not save a rotated refresh token (it deletes the row, or with user-keyed
+  storage clears its refresh token; either way the error wraps
+  `storage.ErrNotFound`, the refusal above);
 - the request being cancelled; or
 - the check running past its 10-second budget. A refresh still in flight then
   completes in the background and stores its result.
 
 To tolerate the lost-race window described above, the guard does not refuse
-on the first rejection. It waits briefly (500ms) and re-reads the row, and a
-row now holding any different refresh token counts as live. This is a
+on the first rejection. It waits briefly (500ms) and re-reads the row. If the
+row has changed (a different refresh token, access token, ID token or access
+token expiry), it counts as live and the grant goes through. This is a
 heuristic: a winner whose write lands after the wait is missed. The client is
 refused and its rows deleted, so the winner's write fails, but it keeps its
-refresh token. A recheck that cannot
-complete (the request is cancelled, or the read fails) is uncertain too. A
-session without a `tsid` (a session-less grant) is not checked.
+refresh token. A recheck that cannot complete (the request is cancelled, or
+the read fails) is uncertain too. A session without a `tsid` (a session-less
+grant) is not checked.
+
+The guard refreshes through the shared refresher but skips its
+[remembered rejections](#remembered-rejections), so it asks the IdP (see
+below for a refresh already in flight).
+If the IdP used `invalid_grant` for an account or policy state that an
+administrator has since fixed, the client's next refresh grant picks the fix
+up. The refresh succeeds and stores a new row, the remembered rejection stops
+matching it, and bearer requests work again. A fresh rejection that the guard
+receives is remembered like any other, so bearer requests after it do not
+call the IdP. A guard call that joins a refresh already in flight for the
+same row gets that call's result, which may be a remembered rejection, because
+the call it joined was started by a request that does not skip the memory. The
+guard then refreshes once more, which reaches the IdP unless another such call
+is in flight again. If that answer is also remembered, the guard cannot tell
+whether the credential is dead and grants. The guard refuses and deletes rows
+only after a rejection the IdP just gave, never after a remembered one.
+Embedder handlers in
+`Config.RefreshGrantHandlers` that call the shared refresher do not skip the
+memory.
+
+The recheck covers the remaining race. After the IdP rejects the refresh, the
+guard re-reads the row and refuses and drops the session's rows only if the
+row is unchanged. If another replica refreshed successfully while the guard
+waited, without rotating the refresh token (for example once an administrator
+cleared an IdP-side block), the row keeps its refresh token but holds a new
+access token or expiry. In ToolHive's own storage, every write to a
+session's row under the same refresh token is a successful IdP refresh, so the
+IdP accepted that refresh token, and the guard grants and keeps the row. A
+storage layer that shares rows across sessions can also show a fresh access
+token from a new sign-in; the guard grants then too, because the row holds a
+usable access token, without that meaning the IdP accepted the refresh token.
 
 **Upgrade impact.** The guard is on by default. After an upgrade, a session
 whose upstream credential is already dead is refused on its first refresh
@@ -749,7 +962,7 @@ Operator-declared clients are written at startup by `ReconcileConfiguredClient`.
 
 - A DCR-issued client is never overwritten. Startup fails.
 - A SPIFFE placeholder and a non-placeholder client never replace each other, in either direction. Startup fails.
-- Two SPIFFE placeholders must match in full (scopes, audiences, resources, SPIFFE identity). A mismatch fails startup. See [SPIFFE Association Declarations](18-spiffe-association-declarations.md).
+- Two SPIFFE placeholders replace each other whatever differs (scopes, resources, or the SPIFFE identity, which includes grant types), so an edited association takes effect on rollout. The placeholder row is inert, so this authorizes nothing differently. A SPIFFE placeholder stores no audiences, but every placeholder stored by v0.65.0 carries them. So on Redis, the first start of the new version logs the WARN below once for each association, even if `audiences` was already removed from the configuration. Each replica that reads the old row before it is rewritten logs it, and it can repeat if a v0.65.0 replica restarts during the rollout and writes the old row back. Later restarts do not log it. During the rollout, old and new replicas each serve their own configuration, and nothing marks when it ends. The server logs the same WARN as for delegates, including old and new resources and whether the identity changed. A grant-type change appears only as `identity_changed=true`, because the placeholder stores no grant types. See [SPIFFE Association Declarations](18-spiffe-association-declarations.md).
 - Two non-placeholder clients, such as delegate clients, are replaced. A changed scope, audience, grant type, redirect URI or token endpoint auth method takes effect on restart, and so does a rotated secret or JWKS key. The one refusal is a flip between public and confidential, which fails startup. When scopes, audiences, grant types, redirect URIs or the token endpoint auth method change, the server logs a WARN, `configured client replaced with a different policy`, with the `client_id` and the old and new values of each. This covers replicas that roll out with different redirect URIs and overwrite each other's shared row. Secret and JWKS rotation and response type changes do not log it. An unchanged restart does not log this warning (the per-delegate startup WARN from `warnBlanketSelfIssuedExchange` still fires on every start for delegates whose `token_exchange.self_issued_subject_tokens` is `any` or that have no `token_exchange` block).
 
 Before this rule, a changed delegate scope or audience on Redis failed startup with "already registered as a different configured client", and the new pod never became ready. The memory backend never hit this, because it starts empty.
@@ -797,7 +1010,7 @@ What this means for a delegate you remove from `delegate_clients`, after the nex
 - On Redis, if you add the same ID back, its stored refresh tokens work again until the configured refresh-token lifespan ends (7 days by default, at most 30). This applies to configured login clients. Rotate the credential when you re-add a client.
 - To remove the row as well, delete it manually: `DEL thv:auth:{ns:name}:client:<id>`.
 
-A pending request for a removed client is refused too. Consent and the upstream callback (including an upstream error response) answer a plain-text HTTP 400 containing `invalid_client`, send nothing upstream, and write no upstream tokens or user rows. On the device verification page, submitting the user code (`POST /oauth/device`), completing the upstream login (`/oauth/callback`) and confirming (`POST /oauth/device/confirm`) each check that the device request's client still resolves. When it no longer resolves, the page answers HTTP 400 before any upstream redirect or code exchange, and the device request is never authorized. Denying still closes the request, because deny runs before the check. Any client lookup that ends in not-found gets this answer, including a CIMD document fetch that fails transiently; storage and transport failures answer HTTP 500.
+A pending request for a removed client is refused too. Consent and the upstream callback (including an upstream error response) answer a plain-text HTTP 400 containing `invalid_client`, send nothing upstream, and write no upstream tokens or user rows. On the device verification page, submitting the user code (`POST /oauth/device`), completing the upstream login (`/oauth/callback`) and confirming (`POST /oauth/device/confirm`) each check that the device request's client still resolves. When it no longer resolves, the page answers HTTP 400 before any upstream redirect or code exchange, and the device request is never authorized. Denying still closes the request, because deny runs before the check. Any client lookup that ends in not-found gets this answer, including a CIMD document fetch that fails transiently with no servable cache entry; storage and transport failures answer HTTP 500.
 
 **Rolling updates.** Admission is per replica, so a rollout is not atomic in either direction:
 
@@ -811,6 +1024,434 @@ A pending request for a removed client is refused too. Consent and the upstream 
 With the memory backend, a restarted server starts empty and registers only the configured delegates (`pkg/authserver/server_impl.go`). See [Token Exchange and Delegation](17-token-exchange-delegation.md).
 
 **Implementation:** `ClientAdmissionStorage` in `pkg/authserver/storage/client_admission.go`, installed by `newClientAdmissionStorage` in `pkg/authserver/server_impl.go`.
+
+## User-keyed upstream storage
+
+By default the auth server stores upstream tokens per login session (`tsid`).
+A user who signs in from a second client gets a second set of upstream tokens
+and has to connect every provider again. User-keyed storage keys the rows by
+user and provider instead. All of a user's clients then share one connection
+per provider, and a second client does not repeat the upstream sign-in for a
+provider that is already connected.
+
+### Turning it on
+
+It is an option for Go embedders only:
+
+- `authserver.Config.UserKeyedUpstreamStorage`, or
+- `runner.WithUserKeyedUpstreamStorage()` on `NewEmbeddedAuthServerWithStorage`.
+  `NewEmbeddedAuthServer` builds its own storage and refuses the option.
+
+It is not part of RunConfig. `thv`, vMCP's runner-built storage and operator
+deployments are unchanged and keep session-keyed rows. The server wraps the
+storage it is given as the outermost layer, so every consumer sees user-keyed
+rows. `Unwrap` and `ConsumeAssertionJWT` pass through to the layers below.
+
+`GetLatestUpstreamTokensForUser` passes through unchanged. It is keyed by its
+`userID` argument, and the wrapper adds no check against the context user; the
+backends compare each row's `UserID` with the argument. It can still return
+session-keyed rows written before the option was on.
+
+Startup refuses three combinations:
+
+- `UpstreamFilter` together with user-keyed storage. The read side does not
+  apply the filter per user yet.
+- Storage that already contains the in-tree user-keyed layer, whether the
+  option is on or off. The check runs on the storage passed at construction.
+  It follows `Unwrap() storage.Storage` and
+  `Unwrap() storage.UpstreamTokenStorage`. It cannot see another decorator that
+  keys rows by user. An `InProcessService` uses the same walk to report
+  user-keyed storage, so a decorator the embedder puts over `IDPTokenStorage()`
+  should expose one of them; otherwise the validator's startup check is
+  skipped.
+- `NewEmbeddedAuthServer` with the option, because it builds its own storage.
+
+Two warnings:
+
+- Do not enable it over another decorator that keys rows by user. Rows would be
+  keyed twice and deletes would find nothing.
+- Read upstream tokens through the server's `IDPTokenStorage()`. A token
+  service built over the raw storage handle skips the wrapper and reads
+  session-keyed rows.
+
+Revoking a token does not remove the shared row. The refresher never deletes
+the user's row. When it cannot store a rotated refresh token it clears the dead
+refresh token from the row with a compare-and-swap against the token it
+redeemed, and keeps the row. If a sign-in stored a different token in the
+meantime the swap fails and that row is left alone. A small window remains: a
+sign-in that carried the same dead token forward before the swap loses it, and
+its fresh access token is replaced by the expired one, so the user signs in once
+more. With the option off the refresher deletes the row, as before. When the
+delete or the clear succeeds, its error wraps `storage.ErrNotFound`, so the
+per-user reader and the guard treat the connection as needing authorization; a
+lost swap or a storage error returns a plain error. The cleared row also gets an
+expired access token, so the connection needs authorization at once, whether the
+refresh was for an expired access token or only for an expired ID token, unless
+the caller's context ends during an ID-token-only refresh (the reader section
+below describes that case). Without that, a row whose upstream gave no
+`expires_in` has no expiry and no storage lifetime, and would be served for
+ever.
+
+### Rollout and rollback
+
+Switch every replica at the same time. Do not run a mixed fleet, because the
+two modes read different rows:
+
+- A session that signed in on an option-off replica has session-keyed rows
+  only. If it refreshes on an option-on replica and the user has no user-keyed
+  row yet, the guard finds no row for the user, and the grant fails with
+  `invalid_grant` and its refresh token is revoked. A retry on an option-off
+  replica fails too, because the token is revoked. If the user already signed
+  in on an option-on replica, the guard and the bearer validator read that
+  user's row instead, and the session continues on option-on replicas.
+- A session that signed in on an option-on replica has a user-keyed row only. If
+  it refreshes on an option-off replica, the guard finds no rows under the
+  session and the grant fails with `invalid_grant`; that replica does not
+  revoke the token. Bearer requests that reach an option-off replica get 401,
+  because the validator finds no upstream access token for the session.
+
+Turning it on: expect one forced sign-in per user. Rows written before the
+option was on are ignored. A client that refreshes before its user has signed
+in again on any client is refused and its refresh token revoked, not only
+refused, so that client signs in again. Clients that refresh after the user's
+new sign-in find the user's new row and continue without signing in.
+
+Turning it off (rollback): the user-keyed rows and their indexes stay in Redis.
+On the Redis backend they are the keys `{prefix}upstream:user:*` and
+`{prefix}upstream:idx:user:*`, and a row for a token that never expires has no
+TTL. The per-user lookup set `{prefix}user:upstream:{uid}` also still lists
+them. With the option off, a sign-in for which the identity provider returns no
+refresh token copies one forward from the user's latest row for that provider
+(`GetLatestUpstreamTokensForUser` reads that set and prefers rows that never
+expire), so it can copy a dead or stale token from a leftover row into the new
+session row. Delete both key patterns before or right after the rollback
+(for example `SCAN` with each pattern and `UNLINK` the keys). The leftover
+members of `{prefix}user:upstream:{uid}` are then skipped as dangling. The
+memory backend needs nothing, because it is cleared on restart.
+
+### Behaviour
+
+- **Key.** The row is found by user and provider. The `tsid` argument is
+  ignored. The user is read only from the auth server's canonical-user context
+  key (`identity.CanonicalUserFromContext`), never from the authenticated
+  `Identity`. Sign-in sets it to the login subject, the bearer validator to the
+  token's `sub`, the refresh guard to the session subject, the refresher to the
+  row's `UserID` when the context has none, and `GetValidTokensForUser` to its
+  argument. With no user, or an empty one, a read or write fails with
+  `ErrNoCanonicalUser`. A direct caller of `Server.UpstreamTokenRefresher()`
+  that puts no user in the context gets the row's own `UserID`, so such a
+  caller must only pass rows it has already checked belong to the user in
+  question. The user ID is escaped in the Redis key, so no user ID can address
+  another user's row.
+- **Owner check.** Every read compares the row's `UserID` with the context user
+  before it reports anything, including expiry. A row owned by someone else, or
+  by no one, returns `ErrInvalidBinding` and is never handed back, even when it
+  is expired (an expired row would otherwise come back with its refresh token).
+  When a bulk read meets such a row it skips it, so that provider counts as not
+  connected, and logs one ERROR with the row's user and the provider. It does
+  not log the expected user. Walking the sign-in chain again then repeats that leg.
+- **Writes.** A write is refused when the tokens are nil, carry no `UserID`, or
+  name a different user than the context. The row is keyed by `tokens.UserID`.
+  `DeleteUpstreamTokens` (delete by session) always returns an error, because it
+  cannot be answered by user and silently succeeding would let a logout look
+  complete. `DeleteUpstreamTokensForProvider` removes the context user's row.
+- **Row ID.** Two sessions of one user resolve to the same row ID, so they
+  share one refresh within a process. Across replicas only the
+  compare-and-swap applies.
+- **Lifetime.** A row lives until its access token's `ExpiresAt` plus 30 days.
+  A token that never expires gets no storage lifetime. The exception is a user
+  with a synthesized subject (an OAuth2 upstream with no identity lookup): that
+  subject changes on every login, so its rows keep the session lifetime bound.
+- **Reader.** `InProcessService.GetValidTokensForUser(ctx, userID, provider)`
+  returns a valid credential for one user and provider, refreshing an expired
+  row. It checks the owner itself, so it is safe over storage that is not
+  user-keyed. A user with no usable connection (no row, a placeholder row, an
+  expired row that cannot be refreshed, or a refresh rejected with
+  `invalid_grant`) gets `ErrNeedsAuthorization`, with the cause still
+  reachable through `errors.Is`. A foreign row gets `ErrInvalidBinding`. A
+  storage failure or a temporary refresh failure is returned as it came.
+  If the caller's context ends while an expired access token is being refreshed,
+  the read returns promptly with an error matching both `ErrRefreshFailed` and
+  the context error. If only the ID token needs refreshing and the context ends
+  during that refresh, the read returns the stored credential with no error.
+  If the stored access token has expired by then, the read returns an error
+  matching both `ErrRefreshFailed` and the context error instead. Whether or
+  not the caller left, an ID-token-only refresh that fails after the stored
+  access token expired returns the refresh error rather than the stored
+  credential. If the caller left and that refresh then fails, the failure is
+  logged once at WARN and the ID-token refresh backs off while the access token
+  is still live. A failure that
+  reports the row missing or owned by another user is not logged or backed
+  off; the next read reports it. If the refresher instead clears or removes
+  the row, that read still returns the stored credential and the next read
+  reports needs-authorization. In all these cases the in-flight refresh can
+  still finish and persist the updated row; the background work that resolves
+  the row and records the result uses its own bounded context, not the
+  caller's, and shares the one-minute limit with the refresh. Session reads
+  (`GetValidTokens` and `GetAllUpstreamCredentials`) still wait for the
+  refresher to return.
+  Reader error text can include detail the provider supplied, such as the
+  OAuth `error_description`. Callers must never return it to a client.
+  Wrapped causes stay reachable with `errors.Is` and `errors.As`. The one change in the provider's error
+  text is that the unexpected `token_type` message no longer includes the
+  provider's value.
+
+The refresh grant guard and the sign-in carry-forward also change under this
+option; see
+[Upstream refresh guard under user-keyed storage](#upstream-refresh-guard-under-user-keyed-storage).
+
+**Implementation:** `pkg/authserver/storage/user_keyed_upstream.go`,
+`pkg/auth/upstreamtoken/service.go`, `pkg/auth/token.go`
+
+### Validator rule for embedded-issuer tokens
+
+This rule applies to every token validator bound to the embedded issuer,
+whether or not user-keyed storage is on. When it loads upstream tokens, the
+load context always carries an explicit canonical user: the token's `sub` when
+the token's admission route is `interactive`, and an empty user for any other
+token. The admission route is described under "Admission route" in
+[Token Exchange and Delegation](17-token-exchange-delegation.md). A token is
+interactive only when the validator is bound to the embedded issuer, has an
+audience configured and verified the JWT with the embedded server's in-process
+keys, and the token has a `tsid` and neither a delegated-access marker nor
+proof of a session-less mint. Four effects:
+
+- On that load path, `auth.CanonicalUserFromContext` no longer falls back to
+  `Identity.PlatformUserID`.
+- A host storage decorator that keys by user sees an empty user for any token
+  that is not interactive. It should return `storage.ErrNoCanonicalUser` for
+  the empty user; the validator then loads nothing and does not fail the
+  request. An empty but non-nil result is not the same: for a token with a
+  `tsid` the validator answers 401, because the session then holds no upstream
+  access token. Any other error from the load fails the request with 503. With user-keyed storage, such a token loads nothing and
+  the request is not failed.
+- A validator bound to the embedded issuer that has no audience, or no
+  in-process key provider, gives every token the empty route. With user-keyed
+  storage an interactive token then loads no upstream tokens, so embedders
+  that turn the option on must configure all three requirements: the
+  validator is bound to the embedded issuer (`WithEmbeddedAuthServerIssuer`
+  equal to its issuer), it verifies with the in-process key provider
+  (`WithKeyProvider`), and it has an audience. With session-keyed storage the
+  load is unchanged.
+- `auth.NewTokenValidator` refuses to start without those three requirements
+  when its upstream token reader reports user-keyed storage
+  (`upstreamtoken.UserKeyedReader`). An `InProcessService` built over
+  `IDPTokenStorage()` reports it, and a reader that wraps another must forward
+  the wrapped reader's answer. The request-time behaviour described here and
+  below applies only behind a reader that does not report it. A validator for
+  another issuer must not be given the embedded server's upstream token
+  reader: it is refused at startup for lacking the three requirements.
+
+A validator not bound to the embedded issuer does not touch the canonical
+user. With session-keyed storage it loads as before. With user-keyed storage
+the load fails with `storage.ErrNoCanonicalUser`, because the user-keyed layer
+reads only the user the embedded server put in the context, and the request
+gets a 503. This is a configuration error, so it is reported instead of
+serving the request without upstream tokens.
+
+### Upstream refresh guard under user-keyed storage
+
+With [user-keyed upstream storage](#user-keyed-upstream-storage), all of a
+user's clients share one row per provider. The guard changes to fit:
+
+- It checks only the identity provider's row (the first configured upstream),
+  looked up by the session's user. Other upstreams are connectors a user can
+  add or lose without ending the login, so they no longer decide a refresh.
+- It refuses when that row is missing (or was deleted during the refresh), has
+  a placeholder or empty access token, belongs to another user, is expired with
+  no refresh token, or its refresh was rejected with `invalid_grant` and the
+  rejection is confirmed by the recheck described under
+  [Upstream refresh guard](#upstream-refresh-guard). It also refuses when the
+  session has no user, or when the identity provider is not configured on this
+  server. This recheck compares against the refresh token the guard read before
+  the refresh. If that read failed, no rejection can be confirmed and the grant
+  goes through. The
+  snapshot is not the token the refresh redeemed: if another sign-in installs a
+  new refresh token in between and the identity provider rejects that token,
+  the recheck takes it for a successor and grants once, and the next refresh
+  is refused and revoked. When the identity provider's row belongs to
+  the user and holds an access token that has not expired, the guard grants
+  without asking the identity provider, since the row needs no refresh. If that
+  row's refresh token is dead, the next refresh grant after the access token
+  expires is refused and the token revoked.
+- A refusal revokes the presented refresh token (and its access tokens) when
+  the row is missing, was deleted during the refresh, has a placeholder or
+  empty access token, is expired with no refresh token, or its refresh was
+  rejected with a confirmed `invalid_grant`. A client that follows the OAuth
+  rules discards a refresh token that was refused with `invalid_grant`. If the
+  refused token were not revoked, no legitimate party would hold it, yet it
+  would work again as soon as the user signs in on any client and the shared
+  row becomes live. Rotation's reuse detection could no longer catch a stolen
+  copy. Revoking keeps a refused token refused.
+- A refusal keeps the token when the row belongs to another user, when the
+  session has no user, and when the identity provider is not configured on
+  this server. These are data or configuration faults that a new sign-in does
+  not fix, and the token should work again once the fault is fixed.
+- Migration trade-off: right after the option is turned on no user has a row
+  yet. A client that refreshes before its user signs in again is refused and
+  its token is revoked. That user has to sign in again anyway, because the
+  missing row requires it.
+- It deletes no row. The row belongs to every client of the user, so one
+  client's refresh must not remove another client's connection. After a
+  confirmed rejection it does clear the rejected refresh token from the row,
+  with a compare-and-swap that expects that token: a refresh token a later
+  sign-in stored is left alone, and a failure to clear is logged at DEBUG and
+  does not change the refusal. Clearing keeps a later sign-in from carrying the
+  dead token forward. The other clients of the user then find a row without a
+  refresh token, so once its access token has expired they are refused and
+  revoked.
+- It skips the [remembered rejections](#remembered-rejections) and asks the
+  identity provider, as the session-keyed guard does. It refreshes once more
+  when it joined a refresh that answered from the memory, and grants at DEBUG
+  if that answer is remembered too. It refuses and revokes only after a
+  rejection the identity provider just gave, so a client whose block an
+  administrator has since cleared is not refused on a stale answer.
+- A failure it cannot judge (a network error, a 5xx, a storage error, or the
+  check running past its time budget) grants the refresh and logs one WARN per refresh grant. The session-keyed
+  guard logs that case at DEBUG; the user-keyed guard keeps the WARN on purpose,
+  because it is the only signal that a credential could not be checked. A
+  recheck that cannot finish, or a cancelled request, grants quietly at DEBUG.
+
+Three cases are accepted: the refresh grant succeeds, but the bearer validator
+still answers 401, so the client refreshes again in a loop.
+
+- A dead connector (not the identity provider): the guard does not look at it,
+  and the validator answers 401 for any provider that fails to load. This lasts
+  until "Re-authorization walks the full upstream chain instead of evaluating
+  existing credentials" (#6831) is fixed.
+- A removed or renamed upstream: its rows stay in storage. Once a row's access
+  token has expired the refresher cannot refresh it, because the server no
+  longer has that provider, so the validator answers 401 for it. The guard does
+  not look at it and grants. Delete the rows with
+  `DeleteUpstreamTokensForProvider`. If the renamed upstream is the identity
+  provider, the first refresh is refused and revoked instead; after the user
+  signs in again, the old row makes clients loop as above.
+- A Redis row that cannot be parsed: the guard grants with a WARN on every
+  refresh, where the session-keyed guard skips such a row and refuses. The loop
+  ends when the row's storage lifetime ends. A row whose tokens never expire
+  has none, so the user must connect the provider again, which replaces the row,
+  or the row must be removed.
+
+On sign-in, when the IdP returns no refresh token, the callback keeps the
+refresh token already stored for the user and provider, as it does without
+user keying. With user keying the row is shared, so every write that could
+replace a refresh token is a compare-and-swap on the token the callback read:
+
+- A prior row of the same upstream account: the login's tokens are written with
+  the prior refresh token, swapping on that token. If a refresh rotated the row
+  in the meantime, the swap loses and the rotated row is kept; the older token
+  is never put back.
+- A prior row of a different upstream account: the login replaces it, swapping
+  on the prior row's refresh token.
+- No prior row, a prior row without a refresh token, or a prior row that cannot
+  be read: the login writes its tokens only over a row that has no refresh
+  token, so a refresh token a concurrent client stored in the meantime is never
+  erased.
+- Synthetic providers (a synthesized subject) have no account to compare. They
+  carry the prior refresh token without an account check. That is a limitation
+  and it is the same with the option off. For them a lost swap always counts
+  as a same-account winner and merges.
+
+When a swap loses, the callback reads the winning row again:
+
+- Winner of the same account: the login's access token, ID token and expiry are
+  merged with the winner's refresh token in one more compare-and-swap on that
+  token. If that swap also loses, the newer winner is kept and the login
+  succeeds. There is no further retry.
+- Winner of a different account: the winner is kept and the login fails with a
+  server error. The user can sign in again, and that second login replaces the
+  row.
+- Winner that cannot be read: the login fails, because the stored account is
+  unknown.
+- Row deleted between the lost write and the re-read: the login's tokens are
+  written again over the empty slot, with a swap that expects no refresh
+  token. If the slot is gone again on the next re-read, that swap is repeated
+  once more; after that the rules above apply.
+
+A row owned by another user is replaced and logged at ERROR; the wrapper writes
+the row under the context user, so this is not expected to happen.
+
+### Adopting user-keyed storage in an embedder
+
+Most mistakes in adopting the option do not fail. They show up as users who
+look disconnected, refreshes that fail, or a guard that never refuses. Check
+each item before turning the option on.
+
+1. **Validator.** The bearer validator must be bound to the embedded issuer
+   (`auth.WithEmbeddedAuthServerIssuer` equal to its issuer), verify with the
+   in-process key provider (`auth.WithKeyProvider`), and have an audience.
+   `auth.NewTokenValidator` refuses to start without them when its reader
+   reports user-keyed storage (see the next item). A validator for another
+   issuer must not be given the embedded server's upstream token reader.
+2. **Reader wrappers.** A `TokenReader` that wraps another must implement
+   `upstreamtoken.UserKeyedReader` and return the wrapped reader's answer.
+   Otherwise the validator cannot see the user-keyed storage, the startup
+   check is skipped, and a wrong validator setup shows up only at request time.
+3. **One storage handle for upstream tokens.** Read, write, refresh and delete
+   upstream tokens only through the server's `IDPTokenStorage()`, or a reader
+   built over it. A storage handle kept from before the server was built sits
+   below the user-keyed layer: through it, users look disconnected, refresh
+   checks find no row, and deletes remove nothing. This also applies to code
+   that wraps the refresher and re-reads the row.
+4. **The user on the context.** Code of the embedder that touches upstream rows
+   must put the user on the context with `identity.WithCanonicalUser` (or
+   `auth.WithPlatformUser`). The user-keyed layer does not read the
+   authenticated `Identity`, so a context with only an `Identity` fails with
+   `ErrNoCanonicalUser`. A check that treats that error as temporary turns
+   into a check that always passes.
+5. **No second user-keyed layer.** Remove any decorator of the embedder that
+   already keys rows by user. Two such layers key every row twice, and deletes
+   find nothing. The server refuses storage that contains its own user-keyed
+   layer, but cannot detect a layer of the embedder. A decorator the embedder
+   puts over `IDPTokenStorage()` should expose `Unwrap() storage.Storage` or
+   `Unwrap() storage.UpstreamTokenStorage`, so a reader built over it still
+   reports user-keyed storage (see item 2).
+6. **One key prefix per auth server.** Under session keying, rows of different
+   auth servers never meet, because every `tsid` is unique. Under user keying,
+   two auth servers that share a Redis key prefix share the row of a user and
+   provider name. Give each server its own prefix.
+7. **Existing rows.** Rows written before the option was on are not read.
+   Users without a user-keyed row must sign in again, and until they do their
+   refresh grants are refused. Users connect their providers again, or the
+   embedder moves the rows itself.
+   The layers below see a new session ID for each row (`user:` and the escaped
+   user ID). A layer that binds data to the session ID, such as encryption with
+   the session ID as associated data, cannot read old rows under the new ID.
+8. **Lifetimes.** A row for a token that never expires has no storage lifetime
+   and a zero `SessionExpiresAt` (users with a synthesized subject excepted).
+   Code that treats `SessionExpiresAt` as the end of a connection, or compares
+   rows by their expiry fields, must handle zero.
+9. **Disconnect and user deletion.** Neither the refresher nor the refresh
+   guard deletes a user's row. When the refresher cannot save a rotated refresh
+   token it only clears the dead refresh token from the row by compare-and-swap,
+   and the user connects again. The one remaining server-side delete is the
+   callback's teardown after a confirmed identity mismatch in a multi-upstream
+   chain, which the user-keyed layer makes unreachable in practice because it
+   refuses a row owned by another user on read. The embedder offers disconnect
+   (`DeleteUpstreamTokensForProvider` on `IDPTokenStorage()`, with the user on
+   the context) and user deletion
+   (`DeleteUser` on `IDPTokenStorage()`, asserted to `storage.UserStorage`).
+   Only the user-keyed layer removes the user's row index on Redis, so
+   `DeleteUser` on a storage handle below it leaves that index behind.
+   Disconnecting the identity provider (the first upstream) ends the user's
+   login on every client at its next refresh grant: the guard finds no row,
+   refuses and revokes. Disconnecting a connector does not. Removing or renaming an upstream leaves its rows in
+   place; once their access tokens expire every client gets 401 from the
+   validator while the guard still grants, so clients loop. Delete those rows
+   with `DeleteUpstreamTokensForProvider`. If the renamed upstream is the
+   identity provider, the first refresh is refused and revoked instead; after
+   the user signs in again, the old row makes clients loop as above.
+10. **Refresh guard.** The built-in guard checks only the identity provider's
+    row. It runs before the embedder's `RefreshGrantHandlers`, so those see only
+    grants it accepted. Set `DisableUpstreamRefreshGuard` to keep only the
+    embedder's own check.
+11. **Replicas and refresh token rotation.** With more than one replica and an
+    identity provider that rotates refresh tokens and detects reuse (for
+    example Okta, Entra ID or Auth0), shared rows make the cross-replica
+    rotation race in "Handle multi-pod refresh token rotation race condition"
+    (#4122) much more likely. One lost race can revoke the token family at the
+    provider and, through the guard, sign the user out on every client. Use
+    user-affine routing or a single replica until #4122 is fixed.
 
 ## Configuration
 
@@ -876,7 +1517,9 @@ But a loopback `http://` issuer combined with `AllowConfidentialClientRegistrati
 
 **Rate limiting on `/oauth/register`.** Because the endpoint is unauthenticated, `Handler` also rate-limits it, by default 1 request/second sustained with a burst of 5 (`pkg/authserver/server/handlers/handler.go`). Set `registration_rate_limit` (`requests_per_second` and `burst`, both positive) in the auth server RunConfig to change it. In the operator CRD it is the embedded auth server's `registrationRateLimit` token bucket: `maxTokens` is the burst and `maxTokens / refillPeriod` the sustained rate, so the default is `maxTokens: 5` with `refillPeriod: 5s`. For a sustained rate R per second with a burst of B, set `maxTokens` to B and `refillPeriod` to B/R: 10 per minute with a burst of 3 is `maxTokens: 3`, `refillPeriod: 18s`. The limiter is a field on `Handler`, so it is per-process — running N replicas behind a load balancer allows roughly N times the configured rate, not a shared global rate. Over the limit the endpoint returns 429 with a `Retry-After` of at most 1/rate seconds, rounded up, minimum 1 (so 1 at the default rate); a partly refilled bucket frees a token sooner.
 
-**DCR client metadata.** Redis persists the complete DCR client shape, including the inline public JWKS and `token_endpoint_auth_signing_alg` for `private_key_jwt` clients. These registrations use the same TTLs as public and secret-based confidential DCR clients: 24 hours until first use, then 30 days of inactivity. A successful token exchange or refresh renews the TTL; reading a client during authorization does not. The in-memory backend applies the same expiry. Pre-provisioned clients are not subject to this DCR retention policy.
+**Rate limiting and query size on `/oauth/authorize`.** Every valid request to the unauthenticated authorization endpoint stores a pending authorization for 10 minutes, so `Handler` limits how fast it stores them: by default 10 per second sustained with a burst of 20 (`DefaultAuthorizeRate` and `DefaultAuthorizeBurst` in `pkg/authserver/server/handlers/handler.go`). Only a request that passed client, redirect URI, and resource validation and is about to store one uses a token, so malformed or unknown-client requests do not drain the bucket. Over the limit the request is redirected to the client's `redirect_uri` with `error=temporarily_unavailable` (RFC 6749 section 4.1.2.1) and nothing is stored. Like the register limiter it is per-process, so N replicas admit about N times the rate, and it is not configurable. Per-process rather than per-IP is deliberate: the rate times the 10-minute TTL caps the pending authorizations one replica can hold at about 6,000 whatever addresses the caller uses, at the cost that a caller with a valid client sending more than 10 authorizations a second delays other users' logins. The endpoint also rejects a query string longer than 8 KiB (`MaxAuthorizeQueryLength`, the nginx default request-line limit) with a 400 `invalid_request` before the client is looked up, without redirecting, and logs the rejection at WARN. Repeated scopes in the `scope` parameter are stored once.
+
+**DCR client metadata.** Redis persists the complete DCR client shape, including the inline public JWKS and `token_endpoint_auth_signing_alg` for `private_key_jwt` clients. These registrations use the same TTLs as public and secret-based confidential DCR clients: 24 hours until first use, then 30 days of inactivity. A successful token exchange or refresh renews the TTL; reading a client during authorization does not. The in-memory backend applies the same expiry. Pre-provisioned clients are not subject to this DCR retention policy. Repeated `grant_types` and `response_types` values in a registration request, or in a Client ID Metadata Document, are stored once, in the order first seen; the registration response reports the deduplicated lists.
 
 ### Enabling `private_key_jwt` Dynamic Client Registration
 
@@ -897,8 +1540,14 @@ mandatory and must match a key in the set. The accepted algorithms are `RS256`,
 (EdDSA is excluded because the pinned fosite version cannot verify it — see
 `crypto.SupportedClientKeyAlgorithms`). RSA keys must have a 2048–8192-bit
 modulus and an odd public exponent between 3 and 65537, and a registration may
-carry at most 10 inline JWKS keys. The registration response contains the
-client metadata and no `client_secret`.
+carry at most 10 inline JWKS keys. The inline `jwks` member may be at most
+32 KiB, `x5c` chains included, and a key carrying private or symmetric key
+members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`, or `priv`) is refused
+before the key set is parsed. Both
+answer 400 `invalid_client_metadata`; a private key keeps the description
+`jwks must contain valid public signing keys`. Operator-configured JWKS files
+are refused on the same private members. The registration response contains
+the client metadata and no `client_secret`.
 
 Stored `private_key_jwt` clients are checked against these rules again every
 time they are loaded. A client registered before the limits existed whose keys
@@ -942,7 +1591,7 @@ is needed or offered.
 
 A client proves possession of its private key by sending a signed
 `client_assertion` at `/oauth/token`; ToolHive stores only the registered public
-JWKS. The assertion's `aud` may be the issuer or the token endpoint URL; see
+JWKS. The assertion's `aud` must hold the issuer and nothing else; see
 [Client-assertion audience](17-token-exchange-delegation.md#client-assertion-audience).
 The server accepts a clock difference of 60 seconds in the assertion's `exp`,
 `iat` and `nbf`, so an assertion from a client whose clock runs a little fast or
@@ -1025,22 +1674,23 @@ When `authServer.cimd.enabled: true` is set, the embedded authorization server w
 
 1. The decorator detects the HTTPS URL using `oauthproto.IsClientIDMetadataDocumentURL`
 2. It fetches the Client ID Metadata Document from that URL via `pkg/oauthproto/cimd.FetchClientMetadataDocument` (with SSRF protection, 10 KB cap, 5-second timeout)
-3. It builds a `fosite.Client` from the document fields, caches it with a configurable TTL, and returns it to fosite
+3. It builds a `fosite.Client` from the document fields, caches it for `cimd.cache_fallback_ttl` (default 5 minutes), persists it as a DCR-issued row for token-endpoint session rehydration, and returns it to fosite
 4. Concurrent fetches for the same URL are deduplicated via `singleflight`
 5. Fetches on a cache miss or expiry are rate-limited to 1 per second with a burst of 5, per process, on every route that resolves a `client_id` (authorize, token, device authorization). Failed fetches count against the limit. A refused lookup with no servable stale entry (see below) returns a `fosite.ErrNotFound` error that wraps `storage.ErrCIMDRateLimited`, which the handlers answer with HTTP 429 and `Retry-After: 1`. Some routes can still be answered from the persisted write-through row instead; see "Persisted-row fallbacks" below.
 
-   When the limiter refuses a fetch and the client has an expired cache entry, the decorator serves that entry instead of returning 429, as long as the entry is less than `MaxStale` past its expiry. `MaxStale` is set to the configured access token lifespan (default 1 hour) and is not user-configurable: a refresh arrives about one access-token lifetime after the last use, so a smaller bound would never cover a refresh. While budget is available an expired entry is still re-fetched and re-validated. A failed re-fetch (404, or an invalid or policy-rejected document) is returned to that one caller but does not evict the expired entry, so while the limiter stays empty the same client can again be served the pre-failure entry until the cache TTL plus `MaxStale` has passed.
+   When the limiter refuses a fetch, or the fetch is attempted and fails transiently (the host delivered no usable response: a connection, TLS, or resolver failure, a refusal by the fetcher's own private-address guard at dial time, a timeout, a 200 whose body was cut short, a 5xx, a 408, or a 429; `cimd.ErrDocumentUnavailable`), and the client has an expired cache entry less than `MaxStale` past its expiry, the decorator serves that entry instead of returning 429 or `invalid_client`. `MaxStale` is set to the configured access token lifespan (default 1 hour) and is not user-configurable: a refresh arrives about one access-token lifetime after the last use, so a smaller bound would never cover a refresh. While budget is available an expired entry is still re-fetched and re-validated. A stale answer neither renews the entry nor rewrites the persisted row, so every later lookup re-fetches again until the host answers, and the caller waits for the re-fetch to fail, up to the 5-second fetch timeout, before it receives the stale answer (there is no background revalidation). A definitive failure of the re-fetch (a 3xx or any other 4xx from the host, whatever happened to its body, an unexpected content type, a malformed body, a document that fails validation, or one this server's policy rejects) is returned to that caller and evicts the expired entry, so neither a later limiter refusal nor a later transient failure serves the pre-failure document from the cache: the next lookup needs a successful fetch. The persisted row is not evicted: on `/oauth/token` a later limiter refusal can still be answered from it for up to 30 days after the last successful fetch, and the other row fallbacks under "Persisted-row fallbacks" below read it only to finish an authorization already in progress, within the bounds given there. A transient failure with an entry already past `MaxStale` evicts that entry too. One `CIMD document fetch failed` warning is logged per failed fetch, with `fallback=expired_cache` and `age_past_expiry` when the entry answered, or `fallback=none`.
 
    The trade-off is freshness. Points to know:
    - An unauthenticated caller can create the limiter pressure by sending more than one distinct `client_id` per second, so the stale window can be held open on purpose.
    - Stale serving applies to `/oauth/authorize` and `/oauth/device_authorization` as well as `/oauth/token`. A `redirect_uri` or policy that the client has since withdrawn can stay in effect for up to the cache TTL plus `MaxStale`: 65 minutes on defaults, and about 24 hours 5 minutes if an operator raises `access_token_lifespan` to its 24 hour maximum. Before the limiter existed the bound was the cache TTL (5 minutes).
+   - The transient-failure case adds no window of its own: it shares `MaxStale` with the limiter case, so the bounds above hold for both. A host that answers a 3xx or a 4xx other than 408 or 429, or serves a document this server rejects, ends the cache window at once, because the re-fetch evicts the entry; a host that is unreachable or answers 5xx, 408, or 429 cannot. The persisted-row fallbacks below are not ended by it.
    - The cache and the limiter are per process. With several replicas, each replica has its own window.
    - This is a deliberate choice of availability over freshness. The CIMD draft (section 5) says a fetch that does not return 200 must be treated as an error, and sections 5.1 and 5.2 say a server SHOULD re-fetch periodically and SHOULD abort on a failed fetch. Serving a stale entry or row after a failed fetch departs from that on purpose. It also departs from RFC 9111 revalidation for documents sent with `no-store` or `must-revalidate`. The fixed cache TTL, which ignores the document's HTTP cache headers (section 5.2 SHOULD), predates the limiter.
 
    This widens but does not close the lockout. Stale serving does not cover a cold cache (first use, or after a restart), other replicas that have not cached the client, or an entry evicted from the LRU, for example by an attacker hosting enough valid documents to push it out.
 
    Persisted-row fallbacks. The persisted client row is written on every successful fetch. Three places read it when the limiter refuses and no stale cache entry is servable. They differ on purpose, and unifying them is deferred.
-   - `/oauth/callback` and the consent step (`callbackClient` in `handlers/callback.go`) read the row through `storage.ClientStoreBelowCIMD` on any `ErrCIMDRateLimited`; that walk stops at `ClientAdmissionStorage`, so the fallback still passes client admission. There is no drift check, and if the read fails the caller gets the base lookup's error. They need the row because the pending authorization is already consumed and the login could not be retried. The snapshot is bounded by the pending-authorization lifetime plus the cache TTL plus `MaxStale`.
+   - `/oauth/callback` and the consent step (`callbackClient` in `handlers/callback.go`) read the row on any `ErrCIMDRateLimited` through the admitted below-CIMD view that `NewHandler` selects once at construction (`storage.ClientStoreBelowCIMD`, stopping at `ClientAdmissionStorage`) and keeps on the handler; request handling does not walk the decorators. The fallback still passes client admission. There is no drift check, and if the read fails the caller gets the base lookup's error. They need the row because the pending authorization is already consumed and the login could not be retried. The snapshot is bounded by the pending-authorization lifetime plus the cache TTL plus `MaxStale`.
    - Device verification: the device submit, the device upstream-login completion, and `POST /oauth/device/confirm` (all through `rejectUnresolvableDeviceClient` in `handlers/device_verification.go`, which calls `callbackClient`) read the row the same way. Nothing is consumed at these steps, and the lookup only decides yes or no; the resolved client is not used to issue anything. The device request was created only after `/oauth/device_authorization` resolved the client, so the snapshot is bounded by the device code lifetime plus the cache TTL plus `MaxStale`.
    - `/oauth/token` only. Some clients discard their stored session when a token request fails, so a 429 on a refresh would log the user out. The handler marks the request (`storage.WithPersistedClientFallback`), and the decorator then reads the row from the layer under it. A drift check applies first: the row must be a public client written by the CIMD fetch for this id, every grant type on it must still be one the server allows for CIMD clients, the row's audience must equal the configured allowed audiences, and when `scopes_supported` is set every row scope must be in `scopes_supported` or the baseline scopes. This protects against an operator changing that configuration before a restart. When the row is missing, the storage read fails, or the check fails, the caller gets the original rate-limit error (429), never the base error. `/oauth/authorize` and `/oauth/device_authorization` still return 429. The row is shared by all replicas on Redis, so a replica that never served the client benefits. The memory backend loses its rows on restart, so it gets no protection right after one (its sessions also end on restart).
 
@@ -1052,9 +1702,10 @@ When `authServer.cimd.enabled: true` is set, the embedded authorization server w
    - On the main branch before the limiter: about 5 minutes (the cache TTL). The token route fetched the document live every time.
    - Limiter budget available: unchanged, about 5 minutes.
    - Limiter empty and a cache entry present: until the entry expires plus `MaxStale`. That is 65 minutes on defaults, and up to about 24 hours 5 minutes if `access_token_lifespan` is raised to its 24 hour maximum.
-   - Limiter empty, no cache entry, `/oauth/token`: up to 30 days since the last successful fetch, on both backends.
+   - Limiter budget available, the document host unreachable or answering 5xx, 408, or 429, and a cache entry present: until the entry expires plus `MaxStale`, the same bound as the limiter case. A 3xx, any other 4xx, or an invalid document ends it at once by evicting the entry; on `/oauth/token` the next bullet then applies.
+   - Limiter empty, no cache entry, `/oauth/token`: up to 30 days since the last successful fetch, on both backends. A definitive re-fetch failure reaches this state at once, because it evicts the entry.
 
-   An unauthenticated caller can hold the limiter empty (about 6 requests, then one request per second with distinct URL-shaped `client_id` values), so every one of these windows can be held open on purpose, not only the stale one. A stolen refresh token for a client whose document was withdrawn is usable for up to this lag, but never beyond the refresh token's own lifetime (7 days by default, at most 30 days, at least 1 hour).
+   An unauthenticated caller can hold the limiter empty (about 6 requests, then one request per second with distinct URL-shaped `client_id` values), so every one of these windows can be held open on purpose, not only the stale one. A stolen refresh token for a client whose document was withdrawn is usable for up to this lag, but never beyond the refresh token's own lifetime (7 days by default, at most 30 days, at least 1 hour). These windows bound only how long old client metadata is accepted at later lookups; tokens and grants already issued follow their own expiry and revocation, so none of them is a revocation bound for issued credentials.
 
    What a client sees:
    - A refused lookup always answers with status 429 and `Retry-After: 1`. The body differs by route. `/oauth/token` and `/oauth/device_authorization` also send `Cache-Control: no-store`, `Pragma: no-cache` and an `application/json` body `{"error":"temporarily_unavailable","error_description":"..."}`. This follows the RFC 6749 section 5.2 error format, although that section defines no rate-limit code, and `temporarily_unavailable` is defined by RFC 6749 only for the authorization endpoint (section 4.1.2.1), so at the token endpoint it is an extension code. `/oauth/authorize` answers with a `text/plain` body `rate limit exceeded, retry later`, because the client is unresolved there and its `redirect_uri` cannot be trusted. `/oauth/register` and the device flow's own limiters still answer plain text. None of the clients we checked honour `Retry-After`, and clients that discard their stored credentials on any failed refresh gain nothing from the JSON body.
@@ -1067,7 +1718,7 @@ When `authServer.cimd.enabled: true` is set, the embedded authorization server w
    - Stale serving needs a cache entry. `/oauth/device_authorization` and `/oauth/authorize` have no other fallback, so after a restart, or on a replica that never served the client, they can return 429 where they used to fetch the document live. `/oauth/token` returns 429 only when no usable row exists either.
    - Junk traffic on `/oauth/token` or `/oauth/device_authorization` can use up the shared bucket and so deny new sign-ins at `/oauth/authorize`.
    - A device flow that polls `/oauth/token` can end with a 429 when the bucket is empty and there is neither a stale cache entry nor a persisted row. RFC 8628 section 3.5 tells a client to stop polling on any error other than `authorization_pending`, `slow_down`, `access_denied` or `expired_token`.
-   - A failed fetch that is not a limiter refusal (a document host timeout, a 5xx, a DNS failure) is covered by neither stale serving nor the row fallback. The request gets `invalid_client` exactly as before the limiter existed, and clients that discard their session on a failed refresh lose it.
+   - A failed fetch that is not a limiter refusal is covered by stale serving when the failure is transient (a document host timeout, a 5xx, a 408 or 429, a DNS or connection failure) and an entry within `MaxStale` exists; the persisted-row fallback answers only a limiter refusal. Without such an entry, and on every definitive failure, the request gets `invalid_client` exactly as before the limiter existed, and clients that discard their session on a failed refresh lose it.
    - `cacheFallbackTtl` has no upper bound. The configuration check only requires a positive duration when CIMD is enabled. Because token success no longer renews CIMD rows, a value above 30 days can let cache hits outlive the Redis row. Keep it well below 30 days.
 
 All other `Storage` methods (`RegisterClient`, token storage, upstream token storage, etc.) delegate to the underlying backend unchanged, except `RenewClientTTL` (CIMD client ids are skipped, other ids are delegated) and `ConsumeAssertionJWT` and `Unwrap`, which forward to the wrapped backend. DCR clients (opaque string IDs) continue to work exactly as before.
@@ -1080,21 +1731,21 @@ The storage decorators (`CIMDStorageDecorator`, the CIMD shape guard, `SPIFFESto
 - **`RedisStorage` migration** (`runLegacyMigration`): A type assertion to `*storage.RedisStorage` is needed to run a one-shot data migration.
 - **`DeviceCodeStorage` assertion** (`buildDeviceFlowFactory` and `handlers.NewHandler`): The device flow reaches the device-code store on the concrete backend.
 - **`RememberedConsentStorage` assertion** (`handlers.NewHandler`): Remembered consent is only offered when the concrete backend implements it.
-- **`callbackClient`** (`handlers/callback.go`): deliberately bypasses the CIMD decorator. When the CIMD fetch limiter refuses a lookup during callback, consent, or device verification, it reads the persisted client row through `storage.ClientStoreBelowCIMD`, which stops at `ClientAdmissionStorage`, so the fallback still passes client admission and never reaches the raw backend.
+- **Continuation fallback** (`handlers.NewHandler`, used by `callbackClient` in `handlers/callback.go`): deliberately bypasses the CIMD decorator. When the CIMD fetch limiter refuses a lookup during callback, consent, or device verification, it reads the persisted client row through the admitted below-CIMD view (`storage.ClientStoreBelowCIMD`, which stops at `ClientAdmissionStorage`). That view is selected once by `NewHandler` and kept on the handler, not found by walking the decorators during the request, so the fallback still passes client admission and never reaches the raw backend.
 
 The `AssertionJWTConsumer` capability is separate: `CIMDStorageDecorator` implements `ConsumeAssertionJWT` and forwards it to a capable backend. If the backend lacks the capability, the decorator returns an error instead of accepting an assertion with unknown replay status; replay protection therefore fails closed.
 
 ### Air-gapped environments
 
-When the embedded authorization server is deployed in an environment that cannot reach `https://toolhive.dev/oauth/client-metadata.json` or any public CIMD metadata URL, set `authServer.cimd.enabled: false`. Clients will fall back to DCR (`/oauth/register`) which uses only the local storage backend and requires no outbound connectivity.
+When the embedded authorization server is deployed in an environment that cannot reach `https://toolhive.dev/oauth/client-metadata.json` or any public CIMD metadata URL, set `authServer.cimd.enabled: false`. Clients will fall back to DCR (`/oauth/register`) which uses only the local storage backend and requires no outbound connectivity. Stale serving does not change this: a cache entry exists only after a successful fetch, so a server that can never fetch a document never resolves the client.
 
 **Implementation:** `pkg/authserver/storage/cimd_decorator.go`
 
 ## SPIFFE Storage Decorator
 
-**Current status: not reachable in this build.** `RunConfig.Validate()` rejects any non-empty `spiffeTrustDomains`/`inboundGrants.spiffeClientAuth` before the authorization-server runner is created (`validateSPIFFENotYetEnforced` in `pkg/authserver/config.go`; `pkg/authserver/runner/embeddedauthserver.go`), so storage creation and decorator installation never happen. The decorator, overlay, and durable-reservation behavior below is the design this epic has implemented and tested in isolation, not current operational behavior — see [SPIFFE Association Declarations](18-spiffe-association-declarations.md) for the full status.
+**Current status: active when SPIFFE associations are configured.** The decorator is installed whenever `spiffeTrustDomains`/`inboundGrants.spiffeClientAuth` are configured, which requires a `file` bundle source (other source types fail validation). See [SPIFFE Association Declarations](18-spiffe-association-declarations.md) for the full status.
 
-When top-level `spiffeTrustDomains` and `inboundGrants.spiffeClientAuth` are configured, the embedded authorization server wraps its storage backend in a `SPIFFEStorageDecorator` — installed as the outermost decorator, after CIMD (`decorateStorageForSPIFFE` in `pkg/authserver/server_impl.go`). This decorator overlays statically configured OAuth clients ahead of the dynamic DCR/CIMD backend. `newServer` also wires the configured bundle source into the X.509 and JWT verification interfaces, but normal SPIFFE startup remains blocked by `RunConfig.Validate()`. The proxy runner and vMCP can serve authorization-server routes on a TLS listener at fixed port 8443; the listener does not implement X.509-SVID verification, and configured SPIFFE authentication remains unavailable. The operator can configure the listener certificate (`tlsListener`), but does not expose port 8443 through a Service yet. The decorator reserves configured client IDs; it does not itself verify SVIDs.
+When top-level `spiffeTrustDomains` and `inboundGrants.spiffeClientAuth` are configured, the embedded authorization server wraps its storage backend in a `SPIFFEStorageDecorator` — installed as the outermost decorator, after CIMD (`decorateStorageForSPIFFE` in `pkg/authserver/server_impl.go`). This decorator overlays statically configured OAuth clients ahead of the dynamic DCR/CIMD backend. `newServer` also wires the configured bundle source into the X.509 and JWT verification interfaces. The proxy runner and vMCP can serve authorization-server routes on a TLS listener at fixed port 8443, which X.509-SVID client authentication needs. The decorator reserves configured client IDs; it does not itself verify SVIDs.
 
 ### What it does
 
@@ -1102,6 +1753,6 @@ When top-level `spiffeTrustDomains` and `inboundGrants.spiffeClientAuth` are con
 
 Its clients come entirely from the configured SPIFFE trust-domain and client-association declarations (see [SPIFFE Association Declarations](18-spiffe-association-declarations.md)). They are built once at startup, held in memory, and never written to the storage backend (memory or Redis); they are never eligible for dynamic registration or replacement.
 
-At startup, the decorator durably claims each configured static client ID in the storage backend (memory or Redis) via `ReconcileConfiguredClient` (`preflightDurableCollisions`), using an inert placeholder rather than the real client. This is create-only for anything except a matching restart: it succeeds when the ID is unclaimed or already holds a matching placeholder from a prior run with the same configuration, and fails — refusing to start the server — when the ID is DCR-issued, holds a non-placeholder client, or holds a placeholder for a *different* association. Placeholders are compared strictly, unlike delegate clients (see [Configured clients across restarts](#configured-clients-across-restarts)). This closes a cross-replica race that a read-only `GetClient` check alone cannot: with Redis and multiple replicas, an older or still-rolling replica without this SPIFFE config could otherwise DCR-register the same client ID after a newer replica's read-only check passed. The reverse collision can't happen: the decorator's `GetClient` always checks its static map first, so a durable client can never shadow a static one.
+At startup, the decorator durably claims each configured static client ID in the storage backend (memory or Redis) via `ReconcileConfiguredClient` (`preflightDurableCollisions`), using an inert placeholder rather than the real client. A placeholder is created when the ID is unclaimed and replaced when one from a prior run already holds it; a changed association logs the replacement WARN and takes effect on rollout (see [Configured clients across restarts](#configured-clients-across-restarts)). Startup is refused only when the ID is DCR-issued or holds a non-placeholder client. This closes a cross-replica race that a read-only `GetClient` check alone cannot: with Redis and multiple replicas, an older or still-rolling replica without this SPIFFE config could otherwise DCR-register the same client ID after a newer replica's read-only check passed. The reverse collision can't happen: the decorator's `GetClient` always checks its static map first, so a durable client can never shadow a static one.
 
 **Implementation:** `pkg/authserver/storage/spiffe_decorator.go`

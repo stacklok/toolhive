@@ -42,6 +42,13 @@ const (
 	MinAccessTokenLifespan = 1 * time.Minute
 	// MaxAccessTokenLifespan is the maximum allowed access token lifetime.
 	MaxAccessTokenLifespan = 24 * time.Hour
+	// MinClientAccessTokenLifespan is the minimum per-client access token
+	// lifetime for ID-JAG redemption. exp is signed in whole seconds, rounded
+	// down, and expires_in is truncated when the response is written, so a
+	// lifetime under about two seconds can produce a token that is already
+	// expired, or reports expires_in 0, after its single-use ID-JAG has been
+	// consumed.
+	MinClientAccessTokenLifespan = 2 * time.Second
 	// MinRefreshTokenLifespan is the minimum allowed refresh token lifetime.
 	MinRefreshTokenLifespan = 1 * time.Hour
 	// MaxRefreshTokenLifespan is the maximum allowed refresh token lifetime (30 days).
@@ -191,23 +198,34 @@ type AuthorizationServerConfig struct {
 	// private_key_jwt authentication. This is independent of confidential-client
 	// registration and is used by DCR validation and discovery advertisement.
 	AllowPrivateKeyJWTRegistration bool
-	// HasStaticDelegateClients indicates whether any pre-provisioned delegate
-	// client is registered at startup. Every such client counts as confidential
-	// for the cleartext-transport check, whatever its auth method. It does not
-	// drive discovery; see HasStaticSecretClients and
-	// HasStaticPrivateKeyJWTClients.
-	HasStaticDelegateClients bool
+	// HasStaticConfidentialClients indicates whether any pre-provisioned
+	// confidential client exists at startup: a delegate client of any auth
+	// method, or a SPIFFE association that allows the JWT-SVID method (a bearer
+	// credential) and grants client_credentials. It counts for the
+	// cleartext-transport check. It does not drive discovery; see
+	// HasStaticSecretClients and HasStaticPrivateKeyJWTClients.
+	HasStaticConfidentialClients bool
 	// HasStaticSecretClients indicates whether any pre-provisioned delegate
 	// client authenticates with a client secret (an empty, client_secret_basic
 	// or client_secret_post token endpoint auth method). Discovery advertises
 	// the client_secret_* methods when this is true. It is deliberately separate
-	// from HasStaticDelegateClients, which counts private_key_jwt delegates too
+	// from HasStaticConfidentialClients, which counts private_key_jwt delegates too
 	// because the cleartext-transport check does.
 	HasStaticSecretClients bool
 	// HasStaticPrivateKeyJWTClients indicates whether any pre-provisioned
 	// delegate client authenticates with private_key_jwt. Discovery advertises
 	// that method and its signing algorithms when this is true.
 	HasStaticPrivateKeyJWTClients bool
+	// SupportsSPIFFEX509ClientAuthentication reports whether some SPIFFE
+	// association enables the spiffe_x509 client authentication method.
+	SupportsSPIFFEX509ClientAuthentication bool
+	// SupportsSPIFFEJWTClientAuthentication reports whether some SPIFFE
+	// association enables the spiffe_jwt client authentication method.
+	SupportsSPIFFEJWTClientAuthentication bool
+	// SupportsSPIFFEClientCredentialsGrant reports whether some SPIFFE
+	// association grants client_credentials. It decides both whether the grant
+	// handler is registered and whether discovery advertises the grant.
+	SupportsSPIFFEClientCredentialsGrant bool
 	// InsecureAllowHTTP permits a non-loopback HTTP issuer. It is incompatible
 	// with confidential clients.
 	InsecureAllowHTTP bool
@@ -232,6 +250,11 @@ type AuthorizationServerConfig struct {
 	// urn:ietf:params:oauth:grant-type:device_code in grant_types_supported,
 	// and POST /oauth/device_authorization is mounted, only when this is true.
 	DeviceFlowEnabled bool
+	// NonFatalSecondaryLegs makes a failed non-first leg of a multi-upstream
+	// authorization chain non-fatal: the callback records the leg as skipped,
+	// continues the walk, and issues the authorization code without it. The first
+	// leg, and every check that ties a callback to its browser, stay fatal.
+	NonFatalSecondaryLegs bool
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint (RFC 8628 Section 3.5), and the
 	// value advertised in the device authorization response's "interval"
@@ -241,15 +264,17 @@ type AuthorizationServerConfig struct {
 	// SPIFFEClientResolver resolves a verified SPIFFE identity to its
 	// configured OAuth client for the SPIFFE client-authentication strategy.
 	// Nil when no SPIFFE trust is configured; package server cannot import
-	// the concrete association registry and storage that back this resolver
+	// the concrete association registry that backs this resolver
 	// (authserver imports server), so the caller supplies it as a closure.
 	SPIFFEClientResolver SPIFFEClientResolver
 	// SPIFFEX509BundleSource provides X.509 bundles for verifying SPIFFE
-	// X.509-SVID client certificates. Not yet read by this package: carried
-	// here, copied through from AuthorizationServerParams, so the X.509 and
-	// JWT SPIFFE client-authentication arms land on a shared field instead of
-	// each independently extending this struct.
+	// X.509-SVID client certificates, read by
+	// newSPIFFEClientAuthenticationStrategy.
 	SPIFFEX509BundleSource x509bundle.Source
+	// SPIFFEX509ClientMatcher reports whether a client_id names an association
+	// enabled for spiffe_x509. Nil when no SPIFFE trust is configured;
+	// required alongside SPIFFEClientResolver and SPIFFEX509BundleSource.
+	SPIFFEX509ClientMatcher SPIFFEX509ClientMatcher
 	// SPIFFEJWTBundleSource provides JWT bundles for verifying SPIFFE
 	// JWT-SVID client assertions, read by newSPIFFEClientAuthenticationStrategy.
 	SPIFFEJWTBundleSource jwtbundle.Source
@@ -314,23 +339,34 @@ type AuthorizationServerParams struct {
 	// private_key_jwt authentication. This is independent of confidential-client
 	// registration and is used by DCR validation and discovery advertisement.
 	AllowPrivateKeyJWTRegistration bool
-	// HasStaticDelegateClients indicates whether any pre-provisioned delegate
-	// client is registered at startup. Every such client counts as confidential
-	// for the cleartext-transport check, whatever its auth method. It does not
-	// drive discovery; see HasStaticSecretClients and
-	// HasStaticPrivateKeyJWTClients.
-	HasStaticDelegateClients bool
+	// HasStaticConfidentialClients indicates whether any pre-provisioned
+	// confidential client exists at startup: a delegate client of any auth
+	// method, or a SPIFFE association that allows the JWT-SVID method (a bearer
+	// credential) and grants client_credentials. It counts for the
+	// cleartext-transport check. It does not drive discovery; see
+	// HasStaticSecretClients and HasStaticPrivateKeyJWTClients.
+	HasStaticConfidentialClients bool
 	// HasStaticSecretClients indicates whether any pre-provisioned delegate
 	// client authenticates with a client secret (an empty, client_secret_basic
 	// or client_secret_post token endpoint auth method). Discovery advertises
 	// the client_secret_* methods when this is true. It is deliberately separate
-	// from HasStaticDelegateClients, which counts private_key_jwt delegates too
+	// from HasStaticConfidentialClients, which counts private_key_jwt delegates too
 	// because the cleartext-transport check does.
 	HasStaticSecretClients bool
 	// HasStaticPrivateKeyJWTClients indicates whether any pre-provisioned
 	// delegate client authenticates with private_key_jwt. Discovery advertises
 	// that method and its signing algorithms when this is true.
 	HasStaticPrivateKeyJWTClients bool
+	// SupportsSPIFFEX509ClientAuthentication reports whether some SPIFFE
+	// association enables the spiffe_x509 client authentication method.
+	SupportsSPIFFEX509ClientAuthentication bool
+	// SupportsSPIFFEJWTClientAuthentication reports whether some SPIFFE
+	// association enables the spiffe_jwt client authentication method.
+	SupportsSPIFFEJWTClientAuthentication bool
+	// SupportsSPIFFEClientCredentialsGrant reports whether some SPIFFE
+	// association grants client_credentials. It decides both whether the grant
+	// handler is registered and whether discovery advertises the grant.
+	SupportsSPIFFEClientCredentialsGrant bool
 	// InsecureAllowHTTP permits a non-loopback HTTP issuer. It is incompatible
 	// with confidential clients.
 	InsecureAllowHTTP bool
@@ -353,6 +389,9 @@ type AuthorizationServerParams struct {
 	// grant should be registered and advertised. See AuthorizationServerConfig's
 	// field of the same name.
 	DeviceFlowEnabled bool
+	// NonFatalSecondaryLegs makes a failed non-first chain leg non-fatal. See
+	// AuthorizationServerConfig's field of the same name.
+	NonFatalSecondaryLegs bool
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint. See AuthorizationServerConfig's
 	// field of the same name.
@@ -362,11 +401,11 @@ type AuthorizationServerParams struct {
 	// See the identically named field on AuthorizationServerConfig.
 	SPIFFEClientResolver SPIFFEClientResolver
 	// SPIFFEX509BundleSource provides X.509 bundles for verifying SPIFFE
-	// X.509-SVID client certificates. Not yet read by this package: threaded
-	// through here so the X.509 and JWT SPIFFE client-authentication arms
-	// land on a shared field instead of each independently extending this
-	// struct.
+	// X.509-SVID client certificates, copied through to
+	// AuthorizationServerConfig.
 	SPIFFEX509BundleSource x509bundle.Source
+	// SPIFFEX509ClientMatcher: see AuthorizationServerConfig.
+	SPIFFEX509ClientMatcher SPIFFEX509ClientMatcher
 	// SPIFFEJWTBundleSource provides JWT bundles for verifying SPIFFE
 	// JWT-SVID client assertions, copied through to AuthorizationServerConfig.
 	SPIFFEJWTBundleSource jwtbundle.Source
@@ -442,7 +481,8 @@ func validateTokenLifespans(cfg *AuthorizationServerParams) error {
 // ValidateConfidentialClientTransport rejects cleartext HTTP configurations
 // when any confidential client is enabled, whether it is admitted through DCR
 // or statically declared. Statically declared delegate clients always count,
-// regardless of their authentication method.
+// regardless of their authentication method, as do SPIFFE associations that
+// allow the JWT-SVID method and grant client_credentials.
 func ValidateConfidentialClientTransport(
 	allowConfidential, insecureAllowHTTP bool,
 	issuer string, insecureAllowConfidentialOverLoopbackHTTP bool,
@@ -451,7 +491,9 @@ func ValidateConfidentialClientTransport(
 		return nil
 	}
 	if insecureAllowHTTP {
-		return fmt.Errorf("confidential clients (allow_confidential_client_registration or delegate clients) " +
+		return fmt.Errorf("confidential clients (allow_confidential_client_registration, " +
+			"delegate clients or JWT-SVID SPIFFE associations " +
+			"that grant client_credentials) " +
 			"cannot be combined with insecure_allow_http: " +
 			"client credentials, authorization codes and tokens would cross cleartext HTTP")
 	}
@@ -471,18 +513,24 @@ func ValidateConfidentialClientTransport(
 		return fmt.Errorf("confidential clients require a valid issuer URL")
 	}
 	if insecureAllowConfidentialOverLoopbackHTTP && !networking.IsLocalhost(parsed.Host) {
-		return fmt.Errorf("confidential clients (allow_confidential_client_registration or delegate clients) " +
+		return fmt.Errorf("confidential clients (allow_confidential_client_registration, " +
+			"delegate clients or JWT-SVID SPIFFE associations " +
+			"that grant client_credentials) " +
 			"cannot use the loopback HTTP opt-in with a non-loopback issuer: " +
 			"client credentials, authorization codes and tokens would cross cleartext HTTP")
 	}
 	if !insecureAllowConfidentialOverLoopbackHTTP && networking.IsLocalhost(parsed.Host) {
-		return fmt.Errorf("confidential clients (allow_confidential_client_registration or delegate clients) " +
+		return fmt.Errorf("confidential clients (allow_confidential_client_registration, " +
+			"delegate clients or JWT-SVID SPIFFE associations " +
+			"that grant client_credentials) " +
 			"cannot be combined with a plain-HTTP loopback issuer unless " +
 			"insecure_allow_confidential_over_loopback_http is set: " +
 			"client credentials, authorization codes and tokens would cross cleartext HTTP")
 	}
 	if !networking.IsLocalhost(parsed.Host) {
-		return fmt.Errorf("confidential clients (allow_confidential_client_registration or delegate clients) " +
+		return fmt.Errorf("confidential clients (allow_confidential_client_registration, " +
+			"delegate clients or JWT-SVID SPIFFE associations " +
+			"that grant client_credentials) " +
 			"cannot use a plain-HTTP non-loopback issuer: " +
 			"client credentials, authorization codes and tokens would cross cleartext HTTP")
 	}
@@ -527,7 +575,7 @@ func validateParams(cfg *AuthorizationServerParams) error {
 		return err
 	}
 	if err := ValidateConfidentialClientTransport(
-		cfg.AllowConfidentialClientRegistration || cfg.HasStaticDelegateClients,
+		cfg.AllowConfidentialClientRegistration || cfg.HasStaticConfidentialClients,
 		cfg.InsecureAllowHTTP, cfg.Issuer, cfg.InsecureAllowConfidentialOverLoopbackHTTP,
 	); err != nil {
 		return err
@@ -587,7 +635,7 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 		AuthorizeCodeLifespan:          cfg.AuthCodeLifespan,
 		GlobalSecret:                   cfg.HMACSecrets.Current,
 		RotatedGlobalSecrets:           cfg.HMACSecrets.Rotated,
-		TokenURL:                       cfg.Issuer + "/oauth/token",
+		TokenURL:                       cfg.Issuer + TokenEndpointPath,
 		EnforcePKCE:                    true,
 		EnablePKCEPlainChallengeMethod: false, // Only allow S256 per MCP specification
 		// ScopeStrategy validates requested scopes against client's registered scopes.
@@ -632,20 +680,36 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 		CIMDEnabled:                               cfg.CIMDEnabled,
 		AllowConfidentialClientRegistration:       cfg.AllowConfidentialClientRegistration,
 		AllowPrivateKeyJWTRegistration:            cfg.AllowPrivateKeyJWTRegistration,
-		HasStaticDelegateClients:                  cfg.HasStaticDelegateClients,
+		HasStaticConfidentialClients:              cfg.HasStaticConfidentialClients,
 		HasStaticSecretClients:                    cfg.HasStaticSecretClients,
 		HasStaticPrivateKeyJWTClients:             cfg.HasStaticPrivateKeyJWTClients,
+		SupportsSPIFFEX509ClientAuthentication:    cfg.SupportsSPIFFEX509ClientAuthentication,
+		SupportsSPIFFEJWTClientAuthentication:     cfg.SupportsSPIFFEJWTClientAuthentication,
+		SupportsSPIFFEClientCredentialsGrant:      cfg.SupportsSPIFFEClientCredentialsGrant,
 		InsecureAllowHTTP:                         cfg.InsecureAllowHTTP,
 		InsecureAllowConfidentialOverLoopbackHTTP: cfg.InsecureAllowConfidentialOverLoopbackHTTP,
 		ForceConfidentialRedirectURIs:             cfg.ForceConfidentialRedirectURIs,
 		TokenExchangeEnabled:                      !cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     cfg.JWTBearerGrantEnabled,
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
+		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,
 		SPIFFEClientResolver:                      cfg.SPIFFEClientResolver,
 		SPIFFEX509BundleSource:                    cfg.SPIFFEX509BundleSource,
+		SPIFFEX509ClientMatcher:                   cfg.SPIFFEX509ClientMatcher,
 		SPIFFEJWTBundleSource:                     cfg.SPIFFEJWTBundleSource,
 	}, nil
+}
+
+// validateSPIFFEX509Wiring rejects a resolver and X.509 bundle source without a
+// matcher. The strategy routes to the X.509 arm only through the matcher, so
+// that combination would leave X.509-SVID authentication silently unreachable.
+func validateSPIFFEX509Wiring(config *AuthorizationServerConfig) error {
+	if config.SPIFFEClientResolver != nil && config.SPIFFEX509BundleSource != nil &&
+		config.SPIFFEX509ClientMatcher == nil {
+		return fmt.Errorf("SPIFFE X.509 bundle source requires an X.509 client matcher")
+	}
+	return nil
 }
 
 // unsupportedJWKSFetcher is the fosite JWKS fetcher for this server. Client
@@ -670,11 +734,14 @@ func NewAuthorizationServer(
 	factories ...Factory,
 ) (fosite.OAuth2Provider, error) {
 	if err := ValidateConfidentialClientTransport(
-		config.AllowConfidentialClientRegistration || config.HasStaticDelegateClients,
+		config.AllowConfidentialClientRegistration || config.HasStaticConfidentialClients,
 		config.InsecureAllowHTTP,
 		config.AccessTokenIssuer,
 		config.InsecureAllowConfidentialOverLoopbackHTTP,
 	); err != nil {
+		return nil, err
+	}
+	if err := validateSPIFFEX509Wiring(config); err != nil {
 		return nil, err
 	}
 	providerConfig := *config
@@ -699,13 +766,17 @@ func NewAuthorizationServer(
 		recoverTimeErrors = true
 	}
 	// The JWS guard is outermost so it runs before any strategy parses
-	// a client assertion (see fositejose.IsUnsafeJWS).
+	// a client assertion (see fositejose.IsUnsafeJWS). The audience strategy
+	// applies to the caller-supplied strategy too, like the JWS guard, and must
+	// stay above the clock skew strategy, whose recovery does not check aud.
 	fositeConfig.ClientAuthenticationStrategy = newUnsafeJWSGuardClientAuthenticationStrategy(
 		newSPIFFEClientAuthenticationStrategy(
-			newClientAssertionErrorStrategy(newClientAssertionClockSkewStrategy(
-				defaultStrategy, assertionStore, clientAssertionAudiences(&fositeConfig), time.Now, recoverTimeErrors,
+			newClientAssertionErrorStrategy(newClientAssertionAudienceStrategy(
+				newClientAssertionClockSkewStrategy(defaultStrategy, assertionStore, time.Now, recoverTimeErrors),
+				fositeConfig.AccessTokenIssuer,
 			)), config.GetAccessTokenIssuer(),
-			config.SPIFFEJWTBundleSource, providerConfig.SPIFFEClientResolver,
+			config.SPIFFEJWTBundleSource, config.SPIFFEX509BundleSource, providerConfig.SPIFFEClientResolver,
+			providerConfig.SPIFFEX509ClientMatcher,
 		),
 	)
 

@@ -31,7 +31,7 @@ type ToolDef struct {
 // The caller can check for key existence in the returned globals to
 // prevent data arguments from shadowing builtins or tools.
 func Build(
-	ctx context.Context, tools []ToolDef, stepLimit uint64, parallelMax int,
+	ctx context.Context, tools []ToolDef, parallelMax int,
 ) starlark.StringDict {
 	byName := make(map[string]callFunc, len(tools))
 	seen := make(map[string]string, len(tools)) // sanitized → original
@@ -57,7 +57,7 @@ func Build(
 	globals["call_tool"] = newCallTool(ctx, byName)
 
 	// Register parallel() for concurrent fan-out
-	globals["parallel"] = newParallel(ctx, stepLimit, parallelMax)
+	globals["parallel"] = newParallel(ctx, parallelMax)
 
 	return globals
 }

@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	ratelimittypes "github.com/stacklok/toolhive/pkg/ratelimit/types"
 )
 
@@ -347,7 +348,21 @@ type MCPServerSpec struct {
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty"`
 
-	// ExternalAuthConfigRef references a MCPExternalAuthConfig resource for external authentication.
+	// Instructions sets the instructions clients receive in the result of a successful
+	// initialize or server/discover request: the proxy combines it with the
+	// instructions the MCP server returns, as mode says. Clients commonly add server
+	// instructions to the model's context, so this adds policy or usage guidance
+	// without changing the server.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty"`
+
+	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.
+	// Supported types are tokenExchange, unauthenticated, embeddedAuthServer, and
+	// obo. For new embedded authorization
+	// server configurations, prefer AuthServerRef. headerInjection, upstreamInject,
+	// and xaa are accepted but not applied by the MCPServer: they take effect when
+	// a VirtualMCPServer discovers this server as a backend. Other types are
+	// reported in status.conditions with Reason: UnsupportedAuthType.
 	// The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPServer.
 	// +optional
 	ExternalAuthConfigRef *ExternalAuthConfigRef `json:"externalAuthConfigRef,omitempty"`
@@ -830,7 +845,8 @@ type ConfigMapAuthzRef struct {
 }
 
 // ExternalAuthConfigRef defines a reference to a MCPExternalAuthConfig resource.
-// The referenced MCPExternalAuthConfig must be in the same namespace as the MCPServer.
+// The referenced MCPExternalAuthConfig must be in the same namespace as the
+// resource containing the reference.
 type ExternalAuthConfigRef struct {
 	// Name is the name of the MCPExternalAuthConfig resource
 	// +kubebuilder:validation:Required

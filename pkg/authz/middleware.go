@@ -220,11 +220,27 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 // which can be created using authz.CreateMiddlewareFromConfig() or directly
 // from an authorizer package (e.g., cedar.NewCedarAuthorizer()).
 func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools map[string]struct{}) http.Handler {
+	// Wrap once, when the middleware is built, so tool:call implies tool:read for every
+	// check below, including the tools/list filter. tool:call checks pass straight through.
+	a = authorizers.WithToolCallImpliesRead(a)
+
 	// Cache is shared across requests for the same proxy.
 	// Populated from tools/list responses, read during tools/call.
 	annotationCache := NewAnnotationCache()
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A GET opens the server-to-client event stream. Its list answers are
+		// filtered per event as they arrive, by the shape of each result. Every GET
+		// is wrapped, because the legacy SSE client may not send Accept:
+		// text/event-stream, so the Accept header cannot mark the stream.
+		if r.Method == http.MethodGet {
+			stream := newSSEStreamFilterWriter(w, a, r, annotationCache, passThroughTools)
+			// The filter cannot parse a content-coded body, so ask the backend for an identity body.
+			next.ServeHTTP(stream, mcp.WithoutAcceptEncoding(r))
+			stream.finish()
+			return
+		}
+
 		// Check if we should skip authorization before checking parsed data
 		if shouldSkipInitialAuthorization(r) {
 			next.ServeHTTP(w, r)
@@ -359,7 +375,7 @@ func authorizeListAndServe(
 	}
 }
 
-// maxDerivedAuthzBudget bounds the total wall-clock time one request may spend
+// MaxDerivedAuthzBudget bounds the total wall-clock time one request may spend
 // making authorization decisions, across all of its derived checks.
 //
 // The count limit alone does not bound this. authorizers/http issues one
@@ -372,7 +388,7 @@ func authorizeListAndServe(
 // one request may spend no longer authorizing than a single decision was
 // already allowed to take. That makes this a ceiling on fan-out rather than a
 // new constraint on how slow an individual decision may be.
-const maxDerivedAuthzBudget = 30 * time.Second
+const MaxDerivedAuthzBudget = 30 * time.Second
 
 // authorizeChecks runs every check in order under one shared deadline, stopping
 // at the first that does not pass. It reports whether all of them passed.
@@ -472,7 +488,7 @@ func authorizeDerivedAndServe(
 		return
 	}
 
-	authorized, err := authorizeChecks(r.Context(), a, checks, maxDerivedAuthzBudget)
+	authorized, err := authorizeChecks(r.Context(), a, checks, MaxDerivedAuthzBudget)
 	if err != nil || !authorized {
 		handleUnauthorized(w, parsedRequest.ID, err)
 		return
@@ -554,7 +570,7 @@ func handleToolsCall(
 			return
 		}
 		// find_tool: allow through but filter the tools list in the response so
-		// callers cannot discover tools they are not authorized to call.
+		// callers cannot discover tools they are not authorized to read.
 		if parsedRequest.ResourceID == optimizerdec.FindToolName {
 			filteringWriter := NewResponseFilteringWriter(w, a, r, optimizerdec.FindToolName, annotationCache, passThroughTools)
 			next.ServeHTTP(filteringWriter, mcp.WithoutAcceptEncoding(r))

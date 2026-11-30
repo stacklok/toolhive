@@ -4,7 +4,9 @@
 package tokenexchange
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -13,7 +15,6 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
-	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
 
 // NewSharedTrustedIssuerValidator builds the single MultiIssuerTokenValidator
@@ -43,55 +44,62 @@ func NewSharedTrustedIssuerValidator(
 	return NewMultiIssuerTokenValidator(selfValidator, config.GetAccessTokenIssuer(), trustedIssuers, config.AllowedAudiences)
 }
 
-// FactoryOption configures a token-exchange Handler factory.
+// FactoryOption configures FactoryWithSharedTrustedIssuerValidator and
+// IDJAGIssuanceFactory. Each factory refuses, with an error, an option it does
+// not apply, so an option is never silently ignored. RefreshTokenFactory takes
+// RefreshTokenOption instead.
 type FactoryOption func(*factoryOptions)
 
-// factoryOptions is shared by Factory and RefreshTokenFactory. Each factory
-// reads the options it needs and ignores the rest, so passing the same option
-// list to both is fine. That also means an option meant for the other factory
-// (for example WithAuthorizationDetailsRegistry on RefreshTokenFactory) is
-// ignored without an error; give each factory its own option type when a second
-// profile lands.
 type factoryOptions struct {
 	authorizationDetailsRegistry *authorizationdetails.Registry
-	exchangeGrantStore           storage.ExchangeGrantStorage
-}
-
-// WithExchangeGrantStorage gives RefreshTokenFactory the store that holds the
-// grants behind issued refresh tokens. It may be nil when no client enables
-// exchange_refresh_tokens; the handler then refuses every request for a refresh
-// token before it needs the store.
-func WithExchangeGrantStorage(store storage.ExchangeGrantStorage) FactoryOption {
-	return func(o *factoryOptions) { o.exchangeGrantStore = store }
+	clientAccessTokenLifespans   map[string]time.Duration
 }
 
 // WithAuthorizationDetailsRegistry configures the factory to pass the registry
-// through to the token-exchange Handler. With no registry (or a nil one) the
-// authorization_details parameter is ignored.
+// to its handler. On token exchange, with no registry (or a nil one) the
+// authorization_details parameter is ignored. On ID-JAG redemption, with no
+// registry an ID-JAG that carries an authorization_details claim is refused
+// with unknown_type. The token-exchange factories and IDJAGIssuanceFactory
+// apply it. A token exchange that mints an ID-JAG is handled by
+// RefreshTokenFactory's handler, which takes the registry through
+// WithIDJAGAuthorizationDetailsRegistry.
 func WithAuthorizationDetailsRegistry(registry *authorizationdetails.Registry) FactoryOption {
 	return func(o *factoryOptions) { o.authorizationDetailsRegistry = registry }
 }
 
-// Factory returns a server.Factory that creates a token exchange Handler.
-// RefreshTokenFactory must be registered alongside it: Handler does not claim
-// requests that involve the refresh-token type, and without that handler they
-// would be unhandled.
+// WithClientAccessTokenLifespans gives the ID-JAG handler a per-client
+// access-token lifespan, keyed by client ID. A redeeming client with an entry
+// gets that lifespan in place of the server's; one without an entry keeps the
+// server's. Either way the token still never outlives its ID-JAG, and a marked
+// token stays under the delegated-access marker cap. Every value must be in
+// [server.MinClientAccessTokenLifespan, server.MaxAccessTokenLifespan]. Only
+// IDJAGIssuanceFactory applies it.
+// The map is copied.
+func WithClientAccessTokenLifespans(lifespans map[string]time.Duration) FactoryOption {
+	cloned := maps.Clone(lifespans)
+	return func(o *factoryOptions) { o.clientAccessTokenLifespans = cloned }
+}
+
+// FactoryWithSharedTrustedIssuerValidator returns a server.Factory that creates
+// a token exchange Handler. RefreshTokenFactory must be registered alongside it:
+// Handler does not claim requests that involve the refresh-token type, and
+// without that handler they would be unhandled.
 // The delegationLifespan parameter sets the maximum lifetime for delegated tokens;
 // the actual lifetime is the minimum of this value and the subject token's remaining lifetime.
 // Returns an error if delegationLifespan is not in (0, server.MaxAccessTokenLifespan]: a zero
 // or negative value would produce delegated tokens with an expiry already in the past, and a
 // value above the access token ceiling would only be caught at request time by the per-request cap.
 //
-// trustedIssuers must be empty here. A MultiIssuerTokenValidator owns
-// per-issuer JWKS refresh worker pools that only its Close releases, and the
-// bare Factory has no way to hand that instance back to the caller for
-// shutdown (it is built at fosite-compose time, from config not available at
-// this call). Passing a non-empty set therefore returns an error rather than
-// silently building a validator whose workers leak; callers with trusted
-// issuers must build it via NewSharedTrustedIssuerValidator, hold it for Close,
-// and pass it to FactoryWithSharedTrustedIssuerValidator. With no trusted
-// issuers the self-issued validator is used directly, preserving prior
-// behavior exactly.
+// shared may be nil when trustedIssuers is empty; the self-issued validator is
+// then used directly. When non-nil it is used as the subject-token validator,
+// and it is REQUIRED whenever trustedIssuers is non-empty (an error is returned
+// otherwise). A MultiIssuerTokenValidator owns per-issuer JWKS refresh worker
+// pools that only its Close releases, and the returned closure (built at
+// fosite-compose time, from config not available at this call) has no way to
+// hand a locally-built instance back to the caller for shutdown. Callers build
+// it once with NewSharedTrustedIssuerValidator, hold it for Close, and can reuse
+// the same instance across the RFC 8693 token-exchange and RFC 7523 JWT-bearer
+// grants.
 //
 // configuredDelegateClients is the operator-configured list of delegate
 // client IDs (Config.DelegateClients, projected down to just their
@@ -105,23 +113,6 @@ func WithAuthorizationDetailsRegistry(registry *authorizationdetails.Registry) F
 // whose self_issued_subject_tokens is restricted, keyed by client ID. A
 // configured client without an entry keeps blanket trust of self-issued
 // subject tokens. It is read-only after construction.
-func Factory(
-	delegationLifespan time.Duration, trustedIssuers []TrustedIssuer, configuredDelegateClients []string,
-	clientPolicies map[string]ConfiguredClientPolicy,
-	options ...FactoryOption,
-) (server.Factory, error) {
-	return FactoryWithSharedTrustedIssuerValidator(
-		delegationLifespan, trustedIssuers, configuredDelegateClients, clientPolicies, nil, options...)
-}
-
-// FactoryWithSharedTrustedIssuerValidator is Factory with a shared
-// external-issuer validator. shared is used as the subject-token validator when
-// non-nil; it is REQUIRED whenever trustedIssuers is non-empty (an error is
-// returned otherwise), because a locally-built MultiIssuerTokenValidator's JWKS
-// refresh workers would have no owner to Close them — see the error below.
-// Callers build it once with NewSharedTrustedIssuerValidator, hold it for Close,
-// and can reuse the same instance across the RFC 8693 token-exchange and RFC
-// 7523 JWT-bearer grants.
 func FactoryWithSharedTrustedIssuerValidator(
 	delegationLifespan time.Duration, trustedIssuers []TrustedIssuer, configuredDelegateClients []string,
 	clientPolicies map[string]ConfiguredClientPolicy, shared *MultiIssuerTokenValidator, options ...FactoryOption,
@@ -152,6 +143,9 @@ func FactoryWithSharedTrustedIssuerValidator(
 			"NewSharedTrustedIssuerValidator so its JWKS refresh workers can be released on shutdown")
 	}
 	resolved := resolveFactoryOptions(options)
+	if len(resolved.clientAccessTokenLifespans) > 0 {
+		return nil, errors.New("tokenexchange: per-client access token lifespans apply to ID-JAG redemption only")
+	}
 	return func(config *server.AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error) {
 		selfValidator, err := NewSelfIssuedTokenValidator(config.PublicJWKS(), config.GetAccessTokenIssuer(), config.AllowedAudiences)
 		if err != nil {

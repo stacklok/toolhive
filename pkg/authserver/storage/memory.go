@@ -28,6 +28,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
 
 // defaultMaxMemoryCIMDClients caps the live CIMD rows MemoryStorage keeps.
@@ -204,10 +205,10 @@ type MemoryStorage struct {
 	// This enables O(1) lookup during authentication callbacks.
 	providerIdentities map[string]*ProviderIdentity
 
-	// dcrCredentials maps DCRKey -> DCRCredentials for RFC 7591 Dynamic Client
+	// dcrCredentials maps dcrkey.Key -> DCRCredentials for RFC 7591 Dynamic Client
 	// Registration credentials. These entries come from OUTBOUND DCR: ToolHive
 	// acting as a DCR client to register itself against a configured upstream
-	// IdP (see pkg/auth/dcr/store.go, the only caller of StoreDCRCredentialsIfAbsent).
+	// IdP (see pkg/auth/dcr/storage_store.go, the resolver persistence adapter).
 	// This is not reachable from the inbound, unauthenticated /oauth/register
 	// handler, so unlike clients (bounded by maxDCRClients and the client expiry maps because
 	// every inbound registration call mints an entry), growth here is bounded
@@ -225,7 +226,7 @@ type MemoryStorage struct {
 	// re-derived by the resolver) accumulate stale entries that survive until
 	// process restart. The Redis backend's SetEX TTL mitigates this in
 	// production deployments.
-	dcrCredentials map[DCRKey]*DCRCredentials
+	dcrCredentials map[dcrkey.Key]*DCRCredentials
 
 	// cleanupInterval is how often the background cleanup runs
 	cleanupInterval time.Duration
@@ -261,22 +262,6 @@ func WithMaxDCRClients(n int) MemoryStorageOption {
 	}
 }
 
-// withMaxCIMDClients overrides defaultMaxMemoryCIMDClients, so tests can
-// reach the CIMD cap.
-func withMaxCIMDClients(n int) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.maxCIMDClients = n
-	}
-}
-
-// withClientClock sets the clock used for client expiry and exchange grants,
-// so tests can move past a TTL without sleeping.
-func withClientClock(now func() time.Time) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.now = now
-	}
-}
-
 // NewMemoryStorage creates a new MemoryStorage instance with initialized maps
 // and starts the background cleanup goroutine.
 func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
@@ -301,7 +286,7 @@ func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 		exchangeGrantJTIs:          make(map[assertionJWTKey]exchangeGrantMarker),
 		users:                      make(map[string]*User),
 		providerIdentities:         make(map[string]*ProviderIdentity),
-		dcrCredentials:             make(map[DCRKey]*DCRCredentials),
+		dcrCredentials:             make(map[dcrkey.Key]*DCRCredentials),
 		cleanupInterval:            DefaultCleanupInterval,
 		dcrClientExpiry:            make(map[string]time.Time),
 		cimdClientExpiry:           make(map[string]time.Time),
@@ -1551,7 +1536,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 
 	entry, ok := s.upstreamTokens[upstreamKey{sessionID, providerName}]
 	if !ok {
-		slog.Debug("upstream tokens not found", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens not found", "provider_name", providerName)
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
 	}
 
@@ -1565,7 +1550,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 	// (storage TTL which includes DefaultRefreshTokenTTL buffer for refresh token survival).
 	// Return tokens along with ErrExpired so callers can use the refresh token.
 	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
-		slog.Debug("upstream tokens expired", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens expired", "provider_name", providerName)
 		return result, ErrExpired
 	}
 
@@ -1728,6 +1713,7 @@ func (s *MemoryStorage) StorePendingAuthorization(_ context.Context, state strin
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,
 	}
 
@@ -1788,6 +1774,7 @@ func (s *MemoryStorage) LoadPendingAuthorization(_ context.Context, state string
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,
 	}, nil
 }
@@ -2223,20 +2210,28 @@ func (s *MemoryStorage) DeleteUser(_ context.Context, id string) error {
 	return nil
 }
 
+// cloneProviderIdentity returns a field-by-field copy of p, or nil if p is nil.
+// All fields are values, so a shallow copy is sufficient.
+func cloneProviderIdentity(p *ProviderIdentity) *ProviderIdentity {
+	if p == nil {
+		return nil
+	}
+	return &ProviderIdentity{
+		UserID:          p.UserID,
+		ProviderID:      p.ProviderID,
+		ProviderSubject: p.ProviderSubject,
+		Issuer:          p.Issuer,
+		SubjectClaim:    p.SubjectClaim,
+		LinkedAt:        p.LinkedAt,
+		LastUsedAt:      p.LastUsedAt,
+	}
+}
+
 // CreateProviderIdentity links a provider identity to a user.
 // Returns ErrAlreadyExists if this provider identity is already linked.
 func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *ProviderIdentity) error {
-	if identity == nil {
-		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
-	}
-	if identity.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
-	}
-	if identity.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
-	}
-	if identity.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+	if err := validateProviderIdentity(identity); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -2252,14 +2247,44 @@ func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *Prov
 		return fmt.Errorf("%w: provider identity already linked", ErrAlreadyExists)
 	}
 
-	// Make a defensive copy
-	s.providerIdentities[key] = &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
+	s.providerIdentities[key] = cloneProviderIdentity(identity)
+	return nil
+}
+
+// CompareAndSwapProviderIdentity atomically updates a provider identity row iff
+// its stored (UserID, Issuer, SubjectClaim) matches expected.
+func (s *MemoryStorage) CompareAndSwapProviderIdentity(
+	_ context.Context, expected, replacement *ProviderIdentity,
+) error {
+	if err := validateProviderIdentityCAS(expected, replacement); err != nil {
+		return err
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.users[replacement.UserID]; !exists {
+		return fmt.Errorf("%w: user not found", ErrNotFound)
+	}
+
+	key := providerIdentityKey(replacement.ProviderID, replacement.ProviderSubject)
+	cur, ok := s.providerIdentities[key]
+	if !ok {
+		return fmt.Errorf("%w: provider identity not found", ErrNotFound)
+	}
+
+	if cur.UserID != expected.UserID || cur.Issuer != expected.Issuer || cur.SubjectClaim != expected.SubjectClaim {
+		return ErrProviderIdentityChanged
+	}
+
+	if expected.UserID == replacement.UserID {
+		// Stamping an existing row for the same user preserves LinkedAt and LastUsedAt.
+		cur.Issuer = replacement.Issuer
+		cur.SubjectClaim = replacement.SubjectClaim
+		return nil
+	}
+
+	s.providerIdentities[key] = cloneProviderIdentity(replacement)
 	return nil
 }
 
@@ -2276,14 +2301,7 @@ func (s *MemoryStorage) GetProviderIdentity(_ context.Context, providerID, provi
 		return nil, fmt.Errorf("%w: provider identity not found", ErrNotFound)
 	}
 
-	// Return a defensive copy
-	return &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
-	}, nil
+	return cloneProviderIdentity(identity), nil
 }
 
 // UpdateProviderIdentityLastUsed updates the LastUsedAt timestamp for a provider identity.
@@ -2321,14 +2339,7 @@ func (s *MemoryStorage) GetUserProviderIdentities(_ context.Context, userID stri
 	var identities []*ProviderIdentity
 	for _, identity := range s.providerIdentities {
 		if identity.UserID == userID {
-			// Return defensive copies
-			identities = append(identities, &ProviderIdentity{
-				UserID:          identity.UserID,
-				ProviderID:      identity.ProviderID,
-				ProviderSubject: identity.ProviderSubject,
-				LinkedAt:        identity.LinkedAt,
-				LastUsedAt:      identity.LastUsedAt,
-			})
+			identities = append(identities, cloneProviderIdentity(identity))
 		}
 	}
 
@@ -2356,12 +2367,10 @@ func cloneDCRCredentials(c *DCRCredentials) *DCRCredentials {
 // calling. A defensive copy is made so subsequent caller mutations do not
 // affect persisted state.
 //
-// Create-if-absent, not overwrite: a single process's dcrFlight singleflight
-// (see pkg/auth/dcr) already prevents concurrent same-key writers within
-// this process, so the check below is not closing a live race here — it is
-// contract symmetry with RedisStorage.StoreDCRCredentialsIfAbsent, which
-// DOES need it to prevent two replicas from independently registering RFC
-// 7591 clients for the same Key and racing on which write wins.
+// Create-if-absent, not overwrite: the resolver's process-wide singleflight
+// coalesces normal same-key resolutions, but direct store callers can race.
+// This check also preserves symmetry with RedisStorage, where concurrent
+// replicas can independently register distinct RFC 7591 clients.
 //
 // The in-memory backend has no native TTL, so "absent" cannot be a plain
 // map-presence check: the Redis backend's rows self-evict via TTL derived
@@ -2474,7 +2483,7 @@ func dcrCredentialsEqual(a, b *DCRCredentials) bool {
 
 // GetDCRCredentials retrieves DCR credentials by key.
 // Returns a defensive copy; returns ErrNotFound (wrapped) on miss.
-func (s *MemoryStorage) GetDCRCredentials(_ context.Context, key DCRKey) (*DCRCredentials, error) {
+func (s *MemoryStorage) GetDCRCredentials(_ context.Context, key dcrkey.Key) (*DCRCredentials, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2543,6 +2552,7 @@ var (
 	_ ClientRegistry                   = (*MemoryStorage)(nil)
 	_ UpstreamTokenStorage             = (*MemoryStorage)(nil)
 	_ UserStorage                      = (*MemoryStorage)(nil)
+	_ ProviderIdentitySwapper          = (*MemoryStorage)(nil)
 	_ DCRCredentialStore               = (*MemoryStorage)(nil)
 	_ AssertionJWTConsumer             = (*MemoryStorage)(nil)
 	_ ExchangeGrantStorage             = (*MemoryStorage)(nil)

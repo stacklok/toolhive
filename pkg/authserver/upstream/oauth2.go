@@ -35,10 +35,10 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 const (
@@ -292,7 +292,7 @@ func convertOAuth2Token(token *oauth2.Token) (*Tokens, error) {
 	// Validate token_type per RFC 6749 Section 5.1
 	// The comparison is case-insensitive per the spec
 	if !strings.EqualFold(token.TokenType, "bearer") {
-		return nil, fmt.Errorf("unexpected token_type: expected \"Bearer\", got %q", token.TokenType)
+		return nil, errors.New(`unexpected token_type: expected "Bearer"`)
 	}
 
 	// Extract ID token from extras (OIDC providers include it here)
@@ -1157,7 +1157,7 @@ func formatOAuth2Error(err error) error {
 // tokenRequestError is a token endpoint failure whose message is the sanitized
 // text built by formatOAuth2Error, while errors.As can still reach the
 // *oauth2.RetrieveError so callers can classify the failure with the
-// pkg/auth/oautherr predicates.
+// pkg/oauthproto/oautherr predicates.
 //
 // The RetrieveError in the chain is a scrubbed copy, unlike tokenexchange and
 // jwtbearer, which clear Body on the caller's error in place. Body is cleared

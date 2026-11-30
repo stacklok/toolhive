@@ -25,6 +25,18 @@ type executor struct {
 
 // Execute runs a Starlark script against the bound tools.
 func (e *executor) Execute(ctx context.Context, script string, data map[string]interface{}) (*mcp.CallToolResult, error) {
+	var stats *core.Stats
+	if e.config.OnStats != nil {
+		stats = &core.Stats{}
+		defer func() {
+			e.config.OnStats(Stats{
+				Steps:         stats.Steps(),
+				ParallelCalls: stats.ParallelCalls(),
+				ParallelTasks: stats.ParallelTasks(),
+			})
+		}()
+	}
+
 	globals := e.buildGlobals(ctx)
 
 	// Inject data arguments, rejecting any that shadow builtins or tools
@@ -39,7 +51,7 @@ func (e *executor) Execute(ctx context.Context, script string, data map[string]i
 		globals[k] = sv
 	}
 
-	result, err := core.Execute(script, globals, e.config.StepLimit)
+	result, err := core.ExecuteWithStats(ctx, script, globals, e.config.StepLimit, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +75,7 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 		}
 	}
 
-	return builtins.Build(ctx, defs, e.config.StepLimit, e.config.ParallelMax)
+	return builtins.Build(ctx, defs, e.config.ParallelMax)
 }
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.

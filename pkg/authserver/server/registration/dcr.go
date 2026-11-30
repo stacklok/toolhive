@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
@@ -85,6 +87,34 @@ const (
 	// human-oriented identifier and the same ballpark DoS concerns apply.
 	MaxSoftwareIDLength = 256
 )
+
+// ValidateClientName rejects client names longer than MaxClientNameLength
+// characters (counted in runes, matching the CRD's maxLength semantics) and
+// names that would reach an upstream authorization screen verbatim with
+// control or format runes (newlines, NUL, bidi overrides, zero-width
+// characters) or with leading or trailing whitespace, including
+// whitespace-only names that would display blank.
+// It mirrors the consent page's displayClientName stripping
+// (pkg/authserver/server/handlers) as a rejection instead of a silent
+// strip, so a bad value fails fast at admission, reconcile, and run-config
+// time. An empty name is valid: it selects the default client name.
+func ValidateClientName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if l := utf8.RuneCountInString(name); l > MaxClientNameLength {
+		return fmt.Errorf("must be at most %d characters", MaxClientNameLength)
+	}
+	if strings.TrimSpace(name) != name {
+		return fmt.Errorf("must not have leading or trailing whitespace")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("must not contain control or format characters")
+		}
+	}
+	return nil
+}
 
 // DCRError represents an OAuth 2.0 Dynamic Client Registration error
 // response per RFC 7591 Section 3.2.2.
@@ -473,7 +503,10 @@ func isDeviceCodeOnlyRequest(grantTypes []string) bool {
 	return true
 }
 
+// validateGrantTypes deduplicates before validating, so the stored list is
+// bounded by allowedGrantTypes rather than by the request body size.
 func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRError) {
+	grantTypes = dedupe(grantTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(grantTypes) == 0 {
 			return []string{oauthproto.GrantTypeTokenExchange}, nil
@@ -484,7 +517,7 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 				ErrorDescription: "private_key_jwt registrations require exactly the token exchange grant",
 			}
 		}
-		return append([]string(nil), grantTypes...), nil
+		return grantTypes, nil
 	}
 	if isDeviceCodeOnlyRequest(grantTypes) {
 		for _, gt := range grantTypes {
@@ -495,10 +528,10 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 				}
 			}
 		}
-		return append([]string(nil), grantTypes...), nil
+		return grantTypes, nil
 	}
 	if len(grantTypes) == 0 {
-		grantTypes = defaultGrantTypes
+		return slices.Clone(defaultGrantTypes), nil
 	}
 	// Require authorization_code explicitly - provides a clearer error for the
 	// "refresh_token only" case that would otherwise pass the allowlist.
@@ -519,7 +552,10 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 	return grantTypes, nil
 }
 
+// validateResponseTypes deduplicates before validating, for the same reason
+// as validateGrantTypes.
 func validateResponseTypes(responseTypes []string, authMethod string, grantTypes []string) ([]string, *DCRError) {
+	responseTypes = dedupe(responseTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(responseTypes) != 0 {
 			return nil, &DCRError{
@@ -539,7 +575,7 @@ func validateResponseTypes(responseTypes []string, authMethod string, grantTypes
 		return nil, nil
 	}
 	if len(responseTypes) == 0 {
-		responseTypes = defaultResponseTypes
+		return slices.Clone(defaultResponseTypes), nil
 	}
 	// Require "code" explicitly - purely defense-in-depth since the allowlist
 	// currently only contains "code", but provides a clearer error message.
@@ -678,26 +714,9 @@ func UnionScopes(requested, baseline []string) []string {
 	return out
 }
 
-// ValidatePublicGrantTypes validates the grant_types for a public OAuth client,
-// applying the same rules as DCR: authorization_code must be present, and all
-// declared values must be in the allowed set. Returns the validated slice (with
-// defaults applied when nil/empty) or a *DCRError on violation.
-func ValidatePublicGrantTypes(grantTypes []string) ([]string, *DCRError) {
-	return validateGrantTypes(grantTypes, oauthproto.TokenEndpointAuthMethodNone)
-}
-
-// ValidatePublicResponseTypes validates the response_types for a public OAuth
-// client, applying the same rules as DCR: code must be present and all declared
-// values must be in the allowed set (unless grantTypes is device_code-only, which
-// requires no response_types). Returns the validated slice (with defaults
-// applied when nil/empty) or a *DCRError on violation.
-func ValidatePublicResponseTypes(responseTypes, grantTypes []string) ([]string, *DCRError) {
-	return validateResponseTypes(responseTypes, oauthproto.TokenEndpointAuthMethodNone, grantTypes)
-}
-
 // FilterPublicGrantTypes returns the subset of grantTypes this server supports
 // for public clients, dropping unsupported entries instead of rejecting the
-// whole set the way ValidatePublicGrantTypes does.
+// whole set the way DCR validation (ValidateDCRRequest) does.
 //
 // This is the right semantics for CIMD: a Client ID Metadata Document
 // describes the client's capabilities across every authorization server it
@@ -705,7 +724,7 @@ func ValidatePublicResponseTypes(responseTypes, grantTypes []string) ([]string, 
 // example, declares the device_code grant alongside authorization_code, and
 // rejecting the document over a grant type this flow never uses breaks the
 // client entirely. A DCR request, by contrast, is addressed to this server
-// specifically, so ValidatePublicGrantTypes' rejection remains the correct
+// specifically, so ValidateDCRRequest's rejection remains the correct
 // feedback on that path.
 //
 // The surviving set must still include "authorization_code": a client whose
@@ -719,8 +738,8 @@ func FilterPublicGrantTypes(grantTypes []string) ([]string, *DCRError) {
 	if len(grantTypes) == 0 {
 		return slices.Clone(defaultGrantTypes), nil
 	}
-	filtered := make([]string, 0, len(grantTypes))
-	for _, gt := range grantTypes {
+	filtered := make([]string, 0, len(allowedGrantTypes))
+	for _, gt := range dedupe(grantTypes) {
 		if allowedGrantTypes[gt] {
 			filtered = append(filtered, gt)
 		}
@@ -746,8 +765,8 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 	if len(responseTypes) == 0 {
 		return slices.Clone(defaultResponseTypes), nil
 	}
-	filtered := make([]string, 0, len(responseTypes))
-	for _, rt := range responseTypes {
+	filtered := make([]string, 0, len(allowedResponseTypes))
+	for _, rt := range dedupe(responseTypes) {
 		if allowedResponseTypes[rt] {
 			filtered = append(filtered, rt)
 		}
@@ -759,4 +778,24 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 		}
 	}
 	return filtered, nil
+}
+
+// dedupe returns a new slice holding the first occurrence of each value in
+// values, in order. RFC 7591 grant_types and response_types are sets, and
+// RFC 7591 §2 lets the server replace requested metadata with the values it
+// accepts, so a repeated value is dropped rather than rejected. Returns nil
+// for empty input.
+func dedupe(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, v := range values {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }

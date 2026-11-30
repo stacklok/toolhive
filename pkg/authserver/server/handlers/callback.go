@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/ory/fosite"
@@ -227,6 +228,15 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This ensures OIDC nonce validation cannot be accidentally skipped.
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
+		if h.canSkipCallbackLeg(pending) {
+			// The detail may echo the upstream's response, so it stays at DEBUG; the
+			// skip itself is the operator-visible WARN, and its failure class says
+			// whether the token request or the identity check failed.
+			slog.Debug("skippable chain leg failed to exchange code or resolve identity",
+				"provider", pending.UpstreamProviderName, "error", err)
+			h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
+			return
+		}
 		slog.Error("failed to exchange code or resolve identity",
 			"error", err,
 		)
@@ -245,7 +255,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This was generated in authorize.go and will be reused across all legs of the chain.
 	sessionID := pending.SessionID
 
-	if h.rememberedIdentityRejected(ctx, w, ar, pending, result, providerID) {
+	rememberedUser, rejected := h.resolveRememberedUser(ctx, w, ar, pending, result, providerID)
+	if rejected {
 		return
 	}
 
@@ -261,18 +272,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		if result.Synthetic {
 			subject = result.Subject
 		} else {
-			user, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
-			if err != nil {
-				slog.Error("failed to resolve user", "error", err)
-				// A UserStorage that deliberately refuses to auto-provision this
-				// identity (e.g. SCIM-only provisioning) is a client-facing denial,
-				// not a server fault — every other resolution failure keeps the
-				// generic server_error mapping.
-				resolveErr := fosite.ErrServerError.WithHint("failed to resolve user")
-				if errors.Is(err, storage.ErrUserNotProvisioned) {
-					resolveErr = fosite.ErrAccessDenied.WithHint("user not provisioned")
-				}
-				h.provider.WriteAuthorizeError(ctx, w, ar, resolveErr)
+			user, ok := h.resolveFirstLegUser(ctx, w, ar, providerID, providerSubject, rememberedUser)
+			if !ok {
 				return
 			}
 			subject = user.ID
@@ -303,8 +304,9 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// consistency, DeleteUpstreamTokensForProvider on cleanup — can resolve the user
 	// from context. The authserver-owned helper does not create a ToolHive identity:
 	// no bearer has been issued, so there is no authenticated identity to assert —
-	// only the canonical user for storage keying. (StoreUpstreamTokens does not need
-	// this; it keys off tokens.UserID below.)
+	// only the canonical user for storage keying. (Without user-keyed storage
+	// StoreUpstreamTokens keys off tokens.UserID below; with it, the storage
+	// wrapper requires this context value for writes too.)
 	ctx = serveridentity.WithCanonicalUser(ctx, subject)
 
 	// Convert IDP tokens to storage tokens with binding fields.
@@ -326,12 +328,10 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		UpstreamSubject:  providerSubject, // Upstream IDP's subject claim
 	}
 
-	h.maybeCarryForwardRefreshToken(ctx, storageTokens, subject, providerSubject, providerID, result.Synthetic)
-
-	if err := h.storage.StoreUpstreamTokens(ctx, sessionID, providerID, storageTokens); err != nil {
-		slog.Error("failed to store upstream tokens",
-			"error", err,
-		)
+	if err := h.storeWithCarryForward(
+		ctx, sessionID, storageTokens, subject, providerSubject, providerID, result.Synthetic,
+	); err != nil {
+		logStoreFailure("failed to store upstream tokens", err)
 		// Do NOT clean up upstream tokens here: the store for this attempt just failed, so
 		// this attempt wrote nothing. Under a (gateway, user)-keyed storage decorator the
 		// only row at this provider is a credential from an earlier successful
@@ -355,38 +355,48 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		claims:          result.Claims,
 	}
 
-	h.continueChainOrComplete(ctx, w, req, ar, pending, sessionID, principal)
+	h.continueChainOrComplete(ctx, w, req, ar, pending, sessionID, principal, nil)
 }
 
-// rememberedIdentityRejected checks that a remembered approval still resolves to
-// the same linked account, before ResolveUser or any token write. It reports
-// whether it already answered the request with an error.
-func (h *Handler) rememberedIdentityRejected(ctx context.Context, w http.ResponseWriter, ar fosite.AuthorizeRequester,
-	pending *storage.PendingAuthorization, result *upstream.Identity, providerID string) bool {
-	providerSubject := result.Subject
-	if pending.ResolvedUserID == "" && pending.ConsentSessionDigest != "" && pending.ExpectedUserID == "" {
+// resolveRememberedUser handles a remembered approval before any token write. It
+// reads the provider identity once, through a lookup that never creates or
+// replaces a user or a link, and returns the expected user. It returns nil user
+// and false when the callback is not a remembered first leg; the caller then
+// resolves the user normally. When it returns rejected it has already answered
+// the request: access_denied (the consent session deleted) for a changed
+// account, server_error for a storage failure or an inconsistent pending
+// authorization.
+func (h *Handler) resolveRememberedUser(ctx context.Context, w http.ResponseWriter, ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization, result *upstream.Identity, providerID string) (user *storage.User, rejected bool) {
+	if pending.ResolvedUserID != "" {
+		return nil, false
+	}
+	if pending.ExpectedUserID == "" {
+		if pending.ConsentSessionDigest != "" {
+			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+			return nil, true
+		}
+		return nil, false
+	}
+	if pending.ConsentSessionDigest == "" || h.rememberedStorage == nil {
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
-		return true
+		return nil, true
 	}
-	if pending.ExpectedUserID != "" && pending.ResolvedUserID == "" {
-		if pending.ConsentSessionDigest == "" || h.rememberedStorage == nil {
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
-			return true
-		}
-		identity, lookupErr := h.storage.GetProviderIdentity(ctx, providerID, providerSubject)
-		if !result.Synthetic && providerSubject == pending.ExpectedProviderSubject &&
-			lookupErr == nil && identity != nil && identity.UserID == pending.ExpectedUserID {
-			// The remembered identity was verified without changing user or token storage.
-		} else if lookupErr != nil && !isNotFoundOrExpired(lookupErr) {
-			slog.Error("failed to verify remembered identity", "error", lookupErr)
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
-			return true
-		} else {
-			h.revokeRememberedSession(ctx, w, ar, pending.ConsentSessionDigest)
-			return true
-		}
+	if result.Synthetic || result.Subject != pending.ExpectedProviderSubject {
+		h.revokeRememberedSession(ctx, w, ar, pending.ConsentSessionDigest)
+		return nil, true
 	}
-	return false
+	user, err := h.userResolver.ResolveExpectedUser(ctx, providerID, result.Subject, pending.ExpectedUserID)
+	switch {
+	case err == nil:
+		return user, false
+	case errors.Is(err, ErrRememberedIdentityMismatch):
+		h.revokeRememberedSession(ctx, w, ar, pending.ConsentSessionDigest)
+	default:
+		slog.Error("failed to verify remembered identity", "error", err)
+		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+	}
+	return nil, true
 }
 
 // revokeRememberedSession deletes the originating consent session and answers
@@ -440,7 +450,7 @@ func (h *Handler) maybeCarryForwardRefreshToken(
 		// row's upstream subject to match. Synthetic providers mint a fresh rotating
 		// subject every flow, so that equality can never hold and there is no stable
 		// subject to link by — skip the guard and rely on the prior RT alone.
-		if synthetic || prior.UpstreamSubject == providerSubject {
+		if priorMatches(prior, providerSubject, synthetic) {
 			storageTokens.RefreshToken = prior.RefreshToken
 			slog.Debug("preserved upstream refresh token from prior row",
 				"user_id", subject, "provider_id", providerID, "synthetic", synthetic,
@@ -457,14 +467,186 @@ func (h *Handler) maybeCarryForwardRefreshToken(
 	}
 }
 
+// errUpstreamAccountConflict marks a sign-in that lost a concurrent write to a
+// login of a different upstream account of the same user.
+var errUpstreamAccountConflict = errors.New("a concurrent login stored a different upstream account")
+
+// logStoreFailure logs a failed upstream token write at ERROR, except an
+// account conflict, which storeWithCarryForward already logged at WARN.
+func logStoreFailure(msg string, err error) {
+	if !errors.Is(err, errUpstreamAccountConflict) {
+		slog.Error(msg, "error", err)
+	}
+}
+
+// priorMatches reports whether prior may donate its refresh token: the
+// upstream subject must match unless the provider is synthetic (see
+// maybeCarryForwardRefreshToken).
+func priorMatches(prior *storage.UpstreamTokens, providerSubject string, synthetic bool) bool {
+	return synthetic || prior.UpstreamSubject == providerSubject
+}
+
+// storeWithCarryForward writes storageTokens for the login, first preserving a
+// prior refresh token when the IdP returned none. With user-keyed storage it
+// never modifies storageTokens; without it, the carried token is written into
+// storageTokens in place (maybeCarryForwardRefreshToken).
+//
+// With user-keyed storage the row is shared by every client of the user, so
+// the prior row is read through the storage wrapper (the canonical user in ctx
+// selects only that user's row; a pre-existing session-keyed row is never
+// consulted) and every write that could replace a refresh token is a
+// compare-and-swap on the token that was read: the carried token for a prior
+// row of the same upstream account, the prior token itself for a row of a
+// different account (which the login replaces), and "" when there is nothing
+// to carry.
+//
+// Every lost compare-and-swap re-reads the winning row and compares its
+// upstream account with the login's (synthetic providers always match). A
+// winner of the same account is merged: the login's access token, ID token and
+// expiry are written with the winner's refresh token in one more
+// compare-and-swap, and if that also loses the winner is kept and the login
+// succeeds. A winner of a different account (a concurrent login of the same
+// user connected another upstream account) is kept, but the login fails with
+// errUpstreamAccountConflict, logged once at WARN, so it does not report
+// success while requests use the other account; a retry then replaces the
+// row. A winner that cannot be read also fails the login, since the stored
+// account is unknown. If the row vanished, the login's tokens are the only
+// ones and are written over the empty slot (the write is retried once).
+//
+// A prior row that cannot be read (a storage error) is treated like a prior
+// row without a refresh token. Without user-keyed storage the behavior is
+// unchanged: latest row for the user, unconditional store.
+func (h *Handler) storeWithCarryForward(
+	ctx context.Context,
+	sessionID string,
+	storageTokens *storage.UpstreamTokens,
+	subject, providerSubject, providerID string,
+	synthetic bool,
+) error {
+	if !h.userKeyedUpstreamStorage {
+		h.maybeCarryForwardRefreshToken(ctx, storageTokens, subject, providerSubject, providerID, synthetic)
+		return h.storage.StoreUpstreamTokens(ctx, sessionID, providerID, storageTokens)
+	}
+	if storageTokens.RefreshToken != "" {
+		return h.storage.StoreUpstreamTokens(ctx, sessionID, providerID, storageTokens)
+	}
+
+	prior, err := h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
+	switch {
+	case err == nil || errors.Is(err, storage.ErrExpired):
+		// An expired access token does not make the refresh token useless.
+	case errors.Is(err, storage.ErrNotFound):
+		return h.storeOverRowWithoutRefreshToken(
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+		)
+	case errors.Is(err, storage.ErrInvalidBinding):
+		// Practically unreachable: the wrapper writes the row with the user in ctx.
+		slog.Error("replacing upstream token row owned by another user", "provider_id", providerID)
+		return h.storage.StoreUpstreamTokens(ctx, sessionID, providerID, storageTokens)
+	default:
+		slog.Warn("failed to look up prior upstream tokens for RT preservation",
+			"error", err, "user_id", subject, "provider_id", providerID,
+		)
+		return h.storeOverRowWithoutRefreshToken(
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+		)
+	}
+	if prior == nil || prior.RefreshToken == "" {
+		return h.storeOverRowWithoutRefreshToken(
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+		)
+	}
+
+	tokens := storageTokens
+	if priorMatches(prior, providerSubject, synthetic) {
+		carried := *storageTokens
+		carried.RefreshToken = prior.RefreshToken
+		tokens = &carried
+	}
+	err = h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, prior.RefreshToken, tokens)
+	if !errors.Is(err, storage.ErrConcurrentRefresh) {
+		return err
+	}
+	// The row moved past the token we read.
+	winner, getErr := h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
+	if errors.Is(getErr, storage.ErrNotFound) {
+		return h.storeOverRowWithoutRefreshToken(
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+		)
+	}
+	return h.resolveLostWrite(ctx, sessionID, storageTokens, winner, getErr, subject, providerSubject, providerID, synthetic)
+}
+
+// storeOverRowWithoutRefreshToken writes tokens, which carry no refresh token,
+// only where the stored row has none (absent, or empty refresh token), so a
+// refresh token another client holds is never wiped. When the swap loses and
+// the row is gone by the re-read, the swap is retried once; otherwise the
+// result follows resolveLostWrite.
+func (h *Handler) storeOverRowWithoutRefreshToken(
+	ctx context.Context, sessionID string, tokens *storage.UpstreamTokens,
+	subject, providerSubject, providerID string, synthetic bool,
+) error {
+	err := h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, "", tokens)
+	if !errors.Is(err, storage.ErrConcurrentRefresh) {
+		return err
+	}
+	winner, getErr := h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
+	if errors.Is(getErr, storage.ErrNotFound) {
+		err = h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, "", tokens)
+		if !errors.Is(err, storage.ErrConcurrentRefresh) {
+			return err
+		}
+		winner, getErr = h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
+	}
+	return h.resolveLostWrite(ctx, sessionID, tokens, winner, getErr, subject, providerSubject, providerID, synthetic)
+}
+
+// resolveLostWrite decides a sign-in that lost a compare-and-swap, given the
+// re-read of the winning row. A winner that cannot be read (including a
+// missing row) fails the login. A winner of a different account is kept and
+// the login fails with errUpstreamAccountConflict. A winner of the same
+// account is kept, with the login's access token, ID token and expiry merged
+// in by one compare-and-swap on the winner's refresh token; if that swap
+// loses too, the newer winner stays and the login succeeds.
+func (h *Handler) resolveLostWrite(
+	ctx context.Context, sessionID string, tokens, winner *storage.UpstreamTokens, getErr error,
+	subject, providerSubject, providerID string, synthetic bool,
+) error {
+	if getErr != nil && !errors.Is(getErr, storage.ErrExpired) {
+		return fmt.Errorf("re-reading upstream tokens after a lost write: %w", getErr)
+	}
+	if winner == nil {
+		return errors.New("re-reading upstream tokens after a lost write: no row returned")
+	}
+	if !priorMatches(winner, providerSubject, synthetic) {
+		slog.Warn("kept upstream row of a different account over a login that lost a concurrent write",
+			"provider_id", providerID,
+		)
+		slog.Debug("login lost to a different upstream account", "user_id", subject, "provider_id", providerID)
+		return fmt.Errorf("%w for provider %q", errUpstreamAccountConflict, providerID)
+	}
+	merged := *tokens
+	merged.RefreshToken = winner.RefreshToken
+	err := h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, winner.RefreshToken, &merged)
+	if err != nil && !errors.Is(err, storage.ErrConcurrentRefresh) {
+		return err
+	}
+	slog.Debug("merged login tokens into concurrently written upstream row",
+		"user_id", subject, "provider_id", providerID, "merged", err == nil,
+	)
+	return nil
+}
+
 // callbackClient resolves the client for /oauth/callback, the consent step
 // (which reaches it through buildAuthorizeRequesterFromPending), the
 // upstream-error branch (handleUpstreamError) and device verification. If the
 // CIMD fetch limiter refuses the lookup (ErrCIMDRateLimited means no cached
 // entry within the decorator's MaxStale could be served, e.g. a cold cache
-// after a restart or an LRU eviction), it reads the persisted row from the
-// storage below the CIMD decorator (still behind client admission) instead:
-// the pending authorization was already consumed, so a 429 here
+// after a restart or an LRU eviction), it reads the persisted row through
+// h.continuationFallback instead. That fallback is the storage below the CIMD
+// decorator (behind client admission when the chain has it), selected once by
+// NewHandler and kept on the handler, so request handling does not walk the
+// decorators. The pending authorization was already consumed, so a 429 here
 // would make the login unrecoverable.
 //
 // This is safe because the base row was written by the same fetch that
@@ -492,9 +674,60 @@ func (h *Handler) maybeCarryForwardRefreshToken(
 func (h *Handler) callbackClient(ctx context.Context, id string) (fosite.Client, error) {
 	client, err := h.storage.GetClient(ctx, id)
 	if errors.Is(err, storage.ErrCIMDRateLimited) {
-		return storage.ClientStoreBelowCIMD(h.storage).GetClient(ctx, id)
+		return h.continuationFallback.GetClient(ctx, id)
 	}
 	return client, err
+}
+
+// resolveFirstLegUser resolves the local user for the first-leg login through
+// providerID. A non-nil remembered user, already verified by resolveRememberedUser,
+// is returned as is. On failure it writes the authorize error and returns false.
+//
+// Only the first upstream creates users and identity links (see WithCreateOnlyFor).
+// A pending authorization that reaches user resolution through any other upstream,
+// for example a SingleLeg authorization against a later upstream, still resolves
+// through an existing link. With no link it is refused, because creating one would
+// give one person a second user.
+func (h *Handler) resolveFirstLegUser(
+	ctx context.Context,
+	w http.ResponseWriter,
+	ar fosite.AuthorizeRequester,
+	providerID, providerSubject string,
+	remembered *storage.User,
+) (*storage.User, bool) {
+	if remembered != nil {
+		return remembered, true
+	}
+	user, err := h.userResolver.ResolveUser(ctx, providerID, providerSubject)
+	if err != nil {
+		// A refused later upstream is a deliberate denial, not a server fault.
+		switch {
+		case errors.Is(err, ErrUpstreamCannotCreateUsers):
+			slog.Warn("refused user creation through a later upstream", "error", err)
+		case errors.Is(err, ErrIdentityBindingMismatch):
+			slog.Warn("refused sign-in: identity link was created under a different issuer or subject claim",
+				"provider_id", providerID)
+		default:
+			slog.Error("failed to resolve user", "error", err)
+		}
+		// A UserStorage that deliberately refuses to auto-provision this
+		// identity (e.g. SCIM-only provisioning), or a later upstream that may
+		// not create users, is a client-facing denial, not a server fault —
+		// every other resolution failure keeps the generic server_error mapping.
+		resolveErr := fosite.ErrServerError.WithHint("failed to resolve user")
+		switch {
+		case errors.Is(err, storage.ErrUserNotProvisioned):
+			resolveErr = fosite.ErrAccessDenied.WithHint("user not provisioned")
+		case errors.Is(err, ErrUpstreamCannotCreateUsers):
+			resolveErr = fosite.ErrAccessDenied.WithHint("this upstream cannot create users")
+		case errors.Is(err, ErrIdentityBindingMismatch):
+			resolveErr = fosite.ErrAccessDenied.WithHint(
+				"the account's identity link was created under a different issuer or subject claim")
+		}
+		h.provider.WriteAuthorizeError(ctx, w, ar, resolveErr)
+		return nil, false
+	}
+	return user, true
 }
 
 // carryFirstUpstreamIdentity stores provenance only when this callback establishes the local user.
@@ -703,9 +936,13 @@ func (h *Handler) buildAuthorizeRequesterFromPending(
 }
 
 // handleUpstreamError handles error responses from the upstream IDP.
-// It attempts to redirect the error to the client if possible, otherwise
-// falls back to completing a pending device-flow login as denied (see
-// tryDenyDeviceLoginOnUpstreamError), otherwise shows an error page.
+// When the pending belongs to a non-first chain leg that canSkipCallbackLeg
+// allows skipping (NonFatalSecondaryLegs), it records the leg as skipped and
+// continues the walk (skipFailedCallbackLeg), which redirects to the next
+// upstream or issues the authorization code. Otherwise it attempts to redirect
+// the error to the client if possible, otherwise falls back to completing a
+// pending device-flow login as denied (see tryDenyDeviceLoginOnUpstreamError),
+// otherwise shows an error page.
 func (h *Handler) handleUpstreamError(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -737,6 +974,10 @@ func (h *Handler) handleUpstreamError(
 			ar, clientErr := h.buildAuthorizeRequesterFromPending(ctx, pending)
 			if clientErr != nil {
 				writePendingClientError(w, pending.ClientID, clientErr)
+				return
+			}
+			if ar != nil && h.canSkipCallbackLeg(pending) {
+				h.skipFailedCallbackLeg(ctx, w, req, ar, pending, legFailureIdPError)
 				return
 			}
 			if ar != nil {
@@ -815,7 +1056,13 @@ func (h *Handler) cleanupUpstreamTokens(ctx context.Context, sessionID string, p
 // continueChainOrComplete checks whether all upstream providers in the authorization
 // chain have been satisfied. If so, it issues the authorization code and redirects
 // to the client. If not, it redirects to the next upstream provider to continue
-// the chain. Called after StoreUpstreamTokens succeeds for each leg.
+// the chain. Called after StoreUpstreamTokens succeeds for each leg, and, under
+// NonFatalSecondaryLegs, after a non-first leg fails and is skipped (see
+// skipFailedCallbackLeg). Legs in pending.SkippedUpstreams count as done.
+//
+// skip is non-nil only when the caller has just added a failed leg to
+// pending.SkippedUpstreams; the skip is logged once the chain has validated, so a
+// pending that is rejected leaves no skip record behind.
 func (h *Handler) continueChainOrComplete(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -824,6 +1071,7 @@ func (h *Handler) continueChainOrComplete(
 	pending *storage.PendingAuthorization,
 	sessionID string,
 	principal FilterPrincipal,
+	skip *skippedLeg,
 ) {
 	// subject is the canonical ToolHive user ID used for chain state, token keying,
 	// and the cross-leg identity check. Note this is principal.GetCanonicalUserID(), NOT
@@ -866,45 +1114,106 @@ func (h *Handler) continueChainOrComplete(
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to determine authorization chain"))
 		return
 	}
-
-	nextProvider, err := h.nextMissingUpstream(ctx, sessionID, chain)
-	if err != nil {
-		slog.Error("failed to determine next upstream", "error", err)
-		// Preserve upstream tokens: a transient chain-state read failure does not
-		// invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to check authorization chain state"))
-		return
+	if skip != nil {
+		logSkippedLeg(skip.provider, skip.failureClass)
 	}
 
-	if nextProvider == "" {
-		if err := h.verifyChainIdentity(ctx, sessionID, chain, subject); err != nil {
-			// verifyChainIdentity already logged the specific cause. It fails for two very
-			// different reasons, and only one warrants deleting tokens:
-			//   - a CONFIRMED identity mismatch: the session's stored state is no longer
-			//     trustworthy, so fail closed and tear down the whole chain. This is the
-			//     ONLY path in the callback that deletes upstream tokens.
-			//   - a transient GetAllUpstreamTokens read failure: nothing is proven wrong,
-			//     so preserve every credential and just fail this authorization.
-			if errors.Is(err, errChainIdentityMismatch) {
-				h.cleanupUpstreamTokens(ctx, sessionID, chain)
-			}
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("identity verification failed"))
+	// Walk to the next missing leg. A leg whose authorization URL cannot be built is
+	// skipped when canSkipLeg allows it, and the walk moves on to the leg after it;
+	// skipped only grows by distinct chain members, so the loop ends.
+	skipped := slices.Clone(pending.SkippedUpstreams)
+	for {
+		nextProvider, err := h.nextMissingUpstream(ctx, sessionID, chain, skipped)
+		if err != nil {
+			slog.Error("failed to determine next upstream", "error", err)
+			// Preserve upstream tokens: a transient chain-state read failure does not
+			// invalidate the credentials collected so far. Fail authorization without deleting.
+			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to check authorization chain state"))
 			return
 		}
-
-		// All upstreams satisfied — issue authorization code
-		if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
-			slog.Error("failed to create authorization response", "error", err)
-			// Preserve upstream tokens: the chain is complete and identity-verified, so the
-			// credentials are valid. Only the downstream response write failed (client
-			// lookup / redirect parse / code generation), which does not invalidate them —
-			// matching the SingleLeg branch, which preserves tokens for this same class.
-			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to create authorization code"))
+		if nextProvider == "" {
+			h.completeChain(ctx, w, ar, pending, sessionID, chain, subject, name, email)
+			return
 		}
+		if h.redirectToNextLeg(ctx, w, req, ar, pending, nextLeg{
+			provider:  nextProvider,
+			sessionID: sessionID,
+			chain:     chain,
+			skipped:   skipped,
+			subject:   subject,
+			name:      name,
+			email:     email,
+		}) {
+			return
+		}
+		logSkippedLeg(nextProvider, legFailureAuthorizationURL)
+		skipped = append(skipped, nextProvider)
+	}
+}
+
+// completeChain runs once every leg of the chain is satisfied or skipped: it
+// cross-checks the first leg's identity and issues the authorization code.
+func (h *Handler) completeChain(
+	ctx context.Context,
+	w http.ResponseWriter,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	sessionID string,
+	chain []string,
+	subject, name, email string,
+) {
+	if err := h.verifyChainIdentity(ctx, sessionID, chain, subject); err != nil {
+		// verifyChainIdentity already logged the specific cause. It fails for two very
+		// different reasons, and only one warrants deleting tokens:
+		//   - a CONFIRMED identity mismatch: the session's stored state is no longer
+		//     trustworthy, so fail closed and tear down the whole chain. This is the
+		//     ONLY path in the callback that deletes upstream tokens.
+		//   - a transient GetAllUpstreamTokens read failure: nothing is proven wrong,
+		//     so preserve every credential and just fail this authorization.
+		if errors.Is(err, errChainIdentityMismatch) {
+			h.cleanupUpstreamTokens(ctx, sessionID, chain)
+		}
+		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("identity verification failed"))
 		return
 	}
 
-	// Chain continues — redirect to next upstream.
+	// Every leg is satisfied or skipped — issue authorization code
+	if err := h.writeAuthorizationResponse(ctx, w, pending, sessionID, subject, name, email); err != nil {
+		slog.Error("failed to create authorization response", "error", err)
+		// Preserve upstream tokens: every leg is satisfied or skipped and the chain is
+		// identity-verified, so the stored credentials are valid. Only the downstream
+		// response write failed (client lookup / redirect parse / code generation),
+		// which does not invalidate them —
+		// matching the SingleLeg branch, which preserves tokens for this same class.
+		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to create authorization code"))
+	}
+}
+
+// nextLeg is the chain state redirectToNextLeg carries into the next leg's
+// pending authorization.
+type nextLeg struct {
+	provider  string
+	sessionID string
+	chain     []string
+	skipped   []string
+	subject   string
+	name      string
+	email     string
+}
+
+// redirectToNextLeg stores the pending authorization for next.provider and
+// redirects the browser to that upstream. It returns true when it has written a
+// response, either the redirect or an error. It returns false, having written
+// nothing and left no pending behind, only when the leg's authorization URL could
+// not be built and canSkipLeg allows skipping it; the caller then moves on.
+func (h *Handler) redirectToNextLeg(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	next nextLeg,
+) bool {
 	// TODO: If the user abandons the flow here (closes browser), upstream tokens from
 	// completed legs remain in storage until their TTL expires. Add cascading cleanup
 	// when pending authorizations expire to also delete associated upstream tokens.
@@ -931,15 +1240,17 @@ func (h *Handler) continueChainOrComplete(
 		UpstreamNonce:        secrets.Nonce,
 		BrowserBindingHash:   binding.hash,
 		// Chain state
-		UpstreamProviderName: nextProvider,
-		SessionID:            sessionID,
+		UpstreamProviderName: next.provider,
+		SessionID:            next.sessionID,
 		// Carry the effective chain forward so the filter is computed once, on the
 		// first leg, and reused for every subsequent leg.
-		ChainUpstreams: chain,
+		ChainUpstreams: next.chain,
+		// Carry the legs skipped so far so they are not prompted again.
+		SkippedUpstreams: slices.Clone(next.skipped),
 		// Carry resolved identity from first leg
-		ResolvedUserID:    subject,
-		ResolvedUserName:  name,
-		ResolvedUserEmail: email,
+		ResolvedUserID:    next.subject,
+		ResolvedUserName:  next.name,
+		ResolvedUserEmail: next.email,
 		VerifiedUpstream:  pending.VerifiedUpstream,
 		CreatedAt:         pending.CreatedAt,
 	}
@@ -949,7 +1260,7 @@ func (h *Handler) continueChainOrComplete(
 		// Preserve upstream tokens: failing to persist the next leg's pending does not
 		// invalidate the credentials collected so far. Fail authorization without deleting.
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to continue authorization chain"))
-		return
+		return true
 	}
 
 	// Build authorization URL for next upstream
@@ -957,23 +1268,32 @@ func (h *Handler) continueChainOrComplete(
 	if secrets.Nonce != "" {
 		authOpts = append(authOpts, upstream.WithAdditionalParams(map[string]string{"nonce": secrets.Nonce}))
 	}
-	nextUpstream, ok := h.upstreamByName(nextProvider)
+	nextUpstream, ok := h.upstreamByName(next.provider)
 	if !ok {
-		slog.Error("next upstream provider not found", "provider", nextProvider)
+		// Stays fatal on purpose: the chain names a provider that is not configured,
+		// a chain/config inconsistency rather than a failure of the leg itself.
+		slog.Error("next upstream provider not found", "provider", next.provider)
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
 		// Preserve upstream tokens: a next-provider configuration error does not invalidate
 		// the credentials collected so far. Fail authorization without deleting.
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider configuration error"))
-		return
+		return true
 	}
 	nextURL, err := nextUpstream.AuthorizationURL(secrets.State, secrets.PKCEChallenge, authOpts...)
 	if err != nil {
-		slog.Error("failed to build next upstream authorization URL", "error", err)
+		// Best effort: the pending is unreachable without the URL that carries its
+		// state, and storage expires it at its TTL if this delete fails.
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
+		if h.canSkipLeg(pending, next.provider) {
+			slog.Debug("skippable chain leg failed to build its authorization URL",
+				"provider", next.provider, "error", err)
+			return false
+		}
+		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
 		// not invalidate the credentials collected so far. Fail authorization without deleting.
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
-		return
+		return true
 	}
 
 	// Fresh binding for the fresh state: the same browser must also complete
@@ -982,6 +1302,87 @@ func (h *Handler) continueChainOrComplete(
 	// left to expire.
 	h.setBrowserBindingCookie(w, secrets.State, binding.value)
 	http.Redirect(w, req, nextURL, http.StatusFound)
+	return true
+}
+
+// Failure classes logged when a non-first chain leg is skipped under
+// NonFatalSecondaryLegs.
+const (
+	// legFailureIdPError is an error the upstream IdP returned in place of a code.
+	legFailureIdPError = "idp_error"
+	// legFailureCodeExchange is a failed token request at the leg's callback.
+	legFailureCodeExchange = "code_exchange"
+	// legFailureIdentityResolution is a token response whose identity could not
+	// be resolved or validated (for example an ID-token nonce or signature failure).
+	legFailureIdentityResolution = "identity_resolution"
+	// legFailureAuthorizationURL is a failure to build the leg's authorization URL.
+	legFailureAuthorizationURL = "authorization_url"
+)
+
+// exchangeFailureClass names the failure class of an ExchangeCodeForIdentity
+// error, telling a failed token request apart from a failed identity check.
+func exchangeFailureClass(err error) string {
+	if errors.Is(err, upstream.ErrIdentityResolutionFailed) {
+		return legFailureIdentityResolution
+	}
+	return legFailureCodeExchange
+}
+
+// canSkipLeg reports whether a failure of provider may be skipped in the walk
+// pending belongs to: NonFatalSecondaryLegs is set, the authorization is a chain
+// walk rather than a SingleLeg one, and provider is not the first (identity)
+// upstream. Checks that tie a callback to its browser run before any caller asks.
+func (h *Handler) canSkipLeg(pending *storage.PendingAuthorization, provider string) bool {
+	return h.config.NonFatalSecondaryLegs && !pending.SingleLeg &&
+		len(h.upstreams) > 1 && provider != h.upstreams[0].Name
+}
+
+// canSkipCallbackLeg reports whether a failure on the callback for pending's own
+// leg may be skipped. On top of canSkipLeg, the pending must belong to a
+// subsequent leg (the first leg has resolved the user), so a callback that would
+// establish the user is always fatal.
+func (h *Handler) canSkipCallbackLeg(pending *storage.PendingAuthorization) bool {
+	return pending.ResolvedUserID != "" && h.canSkipLeg(pending, pending.UpstreamProviderName)
+}
+
+// skipFailedCallbackLeg records pending's own leg as skipped and continues the
+// walk from it, as a successful callback for that leg would, minus the token. The
+// pending has already been loaded, bound to this browser, and consumed.
+func (h *Handler) skipFailedCallbackLeg(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	failureClass string,
+) {
+	next := *pending
+	next.SkippedUpstreams = append(slices.Clone(pending.SkippedUpstreams), pending.UpstreamProviderName)
+	// Mirror CallbackHandler: chain-state storage reads resolve the user from context.
+	ctx = serveridentity.WithCanonicalUser(ctx, pending.ResolvedUserID)
+	h.continueChainOrComplete(ctx, w, req, ar, &next, pending.SessionID, filterPrincipal{
+		canonicalUserID: pending.ResolvedUserID,
+		name:            pending.ResolvedUserName,
+		email:           pending.ResolvedUserEmail,
+	}, &skippedLeg{provider: pending.UpstreamProviderName, failureClass: failureClass})
+}
+
+// skippedLeg names a leg skipped by skipFailedCallbackLeg and why, for the WARN
+// continueChainOrComplete logs once the chain has validated.
+type skippedLeg struct {
+	provider     string
+	failureClass string
+}
+
+// logSkippedLeg is the WARN line recording a skipped leg, logged once per leg. It
+// names the provider and the failure class only: never a token, code, or user
+// value. An IdP-error skip is also preceded by handleUpstreamError's existing
+// "upstream IDP returned error" WARN, which runs before the pending is loaded.
+func logSkippedLeg(provider, failureClass string) {
+	slog.Warn("skipping failed upstream chain leg", //nolint:gosec // G706 - provider name from server-side chain state
+		"provider", provider,
+		"failure_class", failureClass,
+	)
 }
 
 // errChainIdentityMismatch marks the defense-in-depth failure where a chain's first

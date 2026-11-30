@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -25,7 +25,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
-	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
@@ -64,12 +63,79 @@ type embeddedAuthServerOptions struct {
 	accessTokenType              string
 	listenerHost                 string
 	authorizationDetailsRegistry *authorizationdetails.Registry
+	actorTokenValidators         map[string]tokenexchange.ActorValidatorRegistration
+	userKeyedUpstreamStorage     bool
+	nonFatalSecondaryLegs        bool
+}
+
+// WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
+// user instead of by session, so one user's logins from several clients share
+// one set of upstream tokens. It applies only to NewEmbeddedAuthServerWithStorage;
+// NewEmbeddedAuthServer builds its own storage and refuses the option. It is not
+// part of RunConfig. The server refuses it when RunConfig sets upstream_filter,
+// because the read side does not apply the filter per user yet.
+//
+// The bearer validator loads upstream tokens for a user only when it is bound
+// to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to its
+// issuer), verifies tokens with the in-process key provider
+// (auth.WithKeyProvider), and has an audience configured. auth.NewTokenValidator
+// refuses to start without all three when its upstream token reader reports
+// user-keyed storage (upstreamtoken.UserKeyedReader): an InProcessService over
+// IDPTokenStorage() does, and a reader that wraps another must forward it.
+// Behind a reader that does not report it, a validator bound to the embedded
+// issuer that lacks the key provider or an audience loads no upstream tokens
+// and serves the request without them, and a validator not bound to the
+// embedded issuer fails the load with a 503.
+//
+// The server refuses storage that already contains the in-tree user-keyed layer.
+// Do not use it over another decorator that keys rows by user: the server cannot
+// detect it, rows would be keyed twice and deletes would find nothing. The server wraps the storage it is given,
+// so an InProcessService built over the raw storage handle, rather than over
+// IDPTokenStorage(), bypasses the wrapper and reads session-keyed rows.
+//
+// Neither the refresher nor the refresh guard deletes a user's row: when the
+// refresher cannot save a rotated refresh token it only clears the dead refresh
+// token from the row. A row for a token that never expires has no storage lifetime and stays
+// until the embedder deletes it. The embedder must offer disconnect and user deletion. To disconnect
+// a provider, call DeleteUpstreamTokensForProvider on IDPTokenStorage() with
+// the user set on the context (WithCanonicalUser in pkg/authserver/identity);
+// the session ID argument is ignored. To remove a user and their rows, call
+// DeleteUser on IDPTokenStorage(), which is the user-keyed layer and implements
+// storage.UserStorage (assert to that interface). Only the layer removes the
+// user's row index on Redis; DeleteUser on the storage handle passed in, which
+// sits below the layer, removes the rows but leaves that index behind.
+//
+// Before enabling it, go through "Adopting user-keyed storage in an embedder"
+// in docs/arch/11-auth-server-storage.md.
+func WithUserKeyedUpstreamStorage() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.userKeyedUpstreamStorage = true }
 }
 
 // WithAuthorizationDetailsRegistry configures the embedded authorization server
-// to pass the registry to its RFC 8693 token-exchange handler.
+// to pass the registry to its RFC 8693 token-exchange handlers, including the
+// one that mints ID-JAGs and signs the granted entries into them, and to its
+// ID-JAG redemption handler, which processes an ID-JAG's signed
+// authorization_details claim with it.
 func WithAuthorizationDetailsRegistry(registry *authorizationdetails.Registry) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.authorizationDetailsRegistry = registry }
+}
+
+// WithActorTokenValidators registers the actor-token validators an embedder
+// supplies for ID-JAG issuance, keyed by the name a delegate client's
+// actor_profile.validator selects. Each registration pairs a validator with the
+// ActIssuer ToolHive writes as act.iss for the agents it accepts. Each validator
+// must be safe for concurrent use. The map is copied into the server's Config;
+// names that start with "toolhive." are reserved, and an ActIssuer must pass the
+// checks of authserver.Config.ActorTokenValidators. The server reads the map
+// only at startup. The input is copied when the option is created; repeated
+// options replace the map.
+func WithActorTokenValidators(
+	validators map[string]tokenexchange.ActorValidatorRegistration,
+) EmbeddedAuthServerOption {
+	copied := maps.Clone(validators)
+	return func(options *embeddedAuthServerOptions) {
+		options.actorTokenValidators = maps.Clone(copied)
+	}
 }
 
 // WithListenerHost sets the address the TLS listener binds. Callers pass the
@@ -108,7 +174,7 @@ func WithConsentExemptClientIDs(ids []string) EmbeddedAuthServerOption {
 // claims only for sessions whose login happened while the list was non-empty; other
 // users get them from their next login. Adding an audience to a non-empty list
 // applies at the next refresh. The setting never grants an audience. It is
-// deliberately not a RunConfig field yet, so config files and operator CRDs cannot
+// deliberately not a RunConfig field, so config files and operator CRDs cannot
 // set it. The input is copied when the option is created, and repeated options
 // replace the list.
 func WithSubjectIdentifierAudiences(audiences []string) EmbeddedAuthServerOption {
@@ -130,16 +196,45 @@ func WithAccessTokenType(typ string) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.accessTokenType = typ }
 }
 
+// WithNonFatalSecondaryLegs makes a failed or cancelled leg after the first in a
+// multi-upstream authorization chain non-fatal: the leg is skipped, the walk goes
+// on to the next missing leg, and the authorization code is issued without that
+// provider. It sets [authserver.Config.NonFatalSecondaryLegs], which lists the
+// failures that can be skipped and those that stay fatal. A server with one
+// upstream, and a SingleLeg authorization, is unaffected. It is deliberately not
+// a RunConfig field, so config files and operator CRDs cannot set it.
+//
+// Enable it only when the embedder can offer a missing provider to the user
+// later, for example by answering a tool call with a connect link. The issued
+// code does not say which provider was skipped: the embedder sees it as a
+// missing credential when it reads that provider's token, and the next full
+// sign-in prompts the leg again. The walk stores no token for the skipped leg.
+// With storage that keeps upstream tokens across authorizations
+// (WithUserKeyedUpstreamStorage, or injected storage that keys rows by user), a
+// token stored earlier is kept; if it cannot be refreshed, the issued token is
+// unusable until the token is replaced, because a validator that loads all
+// upstream credentials answers 401.
+//
+// Older replicas drop the record of skipped legs, so upgrade every replica that
+// shares the storage before enabling it. Before rolling back, turn it off on every
+// replica and let in-flight authorizations complete or expire (a pending
+// authorization lives 10 minutes). See "Non-fatal secondary chain legs" in
+// docs/arch/11-auth-server-storage.md.
+func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.nonFatalSecondaryLegs = true }
+}
+
 // EmbeddedAuthServer wraps the authorization server for integration with the proxy runner.
 // It handles configuration transformation from authserver.RunConfig to authserver.Config,
 // manages resource lifecycle, and provides HTTP handlers for OAuth/OIDC endpoints.
 //
-// The DCR credential store is owned by the underlying authserver.Server and
+// The DCR credential store is borrowed by the underlying authserver.Server and
 // reached via DCRStore(); see that accessor's doc for SECURITY and lifecycle
 // notes. Storing it twice on this struct would create a drift window with
 // the server's copy, so we delegate through e.server.DCRStore() instead.
 type EmbeddedAuthServer struct {
 	server       authserver.Server
+	ownedStorage storage.Storage
 	keyProvider  keys.KeyProvider
 	tlsListener  *tlsListener
 	listenerHost string
@@ -166,6 +261,8 @@ func resolveEmbeddedAuthServerOptions(opts []EmbeddedAuthServerOption) embeddedA
 //
 // The cfg parameter contains file paths and environment variable names that are
 // resolved at runtime to build the underlying authserver.Config.
+// This constructor owns its storage: it closes it on construction failure or
+// during Close, after runtime shutdown, even when runtime cleanup fails.
 func NewEmbeddedAuthServer(
 	ctx context.Context,
 	cfg *authserver.RunConfig,
@@ -175,6 +272,12 @@ func NewEmbeddedAuthServer(
 		return nil, fmt.Errorf("config is required")
 	}
 	options := resolveEmbeddedAuthServerOptions(opts)
+	if options.userKeyedUpstreamStorage {
+		return nil, fmt.Errorf(
+			"the runner-built storage does not support user-keyed upstream storage: " +
+				"use NewEmbeddedAuthServerWithStorage with WithUserKeyedUpstreamStorage " +
+				"(the server wraps the storage itself; do not pass storage that is already user-keyed)")
+	}
 	if err := validateConsentPolicyForRunConfig(cfg, options); err != nil {
 		return nil, fmt.Errorf("invalid consent policy: %w", err)
 	}
@@ -196,6 +299,9 @@ func NewEmbeddedAuthServer(
 	if err := validateAuthorizationDetailsRegistryForRunConfig(cfg, options); err != nil {
 		return nil, err
 	}
+	if err := validateActorProfilesForRunConfig(cfg, options); err != nil {
+		return nil, err
+	}
 	// Create the storage backend FIRST so the DCR resolver and the auth
 	// server share the same persistence. Both MemoryStorage and RedisStorage
 	// satisfy storage.DCRCredentialStore (verified by package-level var _
@@ -208,7 +314,19 @@ func NewEmbeddedAuthServer(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create storage: %w", err)
 	}
-	return newEmbeddedAuthServerWithStorage(ctx, cfg, stor, nil, options)
+	return newOwnedEmbeddedAuthServer(ctx, cfg, stor, options)
+}
+
+func newOwnedEmbeddedAuthServer(
+	ctx context.Context, cfg *authserver.RunConfig, stor storage.Storage, options embeddedAuthServerOptions,
+) (_ *EmbeddedAuthServer, retErr error) {
+	defer closeStorageOnError(stor, &retErr)
+	e, err := newEmbeddedAuthServerWithStorage(ctx, cfg, stor, nil, options)
+	if err != nil {
+		return nil, err
+	}
+	e.ownedStorage = stor
+	return e, nil
 }
 
 // NewEmbeddedAuthServerWithStorage is the exported core constructor that
@@ -233,17 +351,10 @@ func NewEmbeddedAuthServer(
 // Go-only settings, such as the token-exchange authorization-details registry,
 // are supplied through EmbeddedAuthServerOption and are not part of RunConfig.
 //
-// NewEmbeddedAuthServer dispatches into this helper after running
-// createStorage; tests dispatch into it directly so they can supply a
-// closeTrackingStorage wrapper to verify the deferred-cleanup contract.
-//
-// Resource ownership: on success, the returned EmbeddedAuthServer takes
-// ownership of stor (its Close releases the backend). If the initial nil cfg or
-// stor check fails, stor remains caller-owned. On any subsequent error path,
-// the deferred cleanup closes stor before returning so a
-// crash-looping caller (typical when DCR's network I/O fails) does not
-// leak the Redis client connection pool / MemoryStorage cleanup goroutine
-// on every restart. The named return retErr is the gate.
+// Resource ownership: stor is borrowed on both success and failure. The caller
+// must close it after all servers and other users have stopped. Close releases
+// this instance's listener, DCR re-check loops, and underlying server resources,
+// but never the supplied storage.
 func NewEmbeddedAuthServerWithStorage(
 	ctx context.Context,
 	cfg *authserver.RunConfig,
@@ -290,18 +401,7 @@ func prepareInboundGrantConfiguration(
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("build SPIFFE trust config: %w", err)
 	}
-	// SPIFFE client authentication exclusively uses the token-exchange grant
-	// (validateSPIFFEGrants enforces this), so configuring any SPIFFE
-	// association implies token-exchange capability independent of
-	// legacy/canonical token-exchange enablement.
-	normalized.Capabilities.TokenExchange = normalized.Capabilities.TokenExchange || hasSPIFFEClientAuth(cfg)
 	return normalized, delegateClients, spiffeTrust, nil
-}
-
-// hasSPIFFEClientAuth reports whether cfg declares any SPIFFE client-auth
-// association.
-func hasSPIFFEClientAuth(cfg *authserver.RunConfig) bool {
-	return cfg.InboundGrants != nil && len(cfg.InboundGrants.SPIFFEClientAuth) > 0
 }
 
 // buildUpstreamFilter constructs an upstreamfilter.UpstreamFilter from the RunConfig,
@@ -348,28 +448,20 @@ func newEmbeddedAuthServerWithStorage(
 	stor storage.Storage,
 	delegateClients []authserver.DelegateClient,
 	options embeddedAuthServerOptions,
-) (retEAS *EmbeddedAuthServer, retErr error) {
-	// Validate required inputs before the deferred cleanup is installed: cfg is
-	// dereferenced during validation and stor is closed by that cleanup.
+) (*EmbeddedAuthServer, error) {
 	if err := validateEmbeddedAuthServerInputs(cfg, stor); err != nil {
 		return nil, err
 	}
 
-	// From here on, any error must close stor before returning.
-	defer closeStorageOnError(stor, &retErr)
-
 	// Validate consent prerequisites before upstream resolution, which may
-	// perform discovery and DCR network I/O. This remains inside the cleanup
-	// gate so caller-supplied storage is closed on constructor failure.
+	// perform discovery and DCR network I/O.
 	if err := validateConsentPolicyForRunConfig(cfg, options); err != nil {
 		return nil, fmt.Errorf("invalid consent policy: %w", err)
 	}
 
 	// Validate cfg here too. NewEmbeddedAuthServer validates before
 	// createStorage, but direct callers of this exported constructor would
-	// otherwise skip the check. Placed inside the deferred-cleanup gate above so
-	// a validation failure still closes the caller-supplied storage per the
-	// resource-ownership contract.
+	// otherwise skip the check.
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid run config: %w", err)
 	}
@@ -380,8 +472,17 @@ func newEmbeddedAuthServerWithStorage(
 	if err != nil {
 		return nil, err
 	}
-	if options.authorizationDetailsRegistry != nil && !normalized.Capabilities.TokenExchange {
-		return nil, fmt.Errorf("authorization details registry requires token exchange to be enabled")
+	if options.authorizationDetailsRegistry != nil &&
+		!authserver.AuthorizationDetailsRegistryReachable(normalized.Capabilities.TokenExchange, normalized.TrustedIssuers) {
+		return nil, authserver.ErrAuthorizationDetailsRegistryUnreachable
+	}
+	// Refuse a required_subject_claims that cannot be satisfied before upstream
+	// resolution, which may register this server at an upstream via DCR.
+	if err := authserver.ValidateIDJAGSubjectClaimAudiences(delegateClients, options.subjectIdentifierAudiences); err != nil {
+		return nil, err
+	}
+	if err := validateActorProfilesForRunConfig(cfg, options); err != nil {
+		return nil, err
 	}
 
 	if err := authserver.PreflightSPIFFEStaticClientCollisions(ctx, stor, spiffeTrust); err != nil {
@@ -464,6 +565,7 @@ func newEmbeddedAuthServerWithStorage(
 		DelegationTokenLifespan:                   delegationLifespan,
 		Upstreams:                                 upstreams,
 		ConsentExemptClientIDs:                    slices.Clone(options.consentExemptClientIDs),
+		ActorTokenValidators:                      maps.Clone(options.actorTokenValidators),
 		ScopesSupported:                           slices.Clone(cfg.ScopesSupported),
 		BaselineClientScopes:                      slices.Clone(cfg.BaselineClientScopes),
 		AllowedAudiences:                          slices.Clone(cfg.AllowedAudiences),
@@ -484,14 +586,15 @@ func newEmbeddedAuthServerWithStorage(
 		// authorization-critical data is protected without a deep copy here.
 		TrustedIssuers:  trustedIssuers,
 		DelegateClients: delegateClients,
-		// SPIFFE client authentication factors into Capabilities.TokenExchange
-		// already (see prepareInboundGrantConfiguration): it exclusively uses
-		// the token-exchange grant, independent of legacy/canonical enablement.
+		// Capabilities.TokenExchange already accounts for SPIFFE associations
+		// that list the token-exchange grant (see NormalizeInboundGrants).
 		DisableTokenExchange:         !normalized.Capabilities.TokenExchange,
 		AuthorizationDetailsRegistry: options.authorizationDetailsRegistry,
 		SPIFFETrust:                  spiffeTrust,
 		DeviceFlowEnabled:            cfg.DeviceFlowEnabled,
 		UpstreamFilter:               upstreamFilter,
+		UserKeyedUpstreamStorage:     options.userKeyedUpstreamStorage,
+		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)
@@ -599,10 +702,10 @@ func (e *EmbeddedAuthServer) Start() error {
 	return e.tlsListener.start()
 }
 
-// Close releases resources held by the EmbeddedAuthServer.
-// This method is idempotent - subsequent calls after the first will return
-// the same error (if any) without attempting to close resources again.
-// Should be called during runner shutdown.
+// Close releases instance-owned runtime resources, then storage only if it was
+// acquired by NewEmbeddedAuthServer. Caller-supplied storage is never closed.
+// Stop and drain HTTP serving outside this instance's TLS listener first.
+// Concurrent and repeated calls return the same joined shutdown errors.
 func (e *EmbeddedAuthServer) Close() error {
 	e.closeOnce.Do(func() {
 		if e.stopDCRRechecks != nil {
@@ -614,7 +717,12 @@ func (e *EmbeddedAuthServer) Close() error {
 			listenerErr = e.tlsListener.shutdown(ctx)
 			cancel()
 		}
-		e.closeErr = errors.Join(listenerErr, e.server.Close())
+		runtimeErr := errors.Join(listenerErr, e.server.Close())
+		var storageErr error
+		if e.ownedStorage != nil {
+			storageErr = e.ownedStorage.Close()
+		}
+		e.closeErr = errors.Join(runtimeErr, storageErr)
 	})
 	return e.closeErr
 }
@@ -630,13 +738,17 @@ func (e *EmbeddedAuthServer) CloseIdleConnections() {
 // IDPTokenStorage returns storage for upstream IDP tokens.
 // Returns nil if no upstream IDP is configured.
 // This is used by the upstream swap middleware to exchange ToolHive JWTs
-// for upstream IDP tokens.
+// for upstream IDP tokens. With WithUserKeyedUpstreamStorage it returns the
+// user-keyed layer, and every call needs the canonical user on the context
+// (identity.WithCanonicalUser).
 func (e *EmbeddedAuthServer) IDPTokenStorage() storage.UpstreamTokenStorage {
 	return e.server.IDPTokenStorage()
 }
 
 // UpstreamTokenRefresher returns a refresher that can refresh expired upstream
-// tokens using the upstream provider's refresh token grant.
+// tokens using the upstream provider's refresh token grant. With
+// WithUserKeyedUpstreamStorage it works over the user-keyed layer, and every
+// call needs the canonical user on the context (identity.WithCanonicalUser).
 func (e *EmbeddedAuthServer) UpstreamTokenRefresher() storage.UpstreamTokenRefresher {
 	return e.server.UpstreamTokenRefresher()
 }
@@ -690,7 +802,7 @@ func (e *EmbeddedAuthServer) RegisterHandlers(mux *http.ServeMux) {
 }
 
 func validateConsentPolicyForRunConfig(cfg *authserver.RunConfig, options embeddedAuthServerOptions) error {
-	return consentpolicy.Validate(
+	return authserver.ValidateConsentPolicy(
 		options.consentExemptClientIDs,
 		cfg.AuthorizationEndpointBaseURL,
 		cfg.Issuer,
@@ -706,22 +818,26 @@ func validateAuthorizationDetailsRegistryForRunConfig(cfg *authserver.RunConfig,
 	if err != nil {
 		return fmt.Errorf("normalize inbound grants: %w", err)
 	}
-	if !normalized.Capabilities.TokenExchange {
-		return fmt.Errorf("authorization details registry requires token exchange to be enabled")
+	if !authserver.AuthorizationDetailsRegistryReachable(normalized.Capabilities.TokenExchange, normalized.TrustedIssuers) {
+		return authserver.ErrAuthorizationDetailsRegistryUnreachable
 	}
 	return nil
+}
+
+// validateActorProfilesForRunConfig runs authserver.ValidateActorProfilesForRunConfig
+// on the registered validators. It fails before upstream work in both constructors,
+// and in NewEmbeddedAuthServer also before storage creation.
+func validateActorProfilesForRunConfig(cfg *authserver.RunConfig, options embeddedAuthServerOptions) error {
+	return authserver.ValidateActorProfilesForRunConfig(cfg, options.actorTokenValidators)
 }
 
 func validateTLSListenerIssuer(cfg *authserver.RunConfig, leaf *x509.Certificate) error {
 	if !cfg.HasSPIFFEX509ClientAuth() {
 		return nil
 	}
-	issuer, err := url.Parse(cfg.Issuer)
+	issuer, err := authserver.ValidateSPIFFEX509Issuer(cfg.Issuer)
 	if err != nil {
-		return fmt.Errorf("parse auth server issuer: %w", err)
-	}
-	if issuer.Scheme != "https" {
-		return fmt.Errorf("SPIFFE X.509 authentication requires an https issuer")
+		return err
 	}
 	port := issuer.Port()
 	if port == "" {
@@ -1245,6 +1361,10 @@ func loadJWKSFile(path string) (*jose.JSONWebKeySet, error) {
 func resolveDelegateClients(clients []authserver.DelegateClientRunConfig) ([]authserver.DelegateClient, error) {
 	resolved := make([]authserver.DelegateClient, len(clients))
 	for i, client := range clients {
+		lifespan, err := client.AccessTokenLifespanDuration()
+		if err != nil {
+			return nil, err
+		}
 		resolved[i] = authserver.DelegateClient{
 			ClientID:                    client.ClientID,
 			Scopes:                      slices.Clone(client.Scopes),
@@ -1254,6 +1374,7 @@ func resolveDelegateClients(clients []authserver.DelegateClientRunConfig) ([]aut
 			GrantTypes:                  slices.Clone(client.GrantTypes),
 			RedirectURIs:                slices.Clone(client.RedirectURIs),
 			TokenExchange:               client.TokenExchange.Clone(),
+			AccessTokenLifespan:         lifespan,
 		}
 		if client.TokenEndpointAuthMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 			jwks, err := loadJWKSFile(client.JWKSFile)

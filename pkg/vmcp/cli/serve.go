@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
 	authfactory "github.com/stacklok/toolhive/pkg/vmcp/auth/factory"
+	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/codemode"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
@@ -387,9 +389,21 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		embeddedAuthServerIssuer = authServerRC.Issuer
 	}
 
+	// One call binding is shared by the token validator and the server, so
+	// the server answers a refused call-bound token with the same challenge
+	// parameters as the validator. The vmcp command sets no
+	// ExpiredTokenAdmission list, so exp stays strict: admission after exp is
+	// an option for Go embedders only.
+	callBinding, err := callbinding.New(callbinding.Config{
+		Challenge: authfactory.IncomingBearerChallenge(vmcpCfg.IncomingAuth),
+	})
+	if err != nil {
+		return err
+	}
+
 	authMiddleware, authzMiddleware, authInfoHandler, err :=
 		authfactory.NewIncomingAuthMiddleware(ctx, vmcpCfg.IncomingAuth, vmcpCfg.Name, passThroughTools,
-			upstreamReader, keyProvider, embeddedAuthServerIssuer)
+			upstreamReader, keyProvider, embeddedAuthServerIssuer, authfactory.WithCallBinding(callBinding))
 	if err != nil {
 		return fmt.Errorf("failed to create authentication middleware: %w", err)
 	}
@@ -424,6 +438,22 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		}()
 	}
 
+	// Anonymous usage metrics; nil when disabled. The aggregator is wrapped so the
+	// reported tool count follows each aggregation.
+	usage := startUsageMetrics(backendRegistry, usageFacts{
+		authMode: vmcpAuthMode(vmcpCfg.IncomingAuth, embeddedAuthServer != nil),
+		authz:    authzConfig != nil,
+		features: vmcpFeatures(optCfg != nil, vmcpCfg.CodeMode, len(vmcpCfg.CompositeTools), vmcpCfg.OutgoingAuth),
+	})
+	var usageMiddleware func(http.Handler) http.Handler
+	codeModeCfg := codemode.FromConfig(vmcpCfg.CodeMode)
+	if usage != nil {
+		defer usage.shutdown()
+		agg = usage.observe(agg)
+		usageMiddleware = usage.middleware(optCfg != nil)
+		codeModeCfg = usage.codeModeConfig(codeModeCfg)
+	}
+
 	// Resolve transport defaults once here at the composition root: the
 	// vMCP config edge is the single place flags/CRD/YAML become a fully-resolved
 	// Config, so server.New, Serve, and the derive* helpers downstream are pure
@@ -440,18 +470,21 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		AuthzMiddleware:         authzMiddleware,
 		AuthInfoHandler:         authInfoHandler,
 		PassthroughHeaders:      vmcpCfg.PassthroughHeaders,
+		Instructions:            vmcpCfg.Instructions,
 		RateLimiter:             rateLimiter,
 		AuthServer:              embeddedAuthServer,
 		TelemetryProvider:       telemetryProvider,
+		UsageMetricsMiddleware:  usageMiddleware,
 		AuditConfig:             vmcpCfg.Audit,
 		HealthMonitorConfig:     healthMonitorConfig,
 		StatusReportingInterval: getStatusReportingInterval(vmcpCfg),
 		Watcher:                 nil, // set below if backendWatcher is non-nil
 		StatusReporter:          statusReporter,
 		OptimizerConfig:         optCfg,
-		CodeModeConfig:          codemode.FromConfig(vmcpCfg.CodeMode),
+		CodeModeConfig:          codeModeCfg,
 		SessionFactory:          sessionFactory,
 		SessionStorage:          vmcpCfg.SessionStorage,
+		CallBinding:             callBinding,
 		// Core collaborators: server.New routes through core.New + Serve, so the core
 		// is the single aggregator and authorizer. The aggregator is the same instance
 		// that backs discovery; Authz feeds the core admission seam (nil = allow-all).
@@ -565,13 +598,16 @@ func sessionFactoryOptions(
 	if backendInit := backendInitTimeout(cfg); backendInit > 0 {
 		opts = append(opts, vmcpsession.WithBackendInitTimeout(backendInit))
 	}
+	if sessionInit := sessionInitTimeout(cfg); sessionInit > 0 {
+		opts = append(opts, vmcpsession.WithSessionInitTimeout(sessionInit))
+	}
 	if filter := listChangedFilter(cfg); filter != nil {
 		opts = append(opts, vmcpsession.WithListChangedFilter(filter))
 	}
 	return opts
 }
 
-// backendInitTimeout returns the configured session-init cap, or 0 when unset
+// backendInitTimeout returns the configured per-backend init cap, or 0 when unset
 // so the factory keeps its own default. Mirrors backendRequestTimeoutResolver's
 // nil-safety; there is no per-workload form because the cap exists to bound the
 // whole session handshake, which is only as fast as its slowest backend.
@@ -580,6 +616,16 @@ func backendInitTimeout(cfg *config.Config) time.Duration {
 		return 0
 	}
 	return time.Duration(cfg.Operational.Timeouts.BackendInit)
+}
+
+// sessionInitTimeout returns the configured cap on the whole session-init
+// backend fan-out, or 0 when unset so the factory applies no overall deadline.
+// Mirrors backendInitTimeout's nil-safety.
+func sessionInitTimeout(cfg *config.Config) time.Duration {
+	if cfg == nil || cfg.Operational == nil || cfg.Operational.Timeouts == nil {
+		return 0
+	}
+	return time.Duration(cfg.Operational.Timeouts.SessionInit)
 }
 
 // listChangedFilter builds the per-backend list_changed predicate from cfg, or

@@ -37,12 +37,29 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	authsession "github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
+
+// withMaxCIMDClients overrides defaultMaxMemoryCIMDClients, so tests can
+// reach the CIMD cap.
+func withMaxCIMDClients(n int) MemoryStorageOption {
+	return func(s *MemoryStorage) {
+		s.maxCIMDClients = n
+	}
+}
+
+// withClientClock sets the clock used for client expiry and exchange grants,
+// so tests can move past a TTL without sleeping.
+func withClientClock(now func() time.Time) MemoryStorageOption {
+	return func(s *MemoryStorage) {
+		s.now = now
+	}
+}
 
 // dcrClient builds a DCR-issued public client (carrying registration.DCRIssued's
 // marker) for tests that exercise eviction/renewal gating, which requires the
@@ -1318,7 +1335,7 @@ func TestMemoryStorage_TokenSessionSnapshots(t *testing.T) {
 					assert.Equal(t, expires, storedSession.ExpiresAt[tc.tokenType])
 					assert.Equal(t, "upstream-1", storedSession.GetIDPSessionID())
 					assert.Equal(t, testVerifiedUpstream, storedSession.VerifiedUpstream)
-					assert.Equal(t, "upstream-1", storedSession.JWTClaims.Extra[authsession.TokenSessionIDClaimKey])
+					assert.Equal(t, "upstream-1", storedSession.JWTClaims.Extra[claimnames.TokenSessionIDKey])
 					assert.Equal(t, map[string]any{"roles": []string{"reader"}}, storedSession.JWTClaims.Extra["profile"])
 					assert.Equal(t, map[string]any{"tags": []string{"original"}}, storedSession.GetJWTHeader().Extra["metadata"])
 				}
@@ -4165,6 +4182,16 @@ func TestMemoryStorage_ExchangeGrantContract(t *testing.T) {
 		s := NewMemoryStorage(withClientClock(clock.Now))
 		t.Cleanup(func() { _ = s.Close() })
 		return s, clock.Advance
+	})
+}
+
+func TestMemoryStorage_UserIdentityContract(t *testing.T) {
+	t.Parallel()
+	runUserIdentityStorageContract(t, func(t *testing.T) UserStorage {
+		t.Helper()
+		s := NewMemoryStorage()
+		t.Cleanup(func() { _ = s.Close() })
+		return s
 	})
 }
 

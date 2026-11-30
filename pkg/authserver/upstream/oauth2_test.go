@@ -36,9 +36,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 // testTokenResponse is a test helper to produce token responses.
@@ -1247,6 +1247,15 @@ func TestBaseOAuth2Provider_WithOAuth2HTTPClient(t *testing.T) {
 	result, err := provider.exchangeCodeForTokens(ctx, "test-code", "")
 	require.NoError(t, err)
 	assert.NotEmpty(t, result.tokens.AccessToken)
+}
+
+func TestConvertOAuth2Token_OmitsUnexpectedTokenType(t *testing.T) {
+	t.Parallel()
+
+	tokens, err := convertOAuth2Token(&oauth2.Token{AccessToken: "test-token", TokenType: "provider-controlled-value"})
+
+	require.EqualError(t, err, `unexpected token_type: expected "Bearer"`)
+	assert.Nil(t, tokens)
 }
 
 func TestBaseOAuth2Provider_TokenTypeValidation(t *testing.T) {

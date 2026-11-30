@@ -92,6 +92,11 @@ type Config struct {
 	// execution did, whether it succeeded or failed. It runs on the Execute
 	// goroutine just before Execute returns, so it must be cheap.
 	OnStats func(Stats)
+
+	// Sandbox, when non-nil, runs each script in a child process under its
+	// memory limit; see [Sandbox]. Nil runs scripts in this process, where
+	// nothing bounds the memory a script allocates.
+	Sandbox *Sandbox
 }
 
 // New creates an Executor bound to the given tools and configuration.

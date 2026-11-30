@@ -280,6 +280,63 @@ Steps can be of three types:
 
 **Implementation**: `pkg/vmcp/composer/` (execution), `pkg/vmcp/internal/compositetools/` (advertised tool conversion and annotation derivation)
 
+## Code Mode
+
+Code mode (`codeMode.enabled`) adds the `execute_tool_script` virtual tool: the client
+sends a Starlark script that calls backend tools as functions, fans out with `parallel()`,
+and returns one aggregated result. The codemode decorator wraps the core; every tool call
+a script makes goes back through the inner core's `CallTool`, so it is authorized by its
+real name (see the code mode carve-out under
+[Authorization Enforcement](#authorization-enforcement-core-admission-seam--pre-dispatch-gate)).
+
+**Resource limits.** A script is bounded by a step budget (`stepLimit`, shared by the
+callables it runs under `parallel()`), a one-minute deadline, a per-call timeout
+(`toolCallTimeout`) and `parallelMaxConcurrency`. Starlark checks the step budget and
+cancellation only between steps, and one expression such as `"a" * 1_000_000_000`
+allocates its whole result in one step, so none of these bounds memory. Memory is
+bounded by running every script in a **sandbox process**:
+
+- vMCP starts a child process from its own executable (`/proc/self/exe` on Linux) with an
+  empty environment. The child limits its own memory with `RLIMIT_DATA` to 128 MiB above
+  what the Go runtime has mapped at startup, before it reads the script. `RLIMIT_AS`
+  cannot be used: the Go runtime reserves far more address space than it uses.
+- The child runs the script and sends each tool call to the parent over its stdin and
+  stdout (newline-delimited JSON, at most 8 MiB per message: the script and its data, a
+  tool result, or the script's result). The parent makes the call through the decorator's
+  normal path (admission, per-call timeout, telemetry, counters), so the caller's identity
+  and credentials never enter the child. Integer and float arguments keep their Go types
+  across the boundary, which Cedar argument policies rely on (Long versus Decimal).
+- The parent treats the child as untrusted: it answers only calls to the tools the script
+  was given, at most `parallelMaxConcurrency` at a time and holding at most 8 MiB of their
+  encoded arguments, recovers a tool call that panics, caps every message, and kills the
+  child at the deadline or on any protocol violation.
+- When the OS refuses the child memory, the child dies and only that script fails, with
+  status `memory_limit` (or a crash: the Go runtime can fault rather than report running
+  out of memory). Both are logged at WARN with the script hash.
+- By default at most two scripts run at once per vMCP server (`maxConcurrentScripts`);
+  another script waits for a slot until its deadline. A script holds its slot until it
+  ends, including while it waits on backends, and the slots are shared by all callers,
+  so one caller running two long scripts delays everyone else's. Scripts can add
+  `maxConcurrentScripts` × 128 MiB plus the children's startup footprint to the pod's
+  memory, and vMCP holds the arguments of their tool calls in flight (at most 8 MiB
+  encoded per script). `maxConcurrentScripts: 0` removes the cap, and with it the bound
+  on the scripts' total memory; vMCP logs that at WARN on startup. The 128 MiB limit is
+  fixed.
+- `sandbox: false` runs scripts inside the vMCP process, as before the sandbox existed:
+  no process start per script and no concurrency cap, but nothing bounds a script's
+  memory, so one script can take the server down for every caller. It is meant for
+  deployments where every client is fully trusted, and vMCP logs it at WARN on startup.
+- The child is started at package initialization of `pkg/script`, before `main`, so any
+  executable that links the engine can be its sandbox without a hook in `main`.
+
+Starting the child costs tens of milliseconds per script (about 40 ms for the `vmcp`
+binary in a container). The memory limit is enforced on Linux only; on macOS and Windows
+(for example `thv vmcp serve` on a laptop) a script still runs in its own process, so a
+crash cannot take vMCP down, but its memory is not limited.
+
+**Implementation**: `pkg/vmcp/codemode/` (decorator, outcomes, telemetry), `pkg/script/`
+(engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
+
 ## Backend MCP Revision Classification
 
 vMCP speaks both MCP revisions at once. The **client edge** is classified per

@@ -25,6 +25,14 @@ type executor struct {
 
 // Execute runs a Starlark script against the bound tools.
 func (e *executor) Execute(ctx context.Context, script string, data map[string]interface{}) (*mcp.CallToolResult, error) {
+	if e.config.Sandbox != nil {
+		var stats Stats
+		if e.config.OnStats != nil {
+			defer func() { e.config.OnStats(stats) }()
+		}
+		return e.config.Sandbox.execute(ctx, e.tools, e.config, script, data, &stats)
+	}
+
 	var stats *core.Stats
 	if e.config.OnStats != nil {
 		stats = &core.Stats{}

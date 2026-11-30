@@ -1662,8 +1662,11 @@ spec:
                     type: object
                 type: object
               resources:
-                description: Resources defines the resource requirements for the MCP
-                  server container
+                description: |-
+                  Resources defines the resource requirements for the proxy runner
+                  ("toolhive") container in the proxy Deployment. It does not apply to the
+                  MCP server container. To set resources on the MCP server container, set
+                  them on the "mcp" container in podTemplateSpec.
                 properties:
                   limits:
                     description: Limits describes the maximum amount of compute resources
@@ -3693,8 +3696,11 @@ spec:
                     type: object
                 type: object
               resources:
-                description: Resources defines the resource requirements for the MCP
-                  server container
+                description: |-
+                  Resources defines the resource requirements for the proxy runner
+                  ("toolhive") container in the proxy Deployment. It does not apply to the
+                  MCP server container. To set resources on the MCP server container, set
+                  them on the "mcp" container in podTemplateSpec.
                 properties:
                   limits:
                     description: Limits describes the maximum amount of compute resources

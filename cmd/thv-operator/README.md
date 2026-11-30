@@ -227,7 +227,7 @@ kubectl describe mcpserver <name>
 | `args`              | Additional arguments to pass to the MCP server     | No       | -       |
 | `env`               | Environment variables to set in the container      | No       | -       |
 | `volumes`           | Volumes to mount in the container                  | No       | -       |
-| `resources`         | Resource requirements for the container            | No       | -       |
+| `resources`         | Resource requirements for the proxy runner container (use `podTemplateSpec` for the `mcp` container) | No       | -       |
 | `secrets`           | References to secrets to mount in the container    | No       | -       |
 | `permissionProfile` | Deprecated compatibility field; ignored by the operator | No       | -       |
 | `tools`             | Allow-list filter on the list of tools             | No       | -       |

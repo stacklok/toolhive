@@ -280,7 +280,10 @@ type MCPServerSpec struct {
 	// +optional
 	Volumes []Volume `json:"volumes,omitempty"`
 
-	// Resources defines the resource requirements for the MCP server container
+	// Resources defines the resource requirements for the proxy runner
+	// ("toolhive") container in the proxy Deployment. It does not apply to the
+	// MCP server container. To set resources on the MCP server container, set
+	// them on the "mcp" container in podTemplateSpec.
 	// +optional
 	Resources ResourceRequirements `json:"resources,omitempty"`
 

@@ -126,6 +126,40 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+### Backends the user has not connected
+
+On a delegated request, the query stage reads the user's credential for the
+backend's provider. If that read says the user must authorize the provider, the
+backend is **pending**:
+
+- It stays in the view with no tools, resources, or prompts, and it is recorded
+  in `AggregatedCapabilities.Pending`.
+- It counts as having answered, so the session survives even when it is the only
+  backend. `initialize` on 2025-11-25 and `server/discover` on 2026-07-28
+  succeed, and the tool list is empty.
+- It is not reported as a failed or unavailable list, because a retry without a
+  sign-in would not change the answer.
+- The view is cached for 30 seconds like any other, so a newly connected
+  provider can take up to that long to show.
+- When every backend in the group is pending, a call-bound per-server list call
+  (see [Call-bound access tokens](#call-bound-access-tokens)) gets 403
+  `server_not_found`, because no backend offers the caller anything. It used to
+  get the 503 that an aggregation with no answering backend produces.
+- In optimizer mode, a session whose core tool set is empty lists no tools,
+  instead of `find_tool` and `call_tool` over an empty index, and builds its
+  tools again on the next request.
+
+A revoked or expired grant with no usable refresh token also counts as needing
+authorization. Other credential failures, such as an unavailable credential, a
+mismatched owner, or a refresh that failed for a temporary reason, still drop
+the backend from the view. Health
+monitoring does not hide a pending backend: a probe carries no user credential,
+and a 401 or 403 from a backend with outgoing auth configured counts as healthy.
+
+The query stage records the number of pending backends as the span attribute
+`pending.backends` and in the `pending` field of its "successfully queried
+backends" log line.
+
 ### Conflict Resolution
 
 When backends expose tools with the same name, vMCP resolves the conflict using one of three strategies:

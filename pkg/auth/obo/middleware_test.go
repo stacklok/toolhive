@@ -176,7 +176,7 @@ func request(t *testing.T, identity *auth.Identity) *http.Request {
 // TestCreateMiddleware_InstallsOBOMiddleware verifies that dispatching through
 // CreateMiddleware with a valid Parameters contract installs the OBO middleware,
 // and that a request through it is handled (no authenticated identity yields
-// 401, never the old 503 stub).
+// 401).
 func TestCreateMiddleware_InstallsOBOMiddleware(t *testing.T) {
 	t.Setenv("TEST_OBO_SECRET_INSTALL", "the-client-secret")
 
@@ -208,7 +208,6 @@ func TestCreateMiddleware_InstallsOBOMiddleware(t *testing.T) {
 	// A request with no authenticated identity must reach the OBO handler (401).
 	rec, spy := serve(t, installed, request(t, nil))
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
-	assert.NotEqual(t, http.StatusServiceUnavailable, rec.Code)
 	assert.False(t, spy.called)
 }
 

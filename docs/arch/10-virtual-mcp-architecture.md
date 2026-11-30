@@ -613,15 +613,14 @@ Properties worth knowing:
   Legacy fallback and the Modern decline result, which are `isError` tool
   results inside a successful response. The undeclared `-32021` fallback is
   HTTP 400 and records as `failure`. The Legacy `-32042` is a JSON-RPC
-  error inside an HTTP 200 response: it records as `application_error` only
-  when the response is a single JSON body that fits in the 512 bytes
-  application-error detection parses (detection is on by default). A larger
-  answer (several elicitations, or URLs with long query strings) records as
-  `success`, as does one on an SSE stream, which detection does not inspect.
-  With `includeResponseData` on, detection reads the stored body instead, so
-  a body over `maxDataSize` is not detected either. To count "needs the user
-  to visit a URL" separately, count answers in the decorator that returns
-  them.
+  error inside an HTTP 200 response: it records as `application_error` when
+  the response is a single JSON body whose `error` key and the opening `{` of
+  its object fall within the first 512 bytes, which application-error
+  detection parses (detection is on by default). The rest of the body may be cut off, so a large answer
+  (several elicitations, or URLs with long query strings) is still detected.
+  An answer on an SSE stream records as `success`, since detection does not
+  inspect it. To count "needs the user to visit a URL" separately, count
+  answers in the decorator that returns them.
 - **Optimizer telemetry.** Through the optimizer's `call_tool`, a Legacy
   `-32042` counts in `toolhive_vmcp_optimizer_call_tool_requests` only: not in
   `..._call_tool_errors`, and not in `..._call_tool_not_found`, where the

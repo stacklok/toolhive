@@ -706,7 +706,16 @@ Audit events are logged as structured JSON objects:
 - `audit_id`: Unique identifier for the audit event (UUID format)
 - `type`: Event type (one of the event types listed above)
 - `logged_at`: ISO 8601 timestamp when the event was logged
-- `outcome`: Result of the operation (`success`, `failure`, `denied`, `error`)
+- `outcome`: Result of the operation (`success`, `failure`, `denied`, `error`,
+  `application_error`). `application_error` marks a 2xx response whose JSON-RPC
+  body has a top-level `error` object; it is controlled by
+  `detectApplicationErrors` (on by default) and adds `jsonrpc_error_code` and
+  `jsonrpc_error_message` (cut to 256 bytes) to `metadata.extra`. Detection
+  reads the first 512 bytes of the response, independent of
+  `includeResponseData` and `maxDataSize`: an error is found whenever the
+  `error` key and the opening `{` of its object fall within them, and the code
+  and message are recorded when they too were read in full, otherwise they are
+  `0` and empty. Bodies on an SSE stream are not inspected.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)

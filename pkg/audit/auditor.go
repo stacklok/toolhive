@@ -120,8 +120,9 @@ func (a *Auditor) isSSETransport() bool {
 
 // errorDetectionBufferSize is the maximum number of bytes buffered from the
 // response body for JSON-RPC error detection. JSON-RPC error responses have
-// the "error" field near the top of the object, so a small prefix is
-// sufficient. This buffer is allocated independently of IncludeResponseData.
+// the "error" field near the top of the object, and mcp.ParseMCPResponse
+// reads the prefix token by token, so the rest of the body may be cut off.
+// This buffer is allocated independently of IncludeResponseData.
 const errorDetectionBufferSize = 512
 
 // maxAuditErrorMessageLength caps the JSON-RPC error message length stored
@@ -275,9 +276,10 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		}
 
 		// Allocate a small prefix buffer for JSON-RPC error detection,
-		// independent of IncludeResponseData. When IncludeResponseData
-		// is already true, we reuse rw.body instead of double-buffering.
-		if a.config.ShouldDetectApplicationErrors() && !a.config.IncludeResponseData {
+		// independent of IncludeResponseData. rw.body cannot stand in for
+		// it: rw.body drops any write that would take it past MaxDataSize,
+		// so a large response leaves it empty or with a gap.
+		if a.config.ShouldDetectApplicationErrors() {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
@@ -463,22 +465,13 @@ func (*Auditor) determineOutcome(statusCode int) string {
 }
 
 // detectApplicationError inspects the captured response body prefix for a
-// JSON-RPC error field. It reuses rw.body when IncludeResponseData is
-// enabled to avoid double-buffering.
+// top-level JSON-RPC error. The prefix may end mid-body; ParseMCPResponse
+// still finds an error whose "error" member starts within it.
 func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
-	var prefix []byte
-	if rw.body != nil && rw.body.Len() > 0 {
-		prefix = rw.body.Bytes()
-		if len(prefix) > errorDetectionBufferSize {
-			prefix = prefix[:errorDetectionBufferSize]
-		}
-	} else if rw.errorDetectionBody != nil && rw.errorDetectionBody.Len() > 0 {
-		prefix = rw.errorDetectionBody.Bytes()
+	if rw.errorDetectionBody == nil {
+		return nil
 	}
-	if len(prefix) > 0 && prefix[0] == '{' {
-		return mcp.ParseMCPResponse(prefix)
-	}
-	return nil
+	return mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
 }
 
 // extractSource extracts source information from the HTTP request.

@@ -211,7 +211,7 @@ func New(
 		},
 	)
 
-	sm.factory = vmcpsession.NewDecoratingFactory(cfg.Base)
+	sm.factory = cfg.Base
 
 	// Start the proactive cache sweep that reclaims sessions terminated on
 	// another replica (see sweepLoop). Disabled when SweepInterval is negative.

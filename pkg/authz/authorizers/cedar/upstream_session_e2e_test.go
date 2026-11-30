@@ -24,15 +24,16 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 )
 
-// TestUpstreamSessionWithoutRowsEndToEnd drives a token that carries a token
+// TestUpstreamSessionEndToEnd drives a token that carries a token
 // session id through the production authentication middleware, backed by the real
 // upstream-token service over in-memory storage, and on into Cedar pinned to the
 // session's provider. It pins that a still-valid session whose stored upstream
 // rows are all gone is rejected by authentication before Cedar is consulted at
 // all; the challenge itself is pinned in pkg/auth. A hand-built Identity cannot
 // express that, so the real middleware runs, as TestDelegatedTokenEndToEnd does
-// for provenance.
-func TestUpstreamSessionWithoutRowsEndToEnd(t *testing.T) {
+// for provenance. It also pins that an id_token stored beside the opaque row
+// reaches Cedar through that same middleware as the claim source (#6048).
+func TestUpstreamSessionEndToEnd(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -42,8 +43,9 @@ func TestUpstreamSessionWithoutRowsEndToEnd(t *testing.T) {
 		providerName   = "google"
 	)
 
-	// The opaque upstream token makes Cedar fall back to the request token's
-	// claims, so the control case authorizes on the email the login mirrored.
+	// The opaque upstream token, stored without an id_token, makes Cedar fall back
+	// to the request token's claims, so the control case authorizes on the email
+	// the login mirrored.
 	authorizer, err := NewCedarAuthorizer(ConfigOptions{
 		Policies: []string{`
 			permit(principal, action == Action::"call_tool", resource == Tool::"deploy")
@@ -126,13 +128,18 @@ func TestUpstreamSessionWithoutRowsEndToEnd(t *testing.T) {
 		return rr, captured
 	}
 
-	storeRow := func(t *testing.T, sessionID string) {
+	storeRowWithIDToken := func(t *testing.T, sessionID, idToken string) {
 		t.Helper()
 		require.NoError(t, stor.StoreUpstreamTokens(t.Context(), sessionID, providerName, &storage.UpstreamTokens{
 			ProviderID:  providerName,
 			AccessToken: "ya29.opaque-access-token",
+			IDToken:     idToken,
 			ExpiresAt:   time.Now().Add(time.Hour),
 		}))
+	}
+	storeRow := func(t *testing.T, sessionID string) {
+		t.Helper()
+		storeRowWithIDToken(t, sessionID, "")
 	}
 
 	t.Run("stored row authenticates and authorizes", func(t *testing.T) {
@@ -146,6 +153,43 @@ func TestUpstreamSessionWithoutRowsEndToEnd(t *testing.T) {
 		require.Equal(t, map[string]string{providerName: "ya29.opaque-access-token"}, identity.UpstreamTokens)
 
 		authorized, aErr := authorizer.AuthorizeWithJWTClaims(
+			auth.WithIdentity(t.Context(), identity),
+			authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "deploy", nil,
+		)
+		require.NoError(t, aErr)
+		assert.True(t, authorized)
+	})
+
+	t.Run("stored id_token is the claim source for an opaque row", func(t *testing.T) {
+		t.Parallel()
+		const sessionID = "tsid-e2e-id-token"
+		// An unexpired id_token, so the upstream-token service has no reason to
+		// refresh the row before handing it to the middleware.
+		storeRowWithIDToken(t, sessionID, makeUnsignedJWT(jwt.MapClaims{
+			"sub":   "google|alice",
+			"email": "alice@gmail.example",
+			"exp":   time.Now().Add(time.Hour).Unix(),
+		}))
+
+		// Keyed on the id_token's subject and the upstream label, neither of
+		// which the request token (sub "alice") can supply.
+		idTokenAuthorizer, aErr := NewCedarAuthorizer(ConfigOptions{
+			Policies: []string{`
+				permit(principal == Client::"google|alice", action == Action::"call_tool", resource == Tool::"deploy")
+				when { principal.thv_claim_source == "upstream:google" &&
+				       principal.claim_email == "alice@gmail.example" };
+			`},
+			EntitiesJSON:            `[]`,
+			PrimaryUpstreamProvider: providerName,
+		}, "")
+		require.NoError(t, aErr)
+
+		rr, identity := authenticate(t, sessionToken(t, sessionID))
+		require.Equal(t, http.StatusOK, rr.Code)
+		require.NotNil(t, identity)
+		require.Contains(t, identity.UpstreamIDTokens, providerName)
+
+		authorized, aErr := idTokenAuthorizer.AuthorizeWithJWTClaims(
 			auth.WithIdentity(t.Context(), identity),
 			authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "deploy", nil,
 		)

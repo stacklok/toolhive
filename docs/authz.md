@@ -992,9 +992,9 @@ principal and the context, naming the trust root behind the claims:
 | Value | Meaning |
 | --- | --- |
 | `request` | No `primaryUpstreamProvider` is configured. Claims come from the request's token, and no provenance was ever demanded. |
-| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
+| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token — or, when the access token is opaque, from that id_token alone (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
 | `request:no-upstream-session` | The validated embedded-auth-server token was proven to have been minted with no upstream login, so no upstream credential can exist for it. |
-| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, so evaluation degraded to the request token's claims. |
+| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, and that upstream has no stored id_token to read instead (a pure OAuth 2.0 upstream), so evaluation degraded to the request token's claims. |
 
 Where a fallback value comes from is covered under [What the fallback claims
 actually are](#what-the-fallback-claims-actually-are) below.
@@ -1012,6 +1012,45 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
 The attribute is written after claim prefixing and its name does not start with
 `claim_`, so a token carrying a claim named `thv_claim_source` becomes
 `claim_thv_claim_source` and cannot spoof its own provenance.
+
+##### The calling client and its scopes
+
+Under a pinned `primaryUpstreamProvider`, the `claim_` attributes come from the
+upstream's tokens, which do not carry the `client_id` or the granted scopes of
+the token the MCP client presented. Worse, an upstream JWT access token can carry
+a `client_id` of its own — ToolHive's registration at that upstream, not the MCP
+client — so `claim_client_id` is either absent or means something else. Two
+attributes therefore always describe the token the client presented, on the
+principal and the context, whatever `thv_claim_source` says:
+
+| Attribute | Type | Value |
+| --- | --- | --- |
+| `thv_client_id` | String | The presented token's `client_id` claim. Absent when the claim is missing, empty, or not a string. |
+| `thv_scopes` | Set of String | The presented token's granted scopes, from `scope` (a space-delimited string) or `scp` (a list, which is what ToolHive's authorization server issues). When both are present, `scope` is used and `scp` is ignored. Absent when neither is present as a string or list. |
+
+They work identically on every path, so rules about which client is calling
+belong on them rather than on `claim_client_id` or `claim_scp`:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  principal has thv_client_id && principal.thv_client_id == "untrusted-cli"
+};
+
+permit(principal, action == Action::"call_tool", resource == Tool::"deploy") when {
+  principal has thv_scopes && principal.thv_scopes.contains("mcp:deploy")
+};
+```
+
+Like `thv_claim_source`, they are written after claim prefixing, so a claim
+named `thv_client_id` in either the presented or an upstream token becomes
+`claim_thv_client_id` and cannot set them.
+
+The values are whatever the validated presented token asserts. With the
+embedded authorization server that is ToolHive's own token, and `client_id` is
+the registered MCP client. With no `primaryUpstreamProvider` the presented token
+may come from a third-party IdP, so `thv_client_id` is that IdP's `client_id`
+claim; an IdP that names the client in another claim (`azp`, `cid`) leaves it
+absent.
 
 ##### Claims from the upstream id_token
 
@@ -1042,7 +1081,8 @@ roles and client scopes on that registration.
   `sid`, `client_id`, `typ`, `token_use`, `uti`, `rh`, `idtyp`, `ver`, `cnf`,
   `appid`, `appidacr`, `azpacr`, `cid`, `gty`, `allowed-origins`,
   `session_state`, `xms_cc`, `acrs`), the delegated grant (`scope`, `scp`,
-  `act`, `may_act`, `authorization_details`), and `sub`.
+  `act`, `may_act`, `authorization_details`), and `sub` (except for an opaque
+  access token, below).
 - **Group and role claims come from one token**: if the access token carries
   a list under any claim group extraction reads (`group_claim_name`,
   `role_claim_name` — `groupClaimName` and `roleClaimName` on the operator CRDs
@@ -1062,7 +1102,9 @@ roles and client scopes on that registration.
 - **Freshness**: the id_token is used even after it expires. An expired one
   triggers an upstream refresh, and Entra ID, Okta, Auth0 and Keycloak return a
   new id_token on refresh when `openid` was requested, so filled groups track
-  the provider at about the id_token's lifetime. A provider that does not rotate
+  the provider at about the id_token's lifetime. Google also returns one when
+  `openid` was granted, but does not guarantee the same claims on it; see
+  "Opaque access tokens" below. A provider that does not rotate
   it, or a refresh that fails, leaves the old one in place for as long as the
   session is kept alive; the refresh-token lifespan is renewed on every refresh,
   so it bounds only idle sessions.
@@ -1075,6 +1117,79 @@ roles and client scopes on that registration.
   keeping groups out of the id_token closes that case. Microsoft also advises against relying on an id_token returned by a
   refresh for authorization, so on Entra ID prefer group and role claims in the
   access token.
+
+**Opaque access tokens.** When the upstream's access token is not a JWT
+(Google's `ya29.…`, GitHub's `gho_…`), it has no claims to fill, so the same
+upstream's id_token is the whole claim source: its `sub` claim becomes the
+principal, and its other claims pass the same "never filled" list. That is the raw
+`sub` claim, as on the JWT path, even for an `oidc` upstream whose `subjectClaim`
+(for example `oid`) keys users by another claim. The request is still
+labelled `upstream:<provider>`, and the id_token is still used after it expires.
+A stored id_token that cannot be parsed denies the request rather than falling
+back, since falling back would silently change the principal. Only an upstream
+with no stored id_token at all falls back to `request:upstream-opaque`.
+
+Google returns a new id_token on refresh only when the `openid` scope was
+granted, and its OpenID Connect reference does not promise the same claims on a
+refreshed token. `sub` is always present and `hd` appears for Google Workspace
+users, but `name` and `picture` are "never guaranteed to be present", and
+`email` is documented only for requests that include the `email` scope. Because
+a rotated id_token replaces the stored one whole, a claim the refreshed token
+omits disappears from Cedar mid-session, about an hour in. A `has`-guarded
+permit on `claim_name` (or `claim_email`) can therefore start denying after the
+first refresh. For Google, key policies on `sub` and `hd`. Check the claim keys
+in the DEBUG `Resolved JWT claim keys for Cedar evaluation` line before and
+after a refresh before relying on any other claim.
+
+**A pinned upstream other than the first.** The auth server ties only the
+first upstream's login to the ToolHive user. A later upstream is a
+connect-this-backend leg, and the account behind it is whatever account the
+user signs in with there, possibly a personal one. When a `VirtualMCPServer`
+pins such an upstream, the principal and every `claim_*` come from that
+account. A `forbid` keyed on the first upstream's email or subject does not fire
+for it. This is the same on the JWT path; it is the meaning of pinning a
+provider, not a property of opaque tokens.
+
+An `oidc` upstream verifies its id_token at login. An `oauth2` upstream stores
+any id_token its token response carries without validating it, and does not
+compare its `sub` with the identity it resolved from the userinfo endpoint. If
+the provider supports OpenID Connect, configure it as an `oidc` upstream rather
+than adding `openid` to an `oauth2` upstream's scopes.
+
+> **Upgrading: opaque upstream access tokens**
+>
+> Earlier releases evaluated the ToolHive-issued token whenever the access token
+> was opaque. This affects every workload using the embedded authorization server
+> (`MCPServer`, `MCPRemoteProxy` and `VirtualMCPServer`) whose pinned upstream is
+> an OIDC provider that issues opaque access tokens, such as Google — not only
+> multi-upstream `VirtualMCPServer` deployments, since a single-upstream workload
+> pins its one upstream. With an id_token stored:
+>
+> - The principal is now the id_token's `sub` claim rather than ToolHive's
+>   internal user ID.
+> - `claim_email` is the pinned upstream's, and group and role claims from the
+>   id_token reach Cedar.
+> - Claims only the ToolHive-issued token carried are no longer visible:
+>   `claim_client_id`, `claim_scp`, that token's own `claim_iss`, `claim_aud`,
+>   `claim_exp`, `claim_iat` and `claim_jti`, and — where the subject-identifier
+>   audience opt-in applies — `claim_sub_id` and
+>   `claim_https://toolhive.dev/upstream_subject`. The client and scopes remain
+>   readable as `thv_client_id` and `thv_scopes`.
+> - `thv_claim_source` changes from `request:upstream-opaque` to
+>   `upstream:<provider>`.
+> - An unparsable stored id_token denies.
+>
+> **Audit `forbid` rules before upgrading.** A `permit` keyed on a claim that is
+> no longer visible stops matching and denies, but a `forbid` keyed on one — for
+> example `when { principal has claim_client_id && principal.claim_client_id ==
+> "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
+> was denied can now be permitted. Rewrite rules keyed on `claim_client_id` as
+> `principal has thv_client_id && principal.thv_client_id == "x"`, and rules
+> keyed on `claim_scp` as `principal has thv_scopes &&
+> principal.thv_scopes.contains("x")`; both read the presented token on every
+> path (see [The calling client and its
+> scopes](#the-calling-client-and-its-scopes)). Rewrite rules keyed on the
+> internal user ID against the id_token's `sub` or a claim the upstream asserts.
 
 > **Upgrading: claims from the id_token**
 >
@@ -1098,8 +1213,12 @@ Both labels mean evaluation fell back to the claims in the ToolHive-issued token
 the client presented, but the two paths put different things in that token.
 
 On `request:upstream-opaque` the token is an ordinary login-issued access token.
-Its `name` and `email` are mirrored from the identity resolved at the **first**
-upstream in the authorization chain, which need not be the provider you pinned.
+Its `sub` is ToolHive's internal user ID, not the upstream subject, so a rule
+keyed on `Client::"<upstream-subject>"` cannot match. Its `name` and `email` are
+mirrored from the identity resolved at the **first** upstream in the
+authorization chain, which need not be the provider you pinned. Exposing the
+pinned upstream's own subject on this path is tracked in
+[#6053](https://github.com/stacklok/toolhive/issues/6053).
 
 On `request:no-upstream-session` the values depend on the grant. An RFC 8693
 delegated token copies `name` and `email` from its subject token — which is the
@@ -1165,7 +1284,7 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.claim_client_id` instead, because every workload that shares the client ID has the same `client_id` claim. See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied
@@ -1211,9 +1330,10 @@ JWT-bearer grant.
 
 Deployments that scrape the authorizer's DEBUG logs should note that the
 `source` field now uses the same vocabulary as `thv_claim_source`: the former
-`token`, `token-fallback` and `upstream` values are now `request`,
-`request:upstream-opaque` and `upstream:<provider>`, and the session-less path
-that previously denied now logs `request:no-upstream-session`.
+`token` and `upstream` values are now `request` and `upstream:<provider>`; the
+former `token-fallback` is now `request:upstream-opaque` when the upstream has no
+stored id_token, or `upstream:<provider>` when it has one; and the session-less
+path that previously denied now logs `request:no-upstream-session`.
 
 #### Using tool arguments in policies
 
@@ -1736,6 +1856,9 @@ solutions:
 - Check that the JWT token contains the expected claims.
 - Remember that JWT claims are added with a `claim_` prefix (e.g., `claim_sub`,
   `claim_roles`).
+- With `primaryUpstreamProvider` set, `claim_` attributes come from the
+  upstream's tokens, not the token the client presented. Use `thv_client_id`
+  and `thv_scopes` for that token's client and scopes.
 
 ### Tool arguments are not available in policies
 

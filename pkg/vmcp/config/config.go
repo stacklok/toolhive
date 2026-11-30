@@ -775,7 +775,10 @@ type ListChangedConfig struct {
 
 // TimeoutConfig configures timeout settings.
 // +kubebuilder:object:generate=true
+// +kubebuilder:validation:XValidation:rule="!has(self.backendInit) || !has(self.sessionInit) || duration(self.sessionInit) == duration('0s') || duration(self.backendInit) <= duration(self.sessionInit)",message="sessionInit must not be shorter than backendInit"
 // +gendoc
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type TimeoutConfig struct {
 	// Default is the default timeout for backend requests.
 	// +kubebuilder:default="30s"
@@ -802,6 +805,24 @@ type TimeoutConfig struct {
 	// fast, which partialFailureMode: best_effort turns into a usable session.
 	// +optional
 	BackendInit Duration `json:"backendInit,omitempty" yaml:"backendInit,omitempty"`
+
+	// SessionInit caps the whole backend fan-out when a session is created or
+	// restored. BackendInit bounds each backend on its own, but backends are
+	// initialised a limited number at a time, so with many stalling backends
+	// they queue and the total exceeds BackendInit. Unset or zero means no
+	// overall cap, the default.
+	//
+	// It is best-effort: backends that have not finished when it expires are
+	// omitted from that session. On restore, an omitted backend is dropped from
+	// the stored session's backend list and is not reconnected for that session.
+	// It bounds only backend connection and initialization, not the capability
+	// aggregation that runs afterwards during session registration, and it is a
+	// soft bound that relies on backend connectors honouring context
+	// cancellation. Restore already has its own fixed cap (15s), so a longer
+	// value has no effect there. When both are set, it must not be shorter
+	// than BackendInit.
+	// +optional
+	SessionInit Duration `json:"sessionInit,omitempty" yaml:"sessionInit,omitempty"`
 }
 
 // FailureHandlingConfig configures failure handling behavior.

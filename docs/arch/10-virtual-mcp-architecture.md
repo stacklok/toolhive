@@ -1841,6 +1841,18 @@ vMCP monitors backend health with configurable intervals. Health status (healthy
 
 **Implementation**: `pkg/vmcp/health/`
 
+Backend health is not session health. A client's `initialize` makes the session
+factory (`pkg/vmcp/session/factory.go`) open its own connection to each backend,
+at most 10 at a time, so a backend that passes the health probe can still stall
+session creation while `/health` (process liveness only) and the `Ready`
+condition stay green. Two opt-in timeouts bound that fan-out:
+`operational.timeouts.backendInit` caps each backend, and
+`operational.timeouts.sessionInit` caps the whole fan-out on both create and
+restore. Backends that miss the session deadline are left out of that session,
+and the factory logs one WARN naming them. Neither timeout covers the capability
+aggregation that runs after the backends connect. See
+[VirtualMCPServer API](../operator/virtualmcpserver-api.md#health-readiness-and-session-initialization).
+
 ## Deployment
 
 vMCP can be deployed in three ways:

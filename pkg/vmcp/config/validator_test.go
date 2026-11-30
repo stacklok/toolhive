@@ -1215,6 +1215,78 @@ func TestValidator_ValidateFailureHandling(t *testing.T) {
 	}
 }
 
+func TestValidator_ValidateOperationalTimeouts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		def      = Duration(30 * time.Second)
+		fiveSec  = Duration(5 * time.Second)
+		tenSec   = Duration(10 * time.Second)
+		negative = Duration(-time.Second)
+	)
+
+	tests := []struct {
+		name     string
+		timeouts *TimeoutConfig
+		errMsg   string // empty means valid
+	}{
+		{name: "only default is valid", timeouts: &TimeoutConfig{Default: def}},
+		{
+			name:     "zero default is rejected",
+			timeouts: &TimeoutConfig{},
+			errMsg:   "operational.timeouts.default must be positive",
+		},
+		{
+			name:     "non-positive per-workload timeout is rejected",
+			timeouts: &TimeoutConfig{Default: def, PerWorkload: map[string]Duration{"github": 0}},
+			errMsg:   "operational.timeouts.perWorkload.github must be positive",
+		},
+		{
+			name:     "negative backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: negative},
+			errMsg:   "operational.timeouts.backendInit must not be negative",
+		},
+		{
+			name:     "negative sessionInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: negative},
+			errMsg:   "operational.timeouts.sessionInit must not be negative",
+		},
+		{
+			name:     "sessionInit shorter than backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec, SessionInit: fiveSec},
+			errMsg:   "operational.timeouts.sessionInit must not be shorter than operational.timeouts.backendInit",
+		},
+		{
+			name:     "sessionInit longer than backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: tenSec},
+		},
+		{
+			name:     "sessionInit equal to backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: fiveSec},
+		},
+		{
+			name:     "sessionInit unset with backendInit set is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec},
+		},
+		{
+			name:     "sessionInit set with backendInit unset is valid",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: fiveSec},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := NewValidator().validateOperational(&OperationalConfig{Timeouts: tt.timeouts})
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.errMsg)
+		})
+	}
+}
+
 func TestValidateAuthServerIntegration(t *testing.T) {
 	t.Parallel()
 

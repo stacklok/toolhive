@@ -473,14 +473,8 @@ func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 
 	// Validate timeouts
 	if ops.Timeouts != nil {
-		if ops.Timeouts.Default <= 0 {
-			return fmt.Errorf("operational.timeouts.default must be positive")
-		}
-
-		for workload, timeout := range ops.Timeouts.PerWorkload {
-			if timeout <= 0 {
-				return fmt.Errorf("operational.timeouts.perWorkload.%s must be positive", workload)
-			}
+		if err := validateTimeouts(ops.Timeouts); err != nil {
+			return err
 		}
 	}
 
@@ -489,6 +483,34 @@ func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 		if err := v.validateFailureHandling(ops.FailureHandling); err != nil {
 			return fmt.Errorf("operational.failureHandling: %w", err)
 		}
+	}
+
+	return nil
+}
+
+func validateTimeouts(t *TimeoutConfig) error {
+	if t.Default <= 0 {
+		return fmt.Errorf("operational.timeouts.default must be positive")
+	}
+
+	for workload, timeout := range t.PerWorkload {
+		if timeout <= 0 {
+			return fmt.Errorf("operational.timeouts.perWorkload.%s must be positive", workload)
+		}
+	}
+
+	// Both are optional, so zero (unset) is allowed; only negatives are invalid.
+	if t.BackendInit < 0 {
+		return fmt.Errorf("operational.timeouts.backendInit must not be negative")
+	}
+	if t.SessionInit < 0 {
+		return fmt.Errorf("operational.timeouts.sessionInit must not be negative")
+	}
+	// The session deadline caps every backend's allowance, so a longer
+	// per-backend value could never be reached. Mirrors the CEL rule on
+	// TimeoutConfig for defense-in-depth: the CLI/YAML path has no admission.
+	if t.BackendInit > 0 && t.SessionInit > 0 && t.BackendInit > t.SessionInit {
+		return fmt.Errorf("operational.timeouts.sessionInit must not be shorter than operational.timeouts.backendInit")
 	}
 
 	return nil

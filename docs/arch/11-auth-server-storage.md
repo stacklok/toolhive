@@ -272,7 +272,7 @@ The default may switch to `at+jwt` in a later release, once the setting is also 
 
 ## Non-fatal secondary chain legs
 
-By default, a failed leg of a multi-upstream authorization chain ends the authorization with an error to the client. An embedder can opt in to treating a failed leg after the first as skipped. The setting is Go-only: set `authserver.Config.NonFatalSecondaryLegs`. It is not a RunConfig field, so config files, the CLI and operator CRDs cannot set it yet.
+By default, a failed leg of a multi-upstream authorization chain ends the authorization with an error to the client. An embedder can opt in to treating a failed leg after the first as skipped. When using the runner, pass `runner.WithNonFatalSecondaryLegs()`. When calling `authserver.New` directly, set `authserver.Config.NonFatalSecondaryLegs`. It is not a RunConfig field, so config files, the CLI and operator CRDs cannot set it.
 
 With the option on, these failures on a non-first leg are recorded and the walk goes on to the next missing leg: an error the upstream IdP returns in place of a code, a failed code exchange or identity resolution (ID token, userinfo, or token-derived subject) at the leg's callback, and a failure to build the leg's authorization URL. Each skipped leg is logged once at WARN with the provider name and failure class. The walk stores nothing for the skipped leg. A credential stored by an earlier authorization is left in place.
 

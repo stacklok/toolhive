@@ -892,10 +892,15 @@ agree on the entity type. The configuration fields live on
   Must match the entity type used in `entitiesJson` (e.g. `ClaimGroup`
   rather than the default `THVGroup`).
 
+* `multiValuedClaims`: JWT claim names (e.g. `scope`) exposed to Cedar
+  as `claimset_<name>` (a Cedar Set) in addition to `claim_<name>`.
+  Policies using `principal.claimset_<name>` deny unless the claim is
+  listed here or in the authz payload.
+
 For configMap-sourced authz, the same fields can be set in the
 ConfigMap payload (`cedar.group_claim_name`, `cedar.role_claim_name`,
-`cedar.group_entity_type`); spec-level values on `authzConfig` override
-the ConfigMap when set.
+`cedar.group_entity_type`, `cedar.multi_valued_claims`); spec-level
+values on `authzConfig` override the ConfigMap when set.
 
 ### Backend Discovery Issues
 

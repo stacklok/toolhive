@@ -238,8 +238,9 @@ func TestNewCedarAuthzMiddleware_PropagatesPrimaryUpstreamProvider(t *testing.T)
 // buildCedarAuthzConfig must forward every field of config.AuthzConfig into
 // cedar.ConfigOptions. The reflection check fails when a new
 // cedar.ConfigOptions field is added without a same-named field on
-// config.AuthzConfig (or without being copied here), so the next option cannot
-// be silently dropped the way multi_valued_claims was.
+// config.AuthzConfig, without a non-zero value in the fixture, or without
+// being copied here, so the next option cannot be silently dropped the way
+// multi_valued_claims was.
 func TestBuildCedarAuthzConfig_MapsEveryCedarOption(t *testing.T) {
 	t.Parallel()
 
@@ -274,6 +275,10 @@ func TestBuildCedarAuthzConfig_MapsEveryCedarOption(t *testing.T) {
 			"config.AuthzConfig has no field %q to carry cedar.ConfigOptions.%s; "+
 				"add it to config.AuthzConfig and plumb it through buildCedarAuthzConfig",
 			field.Name, field.Name)
+		// A zero fixture value would match a dropped (zero) option and let the
+		// DeepEqual below pass for the wrong reason.
+		require.False(t, src.IsZero(),
+			"set config.AuthzConfig.%s to a non-zero value in the fixture", field.Name)
 		assert.True(t, reflect.DeepEqual(src.Interface(), optsVal.Field(i).Interface()),
 			"cedar.ConfigOptions.%s (%v) does not match config.AuthzConfig.%s (%v); "+
 				"buildCedarAuthzConfig must forward it",

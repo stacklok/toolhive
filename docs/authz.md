@@ -240,12 +240,24 @@ for details.
 `multi_valued_claims` is honored for VirtualMCPServer the same way it is for
 `thv run`, `MCPServer`, and `MCPRemoteProxy`: a listed claim is exposed to
 Cedar as `claim_<name>` (space-delimited string) and `claimset_<name>` (a
-Cedar Set of the claim's elements). Before this fix the setting was silently
-ignored for VirtualMCPServer, so deployments that already list
-`multi_valued_claims` will see `claim_<name>` change from a Cedar Set to a
-joined string once it is honored — audit any `like`/substring policies on a
-listed claim before upgrading, and prefer `claimset_<name>` with `.contains`
-for exact-element membership.
+Cedar Set of the claim's elements). Earlier releases silently ignored the
+setting for VirtualMCPServer, so deployments that already list
+`multi_valued_claims` see two changes on upgrade:
+
+- Policies on `claimset_<name>`, which previously always denied, start
+  permitting as written.
+- For IdPs that emit a listed claim as a JSON array (for example Okta `scp`),
+  `claim_<name>` changes from a Cedar Set to a space-joined string. Claims
+  already emitted as space-delimited strings (Entra `scp`, Keycloak `scope`)
+  are unchanged. Audit any `like`/substring policies on a listed array claim
+  before upgrading, and prefer `claimset_<name>` with `.contains` for
+  exact-element membership.
+
+The `multiValuedClaims` field on `authzConfig` (MCPServer, MCPRemoteProxy, and
+VirtualMCPServer `incomingAuth.authzConfig`) sets the list from the spec. When
+the authz source is a ConfigMap, a non-empty spec list replaces the
+ConfigMap's `multi_valued_claims`; an empty or unset spec list leaves the
+ConfigMap value in place.
 
 ### Incoming scope challenges for vMCP embedders
 

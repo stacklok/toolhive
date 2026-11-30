@@ -112,6 +112,11 @@ Configures authentication for clients connecting to the Virtual MCP server. Reus
     `THVGroup`. Must match the entity type used in the static entity store
     for transitive `in` checks to resolve. Same spec-over-ConfigMap
     precedence as `groupClaimName`.
+  - `multiValuedClaims` ([]string, optional): JWT claim names (bare, e.g.
+    `scope`, `scp`) exposed to Cedar as both `claim_<name>` (space-delimited
+    string) and `claimset_<name>` (Cedar Set). When `type` is `configMap`, a
+    non-empty spec list replaces any `multi_valued_claims` in the ConfigMap
+    payload; an empty or unset list leaves the ConfigMap value in place.
 
 **Important**: The `type` field must always be explicitly specified. When no authentication is required, use `type: anonymous`.
 

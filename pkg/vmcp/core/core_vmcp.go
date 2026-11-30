@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -433,10 +434,18 @@ func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (Disco
 // same health/advertising AND visibility view: a name that is unknown, unadvertised,
 // or not visible to identity returns vmcp.ErrNotFound. A visible tool can still be
 // refused when called, because CallTool runs its own tool:call check.
+//
+// A name it does not resolve but CallTool answers without calling a backend
+// returns an *UnadvertisedCallError, decided by the same unadvertisedCall on
+// the same aggregation as the lookup.
 func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name string) (*vmcp.Tool, error) {
 	ctx = withExplicitIdentity(ctx, identity)
 
-	tools, err := c.ListTools(ctx, identity)
+	agg, err := c.aggregatedView(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tools, err := c.admission.FilterTools(ctx, identity, c.advertisedTools(agg))
 	if err != nil {
 		return nil, err
 	}
@@ -445,6 +454,13 @@ func (c *coreVMCP) LookupTool(ctx context.Context, identity *auth.Identity, name
 			tool := tools[i]
 			return &tool, nil
 		}
+	}
+	backendID, _, err := c.unadvertisedCall(ctx, identity, agg, name)
+	switch {
+	case err != nil:
+		return nil, err
+	case backendID != "":
+		return nil, &UnadvertisedCallError{Name: name, BackendID: backendID}
 	}
 	return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
 }
@@ -725,13 +741,9 @@ func (c *coreVMCP) admittedIn(
 	if err != nil {
 		return nil, nil, err
 	}
-	caps, err := c.admitted(ctx, identity, agg, func(id string) bool { return id == backendID })
-	if err != nil {
+	caps, err := c.admittedOn(ctx, identity, agg, backendID)
+	if err != nil || caps == nil {
 		return nil, agg, err
-	}
-	if len(caps.Tools) == 0 && len(caps.Resources) == 0 &&
-		len(caps.ResourceTemplates) == 0 && len(caps.Prompts) == 0 {
-		return nil, agg, nil
 	}
 	for _, method := range agg.UnavailableLists[backendID] {
 		if caps.ListErrors == nil {
@@ -741,6 +753,22 @@ func (c *coreVMCP) admittedIn(
 			vmcp.ErrBackendUnavailable, backendID, method)
 	}
 	return caps, agg, nil
+}
+
+// admittedOn is admitted for the one backend backendID, or nil when identity is
+// admitted to nothing on it.
+func (c *coreVMCP) admittedOn(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, backendID string,
+) (*AdmittedBackendCapabilities, error) {
+	caps, err := c.admitted(ctx, identity, agg, func(id string) bool { return id == backendID })
+	if err != nil {
+		return nil, err
+	}
+	if len(caps.Tools) == 0 && len(caps.Resources) == 0 &&
+		len(caps.ResourceTemplates) == 0 && len(caps.Prompts) == 0 {
+		return nil, nil
+	}
+	return caps, nil
 }
 
 // admitted runs admission over agg's items whose backend keep accepts, with
@@ -960,7 +988,8 @@ func (c *coreVMCP) accessibleComposites(
 		return nil
 	}
 
-	defs := compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable)
+	defs := withoutReservedNames(
+		compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable), agg.SignInNames)
 	if len(defs) == 0 {
 		return nil
 	}
@@ -974,6 +1003,36 @@ func (c *coreVMCP) accessibleComposites(
 	// Annotation guardrail: drop contradicting composites so CallTool and
 	// ListTools share the same set (advertised equals executed).
 	return compositetools.FilterWorkflowDefsByAnnotations(defs, stepAnnotationResolver(agg))
+}
+
+// withoutReservedNames returns defs without the composites named like a sign-in
+// tool in signInNames, which are reserved for the sign-in answer. It returns
+// defs itself when none is.
+func withoutReservedNames(
+	defs map[string]*composer.WorkflowDefinition, signInNames map[string]string,
+) map[string]*composer.WorkflowDefinition {
+	if len(signInNames) == 0 {
+		return defs
+	}
+	reserved := make(map[string]struct{}, len(signInNames))
+	for _, name := range signInNames {
+		reserved[name] = struct{}{}
+	}
+	var out map[string]*composer.WorkflowDefinition
+	for name := range defs {
+		if _, ok := reserved[name]; !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(defs)
+		}
+		slog.Debug("omitting composite tool whose name is reserved for a sign-in tool", "tool", name)
+		delete(out, name)
+	}
+	if out == nil {
+		return defs
+	}
+	return out
 }
 
 // stepAnnotationResolver returns a StepAnnotationResolver that maps a composite

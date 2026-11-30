@@ -29,6 +29,13 @@ import (
 // name dispatches to a composite tool or to a backend other than the one the
 // token names.
 //
+// With sign-in tools enabled (aggregator.WithSignInTools), a backend whose
+// upstream provider identity has not connected is answered without calling it:
+// its sign-in tool returns the backend's *authtypes.DelegatedAuthRequiredError,
+// and some unadvertised names are answered too (see unadvertisedCall): the
+// sign-in name of a backend that is no longer pending gets a text result, and
+// a call-bound token naming a pending backend gets its delegated error.
+//
 // "Unadvertised" here means the AGGREGATION view that ListTools filters — NOT
 // the routing table, which intentionally holds more (see the advertised-view
 // check below). Admission narrowing on top of that view is enforced separately,
@@ -69,7 +76,8 @@ func (c *coreVMCP) CallTool(
 	advertised := advertisedToolsWith(agg, composites)
 	tool := findAdvertisedTool(advertised, name)
 
-	if err := c.authorizeToolCall(ctx, identity, name, argsCopy, tool); err != nil {
+	if err := c.authorizeToolCall(ctx, identity, name, argsCopy,
+		toolForAuthorization(identity, agg, tool, name)); err != nil {
 		return nil, err
 	}
 
@@ -94,7 +102,7 @@ func (c *coreVMCP) CallTool(
 	// advertised name. That alias exists for workflow step definitions and keeps
 	// working there, inside the composer.
 	if tool == nil {
-		return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
+		return c.answerUnadvertised(ctx, identity, agg, name)
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
@@ -113,6 +121,14 @@ func (c *coreVMCP) CallTool(
 	// Backend tool: route through a session router bound to the fresh table. The
 	// backend client translates the advertised name to the backend's capability
 	// name internally (client.go:772), mirroring the legacy tool handler.
+	// The sign-in tool is not in the routing table and never reaches its backend:
+	// the call binding is checked against the tool's own backend, then answered.
+	if tool.SignIn != nil {
+		if err := checkCallBinding(ctx, identity, name, &vmcp.BackendTarget{WorkloadID: tool.BackendID}); err != nil {
+			return nil, err
+		}
+		return answerSignIn(agg, tool.BackendID)
+	}
 	target, err := router.NewSessionRouter(agg.RoutingTable).RouteTool(ctx, name)
 	if err != nil {
 		if errors.Is(err, router.ErrToolNotFound) {

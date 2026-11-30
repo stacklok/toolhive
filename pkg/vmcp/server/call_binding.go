@@ -129,11 +129,18 @@ func newCallBinding(
 // The decision follows what a name resolves to, so a new kind of tool that
 // dispatches further calls is refused as long as it has no BackendID. The core
 // checks the backend again on the view it dispatches from (core.CallTool).
+//
+// A name the core does not resolve but answers itself without calling a
+// backend (core.UnadvertisedCallError, such as a call while the token's server
+// waits for its user to sign in) routes to the backend the answer is about.
 func (s *Server) callBindingRoute(ctx context.Context, identity *auth.Identity, name string) (string, error) {
 	if s.optimizerFactory != nil {
 		return "", nil
 	}
 	tool, err := s.core.LookupTool(ctx, identity, name)
+	if answered, ok := errors.AsType[*core.UnadvertisedCallError](err); ok {
+		return answered.BackendID, nil
+	}
 	if err != nil {
 		return "", err
 	}

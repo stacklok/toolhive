@@ -36,7 +36,8 @@ func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, n
 		// it through existing mapping, rather than converting infra faults into 403s.
 		return err
 	}
-	return c.authorizeToolCall(ctx, identity, name, args, findAdvertisedTool(c.advertisedTools(agg), name))
+	return c.authorizeToolCall(ctx, identity, name, args,
+		toolForAuthorization(identity, agg, findAdvertisedTool(c.advertisedTools(agg), name), name))
 }
 
 // CheckResourceRead runs the ReadResource admission decision without reading the
@@ -70,9 +71,12 @@ func (c *coreVMCP) CheckPromptGet(ctx context.Context, identity *auth.Identity, 
 // (findAdvertisedTool over the advertised view) and hand it here, so the two
 // cannot drift. args is treated as read-only.
 //
-// tool is nil when name is absent from the advertised set; the decision then runs
-// against a bare stub carrying only the name, so an annotation-gated policy
-// evaluates with no hints (and may deny). CallTool rejects an absent name outright
+// tool is nil when name is absent from the advertised set and no sign-in answer
+// is possible for it; the decision then runs against a bare stub carrying only
+// the name, so an annotation-gated policy evaluates with no hints (and may
+// deny). For a name that is not advertised but that CallTool may answer for a
+// backend (toolForAuthorization), tool is a stub that carries that backend, and
+// the scope check runs as for an advertised tool. CallTool rejects an absent name outright
 // but only AFTER this call: the denial must win over not-found (see CallTool).
 func (c *coreVMCP) authorizeToolCall(
 	ctx context.Context,

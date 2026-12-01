@@ -113,7 +113,7 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		ginkgo.DeferCleanup(cleanup)
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
-		requireMCPRouteReachable(endpoint, timeout, pollInterval,
+		requireMCPRouteReachable(endpoint,
 			"the vMCP's /mcp route must be reachable before minting an assertion")
 
 		agent := "wag-agent-" + suffix + "-vmcp"

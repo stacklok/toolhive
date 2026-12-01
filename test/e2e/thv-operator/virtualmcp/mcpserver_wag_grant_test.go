@@ -130,7 +130,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		ginkgo.DeferCleanup(cleanup)
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
-		requireMCPRouteReachable(endpoint, timeout, pollInterval, "the proxy's /mcp route must be reachable before minting an assertion")
+		requireMCPRouteReachable(endpoint, "the proxy's /mcp route must be reachable before minting an assertion")
 		return endpoint
 	}
 

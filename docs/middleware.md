@@ -1381,6 +1381,25 @@ The middleware chain execution order is critical and controlled by the order in 
 - Body-size limit and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (400/413/403) are the only ones not audited.
 - The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment in `WithMiddlewareFromFlags`) — both paths still run Mutating before Validating webhooks and both before Authorization.
 
+### Origin validation
+
+The MCP proxies (`thv run`, `thv proxy`, `thv-proxyrunner`) prepend the Origin
+middleware (`pkg/transport/middleware/origin`) as a pre-auth DNS-rebind guard
+per MCP 2025-11-25 §"Security Warning". A request whose Origin header is
+present and not on the allowlist gets HTTP 403 with a JSON-RPC error body;
+a request without Origin passes. `--allowed-origins` on `thv run` and
+`thv proxy`, or the RunConfig `allowed_origins` field (which is how
+`thv-proxyrunner` receives it), sets the allowlist. A loopback bind with no `--allowed-origins` derives `http://localhost:PORT`,
+`http://127.0.0.1:PORT` and `http://[::1]:PORT`. An empty RunConfig `host`
+(for example in a file passed to `thv run --from-config`) means `127.0.0.1`,
+for both the proxy's listener and its Origin allowlist.
+A non-loopback bind without `--allowed-origins` skips the middleware and logs
+a WARN.
+
+The `thv serve` management API and the `thv llm` proxy use a stricter variant
+that also rejects cross-site requests without an Origin; see
+[Deployment Modes](arch/01-deployment-modes.md#browser-protections-on-a-tcp-listener).
+
 ### Client `Connection` header
 
 This applies to the transparent proxy (`pkg/transport/proxy/transparent`), which serves remote MCP servers and container servers that use the SSE or streamable HTTP transport. The stdio proxies build their own requests and are not affected.

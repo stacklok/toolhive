@@ -19,6 +19,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/llm"
 	"github.com/stacklok/toolhive/pkg/networking"
+	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 )
 
 // tokenFetchTimeout bounds the per-request token fetch. The bound is achievable
@@ -167,7 +168,18 @@ func (p *Proxy) Addr() string {
 // the request to the upstream gateway. The token fetch is bounded by baseCtx
 // (the proxy lifetime context passed to Start), not the inbound request's
 // context, so a client disconnect cannot abort an in-flight interactive login.
+//
+// Browser-originated requests are refused before a token is fetched: a
+// cross-site page can send CORS-simple requests (text/plain POST, no-cors GET)
+// with no preflight, and the proxy would attach the user's token to them; if
+// the gateway returns CORS headers, which the reverse proxy copies through,
+// the page can also read the response. The proxy serves local AI tools, which
+// are not browsers, so an empty allowlist rejects every Origin.
 func (p *Proxy) handler(baseCtx context.Context) http.Handler {
+	return origin.NewBrowserGuard(nil)(p.tokenHandler(baseCtx))
+}
+
+func (p *Proxy) tokenHandler(baseCtx context.Context) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Guard against DNS-rebinding attacks: reject requests whose Host header
 		// does not resolve to a loopback address. A loopback-only bind prevents

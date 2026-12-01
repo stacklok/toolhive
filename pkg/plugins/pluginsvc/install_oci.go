@@ -10,11 +10,11 @@ import (
 	"net/http"
 	"strings"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/skills"
 )
@@ -31,7 +31,7 @@ func (s *service) installFromOCI(
 	ctx context.Context,
 	opts plugins.InstallOptions,
 	scope plugins.Scope,
-	ref nameref.Reference,
+	ref oci.Reference,
 	alreadyLocked bool,
 	constraints *installConstraints,
 ) (*plugins.InstallResult, error) {
@@ -48,11 +48,11 @@ func (s *service) installFromOCI(
 		)
 	}
 
-	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref.NameRef()); err != nil {
 		return nil, err
 	}
 
-	ociRef := qualifiedOCIRef(ref)
+	ociRef := ref.String()
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
 	defer cancel()
@@ -84,10 +84,7 @@ func (s *service) installFromOCI(
 	// not publisher authenticity — pluginConfig.Name is the artifact's own
 	// self-declared field, so it does not bind the artifact to a trusted
 	// publisher. Signature/attestation verification is a separate concern.
-	repo := ref.Context().RepositoryStr()
-	if idx := strings.LastIndex(repo, "/"); idx >= 0 {
-		repo = repo[idx+1:]
-	}
+	repo := ref.RepoBasename()
 	if repo != pluginConfig.Name {
 		return nil, httperr.WithCode(
 			fmt.Errorf(
@@ -106,8 +103,8 @@ func (s *service) installFromOCI(
 	opts.Components = pluginConfig.Components
 	opts.Description = pluginConfig.Description
 	opts.Dependencies = requiresToDependencies(pluginConfig.Requires)
-	if t, hasTag := tagFromRef(ref); hasTag {
-		opts.Tag = t
+	if !ref.IsDigest() && ref.Tag != "" {
+		opts.Tag = ref.Tag
 	}
 	if opts.Version == "" && pluginConfig.Version != "" {
 		opts.Version = pluginConfig.Version
@@ -149,6 +146,101 @@ func (s *service) installFromOCI(
 	return s.installAndRegister(ctx, opts, result, scope, constraints)
 }
 
+// installFromLocalRef installs a locally built plugin referenced by a
+// registry-less OCI reference such as "my-plugin:v0.1.0",
+// "org/my-plugin:v0.1.0", or "org/my-plugin" (normalized to
+// "org/my-plugin:latest" with legacy fallback). Only tags carrying
+// LocalBuildAnnotation match; remote pulls are never attempted. Explicit local
+// aliases are allowed and installed under pluginConfig.Name.
+func (s *service) installFromLocalRef(
+	ctx context.Context,
+	opts plugins.InstallOptions,
+	scope plugins.Scope,
+	ref oci.Reference,
+	alreadyLocked bool,
+	constraints *installConstraints,
+) (*plugins.InstallResult, error) {
+	if s.ociStore == nil {
+		return nil, localBuildNotFoundError(ref.Raw)
+	}
+	if len(s.materializers) == 0 {
+		return nil, httperr.WithCode(
+			fmt.Errorf("no materializers configured for plugin installs"),
+			http.StatusInternalServerError,
+		)
+	}
+
+	matchedTag, d, found := s.resolveLocalBuildRef(ctx, ref)
+	if !found {
+		return nil, localBuildNotFoundError(ref.Raw)
+	}
+
+	layerData, pluginConfig, err := s.extractPluginOCIContent(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := plugins.ValidatePluginName(pluginConfig.Name); err != nil {
+		return nil, httperr.WithCode(
+			fmt.Errorf("local artifact contains invalid plugin name: %w", err),
+			http.StatusUnprocessableEntity,
+		)
+	}
+
+	opts.Name = pluginConfig.Name
+	hydrateOptsFromLocalBuild(&opts, layerData, d, pluginConfig, matchedTag)
+	if !ref.IsDigest() && ref.Tag != "" {
+		opts.Tag = ref.Tag
+	}
+
+	if err := validateExpectedCanonicalName(opts); err != nil {
+		return nil, err
+	}
+
+	if !alreadyLocked {
+		var unlock func()
+		ctx, unlock = s.lockPlugin(ctx, opts.Name, scope, opts.ProjectRoot)
+		defer unlock()
+	}
+
+	if shouldVerifyInstall(opts, scope) {
+		decision, verifyErr := verifyLocalInstall(opts, opts.Name)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+		applyDecisionToOpts(&opts, decision)
+	}
+
+	result, err := s.installWithExtraction(ctx, opts, scope)
+	if err != nil {
+		return nil, err
+	}
+	return s.installAndRegister(ctx, opts, result, scope, constraints)
+}
+
+// resolveLocalBuildRef resolves a registry-less local reference against the
+// local OCI store, checking the normalized form first (e.g.
+// "org/plugin:latest") and falling back to the raw tag for legacy tag-less
+// entries. Only entries carrying LocalBuildAnnotation match.
+func (s *service) resolveLocalBuildRef(ctx context.Context, ref oci.Reference) (string, digest.Digest, bool) {
+	candidates := []string{ref.String()}
+	if !ref.HasExplicitTag && !ref.IsDigest() && ref.Raw != ref.String() {
+		candidates = append(candidates, ref.Raw)
+	}
+	for _, candidate := range candidates {
+		d, err := s.ociStore.Resolve(ctx, candidate)
+		if err != nil {
+			continue
+		}
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, candidate)
+		if markerErr != nil || !local {
+			continue
+		}
+		return candidate, d, true
+	}
+	return "", "", false
+}
+
 // requiresToDependencies maps a plugin's declared `requires` OCI references
 // (strings) into Dependency records. Name/Digest are left empty; they are
 // resolved at dependency-install time (a later Phase-3 wave).
@@ -166,23 +258,10 @@ func requiresToDependencies(requires []string) []plugins.Dependency {
 	return deps
 }
 
-// tagFromRef returns the OCI tag portion of ref (if any). Digest references
-// and tag-less references report hasTag=false.
-func tagFromRef(ref nameref.Reference) (string, bool) {
-	if _, isDigest := ref.(nameref.Digest); isDigest {
-		return "", false
-	}
-	if t, ok := ref.(nameref.Tag); ok {
-		return t.TagStr(), true
-	}
-	return "", false
-}
-
-// resolveFromLocalStore attempts to resolve a plugin name against the local
-// OCI store. It first tries a direct tag lookup; when that misses, it falls
-// back to scanning local-build-marked tags for one whose declared plugin name
-// matches. Returns (true, nil) when resolved (opts hydrated), (false, nil)
-// when no match found. Mirror of skillsvc.resolveFromLocalStore.
+// resolveFromLocalStore attempts to resolve a plain plugin name against the
+// local OCI store. It first tries direct scoped/legacy tag lookups; when those
+// miss or do not satisfy opts.Version, it falls back to scanning
+// local-build-marked tags. Mirror of skillsvc.resolveFromLocalStore.
 func (s *service) resolveFromLocalStore(ctx context.Context, opts *plugins.InstallOptions) (bool, error) {
 	resolved, err := s.tryDirectLocalTag(ctx, opts)
 	if err != nil || resolved {
@@ -191,45 +270,67 @@ func (s *service) resolveFromLocalStore(ctx context.Context, opts *plugins.Insta
 	return s.tryLocalBuildScan(ctx, opts)
 }
 
-// tryDirectLocalTag attempts to resolve opts.Name as a literal tag in the
-// local OCI store and verifies the artifact's declared plugin name matches.
+// tryDirectLocalTag checks direct scoped and legacy local-build tags for a
+// plain plugin name ("<name>:latest", "<name>:<version>", exact full-tag
+// version strings, and legacy bare "<name>"). Only tags carrying
+// LocalBuildAnnotation are considered.
 func (s *service) tryDirectLocalTag(
 	ctx context.Context,
 	opts *plugins.InstallOptions,
 ) (bool, error) {
-	d, err := s.ociStore.Resolve(ctx, opts.Name)
-	if err != nil {
-		return false, nil
-	}
+	candidates := directLocalTagCandidates(opts.Name, opts.Version)
+	for _, candidate := range candidates {
+		d, err := s.ociStore.Resolve(ctx, candidate)
+		if err != nil {
+			continue
+		}
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, candidate)
+		if markerErr != nil || !local {
+			continue
+		}
 
-	layerData, pluginConfig, err := s.extractPluginOCIContent(ctx, d)
-	if err != nil {
-		return false, err
-	}
+		layerData, pluginConfig, err := s.extractPluginOCIContent(ctx, d)
+		if err != nil {
+			return false, err
+		}
 
-	if err := plugins.ValidatePluginName(pluginConfig.Name); err != nil {
-		return false, httperr.WithCode(
-			fmt.Errorf("local artifact contains invalid plugin name: %w", err),
-			http.StatusUnprocessableEntity,
-		)
-	}
+		if err := plugins.ValidatePluginName(pluginConfig.Name); err != nil {
+			return false, httperr.WithCode(
+				fmt.Errorf("local artifact contains invalid plugin name: %w", err),
+				http.StatusUnprocessableEntity,
+			)
+		}
 
-	if pluginConfig.Name != opts.Name {
-		return false, httperr.WithCode(
-			fmt.Errorf(
-				"plugin name %q in local artifact does not match install name %q",
-				pluginConfig.Name, opts.Name,
-			),
-			http.StatusUnprocessableEntity,
-		)
-	}
+		if pluginConfig.Name != opts.Name {
+			return false, httperr.WithCode(
+				fmt.Errorf(
+					"plugin name %q in local artifact does not match install name %q",
+					pluginConfig.Name, opts.Name,
+				),
+				http.StatusUnprocessableEntity,
+			)
+		}
 
-	if opts.Version != "" && pluginConfig.Version != opts.Version {
-		return false, nil
-	}
+		if !matchesLocalBuildVersion(candidate, pluginConfig, opts.Version) {
+			continue
+		}
 
-	hydrateOptsFromLocalBuild(opts, layerData, d, pluginConfig, opts.Name)
-	return true, nil
+		hydrateOptsFromLocalBuild(opts, layerData, d, pluginConfig, candidate)
+		return true, nil
+	}
+	return false, nil
+}
+
+// directLocalTagCandidates returns the ordered list of local OCI store tags to
+// probe directly for a plain-name install before falling back to a full scan.
+func directLocalTagCandidates(name, version string) []string {
+	if version == "" {
+		return []string{name + ":" + oci.DefaultTag, name}
+	}
+	if strings.ContainsAny(version, "/:@") {
+		return []string{version, name + ":" + oci.DefaultTag, name}
+	}
+	return []string{name + ":" + version, name}
 }
 
 // tryLocalBuildScan walks local-build-marked tags for a plugin artifact whose
@@ -277,7 +378,7 @@ func (s *service) findLocalBuildsByName(
 
 	var matches []localBuildMatch
 	for _, tag := range tags {
-		local, markerErr := isLocalBuild(ctx, s.ociStore, tag)
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, tag)
 		if markerErr != nil {
 			slog.Debug("failed to read local-build marker", "tag", tag, "error", markerErr)
 			continue
@@ -309,7 +410,7 @@ func (s *service) findLocalBuildsByName(
 		if cfg == nil || cfg.Name != name {
 			continue
 		}
-		if version != "" && cfg.Version != version && tag != version {
+		if !matchesLocalBuildVersion(tag, cfg, version) {
 			continue
 		}
 
@@ -323,11 +424,35 @@ func (s *service) findLocalBuildsByName(
 	return matches, nil
 }
 
-// pickLocalBuildMatch selects a single match among scan results. Mirror of
+// matchesLocalBuildVersion mirrors skillsvc.matchesLocalBuildVersion.
+func matchesLocalBuildVersion(tag string, cfg *ociplugins.PluginConfig, version string) bool {
+	if version == "" {
+		return true
+	}
+	if cfg != nil && cfg.Version == version {
+		return true
+	}
+	if tag == version {
+		return true
+	}
+	if parsed, err := oci.ParseRef(tag); err == nil && !parsed.IsDigest() && parsed.Tag == version {
+		return true
+	}
+	return false
+}
+
+// pickLocalBuildMatch selects a single match among scan results, preferring
+// "<name>:latest" first, then legacy bare "<name>". Mirror of
 // skillsvc.pickLocalBuildMatch.
 func pickLocalBuildMatch(matches []localBuildMatch, name string) *localBuildMatch {
 	if len(matches) == 1 {
 		return &matches[0]
+	}
+	defaultTag := name + ":" + oci.DefaultTag
+	for i := range matches {
+		if matches[i].Tag == defaultTag {
+			return &matches[i]
+		}
 	}
 	for i := range matches {
 		if matches[i].Tag == name {

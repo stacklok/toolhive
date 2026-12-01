@@ -3307,6 +3307,10 @@ type BuildPluginBadRequestApplicationJSON string
 
 func (*BuildPluginBadRequestApplicationJSON) buildPluginRes() {}
 
+type BuildPluginConflictApplicationJSON string
+
+func (*BuildPluginConflictApplicationJSON) buildPluginRes() {}
+
 type BuildPluginInternalServerErrorApplicationJSON string
 
 func (*BuildPluginInternalServerErrorApplicationJSON) buildPluginRes() {}
@@ -3314,10 +3318,18 @@ func (*BuildPluginInternalServerErrorApplicationJSON) buildPluginRes() {}
 // Request to build a plugin from a local directory.
 // Ref: #/components/schemas/BuildPluginRequest
 type BuildPluginRequest struct {
+	// Force overwrites an existing local tag even if it points to a different plugin or non-local
+	// artifact.
+	Force OptBool `json:"force"`
 	// Path to the plugin definition directory.
 	Path string `json:"path"`
-	// OCI tag for the built artifact.
+	// Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>).
 	Tag OptString `json:"tag"`
+}
+
+// GetForce returns the value of Force.
+func (s *BuildPluginRequest) GetForce() OptBool {
+	return s.Force
 }
 
 // GetPath returns the value of Path.
@@ -3328,6 +3340,11 @@ func (s *BuildPluginRequest) GetPath() string {
 // GetTag returns the value of Tag.
 func (s *BuildPluginRequest) GetTag() OptString {
 	return s.Tag
+}
+
+// SetForce sets the value of Force.
+func (s *BuildPluginRequest) SetForce(val OptBool) {
+	s.Force = val
 }
 
 // SetPath sets the value of Path.
@@ -4790,6 +4807,10 @@ func (*DeleteGroupNotFoundApplicationJSON) deleteGroupRes() {}
 type DeletePluginBadRequestApplicationJSON string
 
 func (*DeletePluginBadRequestApplicationJSON) deletePluginRes() {}
+
+type DeletePluginBuildBadRequestApplicationJSON string
+
+func (*DeletePluginBuildBadRequestApplicationJSON) deletePluginBuildRes() {}
 
 type DeletePluginBuildInternalServerErrorApplicationJSON string
 

@@ -138,6 +138,39 @@ func TestClientBehavior(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("DeletePluginBuild encodes tags containing slashes and colons", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			tag             string
+			wantEscapedPath string
+		}{
+			{
+				tag:             "myorg/my-plugin:v0.1.0",
+				wantEscapedPath: "/api/v1beta/plugins/builds/myorg%2Fmy-plugin:v0.1.0",
+			},
+			{
+				tag:             "ghcr.io/org/my-plugin:v1.0.0",
+				wantEscapedPath: "/api/v1beta/plugins/builds/ghcr.io%2Forg%2Fmy-plugin:v1.0.0",
+			},
+		} {
+			t.Run(tc.tag, func(t *testing.T) {
+				t.Parallel()
+				httpClient := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					require.Equal(t, http.MethodDelete, r.Method)
+					require.Equal(t, tc.wantEscapedPath, r.URL.EscapedPath())
+					return response(http.StatusNotFound, "application/json", `"missing"`), nil
+				})}
+
+				api, err := NewClient("https://example.invalid", WithClient(httpClient))
+				require.NoError(t, err)
+				res, err := api.DeletePluginBuild(context.Background(), DeletePluginBuildParams{Tag: tc.tag})
+				require.NoError(t, err)
+				_, ok := res.(*DeletePluginBuildNotFoundApplicationJSON)
+				require.True(t, ok)
+			})
+		}
+	})
 }
 
 func TestNewClientPolicy(t *testing.T) {

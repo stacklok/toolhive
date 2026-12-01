@@ -4,7 +4,9 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -58,6 +60,85 @@ func (h *Handler) ConnectHandler(w http.ResponseWriter, req *http.Request) {
 		CreatedAt:            time.Now(),
 	}
 	leg, _, err := h.startUpstreamLeg(req.Context(), identity.Provider, pending)
+	if err != nil {
+		// startUpstreamLeg has already logged the cause.
+		h.endConnectFailure(w, req)
+		return
+	}
+	setConnectHeaders(w)
+	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
+	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+}
+
+// connectCallback handles /oauth/callback for a connect record the caller has
+// already consumed. It never reaches client-facing code: every ending is
+// endConnect, or endConnectFailure for a failure on the server's side. Its own
+// log lines carry a fixed reason, and upstream error detail, tokens and user
+// IDs stay at DEBUG. An upstream error callback is still logged at WARN by the
+// shared upstream-error handler, as for any flow.
+func (h *Handler) connectCallback(
+	ctx context.Context, w http.ResponseWriter, req *http.Request, pending *storage.PendingAuthorization, code string,
+) {
+	fail := func(reason string, attrs ...any) {
+		// The reason is fixed; an upstream error, when passed, stays at DEBUG.
+		args := append([]any{"reason", reason}, attrs...)
+		slog.Debug("connect: callback ended not connected", args...)
+		h.endConnect(w, req, false)
+	}
+	upstreamProvider, ok := h.upstreamByName(pending.UpstreamProviderName)
+	if !ok {
+		fail("provider_unavailable")
+		return
+	}
+	if pending.SingleLeg {
+		// TODO: exchange the code and store the provider's tokens.
+		fail("provider_leg_unimplemented")
+		return
+	}
+	if pending.UpstreamProviderName != h.upstreams[0].Name {
+		fail("not_identity_provider")
+		return
+	}
+
+	// The record may outlive a restart or a config change, so check it against
+	// the current config.
+	if !h.Connectable(pending.Connect.Provider) {
+		fail("provider_unavailable")
+		return
+	}
+	target, _ := h.upstreamByName(pending.Connect.Provider)
+
+	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
+	if err != nil {
+		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		fail("exchange_failed", "error", err)
+		return
+	}
+	if result.Synthetic {
+		fail("synthetic_subject")
+		return
+	}
+	user, err := h.userResolver.LookupUser(ctx, pending.UpstreamProviderName, result.Subject)
+	if err != nil {
+		if errors.Is(err, ErrNoLinkedUser) {
+			fail("no_linked_user")
+		} else {
+			slog.Error("connect: failed to look up linked user", "error", err)
+			h.endConnectFailure(w, req)
+		}
+		return
+	}
+	h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
+
+	next := &storage.PendingAuthorization{
+		UpstreamProviderName: pending.Connect.Provider,
+		SessionID:            pending.SessionID,
+		SingleLeg:            true,
+		ResolvedUserID:       user.ID,
+		Connect:              &storage.ConnectTarget{Provider: pending.Connect.Provider},
+		CreatedAt:            pending.CreatedAt,
+	}
+	leg, _, err := h.startUpstreamLeg(ctx, target, next)
 	if err != nil {
 		// startUpstreamLeg has already logged the cause.
 		h.endConnectFailure(w, req)

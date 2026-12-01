@@ -791,6 +791,17 @@ func bindPending(t *testing.T, storState *testStorageState, state string, pendin
 	return &http.Cookie{Name: browserBindingCookieName(state, testBindingSecure()), Value: binding.value}
 }
 
+// bindConnectPending is bindPending for a connect record, which has no client
+// and so no consent stage.
+func bindConnectPending(
+	t *testing.T, storState *testStorageState, state string, pending *storage.PendingAuthorization,
+) *http.Cookie {
+	t.Helper()
+	cookie := bindPending(t, storState, state, pending)
+	pending.ConsentStage = ""
+	return cookie
+}
+
 // newCallbackRequest builds GET /oauth/callback?<query> carrying cookies.
 func newCallbackRequest(query string, cookies ...*http.Cookie) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?"+query, nil)

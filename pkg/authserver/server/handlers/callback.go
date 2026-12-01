@@ -74,10 +74,14 @@ const (
 // browser never visited /oauth/authorize, is unaffected.
 //
 // The bool return is false whenever a response has already been written
-// (either the device-login completion, a storage error, a browser-binding
-// failure, a not-found/corrupted error, or a failed lookup of the pending
-// authorization's client) and the caller must return immediately without doing
-// anything further.
+// (either the connect callback, the device-login completion, a storage error,
+// a browser-binding failure, a not-found/corrupted error, or a failed lookup of
+// the pending authorization's client) and the caller must return immediately
+// without doing anything further.
+//
+// A connect record (pending.Connect != nil) has no client and no consent stage.
+// It is checked for binding and deadline, consumed, and handed to
+// connectCallback here, before any client-facing code runs.
 func (h *Handler) loadPendingOrCompleteDeviceLogin(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState, code string,
 ) (*storage.PendingAuthorization, fosite.AuthorizeRequester, bool) {
@@ -99,6 +103,16 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
 			return nil, nil, false
 		}
+	}
+
+	if pending.Connect != nil {
+		// A connect record has no client and no consent stage: keep the binding,
+		// deadline and single-use checks, then hand it to connectCallback, which
+		// writes the response. Nothing client-facing runs for it.
+		if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+			h.connectCallback(ctx, w, req, pending, code)
+		}
+		return nil, nil, false
 	}
 
 	if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
@@ -128,9 +142,23 @@ func (h *Handler) validateAndConsumePending(
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
 		return false
 	}
+	return h.consumeBoundPending(ctx, w, req, state, pending)
+}
+
+// consumeBoundPending checks browser binding and the absolute deadline, then
+// consumes the pending record exactly once. It does not look at the consent
+// stage; validateAndConsumePending checks that first.
+func (h *Handler) consumeBoundPending(
+	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization,
+) bool {
 	if bindErr := h.verifyBrowserBinding(req, state, pending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr,
-			"flow", "authorization_code",
+			"flow", func() string {
+				if pending.Connect != nil {
+					return "connect"
+				}
+				return "authorization_code"
+			}(),
 			"client_id", pending.ClientID,
 			"upstream_provider", pending.UpstreamProviderName,
 		)
@@ -175,6 +203,8 @@ func writeUnboundCallbackRejection(w http.ResponseWriter, bindErr error, attrs .
 // It exchanges the upstream authorization code and issues our own authorization
 // code. The request must carry the browser-binding cookie set when the flow
 // started; see loadPendingOrCompleteDeviceLogin and browser_binding.go.
+// A connect record is handed to connectCallback there and never reaches the
+// code below.
 func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 
@@ -960,6 +990,14 @@ func (h *Handler) handleUpstreamError(
 	if internalState != "" {
 		pending, err := h.storage.LoadPendingAuthorization(ctx, internalState)
 		switch {
+		case err == nil && pending.Connect != nil:
+			// A connect ends on its own page, whatever the upstream said. Stored
+			// tokens stay untouched, as for any other record.
+			if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+				slog.Debug("connect: upstream returned an error")
+				h.endConnect(w, req, false)
+			}
+			return
 		case err == nil:
 			// Delete only the single-use pending authorization. Deliberately do NOT touch
 			// upstream tokens: the upstream IdP errored before this attempt exchanged a

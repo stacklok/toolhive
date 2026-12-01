@@ -405,6 +405,14 @@ type RememberedConsentStorage interface {
 	GetClientApproval(ctx context.Context, userID, clientID string) (*ClientApproval, error)
 }
 
+// ConnectTarget names the upstream provider a connect authorization connects.
+// It is a struct, not a bare string, so the record can carry more about the
+// target without a shape change.
+type ConnectTarget struct {
+	// Provider is the configured name of the upstream to connect.
+	Provider string
+}
+
 // PendingAuthorization tracks a client's authorization request while they
 // authenticate with the upstream IDP.
 type PendingAuthorization struct {
@@ -517,6 +525,13 @@ type PendingAuthorization struct {
 	// access_denied, creating nothing, when it is not. Callers that connect a
 	// downstream provider for a signed-in user should set ResolvedUserID.
 	SingleLeg bool
+
+	// Connect marks an authorization started by the connect entry point
+	// (GET /oauth/connect) instead of by an OAuth client. It is set on both legs
+	// of a connect started by that entry point. A connect record has no
+	// ClientID, RedirectURI or consent stage. Nil for every other authorization,
+	// including records written before the field existed.
+	Connect *ConnectTarget
 
 	// ChainUpstreams is the ordered, effective set of upstream provider names this
 	// authorization must walk, always led by the required first upstream. It is
@@ -1724,4 +1739,14 @@ type Storage interface {
 	// Close releases any resources held by the storage implementation.
 	// This should be called when the storage is no longer needed.
 	Close() error
+}
+
+// cloneConnectTarget returns a copy of c, so a stored record never shares the
+// pointer with a caller's.
+func cloneConnectTarget(c *ConnectTarget) *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
 }

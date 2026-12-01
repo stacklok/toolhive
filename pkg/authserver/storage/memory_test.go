@@ -2135,6 +2135,29 @@ func TestMemoryStorage_PendingAuthorization(t *testing.T) {
 		})
 	})
 
+	t.Run("connect target round trip", func(t *testing.T) {
+		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
+			pending := makePending("connect-state")
+			pending.Connect = &ConnectTarget{Provider: "github"}
+			require.NoError(t, s.StorePendingAuthorization(ctx, "connect-state", pending))
+			pending.Connect.Provider = "mutated-by-caller"
+
+			retrieved, err := s.LoadPendingAuthorization(ctx, "connect-state")
+			require.NoError(t, err)
+			require.NotNil(t, retrieved.Connect)
+			assert.Equal(t, "github", retrieved.Connect.Provider)
+			retrieved.Connect.Provider = "mutated-after-load"
+			again, err := s.LoadPendingAuthorization(ctx, "connect-state")
+			require.NoError(t, err)
+			assert.Equal(t, "github", again.Connect.Provider)
+
+			require.NoError(t, s.StorePendingAuthorization(ctx, "plain-state", makePending("plain-state")))
+			plain, err := s.LoadPendingAuthorization(ctx, "plain-state")
+			require.NoError(t, err)
+			assert.Nil(t, plain.Connect)
+		})
+	})
+
 	t.Run("re-store retains original deadline", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			pending := makePending("near-deadline")

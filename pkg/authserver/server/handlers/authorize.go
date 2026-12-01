@@ -304,6 +304,29 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider not configured"))
 		return
 	}
+	leg, hint, err := h.startUpstreamLeg(ctx, provider, pending)
+	if err != nil {
+		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint(hint))
+		return
+	}
+	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
+	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+}
+
+// upstreamLegStart is a stored pending authorization and the browser redirect
+// that continues it.
+type upstreamLegStart struct {
+	state        string
+	bindingValue string
+	redirectURL  string
+}
+
+// startUpstreamLeg stores a copy of pending under fresh per-leg secrets and
+// builds the upstream authorization URL. On failure it returns the hint the
+// caller shows, and nothing is left stored.
+func (h *Handler) startUpstreamLeg(
+	ctx context.Context, provider upstream.OAuth2Provider, pending *storage.PendingAuthorization,
+) (*upstreamLegStart, string, error) {
 	secrets := newUpstreamAuthSecrets()
 	binding := newBrowserBinding()
 	next := *pending
@@ -313,8 +336,7 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 	next.BrowserBindingHash = binding.hash
 	if err := h.storage.StorePendingAuthorization(ctx, secrets.State, &next); err != nil {
 		slog.Error("failed to store pending authorization", "error", err)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to store authorization request"))
-		return
+		return nil, "failed to store authorization request", err
 	}
 	var authOpts []upstream.AuthorizationOption
 	if secrets.Nonce != "" {
@@ -324,11 +346,9 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 	if err != nil {
 		slog.Error("failed to build upstream authorization URL", "error", err)
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
-		return
+		return nil, "failed to build authorization URL", err
 	}
-	h.setBrowserBindingCookie(w, secrets.State, binding.value)
-	http.Redirect(w, req, upstreamURL, http.StatusSeeOther)
+	return &upstreamLegStart{state: secrets.State, bindingValue: binding.value, redirectURL: upstreamURL}, "", nil
 }
 
 // writeAuthorizeRequestError answers a failed NewAuthorizeRequest: 429 when the

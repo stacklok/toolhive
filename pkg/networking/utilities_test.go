@@ -707,6 +707,26 @@ func TestValidateEndpointURL(t *testing.T) {
 			endpoint:    "ftp://example.com",
 			expectError: true,
 		},
+		{
+			name:        "javascript URL",
+			endpoint:    "javascript:alert(1)",
+			expectError: true,
+		},
+		{
+			name:        "data URL",
+			endpoint:    "data:text/html,<script>alert(1)</script>",
+			expectError: true,
+		},
+		{
+			name:        "file URL",
+			endpoint:    "file:///etc/passwd",
+			expectError: true,
+		},
+		{
+			name:        "non-HTTP scheme on localhost",
+			endpoint:    "ftp://localhost:21",
+			expectError: true,
+		},
 
 		// Skip validation cases (should not error)
 		{

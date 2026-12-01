@@ -1531,3 +1531,36 @@ func TestAuthStyleInParams_StrictPublicClientServer(t *testing.T) {
 		"strict server should receive exactly one request when AuthStyleInParams is used; "+
 			"multiple requests indicate AuthStyleAutoDetect is trying Basic Auth first")
 }
+
+func TestValidateBrowserURL(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		rawURL      string
+		expectError bool
+	}{
+		{name: "https URL", rawURL: "https://idp.example.com/auth", expectError: false},
+		{name: "http localhost", rawURL: "http://localhost:8080/auth", expectError: false},
+		{name: "http IPv4 loopback", rawURL: "http://127.0.0.1:8080/auth", expectError: false},
+		{name: "http IPv6 loopback", rawURL: "http://[::1]:8080/auth", expectError: false},
+		{name: "http remote host", rawURL: "http://idp.example.com/auth", expectError: true},
+		{name: "javascript URL", rawURL: "javascript:alert(1)", expectError: true},
+		{name: "data URL", rawURL: "data:text/html,<script>alert(1)</script>", expectError: true},
+		{name: "file URL", rawURL: "file:///etc/passwd", expectError: true},
+		{name: "malformed URL", rawURL: "://missing-scheme", expectError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := validateBrowserURL(tt.rawURL)
+			if tt.expectError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

@@ -301,12 +301,17 @@ func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
 
-	// Ensure HTTPS for security (except localhost for development)
-	if u.Scheme != HttpsScheme && !IsLocalhost(u.Host) {
-		return fmt.Errorf("endpoint must use HTTPS: %s", endpoint)
+	// Ensure HTTPS for security, except plain HTTP on localhost for development.
+	// Any other scheme (javascript, data, file, ...) must never reach a browser
+	// or an HTTP client.
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == HttpsScheme {
+		return nil
 	}
-
-	return nil
+	if scheme == HttpScheme && IsLocalhost(u.Host) {
+		return nil
+	}
+	return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %s", endpoint)
 }
 
 // ValidateHTTPSURL checks that rawURL is a valid URL using the https scheme.

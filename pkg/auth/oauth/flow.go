@@ -297,6 +297,9 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 
 	// Build authorization URL
 	authURL := f.buildAuthURL()
+	if err := validateBrowserURL(authURL); err != nil {
+		return nil, err
+	}
 
 	// Open browser or display URL
 	if !skipBrowser {
@@ -327,6 +330,23 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 	case sig := <-sigChan:
 		return nil, fmt.Errorf("OAuth flow interrupted by signal: %v", sig)
 	}
+}
+
+// validateBrowserURL rejects URLs that the OS browser must not open, even if a
+// caller skipped the earlier endpoint validation.
+func validateBrowserURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid authorization URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == networking.HttpsScheme {
+		return nil
+	}
+	if scheme == networking.HttpScheme && networking.IsLocalhost(u.Host) {
+		return nil
+	}
+	return fmt.Errorf("refusing to open non-HTTP authorization URL: %s", rawURL)
 }
 
 // buildAuthURL builds the authorization URL with appropriate parameters

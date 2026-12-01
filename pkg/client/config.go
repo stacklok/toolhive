@@ -75,7 +75,8 @@ const (
 	OpenCode ClientApp = "opencode"
 	// Kiro represents the Kiro AI IDE.
 	Kiro ClientApp = "kiro"
-	// Antigravity represents the Google Antigravity IDE.
+	// Antigravity represents Google Antigravity: the App, the IDE, and the
+	// Antigravity CLI (agy), which share one MCP config and skills layout.
 	Antigravity ClientApp = "antigravity"
 	// Zed represents the Zed editor.
 	Zed ClientApp = "zed"
@@ -810,20 +811,28 @@ var supportedClientIntegrations = []clientAppConfig{
 		SkillsProjectPath: []string{".kiro", skillsDirName},
 	},
 	{
-		ClientType:                    Antigravity,
-		Description:                   "Google Antigravity IDE",
+		ClientType:  Antigravity,
+		Description: "Google Antigravity (App, IDE, CLI)",
+		// The Antigravity App, IDE, and CLI (agy) all read global MCP servers
+		// from ~/.gemini/config/mcp_config.json. The older
+		// ~/.gemini/antigravity/mcp_config.json location is no longer read.
 		SettingsFile:                  "mcp_config.json",
 		MCPServersPathPrefix:          "/mcpServers",
-		RelPath:                       []string{".gemini", "antigravity"},
+		RelPath:                       []string{".gemini", "config"},
 		Extension:                     JSON,
 		IsTransportTypeFieldSupported: false,
+		// Antigravity only supports Streamable HTTP for remote servers; an SSE
+		// URL written here loads no tools. Skipping unsupported transports is
+		// tracked in https://github.com/stacklok/toolhive/issues/7408.
 		MCPServersUrlLabelMap: map[types.TransportType]string{
 			types.TransportTypeStdio:          "serverUrl",
 			types.TransportTypeSSE:            "serverUrl",
 			types.TransportTypeStreamableHTTP: "serverUrl",
 		},
-		SupportsSkills:    true,
-		SkillsGlobalPath:  []string{".agents", skillsDirName},
+		SupportsSkills: true,
+		// Global skills live beside mcp_config.json and are read by the App,
+		// IDE, and CLI; workspace skills use <project>/.agents/skills.
+		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
 	},
 	{

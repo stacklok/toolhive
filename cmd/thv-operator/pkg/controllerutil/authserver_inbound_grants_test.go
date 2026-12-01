@@ -71,6 +71,28 @@ func TestBuildAuthServerRunConfigConvertsCanonicalInboundGrants(t *testing.T) {
 	assert.Equal(t, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeIDJAG},
 		config.InboundGrants.JWTBearer.IssuerPolicies[0].AcceptedAssertionTypes,
 		"canonical inboundGrants.jwtBearer.issuerPolicies[*].acceptedAssertionTypes must thread through to the RunConfig")
+
+	t.Run("claim binding", func(t *testing.T) {
+		t.Parallel()
+		claimConfig := authConfig.DeepCopy()
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].SubjectBindings = []mcpv1beta1.JWTBearerSubjectBinding{{
+			Claim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://resource.example.com"},
+		}}
+		claimConfig.InboundGrants.JWTBearer.IssuerPolicies[0].AcceptedAssertionTypes = []mcpv1beta1.JWTBearerAssertionType{
+			mcpv1beta1.JWTBearerAssertionTypeWAG}
+
+		got, err := BuildAuthServerRunConfig(
+			"default", "server", claimConfig, []string{"https://resource.example.com"}, []string{"openid"},
+			"https://resource.example.com")
+		require.NoError(t, err)
+		policy := got.InboundGrants.JWTBearer.IssuerPolicies[0]
+		require.NotNil(t, policy.SubjectBindings[0].Claim)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			*policy.SubjectBindings[0].Claim)
+		assert.Equal(t, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG},
+			policy.AcceptedAssertionTypes)
+	})
 }
 
 func TestGenerateAuthServerEnvVarsUsesCanonicalDelegateClients(t *testing.T) {

@@ -3239,6 +3239,23 @@ func buildTrustedIssuerConfigs(issuers []TrustedIssuerConfig) []tokenexchange.Tr
 	return configs
 }
 
+// BuildJWTBearerSubjectBindings converts CRD subject bindings to the runtime
+// type without sharing caller-owned slices or pointers. It is the only CRD
+// binding converter: the legacy and canonical paths both call it.
+func BuildJWTBearerSubjectBindings(bindings []JWTBearerSubjectBinding) []tokenexchange.JWTBearerSubjectBinding {
+	converted := make([]tokenexchange.JWTBearerSubjectBinding, len(bindings))
+	for i, binding := range bindings {
+		converted[i] = tokenexchange.JWTBearerSubjectBinding{
+			Subject:          binding.Subject,
+			AllowedResources: slices.Clone(binding.AllowedResources),
+		}
+		if binding.Claim != nil {
+			converted[i].Claim = &tokenexchange.JWTBearerClaimMatch{Name: binding.Claim.Name, Value: binding.Claim.Value}
+		}
+	}
+	return converted
+}
+
 // BuildJWTBearerGrantPolicy converts the CRD's JWT-bearer grant config to the
 // runtime policy type without sharing caller-owned slices. It is the single
 // converter used by reconcile-time validation and RunConfig generation.
@@ -3246,15 +3263,8 @@ func BuildJWTBearerGrantPolicy(grant *JWTBearerGrantConfig) *tokenexchange.JWTBe
 	if grant == nil {
 		return nil
 	}
-	bindings := make([]tokenexchange.JWTBearerSubjectBinding, len(grant.SubjectBindings))
-	for i, binding := range grant.SubjectBindings {
-		bindings[i] = tokenexchange.JWTBearerSubjectBinding{
-			Subject:          binding.Subject,
-			AllowedResources: slices.Clone(binding.AllowedResources),
-		}
-	}
 	policy := &tokenexchange.JWTBearerGrantPolicy{
-		SubjectBindings:   bindings,
+		SubjectBindings:   BuildJWTBearerSubjectBindings(grant.SubjectBindings),
 		AcceptedAudiences: slices.Clone(grant.AcceptedAudiences),
 	}
 	if grant.MaxAssertionAge != nil {

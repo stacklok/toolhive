@@ -1130,7 +1130,7 @@ func buildInboundGrantsRunConfig(
 			policies[i] = authserver.JWTBearerIssuerPolicyRunConfig{
 				IssuerRef:              policy.IssuerRef,
 				MaxAssertionAge:        policy.MaxAssertionAge.Duration.String(),
-				SubjectBindings:        buildJWTBearerSubjectBindings(policy.SubjectBindings),
+				SubjectBindings:        mcpv1beta1.BuildJWTBearerSubjectBindings(policy.SubjectBindings),
 				AcceptedAudiences:      append([]string(nil), policy.AcceptedAudiences...),
 				AcceptedAssertionTypes: buildJWTBearerAssertionTypes(policy.AcceptedAssertionTypes),
 			}
@@ -1149,18 +1149,6 @@ func buildJWTBearerAssertionTypes(
 	converted := make([]tokenexchange.JWTBearerAssertionType, len(types))
 	for i, assertionType := range types {
 		converted[i] = tokenexchange.JWTBearerAssertionType(assertionType)
-	}
-	return converted
-}
-
-func buildJWTBearerSubjectBindings(
-	bindings []mcpv1beta1.JWTBearerSubjectBinding,
-) []tokenexchange.JWTBearerSubjectBinding {
-	converted := make([]tokenexchange.JWTBearerSubjectBinding, len(bindings))
-	for i, binding := range bindings {
-		converted[i] = tokenexchange.JWTBearerSubjectBinding{
-			Subject: binding.Subject, AllowedResources: append([]string(nil), binding.AllowedResources...),
-		}
 	}
 	return converted
 }

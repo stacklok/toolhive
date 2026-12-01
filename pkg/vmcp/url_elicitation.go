@@ -37,7 +37,10 @@ type URLElicitation struct {
 // NewURLElicitation validates and returns a URL-mode elicitation.
 //
 // elicitationID identifies the elicitation within one answer; the Modern
-// renderer uses it as the inputRequests key. message is the human-readable
+// renderer uses it as the inputRequests key. Prefer an ID that stays the same
+// for the same pending page across retries (for example, derived from the user
+// and what the page connects) rather than a per-call value; vMCP's handling of
+// a Modern decline does not depend on it. message is the human-readable
 // reason shown to the user. Both must contain a non-whitespace character.
 // rawURL must be an absolute https URL with a host and no userinfo; http is
 // accepted only for a loopback host (localhost, 127.0.0.0/8, or ::1), for
@@ -108,19 +111,27 @@ func (e URLElicitation) LogValue() slog.Value {
 // into this type.
 //
 // vMCP renders it per negotiated protocol at the tools/call render seam:
-//   - A Modern (2026-07-28) client that declared elicitation.url receives an
+//   - A Modern (2026-07-28) retry that declined or cancelled an elicitation
+//     receives an isError tool result carrying Message(), without the URL,
+//     instead of being asked again, whatever capabilities the retry declares.
+//     vMCP keeps no state between rounds and does not compare the declined
+//     key with this answer's elicitation IDs, so this holds even when the
+//     decorator mints a fresh elicitation ID per call. Keeping the ID stable
+//     for the same pending page is still good practice.
+//   - Otherwise, a Modern client that declared elicitation.url receives an
 //     InputRequiredResult carrying one elicitation/create request with
-//     mode "url" per elicitation. On a retry that declined or cancelled one
-//     of those elicitations, it receives an isError tool result carrying
-//     Message(), without the URL, instead of being asked again.
-//   - Any other Modern client receives -32021 naming elicitation.url as the
-//     required capability, with Message() and without the URL.
+//     mode "url" per elicitation.
+//   - Any other Modern client, including one whose request carries no client
+//     capabilities, receives -32021 naming elicitation.url as the required
+//     capability, with Message() and without the URL, unless the embedder set
+//     WithFallback: then it receives an isError tool result carrying that
+//     text.
 //   - A Legacy (2025-11-25) session whose client declared elicitation.url
 //     receives -32042 listing the elicitations, when this instance saw the
 //     session's initialize. Any other Legacy session, including a rehydrated
 //     one, receives an isError tool result whose text is LegacyFallback():
 //     Message(), without the URL, unless the embedder set its own text with
-//     WithLegacyFallback.
+//     WithLegacyFallback or WithFallback.
 //
 // On resources/read and prompts/get the answer renders as a generic error.
 //
@@ -130,12 +141,19 @@ func (e URLElicitation) LogValue() slog.Value {
 // Error() never includes a URL, so code paths that stringify the error
 // (composite workflows, code-mode scripts, logs) cannot leak it. Format keeps
 // the URL out of fmt output too, on the pointer and on a dereferenced value,
-// within the limits the URLElicitation comment states.
+// within the limits the URLElicitation comment states. One more limit: an
+// answer value held in an unexported field of another type is printed by
+// reflection, which bypasses Format and prints the elicitation URLs and both
+// fallback texts.
 type URLElicitationRequiredError struct {
 	elicitations []URLElicitation
 	// legacyFallback is the embedder's text for the Legacy isError fallback,
 	// set by WithLegacyFallback. Empty means Message().
 	legacyFallback string
+	// missingCapabilityFallback is the embedder's text for the Modern isError
+	// answer to a client that did not declare elicitation.url, set by
+	// WithFallback. Empty means the -32021 error.
+	missingCapabilityFallback string
 }
 
 // NewURLElicitationRequiredError builds the URL elicitation answer from one or
@@ -170,8 +188,9 @@ func (e *URLElicitationRequiredError) Elicitations() []URLElicitation {
 // Message returns the elicitation messages joined by "; ", in order. It is
 // the text every fallback shows by default (the Legacy isError text, the
 // Modern -32021 message and decline result) and the text Error embeds. It
-// never includes a URL. WithLegacyFallback can replace the Legacy isError
-// text; Message itself never changes.
+// never includes a URL. WithLegacyFallback replaces the Legacy isError text;
+// WithFallback replaces it and the Modern -32021. Message itself never
+// changes.
 func (e *URLElicitationRequiredError) Message() string {
 	messages := make([]string, 0, len(e.elicitations))
 	for _, el := range e.elicitations {
@@ -193,12 +212,13 @@ func (e *URLElicitationRequiredError) Message() string {
 // accepts that a model reading the result sees the URL and can act on it
 // without the user's consent step that URL mode provides.
 //
-// The fallback does not change any other rendering. Error(), Format and
-// GoString never include it, so code that stringifies the error does not
-// print a URL written into it, and Modern clients keep the renderings the
-// type comment lists: a Modern client without elicitation.url gets -32021,
-// which tells it to declare the capability, and a Modern decline result
-// must not hand back the link the user just declined.
+// The fallback does not change any Modern rendering. New code that wants a
+// client without URL mode to get its text on both versions should call
+// WithFallback instead; use WithLegacyFallback only to keep -32021 for a
+// Modern client without elicitation.url. Error(), Format
+// and GoString never include it, so code that stringifies the error does not
+// print a URL written into it, and a Modern decline result must not hand back
+// the link the user just declined.
 func (e *URLElicitationRequiredError) WithLegacyFallback(text string) (*URLElicitationRequiredError, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, errors.New("url elicitation required: legacy fallback text is required")
@@ -209,8 +229,54 @@ func (e *URLElicitationRequiredError) WithLegacyFallback(text string) (*URLElici
 	return &c, nil
 }
 
+// WithFallback returns a copy of the answer that carries text to every client
+// that cannot receive the URL elicitation: it sets the Legacy isError fallback
+// as WithLegacyFallback does, and also the text a Modern (2026-07-28) client
+// that did not declare elicitation.url receives as an isError tool result in
+// place of -32021. The receiver is unchanged. text must contain a
+// non-whitespace character.
+//
+// WithFallback replaces a text set earlier by WithLegacyFallback. A later
+// WithLegacyFallback replaces only the Legacy text and leaves the Modern one.
+//
+// On Modern this replaces a protocol error with a tool result. The spec
+// requires -32021 when processing a request requires a capability the client
+// did not declare; an embedder that sets a fallback chooses to finish the call
+// with a tool error instead of asking for URL mode, so the call no longer
+// requires it. The embedder gives up three things: the client no longer sees
+// data.requiredCapabilities, so it cannot learn that declaring elicitation.url
+// and retrying would work; the audit log records the call as a success
+// rather than a failure; and a link in text skips the client-side protections
+// of URL mode (the client shows the full URL and asks the user before opening
+// it), because it goes to the model as tool output.
+//
+// The same caution as WithLegacyFallback applies to a URL written into text,
+// and the rules for an elicitation URL apply to it too: https only, no
+// credentials, tokens, personal data or pre-authenticated links, and a page
+// that checks the user who opens it is the user the answer was issued to.
+// The text is stored in vMCP's audit log when the audit configuration records
+// response data. Error(), Format and GoString never include it, and a Modern
+// retry that declined or cancelled receives Message(), never the fallback.
+func (e *URLElicitationRequiredError) WithFallback(text string) (*URLElicitationRequiredError, error) {
+	if strings.TrimSpace(text) == "" {
+		return nil, errors.New("url elicitation required: fallback text is required")
+	}
+	c := *e
+	c.elicitations = slices.Clone(e.elicitations)
+	c.legacyFallback = text
+	c.missingCapabilityFallback = text
+	return &c, nil
+}
+
+// MissingCapabilityFallback returns the text a Modern client that did not
+// declare elicitation.url receives as an isError result, and whether
+// WithFallback set one.
+func (e *URLElicitationRequiredError) MissingCapabilityFallback() (string, bool) {
+	return e.missingCapabilityFallback, e.missingCapabilityFallback != ""
+}
+
 // LegacyFallback returns the text of the Legacy isError fallback: the text
-// set by WithLegacyFallback, or Message() when none was set.
+// set by WithLegacyFallback or WithFallback, or Message() when none was set.
 func (e *URLElicitationRequiredError) LegacyFallback() string {
 	if e.legacyFallback != "" {
 		return e.legacyFallback

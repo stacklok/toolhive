@@ -76,8 +76,8 @@ func CodedErrorResult(err error, coded thvmcp.CodedError) *sdkmcp.CallToolResult
 // default that is the elicitation messages (answer.Message, the same text
 // Error embeds), without the URL, so a model reading the result cannot follow
 // a link it never sees and skip the user consent step URL mode exists for.
-// An embedder that supplied its own text with WithLegacyFallback chose what
-// the result carries.
+// An embedder that supplied its own text with WithLegacyFallback or
+// WithFallback chose what the result carries.
 func urlElicitationFallbackResult(answer *vmcp.URLElicitationRequiredError) *sdkmcp.CallToolResult {
 	return sdkmcp.NewToolResultError(answer.LegacyFallback())
 }

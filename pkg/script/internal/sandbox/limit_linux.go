@@ -23,7 +23,7 @@ import (
 const MemoryLimitEnforced = true
 
 // limitMemory sets RLIMIT_DATA to limit bytes above what the process has
-// mapped so far, and returns that footprint.
+// mapped so far.
 //
 // RLIMIT_DATA bounds the private writable memory a process maps, which is
 // where the Go heap lives. It counts mappings, not resident pages, so it also
@@ -33,23 +33,23 @@ const MemoryLimitEnforced = true
 // any executable. RLIMIT_AS does not work for Go: the runtime reserves far
 // more address space than it uses, so a limit on it stops even small
 // programs.
-func limitMemory(limit uint64) (uint64, error) {
+func limitMemory(limit uint64) error {
 	base, err := mappedData()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	total := base + limit
 	// An unprivileged process cannot raise its hard limit, so stay within a
 	// lower one it already has.
 	var current syscall.Rlimit
 	if err := syscall.Getrlimit(syscall.RLIMIT_DATA, &current); err != nil {
-		return 0, fmt.Errorf("get RLIMIT_DATA: %w", err)
+		return fmt.Errorf("get RLIMIT_DATA: %w", err)
 	}
 	total = min(total, current.Max)
 	if err := syscall.Setrlimit(syscall.RLIMIT_DATA, &syscall.Rlimit{Cur: total, Max: total}); err != nil {
-		return 0, fmt.Errorf("set RLIMIT_DATA: %w", err)
+		return fmt.Errorf("set RLIMIT_DATA: %w", err)
 	}
-	return base, nil
+	return nil
 }
 
 // mappedData returns the private writable memory the process has mapped,

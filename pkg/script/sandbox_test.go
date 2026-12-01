@@ -225,6 +225,13 @@ func TestSandbox_MemoryLimit(t *testing.T) {
 			wantLimit: true,
 		},
 		{name: "within the limit", script: `return len("a" * (8 << 20))`},
+		{
+			// Live data plus garbage that fits only if the garbage collector
+			// works to the soft limit: left to its default pacing it lets the
+			// heap reach twice the live data, which the hard limit refuses.
+			name:   "live data near the limit with garbage",
+			script: "keep = \"a\" * (72 << 20)\nn = 0\nfor i in range(40):\n    n += len(\"b\" * (4 << 20))\nreturn len(keep) + n",
+		},
 		{name: "a large tool result within the message limit", script: `return len(big())`},
 	}
 	for _, tc := range tests {

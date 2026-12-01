@@ -110,4 +110,3 @@ The command removes all the Kubernetes components associated with the chart and 
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on contributing to this chart.
-

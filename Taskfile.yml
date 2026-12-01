@@ -81,9 +81,16 @@ tasks:
 
   helm-docs:
     desc: Generate Helm chart documentation
+    vars:
+      # Pinned because the generated READMEs are checked for freshness in CI,
+      # and helm-docs output changes between releases (v1.15.1 dropped the
+      # trailing blank line), so an unpinned install fails every PR when a
+      # new release lands. `go run` uses this version even when a different
+      # helm-docs is on PATH. Keep in sync with the "Setup helm-docs" steps in
+      # create-release-pr.yml, release-notes.yml and claude.yml.
+      HELM_DOCS_VERSION: v1.15.1
     cmds:
-      - command -v helm-docs >/dev/null 2>&1 || go install github.com/norwoodj/helm-docs/cmd/helm-docs@latest
-      - helm-docs --chart-search-root=deploy/charts
+      - go run github.com/norwoodj/helm-docs/cmd/helm-docs@{{.HELM_DOCS_VERSION}} --chart-search-root=deploy/charts
 
   helm-unittest:
     desc: Run helm-unittest suites against the Helm charts

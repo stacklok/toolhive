@@ -125,3 +125,15 @@ type MaterializationAdapter interface {
 	// surface ProjectScopeDegradedClients without re-running Materialize.
 	ScopeSupport() ScopeSupport
 }
+
+// GeneratedFilesReporter is an optional capability for adapters that write
+// files into the plugin directory on top of the extracted layer (for example
+// a client-native manifest derived from .claude-plugin/plugin.json). Sync
+// leaves these paths out of the on-disk content digest, because the lock's
+// contentDigest is computed from the original layer and a generated file
+// would otherwise make every install of that client look drifted.
+type GeneratedFilesReporter interface {
+	// GeneratedFiles returns slash-separated paths, relative to the plugin
+	// directory, that the adapter writes after extraction.
+	GeneratedFiles() []string
+}

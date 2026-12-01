@@ -834,6 +834,13 @@ var supportedClientIntegrations = []clientAppConfig{
 		// IDE, and CLI; workspace skills use <project>/.agents/skills.
 		SkillsGlobalPath:  []string{".gemini", "config", skillsDirName},
 		SkillsProjectPath: []string{".agents", skillsDirName},
+		SupportsPlugins:   true,
+		// Antigravity loads drop-in plugin directories from
+		// ~/.gemini/config/plugins/<name> and <project>/.agents/plugins/<name>.
+		// The project path shares its parent with Codex's marketplace root, so
+		// the Antigravity adapter reserves the "toolhive" plugin name.
+		PluginsGlobalPath:  []string{".gemini", "config", "plugins"},
+		PluginsProjectPath: []string{".agents", "plugins"},
 	},
 	{
 		ClientType:           Zed,

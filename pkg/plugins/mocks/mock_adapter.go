@@ -125,3 +125,41 @@ func (mr *MockMaterializationAdapterMockRecorder) SupportedComponents() *gomock.
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SupportedComponents", reflect.TypeOf((*MockMaterializationAdapter)(nil).SupportedComponents))
 }
+
+// MockGeneratedFilesReporter is a mock of GeneratedFilesReporter interface.
+type MockGeneratedFilesReporter struct {
+	ctrl     *gomock.Controller
+	recorder *MockGeneratedFilesReporterMockRecorder
+	isgomock struct{}
+}
+
+// MockGeneratedFilesReporterMockRecorder is the mock recorder for MockGeneratedFilesReporter.
+type MockGeneratedFilesReporterMockRecorder struct {
+	mock *MockGeneratedFilesReporter
+}
+
+// NewMockGeneratedFilesReporter creates a new mock instance.
+func NewMockGeneratedFilesReporter(ctrl *gomock.Controller) *MockGeneratedFilesReporter {
+	mock := &MockGeneratedFilesReporter{ctrl: ctrl}
+	mock.recorder = &MockGeneratedFilesReporterMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockGeneratedFilesReporter) EXPECT() *MockGeneratedFilesReporterMockRecorder {
+	return m.recorder
+}
+
+// GeneratedFiles mocks base method.
+func (m *MockGeneratedFilesReporter) GeneratedFiles() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GeneratedFiles")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// GeneratedFiles indicates an expected call of GeneratedFiles.
+func (mr *MockGeneratedFilesReporterMockRecorder) GeneratedFiles() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GeneratedFiles", reflect.TypeOf((*MockGeneratedFilesReporter)(nil).GeneratedFiles))
+}

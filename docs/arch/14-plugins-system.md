@@ -30,6 +30,7 @@ flowchart LR
     Service --> Adapters[MaterializationAdapter]
     Adapters --> Claude[Claude Code files and settings]
     Adapters --> Codex[Codex files and marketplace.json]
+    Adapters --> Antigravity[Antigravity files, plugin.json, and mcp_config.json]
 ```
 
 The CLI is an HTTP client even for local operation. `pkg/api/v1/plugins.go`
@@ -84,10 +85,18 @@ explicit client names are validated against configured materializers.
 |---|---|---|
 | Claude Code | `~/.claude/plugins/<name>/` or `<project>/.claude/plugins/<name>/` | ToolHive maintains the shared `.claude-plugin/marketplace.json` and the `enabledPlugins` and `extraKnownMarketplaces.toolhive` entries in the scope's `settings.json`. |
 | Codex | `~/.agents/plugins/toolhive/<name>/` or `<project>/.agents/plugins/toolhive/<name>/` | ToolHive maintains the scope's `.agents/plugins/marketplace.json`. It does not edit `config.toml` or invoke Codex; the user must run `codex plugin install <name>@toolhive`. |
+| Antigravity | `~/.gemini/config/plugins/<name>/` or `<project>/.agents/plugins/<name>/` | None: Antigravity loads plugin directories as drop-ins, enabled by default. ToolHive writes a root `plugin.json` (from `.claude-plugin/plugin.json`) and, when the plugin declares MCP servers, a root `mcp_config.json` next to the extracted tree. Skills, agents, and MCP servers load; commands and hooks do not. The plugin name `toolhive` is rejected because the project path would be the Codex marketplace directory. |
 
 `Materialize`, `Dematerialize`, `EnsureRegistered`, and `Health` make adapter
 changes reversible and check both the source tree and required registration.
 Shared JSON files are updated under a file lock and written atomically.
+
+An adapter that writes files into the plugin directory on top of the extracted
+layer (Antigravity's root `plugin.json` and `mcp_config.json`) reports them
+through the optional `GeneratedFilesReporter` interface, and sync leaves them
+out of the on-disk content digest it compares to the lock. A plugin that ships
+its own file at one of those paths has it overwritten, so its Antigravity copy
+is reported as drifted.
 
 ## Plugin Lifecycle
 
@@ -172,7 +181,7 @@ repeated removal safe and join partial-cleanup errors rather than hiding them.
 membership, and project trust state. `UnmaterializedComponents` is the static
 difference between the plugin inventory and each adapter's capability list; it
 does not assert those files were omitted. `ProjectScopeDegradedClients` reports
-scope degradation declared by adapters (neither current adapter degrades).
+scope degradation declared by adapters (no current adapter degrades).
 
 ## Lock, Sync, and Upgrade
 
@@ -358,6 +367,7 @@ ToolHive plugins remain.
 | `pkg/plugins/adapter.go` | Client materialization contract |
 | `pkg/plugins/adapters/claudecode.go` | Claude Code materializer |
 | `pkg/plugins/adapters/codex.go` | Codex filesystem and marketplace materializer |
+| `pkg/plugins/adapters/antigravity.go` | Antigravity drop-in materializer (root `plugin.json` and `mcp_config.json`) |
 | `pkg/plugins/client/` | HTTP client |
 | `pkg/storage/sqlite/plugin_store.go` | Installed-plugin persistence |
 | `pkg/registry/api/plugins_client.go` | Registry plugin search client |

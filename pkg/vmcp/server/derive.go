@@ -112,6 +112,8 @@ func deriveServerConfig(
 //   - TelemetryProvider / AuditConfig / AuditSubjectEnricher — the cross-cutting fields
 //     shared with the transport (R3, not a clean partition); deriveServerConfig copies the
 //     same three.
+//   - ConnectAnswerer = connectAnswererFor(cfg): the embedder's answerer, else a default
+//     over cfg.AuthServer, else nil.
 //
 // Everything else is a collaborator passed through rather than reached out of cfg: the
 // aggregator, router, backend client, backend registry, and workflow definitions that
@@ -146,6 +148,6 @@ func deriveCoreConfig(
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
 		HealthMonitorConfig:  cfg.HealthMonitorConfig,
 		Elicitation:          elicitation,
-		ConnectAnswerer:      cfg.ConnectAnswerer,
+		ConnectAnswerer:      connectAnswererFor(cfg),
 	}
 }

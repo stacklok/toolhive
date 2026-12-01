@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime/debug"
 	"runtime/metrics"
@@ -96,9 +97,11 @@ func exitError(serveErr error, stderr []byte, oomKilled bool, waitErr error, mem
 	exited := errors.Is(serveErr, errNoResult)
 	switch {
 	case exited && (outOfMemory(stderr) || oomKilled):
+		fmt.Fprintf(os.Stderr, "DEBUG sandbox oom: oomKilled=%v stderr=%q\n", oomKilled, stderr) // DEBUG: drop before merge
 		return fmt.Errorf("%w (%d MiB)", ErrMemoryLimitExceeded, memoryLimit>>20)
 	case exited:
-		return fmt.Errorf("%w: %w (DEBUG stderr: %q)", ErrCrashed, waitErr, stderr) // DEBUG: drop before merge
+		fmt.Fprintf(os.Stderr, "DEBUG sandbox crash: %v stderr=%q\n", waitErr, stderr) // DEBUG: drop before merge
+		return fmt.Errorf("%w: %w", ErrCrashed, waitErr)
 	default:
 		return serveErr
 	}

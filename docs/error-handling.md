@@ -90,8 +90,9 @@ differently:
   answer sets no fallback). Composite tools, `resources/read` and
   `prompts/get` keep the `isError` or error described here. If the answerer
   gives no link, the `isError` stays. The default needs user-keyed upstream
-  storage, an embedder option that the CLI and operator do not enable, so a
-  stock deployment keeps the `isError`. See
+  storage and the connect entry point (`runner.WithUserKeyedUpstreamStorage`
+  and `runner.WithConnectEntryPoint`), embedder options that the CLI and
+  operator do not enable, so a stock deployment keeps the `isError`. See
   [the connect link](arch/10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
 - **The credential is unavailable.** `tools/call` returns JSON-RPC `-32603`
   with the fixed message `upstream credential unavailable`. Causes include a

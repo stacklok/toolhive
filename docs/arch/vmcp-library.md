@@ -422,7 +422,9 @@ logged at `DEBUG`. Put nothing sensitive in the URL, as above.
 - **The default.** When `server.Config.AuthServer` is set and `ConnectAnswerer`
   is nil, `server.New` answers with the embedded auth server's fixed
   `/oauth/connect?provider=<name>` link, only for tokens that auth server
-  issued. It sets a plain-text fallback that names the provider and the
+  issued, when the auth server was built with `runner.WithUserKeyedUpstreamStorage`
+  and `runner.WithConnectEntryPoint`; otherwise it gives no answer. It sets a
+  plain-text fallback that names the provider and the
   backend and says how to connect without giving a link, so clients
   without URL mode get a readable `isError` result and not a protocol error.
   An explicit `ConnectAnswerer` always wins. To keep the plain `isError` when

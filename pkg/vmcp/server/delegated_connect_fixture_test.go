@@ -187,7 +187,7 @@ func newConnectFixture(t *testing.T, o connectFixtureOpts) *connectFixture {
 			},
 		},
 	}
-	f.as, err = runner.NewEmbeddedAuthServerWithStorage(t.Context(), cfg, raw, runner.WithUserKeyedUpstreamStorage())
+	f.as, err = runner.NewEmbeddedAuthServerWithStorage(t.Context(), cfg, raw, runner.WithUserKeyedUpstreamStorage(), runner.WithConnectEntryPoint())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, f.as.Close()) })
 	f.stor = f.as.IDPTokenStorage()

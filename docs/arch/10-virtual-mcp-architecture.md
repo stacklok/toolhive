@@ -941,8 +941,9 @@ instead, so the renderers above send the link to the user.
   also sets a fallback text, with no link, that names the provider and the
   backend; clients that did not declare URL mode get it on both versions.
 - The default returns nil, so the call keeps the plain `isError`, when the auth
-  server cannot connect the provider: no user-keyed storage, an unknown
-  provider, or the identity provider itself. A token from another issuer also
+  server cannot connect the provider: no user-keyed storage, the connect entry
+  point not enabled (`runner.WithConnectEntryPoint`), an unknown provider, or
+  the identity provider itself. A token from another issuer also
   keeps the `isError`.
 - An explicit `ConnectAnswerer` replaces the default. To keep the plain
   `isError` when `AuthServer` is set, set one that returns `nil, nil`. A core built with

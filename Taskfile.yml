@@ -158,6 +158,11 @@ tasks:
       # we have to use ldflags to avoid the LC_DYSYMTAB linker error.
       # https://github.com/stacklok/toolhive/issues/1687
       - GODEBUG=gotestjsonbuildtext=1 go test -ldflags=-extldflags=-Wl,-w -v -json -race $(go list ./... | grep -v '/test/e2e' | grep -v '/cmd/thv-operator/test-integration') | gotestfmt -hide "all"
+      # The code mode sandbox does not limit memory in race builds (see
+      # pkg/script/internal/sandbox/limit_linux.go), so run its packages once
+      # more without -race to cover the Linux memory limit.
+      - cmd: go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
+        platforms: [linux]
 
   test-windows:
     desc: Run unit tests (excluding e2e tests) on Windows with race detection
@@ -199,6 +204,9 @@ tasks:
       # we have to use ldflags to avoid the LC_DYSYMTAB linker error.
       # https://github.com/stacklok/toolhive/issues/1687
       - GODEBUG=gotestjsonbuildtext=1 go test -ldflags=-extldflags=-Wl,-w -json -race -coverpkg=./... -coverprofile=coverage/coverage.out $(go list ./... | grep -v '/test/e2e' | grep -v '/cmd/thv-operator/test-integration') | gotestfmt -hide "all"
+      # See test-unixlike: cover the Linux sandbox memory limit without -race.
+      - cmd: go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
+        platforms: [linux]
       - go tool cover -func=coverage/coverage.out
       - echo "Generating HTML coverage report in coverage/coverage.html"
       - go tool cover -html=coverage/coverage.out -o coverage/coverage.html

@@ -205,11 +205,20 @@ func TestOIDCProvider_UpdateClientCredentials(t *testing.T) {
 	assert.Equal(t, "third-secret", seen.form)
 	assert.Empty(t, seen.basicID)
 
-	// An unsupported method is rejected and the current client is kept.
+	// An unsupported method is rejected and the current client, secret and
+	// auth style are kept.
 	require.Error(t, provider.UpdateClientCredentials(ClientCredentials{
-		ClientID: "fourth-client", TokenEndpointAuthMethod: "private_key_jwt",
+		ClientID: "fourth-client", ClientSecret: "fourth-secret", TokenEndpointAuthMethod: "private_key_jwt",
 	}))
 	assert.Equal(t, "third-client", clientIDInAuthorizationURL(t, provider))
+	seen.mu.Lock()
+	seen.basicID, seen.basicSecret, seen.formID, seen.form = "", "", "", ""
+	seen.mu.Unlock()
+	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
+	require.NoError(t, err)
+	assert.Equal(t, "third-client", seen.formID)
+	assert.Equal(t, "third-secret", seen.form)
+	assert.Empty(t, seen.basicID)
 }
 
 // TestOIDCProvider_UpdateDuringTokenRequestKeepsOneClient holds the token

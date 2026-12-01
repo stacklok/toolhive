@@ -1059,11 +1059,10 @@ func buildOneUpstreamConfig(
 	}
 
 	// Apply the DCR-resolved ClientSecret and TokenEndpointAuthMethod to the
-	// built provider config. The split between
-	// consumeResolution/consumeOIDCResolution (run-config fields) and
-	// applyResolutionTo*Config (inline-only fields) is
-	// documented in dcr_adapter.go — both calls must be paired to produce a
-	// fully-resolved DCR client.
+	// built provider config. The split between consumeResolution /
+	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
+	// (inline-only fields) is documented in dcr_adapter.go — both calls must
+	// be paired to produce a fully-resolved DCR client.
 	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
 
 	return cfg, recheck, nil

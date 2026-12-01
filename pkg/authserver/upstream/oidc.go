@@ -322,8 +322,10 @@ func NewOIDCProvider(
 // UpdateClientCredentials replaces the client and the ID token verifier,
 // whose audience check is bound to the client_id, as one state, so a request
 // that loaded the previous client checks its ID token with the previous
-// verifier. Credentials are presented the way creds.TokenEndpointAuthMethod
-// names, as in NewOIDCProvider, and the endpoints stay the discovered ones.
+// verifier. Credentials are presented according to
+// creds.TokenEndpointAuthMethod, using the same mapping as NewOIDCProvider;
+// an unsupported method returns an error and leaves the current client in
+// place. The endpoints stay the discovered ones.
 func (p *OIDCProviderImpl) UpdateClientCredentials(creds ClientCredentials) error {
 	authStyle, err := authStyleFromMethod(creds.TokenEndpointAuthMethod)
 	if err != nil {

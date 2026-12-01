@@ -30,11 +30,12 @@ import (
 // that presents the client's credentials another way.
 type methodEnforcingOIDCUpstream struct {
 	*httptest.Server
-	key     *rsa.PrivateKey
-	methods []string // advertised token_endpoint_auth_methods_supported
+	key *rsa.PrivateKey
 
 	mu         sync.Mutex
+	methods    []string                    // advertised token_endpoint_auth_methods_supported
 	registered map[string]registeredClient // client_id -> registration
+	issued     int                         // registrations so far, for unique client_ids
 	presented  []string                    // how each accepted token request authenticated
 }
 
@@ -50,6 +51,9 @@ func newMethodEnforcingOIDCUpstream(t *testing.T, methods []string) *methodEnfor
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		u.mu.Lock()
+		methods := u.methods
+		u.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                u.URL,
@@ -57,7 +61,7 @@ func newMethodEnforcingOIDCUpstream(t *testing.T, methods []string) *methodEnfor
 			"token_endpoint":                        u.URL + "/token",
 			"jwks_uri":                              u.URL + "/jwks",
 			"registration_endpoint":                 u.URL + "/register",
-			"token_endpoint_auth_methods_supported": u.methods,
+			"token_endpoint_auth_methods_supported": methods,
 			"code_challenge_methods_supported":      []string{oauthproto.PKCEMethodS256},
 			"response_types_supported":              []string{oauthproto.ResponseTypeCode},
 			"subject_types_supported":               []string{"public"},
@@ -78,7 +82,8 @@ func newMethodEnforcingOIDCUpstream(t *testing.T, methods []string) *methodEnfor
 			return
 		}
 		u.mu.Lock()
-		id := fmt.Sprintf("client-%d", len(u.registered)+1)
+		u.issued++
+		id := fmt.Sprintf("client-%d", u.issued)
 		u.registered[id] = registeredClient{secret: "secret-" + id, method: req.TokenEndpointAuthMethod}
 		u.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
@@ -91,6 +96,15 @@ func newMethodEnforcingOIDCUpstream(t *testing.T, methods []string) *methodEnfor
 	u.Server = httptest.NewServer(mux)
 	t.Cleanup(u.Close)
 	return u
+}
+
+// forgetClients drops every registration and advertises methods from now on,
+// as an upstream that was reset and reconfigured would.
+func (u *methodEnforcingOIDCUpstream) forgetClients(methods []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.registered = map[string]registeredClient{}
+	u.methods = methods
 }
 
 func (u *methodEnforcingOIDCUpstream) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -215,4 +229,56 @@ func TestOIDCUpstreamDCR_PresentsRegisteredAuthMethod(t *testing.T) {
 			assert.Equal(t, []string{tc.want, tc.want}, up.presentedMethods())
 		})
 	}
+}
+
+// providerServer hands credential updates for any upstream to one provider,
+// standing in for the authserver.Server a dcrRecheck switches.
+type providerServer struct {
+	authserver.Server
+	provider upstream.ClientCredentialsUpdater
+}
+
+func (s providerServer) UpdateUpstreamClientCredentials(_ string, creds upstream.ClientCredentials) error {
+	return s.provider.UpdateClientCredentials(creds)
+}
+
+// TestOIDCUpstreamDCR_RecheckSwitchesAuthMethod has an upstream that accepted
+// only client_secret_post forget its clients and start offering
+// client_secret_basic. The re-check registers a new client with
+// client_secret_basic and switches the OIDC provider to it, so the next code
+// exchange and refresh present the Authorization header.
+func TestOIDCUpstreamDCR_RecheckSwitchesAuthMethod(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	basic, post := oauthproto.TokenEndpointAuthMethodClientSecretBasic, oauthproto.TokenEndpointAuthMethodClientSecretPost
+	up := newMethodEnforcingOIDCUpstream(t, []string{post})
+
+	cfg, recheck, err := buildOneUpstreamConfig(ctx, authserver.UpstreamRunConfig{
+		Name: "oidc-dcr",
+		Type: authserver.UpstreamProviderTypeOIDC,
+		OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+			IssuerURL:       up.URL,
+			RedirectURI:     "http://localhost:8080/oauth/callback",
+			Scopes:          []string{"openid"},
+			AllowPrivateIPs: true,
+			DCRConfig:       &authserver.DCRUpstreamConfig{RegistrationProbeInterval: "1m"},
+		},
+	}, "http://localhost:8080", newMemoryDCRStore(t), true)
+	require.NoError(t, err)
+	require.NotNil(t, recheck)
+	provider, err := upstream.NewOIDCProvider(ctx, cfg.OIDCConfig)
+	require.NoError(t, err)
+	t.Cleanup(provider.CloseIdleConnections)
+
+	_, err = provider.ExchangeCodeForIdentity(ctx, "code", "", "")
+	require.NoError(t, err)
+
+	up.forgetClients([]string{basic, post})
+	recheck.tick(ctx, providerServer{provider: provider})
+
+	identity, err := provider.ExchangeCodeForIdentity(ctx, "code", "", "")
+	require.NoError(t, err, "the code exchange after the re-check must present the new registration's method")
+	_, err = provider.RefreshTokens(ctx, identity.Tokens.RefreshToken, identity.Subject)
+	require.NoError(t, err, "the refresh after the re-check must present the new registration's method")
+	assert.Equal(t, []string{post, basic, basic}, up.presentedMethods())
 }

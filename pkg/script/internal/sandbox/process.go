@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"time"
 )
@@ -105,19 +106,36 @@ func exitError(serveErr error, stderr []byte, oomKilled bool, waitErr error, mem
 
 // LimitMemory limits the memory the calling process can map to limit bytes
 // above what it has mapped so far, where the OS supports it, and sets the Go
-// runtime's soft limit below that, so the garbage collector works harder
-// before the hard limit stops the process. The child calls it before it reads
-// the script.
+// runtime's soft limit to three quarters of that growth, so the garbage
+// collector works harder before the hard limit stops the process. The child
+// calls it before it reads the script.
+//
+// The soft limit starts from the memory the Go runtime accounts for, not from
+// what the process has mapped: the mapped total also counts the executable's
+// data and memory the runtime reserves at startup (tens to hundreds of MiB),
+// so a soft limit measured from it would sit above the hard limit and never
+// engage, leaving the heap to grow to twice its live data.
 func LimitMemory(limit uint64) error {
 	if limit < MinMemoryLimit {
 		return fmt.Errorf("memory limit %d is below the minimum of %d", limit, MinMemoryLimit)
 	}
-	base, err := limitMemory(limit)
-	if err != nil {
+	if err := limitMemory(limit); err != nil {
 		return err
 	}
-	debug.SetMemoryLimit(int64(base + limit/4*3)) // #nosec G115 -- far below the int64 range.
+	debug.SetMemoryLimit(int64(runtimeMemory() + limit/4*3)) // #nosec G115 -- far below the int64 range.
 	return nil
+}
+
+// runtimeMemory returns the memory the Go runtime counts against its soft
+// limit: everything it has mapped read-write, less what it has returned to
+// the OS.
+func runtimeMemory() uint64 {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples)
+	return samples[0].Value.Uint64() - samples[1].Value.Uint64()
 }
 
 // outOfMemory reports whether stderr holds the fatal error the Go runtime

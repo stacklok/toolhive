@@ -117,18 +117,25 @@ func dockerNetworkIsInternal(networkName string) bool {
 	return strings.TrimSpace(string(out)) == "true"
 }
 
-const (
-	internalGatewayDenyProfile  = `{"name":"internal-gateway-deny","network":{"outbound":{"insecure_allow_all":true}}}`
-	internalGatewayAllowProfile = `{"name":"internal-gateway-allow","network":{"outbound":{"allow_host":["example.com"],"allow_port":[443]}}}`
-)
+// internalGatewayDenyProfile allows all outbound traffic through the proxy, so
+// only the gateway policy decides whether a gateway is reachable.
+const internalGatewayDenyProfile = `{"name":"internal-gateway-deny","network":{"outbound":{"insecure_allow_all":true}}}`
 
-func probeInternalGateway(workload string, port int) (networkName, target, output string, err error) {
-	networkName = fmt.Sprintf("toolhive-%s-internal", workload)
+// requestHostFromInternalNetwork checks that the workload's internal network
+// leaves the host without an address in either family, then sends a request
+// that bypasses the proxy from that network to a host service published on the
+// attached external bridge's gateway. The caller expects it to fail.
+func requestHostFromInternalNetwork(workload string, port int) (string, error) {
+	networkName := fmt.Sprintf("toolhive-%s-internal", workload)
 	ExpectWithOffset(1, dockerNetworkIsInternal(networkName)).To(BeTrue(),
 		"test must use the workload's Internal:true network")
-	target = fmt.Sprintf("http://%s:%d/", dockerNetworkGateway(networkName), port)
-	output, err = directHTTPRequestFromNetwork(networkName, target)
-	return networkName, target, output, err
+	for _, ipv6 := range []bool{false, true} {
+		gateway, ok := dockerNetworkGatewayForFamily(networkName, ipv6)
+		ExpectWithOffset(1, ok).To(BeFalse(),
+			"network %q must leave the host without an address, but has gateway %s", networkName, gateway)
+	}
+	target := fmt.Sprintf("http://%s:%d/", dockerNetworkGateway("toolhive-external"), port)
+	return directHTTPRequestFromNetwork(networkName, target)
 }
 
 func directHTTPRequestFromNetwork(networkName, targetURL string) (string, error) {

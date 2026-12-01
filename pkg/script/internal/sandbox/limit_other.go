@@ -13,7 +13,7 @@ import "os"
 // server process, but its memory is not limited.
 const MemoryLimitEnforced = false
 
-func limitMemory(uint64) (uint64, error) { return 0, nil }
+func limitMemory(uint64) error { return nil }
 
 func executable() (string, error) { return os.Executable() }
 

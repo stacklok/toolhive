@@ -766,13 +766,16 @@ capabilities. Callers get no capability query (vmcp-anti-patterns #1 and #8).
 | Client | Declared | Rendered |
 |---|---|---|
 | Modern (2026-07-28) | `elicitation.url` | `resultType: "input_required"` at HTTP 200, `inputRequests` keyed by elicitation ID, each `{method: "elicitation/create", params: {mode: "url", message, url}}`. No `requestState`, no `elicitationId` in params |
-| Modern | `elicitation.url`, on a retry whose `inputResponses` decline or cancel one of the answer's elicitations | Complete `isError` tool result at HTTP 200 whose text is the elicitation message. No URL |
-| Modern | `elicitation: {}`, only `form`, or no elicitation | `-32021` at HTTP 400, `data.requiredCapabilities: {elicitation: {url: {}}}`, a message carrying the elicitation message and telling the client to declare `elicitation.url` and retry. No URL |
+| Modern | Anything, on a retry whose `inputResponses` decline or cancel one of the answer's elicitations | Complete `isError` tool result at HTTP 200 whose text is the elicitation message. No URL, and never the fallback text. Checked before the rows above and below |
+| Modern | `elicitation: {}`, only `form`, no elicitation, or no client capabilities in the request | `-32021` at HTTP 400, `data.requiredCapabilities: {elicitation: {url: {}}}`, a message carrying the elicitation message and telling the client to declare `elicitation.url` and retry. No URL. When the answer was built with `WithFallback`, an `isError` tool result at HTTP 200 carrying that text instead. `WithLegacyFallback` alone does not change this row |
 | Legacy (2025-11-25) | `elicitation.url`, on a session whose `initialize` this replica saw | JSON-RPC error `-32042` (`URLElicitationRequiredError`), message `URL elicitation required`, `data.elicitations` listing every elicitation in order as `{mode: "url", elicitationId, url, message}`. Same through a direct `tools/call` and through the optimizer's `call_tool` |
-| Legacy | `elicitation: {}`, only `form`, or no elicitation; or a revision older than 2025-11-25; or capabilities unknown (a rehydrated session) | `isError` tool result whose text is `LegacyFallback()`: the elicitation message, or the embedder's text when it set one with `WithLegacyFallback`. Same through a direct `tools/call` and through the optimizer's `call_tool`. No elicitation URL |
+| Legacy | `elicitation: {}`, only `form`, or no elicitation; or a revision older than 2025-11-25; or capabilities unknown (a rehydrated session) | `isError` tool result whose text is `LegacyFallback()`: the elicitation message, or the answer's text when it set one with `WithLegacyFallback` or `WithFallback`. Same through a direct `tools/call` and through the optimizer's `call_tool`. No elicitation URL |
 
-The renderers are `writeModernToolCallFailure` (`pkg/vmcp/server`; its writers
-`writeModernInputRequired` and `writeModernURLElicitationUnsupported`) and
+The renderers are `writeModernToolCallFailure` for Modern (`pkg/vmcp/server`;
+it hands the answer to `writeModernURLElicitationAnswer`, which writes the
+decline result and the `WithFallback` result as plain `isError` results, the
+`-32021` through `writeModernURLElicitationUnsupported`, and `input_required`
+through `writeModernInputRequired`) and
 `legacyToolCallError` for Legacy, which renders the `-32042`, renders an
 unavailable delegated credential as a bare `-32603`, and passes everything
 else to `conversion.ErrorToToolResult`. Each uses the same precedence when one
@@ -813,30 +816,49 @@ Properties worth knowing:
   again and the retry's `inputResponses` decline or cancel one of the
   answer's elicitation IDs, vMCP returns the `isError` result above instead
   of asking again, as the spec requires servers to handle decline and cancel.
+  This holds whatever capabilities the retry declares, so a retry that stops
+  declaring `elicitation.url` gets the elicitation message, not a fallback
+  text that may carry the link the user refused.
   An accept that the decorator answers again asks again, bounded by the
   client's retry budget (go-sdk stops at 10 rounds).
 - **The URL reaches only a client that declared URL mode, unless the
-  embedder writes one into the Legacy fallback.** By default every fallback
+  embedder writes one into a fallback.** By default every fallback
   carries the elicitation messages and never the URL, so a model cannot
   follow a link and skip the user consent step URL mode exists for, and all
   use the same text, `URLElicitationRequiredError.Message()` (the messages
-  joined by `"; "`). Only the Legacy `isError` fallback can be replaced by
-  the embedder (next bullet). `Error()` never includes the URL either, so
+  joined by `"; "`). The embedder can replace the fallback text (next
+  bullet). `Error()` never includes the URL either, so
   composite workflows and code-mode scripts, which flatten step errors into
   `isError` results, and log lines that stringify the error do not leak it.
-- **The embedder may replace the Legacy fallback.** A client without URL
-  mode has no way to reach the page, so an embedder can set its own text for
-  the Legacy `isError` fallback with `WithLegacyFallback`, for example a
-  reconnect link written into the text. vMCP renders it as given; an embedder
-  that writes a link into it chose to show that link to the model. A
-  rehydrated session also gets this fallback, because vMCP does not know its
-  capabilities, so in a multi-replica deployment a link written into it can
-  reach the model of a client that did declare `elicitation.url` and skip
-  the consent step that client has. It changes nothing else: `-32042`
-  carries the elicitation messages, the Modern `-32021` still tells the
-  client to declare `elicitation.url`, the Modern decline result does not
-  hand back the link the user declined, and `Error()` and fmt output never
-  include the fallback.
+- **The embedder may replace the fallback text.** A client without URL
+  mode has no way to reach the page, so an embedder can set its own text,
+  for example a reconnect link written into the text.
+  `WithFallback(text)` sets it for both versions in one call: the Legacy
+  `isError` fallback, and the `isError` result (HTTP 200) that a Modern
+  client without `elicitation.url` gets in place of `-32021`.
+  `WithLegacyFallback(text)` sets only the Legacy text. vMCP renders the
+  text as given; an embedder that writes a link into it chose to show that
+  link to the model, whichever version the client uses. A
+  rehydrated session also gets the Legacy fallback, because vMCP does not
+  know its capabilities, so in a multi-replica deployment a link written
+  into it can reach the model of a client that did declare `elicitation.url`
+  and skip the consent step that client has. The fallback changes nothing
+  else: `-32042` and the Modern `input_required` carry the elicitation
+  messages and URL, the Modern decline result does not hand back the link
+  the user declined, and `Error()` and fmt output of the answer never
+  include the fallback. (An answer held by value in an unexported field of
+  another type is printed by reflection, which shows the URLs and the
+  fallback text; the type comment states this limit.)
+- **`WithFallback` replaces a protocol error on Modern.** The spec requires
+  `-32021` when processing a request requires a capability the client did not
+  declare. An answer with a fallback finishes the call with a tool error
+  instead of asking for URL mode, so the call no longer requires it. The
+  embedder gives up three things in exchange: the client no longer sees
+  `data.requiredCapabilities`, so it cannot learn that declaring
+  `elicitation.url` and retrying would work; the audit log records the call
+  as `success` rather than `failure`; and a link in the text goes to the model
+  as tool output, without the URL-mode steps where the client shows the full
+  URL and asks the user before opening it.
 - **Only in-process code produces the answer.** Backend errors never decode
   into it. A Legacy backend's `-32042` stays a generic backend tool error,
   and a Modern backend's `input_required` round stays a
@@ -848,9 +870,10 @@ Properties worth knowing:
   the user finished only by retrying.
 - **Audit outcome.** An `input_required` answer is an HTTP 200 JSON-RPC
   result, so the audit log records it with outcome `success`. So do the
-  Legacy fallback and the Modern decline result, which are `isError` tool
-  results inside a successful response. The undeclared `-32021` fallback is
-  HTTP 400 and records as `failure`. The Legacy `-32042` is a JSON-RPC
+  Legacy fallback, the Modern `WithFallback` result and the Modern decline
+  result, which are `isError` tool results inside a successful response. The
+  undeclared `-32021` is HTTP 400 and records as `failure`. The Legacy
+  `-32042` is a JSON-RPC
   error inside an HTTP 200 response: it records as `application_error` when
   the response is a single JSON body whose `error` key and the opening `{` of
   its object fall within the first 512 bytes, which application-error
@@ -868,8 +891,10 @@ Properties worth knowing:
   stores the response body when it fits in `maxDataSize` (default 1024
   bytes; a larger body is dropped, not truncated), so an `input_required` answer's URL
   (`inputRequests.*.params.url`) and a Legacy `-32042`'s URL
-  (`error.data.elicitations[*].url`) land in vMCP's own audit log. The URL must
-  not be sensitive for that reason too.
+  (`error.data.elicitations[*].url`) land in vMCP's own audit log. So does
+  a link the embedder wrote into fallback text, which the log stores as the
+  text of the `isError` result. Neither the URL nor such a link may be
+  sensitive, for that reason too.
 
 Embedder obligations for the connect page are in
 [vmcp-library.md](vmcp-library.md#answering-a-call-with-a-url-elicitation).

@@ -329,10 +329,25 @@ vMCP renders the answer per protocol. A client that declared
 (2025-11-25) client as the `-32042` error, which also carries your
 elicitation ID. By default every other client gets a fallback carrying your
 elicitation messages and not the URL, and so does a Legacy session served by
-a replica that did not see its `initialize`. If a Legacy client without URL mode still
-needs a way to reach your page, set your own text for that fallback with
-`answer.WithLegacyFallback(text)`; vMCP renders it as given, so whatever you
-write into it, a link included, is shown to the model. See
+a replica that did not see its `initialize`. If a client without URL mode
+still needs a way to reach your page, set your own text for those fallbacks.
+`WithFallback` returns a copy, so keep the result and check the error:
+
+```go
+answer, err = answer.WithFallback(text)
+if err != nil {
+	return nil, err
+}
+return nil, answer
+```
+
+It sets the Legacy `isError` text and, for a Modern (2026-07-28) client
+without URL mode, an `isError` result at HTTP 200 in place of `-32021`. That
+client then no longer learns that declaring `elicitation.url` would work, and
+the audit log records the call as a success. `answer.WithLegacyFallback(text)`
+sets only the Legacy text and keeps `-32021` on Modern. vMCP renders the text
+as given, so whatever you write into it, a link included, is shown to the
+model. See
 [10-virtual-mcp-architecture.md](10-virtual-mcp-architecture.md#answering-a-call-with-a-url-elicitation)
 for the render table. You own the connect page, its identity check, and the
 credential store; vMCP owns only the protocol rendering. Your obligations:
@@ -340,7 +355,9 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
 - **Put nothing sensitive in the URL.** No credentials, tokens, PII, or
   pre-authenticated links. A client that declared URL mode shows the URL to
   the user and may log it, and with audit `includeResponseData` on, vMCP's
-  own audit log stores it too.
+  own audit log stores it too. The same rules apply to a link you write into
+  fallback text, and more so: it goes to the model as tool output and lands
+  in the audit log the same way, and vMCP does not check it (use https).
 - **Expect your decorator to be called on the retry.** vMCP does not pass the
   client's `inputResponses` to your decorator, so it answers the retry from
   its own state. If it answers again after the user declined or cancelled,

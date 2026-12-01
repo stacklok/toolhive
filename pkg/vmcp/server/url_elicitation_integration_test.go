@@ -742,3 +742,120 @@ func TestIntegration_Legacy_URLElicitation_EmbedderFallback(t *testing.T) {
 		assert.NotContains(t, string(raw), urlElicitationHost)
 	})
 }
+
+// TestIntegration_URLElicitation_WithFallback pins WithFallback through the
+// real server: a Modern client without elicitation.url gets an isError result
+// carrying the text at HTTP 200 in place of -32021, and a real go-sdk client
+// sees it as a tool error; an undeclared Legacy client gets the same text,
+// directly and through the optimizer's call_tool; a declared Modern client
+// still gets input_required; and a Modern retry that declines gets the
+// elicitation message, not the text, even when it stops declaring URL mode.
+func TestIntegration_URLElicitation_WithFallback(t *testing.T) {
+	t.Parallel()
+
+	const fallbackHost = "console.example.com"
+	const fallback = "Reconnect GitHub at https://" + fallbackHost + "/github/connect, then retry."
+	answer, err := newURLAnswer(t).WithFallback(fallback)
+	require.NoError(t, err)
+
+	backendURL := startRealMCPBackend(t)
+	newHandler := func(configure ...func(*server.Config)) http.Handler {
+		return newRealTestHandlerWithBackendClient(t, backendURL, nil,
+			func(inner vmcp.BackendClient) vmcp.BackendClient {
+				return &urlElicitingBackendClient{BackendClient: inner, answering: answeringFlag(true), answer: answer}
+			}, configure...)
+	}
+	direct := httptest.NewServer(newHandler())
+	t.Cleanup(direct.Close)
+	viaOptimizer := httptest.NewServer(newHandler(newOptimizerConfig(t)))
+	t.Cleanup(viaOptimizer.Close)
+
+	assertFallbackResult := func(t *testing.T, res *gosdk.CallToolResult) {
+		t.Helper()
+		require.True(t, res.IsError, "%+v", res)
+		require.Len(t, res.Content, 1)
+		text, ok := res.Content[0].(*gosdk.TextContent)
+		require.True(t, ok)
+		assert.Equal(t, fallback, text.Text)
+		raw, err := json.Marshal(res)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), urlElicitationHost, "the elicitation URL stays out of the fallback")
+	}
+
+	for name, caps := range map[string]map[string]any{
+		"no elicitation": {},
+		"form only":      {"elicitation": map[string]any{"form": map[string]any{}}},
+	} {
+		t.Run("undeclared Modern gets the text at 200/"+name, func(t *testing.T) {
+			t.Parallel()
+			resp, decoded := postModern(t, direct.URL, "tools/call", echoCallParams(caps, nil), 9, "echo")
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			require.Equal(t, http.StatusOK, resp.StatusCode, "decoded: %+v", decoded)
+			assert.NotContains(t, decoded, "error")
+			result, ok := decoded["result"].(map[string]any)
+			require.True(t, ok, "decoded: %+v", decoded)
+			assert.Equal(t, "complete", result["resultType"])
+			assert.Equal(t, true, result["isError"])
+			assert.Equal(t, []any{map[string]any{"type": "text", "text": fallback}}, result["content"])
+			assert.NotContains(t, string(raw), urlElicitationHost)
+		})
+	}
+
+	t.Run("go-sdk client without URL mode gets a tool error", func(t *testing.T) {
+		t.Parallel()
+		client := gosdk.NewClient(&gosdk.Implementation{Name: "no-url-mode", Version: "1.0.0"}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		t.Cleanup(cancel)
+		cs, err := client.Connect(ctx, &gosdk.StreamableClientTransport{Endpoint: direct.URL + "/mcp"}, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cs.Close() })
+		require.Equal(t, mcpparser.MCPVersionModern, cs.InitializeResult().ProtocolVersion)
+
+		res, err := callEcho(t, cs, "echo", map[string]any{"input": "x"})
+		require.NoError(t, err, "the fallback is a tool result, not a protocol error")
+		assertFallbackResult(t, res)
+	})
+
+	t.Run("declared Modern still gets input_required", func(t *testing.T) {
+		t.Parallel()
+		resp, decoded := postModern(t, direct.URL, "tools/call", echoCallParams(urlCaps, nil), 9, "echo")
+		assertURLInputRequired(t, resp, decoded, 9)
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), fallbackHost)
+	})
+
+	t.Run("Modern decline without URL mode gets the message, not the text", func(t *testing.T) {
+		t.Parallel()
+		retry := echoCallParams(map[string]any{}, map[string]any{
+			"inputResponses": map[string]any{urlElicitationID: map[string]any{"action": "decline"}},
+		})
+		resp, decoded := postModern(t, direct.URL, "tools/call", retry, 9, "echo")
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode, "decoded: %+v", decoded)
+		result, ok := decoded["result"].(map[string]any)
+		require.True(t, ok, "decoded: %+v", decoded)
+		assert.Equal(t, true, result["isError"])
+		assert.Equal(t, []any{map[string]any{"type": "text", "text": urlElicitationMessage}}, result["content"])
+		assert.NotContains(t, string(raw), fallbackHost, "the declined link is not handed back")
+	})
+
+	for pathName, p := range map[string]struct {
+		baseURL  string
+		toolName string
+		args     map[string]any
+	}{
+		"direct tools/call":   {direct.URL, "echo", map[string]any{"input": "x"}},
+		"optimizer call_tool": {viaOptimizer.URL, "call_tool", optimizerEchoArgs},
+	} {
+		t.Run("undeclared Legacy gets the text/"+pathName, func(t *testing.T) {
+			t.Parallel()
+			cs := legacyClient(t, p.baseURL, mcpparser.MCPVersionLegacy, nil)
+			assertFallbackResult(t, callWhenRegistered(t, cs, p.toolName, p.args))
+		})
+	}
+}

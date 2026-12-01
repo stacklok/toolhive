@@ -129,7 +129,9 @@ the caller can see but that is not served now, for its health status or because 
 that kind of item failed for now, gets **HTTP 503**. The 403 `server_not_found` and the
 503 for a backend's health status run the same authorization checks, over every
 backend's items, whichever backend they name, so the time they take does not tell which
-backends exist. While no backend of a non-empty group
+backends exist. A backend the user has not connected, which vMCP keeps
+with no items, counts as discovered, so when every backend is in that state, and
+sign-in tools are off, the answer is 403 `server_not_found`. While no backend of a non-empty group
 can be discovered, a valid list call that has to discover backends gets **HTTP 503**,
 whatever backend it names; a caller whose view is still cached is answered from it. None
 of these uses up the token. Before its `exp`, such a token may also send, to the MCP endpoint:
@@ -625,6 +627,60 @@ backend-scoped `forbid` does not prevent its workflow steps from reaching that
 backend because workflow steps are not authorized as separate top-level tool
 calls. Express backend restrictions as conditions on `permit` policies and
 authorize composite tools separately by their `Tool` entity.
+
+##### The sign-in tool of a backend the user has not connected
+
+When an embedder enables sign-in tools, vMCP lists a sign-in tool for a backend
+whose user has not connected their account (see
+[Virtual MCP](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends)).
+Cedar sees it as any other tool: `Tool::"github_sign_in"` with the parent
+`Backend::"github"`. It has no annotations. Listing it needs `read_tool` and
+calling it needs `call_tool`, as for any tool. The answer vMCP gives to a call
+without a call-bound token for the sign-in name of a backend that is no longer
+pending ("No sign-in is pending") is authorized the same way, as a tool of the
+backend, so the permits below cover it. A caller with nothing admitted on the
+backend gets the unknown-tool answer unless a policy refuses the call.
+
+Prefer a permit scoped to the backend. It covers the backend's real tools and its
+sign-in tool, and only for the users you name:
+
+```plain
+permit(
+  principal in THVGroup::"github-users",
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource in Backend::"github"
+);
+```
+
+Policies that admit tools by annotation do not match the sign-in tool, because it
+has none. Users then see no sign-in tool for that backend. To show it, add a
+permit for its name with the same principal condition as the backend's other
+permits:
+
+```plain
+permit(
+  principal in THVGroup::"github-users",
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource in Backend::"github"
+) when { resource.name == "github_sign_in" };
+```
+
+A policy that lists tool names admits the sign-in tool only when the list names
+it:
+
+```plain
+permit(
+  principal,
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource
+) when { [Tool::"search", Tool::"github_sign_in"].contains(resource) };
+```
+
+A name-based permit must carry the same principal condition as the permits for
+the backend's other tools. Otherwise users who cannot use the backend still see
+its sign-in tool. Avoid an unscoped `resource.name like "*_sign_in"` when
+backends differ in who may use them, because it shows every backend's sign-in
+tool to every user it matches.
 
 ##### Allow a specific prompt
 

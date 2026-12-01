@@ -140,7 +140,7 @@ func TestRegression_SessionIdentityBinding_SecondPrincipalRejected(t *testing.T)
 	ctx := auth.WithIdentity(context.Background(), &auth.Identity{Token: "attacker-token"})
 	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "t", Arguments: map[string]any{}}}
 
-	res, err := srv.coreToolHandler(sessionID, "t", "")(ctx, req)
+	res, err := srv.coreToolHandler(sessionID, "t", "", false)(ctx, req)
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.True(t, res.IsError, "a second principal must be rejected with an error result")

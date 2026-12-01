@@ -91,13 +91,21 @@ const (
 	defaultHost          = "127.0.0.1"
 	defaultEndpointPath  = "/mcp"
 
-	// capabilityCacheTTL bounds how long the per-identity aggregated capability view is
+	// defaultCapabilityCacheTTL bounds how long the per-identity aggregated capability view is
 	// reused before re-sweeping backends. The core re-aggregates on every call (it holds no
 	// per-session cache), so without this the Serve path does a full backend tools/list sweep
 	// per tool call; a short TTL collapses bursts of calls into ~one sweep while keeping
 	// staleness tighter than the legacy once-per-session refresh.
-	capabilityCacheTTL = 30 * time.Second
+	defaultCapabilityCacheTTL = 30 * time.Second
 )
+
+// cacheTTL returns the capability cache TTL: the default unless a test overrode it.
+func (c *Config) cacheTTL() time.Duration {
+	if c.capabilityCacheTTL != 0 {
+		return c.capabilityCacheTTL
+	}
+	return defaultCapabilityCacheTTL
+}
 
 // heartbeatInterval returns the configured heartbeat interval, or the default
 // when the configured value is zero or negative (unset or invalid).
@@ -121,6 +129,10 @@ type Watcher interface {
 
 // Config holds the Virtual MCP Server configuration.
 type Config struct {
+	// capabilityCacheTTL overrides defaultCapabilityCacheTTL when non-zero; a negative value
+	// disables the cache. Only export_test.go sets it.
+	capabilityCacheTTL time.Duration
+
 	// ScopeAuthorization is passed to the core and used for discovery metadata.
 	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
 	// ScopeChallenge configures refusal encoding; New wires policy and transport together.
@@ -582,7 +594,7 @@ func New(
 	// tools/list per tool call. The cache is keyed on the session binding, platform user ID,
 	// forwarded headers and backend IDs, so it does not serve one caller's view to a caller with
 	// a different issuer, subject or delegated client. It does not key on the caller's tokens.
-	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, capabilityCacheTTL)
+	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, cfg.cacheTTL())
 
 	if err := cfg.validateScopeExecution(); err != nil {
 		return nil, err

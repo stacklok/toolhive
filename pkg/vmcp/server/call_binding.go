@@ -156,8 +156,7 @@ func (s *Server) callBindingRoute(ctx context.Context, identity *auth.Identity, 
 // It returns errListServerNotFound, which the caller answers with 403
 // server_not_found, when server is unknown, hidden from identity by
 // authorization, offers identity nothing, or contributes nothing to the view
-// (its discovery fails, or it is pending the user's connection of its
-// provider), as checkToolCall answers tool_not_found: AS-1 signs
+// (it is pending, or its discovery fails), as checkToolCall answers tool_not_found: AS-1 signs
 // any server name, so the answer must not tell whether a backend the caller
 // cannot see exists. It returns another error, which the caller answers with
 // 503, when server is in identity's view but the core's lists leave it out for

@@ -107,9 +107,9 @@ var actorClaimsNotInExtra = []string{
 
 // reservedBindingClaimNames cannot select a claim binding: registered and
 // structural claims, and nickname, which the WAG draft says must never be
-// used for authorization. The CRD's claim.name CEL rule
-// (mcpexternalauthconfig_types.go) repeats this list; keep them in sync, as
-// for actorClaimsNotInExtra and the actorClaim rule.
+// used for authorization. The list keeps a claim binding from standing in for
+// subject bindings or for registered claim semantics. A CRD rule must repeat
+// it when the CRD gains claim bindings.
 var reservedBindingClaimNames = slices.Concat(actorClaimsNotInExtra,
 	[]string{"nickname", "act", "cnf", "authorization_details", "at_hash", "c_hash"})
 
@@ -151,8 +151,8 @@ func (b JWTBearerSubjectBinding) Clone() JWTBearerSubjectBinding {
 	return b
 }
 
-// label names the binding in error messages without its resources.
-func (b JWTBearerSubjectBinding) label() string {
+// Label names the binding in error messages without its resources.
+func (b JWTBearerSubjectBinding) Label() string {
 	if b.Claim != nil {
 		return fmt.Sprintf("claim %q=%q", b.Claim.Name, b.Claim.Value)
 	}
@@ -195,11 +195,13 @@ type JWTBearerGrantPolicy struct {
 	// identifier — a bare resource audience is deliberately not accepted
 	// here, that would let any RFC 8707 resource-scoped token satisfy the
 	// grant instead of only tokens minted for this AS. When empty, the plain
-	// JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-	// the token endpoint and this server's issuer identifier, unless the issuer
-	// is also an allowed resource audience. A configured list replaces both
-	// defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-	// one value matches; the ID-JAG grant refuses any "aud" array with more
+	// JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+	// grants accept the token endpoint and this server's issuer identifier,
+	// unless the issuer is also an allowed resource audience. A configured
+	// list replaces those defaults for every enabled assertion form, plain
+	// included, and must be empty when both jwt_bearer and wag are listed.
+	// The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+	// matches; the ID-JAG and WAG grants refuse any "aud" array with more
 	// than one value.
 	AcceptedAudiences []string `json:"accepted_audiences,omitempty" yaml:"accepted_audiences,omitempty"`
 
@@ -212,7 +214,8 @@ type JWTBearerGrantPolicy struct {
 	// accepted: AcceptedAudiences, when set, must include it, and when empty
 	// the issuer must not also be an allowed audience. wag is opt-in only and
 	// never part of the default; listing it triggers the same issuer-audience
-	// rule. SubjectBindings are shared by all forms; claim bindings require
+	// rule, and listing it together with jwt_bearer requires an empty
+	// AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
 	// accepted_assertion_types of exactly [wag]. See
 	// docs/arch/17-token-exchange-delegation.md.
 	AcceptedAssertionTypes []JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty" enums:"jwt_bearer,id_jag,wag"` //nolint:lll // struct tag cannot be wrapped
@@ -246,7 +249,7 @@ const (
 	// minted by this issuer acting as IdP for a different resource owner.
 	JWTBearerAssertionTypeIDJAG JWTBearerAssertionType = "id_jag"
 	// JWTBearerAssertionTypeWAG accepts Workload Authorization Grant
-	// assertions (typ: oauth-wag+jwt) from an agent platform; matched by exact typ.
+	// assertions (typ: oauth-wag+jwt) from an agent platform; matched by typ per RFC 7515 section 4.1.9.
 	JWTBearerAssertionTypeWAG JWTBearerAssertionType = "wag"
 )
 
@@ -1570,6 +1573,22 @@ func validateJWTBearerAssertionTypes(ti TrustedIssuer, selfIssuer string, allowe
 			"issuer_url %q: jwt_bearer_grant.subject_bindings with a claim require accepted_assertion_types [wag]",
 			ti.IssuerURL)
 	}
+	// ValidateJWTBearerAssertion replaces the caller's default audiences with
+	// AcceptedAudiences for every form. With [jwt_bearer, wag] and a list that
+	// names the issuer, a plain assertion with aud = issuer would pass and skip
+	// the WAG rules (single aud, required jti, cnf refusal). [jwt_bearer, id_jag]
+	// deliberately keeps its existing behaviour: the same gap predates wag,
+	// and refusing it could break configs that omit accepted_assertion_types,
+	// which default to [jwt_bearer, id_jag].
+	if slices.Contains(policy.AcceptedAssertionTypes, JWTBearerAssertionTypeJWTBearer) &&
+		slices.Contains(policy.AcceptedAssertionTypes, JWTBearerAssertionTypeWAG) &&
+		len(policy.AcceptedAudiences) > 0 {
+		return fmt.Errorf(
+			"issuer_url %q: jwt_bearer_grant.accepted_audiences must be empty when accepted_assertion_types "+
+				"lists both jwt_bearer and wag; a configured list also applies to plain assertions, "+
+				"which would then accept the authorization server issuer as aud",
+			ti.IssuerURL)
+	}
 	// Only an explicit id_jag or wag triggers this: the unset default must not
 	// break existing plain-only configs whose audiences name just the token
 	// endpoint. An empty accepted_audiences already accepts the issuer for
@@ -1606,18 +1625,18 @@ func validateJWTBearerSubjectBindings(ti TrustedIssuer, bindings []JWTBearerSubj
 			return err
 		}
 		if len(binding.AllowedResources) == 0 {
-			return fmt.Errorf("issuer_url %q: jwt_bearer_grant %s has no allowed_resources", ti.IssuerURL, binding.label())
+			return fmt.Errorf("issuer_url %q: jwt_bearer_grant %s has no allowed_resources", ti.IssuerURL, binding.Label())
 		}
 		for _, resource := range binding.AllowedResources {
 			if resource == "" || resource == anyDelegateClient {
 				return fmt.Errorf(
 					"issuer_url %q: jwt_bearer_grant %s has an empty or wildcard resource",
-					ti.IssuerURL, binding.label())
+					ti.IssuerURL, binding.Label())
 			}
 			if err := server.ValidateAudienceURI(resource); err != nil {
 				return fmt.Errorf(
 					"issuer_url %q: jwt_bearer_grant %s resource %q is invalid: %w",
-					ti.IssuerURL, binding.label(), resource, err)
+					ti.IssuerURL, binding.Label(), resource, err)
 			}
 		}
 	}
@@ -1646,13 +1665,17 @@ func validateJWTBearerBindingSelector(
 	case binding.Subject != "":
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_bindings[%d] must set exactly one of subject and claim",
 			ti.IssuerURL, i)
-	case binding.Claim.Name == "":
+	case strings.TrimSpace(binding.Claim.Name) == "":
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_bindings[%d].claim.name is required", ti.IssuerURL, i)
+	case binding.Claim.Name != strings.TrimSpace(binding.Claim.Name):
+		return fmt.Errorf(
+			"issuer_url %q: jwt_bearer_grant.subject_bindings[%d].claim.name must not have leading or trailing whitespace",
+			ti.IssuerURL, i)
 	case slices.Contains(reservedBindingClaimNames, binding.Claim.Name):
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_bindings[%d] claim name %q is reserved and cannot select a binding",
 			ti.IssuerURL, i, binding.Claim.Name)
 	case binding.Claim.Value == "":
-		return fmt.Errorf("issuer_url %q: jwt_bearer_grant %s has an empty claim value", ti.IssuerURL, binding.label())
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant %s has an empty claim value", ti.IssuerURL, binding.Label())
 	}
 	return nil
 }

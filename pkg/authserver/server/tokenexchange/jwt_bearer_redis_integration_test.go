@@ -75,7 +75,7 @@ func TestJWTBearerHandler_RedisBacked(t *testing.T) {
 	}
 
 	// The stub validator ignores the raw assertion's claims entirely, but
-	// validateAssertionType still parses it as a real signed JWT before the
+	// classifyAssertionType still parses it as a real signed JWT before the
 	// stub even runs, so it must be syntactically valid.
 	tj := newTestJWKS(t)
 	req := fosite.NewAccessRequest(&session.Session{})

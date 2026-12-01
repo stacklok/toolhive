@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package tokenexchange
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ory/fosite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
+)
+
+const (
+	wagTestSubject = "agent-7f3a"
+	wagTestJTI     = "wag-jti"
+	wagTestRole    = "databases-team"
+)
+
+// wagTestIssuers returns the resolved test issuer with the given assertion
+// types. With exactly [wag] its only binding is the claim binding
+// roles=databases-team; otherwise it keeps testRedemptionIssuer's subject
+// binding, since claim bindings need exactly [wag].
+func wagTestIssuers(t *testing.T, types ...JWTBearerAssertionType) []TrustedIssuer {
+	t.Helper()
+	issuer := testRedemptionIssuer(idJAGTestIssuer, nil, types...)
+	if len(types) == 1 && types[0] == JWTBearerAssertionTypeWAG {
+		issuer.JWTBearerGrant.SubjectBindings = []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: wagTestRole},
+			AllowedResources: []string{idJAGTestResource},
+		}}
+	}
+	resolved, err := ResolveJWTBearerGrantPolicies([]TrustedIssuer{issuer})
+	require.NoError(t, err)
+	return resolved
+}
+
+// validWAGClaims returns the verified claims of a WAG the [wag] test issuer
+// accepts for idJAGTestResource.
+func validWAGClaims(subject string) *ValidatedClaims {
+	now := time.Now()
+	return &ValidatedClaims{
+		Issuer:   idJAGTestIssuer,
+		Subject:  subject,
+		JWTID:    wagTestJTI,
+		Audience: []string{idJAGTestASIssuer},
+		IssuedAt: now,
+		Expiry:   now.Add(time.Minute),
+		Claims: map[string]any{
+			"iss":   idJAGTestIssuer,
+			"sub":   subject,
+			"roles": []any{"web-team", wagTestRole},
+		},
+		Extra: map[string]any{},
+	}
+}
+
+type wagFixture struct {
+	handler   *JWTBearerHandler
+	validator *testJWTBearerAssertionValidator
+	consumer  *recordingAssertionConsumer
+}
+
+func newWAGFixture(t *testing.T, claims *ValidatedClaims, issuers []TrustedIssuer) wagFixture {
+	t.Helper()
+	validator := &testJWTBearerAssertionValidator{claims: claims}
+	consumer := &recordingAssertionConsumer{}
+	deps := testIssuanceDeps(validator, issuers)
+	deps.config.AccessTokenIssuer = idJAGTestASIssuer
+	deps.allowedAudiences = []string{idJAGTestResource}
+	deps.consumer = consumer
+	return wagFixture{handler: newTestJWTBearerHandler(t, deps), validator: validator, consumer: consumer}
+}
+
+func newWAGRequest(t *testing.T, typ any, resource ...string) *fosite.AccessRequest {
+	t.Helper()
+	return newWAGRequestWithForm(t, typ, nil, resource...)
+}
+
+func newWAGRequestWithForm(t *testing.T, typ any, extra url.Values, resource ...string) *fosite.AccessRequest {
+	t.Helper()
+	form := url.Values{"assertion": {signAssertionWithType(t, newTestJWKS(t), typ)}}
+	for k, v := range extra {
+		form[k] = v
+	}
+	if len(resource) > 0 {
+		form["resource"] = resource
+	}
+	return newJWTBearerRequest(form)
+}
+
+func TestJWTBearerHandler_WAGIssuesToken(t *testing.T) {
+	t.Parallel()
+
+	// Agents the server has never seen are accepted on their first request:
+	// only the platform's claims decide.
+	for _, subject := range []string{wagTestSubject, "agent-never-seen"} {
+		t.Run(subject, func(t *testing.T) {
+			t.Parallel()
+			claims := validWAGClaims(subject)
+			claims.Claims["nickname"] = "db-bot"
+			claims.Claims["act"] = map[string]any{"sub": "orchestrator"}
+			claims.Extra["act"] = map[string]any{"sub": "orchestrator"}
+			f := newWAGFixture(t, claims, wagTestIssuers(t, JWTBearerAssertionTypeWAG))
+			req := newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource)
+
+			require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(), req))
+
+			assert.Equal(t, []string{testTokenEndpoint, idJAGTestASIssuer}, f.validator.gotDefaults,
+				"a WAG's default audiences are the token endpoint and this server's issuer")
+			assert.Equal(t, jwtBearerReplayPurpose, f.consumer.purpose)
+			assert.Equal(t, idJAGTestIssuer, f.consumer.issuer)
+			assert.Equal(t, wagTestJTI, f.consumer.key)
+
+			issued, ok := req.GetSession().(*session.Session)
+			require.True(t, ok)
+			assert.Equal(t, idJAGTestIssuer+"#"+subject, issued.GetSubject())
+			clientID := req.GetClient().GetID()
+			assert.Equal(t, jwtBearerClientID(idJAGTestIssuer, subject), clientID)
+			assert.True(t, strings.HasPrefix(clientID, storage.SyntheticClientIDPrefix+"jwt-bearer-"))
+			assert.Equal(t, true, issued.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+			for _, name := range []string{"act", "roles", "nickname"} {
+				assert.NotContains(t, issued.JWTClaims.Extra, name, "platform claims are not copied into the token")
+			}
+			assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+			assert.Empty(t, req.GetGrantedScopes())
+
+			resp := fosite.NewAccessResponse()
+			require.NoError(t, f.handler.PopulateTokenEndpointResponse(context.Background(), req, resp))
+			assert.NotEmpty(t, resp.GetAccessToken())
+			assert.Nil(t, resp.GetExtra("refresh_token"), "a WAG redemption issues no refresh token")
+		})
+	}
+}
+
+func TestJWTBearerHandler_WAGMediaTypeIsRedeemed(t *testing.T) {
+	t.Parallel()
+
+	f := newWAGFixture(t, validWAGClaims(wagTestSubject), wagTestIssuers(t, JWTBearerAssertionTypeWAG))
+	req := newWAGRequest(t, "application/"+oauthproto.JWTTypeWAG, idJAGTestResource)
+
+	require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(), req))
+
+	assert.Equal(t, wagTestJTI, f.consumer.key)
+	assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+}
+
+// TestJWTBearerHandler_WAGSubjectBinding pins that a [wag] issuer may still
+// bind an exact subject.
+func TestJWTBearerHandler_WAGSubjectBinding(t *testing.T) {
+	t.Parallel()
+
+	issuer := testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeWAG)
+	issuers, err := ResolveJWTBearerGrantPolicies([]TrustedIssuer{issuer})
+	require.NoError(t, err)
+	claims := validWAGClaims(idJAGTestSubject)
+	delete(claims.Claims, "roles")
+	f := newWAGFixture(t, claims, issuers)
+
+	require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(),
+		newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource)))
+}
+
+func TestJWTBearerHandler_WAG(t *testing.T) {
+	t.Parallel()
+
+	const (
+		notEnabled     = "invalid_assertion: The WAG assertion issuer is not enabled for this grant."
+		resourceDenied = "resource_denied"
+	)
+	wagOnly := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	tests := []struct {
+		name         string
+		types        []JWTBearerAssertionType
+		mutate       func(*ValidatedClaims)
+		validatorErr error
+		consumerErr  error
+		typ          any
+		resource     []string
+		form         url.Values
+		wantCode     string
+		wantDesc     string
+		wantErrIs    error
+		wantConsumed bool
+	}{
+		{
+			name:     "issuer with unset types does not accept a WAG",
+			wantCode: "invalid_grant", wantDesc: notEnabled,
+		},
+		{
+			name:     "issuer accepting only plain assertions does not accept a WAG",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer},
+			wantCode: "invalid_grant", wantDesc: notEnabled,
+		},
+		{
+			name:     "plain assertion to a [wag]-only issuer",
+			types:    wagOnly,
+			typ:      "JWT",
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The JWT bearer assertion issuer is not enabled for this grant.",
+		},
+		{
+			name:         "assertion that fails verification",
+			types:        wagOnly,
+			validatorErr: errors.New("bad signature"),
+			wantCode:     "invalid_grant",
+			wantDesc:     "invalid_assertion: The WAG assertion is invalid or could not be verified.",
+		},
+		{
+			name:     "multi-valued aud",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.Audience = []string{idJAGTestASIssuer, testTokenEndpoint} },
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The WAG assertion aud must name exactly one audience.",
+		},
+		{
+			name:  "cnf claim",
+			types: wagOnly,
+			mutate: func(c *ValidatedClaims) {
+				c.Claims["cnf"] = map[string]any{"jkt": "thumbprint"}
+				c.Extra["cnf"] = map[string]any{"jkt": "thumbprint"}
+			},
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The WAG assertion must not carry a 'cnf' claim.",
+		},
+		{
+			name:     "authorization_details claim",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.Claims[authorizationDetailsParam] = []any{} },
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The assertion must not carry an 'authorization_details' claim.",
+		},
+		{
+			name:     "missing jti",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.JWTID = "" },
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The WAG assertion must carry a 'jti' claim.",
+		},
+		{
+			name:     "lifetime longer than max_assertion_age",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.IssuedAt = time.Now().Add(-2 * time.Hour) },
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The JWT bearer assertion exceeds the configured maximum age.",
+		},
+		{
+			name:      "missing resource",
+			types:     wagOnly,
+			resource:  []string{},
+			wantErrIs: fosite.ErrInvalidRequest,
+		},
+		{
+			name:      "repeated resource is refused rather than taking the first value",
+			types:     wagOnly,
+			resource:  []string{idJAGTestResource, idJAGTestResource},
+			wantErrIs: fosite.ErrInvalidRequest,
+		},
+		{
+			name:     "authorization_details parameter",
+			types:    wagOnly,
+			form:     url.Values{authorizationDetailsParam: {"[]"}},
+			wantCode: "invalid_authorization_details", wantDesc: "parameter_not_allowed",
+		},
+		{
+			name:     "repeated authorization_details parameter",
+			types:    wagOnly,
+			form:     url.Values{authorizationDetailsParam: {"[]", "[]"}},
+			wantCode: "invalid_request", wantDesc: "The authorization_details parameter must not be repeated.",
+		},
+		{
+			name:     "claim value does not match",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.Claims["roles"] = []any{"web-team"} },
+			wantCode: "invalid_target", wantDesc: resourceDenied,
+		},
+		{
+			name:     "claim absent",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { delete(c.Claims, "roles") },
+			wantCode: "invalid_target", wantDesc: resourceDenied,
+		},
+		{
+			name:  "nickname never stands in for the bound claim",
+			types: wagOnly,
+			mutate: func(c *ValidatedClaims) {
+				delete(c.Claims, "roles")
+				c.Claims["nickname"] = wagTestRole
+			},
+			wantCode: "invalid_target", wantDesc: resourceDenied,
+		},
+		{
+			name:     "resource not listed by the matching binding",
+			types:    wagOnly,
+			resource: []string{"https://other.example.com"},
+			wantCode: "invalid_target", wantDesc: resourceDenied,
+		},
+		{
+			name:         "replayed assertion",
+			types:        wagOnly,
+			consumerErr:  fosite.ErrJTIKnown,
+			wantCode:     "invalid_grant",
+			wantDesc:     "invalid_assertion: The JWT bearer assertion has already been used.",
+			wantConsumed: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			claims := validWAGClaims(wagTestSubject)
+			if tt.mutate != nil {
+				tt.mutate(claims)
+			}
+			f := newWAGFixture(t, claims, wagTestIssuers(t, tt.types...))
+			f.validator.err = tt.validatorErr
+			f.consumer.err = tt.consumerErr
+			typ := tt.typ
+			if typ == nil {
+				typ = oauthproto.JWTTypeWAG
+			}
+			resource := tt.resource
+			if resource == nil {
+				resource = []string{idJAGTestResource}
+			}
+
+			err := f.handler.HandleTokenEndpointRequest(context.Background(),
+				newWAGRequestWithForm(t, typ, tt.form, resource...))
+
+			if tt.wantErrIs != nil {
+				require.ErrorIs(t, err, tt.wantErrIs)
+			} else {
+				requireRefusal(t, err, tt.wantCode, tt.wantDesc)
+			}
+			if tt.wantConsumed {
+				assert.Equal(t, wagTestJTI, f.consumer.key)
+			} else {
+				assert.Empty(t, f.consumer.key, "a refused assertion must not be consumed")
+			}
+		})
+	}
+}

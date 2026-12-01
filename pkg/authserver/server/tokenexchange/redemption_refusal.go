@@ -22,7 +22,7 @@ const (
 	// reasonSubjectUnknown marks a valid ID-JAG whose subject is not allowed
 	// here.
 	reasonSubjectUnknown = "subject_unknown"
-	// reasonResourceDenied marks a valid ID-JAG whose subject may not obtain a
+	// reasonResourceDenied marks a valid ID-JAG or WAG that may not obtain a
 	// token for the requested resource.
 	reasonResourceDenied = "resource_denied"
 	// reasonActorDenied marks a valid ID-JAG whose actor is not allowed here.

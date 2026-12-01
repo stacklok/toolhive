@@ -1925,6 +1925,36 @@ func TestValidateJWTBearerSubjectBindings_Claims(t *testing.T) {
 			wantErr:  prefix + ".subject_bindings[1].claim.name is required",
 		},
 		{
+			name:     "claim name with leading space",
+			types:    wagOnly,
+			bindings: []JWTBearerSubjectBinding{claim(" roles", "db", resource)},
+			wantErr:  prefix + ".subject_bindings[0].claim.name must not have leading or trailing whitespace",
+		},
+		{
+			name:     "claim name with trailing space",
+			types:    wagOnly,
+			bindings: []JWTBearerSubjectBinding{claim("roles ", "db", resource)},
+			wantErr:  prefix + ".subject_bindings[0].claim.name must not have leading or trailing whitespace",
+		},
+		{
+			name:     "whitespace-only claim name",
+			types:    wagOnly,
+			bindings: []JWTBearerSubjectBinding{claim(" ", "db", resource)},
+			wantErr:  prefix + ".subject_bindings[0].claim.name is required",
+		},
+		{
+			name:     "padded nickname is a whitespace error, not a reserved one",
+			types:    wagOnly,
+			bindings: []JWTBearerSubjectBinding{claim(" nickname", "db", resource)},
+			wantErr:  prefix + ".subject_bindings[0].claim.name must not have leading or trailing whitespace",
+		},
+		{
+			name:     "padded sub is a whitespace error, not a reserved one",
+			types:    wagOnly,
+			bindings: []JWTBearerSubjectBinding{claim(" sub", "agent", resource)},
+			wantErr:  prefix + ".subject_bindings[0].claim.name must not have leading or trailing whitespace",
+		},
+		{
 			name:     "nickname is reserved",
 			types:    wagOnly,
 			bindings: []JWTBearerSubjectBinding{claim("nickname", "db", resource)},
@@ -1995,12 +2025,29 @@ func TestValidateJWTBearerGrantPolicy_WAGRequirements(t *testing.T) {
 	t.Parallel()
 
 	subjectBindings := []JWTBearerSubjectBinding{{Subject: "agent", AllowedResources: []string{"https://api.example.com/resource"}}}
+	wagOnly := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	plainAndWAG := []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeWAG}
+	plainAndIDJAG := []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeIDJAG}
+	const plainAndWAGWithList = `issuer_url "` + testExternalIssuer + `": jwt_bearer_grant.accepted_audiences must be empty ` +
+		"when accepted_assertion_types lists both jwt_bearer and wag; a configured list also applies to plain assertions, " +
+		"which would then accept the authorization server issuer as aud"
 	tests := []struct {
 		name      string
+		types     []JWTBearerAssertionType
 		audiences []string
 		allowed   []string
 		wantErr   string
 	}{
+		{
+			name: "jwt_bearer and wag with the issuer listed", types: plainAndWAG,
+			audiences: []string{testIssuer}, wantErr: plainAndWAGWithList,
+		},
+		{
+			name: "jwt_bearer and wag with another audience listed fails before the issuer check", types: plainAndWAG,
+			audiences: []string{"https://other-auth.example.com"}, wantErr: plainAndWAGWithList,
+		},
+		{name: "jwt_bearer and wag with no list", types: plainAndWAG},
+		{name: "jwt_bearer and id_jag with the issuer listed", types: plainAndIDJAG, audiences: []string{testIssuer}},
 		{name: "no accepted audiences, the issuer is the default"},
 		{
 			name:    "issuer is also an allowed audience",
@@ -2020,10 +2067,14 @@ func TestValidateJWTBearerGrantPolicy_WAGRequirements(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			types := tt.types
+			if types == nil {
+				types = wagOnly
+			}
 			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: &JWTBearerGrantPolicy{
 				MaxAssertionAge:        "1h",
 				SubjectBindings:        subjectBindings,
-				AcceptedAssertionTypes: []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+				AcceptedAssertionTypes: types,
 				AcceptedAudiences:      tt.audiences,
 			}}, testIssuer, tt.allowed)
 			if tt.wantErr == "" {

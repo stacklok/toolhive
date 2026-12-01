@@ -24,7 +24,7 @@ type issuanceDeps struct {
 	strategy         oauth2.AccessTokenStrategy
 	tokenStorage     oauth2.AccessTokenStorage
 	trustedIssuers   []TrustedIssuer // resolved, NOT filtered by assertion type
-	allowedAudiences []string        // only the ID-JAG handler reads it
+	allowedAudiences []string        // read by grantProfile and the ID-JAG handler
 }
 
 // validate checks every dependency, in this order: validator, token

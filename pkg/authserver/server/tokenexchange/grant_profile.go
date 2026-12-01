@@ -11,7 +11,7 @@ import (
 )
 
 // grantProfile holds the assertion rules shared by the JWT-bearer grant
-// profiles that name this server as their audience (ID-JAG today).
+// profiles that name this server as their audience: ID-JAG and WAG.
 type grantProfile struct {
 	// noun names the assertion in refusal hints, e.g. "ID-JAG assertion".
 	noun          string
@@ -32,29 +32,36 @@ type grantProfile struct {
 	issuerIsResource bool
 }
 
-// grantProfile builds the ID-JAG profile from the compose-time dependencies.
-// It fixes the ID-JAG wording and default-audience policy, so a profile for
-// another assertion type builds its own grantProfile value with its own noun.
+// grantProfile builds a grant profile from the compose-time dependencies.
+// noun names the assertion in refusal hints, for example "ID-JAG assertion".
 // asIssuer is this server's issuer identifier as the caller read it once at
 // compose time, so the caller and the profile's issuerIsResource decision use
 // the same value.
-func (d issuanceDeps) grantProfile(asIssuer string) grantProfile {
+func (d issuanceDeps) grantProfile(noun, asIssuer string) grantProfile {
 	return grantProfile{
-		noun:             "ID-JAG assertion",
+		noun:             noun,
 		tokenEndpoint:    d.tokenEndpoint,
 		issuer:           d.config,
 		issuerIsResource: asIssuer != "" && slices.Contains(d.allowedAudiences, asIssuer),
 	}
 }
 
-// defaultAudiences is what an ID-JAG's aud may name when the issuer's policy
-// configures no accepted_audiences. Draft section 4.4.1 makes the resource
-// AS's issuer identifier the aud, so it is accepted along with the token
-// endpoint. This is safe because an ID-JAG is already refused as an RFC 8693
-// subject token and as an access token (typ checks), a plain JWT with aud =
-// issuer goes to the plain handler, which still accepts only the token
-// endpoint, and the issuer and token endpoint both name this server. The
-// issuer is left out when it is also a resource audience (issuerIsResource).
+// defaultAudiences is what a profile's assertion aud may name when the
+// issuer's policy configures no accepted_audiences. The ID-JAG and WAG drafts
+// make the resource AS's issuer identifier the aud (ID-JAG draft section
+// 4.4.1), so it is accepted along with the token endpoint.
+//
+// Accepting the issuer is safe only if the profile's assertion typ is refused
+// on the RFC 8693 subject-token path and the access-token path
+// (oauthproto.IsAuthorizationGrantJWT, used by rejectAuthorizationGrantType
+// and pkg/auth's token validator). Otherwise an assertion with aud = issuer
+// could also be presented to this server as a subject token or an access
+// token. A profile for a new assertion type must add its typ to that check
+// first. When the issuer's accepted_audiences is unset, a plain JWT with aud =
+// issuer takes the plain branch, which still accepts only the token endpoint.
+// A configured list replaces the defaults for every form, so validation
+// refuses a list when both jwt_bearer and wag are enabled. The issuer is left
+// out when it is also a resource audience (issuerIsResource).
 func (p grantProfile) defaultAudiences(ctx context.Context) []string {
 	audiences := []string{p.tokenEndpoint}
 	if issuer := p.issuer.GetAccessTokenIssuer(ctx); issuer != "" && !p.issuerIsResource {
@@ -71,11 +78,12 @@ func (p grantProfile) defaultAudiences(ctx context.Context) []string {
 // policy lookup, between the two and keep the order of refusals clients see.
 //
 // An RFC 7800 cnf claim means the issuer expects proof of possession of a key.
-// Draft section 9.11 says a server that cannot verify the confirmation method
-// of an assertion with a cnf claim MUST refuse it. This server cannot verify
-// proof of possession yet, so accepting the assertion would silently drop the
-// key binding the IdP asked for. The refusal stays until proof of possession
-// (DPoP or mTLS) is verified.
+// This is stricter than the WAG draft, which has no cnf rule; it follows the
+// ID-JAG draft (section 9.11), which says a server that cannot verify the
+// confirmation method of an assertion with a cnf claim MUST refuse it. This
+// server cannot verify proof of possession yet, so accepting the assertion
+// would silently drop the key binding the IdP asked for. The refusal stays
+// until proof of possession (DPoP or mTLS) is verified.
 func (p grantProfile) validateAssertion(
 	ctx context.Context, v JWTBearerAssertionValidator, assertion string,
 ) (*ValidatedClaims, error) {
@@ -94,8 +102,8 @@ func (p grantProfile) validateAssertion(
 
 // requireJTI refuses an assertion without a jti. Unlike a plain RFC 7523
 // assertion (where many IdPs omit jti and the replay key falls back to an
-// assertion hash), the ID-JAG draft requires jti, and it is what makes the
-// assertion single-use. Absence means the token does not conform; reject
+// assertion hash), the ID-JAG and WAG drafts require jti, and it is what makes
+// the assertion single-use. Absence means the token does not conform; reject
 // rather than fall back. Every handler that calls validateAssertion must call
 // this on the returned claims, or it accepts replayable assertions.
 func (p grantProfile) requireJTI(claims *ValidatedClaims) error {

@@ -3240,14 +3240,14 @@ func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
 		{name: "legacy layout with jwt_bearer", cfg: legacy(jwtBearer), wantErr: wantErr},
 		{name: "legacy layout with wag", cfg: legacy(wag)},
 		{
-			name: "claim binding resource outside allowed_audiences is named by index",
+			name: "claim binding resource outside allowed_audiences is named by its claim",
 			cfg: func() RunConfig {
 				cfg := legacy(wag)
 				cfg.AllowedAudiences = []string{"https://other.example.com"}
 				return cfg
 			}(),
 			wantErr: `trusted_issuers: issuer_url "https://platform.example.com": ` +
-				`jwt_bearer_grant.subject_bindings[0] resource "` + resource + `" is not in allowed_audiences`,
+				`jwt_bearer_grant claim "roles"="db" resource "` + resource + `" is not in allowed_audiences`,
 		},
 	}
 	for _, tt := range tests {

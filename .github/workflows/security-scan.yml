@@ -36,6 +36,40 @@ jobs:
         with:
           persist-credentials: false
 
+      # scan-action downloads Grype from GitHub Releases and checks it against
+      # the release's checksums file, and those downloads fail transiently
+      # (HTTP 618 on the checksums file). The download therefore runs on its
+      # own first, tried up to three times. download-grype adds Grype to the
+      # runner's tool cache only after the checksum passes, and the scan step
+      # below finds it there instead of downloading again. The last attempt is
+      # not continue-on-error, so a persistent failure still fails the job.
+      #
+      # Keep download-grype and scan-action on the same commit so they resolve
+      # the same Grype version. If they drift, the scan step downloads its own
+      # copy, verified the same way, just without these retries.
+      - name: Download Grype
+        id: grype-attempt-1
+        continue-on-error: true
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: Wait before retrying the Grype download
+        if: steps.grype-attempt-1.outcome == 'failure'
+        run: sleep 30
+
+      - name: Download Grype (attempt 2)
+        id: grype-attempt-2
+        if: steps.grype-attempt-1.outcome == 'failure'
+        continue-on-error: true
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
+      - name: Wait before the final Grype download
+        if: steps.grype-attempt-2.outcome == 'failure'
+        run: sleep 60
+
+      - name: Download Grype (attempt 3)
+        if: steps.grype-attempt-2.outcome == 'failure'
+        uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+
       - name: Run Grype vulnerability scanner
         id: grype-scan
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3

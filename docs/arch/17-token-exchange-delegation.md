@@ -3543,6 +3543,9 @@ the view cannot reach the backend, so it does not get the provider-named
 failure. A sign-in tool, when enabled, is in the view. See
 [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for the wire responses and when newly connected providers become visible.
+When a connect answerer is configured, a call that needs the provider is
+answered with a URL elicitation carrying the auth server's connect link; see
+[Answering an authorization-required call with a connect link](10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
 
 ## Implementation
 

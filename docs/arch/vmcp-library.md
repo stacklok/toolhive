@@ -387,6 +387,61 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
   telemetry nothing is recorded. Count answers in your decorator if you need
   a dedicated metric.
 
+#### Letting vMCP produce the answer
+
+Instead of a decorator, you can set a `ConnectAnswerer` on `server.Config` or
+`core.Config`. When a `tools/call` fails because the user has not connected
+the provider (a listed sign-in tool, or a real tool whose credential read
+needs authorization), the core calls it and returns the answer it gives:
+
+```go
+cfg.ConnectAnswerer = func(ctx context.Context, req vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+	e, err := vmcp.NewURLElicitation("connect-"+req.Provider+"-"+newID(),
+		"https://connect.example.com/"+req.Provider,
+		"Connect your "+req.Provider+" account to use the "+req.BackendID+" server.")
+	if err != nil {
+		return nil, err
+	}
+	return vmcp.NewURLElicitationRequiredError(e)
+}
+```
+
+`ConnectRequest` has the caller's `Identity` (nil for an anonymous caller),
+the `Provider`, the `BackendID` and the `ToolName`. Treat the identity as
+read-only and do not log it. The function runs on every call that needs a
+connect, so it must be safe for concurrent use. Return nil to keep the plain
+"requires upstream authorization" result. An error is treated like nil and
+logged at `DEBUG`. Put nothing sensitive in the URL, as above.
+
+- **The default.** When `server.Config.AuthServer` is set and `ConnectAnswerer`
+  is nil, `server.New` answers with the embedded auth server's fixed
+  `/oauth/connect?provider=<name>` link, only for tokens that auth server
+  issued. It sets a plain-text fallback that names the provider and the
+  backend and says how to connect without giving a link, so clients
+  without URL mode get a readable `isError` result and not a protocol error.
+  An explicit `ConnectAnswerer` always wins. The default link's
+  auth server stores the row under whoever signs in at the identity provider,
+  without checking that this is the user whose call was answered. That is the
+  accepted trade-off described in
+  [Who gets connected](11-auth-server-storage.md#who-gets-connected), and it
+  stands in for the "Verify who opens the page" obligation above.
+- **No default with `core.New`.** An embedder that builds the core with
+  `core.New` and serves it with `Serve` gets no default answerer. Set
+  `core.Config.ConnectAnswerer` if you want one.
+- **Decorators.** The core's answer replaces the error unwrapped, and
+  `URLElicitationRequiredError` has no `Unwrap`. So when an answerer is set, a
+  `VMCP` decorator that inspects the core's error for
+  `DelegatedAuthRequiredError` no longer finds it. Only a decorator that
+  answers before, or instead of, calling the core still wins. A `BackendClient` decorator sits below the conversion, so
+  an answer it returns is not passed to the connect answerer.
+- **Code mode.** A script's tool call goes through the core, so the answerer
+  runs, but a script cannot carry an elicitation. It receives the answer's
+  `Error()` text, "URL elicitation required: Connect your X account to use the
+  Y server.", never the URL.
+- **Not converted.** Composite tools, `resources/read`, `prompts/get` and an
+  unavailable credential (`-32603`) keep their current answers. See
+  [the architecture page](10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
+
 vMCP meets the spec's requirement to bind the elicitation to the requesting
 user by rendering it in-band, on the same authenticated request, and holding
 no state: there is no elicitation ID to look up later and nothing a different

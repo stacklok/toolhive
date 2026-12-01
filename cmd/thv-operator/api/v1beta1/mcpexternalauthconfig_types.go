@@ -708,6 +708,20 @@ type JWTBearerSubjectBinding struct {
 	// +kubebuilder:validation:items:Pattern=`^https?://[^[:space:]]+$`
 	// +listType=atomic
 	AllowedResources []string `json:"allowedResources"`
+
+	// Scopes are the scopes this binding may grant for each of its
+	// allowedResources. Only allowed when acceptedAssertionTypes is exactly
+	// ["wag"]; the auth server refuses it otherwise when it validates the
+	// policy. Every value must be in the server's supported scopes: the
+	// oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+	// config, or openid, profile, email and offline_access when those are empty.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +listType=set
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // The reserved names in the rule below mirror reservedBindingClaimNames in
@@ -3300,6 +3314,7 @@ func BuildJWTBearerSubjectBindings(bindings []JWTBearerSubjectBinding) []tokenex
 		converted[i] = tokenexchange.JWTBearerSubjectBinding{
 			Subject:          binding.Subject,
 			AllowedResources: slices.Clone(binding.AllowedResources),
+			Scopes:           slices.Clone(binding.Scopes),
 		}
 		if binding.Claim != nil {
 			converted[i].Claim = &tokenexchange.JWTBearerClaimMatch{Name: binding.Claim.Name, Value: binding.Claim.Value}

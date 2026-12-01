@@ -2666,6 +2666,7 @@ resources. It matches either an exact subject or one asserted claim value.
 | `subject` _string_ | Subject is an exact assertion sub value. Wildcards are not supported. |  | MaxLength: 256 <br />MinLength: 1 <br />Pattern: `^[^*]+$` <br />Optional: \{\} <br /> |
 | `claim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | Claim matches a claim the agent platform asserts instead of the subject,<br />so any agent with that claim value is authorized without being listed.<br />Only allowed when acceptedAssertionTypes is exactly ["wag"]. |  | Optional: \{\} <br /> |
 | `allowedResources` _string array_ | AllowedResources is the exact set of RFC 8707 resources this binding may<br />request. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br /> |
+| `scopes` _string array_ | Scopes are the scopes this binding may grant for each of its<br />allowedResources. Only allowed when acceptedAssertionTypes is exactly<br />["wag"]; the auth server refuses it otherwise when it validates the<br />policy. Every value must be in the server's supported scopes: the<br />oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this<br />config, or openid, profile, email and offline_access when those are empty. |  | MaxItems: 50 <br />MinItems: 1 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.KubernetesServiceAccountOIDCConfig

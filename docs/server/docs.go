@@ -1288,6 +1288,14 @@ const docTemplate = `{
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
                     },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "subject": {
                         "type": "string"
                     }
@@ -6044,6 +6052,14 @@ const docTemplate = `{
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"

@@ -571,7 +571,8 @@ components:
         accepted_assertion_types:
           description: |-
             AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-            for the canonical config path; unset accepts both jwt_bearer and id_jag.
+            for the canonical config path; unset accepts both jwt_bearer and id_jag,
+            and wag only when listed.
           items:
             $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType'
           type: array
@@ -1569,10 +1570,12 @@ components:
       enum:
       - jwt_bearer
       - id_jag
+      - wag
       type: string
       x-enum-varnames:
       - JWTBearerAssertionTypeJWTBearer
       - JWTBearerAssertionTypeIDJAG
+      - JWTBearerAssertionTypeWAG
     github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding:
       properties:
         allowed_resources:
@@ -1580,6 +1583,8 @@ components:
             type: string
           type: array
           uniqueItems: false
+        claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
         subject:
           type: string
       type: object
@@ -5771,6 +5776,13 @@ components:
           description: TokenURL is the OAuth 2.0 token endpoint URL
           type: string
       type: object
+    tokenexchange.JWTBearerClaimMatch:
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+      type: object
     tokenexchange.JWTBearerGrantPolicy:
       description: |-
         JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
@@ -5790,12 +5802,17 @@ components:
             redeemed on the credential-free plain path; set {jwt_bearer} to refuse
             ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
             accepted: AcceptedAudiences, when set, must include it, and when empty
-            the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+            the issuer must not also be an allowed audience. wag is opt-in only and
+            never part of the default; listing it triggers the same issuer-audience
+            rule, and listing it together with jwt_bearer requires an empty
+            AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+            accepted_assertion_types of exactly [wag]. See
             docs/arch/17-token-exchange-delegation.md.
           items:
             enum:
             - jwt_bearer
             - id_jag
+            - wag
             type: string
           type: array
           uniqueItems: false
@@ -5809,11 +5826,13 @@ components:
             identifier — a bare resource audience is deliberately not accepted
             here, that would let any RFC 8707 resource-scoped token satisfy the
             grant instead of only tokens minted for this AS. When empty, the plain
-            JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-            the token endpoint and this server's issuer identifier, unless the issuer
-            is also an allowed resource audience. A configured list replaces both
-            defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-            one value matches; the ID-JAG grant refuses any "aud" array with more
+            JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+            grants accept the token endpoint and this server's issuer identifier,
+            unless the issuer is also an allowed resource audience. A configured
+            list replaces those defaults for every enabled assertion form, plain
+            included, and must be empty when both jwt_bearer and wag are listed.
+            The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+            matches; the ID-JAG and WAG grants refuse any "aud" array with more
             than one value.
           items:
             type: string
@@ -5834,6 +5853,8 @@ components:
             type: string
           type: array
           uniqueItems: false
+        claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
         subject:
           type: string
       type: object

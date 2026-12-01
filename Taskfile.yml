@@ -81,9 +81,16 @@ tasks:
 
   helm-docs:
     desc: Generate Helm chart documentation
+    vars:
+      # Pinned because the generated READMEs are checked for freshness in CI,
+      # and helm-docs output changes between releases (v1.15.1 dropped the
+      # trailing blank line), so an unpinned install fails every PR when a
+      # new release lands. `go run` uses this version even when a different
+      # helm-docs is on PATH. Keep in sync with the "Setup helm-docs" steps in
+      # create-release-pr.yml, release-notes.yml and claude.yml.
+      HELM_DOCS_VERSION: v1.15.1
     cmds:
-      - command -v helm-docs >/dev/null 2>&1 || go install github.com/norwoodj/helm-docs/cmd/helm-docs@latest
-      - helm-docs --chart-search-root=deploy/charts
+      - go run github.com/norwoodj/helm-docs/cmd/helm-docs@{{.HELM_DOCS_VERSION}} --chart-search-root=deploy/charts
 
   helm-unittest:
     desc: Run helm-unittest suites against the Helm charts
@@ -96,11 +103,29 @@ tasks:
       # no provenance, so the install fails without --verify=false. Helm 3 has
       # no --verify flag at all and rejects it as unknown, so probe for the flag
       # instead of making Helm 4 a hard requirement for chart contributors.
-      - >-
-        helm plugin list | grep -q unittest ||
-        helm plugin install https://github.com/helm-unittest/helm-unittest
-        --version {{.HELM_UNITTEST_VERSION}}
-        $(helm plugin install --help | grep -qE '^\s+--verify\b' && echo --verify=false)
+      #
+      # The plugin's install hook downloads its binary from GitHub Releases and
+      # checks it against the release's checksum file. Those downloads fail
+      # transiently, so the install is retried. A failed hook leaves the plugin
+      # registered without its binary, and Helm refuses to install over it, so
+      # each failed attempt is uninstalled before the next one. Every attempt
+      # runs the same checksum check.
+      - |
+        verify_flag=$(helm plugin install --help | grep -qE '^\s+--verify\b' && echo --verify=false)
+        attempt=1
+        until helm plugin list | grep -q unittest; do
+          if helm plugin install https://github.com/helm-unittest/helm-unittest --version {{.HELM_UNITTEST_VERSION}} $verify_flag; then
+            break
+          fi
+          helm plugin uninstall unittest >/dev/null 2>&1 || true
+          if [ "$attempt" -ge 3 ]; then
+            echo "helm-unittest install failed after $attempt attempts" >&2
+            exit 1
+          fi
+          echo "helm-unittest install failed (attempt $attempt), retrying in $((attempt * 15))s" >&2
+          sleep $((attempt * 15))
+          attempt=$((attempt + 1))
+        done
       - helm unittest deploy/charts/operator-crds
       - helm unittest deploy/charts/operator
 

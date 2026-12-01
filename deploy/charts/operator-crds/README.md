@@ -88,4 +88,3 @@ This is a one-time operation. After patching, future upgrades will work as long 
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on contributing to this chart.
-

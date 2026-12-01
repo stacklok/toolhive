@@ -488,9 +488,15 @@ spec:
                                     draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
                                     token endpoint URL. When acceptedAudiences is empty the issuer is
                                     accepted by default, unless it is also listed as an allowed audience
-                                    (resource), which fails startup. Subject bindings are shared between both forms, so
-                                    each binding also authorizes a plain jwt-bearer assertion from that
-                                    subject whenever "jwt_bearer" is accepted.
+                                    (resource), which fails startup. Subject bindings are shared between the
+                                    listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                    from that subject whenever "jwt_bearer" is accepted.
+
+                                    "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                    never part of the default. Claim bindings require exactly ["wag"]. Each
+                                    assertion is single use by jti; with in-memory auth server storage that
+                                    holds per pod, so use Redis storage when the server runs more than one
+                                    replica.
                                   items:
                                     description: |-
                                       JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -498,8 +504,9 @@ spec:
                                     enum:
                                     - jwt_bearer
                                     - id_jag
+                                    - wag
                                     type: string
-                                  maxItems: 2
+                                  maxItems: 3
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: set
@@ -509,7 +516,8 @@ spec:
                                     assertion audiences. When omitted, plain JWT-bearer assertions must name
                                     the token endpoint, and ID-JAG assertions may name the token endpoint or
                                     this server's issuer identifier, unless the issuer is also an allowed
-                                    resource audience. A configured list replaces these defaults.
+                                    resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                    configured list replaces these defaults.
                                   items:
                                     maxLength: 2048
                                     minLength: 1
@@ -530,16 +538,16 @@ spec:
                                   type: string
                                 subjectBindings:
                                   description: |-
-                                    SubjectBindings maps an exact external subject to allowed RFC 8707
-                                    resources.
+                                    SubjectBindings maps an exact external subject, or for WAG an asserted
+                                    claim value, to allowed RFC 8707 resources. Matching bindings combine.
                                   items:
                                     description: |-
-                                      JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                      for one RFC 7523 JWT-bearer assertion identity.
+                                      JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                      resources. It matches either an exact subject or one asserted claim value.
                                     properties:
                                       allowedResources:
                                         description: |-
-                                          AllowedResources is the exact set of RFC 8707 resources this subject may
+                                          AllowedResources is the exact set of RFC 8707 resources this binding may
                                           request.
                                         items:
                                           maxLength: 2048
@@ -550,6 +558,36 @@ spec:
                                         minItems: 1
                                         type: array
                                         x-kubernetes-list-type: atomic
+                                      claim:
+                                        description: |-
+                                          Claim matches a claim the agent platform asserts instead of the subject,
+                                          so any agent with that claim value is authorized without being listed.
+                                          Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                        properties:
+                                          name:
+                                            description: Name is the claim name.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                          value:
+                                            description: Value is the exact string
+                                              the claim must equal or contain.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                        required:
+                                        - name
+                                        - value
+                                        type: object
+                                        x-kubernetes-validations:
+                                        - message: claim name is reserved; use a claim
+                                            the agent platform asserts, such as roles
+                                          rule: '!(self.name in [''sub'', ''iss'',
+                                            ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
+                                            ''name'', ''email'', ''scope'', ''scp'',
+                                            ''may_act'', ''nickname'', ''act'', ''cnf'',
+                                            ''authorization_details'', ''at_hash'',
+                                            ''c_hash''])'
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -559,8 +597,11 @@ spec:
                                         type: string
                                     required:
                                     - allowedResources
-                                    - subject
                                     type: object
+                                    x-kubernetes-validations:
+                                    - message: exactly one of subject or claim must
+                                        be set
+                                      rule: has(self.subject) != has(self.claim)
                                   maxItems: 50
                                   minItems: 1
                                   type: array
@@ -575,8 +616,14 @@ spec:
                                 rule: duration(self.maxAssertionAge) > duration('0s')
                               - message: subjectBindings must not contain duplicate
                                   subjects
-                                rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                                  other.subject == binding.subject).size() == 1)
+                                rule: self.subjectBindings.all(binding, !has(binding.subject)
+                                  || self.subjectBindings.filter(other, has(other.subject)
+                                  && other.subject == binding.subject).size() == 1)
+                              - message: claim bindings require acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                                  || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                                  t == ''wag''))'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -1659,9 +1706,15 @@ spec:
                                 draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
                                 token endpoint URL. When acceptedAudiences is empty the issuer is
                                 accepted by default, unless it is also listed as an allowed audience
-                                (resource), which fails startup. Subject bindings are shared between both forms, so
-                                each binding also authorizes a plain jwt-bearer assertion from that
-                                subject whenever "jwt_bearer" is accepted.
+                                (resource), which fails startup. Subject bindings are shared between the
+                                listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                from that subject whenever "jwt_bearer" is accepted.
+
+                                "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                never part of the default. Claim bindings require exactly ["wag"]. Each
+                                assertion is single use by jti; with in-memory auth server storage that
+                                holds per pod, so use Redis storage when the server runs more than one
+                                replica.
                               items:
                                 description: |-
                                   JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -1669,8 +1722,9 @@ spec:
                                 enum:
                                 - jwt_bearer
                                 - id_jag
+                                - wag
                                 type: string
-                              maxItems: 2
+                              maxItems: 3
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: set
@@ -1680,7 +1734,8 @@ spec:
                                 assertion audiences. When omitted, plain JWT-bearer assertions must name
                                 the token endpoint, and ID-JAG assertions may name the token endpoint or
                                 this server's issuer identifier, unless the issuer is also an allowed
-                                resource audience. A configured list replaces these defaults.
+                                resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                configured list replaces these defaults.
                               items:
                                 maxLength: 2048
                                 minLength: 1
@@ -1696,16 +1751,16 @@ spec:
                               type: string
                             subjectBindings:
                               description: |-
-                                SubjectBindings maps an exact external subject to allowed RFC 8707
-                                resources.
+                                SubjectBindings maps an exact external subject, or for WAG an asserted
+                                claim value, to allowed RFC 8707 resources. Matching bindings combine.
                               items:
                                 description: |-
-                                  JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                  for one RFC 7523 JWT-bearer assertion identity.
+                                  JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                  resources. It matches either an exact subject or one asserted claim value.
                                 properties:
                                   allowedResources:
                                     description: |-
-                                      AllowedResources is the exact set of RFC 8707 resources this subject may
+                                      AllowedResources is the exact set of RFC 8707 resources this binding may
                                       request.
                                     items:
                                       maxLength: 2048
@@ -1716,6 +1771,35 @@ spec:
                                     minItems: 1
                                     type: array
                                     x-kubernetes-list-type: atomic
+                                  claim:
+                                    description: |-
+                                      Claim matches a claim the agent platform asserts instead of the subject,
+                                      so any agent with that claim value is authorized without being listed.
+                                      Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                    properties:
+                                      name:
+                                        description: Name is the claim name.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                      value:
+                                        description: Value is the exact string the
+                                          claim must equal or contain.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                    required:
+                                    - name
+                                    - value
+                                    type: object
+                                    x-kubernetes-validations:
+                                    - message: claim name is reserved; use a claim
+                                        the agent platform asserts, such as roles
+                                      rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                        ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                        ''email'', ''scope'', ''scp'', ''may_act'',
+                                        ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                        ''at_hash'', ''c_hash''])'
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -1725,8 +1809,11 @@ spec:
                                     type: string
                                 required:
                                 - allowedResources
-                                - subject
                                 type: object
+                                x-kubernetes-validations:
+                                - message: exactly one of subject or claim must be
+                                    set
+                                  rule: has(self.subject) != has(self.claim)
                               maxItems: 50
                               minItems: 1
                               type: array
@@ -1739,8 +1826,14 @@ spec:
                           - message: maxAssertionAge must be greater than zero
                             rule: duration(self.maxAssertionAge) > duration('0s')
                           - message: subjectBindings must not contain duplicate subjects
-                            rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                              other.subject == binding.subject).size() == 1)
+                            rule: self.subjectBindings.all(binding, !has(binding.subject)
+                              || self.subjectBindings.filter(other, has(other.subject)
+                              && other.subject == binding.subject).size() == 1)
+                          - message: claim bindings require acceptedAssertionTypes
+                              to be exactly ["wag"]
+                            rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                              || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                              t == ''wag''))'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.
@@ -3835,9 +3928,15 @@ spec:
                                     draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
                                     token endpoint URL. When acceptedAudiences is empty the issuer is
                                     accepted by default, unless it is also listed as an allowed audience
-                                    (resource), which fails startup. Subject bindings are shared between both forms, so
-                                    each binding also authorizes a plain jwt-bearer assertion from that
-                                    subject whenever "jwt_bearer" is accepted.
+                                    (resource), which fails startup. Subject bindings are shared between the
+                                    listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                    from that subject whenever "jwt_bearer" is accepted.
+
+                                    "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                    never part of the default. Claim bindings require exactly ["wag"]. Each
+                                    assertion is single use by jti; with in-memory auth server storage that
+                                    holds per pod, so use Redis storage when the server runs more than one
+                                    replica.
                                   items:
                                     description: |-
                                       JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -3845,8 +3944,9 @@ spec:
                                     enum:
                                     - jwt_bearer
                                     - id_jag
+                                    - wag
                                     type: string
-                                  maxItems: 2
+                                  maxItems: 3
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: set
@@ -3856,7 +3956,8 @@ spec:
                                     assertion audiences. When omitted, plain JWT-bearer assertions must name
                                     the token endpoint, and ID-JAG assertions may name the token endpoint or
                                     this server's issuer identifier, unless the issuer is also an allowed
-                                    resource audience. A configured list replaces these defaults.
+                                    resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                    configured list replaces these defaults.
                                   items:
                                     maxLength: 2048
                                     minLength: 1
@@ -3877,16 +3978,16 @@ spec:
                                   type: string
                                 subjectBindings:
                                   description: |-
-                                    SubjectBindings maps an exact external subject to allowed RFC 8707
-                                    resources.
+                                    SubjectBindings maps an exact external subject, or for WAG an asserted
+                                    claim value, to allowed RFC 8707 resources. Matching bindings combine.
                                   items:
                                     description: |-
-                                      JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                      for one RFC 7523 JWT-bearer assertion identity.
+                                      JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                      resources. It matches either an exact subject or one asserted claim value.
                                     properties:
                                       allowedResources:
                                         description: |-
-                                          AllowedResources is the exact set of RFC 8707 resources this subject may
+                                          AllowedResources is the exact set of RFC 8707 resources this binding may
                                           request.
                                         items:
                                           maxLength: 2048
@@ -3897,6 +3998,36 @@ spec:
                                         minItems: 1
                                         type: array
                                         x-kubernetes-list-type: atomic
+                                      claim:
+                                        description: |-
+                                          Claim matches a claim the agent platform asserts instead of the subject,
+                                          so any agent with that claim value is authorized without being listed.
+                                          Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                        properties:
+                                          name:
+                                            description: Name is the claim name.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                          value:
+                                            description: Value is the exact string
+                                              the claim must equal or contain.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                        required:
+                                        - name
+                                        - value
+                                        type: object
+                                        x-kubernetes-validations:
+                                        - message: claim name is reserved; use a claim
+                                            the agent platform asserts, such as roles
+                                          rule: '!(self.name in [''sub'', ''iss'',
+                                            ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
+                                            ''name'', ''email'', ''scope'', ''scp'',
+                                            ''may_act'', ''nickname'', ''act'', ''cnf'',
+                                            ''authorization_details'', ''at_hash'',
+                                            ''c_hash''])'
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -3906,8 +4037,11 @@ spec:
                                         type: string
                                     required:
                                     - allowedResources
-                                    - subject
                                     type: object
+                                    x-kubernetes-validations:
+                                    - message: exactly one of subject or claim must
+                                        be set
+                                      rule: has(self.subject) != has(self.claim)
                                   maxItems: 50
                                   minItems: 1
                                   type: array
@@ -3922,8 +4056,14 @@ spec:
                                 rule: duration(self.maxAssertionAge) > duration('0s')
                               - message: subjectBindings must not contain duplicate
                                   subjects
-                                rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                                  other.subject == binding.subject).size() == 1)
+                                rule: self.subjectBindings.all(binding, !has(binding.subject)
+                                  || self.subjectBindings.filter(other, has(other.subject)
+                                  && other.subject == binding.subject).size() == 1)
+                              - message: claim bindings require acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                                  || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                                  t == ''wag''))'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -5006,9 +5146,15 @@ spec:
                                 draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
                                 token endpoint URL. When acceptedAudiences is empty the issuer is
                                 accepted by default, unless it is also listed as an allowed audience
-                                (resource), which fails startup. Subject bindings are shared between both forms, so
-                                each binding also authorizes a plain jwt-bearer assertion from that
-                                subject whenever "jwt_bearer" is accepted.
+                                (resource), which fails startup. Subject bindings are shared between the
+                                listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                from that subject whenever "jwt_bearer" is accepted.
+
+                                "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                never part of the default. Claim bindings require exactly ["wag"]. Each
+                                assertion is single use by jti; with in-memory auth server storage that
+                                holds per pod, so use Redis storage when the server runs more than one
+                                replica.
                               items:
                                 description: |-
                                   JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -5016,8 +5162,9 @@ spec:
                                 enum:
                                 - jwt_bearer
                                 - id_jag
+                                - wag
                                 type: string
-                              maxItems: 2
+                              maxItems: 3
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: set
@@ -5027,7 +5174,8 @@ spec:
                                 assertion audiences. When omitted, plain JWT-bearer assertions must name
                                 the token endpoint, and ID-JAG assertions may name the token endpoint or
                                 this server's issuer identifier, unless the issuer is also an allowed
-                                resource audience. A configured list replaces these defaults.
+                                resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                configured list replaces these defaults.
                               items:
                                 maxLength: 2048
                                 minLength: 1
@@ -5043,16 +5191,16 @@ spec:
                               type: string
                             subjectBindings:
                               description: |-
-                                SubjectBindings maps an exact external subject to allowed RFC 8707
-                                resources.
+                                SubjectBindings maps an exact external subject, or for WAG an asserted
+                                claim value, to allowed RFC 8707 resources. Matching bindings combine.
                               items:
                                 description: |-
-                                  JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                  for one RFC 7523 JWT-bearer assertion identity.
+                                  JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                  resources. It matches either an exact subject or one asserted claim value.
                                 properties:
                                   allowedResources:
                                     description: |-
-                                      AllowedResources is the exact set of RFC 8707 resources this subject may
+                                      AllowedResources is the exact set of RFC 8707 resources this binding may
                                       request.
                                     items:
                                       maxLength: 2048
@@ -5063,6 +5211,35 @@ spec:
                                     minItems: 1
                                     type: array
                                     x-kubernetes-list-type: atomic
+                                  claim:
+                                    description: |-
+                                      Claim matches a claim the agent platform asserts instead of the subject,
+                                      so any agent with that claim value is authorized without being listed.
+                                      Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                    properties:
+                                      name:
+                                        description: Name is the claim name.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                      value:
+                                        description: Value is the exact string the
+                                          claim must equal or contain.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                    required:
+                                    - name
+                                    - value
+                                    type: object
+                                    x-kubernetes-validations:
+                                    - message: claim name is reserved; use a claim
+                                        the agent platform asserts, such as roles
+                                      rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                        ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                        ''email'', ''scope'', ''scp'', ''may_act'',
+                                        ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                        ''at_hash'', ''c_hash''])'
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -5072,8 +5249,11 @@ spec:
                                     type: string
                                 required:
                                 - allowedResources
-                                - subject
                                 type: object
+                                x-kubernetes-validations:
+                                - message: exactly one of subject or claim must be
+                                    set
+                                  rule: has(self.subject) != has(self.claim)
                               maxItems: 50
                               minItems: 1
                               type: array
@@ -5086,8 +5266,14 @@ spec:
                           - message: maxAssertionAge must be greater than zero
                             rule: duration(self.maxAssertionAge) > duration('0s')
                           - message: subjectBindings must not contain duplicate subjects
-                            rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                              other.subject == binding.subject).size() == 1)
+                            rule: self.subjectBindings.all(binding, !has(binding.subject)
+                              || self.subjectBindings.filter(other, has(other.subject)
+                              && other.subject == binding.subject).size() == 1)
+                          - message: claim bindings require acceptedAssertionTypes
+                              to be exactly ["wag"]
+                            rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                              || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                              t == ''wag''))'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.

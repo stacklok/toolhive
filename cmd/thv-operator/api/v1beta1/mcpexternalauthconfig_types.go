@@ -566,14 +566,18 @@ const (
 	// Grant assertions (typ: oauth-id-jag+jwt) — cross-app-access grants
 	// minted by this issuer acting as IdP for a different resource owner.
 	JWTBearerAssertionTypeIDJAG JWTBearerAssertionType = "id_jag"
+	// JWTBearerAssertionTypeWAG accepts Workload Authorization Grants
+	// (typ: oauth-wag+jwt) from an agent platform. Never part of the default.
+	JWTBearerAssertionTypeWAG JWTBearerAssertionType = "wag"
 )
 
 // JWTBearerGrantConfig limits RFC 7523 JWT-bearer assertions for one trusted
-// issuer. Each assertion subject must have an exact binding and request exactly
-// one of that binding's allowed resources.
+// issuer. Each assertion must match a binding, by exact subject or (WAG only) by
+// an asserted claim, and request one of that binding's allowed resources.
 //
 // +kubebuilder:validation:XValidation:rule="duration(self.maxAssertionAge) > duration('0s')",message="maxAssertionAge must be greater than zero"
-// +kubebuilder:validation:XValidation:rule="self.subjectBindings.all(binding, self.subjectBindings.filter(other, other.subject == binding.subject).size() == 1)",message="subjectBindings must not contain duplicate subjects"
+// +kubebuilder:validation:XValidation:rule="self.subjectBindings.all(binding, !has(binding.subject) || self.subjectBindings.filter(other, has(other.subject) && other.subject == binding.subject).size() == 1)",message="subjectBindings must not contain duplicate subjects"
+// +kubebuilder:validation:XValidation:rule="!self.subjectBindings.exists(binding, has(binding.claim)) || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t, t == 'wag'))",message="claim bindings require acceptedAssertionTypes to be exactly [\"wag\"]"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type JWTBearerGrantConfig struct {
@@ -583,8 +587,8 @@ type JWTBearerGrantConfig struct {
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	MaxAssertionAge *metav1.Duration `json:"maxAssertionAge"`
 
-	// SubjectBindings maps an exact external subject to allowed RFC 8707
-	// resources.
+	// SubjectBindings maps an exact external subject, or for WAG an asserted
+	// claim value, to allowed RFC 8707 resources. Matching bindings combine.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
@@ -595,7 +599,8 @@ type JWTBearerGrantConfig struct {
 	// assertion audiences. When omitted, plain JWT-bearer assertions must name
 	// the token endpoint, and ID-JAG assertions may name the token endpoint or
 	// this server's issuer identifier, unless the issuer is also an allowed
-	// resource audience. A configured list replaces these defaults.
+	// resource audience. WAG assertions use the same defaults as ID-JAG. A
+	// configured list replaces these defaults.
 	// +kubebuilder:validation:MaxItems=50
 	// +kubebuilder:validation:items:MinLength=1
 	// +kubebuilder:validation:items:MaxLength=2048
@@ -617,28 +622,44 @@ type JWTBearerGrantConfig struct {
 	// draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
 	// token endpoint URL. When acceptedAudiences is empty the issuer is
 	// accepted by default, unless it is also listed as an allowed audience
-	// (resource), which fails startup. Subject bindings are shared between both forms, so
-	// each binding also authorizes a plain jwt-bearer assertion from that
-	// subject whenever "jwt_bearer" is accepted.
+	// (resource), which fails startup. Subject bindings are shared between the
+	// listed forms, so each binding also authorizes a plain jwt-bearer assertion
+	// from that subject whenever "jwt_bearer" is accepted.
+	//
+	// "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+	// never part of the default. Claim bindings require exactly ["wag"]. Each
+	// assertion is single use by jti; with in-memory auth server storage that
+	// holds per pod, so use Redis storage when the server runs more than one
+	// replica.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=2
-	// +kubebuilder:validation:items:Enum=jwt_bearer;id_jag
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:items:Enum=jwt_bearer;id_jag;wag
 	// +listType=set
 	// +optional
 	AcceptedAssertionTypes []JWTBearerAssertionType `json:"acceptedAssertionTypes,omitempty"`
 }
 
-// JWTBearerSubjectBinding configures the exact subject and allowed resources
-// for one RFC 7523 JWT-bearer assertion identity.
+// JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+// resources. It matches either an exact subject or one asserted claim value.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.subject) != has(self.claim)",message="exactly one of subject or claim must be set"
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type JWTBearerSubjectBinding struct {
 	// Subject is an exact assertion sub value. Wildcards are not supported.
-	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
 	// +kubebuilder:validation:Pattern=`^[^*]+$`
-	Subject string `json:"subject"`
+	// +optional
+	Subject string `json:"subject,omitempty"`
 
-	// AllowedResources is the exact set of RFC 8707 resources this subject may
+	// Claim matches a claim the agent platform asserts instead of the subject,
+	// so any agent with that claim value is authorized without being listed.
+	// Only allowed when acceptedAssertionTypes is exactly ["wag"].
+	// +optional
+	Claim *JWTBearerClaimMatch `json:"claim,omitempty"`
+
+	// AllowedResources is the exact set of RFC 8707 resources this binding may
 	// request.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
@@ -648,6 +669,31 @@ type JWTBearerSubjectBinding struct {
 	// +kubebuilder:validation:items:Pattern=`^https?://[^[:space:]]+$`
 	// +listType=atomic
 	AllowedResources []string `json:"allowedResources"`
+}
+
+// The reserved names in the rule below mirror reservedBindingClaimNames in
+// pkg/authserver/server/tokenexchange (actorClaimsNotInExtra plus nickname,
+// act, cnf, authorization_details, at_hash, c_hash); keep in sync.
+
+// JWTBearerClaimMatch matches one top-level claim of a verified assertion.
+// It matches when the claim is the string Value, or an array containing the
+// string Value. Names are case-sensitive; other claim types never match.
+//
+// +kubebuilder:validation:XValidation:rule="!(self.name in ['sub', 'iss', 'aud', 'exp', 'iat', 'nbf', 'jti', 'name', 'email', 'scope', 'scp', 'may_act', 'nickname', 'act', 'cnf', 'authorization_details', 'at_hash', 'c_hash'])",message="claim name is reserved; use a claim the agent platform asserts, such as roles"
+//
+//nolint:lll // CEL validation rules exceed line length limit
+type JWTBearerClaimMatch struct {
+	// Name is the claim name.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Name string `json:"name"`
+
+	// Value is the exact string the claim must equal or contain.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	Value string `json:"value"`
 }
 
 // SPIFFEAuthenticationMethod identifies the credential type permitted for a

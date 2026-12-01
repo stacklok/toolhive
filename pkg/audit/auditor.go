@@ -305,7 +305,9 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
-func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool, duration time.Duration) {
+func (a *Auditor) logAuditEvent(
+	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool, duration time.Duration,
+) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 

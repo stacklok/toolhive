@@ -57,14 +57,21 @@ func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error)
 	}
 
 	if rc.SentinelConfig != nil {
+		sentinelAuth, err := convertRedisACLConfig(
+			rc.SentinelConfig.SentinelAuth, "Sentinel auth config", "sentinel_config.sentinel_auth")
+		if err != nil {
+			return redisconn.Config{}, fmt.Errorf("failed to resolve Sentinel credentials: %w", err)
+		}
 		cfg.SentinelConfig = &redisconn.SentinelConfig{
 			MasterName:    rc.SentinelConfig.MasterName,
 			SentinelAddrs: rc.SentinelConfig.SentinelAddrs,
+			Username:      sentinelAuth.username,
+			Password:      sentinelAuth.password,
 		}
 		cfg.DB = rc.SentinelConfig.DB
 	}
 
-	acl, err := convertRedisACLConfig(rc.ACLUserConfig)
+	acl, err := convertRedisACLConfig(rc.ACLUserConfig, "ACL user config", "acl_user_config")
 	if err != nil {
 		return redisconn.Config{}, fmt.Errorf("failed to convert ACL config: %w", err)
 	}
@@ -125,12 +132,16 @@ type redisACLCredentials struct {
 // booting unauthenticated against a store holding sensitive rows (OAuth clients,
 // DCR registrations, session data) would be a downgrade, not a choice.
 //
+// label and key name the run-config block in error messages (for example
+// "ACL user config" and acl_user_config), so the operator knows which block
+// to fix.
+//
 // When UsernameEnvVar is empty, no username is resolved; go-redis then sends
 // HELLO with "default" as the username (or falls back to legacy AUTH <password>
 // for servers that do not support HELLO). This is required for managed Redis
 // tiers without ACL users (e.g. GCP Memorystore Basic/Standard HA, Azure Cache
 // for Redis).
-func convertRedisACLConfig(rc *storage.ACLUserRunConfig) (redisACLCredentials, error) {
+func convertRedisACLConfig(rc *storage.ACLUserRunConfig, label, key string) (redisACLCredentials, error) {
 	if rc == nil {
 		return redisACLCredentials{}, nil
 	}
@@ -147,8 +158,7 @@ func convertRedisACLConfig(rc *storage.ACLUserRunConfig) (redisACLCredentials, e
 	// case below, rather than resolveEnvVar's generic "name is empty" error.
 	if rc.PasswordEnvVar == "" {
 		return redisACLCredentials{}, fmt.Errorf(
-			"populated ACL user config has no password_env_var; " +
-				"omit acl_user_config for a no-auth connection")
+			"populated %s has no password_env_var; omit %s for a no-auth connection", label, key)
 	}
 	password, err := resolveEnvVar(rc.PasswordEnvVar)
 	if err != nil {
@@ -160,8 +170,7 @@ func convertRedisACLConfig(rc *storage.ACLUserRunConfig) (redisACLCredentials, e
 	// connection.
 	if password == "" {
 		return redisACLCredentials{}, fmt.Errorf(
-			"resolved Redis password is empty for a populated ACL user config; " +
-				"omit acl_user_config for a no-auth connection")
+			"resolved Redis password is empty for a populated %s; omit %s for a no-auth connection", label, key)
 	}
 	return redisACLCredentials{username: username, password: password}, nil
 }

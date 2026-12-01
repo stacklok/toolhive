@@ -21559,7 +21559,8 @@ type StorageSentinelRunConfig struct {
 	// MasterName is the name of the Redis Sentinel master.
 	MasterName OptString `json:"master_name"`
 	// SentinelAddrs is the list of Sentinel addresses (host:port).
-	SentinelAddrs []string `json:"sentinel_addrs"`
+	SentinelAddrs []string                   `json:"sentinel_addrs"`
+	SentinelAuth  OptStorageACLUserRunConfig `json:"sentinel_auth"`
 }
 
 // GetDb returns the value of Db.
@@ -21577,6 +21578,11 @@ func (s *StorageSentinelRunConfig) GetSentinelAddrs() []string {
 	return s.SentinelAddrs
 }
 
+// GetSentinelAuth returns the value of SentinelAuth.
+func (s *StorageSentinelRunConfig) GetSentinelAuth() OptStorageACLUserRunConfig {
+	return s.SentinelAuth
+}
+
 // SetDb sets the value of Db.
 func (s *StorageSentinelRunConfig) SetDb(val OptInt) {
 	s.Db = val
@@ -21590,6 +21596,11 @@ func (s *StorageSentinelRunConfig) SetMasterName(val OptString) {
 // SetSentinelAddrs sets the value of SentinelAddrs.
 func (s *StorageSentinelRunConfig) SetSentinelAddrs(val []string) {
 	s.SentinelAddrs = val
+}
+
+// SetSentinelAuth sets the value of SentinelAuth.
+func (s *StorageSentinelRunConfig) SetSentinelAuth(val OptStorageACLUserRunConfig) {
+	s.SentinelAuth = val
 }
 
 type SyncPluginBadRequestApplicationJSON string

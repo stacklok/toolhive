@@ -340,8 +340,10 @@ tasks:
     desc: Generate CRD API docs via crd-ref-docs
     deps: [crdref-install]
     cmds:
-      # Run from repo root to include types from pkg/vmcp/config, pkg/telemetry, pkg/audit
-      - crd-ref-docs --source-path={{.ROOT_DIR}} --config={{.CRDREF_CONFIG}} --renderer markdown --templates-dir={{.ROOT_DIR}}/docs/operator/templates/markdown --output-path {{.DOCS_OUT}}
+      # Run from repo root to include types from pkg/vmcp/config, pkg/telemetry, pkg/audit.
+      # --max-depth=11 (default 10) keeps types nested under VirtualMCPServer's auth server
+      # storage, such as sentinelConfig.sentinelAuth, documented with their fields.
+      - crd-ref-docs --source-path={{.ROOT_DIR}} --config={{.CRDREF_CONFIG}} --renderer markdown --templates-dir={{.ROOT_DIR}}/docs/operator/templates/markdown --output-path {{.DOCS_OUT}} --max-depth=11
     sources:
       - '{{.ROOT_DIR}}/cmd/thv-operator/config/crd/bases/**/*.yaml'
       - '{{.ROOT_DIR}}/cmd/thv-operator/api/**/*.go'

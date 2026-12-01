@@ -557,6 +557,43 @@ When `isolate_network: true` in RunConfig:
 
 **Implementation**: `pkg/container/docker/squid.go`, `pkg/networking/`
 
+##### Host isolation of the internal network
+
+The egress proxy only sees traffic from clients that honor `HTTP_PROXY`. A
+workload that opens raw sockets is contained by its internal network instead.
+Docker's `internal` flag stops traffic from being forwarded off the bridge, but
+on its own the host keeps the bridge's gateway address, so a workload could
+connect directly to any host service listening on that address or on a wildcard
+address such as `0.0.0.0`.
+
+On Docker (including Colima), ToolHive therefore creates the internal network
+with the bridge driver options `gateway_mode_ipv4=isolated`,
+`gateway_mode_ipv6=isolated` and `inhibit_ipv4=true`, which leave the host with
+no address on the bridge. Containers on the network still reach each other,
+which is all the DNS, egress and ingress sidecars need.
+
+| Docker Engine | Result |
+| --- | --- |
+| 28 and later | No host address on the bridge in either address family |
+| 27 | Rejects gateway mode `isolated`; ToolHive retries with `inhibit_ipv4` and logs a `WARN`. No host IPv4 address; the host stays reachable over IPv6 only if the daemon enables IPv6 on new networks |
+| 26 and earlier | Ignores gateway mode `isolated`; `inhibit_ipv4` removes the host IPv4 address. Networks created by ToolHive have no IPv6 on these engines |
+
+Docker cannot change these options on an existing network, so ToolHive logs a
+`WARN` naming the network each time it reuses one that leaves the host
+reachable:
+
+- A network created by an earlier ToolHive version keeps its gateway until the
+  workload is removed and run again.
+- A network created on Docker Engine 27 with IPv6 enabled keeps the host
+  reachable over IPv6. Running the workload again on the same engine creates
+  the same network; the warning says to upgrade Docker Engine to 28 or later
+  and recreate the network.
+
+Podman networks are created without these options.
+
+Explicit host access does not use this path: `--allow-docker-gateway` permits
+the host through the egress proxy, which sits on the external network.
+
 ##### Host gateway protection (Docker and Podman)
 
 For isolated bridge workloads, both Squid and Envoy block host access by default,

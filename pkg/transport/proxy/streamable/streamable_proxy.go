@@ -1709,6 +1709,11 @@ func (p *HTTPProxy) handleNotificationOrClientResponse(w http.ResponseWriter, se
 			w.WriteHeader(http.StatusAccepted)
 			return true
 		}
+		if n, ok := msg.(*jsonrpc2.Request); ok && isNotification(msg) && n.Method == methodCancelled {
+			p.forwardCancellation(sessID, n)
+			w.WriteHeader(http.StatusAccepted)
+			return true
+		}
 		if err := p.SendMessageToDestination(msg); err != nil {
 			slog.Error("failed to send message to destination", "error", err)
 		}
@@ -1716,6 +1721,52 @@ func (p *HTTPProxy) handleNotificationOrClientResponse(w http.ResponseWriter, se
 		return true
 	}
 	return false
+}
+
+// forwardCancellation forwards a client's notifications/cancelled to the
+// backend under the id the backend was actually sent for that request.
+//
+// sendCorrelatedRequest replaces every forwarded request's id with a composite
+// key minted per request (see createWaiter), so the client's own id means
+// nothing to the backend: forwarded verbatim, the cancellation names a request
+// the backend never saw and is ignored, and the cancelled call runs to
+// completion. The SSE proxy solves the same problem in
+// httpsse.rewriteCancelledRequestID.
+//
+// The composite key is looked up among this session's in-flight requests by
+// the client's id. A cancellation that matches none (the request already
+// completed, or never existed) is dropped: the backend could not act on it,
+// and forwarding a client-chosen requestId verbatim would let a client name a
+// composite key that belongs to another session.
+func (p *HTTPProxy) forwardCancellation(sessID string, n *jsonrpc2.Request) {
+	id, ok := cancelledRequestID(n.Params)
+	if !ok || sessID == "" {
+		slog.Debug("dropping cancellation without a usable requestId")
+		return
+	}
+	prefix := compositeKey(sessID, "")
+	var keys []string
+	p.idRestore.Range(func(k, v any) bool {
+		ck, _ := k.(string)
+		if orig, _ := v.(jsonrpc2.ID); strings.HasPrefix(ck, prefix) && orig == id {
+			keys = append(keys, ck)
+		}
+		return true
+	})
+	if len(keys) == 0 {
+		slog.Debug("dropping cancellation for a request that is not in flight")
+		return
+	}
+	for _, ck := range keys {
+		rewritten, err := rewriteRequestParam(n, "requestId", ck)
+		if err != nil {
+			slog.Error("failed to rewrite cancellation requestId", "error", err)
+			return
+		}
+		if err := p.SendMessageToDestination(rewritten); err != nil {
+			slog.Error("failed to send message to destination", "error", err)
+		}
+	}
 }
 
 // resolveRequestTimeout returns the proxy request timeout, reading from the

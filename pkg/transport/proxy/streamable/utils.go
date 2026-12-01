@@ -4,6 +4,7 @@
 package streamable
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -156,6 +157,38 @@ func extractStringParam(params json.RawMessage, key string) (string, bool) {
 	}
 	s, ok := m[key].(string)
 	return s, ok
+}
+
+// methodCancelled is the notification a client sends to cancel one of its
+// in-flight requests; its params.requestId names that request.
+const methodCancelled = "notifications/cancelled"
+
+// cancelledRequestID returns the requestId of a notifications/cancelled as a
+// JSON-RPC id, and whether params carried one. Integer ids are decoded with
+// UseNumber so they stay exact above 2^53. Absent or non-object params, or a
+// requestId that is neither a string nor an integer, yield false.
+func cancelledRequestID(params json.RawMessage) (jsonrpc2.ID, bool) {
+	if len(params) == 0 {
+		return jsonrpc2.ID{}, false
+	}
+	var m map[string]any
+	dec := json.NewDecoder(bytes.NewReader(params))
+	dec.UseNumber()
+	if err := dec.Decode(&m); err != nil {
+		return jsonrpc2.ID{}, false
+	}
+	switch id := m["requestId"].(type) {
+	case string:
+		return jsonrpc2.StringID(id), true
+	case json.Number:
+		n, err := id.Int64()
+		if err != nil {
+			return jsonrpc2.ID{}, false
+		}
+		return jsonrpc2.Int64ID(n), true
+	default:
+		return jsonrpc2.ID{}, false
+	}
 }
 
 // rewriteRequestParam returns a new *jsonrpc2.Request identical to req except

@@ -98,7 +98,7 @@ func exitError(serveErr error, stderr []byte, oomKilled bool, waitErr error, mem
 	case exited && (outOfMemory(stderr) || oomKilled):
 		return fmt.Errorf("%w (%d MiB)", ErrMemoryLimitExceeded, memoryLimit>>20)
 	case exited:
-		return fmt.Errorf("%w: %w", ErrCrashed, waitErr)
+		return fmt.Errorf("%w: %w (DEBUG stderr: %q)", ErrCrashed, waitErr, stderr) // DEBUG: drop before merge
 	default:
 		return serveErr
 	}

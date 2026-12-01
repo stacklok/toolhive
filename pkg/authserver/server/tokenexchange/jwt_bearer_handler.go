@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -519,7 +520,10 @@ func audienceIntersects(audience jwt.Audience, accepted []string) bool {
 // doubling that cost, and — since the validator's JWKS workers are released
 // only by its Close — keeps them owned by the caller rather than built and
 // abandoned inside this compose-time closure. Build it once with
-// NewSharedTrustedIssuerValidator and hold it for Close.
+// NewSharedTrustedIssuerValidator and hold it for Close. trustedIssuers must be
+// the list shared was built from: each issuer's grant policy is checked against
+// shared's, and the list is re-validated against the server's issuer and
+// allowed audiences when the factory is composed.
 func JWTBearerIssuanceFactory(trustedIssuers []TrustedIssuer, shared *MultiIssuerTokenValidator) (server.Factory, error) {
 	return jwtBearerGrantFactory(trustedIssuers, shared,
 		func(deps issuanceDeps) (any, error) { return newJWTBearerIssuanceHandler(deps) })
@@ -529,7 +533,11 @@ func JWTBearerIssuanceFactory(trustedIssuers []TrustedIssuer, shared *MultiIssue
 // IDJAGIssuanceFactory: policy resolution, the shared-validator ownership
 // requirement, and the compose-time dependency and audience checks are
 // identical for both handlers — only the handler constructed at the end
-// differs, supplied as build. Both factories are registered from the same
+// differs, supplied as build. It requires every issuer's grant policy to
+// equal the one shared validates, so the policy maps built from
+// trustedIssuers cannot diverge from the validator's snapshot, and it
+// re-validates trustedIssuers against the server's issuer and allowed
+// audiences when composed. Both factories are registered from the same
 // issuer policies, so every check here runs once per factory; that is
 // deliberate redundancy, not waste — each factory must stay independently
 // safe to register alone.
@@ -551,6 +559,19 @@ func jwtBearerGrantFactory(
 		return nil, fmt.Errorf("JWT-bearer: a shared validator built via NewSharedTrustedIssuerValidator " +
 			"is required so its JWKS refresh workers can be released on shutdown")
 	}
+	// Both sides go through the same clone: the validator stores a clone of
+	// the policy, with the parsed maxAssertionAge filled in.
+	for _, issuer := range trustedIssuers {
+		if issuer.JWTBearerGrant == nil {
+			continue
+		}
+		sharedIssuer, ok := shared.issuers[issuer.IssuerURL]
+		if !ok || !reflect.DeepEqual(
+			cloneJWTBearerGrantPolicy(sharedIssuer.JWTBearerGrant), cloneJWTBearerGrantPolicy(issuer.JWTBearerGrant)) {
+			return nil, fmt.Errorf("JWT-bearer: issuer_url %q policy differs from the shared validator's; "+
+				"build the validator and the factory from the same trusted issuers", issuer.IssuerURL)
+		}
+	}
 	return func(config *server.AuthorizationServerConfig, rawStorage fosite.Storage, strategy any) (any, error) {
 		consumer, err := assertionJWTConsumer(rawStorage)
 		if err != nil {
@@ -564,29 +585,13 @@ func jwtBearerGrantFactory(
 		if !ok {
 			return nil, fmt.Errorf("JWT-bearer storage does not implement oauth2.AccessTokenStorage (got %T)", rawStorage)
 		}
-		for _, issuer := range resolvedIssuers {
-			if issuer.JWTBearerGrant == nil {
-				continue
-			}
-			for _, binding := range issuer.JWTBearerGrant.SubjectBindings {
-				for _, resource := range binding.AllowedResources {
-					if !slices.Contains(config.AllowedAudiences, resource) {
-						return nil, fmt.Errorf("JWT-bearer resource %q is not an allowed audience", resource)
-					}
-				}
-			}
-			// accepted_audiences identifies this authorization server, not a
-			// resource; checked here (this is the runtime choke point every
-			// JWTBearerIssuanceFactory call goes through) as well as inside
-			// NewSharedTrustedIssuerValidator, so a caller that builds shared
-			// separately is still covered.
-			for _, audience := range issuer.JWTBearerGrant.AcceptedAudiences {
-				if slices.Contains(config.AllowedAudiences, audience) {
-					return nil, fmt.Errorf(
-						"JWT-bearer accepted_audiences value %q must not also be a configured "+
-							"resource audience (allowed_audiences)", audience)
-				}
-			}
+		if err := ValidateTrustedIssuers(
+			resolvedIssuers, config.GetAccessTokenIssuer(), config.AllowedAudiences,
+		); err != nil {
+			return nil, fmt.Errorf("JWT-bearer trusted issuers: %w", err)
+		}
+		if err := checkPolicyAudiences(resolvedIssuers, config.AllowedAudiences); err != nil {
+			return nil, err
 		}
 		// shared is guaranteed non-nil (checked when this factory was built), so
 		// the validator is always the caller-owned, closeable one — this closure
@@ -603,6 +608,36 @@ func jwtBearerGrantFactory(
 			allowedAudiences: config.AllowedAudiences,
 		})
 	}, nil
+}
+
+// checkPolicyAudiences refuses a policy whose binding resources are not in
+// allowedAudiences, or whose accepted_audiences names one of them.
+func checkPolicyAudiences(issuers []TrustedIssuer, allowedAudiences []string) error {
+	for _, issuer := range issuers {
+		if issuer.JWTBearerGrant == nil {
+			continue
+		}
+		for _, binding := range issuer.JWTBearerGrant.SubjectBindings {
+			for _, resource := range binding.AllowedResources {
+				if !slices.Contains(allowedAudiences, resource) {
+					return fmt.Errorf("JWT-bearer resource %q is not an allowed audience", resource)
+				}
+			}
+		}
+		// accepted_audiences identifies this authorization server, not a
+		// resource; checked here (this is the runtime choke point every
+		// JWTBearerIssuanceFactory call goes through) as well as inside
+		// NewSharedTrustedIssuerValidator, so a caller that builds shared
+		// separately is still covered.
+		for _, audience := range issuer.JWTBearerGrant.AcceptedAudiences {
+			if slices.Contains(allowedAudiences, audience) {
+				return fmt.Errorf(
+					"JWT-bearer accepted_audiences value %q must not also be a configured "+
+						"resource audience (allowed_audiences)", audience)
+			}
+		}
+	}
+	return nil
 }
 
 // assertionJWTConsumer resolves rawStorage's AssertionJWTConsumer capability.

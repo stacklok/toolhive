@@ -239,11 +239,7 @@ func writeAntigravityFiles(pluginDir, name string) error {
 		return err
 	}
 	if mcpConfig == nil {
-		mcpPath := filepath.Join(pluginDir, antigravityMCPConfigFile)
-		if err := os.Remove(mcpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing stale %s: %w", antigravityMCPConfigFile, err)
-		}
-		return nil
+		return removeStaleMCPConfig(pluginDir)
 	}
 	return writeAntigravityFile(pluginDir, antigravityMCPConfigFile, mcpConfig)
 }
@@ -300,6 +296,20 @@ func writeAntigravityFile(pluginDir, rel string, data []byte) error {
 	return nil
 }
 
+// removeStaleMCPConfig removes a root mcp_config.json left by an earlier
+// install, confined to pluginDir. A missing file is not an error.
+func removeStaleMCPConfig(pluginDir string) error {
+	root, err := os.OpenRoot(pluginDir)
+	if err != nil {
+		return fmt.Errorf("opening plugin directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	if err := root.Remove(antigravityMCPConfigFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing stale %s: %w", antigravityMCPConfigFile, err)
+	}
+	return nil
+}
+
 // checkGeneratedFile requires rel inside root to be a regular file (not a
 // symlink) holding exactly want.
 func checkGeneratedFile(root *os.Root, rel string, want []byte) error {
@@ -310,14 +320,29 @@ func checkGeneratedFile(root *os.Root, rel string, want []byte) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("antigravity %s is not a regular file", rel)
 	}
+	if info.Size() != int64(len(want)) {
+		return generatedMismatch(rel)
+	}
 	got, err := root.ReadFile(rel)
 	if err != nil {
 		return fmt.Errorf("reading antigravity %s: %w", rel, err)
 	}
 	if !bytes.Equal(got, want) {
-		return fmt.Errorf("antigravity %s does not match the content generated from the plugin", rel)
+		return generatedMismatch(rel)
 	}
 	return nil
+}
+
+// generatedMismatch reports a generated file whose content differs from what
+// the plugin tree derives.
+func generatedMismatch(rel string) error {
+	return fmt.Errorf("antigravity %s does not match the content generated from the plugin", rel)
+}
+
+// invalidMCPServers marks an MCP server declaration error as a plugin
+// validation failure (422), like other manifest validation errors.
+func invalidMCPServers(err error) error {
+	return httperr.WithCode(err, http.StatusUnprocessableEntity)
 }
 
 // antigravityMCPServers returns the plugin's MCP server map, or nil when it
@@ -365,11 +390,12 @@ func antigravityMCPServers(pluginDir string, manifestServers json.RawMessage) (j
 			return nil, err
 		}
 		if !exists {
-			return nil, fmt.Errorf("mcpServers file %q declared in the plugin manifest does not exist", path)
+			return nil, invalidMCPServers(fmt.Errorf("mcpServers file %q declared in the plugin manifest does not exist", path))
 		}
 		for serverName, entry := range fileServers {
 			if _, dup := merged[serverName]; dup {
-				return nil, fmt.Errorf("MCP server %q is declared by more than one mcpServers file (last: %q)", serverName, path)
+				return nil, invalidMCPServers(
+					fmt.Errorf("MCP server %q is declared by more than one mcpServers file (last: %q)", serverName, path))
 			}
 			merged[serverName] = entry
 		}
@@ -396,21 +422,27 @@ func manifestMCPServerPaths(raw json.RawMessage) ([]string, error) {
 	case '"':
 		var path string
 		if err := json.Unmarshal(trimmed, &path); err != nil {
-			return nil, fmt.Errorf("%w: %w", invalid, err)
+			return nil, invalidMCPServers(fmt.Errorf("%w: %w", invalid, err))
 		}
 		paths = []string{path}
 	case '[':
 		if err := json.Unmarshal(trimmed, &paths); err != nil {
-			return nil, fmt.Errorf("%w: %w", invalid, err)
+			return nil, invalidMCPServers(fmt.Errorf("%w: %w", invalid, err))
 		}
 		if paths == nil {
 			paths = []string{}
 		}
 	default:
-		return nil, invalid
+		return nil, invalidMCPServers(invalid)
+	}
+	// Same bound the parser applies to the other component arrays, so a
+	// crafted manifest cannot make Materialize and Health read thousands of files.
+	if len(paths) > plugins.MaxComponentsPerGroup {
+		return nil, invalidMCPServers(fmt.Errorf("plugin manifest mcpServers declares %d paths, exceeding the limit of %d",
+			len(paths), plugins.MaxComponentsPerGroup))
 	}
 	if slices.Contains(paths, "") {
-		return nil, errors.New("plugin manifest mcpServers path must not be empty")
+		return nil, invalidMCPServers(errors.New("plugin manifest mcpServers path must not be empty"))
 	}
 	return paths, nil
 }
@@ -430,7 +462,7 @@ func mcpServersFromFile(root *os.Root, rel string) (servers map[string]json.RawM
 		McpServers map[string]json.RawMessage `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, true, fmt.Errorf("parsing %s: %w", rel, err)
+		return nil, true, invalidMCPServers(fmt.Errorf("parsing %s: %w", rel, err))
 	}
 	return doc.McpServers, true, nil
 }

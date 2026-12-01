@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -192,28 +193,28 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		pluginName  string
-		scope       plugins.Scope
-		files       []ociskills.FileEntry
-		wantErr     string
-		wantBadName bool
+		name       string
+		pluginName string
+		scope      plugins.Scope
+		files      []ociskills.FileEntry
+		wantErr    string
+		wantCode   int // 0 skips the status check
 	}{
 		{
-			name:        "reserved name at user scope",
-			pluginName:  "toolhive",
-			scope:       plugins.ScopeUser,
-			files:       antigravityFiles(`{"name": "toolhive"}`),
-			wantErr:     "reserved",
-			wantBadName: true,
+			name:       "reserved name at user scope",
+			pluginName: "toolhive",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "toolhive"}`),
+			wantErr:    "reserved",
+			wantCode:   http.StatusBadRequest,
 		},
 		{
-			name:        "reserved name at project scope",
-			pluginName:  "toolhive",
-			scope:       plugins.ScopeProject,
-			files:       antigravityFiles(`{"name": "toolhive"}`),
-			wantErr:     "reserved",
-			wantBadName: true,
+			name:       "reserved name at project scope",
+			pluginName: "toolhive",
+			scope:      plugins.ScopeProject,
+			files:      antigravityFiles(`{"name": "toolhive"}`),
+			wantErr:    "reserved",
+			wantCode:   http.StatusBadRequest,
 		},
 		{
 			name:       "manifest server path escaping the plugin",
@@ -228,6 +229,7 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": "./missing.json"}`),
 			wantErr:    "does not exist",
+			wantCode:   http.StatusUnprocessableEntity,
 		},
 		{
 			name:       "manifest server array naming a missing file",
@@ -235,6 +237,7 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": ["./missing.json"]}`),
 			wantErr:    "does not exist",
+			wantCode:   http.StatusUnprocessableEntity,
 		},
 		{
 			name:       "server name declared by two files",
@@ -244,7 +247,8 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 				ociskills.FileEntry{Path: "a.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644},
 				ociskills.FileEntry{Path: "b.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644},
 			),
-			wantErr: `"github"`,
+			wantErr:  `"github"`,
+			wantCode: http.StatusUnprocessableEntity,
 		},
 		{
 			name:       "manifest servers of an unknown shape",
@@ -252,6 +256,7 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": 42}`),
 			wantErr:    "must be an object, a path, or an array of paths",
+			wantCode:   http.StatusUnprocessableEntity,
 		},
 		{
 			name:       "manifest server array of non-strings",
@@ -259,6 +264,16 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": [{"github": {}}]}`),
 			wantErr:    "must be an object, a path, or an array of paths",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "too many manifest server paths",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": [` +
+				strings.TrimSuffix(strings.Repeat(`"./a.json",`, plugins.MaxComponentsPerGroup+1), ",") + `]}`),
+			wantErr:  "exceeding the limit",
+			wantCode: http.StatusUnprocessableEntity,
 		},
 	}
 	for _, tt := range tests {
@@ -273,8 +288,8 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			})
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
-			if tt.wantBadName {
-				assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+			if tt.wantCode != 0 {
+				assert.Equal(t, tt.wantCode, httperr.Code(err))
 			}
 		})
 	}

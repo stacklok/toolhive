@@ -1103,6 +1103,10 @@ func TestInstall_ReservedAntigravityNameLeavesCodexMarketplace(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	}
+	// restoreDir rewrites regular files only, so a symlink surviving shows the
+	// directory was never deleted and rewritten, not merely rewritten intact.
+	link := filepath.Join(codexDir, "other", "README.md")
+	require.NoError(t, os.Symlink("skills/useful/SKILL.md", link))
 	before := readTree(t, codexDir)
 
 	_, err = svc.Install(t.Context(), plugins.InstallOptions{
@@ -1118,4 +1122,7 @@ func TestInstall_ReservedAntigravityNameLeavesCodexMarketplace(t *testing.T) {
 	assert.ErrorIs(t, err, client.ErrReservedPluginName)
 	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
 	assert.Equal(t, before, readTree(t, codexDir), "the Codex marketplace directory must be untouched")
+	info, err := os.Lstat(link)
+	require.NoError(t, err, "the symlink inside the Codex marketplace directory must survive")
+	assert.Equal(t, os.ModeSymlink, info.Mode().Type())
 }

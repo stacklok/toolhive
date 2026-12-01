@@ -38417,12 +38417,19 @@ func (s *StorageSentinelRunConfig) encodeFields(e *jx.Encoder) {
 			e.ArrEnd()
 		}
 	}
+	{
+		if s.SentinelAuth.Set {
+			e.FieldStart("sentinel_auth")
+			s.SentinelAuth.Encode(e)
+		}
+	}
 }
 
-var jsonFieldsNameOfStorageSentinelRunConfig = [3]string{
+var jsonFieldsNameOfStorageSentinelRunConfig = [4]string{
 	0: "db",
 	1: "master_name",
 	2: "sentinel_addrs",
+	3: "sentinel_auth",
 }
 
 // Decode decodes StorageSentinelRunConfig from json.
@@ -38471,6 +38478,16 @@ func (s *StorageSentinelRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"sentinel_addrs\"")
+			}
+		case "sentinel_auth":
+			if err := func() error {
+				s.SentinelAuth.Reset()
+				if err := s.SentinelAuth.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"sentinel_auth\"")
 			}
 		default:
 			return d.Skip()

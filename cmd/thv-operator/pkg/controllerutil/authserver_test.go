@@ -2555,6 +2555,8 @@ func TestGenerateAuthServerEnvVars_RedisCredentials(t *testing.T) {
 		wantRedisUser  bool
 		wantRedisPass  bool
 		wantUpstreamCS bool
+		// wantSentinel maps a Sentinel env var name to the Secret key it must read.
+		wantSentinel map[string]string
 	}{
 		{
 			name: "Redis storage with ACL credentials generates env vars",
@@ -2584,6 +2586,66 @@ func TestGenerateAuthServerEnvVars_RedisCredentials(t *testing.T) {
 			wantEnvVarLen: 2,
 			wantRedisUser: true,
 			wantRedisPass: true,
+		},
+		{
+			name: "Sentinel auth generates separate Sentinel env vars",
+			authConfig: &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer:            "https://auth.example.com",
+				UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{},
+				Storage: &mcpv1beta1.AuthServerStorageConfig{
+					Type: mcpv1beta1.AuthServerStorageTypeRedis,
+					Redis: &mcpv1beta1.RedisStorageConfig{
+						SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+							MasterName:    "mymaster",
+							SentinelAddrs: []string{"sentinel:26379"},
+							SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+								UsernameSecretRef: &mcpv1beta1.SecretKeyRef{Name: "sentinel-creds", Key: "username"},
+								PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "sentinel-creds", Key: "password"},
+							},
+						},
+						ACLUserConfig: &mcpv1beta1.RedisACLUserConfig{
+							UsernameSecretRef: &mcpv1beta1.SecretKeyRef{Name: "redis-creds", Key: "username"},
+							PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "redis-creds", Key: "password"},
+						},
+					},
+				},
+			},
+			wantEnvVarLen: 4,
+			wantRedisUser: true,
+			wantRedisPass: true,
+			wantSentinel: map[string]string{
+				authrunner.RedisSentinelUsernameEnvVar: "username",
+				authrunner.RedisSentinelPasswordEnvVar: "password",
+			},
+		},
+		{
+			name: "Sentinel auth with password only generates one Sentinel env var",
+			authConfig: &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer:            "https://auth.example.com",
+				UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{},
+				Storage: &mcpv1beta1.AuthServerStorageConfig{
+					Type: mcpv1beta1.AuthServerStorageTypeRedis,
+					Redis: &mcpv1beta1.RedisStorageConfig{
+						SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+							MasterName:    "mymaster",
+							SentinelAddrs: []string{"sentinel:26379"},
+							SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+								PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "sentinel-creds", Key: "password"},
+							},
+						},
+						ACLUserConfig: &mcpv1beta1.RedisACLUserConfig{
+							UsernameSecretRef: &mcpv1beta1.SecretKeyRef{Name: "redis-creds", Key: "username"},
+							PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "redis-creds", Key: "password"},
+						},
+					},
+				},
+			},
+			wantEnvVarLen: 3,
+			wantRedisUser: true,
+			wantRedisPass: true,
+			wantSentinel: map[string]string{
+				authrunner.RedisSentinelPasswordEnvVar: "password",
+			},
 		},
 		{
 			name: "Redis storage with upstream client secret generates all env vars",
@@ -2686,6 +2748,15 @@ func TestGenerateAuthServerEnvVars_RedisCredentials(t *testing.T) {
 			if tt.wantUpstreamCS {
 				_, ok := envMap[UpstreamClientSecretEnvVar+"_OKTA"]
 				assert.True(t, ok, "expected upstream client secret env var")
+			}
+
+			for name, key := range tt.wantSentinel {
+				ev, ok := envMap[name]
+				require.True(t, ok, "expected env var %s", name)
+				require.NotNil(t, ev.ValueFrom)
+				require.NotNil(t, ev.ValueFrom.SecretKeyRef)
+				assert.Equal(t, "sentinel-creds", ev.ValueFrom.SecretKeyRef.Name)
+				assert.Equal(t, key, ev.ValueFrom.SecretKeyRef.Key)
 			}
 		})
 	}
@@ -2838,6 +2909,69 @@ func TestBuildStorageRunConfig(t *testing.T) {
 				assert.Equal(t, "5s", cfg.RedisConfig.ReadTimeout)
 				assert.Equal(t, "5s", cfg.RedisConfig.WriteTimeout)
 				assert.Equal(t, "thv:auth:{default:test-server}:", cfg.RedisConfig.KeyPrefix)
+				assert.Nil(t, cfg.RedisConfig.SentinelConfig.SentinelAuth)
+			},
+		},
+		{
+			name: "Redis storage with Sentinel auth names the Sentinel env vars",
+			authConfig: &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				Storage: &mcpv1beta1.AuthServerStorageConfig{
+					Type: mcpv1beta1.AuthServerStorageTypeRedis,
+					Redis: &mcpv1beta1.RedisStorageConfig{
+						SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+							MasterName:    "mymaster",
+							SentinelAddrs: []string{"10.0.0.1:26379"},
+							SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+								UsernameSecretRef: &mcpv1beta1.SecretKeyRef{Name: "st", Key: "u"},
+								PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "st", Key: "p"},
+							},
+						},
+						ACLUserConfig: &mcpv1beta1.RedisACLUserConfig{
+							PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "s", Key: "p"},
+						},
+					},
+				},
+			},
+			checkFunc: func(t *testing.T, cfg *storage.RunConfig) {
+				t.Helper()
+				require.NotNil(t, cfg.RedisConfig)
+				require.NotNil(t, cfg.RedisConfig.SentinelConfig)
+				require.NotNil(t, cfg.RedisConfig.SentinelConfig.SentinelAuth)
+				assert.Equal(t, authrunner.RedisSentinelUsernameEnvVar, cfg.RedisConfig.SentinelConfig.SentinelAuth.UsernameEnvVar)
+				assert.Equal(t, authrunner.RedisSentinelPasswordEnvVar, cfg.RedisConfig.SentinelConfig.SentinelAuth.PasswordEnvVar)
+				require.NotNil(t, cfg.RedisConfig.ACLUserConfig)
+				assert.Empty(t, cfg.RedisConfig.ACLUserConfig.UsernameEnvVar)
+				assert.Equal(t, authrunner.RedisPasswordEnvVar, cfg.RedisConfig.ACLUserConfig.PasswordEnvVar)
+			},
+		},
+		{
+			name: "Redis storage with password-only Sentinel auth leaves the username env var empty",
+			authConfig: &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				Storage: &mcpv1beta1.AuthServerStorageConfig{
+					Type: mcpv1beta1.AuthServerStorageTypeRedis,
+					Redis: &mcpv1beta1.RedisStorageConfig{
+						SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+							MasterName:    "mymaster",
+							SentinelAddrs: []string{"10.0.0.1:26379"},
+							SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+								PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "st", Key: "p"},
+							},
+						},
+						ACLUserConfig: &mcpv1beta1.RedisACLUserConfig{
+							PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "s", Key: "p"},
+						},
+					},
+				},
+			},
+			checkFunc: func(t *testing.T, cfg *storage.RunConfig) {
+				t.Helper()
+				require.NotNil(t, cfg.RedisConfig)
+				require.NotNil(t, cfg.RedisConfig.SentinelConfig)
+				require.NotNil(t, cfg.RedisConfig.SentinelConfig.SentinelAuth)
+				assert.Empty(t, cfg.RedisConfig.SentinelConfig.SentinelAuth.UsernameEnvVar)
+				assert.Equal(t, authrunner.RedisSentinelPasswordEnvVar, cfg.RedisConfig.SentinelConfig.SentinelAuth.PasswordEnvVar)
 			},
 		},
 		{
@@ -2877,6 +3011,29 @@ func TestBuildStorageRunConfig(t *testing.T) {
 			},
 			wantErr:     true,
 			errContains: "redis config is required",
+		},
+		{
+			name: "Redis storage with Sentinel auth missing passwordSecretRef returns error",
+			authConfig: &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				Storage: &mcpv1beta1.AuthServerStorageConfig{
+					Type: mcpv1beta1.AuthServerStorageTypeRedis,
+					Redis: &mcpv1beta1.RedisStorageConfig{
+						SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+							MasterName:    "mymaster",
+							SentinelAddrs: []string{"10.0.0.1:26379"},
+							SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+								UsernameSecretRef: &mcpv1beta1.SecretKeyRef{Name: "st", Key: "u"},
+							},
+						},
+						ACLUserConfig: &mcpv1beta1.RedisACLUserConfig{
+							PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "s", Key: "p"},
+						},
+					},
+				},
+			},
+			wantErr:     true,
+			errContains: "sentinelConfig.sentinelAuth requires passwordSecretRef",
 		},
 		{
 			name: "Redis storage missing addr and sentinelConfig returns error",

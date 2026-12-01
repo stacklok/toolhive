@@ -238,6 +238,83 @@ func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
 		assert.Equal(t, "clusteruser", cfg.Username)
 		assert.Equal(t, "clusterpass", cfg.Password)
 	})
+	t.Run("Sentinel auth resolves separately from data-node credentials", func(t *testing.T) {
+		t.Setenv("TEST_REDIS_PASS_DATA", "datapass")
+		t.Setenv("TEST_REDIS_SENTINEL_USER", "sentineluser")
+		t.Setenv("TEST_REDIS_SENTINEL_PASS", "sentinelpass")
+
+		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+			KeyPrefix: "thv:auth:ns:name:",
+			SentinelConfig: &storage.SentinelRunConfig{
+				MasterName:    "mymaster",
+				SentinelAddrs: []string{"10.0.0.1:26379"},
+				SentinelAuth: &storage.ACLUserRunConfig{
+					UsernameEnvVar: "TEST_REDIS_SENTINEL_USER",
+					PasswordEnvVar: "TEST_REDIS_SENTINEL_PASS",
+				},
+			},
+			ACLUserConfig: &storage.ACLUserRunConfig{PasswordEnvVar: "TEST_REDIS_PASS_DATA"},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.SentinelConfig)
+		assert.Equal(t, "sentineluser", cfg.SentinelConfig.Username)
+		assert.Equal(t, "sentinelpass", cfg.SentinelConfig.Password)
+		assert.Empty(t, cfg.Username)
+		assert.Equal(t, "datapass", cfg.Password)
+	})
+
+	t.Run("populated Sentinel auth with empty-resolved password returns error", func(t *testing.T) {
+		t.Setenv("TEST_REDIS_PASS_DATA_S", "datapass")
+		t.Setenv("TEST_REDIS_SENTINEL_PASS_EMPTY", "")
+
+		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+			KeyPrefix: "thv:auth:ns:name:",
+			SentinelConfig: &storage.SentinelRunConfig{
+				MasterName:    "mymaster",
+				SentinelAddrs: []string{"10.0.0.1:26379"},
+				SentinelAuth:  &storage.ACLUserRunConfig{PasswordEnvVar: "TEST_REDIS_SENTINEL_PASS_EMPTY"},
+			},
+			ACLUserConfig: &storage.ACLUserRunConfig{PasswordEnvVar: "TEST_REDIS_PASS_DATA_S"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "password is empty for a populated Sentinel auth config")
+		assert.Contains(t, err.Error(), "omit sentinel_config.sentinel_auth")
+	})
+
+	t.Run("populated Sentinel auth without password_env_var returns error", func(t *testing.T) {
+		t.Setenv("TEST_REDIS_PASS_DATA_N", "datapass")
+
+		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
+			KeyPrefix: "thv:auth:ns:name:",
+			SentinelConfig: &storage.SentinelRunConfig{
+				MasterName:    "mymaster",
+				SentinelAddrs: []string{"10.0.0.1:26379"},
+				SentinelAuth:  &storage.ACLUserRunConfig{},
+			},
+			ACLUserConfig: &storage.ACLUserRunConfig{PasswordEnvVar: "TEST_REDIS_PASS_DATA_N"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "populated Sentinel auth config has no password_env_var")
+		assert.Contains(t, err.Error(), "omit sentinel_config.sentinel_auth")
+	})
+
+	t.Run("no Sentinel auth leaves Sentinel credentials empty", func(t *testing.T) {
+		t.Setenv("TEST_REDIS_PASS_DATA_0", "datapass")
+
+		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
+			KeyPrefix: "thv:auth:ns:name:",
+			SentinelConfig: &storage.SentinelRunConfig{
+				MasterName:    "mymaster",
+				SentinelAddrs: []string{"10.0.0.1:26379"},
+			},
+			ACLUserConfig: &storage.ACLUserRunConfig{PasswordEnvVar: "TEST_REDIS_PASS_DATA_0"},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.SentinelConfig)
+		assert.Empty(t, cfg.SentinelConfig.Username)
+		assert.Empty(t, cfg.SentinelConfig.Password)
+		assert.Equal(t, "datapass", cfg.Password)
+	})
 }
 
 // TestConvertRedisRunConfig_NoAuthWarns asserts a no-auth resolution (nil

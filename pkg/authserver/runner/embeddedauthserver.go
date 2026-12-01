@@ -50,6 +50,14 @@ const (
 	// RedisPasswordEnvVar is the environment variable for the Redis ACL password.
 	// #nosec G101 -- This is an environment variable name, not a hardcoded credential
 	RedisPasswordEnvVar = "TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD"
+
+	// RedisSentinelUsernameEnvVar is the environment variable for the Redis Sentinel username.
+	// #nosec G101 -- This is an environment variable name, not a hardcoded credential
+	RedisSentinelUsernameEnvVar = "TOOLHIVE_AUTH_SERVER_REDIS_SENTINEL_USERNAME"
+
+	// RedisSentinelPasswordEnvVar is the environment variable for the Redis Sentinel password.
+	// #nosec G101 -- This is an environment variable name, not a hardcoded credential
+	RedisSentinelPasswordEnvVar = "TOOLHIVE_AUTH_SERVER_REDIS_SENTINEL_PASSWORD"
 )
 
 // EmbeddedAuthServerOption configures an EmbeddedAuthServer.

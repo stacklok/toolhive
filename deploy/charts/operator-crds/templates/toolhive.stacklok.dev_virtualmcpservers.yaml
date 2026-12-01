@@ -739,6 +739,31 @@ spec:
                                   type: string
                                 type: array
                                 x-kubernetes-list-type: atomic
+                              sentinelAuth:
+                                properties:
+                                  passwordSecretRef:
+                                    properties:
+                                      key:
+                                        type: string
+                                      name:
+                                        type: string
+                                    required:
+                                    - key
+                                    - name
+                                    type: object
+                                  usernameSecretRef:
+                                    properties:
+                                      key:
+                                        type: string
+                                      name:
+                                        type: string
+                                    required:
+                                    - key
+                                    - name
+                                    type: object
+                                required:
+                                - passwordSecretRef
+                                type: object
                               sentinelService:
                                 properties:
                                   name:
@@ -803,6 +828,18 @@ spec:
                         - message: clusterMode requires addr to be set
                           rule: '!(has(self.clusterMode) && self.clusterMode) || (has(self.addr)
                             && self.addr.size() > 0)'
+                        - message: sentinelConfig.sentinelAuth with sentinelTls requires
+                            tls, because Sentinels discovered at runtime are dialed
+                            with the tls settings
+                          rule: '!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth)
+                            || !has(self.sentinelTls) || has(self.tls)'
+                        - message: sentinelConfig.sentinelAuth with a verifying sentinelTls
+                            requires a verifying tls, because Sentinels discovered
+                            at runtime are dialed with the tls settings
+                          rule: '!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth)
+                            || !has(self.sentinelTls) || !has(self.tls) || !(has(self.tls.insecureSkipVerify)
+                            && self.tls.insecureSkipVerify) || (has(self.sentinelTls.insecureSkipVerify)
+                            && self.sentinelTls.insecureSkipVerify)'
                       type:
                         default: memory
                         enum:
@@ -4662,6 +4699,50 @@ spec:
                                   type: string
                                 type: array
                                 x-kubernetes-list-type: atomic
+                              sentinelAuth:
+                                description: |-
+                                  SentinelAuth configures authentication to the Sentinel instances. It is
+                                  independent of aclUserConfig, which applies only to the Redis data nodes.
+                                  When omitted, Sentinel connections do not authenticate. Without
+                                  sentinelTls, the configured Sentinels receive the password in plaintext;
+                                  without tls, so do Sentinels discovered at runtime.
+                                  A changed Secret takes effect after the pods restart.
+                                properties:
+                                  passwordSecretRef:
+                                    description: PasswordSecretRef references a Secret
+                                      containing the Redis ACL password.
+                                    properties:
+                                      key:
+                                        description: Key is the key within the secret
+                                        type: string
+                                      name:
+                                        description: Name is the name of the secret
+                                        type: string
+                                    required:
+                                    - key
+                                    - name
+                                    type: object
+                                  usernameSecretRef:
+                                    description: |-
+                                      UsernameSecretRef references a Secret containing the Redis ACL username.
+                                      When omitted, connections use legacy password-only AUTH. Omit for managed
+                                      Redis tiers that do not support ACL users (e.g. GCP Memorystore Basic/Standard
+                                      HA, Azure Cache for Redis). Set for services that support ACL users (e.g. AWS
+                                      ElastiCache non-cluster with Redis 6+ RBAC).
+                                    properties:
+                                      key:
+                                        description: Key is the key within the secret
+                                        type: string
+                                      name:
+                                        description: Name is the name of the secret
+                                        type: string
+                                    required:
+                                    - key
+                                    - name
+                                    type: object
+                                required:
+                                - passwordSecretRef
+                                type: object
                               sentinelService:
                                 description: |-
                                   SentinelService enables automatic discovery from a Kubernetes Service.
@@ -4722,6 +4803,9 @@ spec:
                             description: |-
                               TLS configures TLS for connections to the Redis/Valkey master or cluster nodes.
                               Presence of this field enables TLS. Omit to use plaintext.
+                              In Sentinel mode, Sentinels discovered at runtime (not listed in
+                              sentinelConfig) are also dialed with these settings, so their certificates
+                              must validate against them for the address they announce.
                             properties:
                               caCertSecretRef:
                                 description: |-
@@ -4768,6 +4852,18 @@ spec:
                         - message: clusterMode requires addr to be set
                           rule: '!(has(self.clusterMode) && self.clusterMode) || (has(self.addr)
                             && self.addr.size() > 0)'
+                        - message: sentinelConfig.sentinelAuth with sentinelTls requires
+                            tls, because Sentinels discovered at runtime are dialed
+                            with the tls settings
+                          rule: '!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth)
+                            || !has(self.sentinelTls) || has(self.tls)'
+                        - message: sentinelConfig.sentinelAuth with a verifying sentinelTls
+                            requires a verifying tls, because Sentinels discovered
+                            at runtime are dialed with the tls settings
+                          rule: '!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth)
+                            || !has(self.sentinelTls) || !has(self.tls) || !(has(self.tls.insecureSkipVerify)
+                            && self.tls.insecureSkipVerify) || (has(self.sentinelTls.insecureSkipVerify)
+                            && self.sentinelTls.insecureSkipVerify)'
                       type:
                         default: memory
                         description: |-

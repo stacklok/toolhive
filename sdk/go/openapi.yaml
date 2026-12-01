@@ -4964,6 +4964,8 @@ components:
                         type: string
                     type: array
                     uniqueItems: false
+                sentinel_auth:
+                    $ref: '#/components/schemas/StorageACLUserRunConfig'
             type: object
         SyncPluginsRequest:
             description: Request to restore a project's installed plugins to match its lock file

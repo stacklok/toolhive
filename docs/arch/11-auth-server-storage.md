@@ -1782,7 +1782,8 @@ MCPExternalAuthConfig
               ├── addr (standalone or cluster)  ─── mutually exclusive ───  sentinelConfig
               │                                                                   ├── masterName
               │                                                                   ├── sentinelAddrs[] (or sentinelService)
-              │                                                                   └── db
+              │                                                                   ├── db
+              │                                                                   └── sentinelAuth (optional; Sentinel connections only)
               ├── clusterMode (optional; requires addr — Redis Cluster protocol)
               ├── aclUserConfig
               │     ├── usernameSecretRef  (optional; omit for password-only AUTH)
@@ -1812,6 +1813,7 @@ When passing configuration across process boundaries (operator → proxy-runner)
 - **Key prefix isolation**: Each auth server is restricted to its own key prefix via Redis ACL rules (`~thv:auth:*`).
 - **Credential handling**: In Kubernetes, credentials are stored in Secrets and injected as environment variables. They are never written to disk or logged.
 - **TLS support**: TLS is supported for both master and Sentinel connections via `tls` and `sentinelTls` in the CRD. For managed services with private CAs (e.g. GCP Memorystore), provide the CA certificate via `caCertSecretRef`.
+- **Sentinel authentication**: `sentinelConfig.sentinelAuth` authenticates Sentinel connections with their own static credentials, independent of `aclUserConfig`. go-redis dials Sentinels it discovers at runtime with the data-node `tls` settings (`redisconn` cannot tell them apart from data nodes), so CEL rules reject `sentinelAuth` with `sentinelTls` but without `tls` (plaintext to discovered Sentinels), and with a verifying `sentinelTls` but a `tls` that skips verification (no server verification for discovered Sentinels).
 
 ### Enabling Confidential Client Registration
 

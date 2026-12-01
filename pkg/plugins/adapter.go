@@ -113,8 +113,10 @@ type MaterializationAdapter interface {
 	// Health reports whether this plugin is fully materialized for the client:
 	// the plugin tree exists and any required marketplace or settings
 	// registration is present. A missing directory or registration is an
-	// error. Health must not hash shared files into a content digest — it is
-	// a presence check, not a pin.
+	// error. Health must not hash shared files into a content digest — for
+	// the extracted tree it is a presence check, not a pin. An adapter that
+	// implements GeneratedFilesReporter must also verify the content of those
+	// files here, because sync does not.
 	Health(ctx context.Context, req DematerializeRequest) error
 	// SupportedComponents returns the component types this adapter loads.
 	SupportedComponents() []ComponentType
@@ -132,6 +134,10 @@ type MaterializationAdapter interface {
 // leaves these paths out of the on-disk content digest, because the lock's
 // contentDigest is computed from the original layer and a generated file
 // would otherwise make every install of that client look drifted.
+//
+// Excluding a file from the digest removes sync's tamper check for it, so an
+// adapter implementing this interface must verify in Health that each
+// generated file holds exactly the content it would write.
 type GeneratedFilesReporter interface {
 	// GeneratedFiles returns slash-separated paths, relative to the plugin
 	// directory, that the adapter writes after extraction.

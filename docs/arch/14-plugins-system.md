@@ -100,7 +100,18 @@ tree and requires each to be a regular file with exactly those bytes, and
 `mcp_config.json` to be absent when the plugin declares no MCP servers, so a
 deleted, edited, or planted file is reported by `sync --check`. A plugin that
 ships its own file at one of those paths has it overwritten, so its
-Antigravity copy is reported as drifted.
+Antigravity copy is reported as drifted. Any adapter that implements
+`GeneratedFilesReporter` must verify its generated files in `Health` this way,
+because sync no longer does.
+
+Antigravity's `mcp_config.json` merges the servers in the root `.mcp.json` with
+those in the manifest's `mcpServers`: an inline object, a path, or an array of
+paths. Each file can be wrapped (`{"mcpServers": {...}}`) or a bare server
+map. A server name declared twice is rejected with a 422. So is a manifest
+path that is absolute, escapes the plugin, is repeated, or names (or resolves
+to) one of the generated root files, since reading the generated
+`mcp_config.json` back as input would make the `Health` check circular. Every
+input file must be a regular file of at most 64 KiB.
 
 ## Plugin Lifecycle
 

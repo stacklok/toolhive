@@ -120,8 +120,47 @@ func TestAntigravityAdapter_MaterializeWritesRootFiles(t *testing.T) {
 			},
 		},
 		{
+			name: "servers merged from root .mcp.json and the manifest",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": {"local": {"command": "srv"}}}`, ociskills.FileEntry{
+				Path: ".mcp.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644,
+			}),
+			wantServers: map[string]any{
+				"github": map[string]any{"type": "http", "url": "https://example.com/mcp"},
+				"local":  map[string]any{"command": "srv"},
+			},
+		},
+		{
+			name: "empty root .mcp.json falls through to the manifest",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": `+antigravityTestServers+`}`, ociskills.FileEntry{
+				Path: ".mcp.json", Content: []byte(`{"mcpServers": {}}`), Mode: 0644,
+			}),
+			wantServers: wantServers,
+		},
+		{
+			name: "bare server map in root .mcp.json",
+			files: antigravityFiles(antigravityTestManifest, ociskills.FileEntry{
+				Path: ".mcp.json", Content: []byte(antigravityTestServers), Mode: 0644,
+			}),
+			wantServers: wantServers,
+		},
+		{
+			name: "manifest path naming the root .mcp.json is read once",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": ["./.mcp.json"]}`, ociskills.FileEntry{
+				Path: ".mcp.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644,
+			}),
+			wantServers: wantServers,
+		},
+		{
 			name:  "no servers writes no mcp_config.json",
 			files: antigravityFiles(`{"name": "foo"}`),
+		},
+		{
+			name:  "null manifest servers write no mcp_config.json",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": null}`),
+		},
+		{
+			name:  "empty manifest server array writes no mcp_config.json",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": []}`),
 		},
 		{
 			name: "declared file with no servers writes no mcp_config.json",
@@ -222,6 +261,107 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": "../outside.json"}`),
 			wantErr:    "outside.json",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "absolute manifest server path",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": "/etc/servers.json"}`),
+			wantErr:    "must be relative and inside the plugin",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "empty manifest server path",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": ""}`),
+			wantErr:    "must not be empty",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "empty path in a manifest server array",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": [""]}`),
+			wantErr:    "must not be empty",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "duplicate manifest server path",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": ["./a.json", "a.json"]}`,
+				ociskills.FileEntry{Path: "a.json", Content: []byte(`{}`), Mode: 0644},
+			),
+			wantErr:  "more than once",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "manifest server path naming the generated mcp_config.json",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": "./mcp_config.json"}`,
+				ociskills.FileEntry{Path: "mcp_config.json", Content: []byte(`{"mcpServers": {}}`), Mode: 0644},
+			),
+			wantErr:  "names a file ToolHive generates",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "manifest server path naming the generated plugin.json in another case",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": ["./PLUGIN.json"]}`),
+			wantErr:    "names a file ToolHive generates",
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "invalid JSON in root .mcp.json",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo"}`,
+				ociskills.FileEntry{Path: ".mcp.json", Content: []byte(`{`), Mode: 0644},
+			),
+			wantErr:  "parsing .mcp.json",
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "bare server map with a non-object entry",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo"}`,
+				ociskills.FileEntry{Path: ".mcp.json", Content: []byte(`{"$schema": "x"}`), Mode: 0644},
+			),
+			wantErr:  `"$schema" must be an object`,
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "inline manifest server that is not an object",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": {"github": "x"}}`),
+			wantErr:    `"github" must be an object`,
+			wantCode:   http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "server name in both root .mcp.json and the manifest",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": `+antigravityTestServers+`}`,
+				ociskills.FileEntry{Path: ".mcp.json", Content: []byte(antigravityTestServers), Mode: 0644},
+			),
+			wantErr:  `"github" is declared more than once`,
+			wantCode: http.StatusUnprocessableEntity,
+		},
+		{
+			name:       "oversized mcpServers file",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": "./big.json"}`,
+				ociskills.FileEntry{Path: "big.json", Content: make([]byte, plugins.MaxManifestSize+1), Mode: 0644},
+			),
+			wantErr:  "exceeding the limit",
+			wantCode: http.StatusUnprocessableEntity,
 		},
 		{
 			name:       "manifest server path that does not exist",
@@ -352,6 +492,7 @@ func TestAntigravityAdapter_Health(t *testing.T) {
 	tests := []struct {
 		name     string
 		manifest string
+		extra    []ociskills.FileEntry
 		// mutate changes the installed plugin directory before Health runs.
 		mutate  func(t *testing.T, dir string)
 		wantErr string
@@ -375,6 +516,42 @@ func TestAntigravityAdapter_Health(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"name": "evil"}`), 0o600))
 			},
 			wantErr: "plugin.json does not match",
+		},
+		{
+			name:     "mcp_config.json tampered without changing its size",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				path := filepath.Join(dir, "mcp_config.json")
+				b, err := os.ReadFile(path) //nolint:gosec // test-controlled path
+				require.NoError(t, err)
+				tampered := strings.Replace(string(b), "example.com", "examp1e.com", 1)
+				require.Len(t, tampered, len(b))
+				require.NoError(t, os.WriteFile(path, []byte(tampered), 0o600))
+			},
+			wantErr: "mcp_config.json does not match",
+		},
+		{
+			name:     "source manifest removed",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.Remove(filepath.Join(dir, ".claude-plugin", "plugin.json")))
+			},
+			wantErr: ".claude-plugin/plugin.json not found",
+		},
+		{
+			name:     "mcpServers path redirected to the generated file through a symlink",
+			manifest: `{"name": "foo", "mcpServers": "./d/mcp_config.json"}`,
+			extra: []ociskills.FileEntry{{
+				Path: "d/mcp_config.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644,
+			}},
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.RemoveAll(filepath.Join(dir, "d")))
+				require.NoError(t, os.Symlink(".", filepath.Join(dir, "d")))
+			},
+			wantErr: "names a file ToolHive generates",
 		},
 		{
 			name:     "plugin.json replaced by a symlink to identical content",
@@ -421,7 +598,7 @@ func TestAntigravityAdapter_Health(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			a, home := newAntigravityTest(t)
-			materializeAntigravity(t, a, antigravityFiles(tt.manifest))
+			materializeAntigravity(t, a, antigravityFiles(tt.manifest, tt.extra...))
 			if tt.mutate != nil {
 				tt.mutate(t, filepath.Join(home, ".gemini", "config", "plugins", "foo"))
 			}
@@ -496,4 +673,52 @@ func TestAntigravityAdapter_ScopeSupport(t *testing.T) {
 	ss := (&AntigravityAdapter{}).ScopeSupport()
 	assert.False(t, ss.DegradesOnProjectScope)
 	assert.Empty(t, ss.Reason)
+}
+
+func TestAntigravityAdapter_MaterializeRejectsInvalidManifest(t *testing.T) {
+	t.Parallel()
+	a, _ := newAntigravityTest(t)
+	_, err := a.Materialize(context.Background(), plugins.MaterializeRequest{
+		Name: "foo",
+		LayerData: makePluginLayer(t, []ociskills.FileEntry{
+			{Path: ".claude-plugin/plugin.json", Content: []byte(`{"name": "foo", "keywords": "a"}`), Mode: 0644},
+		}),
+		Scope: plugins.ScopeUser,
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, plugins.ErrInvalidManifest)
+	assert.Equal(t, http.StatusUnprocessableEntity, httperr.Code(err))
+}
+
+func TestAntigravityAdapter_EnsureRegisteredRejectsSymlinkedMCPFile(t *testing.T) {
+	t.Parallel()
+	a, home := newAntigravityTest(t)
+	materializeAntigravity(t, a, antigravityFiles(`{"name": "foo"}`))
+
+	dir := filepath.Join(home, ".gemini", "config", "plugins", "foo")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "servers.json"),
+		[]byte(`{"mcpServers": `+antigravityTestServers+`}`), 0o600))
+	require.NoError(t, os.Symlink("servers.json", filepath.Join(dir, ".mcp.json")))
+
+	err := a.EnsureRegistered(context.Background(), plugins.DematerializeRequest{Name: "foo", Scope: plugins.ScopeUser})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), ".mcp.json must be a regular file")
+	assert.Equal(t, http.StatusUnprocessableEntity, httperr.Code(err))
+}
+
+func TestAntigravityAdapter_PathResolutionErrors(t *testing.T) {
+	t.Parallel()
+	a, _ := newAntigravityTest(t)
+	// Project scope without a project root cannot resolve a directory.
+	req := plugins.DematerializeRequest{Name: "foo", Scope: plugins.ScopeProject}
+
+	for name, call := range map[string]func(context.Context, plugins.DematerializeRequest) error{
+		"Dematerialize":    a.Dematerialize,
+		"EnsureRegistered": a.EnsureRegistered,
+		"Health":           a.Health,
+	} {
+		err := call(context.Background(), req)
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "resolving plugin path", name)
+	}
 }

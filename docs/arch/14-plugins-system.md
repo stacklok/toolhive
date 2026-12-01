@@ -85,7 +85,7 @@ explicit client names are validated against configured materializers.
 |---|---|---|
 | Claude Code | `~/.claude/plugins/<name>/` or `<project>/.claude/plugins/<name>/` | ToolHive maintains the shared `.claude-plugin/marketplace.json` and the `enabledPlugins` and `extraKnownMarketplaces.toolhive` entries in the scope's `settings.json`. |
 | Codex | `~/.agents/plugins/toolhive/<name>/` or `<project>/.agents/plugins/toolhive/<name>/` | ToolHive maintains the scope's `.agents/plugins/marketplace.json`. It does not edit `config.toml` or invoke Codex; the user must run `codex plugin install <name>@toolhive`. |
-| Antigravity | `~/.gemini/config/plugins/<name>/` or `<project>/.agents/plugins/<name>/` | None: Antigravity loads plugin directories as drop-ins, enabled by default. ToolHive writes a root `plugin.json` (from `.claude-plugin/plugin.json`) and, when the plugin declares MCP servers, a root `mcp_config.json` next to the extracted tree. Skills, agents, and MCP servers load; commands and hooks do not. The plugin name `toolhive` is rejected because the project path would be the Codex marketplace directory. |
+| Antigravity | `~/.gemini/config/plugins/<name>/` or `<project>/.agents/plugins/<name>/` | None: Antigravity loads plugin directories as drop-ins, enabled by default. ToolHive writes a root `plugin.json` (from `.claude-plugin/plugin.json`) and, when the plugin declares MCP servers, a root `mcp_config.json` next to the extracted tree. Skills, agents, and MCP servers load; commands and hooks do not. The plugin name `toolhive` is reserved in the client config and rejected with a 400 during path resolution, at both scopes, before install, rollback, or sync reads or writes the directory: at project scope it would be the Codex marketplace directory. |
 
 `Materialize`, `Dematerialize`, `EnsureRegistered`, and `Health` make adapter
 changes reversible and check both the source tree and required registration.
@@ -94,9 +94,13 @@ Shared JSON files are updated under a file lock and written atomically.
 An adapter that writes files into the plugin directory on top of the extracted
 layer (Antigravity's root `plugin.json` and `mcp_config.json`) reports them
 through the optional `GeneratedFilesReporter` interface, and sync leaves them
-out of the on-disk content digest it compares to the lock. A plugin that ships
-its own file at one of those paths has it overwritten, so its Antigravity copy
-is reported as drifted.
+out of the on-disk content digest it compares to the lock. The adapter's
+`Health` verifies them instead: it regenerates both files from the extracted
+tree and requires each to be a regular file with exactly those bytes, and
+`mcp_config.json` to be absent when the plugin declares no MCP servers, so a
+deleted, edited, or planted file is reported by `sync --check`. A plugin that
+ships its own file at one of those paths has it overwritten, so its
+Antigravity copy is reported as drifted.
 
 ## Plugin Lifecycle
 

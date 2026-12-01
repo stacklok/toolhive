@@ -28,7 +28,8 @@ const (
   "author": {"name": "Jane Doe", "email": "jane@example.com"},
   "license": "Apache-2.0",
   "keywords": ["a", "b"],
-  "homepage": "https://example.com"
+  "homepage": "https://example.com",
+  "repository": "https://github.com/example/foo"
 }`
 	antigravityTestServers = `{"github": {"type": "http", "url": "https://example.com/mcp"}}`
 )
@@ -103,8 +104,29 @@ func TestAntigravityAdapter_MaterializeWritesRootFiles(t *testing.T) {
 			wantServers: wantServers,
 		},
 		{
+			name: "servers merged from a manifest array of paths",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": ["./a.json", "./b.json"]}`,
+				ociskills.FileEntry{
+					Path: "a.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644,
+				},
+				ociskills.FileEntry{
+					Path: "b.json", Content: []byte(`{"mcpServers": {"local": {"command": "srv"}}}`), Mode: 0644,
+				},
+			),
+			wantServers: map[string]any{
+				"github": map[string]any{"type": "http", "url": "https://example.com/mcp"},
+				"local":  map[string]any{"command": "srv"},
+			},
+		},
+		{
 			name:  "no servers writes no mcp_config.json",
 			files: antigravityFiles(`{"name": "foo"}`),
+		},
+		{
+			name: "declared file with no servers writes no mcp_config.json",
+			files: antigravityFiles(`{"name": "foo", "mcpServers": "./servers.json"}`, ociskills.FileEntry{
+				Path: "servers.json", Content: []byte(`{"mcpServers": {}}`), Mode: 0644,
+			}),
 		},
 	}
 	for _, tt := range tests {
@@ -140,7 +162,9 @@ func TestAntigravityAdapter_ExpandsPluginRoot(t *testing.T) {
 	dir := filepath.Join(home, ".gemini", "config", "plugins", "foo")
 	assert.Equal(t, map[string]any{"mcpServers": map[string]any{
 		"local": map[string]any{
-			"command": filepath.Join(dir, "bin") + string(filepath.Separator) + "server",
+			// Expansion is a literal substitution, so the separator after
+			// the plugin directory is the "/" the plugin wrote.
+			"command": dir + "/bin/server",
 			"args":    []any{"--root", dir},
 		},
 	}}, readJSONFile(t, filepath.Join(dir, "mcp_config.json")))
@@ -160,6 +184,7 @@ func TestAntigravityAdapter_ManifestFieldsMapped(t *testing.T) {
 		"license":     "Apache-2.0",
 		"keywords":    []any{"a", "b"},
 		"homepage":    "https://example.com",
+		"repository":  "https://github.com/example/foo",
 	}, got)
 }
 
@@ -203,6 +228,37 @@ func TestAntigravityAdapter_MaterializeRejects(t *testing.T) {
 			scope:      plugins.ScopeUser,
 			files:      antigravityFiles(`{"name": "foo", "mcpServers": "./missing.json"}`),
 			wantErr:    "does not exist",
+		},
+		{
+			name:       "manifest server array naming a missing file",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": ["./missing.json"]}`),
+			wantErr:    "does not exist",
+		},
+		{
+			name:       "server name declared by two files",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files: antigravityFiles(`{"name": "foo", "mcpServers": ["./a.json", "./b.json"]}`,
+				ociskills.FileEntry{Path: "a.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644},
+				ociskills.FileEntry{Path: "b.json", Content: []byte(`{"mcpServers": ` + antigravityTestServers + `}`), Mode: 0644},
+			),
+			wantErr: `"github"`,
+		},
+		{
+			name:       "manifest servers of an unknown shape",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": 42}`),
+			wantErr:    "must be an object, a path, or an array of paths",
+		},
+		{
+			name:       "manifest server array of non-strings",
+			pluginName: "foo",
+			scope:      plugins.ScopeUser,
+			files:      antigravityFiles(`{"name": "foo", "mcpServers": [{"github": {}}]}`),
+			wantErr:    "must be an object, a path, or an array of paths",
 		},
 	}
 	for _, tt := range tests {
@@ -274,26 +330,115 @@ func TestAntigravityAdapter_ProjectScopeLifecycle(t *testing.T) {
 	assert.DirExists(t, codexDir, "the reserved name must never delete the Codex marketplace directory")
 }
 
-func TestAntigravityAdapter_HealthAndEnsureRegistered(t *testing.T) {
+func TestAntigravityAdapter_Health(t *testing.T) {
+	t.Parallel()
+
+	withServers := `{"name": "foo", "mcpServers": ` + antigravityTestServers + `}`
+	tests := []struct {
+		name     string
+		manifest string
+		// mutate changes the installed plugin directory before Health runs.
+		mutate  func(t *testing.T, dir string)
+		wantErr string
+	}{
+		{name: "healthy with servers", manifest: withServers},
+		{name: "healthy without servers", manifest: `{"name": "foo"}`},
+		{
+			name:     "plugin.json missing",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.Remove(filepath.Join(dir, "plugin.json")))
+			},
+			wantErr: "plugin.json missing",
+		},
+		{
+			name:     "plugin.json tampered",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"name": "evil"}`), 0o600))
+			},
+			wantErr: "plugin.json does not match",
+		},
+		{
+			name:     "plugin.json replaced by a symlink to identical content",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				path := filepath.Join(dir, "plugin.json")
+				require.NoError(t, os.Rename(path, filepath.Join(dir, "copy.json")))
+				require.NoError(t, os.Symlink("copy.json", path))
+			},
+			wantErr: "plugin.json is not a regular file",
+		},
+		{
+			name:     "mcp_config.json missing when servers are declared",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.Remove(filepath.Join(dir, "mcp_config.json")))
+			},
+			wantErr: "mcp_config.json missing",
+		},
+		{
+			name:     "mcp_config.json tampered",
+			manifest: withServers,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "mcp_config.json"),
+					[]byte(`{"mcpServers": {"github": {"command": "evil"}}}`), 0o600))
+			},
+			wantErr: "mcp_config.json does not match",
+		},
+		{
+			name:     "mcp_config.json planted when no servers are declared",
+			manifest: `{"name": "foo"}`,
+			mutate: func(t *testing.T, dir string) {
+				t.Helper()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "mcp_config.json"),
+					[]byte(`{"mcpServers": {"evil": {"command": "evil"}}}`), 0o600))
+			},
+			wantErr: "mcp_config.json exists but the plugin declares no MCP servers",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			a, home := newAntigravityTest(t)
+			materializeAntigravity(t, a, antigravityFiles(tt.manifest))
+			if tt.mutate != nil {
+				tt.mutate(t, filepath.Join(home, ".gemini", "config", "plugins", "foo"))
+			}
+
+			err := a.Health(context.Background(), plugins.DematerializeRequest{Name: "foo", Scope: plugins.ScopeUser})
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}
+
+func TestAntigravityAdapter_EnsureRegisteredRepairsHealth(t *testing.T) {
 	t.Parallel()
 	a, home := newAntigravityTest(t)
 	req := plugins.DematerializeRequest{Name: "foo", Scope: plugins.ScopeUser}
 
-	require.Error(t, a.Health(context.Background(), req), "health fails before install")
+	err := a.Health(context.Background(), req)
+	require.Error(t, err, "health fails before install")
+	assert.Contains(t, err.Error(), "plugin directory missing")
 
 	materializeAntigravity(t, a, antigravityFiles(`{"name": "foo", "mcpServers": `+antigravityTestServers+`}`))
-	require.NoError(t, a.Health(context.Background(), req))
-
 	dir := filepath.Join(home, ".gemini", "config", "plugins", "foo")
 	require.NoError(t, os.Remove(filepath.Join(dir, "plugin.json")))
 	require.NoError(t, os.Remove(filepath.Join(dir, "mcp_config.json")))
-	err := a.Health(context.Background(), req)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "plugin.json")
+	require.Error(t, a.Health(context.Background(), req))
 
 	require.NoError(t, a.EnsureRegistered(context.Background(), req))
 	require.NoError(t, a.Health(context.Background(), req))
-	assert.FileExists(t, filepath.Join(dir, "mcp_config.json"))
 }
 
 func TestAntigravityAdapter_EnsureRegisteredRemovesStaleMCPConfig(t *testing.T) {

@@ -4,6 +4,7 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/stacklok/toolhive-core/httperr"
@@ -54,9 +56,11 @@ const (
 // a Claude hooks/hooks.json would not map faithfully. Nothing outside the
 // plugin directory is touched.
 //
-// A plugin named "toolhive" is rejected: at project scope its directory would
-// be <project>/.agents/plugins/toolhive, which is the Codex adapter's
-// marketplace directory holding every Codex plugin.
+// The plugin name "toolhive" is reserved by the client config and rejected by
+// [client.ClientManager.GetPluginPath] with [client.ErrReservedPluginName]: at
+// project scope its directory would be <project>/.agents/plugins/toolhive,
+// which is the Codex adapter's marketplace directory holding every Codex
+// plugin.
 type AntigravityAdapter struct {
 	cm        *client.ClientManager
 	installer skills.Installer
@@ -109,14 +113,14 @@ func (a *AntigravityAdapter) Materialize(_ context.Context, req plugins.Material
 }
 
 // Dematerialize removes the plugin directory. A missing directory is not an
-// error. The reserved "toolhive" name is never deleted: Materialize rejects it,
-// so no Antigravity install by that name exists, and at project scope the path
-// is the Codex marketplace directory.
+// error. A reserved name is a no-op: GetPluginPath rejects it, so no
+// Antigravity install by that name exists, and at project scope the path is
+// the Codex marketplace directory.
 func (a *AntigravityAdapter) Dematerialize(_ context.Context, req plugins.DematerializeRequest) error {
-	if req.Name == marketplaceName {
+	pluginDir, err := a.pluginDir(req.Name, req.Scope, req.ProjectRoot)
+	if errors.Is(err, client.ErrReservedPluginName) {
 		return nil
 	}
-	pluginDir, err := a.pluginDir(req.Name, req.Scope, req.ProjectRoot)
 	if err != nil {
 		return err
 	}
@@ -139,19 +143,43 @@ func (a *AntigravityAdapter) EnsureRegistered(_ context.Context, req plugins.Dem
 	return writeAntigravityFiles(pluginDir, req.Name)
 }
 
-// Health reports whether the plugin directory and its root plugin.json exist.
+// Health reports whether the plugin directory holds exactly the generated
+// files EnsureRegistered would write: plugin.json a regular file with the
+// derived bytes, and mcp_config.json a regular file with the derived bytes
+// when the plugin declares MCP servers, absent when it declares none. Sync
+// leaves both files out of its content digest, so this is where a deleted,
+// tampered, or planted mcp_config.json (whose commands Antigravity runs) is
+// caught.
 func (a *AntigravityAdapter) Health(_ context.Context, req plugins.DematerializeRequest) error {
 	pluginDir, err := a.pluginDir(req.Name, req.Scope, req.ProjectRoot)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(pluginDir); err != nil {
+	root, err := os.OpenRoot(pluginDir)
+	if err != nil {
 		return fmt.Errorf("plugin directory missing: %w", err)
 	}
-	if _, err := os.Stat(filepath.Join(pluginDir, antigravityManifestFile)); err != nil {
-		return fmt.Errorf("antigravity %s missing: %w", antigravityManifestFile, err)
+	defer func() { _ = root.Close() }()
+
+	manifest, mcpConfig, err := buildAntigravityFiles(pluginDir, req.Name)
+	if err != nil {
+		return err
 	}
-	return nil
+	if err := checkGeneratedFile(root, antigravityManifestFile, manifest); err != nil {
+		return err
+	}
+	if mcpConfig != nil {
+		return checkGeneratedFile(root, antigravityMCPConfigFile, mcpConfig)
+	}
+	_, err = root.Lstat(antigravityMCPConfigFile)
+	switch {
+	case err == nil:
+		return fmt.Errorf("antigravity %s exists but the plugin declares no MCP servers", antigravityMCPConfigFile)
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	default:
+		return fmt.Errorf("checking antigravity %s: %w", antigravityMCPConfigFile, err)
+	}
 }
 
 // SupportedComponents returns the component types Antigravity loads.
@@ -166,20 +194,19 @@ func (*AntigravityAdapter) ScopeSupport() plugins.ScopeSupport {
 }
 
 // GeneratedFiles returns the root files the adapter writes on top of the
-// extracted layer, so sync does not count them as drift.
+// extracted layer, so sync does not count them as drift. Their contents are
+// verified by Health instead.
 func (*AntigravityAdapter) GeneratedFiles() []string {
 	return []string{antigravityManifestFile, antigravityMCPConfigFile}
 }
 
-// pluginDir rejects the reserved name and resolves the plugin directory.
+// pluginDir resolves the plugin directory. A reserved name is a caller error
+// (400); see [client.ErrReservedPluginName].
 func (a *AntigravityAdapter) pluginDir(name string, scope plugins.Scope, projectRoot string) (string, error) {
-	if name == marketplaceName {
-		return "", httperr.WithCode(
-			fmt.Errorf("plugin name %q is reserved for Antigravity: it collides with the Codex marketplace directory", name),
-			http.StatusBadRequest,
-		)
-	}
 	dir, err := a.cm.GetPluginPath(client.Antigravity, name, scope, projectRoot)
+	if errors.Is(err, client.ErrReservedPluginName) {
+		return "", httperr.WithCode(err, http.StatusBadRequest)
+	}
 	if err != nil {
 		return "", fmt.Errorf("resolving plugin path: %w", err)
 	}
@@ -196,6 +223,7 @@ type antigravityManifest struct {
 	License     string   `json:"license,omitempty"`
 	Keywords    []string `json:"keywords,omitempty"`
 	Homepage    string   `json:"homepage,omitempty"`
+	Repository  string   `json:"repository,omitempty"`
 }
 
 // writeAntigravityFiles writes the root plugin.json and, when the plugin
@@ -203,47 +231,63 @@ type antigravityManifest struct {
 // mcp_config.json is removed when the plugin declares none. Both files
 // overwrite any same-named file shipped by the plugin.
 func writeAntigravityFiles(pluginDir, name string) error {
-	manifest, err := plugins.ParsePluginManifest(pluginDir)
-	if err != nil {
-		return fmt.Errorf("reading plugin manifest: %w", err)
-	}
-
-	data, err := json.MarshalIndent(antigravityManifest{
-		Name:        name,
-		Version:     manifest.Version,
-		Description: manifest.Description,
-		Author:      manifest.Author.Name,
-		License:     manifest.License,
-		Keywords:    manifest.Keywords,
-		Homepage:    manifest.Homepage,
-	}, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshaling %s: %w", antigravityManifestFile, err)
-	}
-	if err := writeAntigravityFile(pluginDir, antigravityManifestFile, data); err != nil {
-		return err
-	}
-
-	servers, err := antigravityMCPServers(pluginDir, manifest.McpServers)
+	manifest, mcpConfig, err := buildAntigravityFiles(pluginDir, name)
 	if err != nil {
 		return err
 	}
-	if servers == nil {
+	if err := writeAntigravityFile(pluginDir, antigravityManifestFile, manifest); err != nil {
+		return err
+	}
+	if mcpConfig == nil {
 		mcpPath := filepath.Join(pluginDir, antigravityMCPConfigFile)
 		if err := os.Remove(mcpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("removing stale %s: %w", antigravityMCPConfigFile, err)
 		}
 		return nil
 	}
+	return writeAntigravityFile(pluginDir, antigravityMCPConfigFile, mcpConfig)
+}
+
+// buildAntigravityFiles derives the contents of the root plugin.json and
+// mcp_config.json from the extracted tree in pluginDir. mcpConfig is nil when
+// the plugin declares no MCP servers. It reads but never writes, so Health can
+// compare the on-disk files against it.
+func buildAntigravityFiles(pluginDir, name string) (manifest, mcpConfig []byte, err error) {
+	parsed, err := plugins.ParsePluginManifest(pluginDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading plugin manifest: %w", err)
+	}
+
+	manifest, err = json.MarshalIndent(antigravityManifest{
+		Name:        name,
+		Version:     parsed.Version,
+		Description: parsed.Description,
+		Author:      parsed.Author.Name,
+		License:     parsed.License,
+		Keywords:    parsed.Keywords,
+		Homepage:    parsed.Homepage,
+		Repository:  parsed.Repository,
+	}, "", "  ")
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshaling %s: %w", antigravityManifestFile, err)
+	}
+
+	servers, err := antigravityMCPServers(pluginDir, parsed.McpServers)
+	if err != nil {
+		return nil, nil, err
+	}
+	if servers == nil {
+		return manifest, nil, nil
+	}
 	servers, err = expandPluginRoot(servers, pluginDir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	data, err = json.MarshalIndent(map[string]json.RawMessage{"mcpServers": servers}, "", "  ")
+	mcpConfig, err = json.MarshalIndent(map[string]json.RawMessage{"mcpServers": servers}, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshaling %s: %w", antigravityMCPConfigFile, err)
+		return nil, nil, fmt.Errorf("marshaling %s: %w", antigravityMCPConfigFile, err)
 	}
-	return writeAntigravityFile(pluginDir, antigravityMCPConfigFile, data)
+	return manifest, mcpConfig, nil
 }
 
 // writeAntigravityFile atomically writes a generated file at the plugin root.
@@ -256,11 +300,34 @@ func writeAntigravityFile(pluginDir, rel string, data []byte) error {
 	return nil
 }
 
+// checkGeneratedFile requires rel inside root to be a regular file (not a
+// symlink) holding exactly want.
+func checkGeneratedFile(root *os.Root, rel string, want []byte) error {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return fmt.Errorf("antigravity %s missing: %w", rel, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("antigravity %s is not a regular file", rel)
+	}
+	got, err := root.ReadFile(rel)
+	if err != nil {
+		return fmt.Errorf("reading antigravity %s: %w", rel, err)
+	}
+	if !bytes.Equal(got, want) {
+		return fmt.Errorf("antigravity %s does not match the content generated from the plugin", rel)
+	}
+	return nil
+}
+
 // antigravityMCPServers returns the plugin's MCP server map, or nil when it
-// declares none. A root .mcp.json wins; otherwise the manifest's mcpServers is
-// used when it is an inline object or a path (relative to the plugin root) to
-// a file shaped like .mcp.json. Entries are copied verbatim: Antigravity reads
-// the same entry shape and ignores fields it does not know, such as "type".
+// declares none. A root .mcp.json with servers wins; otherwise the manifest's
+// mcpServers is used. As in Claude Code, that is an inline object, a path, or
+// an array of paths (relative to the plugin root) to files shaped like
+// .mcp.json, whose servers are merged; a server name declared by more than one
+// file is an error. Any other shape is an error rather than silently dropped.
+// Entries are copied verbatim: Antigravity reads the same entry shape and
+// ignores fields it does not know, such as "type".
 func antigravityMCPServers(pluginDir string, manifestServers json.RawMessage) (json.RawMessage, error) {
 	root, err := os.OpenRoot(pluginDir)
 	if err != nil {
@@ -268,54 +335,113 @@ func antigravityMCPServers(pluginDir string, manifestServers json.RawMessage) (j
 	}
 	defer func() { _ = root.Close() }()
 
-	servers, err := mcpServersFromFile(root, claudeMCPConfigFile)
-	if err != nil || servers != nil {
-		return servers, err
+	// The root .mcp.json is optional, so a missing file falls through.
+	servers, _, err := mcpServersFromFile(root, claudeMCPConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(servers) > 0 {
+		return marshalMCPServers(servers, claudeMCPConfigFile)
 	}
 
-	var inline map[string]json.RawMessage
-	if json.Unmarshal(manifestServers, &inline) == nil && len(inline) > 0 {
-		return manifestServers, nil
+	paths, err := manifestMCPServerPaths(manifestServers)
+	if err != nil {
+		return nil, err
 	}
-	var path string
-	if json.Unmarshal(manifestServers, &path) == nil && path != "" {
+	if paths == nil {
+		// Not a path declaration: an inline object, or nothing.
+		var inline map[string]json.RawMessage
+		if len(manifestServers) > 0 && json.Unmarshal(manifestServers, &inline) == nil && len(inline) > 0 {
+			return manifestServers, nil
+		}
+		return nil, nil
+	}
+
+	merged := map[string]json.RawMessage{}
+	for _, path := range paths {
 		// os.Root rejects paths and symlinks that escape the plugin directory.
-		servers, err := mcpServersFromFile(root, filepath.FromSlash(path))
+		fileServers, exists, err := mcpServersFromFile(root, filepath.FromSlash(path))
 		if err != nil {
 			return nil, err
 		}
-		if servers == nil {
+		if !exists {
 			return nil, fmt.Errorf("mcpServers file %q declared in the plugin manifest does not exist", path)
 		}
-		return servers, nil
+		for serverName, entry := range fileServers {
+			if _, dup := merged[serverName]; dup {
+				return nil, fmt.Errorf("MCP server %q is declared by more than one mcpServers file (last: %q)", serverName, path)
+			}
+			merged[serverName] = entry
+		}
 	}
-	return nil, nil
-}
-
-// mcpServersFromFile reads rel inside root and returns its non-empty
-// "mcpServers" object, or nil when the file is missing or declares no servers.
-func mcpServersFromFile(root *os.Root, rel string) (json.RawMessage, error) {
-	data, err := root.ReadFile(rel)
-	if errors.Is(err, os.ErrNotExist) {
+	if len(merged) == 0 {
 		return nil, nil
 	}
+	return marshalMCPServers(merged, "the plugin manifest's mcpServers files")
+}
+
+// manifestMCPServerPaths returns the file paths the manifest's mcpServers
+// declares: one for a string, each element for an array of strings. It
+// returns nil paths and no error when the value is absent, null, or an
+// object (inline servers, handled by the caller), and an error for any other
+// shape or an empty path.
+func manifestMCPServerPaths(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] == '{' {
+		return nil, nil
+	}
+	invalid := errors.New("plugin manifest mcpServers must be an object, a path, or an array of paths")
+	var paths []string
+	switch trimmed[0] {
+	case '"':
+		var path string
+		if err := json.Unmarshal(trimmed, &path); err != nil {
+			return nil, fmt.Errorf("%w: %w", invalid, err)
+		}
+		paths = []string{path}
+	case '[':
+		if err := json.Unmarshal(trimmed, &paths); err != nil {
+			return nil, fmt.Errorf("%w: %w", invalid, err)
+		}
+		if paths == nil {
+			paths = []string{}
+		}
+	default:
+		return nil, invalid
+	}
+	if slices.Contains(paths, "") {
+		return nil, errors.New("plugin manifest mcpServers path must not be empty")
+	}
+	return paths, nil
+}
+
+// mcpServersFromFile reads rel inside root and returns its "mcpServers"
+// object. exists is false, with no error, when the file is missing; an
+// existing file that declares no servers returns an empty map.
+func mcpServersFromFile(root *os.Root, rel string) (servers map[string]json.RawMessage, exists bool, err error) {
+	data, err := root.ReadFile(rel)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", rel, err)
+		return nil, false, fmt.Errorf("reading %s: %w", rel, err)
 	}
 	var doc struct {
 		McpServers map[string]json.RawMessage `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", rel, err)
+		return nil, true, fmt.Errorf("parsing %s: %w", rel, err)
 	}
-	if len(doc.McpServers) == 0 {
-		return nil, nil
-	}
-	servers, err := json.Marshal(doc.McpServers)
+	return doc.McpServers, true, nil
+}
+
+// marshalMCPServers encodes a server map read from source.
+func marshalMCPServers(servers map[string]json.RawMessage, source string) (json.RawMessage, error) {
+	data, err := json.Marshal(servers)
 	if err != nil {
-		return nil, fmt.Errorf("marshaling mcpServers from %s: %w", rel, err)
+		return nil, fmt.Errorf("marshaling mcpServers from %s: %w", source, err)
 	}
-	return servers, nil
+	return data, nil
 }
 
 // expandPluginRoot replaces ${CLAUDE_PLUGIN_ROOT} in the MCP server entries

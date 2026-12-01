@@ -261,6 +261,10 @@ type clientAppConfig struct {
 	// home dir and PluginsGlobalPath. Same semantics as SkillsPlatformPrefix.
 	// If nil or missing an entry for the current OS, no prefix is added.
 	PluginsPlatformPrefix map[Platform][]string
+	// ReservedPluginNames lists plugin names GetPluginPath refuses for this
+	// client, at every scope, because their directory would collide with
+	// another client's plugin storage.
+	ReservedPluginNames []string
 	// LLM gateway configuration ─────────────────────────────────────────────
 	// LLMGatewayMode identifies the gateway integration strategy (direct token
 	// helper, proxy, credential helper, or Codex auth), or "" when unsupported.
@@ -837,10 +841,14 @@ var supportedClientIntegrations = []clientAppConfig{
 		SupportsPlugins:   true,
 		// Antigravity loads drop-in plugin directories from
 		// ~/.gemini/config/plugins/<name> and <project>/.agents/plugins/<name>.
-		// The project path shares its parent with Codex's marketplace root, so
-		// the Antigravity adapter reserves the "toolhive" plugin name.
 		PluginsGlobalPath:  []string{".gemini", "config", "plugins"},
 		PluginsProjectPath: []string{".agents", "plugins"},
+		// The project path shares its parent with Codex's marketplace root:
+		// <project>/.agents/plugins/toolhive is the Codex adapter's
+		// marketplace directory (marketplaceName in pkg/plugins/adapters),
+		// holding every Codex plugin. Reserving the name at both scopes keeps
+		// install snapshot/restore and uninstall from ever resolving to it.
+		ReservedPluginNames: []string{"toolhive"},
 	},
 	{
 		ClientType:           Zed,

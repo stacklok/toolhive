@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 
 	"github.com/stacklok/toolhive/pkg/plugins"
@@ -19,6 +20,9 @@ var (
 	ErrPluginsNotSupported = errors.New("client does not support plugins")
 	// ErrNoPluginPath is returned when a client has no plugin path for the requested scope.
 	ErrNoPluginPath = errors.New("client has no plugin path for the requested scope")
+	// ErrReservedPluginName is returned when a plugin name is reserved for the
+	// client because its directory would collide with other plugin storage.
+	ErrReservedPluginName = errors.New("plugin name is reserved for this client")
 )
 
 // SupportsPlugins returns whether the given client supports plugins.
@@ -46,9 +50,10 @@ func (cm *ClientManager) ListPluginSupportingClients() []ClientApp {
 // For [plugins.ScopeUser], it returns ~/<PluginsGlobalPath>/<pluginName>.
 // For [plugins.ScopeProject], it returns <projectRoot>/<PluginsProjectPath>/<pluginName>.
 //
-// Returns an error if the client doesn't support plugins, the scope has no
-// configured path, the project root is empty, or the plugin name would result
-// in path traversal outside the plugins directory.
+// Returns an error if the client doesn't support plugins, the plugin name is
+// one of the client's reserved names ([ErrReservedPluginName], at every
+// scope), the scope has no configured path, the project root is empty, or the
+// plugin name would result in path traversal outside the plugins directory.
 func (cm *ClientManager) GetPluginPath(
 	clientType ClientApp, pluginName string, scope plugins.Scope, projectRoot string,
 ) (string, error) {
@@ -62,6 +67,9 @@ func (cm *ClientManager) GetPluginPath(
 	}
 	if !cfg.SupportsPlugins {
 		return "", fmt.Errorf("%w: %s", ErrPluginsNotSupported, clientType)
+	}
+	if slices.Contains(cfg.ReservedPluginNames, pluginName) {
+		return "", fmt.Errorf("%w: %q (%s)", ErrReservedPluginName, pluginName, clientType)
 	}
 
 	switch scope {

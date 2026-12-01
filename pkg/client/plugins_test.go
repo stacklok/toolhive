@@ -115,6 +115,38 @@ func TestGetPluginPath(t *testing.T) {
 			projectRoot: "/tmp/myproject",
 			wantPath:    filepath.Join("/tmp/myproject", ".agents", "plugins", "my-plugin"),
 		},
+		// The "toolhive" name is reserved for Antigravity only: at project
+		// scope it would resolve to the Codex marketplace directory.
+		{
+			name:       "Antigravity reserved name at user scope",
+			client:     Antigravity,
+			pluginName: "toolhive",
+			scope:      plugins.ScopeUser,
+			wantErr:    ErrReservedPluginName,
+		},
+		{
+			name:        "Antigravity reserved name at project scope",
+			client:      Antigravity,
+			pluginName:  "toolhive",
+			scope:       plugins.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantErr:     ErrReservedPluginName,
+		},
+		{
+			name:        "Codex allows the Antigravity reserved name",
+			client:      Codex,
+			pluginName:  "toolhive",
+			scope:       plugins.ScopeProject,
+			projectRoot: "/tmp/myproject",
+			wantPath:    filepath.Join("/tmp/myproject", ".agents", "plugins", "toolhive", "toolhive"),
+		},
+		{
+			name:       "ClaudeCode allows the Antigravity reserved name",
+			client:     ClaudeCode,
+			pluginName: "toolhive",
+			scope:      plugins.ScopeUser,
+			wantPath:   filepath.Join(testHomeDir, ".claude", "plugins", "toolhive"),
+		},
 		// Security-relevant: path traversal is rejected by the name validator.
 		{
 			name:           "path traversal with slashes rejected",

@@ -550,12 +550,18 @@ func restoreDir(dir string, tree treeSnapshot) error {
 	return errors.Join(errs...)
 }
 
-// pluginInstallPath resolves the on-disk plugin directory for a client.
+// pluginInstallPath resolves the on-disk plugin directory for a client. A name
+// the client reserves is a caller error (400): it is rejected here, before any
+// snapshot, restore, or digest reads the directory it would collide with.
 func (s *service) pluginInstallPath(clientType, name string, scope plugins.Scope, projectRoot string) (string, error) {
 	if s.clientManager == nil {
 		return "", errors.New("client manager is not configured")
 	}
-	return s.clientManager.GetPluginPath(client.ClientApp(clientType), name, scope, projectRoot)
+	dir, err := s.clientManager.GetPluginPath(client.ClientApp(clientType), name, scope, projectRoot)
+	if errors.Is(err, client.ErrReservedPluginName) {
+		return "", httperr.WithCode(err, http.StatusBadRequest)
+	}
+	return dir, err
 }
 
 // dematerializeAll reverts materializations performed in this call.

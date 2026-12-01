@@ -689,6 +689,79 @@ func TestSync_AdapterGeneratedFilesAreNotDrift(t *testing.T) {
 	}
 }
 
+// Adoption hashes every client copy and requires them to agree. A file one
+// client's adapter generates must be left out of that client's digest, or the
+// copies of a second client whose adapter generates nothing never match.
+//
+//nolint:paralleltest // serial: real sqlite + on-disk client materialization per test
+func TestSync_AdoptExcludesAdapterGeneratedFiles(t *testing.T) {
+	tests := []struct {
+		name        string
+		reportsFile bool
+	}{
+		{name: "reported generated file is adopted", reportsFile: true},
+		{name: "unreported extra file is a cross-client mismatch", reportsFile: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc, projectRoot := newLockTestService(t)
+			claude := extractingAdapter{
+				base:      filepath.Join(projectRoot, ".claude", "plugins"),
+				installer: skills.NewInstaller(),
+			}
+			// Codex's project plugin path is <project>/.agents/plugins/toolhive/<name>.
+			codex := &extractingAdapter{
+				base:      filepath.Join(projectRoot, ".agents", "plugins", "toolhive"),
+				installer: skills.NewInstaller(),
+			}
+			claudeAdapter := plugins.MaterializationAdapter(&claude)
+			if tt.reportsFile {
+				claudeAdapter = &generatingAdapter{extractingAdapter: claude}
+			}
+			inner := svc.(*service) //nolint:forcetypeassert
+			inner.materializers = map[string]plugins.MaterializationAdapter{
+				"claude-code": claudeAdapter,
+				"codex":       codex,
+			}
+			installed, err := svc.Install(t.Context(), plugins.InstallOptions{
+				Name:          "my-plugin",
+				LayerData:     makePluginLayerData(t, "my-plugin"),
+				AllowUnsigned: true,
+				Digest:        validLockDigest(),
+				Scope:         plugins.ScopeProject,
+				ProjectRoot:   projectRoot,
+				Clients:       []string{"claude-code", "codex"},
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(
+				filepath.Join(pluginOnDiskPath(projectRoot, "my-plugin"), "plugin.json"), []byte(`{"name":"my-plugin"}`), 0o644))
+
+			require.NoError(t, lockfile.RemovePluginEntry(mustOpenRoot(t, projectRoot), "my-plugin"))
+			legacy, err := inner.store.Get(t.Context(), "my-plugin", plugins.ScopeProject, projectRoot)
+			require.NoError(t, err)
+			legacy.Managed = false
+			legacy.Reference = "ghcr.io/org/my-plugin:v1"
+			require.NoError(t, inner.store.Update(t.Context(), legacy))
+
+			result, err := inner.Sync(t.Context(), plugins.SyncOptions{
+				ProjectRoot: projectRoot, Adopt: true, AllowUnsigned: true,
+			})
+			require.NoError(t, err)
+
+			entry, ok := readLockfile(t, projectRoot).GetPlugin("my-plugin")
+			if tt.reportsFile {
+				assert.Empty(t, result.Failed)
+				require.True(t, ok, "adopt must write a lock entry")
+				assert.Equal(t, installed.ContentDigest, entry.ContentDigest)
+				return
+			}
+			require.Len(t, result.Failed, 1)
+			assert.Contains(t, result.Failed[0].Error, "content digest mismatch across clients")
+			assert.False(t, ok, "a failed adoption must not write a lock entry")
+		})
+	}
+}
+
 //nolint:paralleltest // serial: real sqlite + on-disk client materialization per test
 func TestSync_LocalUpgradeRoundTripRestoresExactDigest(t *testing.T) {
 	svc, projectRoot := newLockTestService(t)

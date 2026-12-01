@@ -62,8 +62,11 @@ const idJAGReplayPurpose = "id-jag"
 // stored with token exchange alone but is not gated, for backward
 // compatibility; one that sets grant_types must list the jwt-bearer grant.
 type IDJAGHandler struct {
-	validator     JWTBearerAssertionValidator
-	tokenEndpoint string
+	validator JWTBearerAssertionValidator
+
+	// profile holds the assertion rules shared with other JWT-bearer grant
+	// profiles: default audiences, single aud, cnf refusal and required jti.
+	profile grantProfile
 
 	// policies holds the issuers whose policy accepts ID-JAG assertions.
 	policies map[string]*JWTBearerGrantPolicy
@@ -87,23 +90,9 @@ type IDJAGHandler struct {
 	// construction.
 	clientLifespans map[string]time.Duration
 
-	// issuer supplies this authorization server's issuer identifier, the same
-	// value the server's own token validator uses (fosite.Config
-	// AccessTokenIssuer).
-	issuer fosite.AccessTokenIssuerProvider
-
 	// audienceStrategy matches a requested resource against a client's
 	// registered audiences.
 	audienceStrategy fosite.AudienceStrategyProvider
-
-	// issuerIsResource is set once at construction when the issuer identifier
-	// is also one of the server's resource audiences (allowed_audiences). The
-	// issuer then stays out of the default accepted audiences, because an
-	// access token minted for that resource would otherwise be redeemable as
-	// an assertion, and audience_not_issuer is not logged, because no IdP
-	// could fix it. It is a bool, not a copy of the issuer, so the issuer
-	// provider above remains the only source of the issuer value.
-	issuerIsResource bool
 
 	// governedResources is the set of resources this server issues tokens for
 	// (allowed_audiences). Every value of an ID-JAG resource claim must be in
@@ -168,9 +157,10 @@ func newIDJAGIssuanceHandler(
 	for _, id := range explicitGrantClientIDs {
 		explicitGrantClients[id] = struct{}{}
 	}
+	asIssuer := deps.config.GetAccessTokenIssuer(context.Background())
 	h := &IDJAGHandler{
-		validator:     deps.validator,
-		tokenEndpoint: deps.tokenEndpoint,
+		validator: deps.validator,
+		profile:   deps.grantProfile(asIssuer),
 		// AcceptedAssertionTypes may exclude the ID-JAG type. Filtering here,
 		// rather than in HandleTokenEndpointRequest, is the entire enforcement
 		// mechanism: an issuer left out of the policy map is indistinguishable
@@ -181,7 +171,6 @@ func newIDJAGIssuanceHandler(
 		policies:             deps.policiesFor(JWTBearerAssertionTypeIDJAG),
 		redeemer:             newRedeemer(deps),
 		explicitGrantClients: explicitGrantClients,
-		issuer:               deps.config,
 		audienceStrategy:     deps.config,
 		governedResources:    slices.Clone(deps.allowedAudiences),
 		logger:               logger,
@@ -191,11 +180,9 @@ func newIDJAGIssuanceHandler(
 		return nil, err
 	}
 	h.actorPolicies = actorPolicies
-	asIssuer := deps.config.GetAccessTokenIssuer(context.Background())
-	h.issuerIsResource = asIssuer != "" && slices.Contains(deps.allowedAudiences, asIssuer)
 	// Reads the unfiltered issuer list on purpose: the warning covers every
 	// trusted issuer, not only those that accept id_jag.
-	if h.issuerIsResource && slices.ContainsFunc(deps.trustedIssuers, func(ti TrustedIssuer) bool {
+	if h.profile.issuerIsResource && slices.ContainsFunc(deps.trustedIssuers, func(ti TrustedIssuer) bool {
 		return ti.JWTBearerGrant != nil && len(ti.JWTBearerGrant.AcceptedAudiences) == 0
 	}) {
 		if logger == nil {
@@ -246,7 +233,7 @@ func (h *IDJAGHandler) HandleTokenEndpointRequest(ctx context.Context, requester
 	if err != nil {
 		return err
 	}
-	claims, err := h.validateAssertion(ctx, assertion)
+	claims, err := h.profile.validateAssertion(ctx, h.validator, assertion)
 	if err != nil {
 		return err
 	}
@@ -254,12 +241,8 @@ func (h *IDJAGHandler) HandleTokenEndpointRequest(ctx context.Context, requester
 	if err != nil {
 		return err
 	}
-	// Unlike a plain RFC 7523 assertion (where many IdPs omit jti and the
-	// replay key falls back to an assertion hash), the ID-JAG draft requires
-	// jti, and it is what makes the assertion single-use. Absence means the
-	// token is not a conforming ID-JAG; reject rather than fall back.
-	if claims.JWTID == "" {
-		return invalidAssertion("The ID-JAG assertion must carry a 'jti' claim.")
+	if err := h.profile.requireJTI(claims); err != nil {
+		return err
 	}
 	if err := h.checkClientBinding(requester, claims); err != nil {
 		return err
@@ -435,8 +418,8 @@ func (h *IDJAGHandler) logDraftDepartures(
 	// it is left out of the defaults, and accepted_audiences must not overlap
 	// allowed_audiences. No IdP could fix the finding, and the startup warning
 	// in newIDJAGIssuanceHandler already reports the configuration.
-	asIssuer := h.issuer.GetAccessTokenIssuer(ctx)
-	if asIssuer != "" && !h.issuerIsResource && !slices.Contains(claims.Audience, asIssuer) {
+	asIssuer := h.profile.issuer.GetAccessTokenIssuer(ctx)
+	if asIssuer != "" && !h.profile.issuerIsResource && !slices.Contains(claims.Audience, asIssuer) {
 		found = append(found, departureAudienceNotIssuer)
 	}
 	if len(found) == 0 {
@@ -469,44 +452,6 @@ func audienceHint(policy *JWTBearerGrantPolicy, asIssuer string) string {
 	default:
 		return "have the IdP use this server's issuer identifier as aud"
 	}
-}
-
-// defaultAudiences is what an ID-JAG's aud may name when the issuer's policy
-// configures no accepted_audiences. Draft section 4.4.1 makes the resource
-// AS's issuer identifier the aud, so it is accepted along with the token
-// endpoint. This is safe because an ID-JAG is already refused as an RFC 8693
-// subject token and as an access token (typ checks), a plain JWT with aud =
-// issuer goes to the plain handler, which still accepts only the token
-// endpoint, and the issuer and token endpoint both name this server. The
-// issuer is left out when it is also a resource audience (issuerIsResource).
-func (h *IDJAGHandler) defaultAudiences(ctx context.Context) []string {
-	audiences := []string{h.tokenEndpoint}
-	if issuer := h.issuer.GetAccessTokenIssuer(ctx); issuer != "" && !h.issuerIsResource {
-		audiences = append(audiences, issuer)
-	}
-	return audiences
-}
-
-// validateAssertion verifies the assertion and refuses an aud array with more
-// than one element and a cnf claim, for every issuer. It runs before the
-// assertion is consumed.
-func (h *IDJAGHandler) validateAssertion(ctx context.Context, assertion string) (*ValidatedClaims, error) {
-	claims, err := h.validator.ValidateJWTBearerAssertion(ctx, assertion, h.defaultAudiences(ctx))
-	if err != nil {
-		return nil, assertionValidationRefusal(err, "The ID-JAG assertion is invalid or could not be verified.")
-	}
-	if len(claims.Audience) > 1 {
-		return nil, invalidAssertion("The ID-JAG assertion aud must name exactly one audience.")
-	}
-	// Draft section 9.11 says a server that cannot verify the confirmation
-	// method of an ID-JAG with a cnf claim MUST refuse it. This server cannot
-	// verify proof of possession yet, so accepting the ID-JAG would silently
-	// drop the key binding the IdP asked for. The refusal stays until proof of
-	// possession (DPoP or mTLS) is verified.
-	if restrictionsOf(claims).Confirmation {
-		return nil, invalidAssertion("The ID-JAG assertion must not carry a 'cnf' claim.")
-	}
-	return claims, nil
 }
 
 // checkClientGrant refuses an explicit-grant client whose registered grant types

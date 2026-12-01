@@ -112,9 +112,17 @@ var _ JWTBearerAssertionValidator = (*MultiIssuerTokenValidator)(nil)
 
 // JWTBearerSubjectBinding restricts a JWT-bearer assertion subject to the
 // resources for which it may obtain an access token.
+//
+// A new reference-typed field (slice, map, pointer) must be deep-copied in Clone.
 type JWTBearerSubjectBinding struct {
 	Subject          string   `json:"subject" yaml:"subject"`
 	AllowedResources []string `json:"allowed_resources" yaml:"allowed_resources"`
+}
+
+// Clone returns a deep copy of the binding.
+func (b JWTBearerSubjectBinding) Clone() JWTBearerSubjectBinding {
+	b.AllowedResources = slices.Clone(b.AllowedResources)
+	return b
 }
 
 // JWTBearerGrantPolicy enables RFC 7523 JWT-bearer assertions for an issuer.
@@ -562,10 +570,7 @@ func cloneJWTBearerGrantPolicy(policy *JWTBearerGrantPolicy) *JWTBearerGrantPoli
 	clone.ActorIssuers = slices.Clone(policy.ActorIssuers)
 	clone.SubjectBindings = make([]JWTBearerSubjectBinding, len(policy.SubjectBindings))
 	for i, binding := range policy.SubjectBindings {
-		clone.SubjectBindings[i] = JWTBearerSubjectBinding{
-			Subject:          binding.Subject,
-			AllowedResources: slices.Clone(binding.AllowedResources),
-		}
+		clone.SubjectBindings[i] = binding.Clone()
 	}
 	if clone.maxAssertionAge == 0 {
 		clone.maxAssertionAge, _ = time.ParseDuration(clone.MaxAssertionAge)

@@ -57,6 +57,14 @@ type OIDCConfig struct {
 	// resolves through the same path and fails closed if the IdP drops it.
 	SubjectClaim string `json:"subject_claim,omitempty" yaml:"subject_claim,omitempty"`
 
+	// TokenEndpointAuthMethod is the RFC 7591 client authentication method used
+	// at the token endpoint; see authStyleFromMethod for the mapping to
+	// oauth2.AuthStyle. When empty, credentials are sent in the POST body, as
+	// for a pre-provisioned client. DCR clients receive the negotiated method
+	// via applyResolutionToOIDCConfig.
+	//nolint:lll // field tags require full JSON+YAML names
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty" yaml:"token_endpoint_auth_method,omitempty"`
+
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
@@ -272,10 +280,16 @@ func NewOIDCProvider(
 	}
 	p.config = oauth2Config
 
-	// Create the oauth2.Config for use with golang.org/x/oauth2 library
-	// Use go-oidc's endpoint which handles discovery, but explicitly set AuthStyle
-	// to ensure client credentials are sent in the request body (not Basic auth header)
-	// for consistent behavior across different IDP implementations.
+	// AuthStyle is derived from the negotiated token_endpoint_auth_method rather
+	// than auto-detected; an empty method keeps credentials in the request body.
+	// See authStyleFromMethod.
+	authStyle, err := authStyleFromMethod(config.TokenEndpointAuthMethod)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create the oauth2.Config for use with golang.org/x/oauth2 library, using
+	// go-oidc's discovered endpoints.
 	providerEndpoint := oidcProvider.Endpoint()
 	clientCfg := &oauth2.Config{
 		ClientID:     config.ClientID,
@@ -285,7 +299,7 @@ func NewOIDCProvider(
 		Endpoint: oauth2.Endpoint{
 			AuthURL:   providerEndpoint.AuthURL,
 			TokenURL:  providerEndpoint.TokenURL,
-			AuthStyle: oauth2.AuthStyleInParams,
+			AuthStyle: authStyle,
 		},
 	}
 
@@ -308,16 +322,20 @@ func NewOIDCProvider(
 // UpdateClientCredentials replaces the client and the ID token verifier,
 // whose audience check is bound to the client_id, as one state, so a request
 // that loaded the previous client checks its ID token with the previous
-// verifier. Credentials stay in the request body whatever the negotiated
-// method, as in NewOIDCProvider, and the endpoints stay the discovered ones.
+// verifier. Credentials are presented the way creds.TokenEndpointAuthMethod
+// names, as in NewOIDCProvider, and the endpoints stay the discovered ones.
 func (p *OIDCProviderImpl) UpdateClientCredentials(creds ClientCredentials) error {
+	authStyle, err := authStyleFromMethod(creds.TokenEndpointAuthMethod)
+	if err != nil {
+		return err
+	}
 	var newVerifier func(string) *oidc.IDTokenVerifier
 	if p.idp != nil {
 		newVerifier = func(clientID string) *oidc.IDTokenVerifier {
 			return p.idp.Verifier(&oidc.Config{ClientID: clientID})
 		}
 	}
-	return p.swapClient(creds, oauth2.AuthStyleInParams, false, newVerifier)
+	return p.swapClient(creds, authStyle, false, newVerifier)
 }
 
 // Type returns the provider type.

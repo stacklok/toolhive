@@ -182,13 +182,21 @@ func consumeOIDCResolution(cfg authserver.OIDCUpstreamRunConfig, res *dcr.Resolu
 	return cfg
 }
 
+// applyResolutionToOIDCConfig is the OIDC counterpart of
+// applyResolutionToOAuth2Config: it returns a copy of cfg with the resolved
+// ClientSecret and TokenEndpointAuthMethod overlaid. Without the method the
+// provider sends credentials in the request body, which an upstream that
+// enforces a client_secret_basic registration rejects (issue #7420).
 func applyResolutionToOIDCConfig(cfg upstream.OIDCConfig, res *dcr.Resolution) upstream.OIDCConfig {
-	if res != nil {
-		cfg.ClientSecret = res.ClientSecret
+	if res == nil {
+		return cfg
 	}
+	cfg.ClientSecret = res.ClientSecret
+	cfg.TokenEndpointAuthMethod = res.TokenEndpointAuthMethod
 	return cfg
 }
 
+// applyResolutionToOAuth2Config returns a copy of cfg with the DCR-
 // resolved ClientSecret and TokenEndpointAuthMethod overlaid onto it. This
 // is the companion to consumeResolution: where that function writes fields
 // representable in the file-or-env run-config model, this one writes the

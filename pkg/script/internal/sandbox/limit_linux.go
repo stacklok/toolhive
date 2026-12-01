@@ -26,7 +26,10 @@ const MemoryLimitEnforced = true
 // mapped so far.
 //
 // RLIMIT_DATA bounds the private writable memory a process maps, which is
-// where the Go heap lives. It counts mappings, not resident pages, so it also
+// where the Go heap lives. In a binary built with cgo it also counts the C
+// stack of every OS thread started after the limit is set (8 MiB each by
+// default), so scripts there hit the limit sooner. Release builds and images
+// are built without cgo. It counts mappings, not resident pages, so it also
 // counts memory the Go runtime maps at startup and never touches (such as its
 // 32 MiB heap arena index), and that footprint grows with the size of the
 // executable. Starting the limit above it gives a script the same budget in

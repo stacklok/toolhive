@@ -510,7 +510,9 @@ bounded by running every script in a **sandbox process**:
 Starting the child costs tens of milliseconds per script (about 40 ms for the `vmcp`
 binary in a container). The memory limit is enforced on Linux only, and not in race-detector
 builds there (the race runtime's shadow memory counts against `RLIMIT_DATA`; CI runs the
-sandbox packages a second time without `-race` to cover it). On macOS and Windows
+sandbox packages a second time without `-race` to cover it). It also assumes a binary built
+without cgo, as releases and images are: with cgo, each OS thread's C stack counts against
+the limit, so scripts fail sooner. On macOS and Windows
 (for example `thv vmcp serve` on a laptop) a script still runs in its own process, so a
 crash cannot take vMCP down, but its memory is not limited.
 

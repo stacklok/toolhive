@@ -160,8 +160,10 @@ tasks:
       - GODEBUG=gotestjsonbuildtext=1 go test -ldflags=-extldflags=-Wl,-w -v -json -race $(go list ./... | grep -v '/test/e2e' | grep -v '/cmd/thv-operator/test-integration') | gotestfmt -hide "all"
       # The code mode sandbox does not limit memory in race builds (see
       # pkg/script/internal/sandbox/limit_linux.go), so run its packages once
-      # more without -race to cover the Linux memory limit.
-      - cmd: go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
+      # more without -race to cover the Linux memory limit. CGO_ENABLED=0
+      # matches release builds: with cgo, each OS thread's C stack counts
+      # against the limit.
+      - cmd: CGO_ENABLED=0 go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
         platforms: [linux]
 
   test-windows:
@@ -205,7 +207,7 @@ tasks:
       # https://github.com/stacklok/toolhive/issues/1687
       # See test-unixlike: cover the Linux sandbox memory limit without -race. It
       # runs first because it is quick and fails fast.
-      - cmd: go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
+      - cmd: CGO_ENABLED=0 go test -count=1 ./pkg/script/... ./pkg/vmcp/codemode/...
         platforms: [linux]
       - GODEBUG=gotestjsonbuildtext=1 go test -ldflags=-extldflags=-Wl,-w -json -race -coverpkg=./... -coverprofile=coverage/coverage.out $(go list ./... | grep -v '/test/e2e' | grep -v '/cmd/thv-operator/test-integration') | gotestfmt -hide "all"
       - go tool cover -func=coverage/coverage.out

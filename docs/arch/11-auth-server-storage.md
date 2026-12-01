@@ -174,7 +174,7 @@ The auth server keeps one user per identity link. Two different values describe 
 
 Two users carry the same `sub_id` when the link key changes while the raw `iss` and `sub` stay the same. Two different `sub_id` values can also end up on one user. That happens in only two cases: for a row that carries no issuer and subject claim yet (see "Pre-upgrade unstamped rows" below), and when the raw `sub` changes under a `subject_claim` other than `sub`, because the link key (the other claim's value) stays the same. A changed issuer or subject claim on a row that already carries them is not this case: it is a binding mismatch and gives a new user.
 
-Only the first configured upstream creates users. Every login chain starts there, and later upstreams in a chain carry the user already resolved by the first one. A later upstream never creates a user or a link. If a login reaches user resolution through a later upstream without a carried user (for example a `SingleLeg` authorization that sets no `ResolvedUserID`), the auth server looks the identity link up. It resolves to the linked user when a link exists. When none does, the browser callback refuses with `access_denied` and the device flow shows a 403 page. The subject resolver for ID-JAG redemption is built from the first upstream only.
+Only the first configured upstream creates users. Every login chain starts there, and later upstreams in a chain carry the user already resolved by the first one. A later upstream never creates a user or a link. If a login reaches user resolution through a later upstream without a carried user (for example a `SingleLeg` authorization that sets no `ResolvedUserID`), the auth server looks the identity link up. It resolves to the linked user when a link exists. When none does, the browser callback refuses with `access_denied` and the device flow shows a 403 page. The subject resolver for ID-JAG redemption is built from the first upstream only. The connect entry point (see [Connecting one provider](#connecting-one-provider-oauthconnect)) uses `SingleLeg` with a resolved user, and looks the user up without creating one.
 
 Today only the browser callback and the device flow create users, both through `UserResolver.ResolveUser`. Token exchange, JWT bearer, ID-JAG redemption, delegate clients and SPIFFE client credentials only look users up, and synthetic identities skip the resolver. Any future path that creates users (for example provisioning on peer-issuer ID-JAG redemption) must go through `UserResolver` so it shares the behaviour below.
 
@@ -290,7 +290,7 @@ The first upstream callback passes an `upstreamfilter.FilterPrincipal` to `upstr
 
 `FilterPrincipal` is a getter contract (`GetSubject`, `GetCanonicalUserID`, `GetName`, `GetEmail`, `GetClaims`), not a promise that implementations contain only those fields. The callback passes a private concrete projection with only those five credential-free values; tokens and upstream credentials are not included. The claims map is upstream-provided and read-only, and may be nil when unavailable.
 
-`GetSubject()` is the first upstream's mapped subject, and `GetCanonicalUserID()` is the canonical storage-user ID. They are different values and must not be swapped. `pkg/authserver/upstreamfilter/contract.go` documents where each value comes from and the existing caller obligations: defensive claims decoding, fail-closed handling of missing claims for security-relevant filters, and read-only access. The filter still runs only on the first leg; the handler retains its private projection and continuation logic, preserves configured order, ignores unknown names, and fails authorization on filter error. No new concurrency or retained-value lifetime guarantees are introduced. Implementations written for the older `auth.PrincipalInfo` parameter still need the prior getter-signature migration; this ownership change does not restore that removed signature.
+`GetSubject()` is the first upstream's mapped subject, and `GetCanonicalUserID()` is the canonical storage-user ID. They are different values and must not be swapped. `pkg/authserver/upstreamfilter/contract.go` documents where each value comes from and the existing caller obligations: defensive claims decoding, fail-closed handling of missing claims for security-relevant filters, and read-only access. The filter still runs only on the first leg; the handler retains its private projection and continuation logic, preserves configured order, ignores unknown names, and fails authorization on filter error. No new concurrency or retained-value lifetime guarantees are introduced. Implementations written for the older `auth.PrincipalInfo` parameter still need the prior getter-signature migration; this ownership change does not restore that removed signature. The connect entry point does not apply the filter: it selects a configured provider directly. Startup refuses `UpstreamFilter` together with user-keyed storage, which the connect route requires, so the two never run together.
 
 The server owns the credential-free canonical-user context contract in `pkg/authserver/identity`: `WithCanonicalUser` writes the explicit storage user and `CanonicalUserFromContext` reads only that key. An empty setter value leaves the context unchanged. This context value identifies which user storage should key on; it is not bearer authentication and does not establish an authenticated principal. The server getter intentionally does not interpret host identity-only contexts.
 
@@ -1350,7 +1350,9 @@ replace a refresh token is a compare-and-swap on the token the callback read:
 - Synthetic providers (a synthesized subject) have no account to compare. They
   carry the prior refresh token without an account check. That is a limitation
   and it is the same with the option off. For them a lost swap always counts
-  as a same-account winner and merges.
+  as a same-account winner and merges. The connect entry point is stricter: it
+  never carries a refresh token for a synthetic subject (see
+  [Replace semantics](#replace-semantics)).
 
 When a swap loses, the callback reads the winning row again:
 
@@ -1453,6 +1455,268 @@ each item before turning the option on.
     provider and, through the guard, sign the user out on every client. Use
     user-affine routing or a single replica until #4122 is fixed.
 
+### Connecting one provider (`/oauth/connect`)
+
+A user who skipped an upstream provider at sign-in, or whose row for it is
+gone or dead, needs a way to connect just that provider. The connect entry
+point gives an embedder a link for this. Nothing in it is specific to MCP.
+
+- **The link.** `GET /oauth/connect?provider=<name>`. The link is fixed per
+  provider and the same for every user. It carries only the provider name.
+  Only `provider` is read; the request has no return or redirect parameter.
+  The redirect to the identity provider and every ending send
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. The 404, the
+  429 and the 405 for other methods carry neither header.
+- **When it is available.** Only when both `Config.ConnectEntryPoint` (runner
+  `WithConnectEntryPoint()`) and user-keyed upstream storage are on. Without
+  either, `GET` answers 404 and `ConnectURL` returns `ErrConnectUnavailable`.
+  `Config.Validate` refuses `ConnectEntryPoint` without user-keyed storage, so a
+  validated config serves the route exactly when `ConnectEntryPoint` is set.
+  Other methods answer 405 whether or not it is on, as on the other `/oauth/`
+  routes.
+- **Which providers it refuses.** An unknown or missing provider, and the first
+  upstream (the identity provider). A refused request stores nothing and ends
+  as "not connected" (see Endings). One rule decides this for the route, for the
+  callback (which re-checks the stored record against the current config, since
+  records outlive restarts and config changes) and for the link the auth server
+  hands out.
+- **Rate limit.** Only the start route (`GET /oauth/connect`) spends a token
+  from a per-process limiter of its own. The identity callback also stores a
+  record, for the provider leg, but spends none. The limiter has the same
+  default rate and burst as `/oauth/authorize`, and `WithAuthorizeRateLimit`
+  does not change it. It is separate so that unauthenticated requests to
+  `/oauth/connect` cannot use up the budget for sign-in. Over the limit, the
+  answer is a plain 429 with `Retry-After: 1`, even when a return URL is set.
+
+#### Flow
+
+1. The entry point stores a pending authorization marked with `Connect` (the
+   provider name), sets the browser-binding cookie and redirects the browser to
+   the identity provider. The record has no client, redirect URI or consent
+   stage.
+2. After the identity sign-in, the callback hands the `Connect` record to its
+   own handler before any client-facing step. The binding cookie, the deadline
+   and single use still apply. The consent-stage check does not, because a
+   connect has no client.
+3. The handler looks up the signed-in subject's **existing** user
+   (`LookupUser`). It never creates or replaces a user. No identity link, a
+   synthetic subject or a failed code exchange ends as "not connected", and
+   nothing is stored. Once `LookupUser` succeeds, it may already have stamped
+   an unstamped identity link, and the handler then records that link's
+   last-used time. A lookup error other than a missing link is a server
+   failure, as under Endings. A later failure is either a server failure (the
+   next leg cannot start, or the provider's tokens cannot be stored) or a lost
+   write, and both end as described under Endings. The last-used timestamp
+   stays updated; nothing else is written.
+4. On a match, the handler starts only the named provider's authorization, as a
+   `SingleLeg` authorization carrying the resolved user. The identity leg's
+   tokens are not stored.
+5. When the provider returns, its tokens are stored as that user's row for that
+   provider (see Replace semantics). For a valid record, an error from either
+   upstream, including a cancel, ends as "not connected" and leaves stored
+   tokens alone. If the record is no longer stored (gone, expired in storage
+   or already used), an upstream error callback gets a plain 502 ("upstream
+   authentication failed"). A stored record past its lifetime, or a callback
+   without the browser-binding cookie, gets a plain 400 (see "Before the
+   pending record is used").
+
+Both legs of a connect share one 10-minute pending lifetime.
+
+Records without `Connect` follow the old callback path unchanged, including
+`SingleLeg` records written by embedders.
+
+**Rolling upgrade.** A replica from before this change that receives the
+callback of a connect record in shared storage ignores the `connect` field it
+does not know. The record has no consent stage, so that replica refuses the
+callback with a plain 400 before it consumes the record, exchanges a code,
+issues an authorization code or stores tokens. The same holds for an upstream
+error callback. The user opens the link again. Upgrade every replica that
+serves callbacks before handing out connect links. A replica from before this
+change does not have the route, so it answers the link itself with 404.
+
+#### Who gets connected
+
+The row goes to the user who signs in at the identity provider. That is not
+necessarily the user whose request led to the link. The link carries no user,
+and the connect is not bound to the requesting user. If someone else opens the
+link, they connect their own provider account to their own user. The requester
+stays unconnected, and their next call gets the same answer again.
+
+Sign-in at `/oauth/authorize` shows a consent page unless the client is exempt
+or consent is remembered. Connect has no consent page. With identity-provider
+single sign-on and a provider that remembers consent, opening the link can
+finish with no clicks. This is an accepted trade-off. Harm needs a login-CSRF
+at the identity provider (the row goes to whoever the browser is signed in as)
+or at the provider (the row gets the attacker's provider account). The regular
+sign-in chain already stores provider rows the same way under single sign-on.
+Each leg keeps the browser-binding cookie.
+
+Binding the link to the user who asked is a possible follow-up. It would refuse
+a sign-in by someone other than the user an embedder expects (see the issue
+"Authorization server: refuse a sign-in by someone other than the user an
+embedder expects", #7411). Binding
+helps only if a sign-in that does not match the expected identity is refused.
+
+#### Endings
+
+- **Default.** Both fixed pages, "Connected." and "Not connected.", answer
+  HTTP 200. Each has a one-line instruction to return to the application. The
+  pages carry no data.
+- **Return URL.** An embedder can set `runner.WithConnectReturnURL` (field
+  `Config.ConnectReturnURL`). `Config.Validate` and `NewHandler` both check it,
+  so a bad URL fails startup or server construction. It must be https, or http
+  on a loopback host; it must have a host, no userinfo and no fragment; and its
+  query must parse. A query such as `%zz` or one containing a `;` is refused.
+  `Config.Validate` also refuses a return URL without `ConnectEntryPoint`. A
+  query with several parameters is kept. Every ending is then a 303 to it with
+  only `result=connected` or `result=not_connected` added to its query. A
+  `result` parameter already in the return URL is replaced, and the query may be
+  re-encoded, so parameter order can change. `result` is for display only. It is
+  not proof of a connection, so an embedder must read the stored row to know.
+- **Server-side failures.** A failure on the server side is not a user outcome.
+  It covers a storage failure when starting either leg, a failure to build the
+  authorization URL, a user lookup error other than "no linked user", and a
+  token-store failure other than a lost write. With no return URL it answers a
+  plain HTTP 500 with the body "internal server error". It carries
+  `Cache-Control: no-store` and `Referrer-Policy: no-referrer`. With a return
+  URL it is a 303 with `result=not_connected`, the same as a user-level
+  failure. The ERROR log lines are kept. User-level endings (a cancel, an
+  unknown subject, a lost write and so on) are unchanged.
+- **Before the pending record is used.** A missing or wrong browser-binding
+  cookie, an expired record or a replayed state on a code callback gets a plain
+  400. On an upstream error callback, a record that is already gone gets a
+  plain 502 ("upstream authentication failed"). When deleting the pending record
+  fails with a storage error other than not-found, the callback answers a plain
+  500 and logs ERROR "failed to delete pending authorization". These answers
+  carry `Referrer-Policy: no-referrer` but not `Cache-Control: no-store`. They do
+  not use the endings or the return URL.
+
+Operators see these log lines:
+
+- WARN "connect: upstream code exchange failed", with `upstream_provider` only.
+- WARN "upstream IDP returned error" when the user cancels at an upstream.
+- A WARN for a browser-binding rejection, which carries `flow=connect`.
+- WARN "kept upstream row of a different account over a login that lost a
+  concurrent write".
+- WARN "connect lost a second concurrent write and kept the stored row", with
+  `provider_id` only. The connect ends "not connected".
+- WARN "connect lost a concurrent write and kept the stored row", with
+  `provider_id` only, when a connect for a synthetic subject loses its first
+  write. The connect ends "not connected".
+- WARN "connect: provider returned no refresh token; kept the stored one", with
+  `upstream_provider` and a hint. The hint says to set `prompt=consent` (Google:
+  also `access_type=offline`) if the stored refresh token is dead. See Replace
+  semantics.
+- ERROR "connect: failed to look up linked user" and "connect: failed to store
+  upstream tokens". The second is not logged when the write lost a race (to a
+  different account, a second concurrent write, or any write for a synthetic
+  subject); those cases log only the
+  WARN lines above.
+- ERROR "failed to store pending authorization" and ERROR "failed to build
+  upstream authorization URL" when the redirect to the upstream provider cannot
+  be set up. The connect then ends as a server failure (see Endings).
+- ERROR "failed to delete pending authorization" when the callback cannot delete
+  the pending record for a storage reason. The callback answers a plain 500.
+- WARN "failed to update identity last used timestamp" on most successful
+  provider legs. A later provider normally has no identity link, so nothing is
+  updated. See "Notes for embedders" below.
+- WARN "failed to look up prior upstream tokens for RT preservation" when the
+  stored row cannot be read before a write. The write goes ahead only if the
+  row holds no refresh token; otherwise it is settled as a lost race. The line
+  comes from the write path shared with sign-in.
+- ERROR "replacing upstream token row owned by another user" when the stored row
+  belongs to another user. The shared write path logs it, but it is not
+  expected in practice.
+- Other refusals log at DEBUG with a fixed reason.
+
+#### Replace semantics
+
+The provider leg writes the row through the same write path as sign-in, with a
+stricter carry-forward rule and no new store logic:
+
+- **A refresh token from the provider replaces the row.** The row holds exactly
+  what the provider returned.
+- **No refresh token keeps the old one only for the same stable account.** The
+  old refresh token is kept only when the provider gives a stable subject and it
+  equals the stored row's subject. A provider that returns no refresh token on a
+  repeat consent (for example Google without `prompt=consent`) usually still
+  holds the old grant. Dropping a live token would leave the row unrefreshable,
+  so the old refresh token is kept, with the connect's new access token, ID token
+  and expiry. A synthetic subject never counts as the same account on connect.
+  Its subject changes with every access token, so the row is replaced by tokens
+  without a refresh token. Sign-in keeps its own rule, where a synthetic subject
+  counts as the same account. Operators who need reconnects to keep refresh
+  tokens for such a provider should configure `userInfo` or `identityFromToken`.
+- **A kept token that is dead costs a fresh refresh each time.** If the kept
+  refresh token is dead, the next refresh is rejected. The remembered rejection
+  does not absorb that. The connect stores a new access token, which changes the
+  rejection's key, so the next refresh after each connect is a new attempt at the
+  identity provider. Only provider configuration makes the provider return a new
+  refresh token. Providers that send none on a repeat consent (Google) need
+  `prompt=consent` (Google also needs `access_type=offline`) in the provider's
+  `additional_authorization_params` for a connect to replace a dead token.
+  Without that, a dead stored token stays, and the user is asked again when the
+  access token expires.
+- **Otherwise the row is replaced.** If the stored row is absent, has no refresh
+  token or belongs to a different upstream account, it gets the connect's tokens
+  with no refresh token. A different account replaces the row, subject included.
+  The connect can finish with no clicks; see the trade-off under Who gets
+  connected. A row the connect could not read is written only if it holds no
+  refresh token; otherwise the write is settled as a lost race (below).
+- **Races are compare-and-swap.** Every write that could replace a refresh token
+  is a compare-and-swap on the token the connect read. A refresh that rotated the
+  token in between wins over a carried copy, so the older token is never put
+  back. When the write loses to a concurrent write of the same account, the
+  winner's refresh token is kept and the connect's other tokens are merged in by
+  one more compare-and-swap. If that merge also loses, the connect ends "not
+  connected" and the winner's row stays. A winner that cannot be read again is a
+  storage failure and ends as a server failure (see Endings). A concurrent write
+  of a different account is kept, and the connect ends "not connected". A connect
+  for a synthetic subject cannot prove that the winner is the same account, so
+  it ends "not connected" on any lost write, without a merge, and the winner's
+  row stays. Sign-in follows the same rules, except that a second lost merge
+  there succeeds with the newer row. The refresher
+  and the refresh grant guard also write only by compare-and-swap against the
+  token they read, so a refresh that started before the connect cannot overwrite
+  the connect's row with the token it read.
+- **Remembered rejections.** The refresher remembers a rejected refresh token for
+  a short time (5 minutes). The memory is keyed by the row, the client
+  registration's generation and a hash of the refresh token, access token and
+  expiry. It is per process, so it does not cover other replicas. A new row no
+  longer matches, so the next read uses the new tokens.
+- **No client.** Rows written by a connect carry no `ClientID`: a connect has no
+  client, and nothing reads the field.
+
+#### Notes for embedders
+
+- `EmbeddedAuthServer.ConnectURL(provider)` returns the link, or
+  `authserver.ErrConnectUnavailable` for the cases above. The base is
+  `AuthorizationEndpointBaseURL`, else the issuer. `Issuer()` returns the
+  issuer. Neither is on the `authserver.Server` interface. A caller holding a
+  `Server` uses `authserver.ConnectURL(server, provider)`, which returns
+  `ErrConnectUnavailable` for a `Server` implementation that lacks the
+  capability. The capability is only on the server `New` returns, so a wrapper
+  or decorator around a `Server`, even one that embeds the real server, also
+  gets `ErrConnectUnavailable`.
+- `ConnectURL` is experimental. It may change in a minor release, and binding
+  the link to the requesting user may add a new function (see Who gets
+  connected). Release notes list each change.
+- The runner's `Routes()` mounts `/oauth/connect` with the other `/oauth/`
+  routes. An embedder that mounts exact paths must add `/oauth/connect`. The
+  route still answers 404 unless `ConnectEntryPoint` and user-keyed storage are
+  both on.
+- The identity sign-in may stamp an unstamped identity link and updates that
+  link's last-used time. `UpdateLastAuthenticated` sets `LastUsedAt` on the
+  provider identity, not on the user. The provider leg tries to update the
+  provider's identity link, as a later sign-in leg does. A later provider
+  normally has no identity link, so nothing is updated and a WARN "failed to
+  update identity last used timestamp" is logged. A connect creates no user and
+  no identity link.
+
+**Implementation:** `pkg/authserver/connect.go`,
+`pkg/authserver/server/handlers/connect.go`,
+`pkg/authserver/runner/embeddedauthserver.go`
+
 ## Configuration
 
 ### CRD Configuration
@@ -1517,7 +1781,7 @@ But a loopback `http://` issuer combined with `AllowConfidentialClientRegistrati
 
 **Rate limiting on `/oauth/register`.** Because the endpoint is unauthenticated, `Handler` also rate-limits it, by default 1 request/second sustained with a burst of 5 (`pkg/authserver/server/handlers/handler.go`). Set `registration_rate_limit` (`requests_per_second` and `burst`, both positive) in the auth server RunConfig to change it. In the operator CRD it is the embedded auth server's `registrationRateLimit` token bucket: `maxTokens` is the burst and `maxTokens / refillPeriod` the sustained rate, so the default is `maxTokens: 5` with `refillPeriod: 5s`. For a sustained rate R per second with a burst of B, set `maxTokens` to B and `refillPeriod` to B/R: 10 per minute with a burst of 3 is `maxTokens: 3`, `refillPeriod: 18s`. The limiter is a field on `Handler`, so it is per-process — running N replicas behind a load balancer allows roughly N times the configured rate, not a shared global rate. Over the limit the endpoint returns 429 with a `Retry-After` of at most 1/rate seconds, rounded up, minimum 1 (so 1 at the default rate); a partly refilled bucket frees a token sooner.
 
-**Rate limiting and query size on `/oauth/authorize`.** Every valid request to the unauthenticated authorization endpoint stores a pending authorization for 10 minutes, so `Handler` limits how fast it stores them: by default 10 per second sustained with a burst of 20 (`DefaultAuthorizeRate` and `DefaultAuthorizeBurst` in `pkg/authserver/server/handlers/handler.go`). Only a request that passed client, redirect URI, and resource validation and is about to store one uses a token, so malformed or unknown-client requests do not drain the bucket. Over the limit the request is redirected to the client's `redirect_uri` with `error=temporarily_unavailable` (RFC 6749 section 4.1.2.1) and nothing is stored. Like the register limiter it is per-process, so N replicas admit about N times the rate, and it is not configurable. Per-process rather than per-IP is deliberate: the rate times the 10-minute TTL caps the pending authorizations one replica can hold at about 6,000 whatever addresses the caller uses, at the cost that a caller with a valid client sending more than 10 authorizations a second delays other users' logins. The endpoint also rejects a query string longer than 8 KiB (`MaxAuthorizeQueryLength`, the nginx default request-line limit) with a 400 `invalid_request` before the client is looked up, without redirecting, and logs the rejection at WARN. Repeated scopes in the `scope` parameter are stored once.
+**Rate limiting and query size on `/oauth/authorize`.** Every valid request to the unauthenticated authorization endpoint stores a pending authorization for 10 minutes, so `Handler` limits how fast it stores them: by default 10 per second sustained with a burst of 20 (`DefaultAuthorizeRate` and `DefaultAuthorizeBurst` in `pkg/authserver/server/handlers/handler.go`). Only a request that passed client, redirect URI, and resource validation and is about to store one uses a token, so malformed or unknown-client requests do not drain the bucket. Over the limit the request is redirected to the client's `redirect_uri` with `error=temporarily_unavailable` (RFC 6749 section 4.1.2.1) and nothing is stored. Like the register limiter it is per-process, so N replicas admit about N times the rate, and it is not configurable. Per-process rather than per-IP is deliberate: the rate times the 10-minute TTL caps the pending authorizations one replica can hold at about 6,000 whatever addresses the caller uses, at the cost that a caller with a valid client sending more than 10 authorizations a second delays other users' logins. The connect route, `/oauth/connect`, has its own per-process limiter with the same defaults (see [Connecting one provider](#connecting-one-provider-oauthconnect)), so the bound adds up: with both routes at their defaults, one replica can hold about 12,000 pending authorizations. The endpoint also rejects a query string longer than 8 KiB (`MaxAuthorizeQueryLength`, the nginx default request-line limit) with a 400 `invalid_request` before the client is looked up, without redirecting, and logs the rejection at WARN. Repeated scopes in the `scope` parameter are stored once.
 
 **DCR client metadata.** Redis persists the complete DCR client shape, including the inline public JWKS and `token_endpoint_auth_signing_alg` for `private_key_jwt` clients. These registrations use the same TTLs as public and secret-based confidential DCR clients: 24 hours until first use, then 30 days of inactivity. A successful token exchange or refresh renews the TTL; reading a client during authorization does not. The in-memory backend applies the same expiry. Pre-provisioned clients are not subject to this DCR retention policy. Repeated `grant_types` and `response_types` values in a registration request, or in a Client ID Metadata Document, are stored once, in the order first seen; the registration response reports the deduplicated lists.
 

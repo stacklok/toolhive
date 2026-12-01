@@ -33,10 +33,12 @@ type grantProfile struct {
 }
 
 // grantProfile builds the shared rules from the compose-time dependencies.
-func (d issuanceDeps) grantProfile() grantProfile {
-	asIssuer := d.config.GetAccessTokenIssuer(context.Background())
+// noun names the assertion in refusal hints. asIssuer is this server's issuer
+// identifier as the caller read it once at compose time, so the caller and the
+// profile's issuerIsResource decision use the same value.
+func (d issuanceDeps) grantProfile(noun, asIssuer string) grantProfile {
 	return grantProfile{
-		noun:             "ID-JAG assertion",
+		noun:             noun,
 		tokenEndpoint:    d.tokenEndpoint,
 		issuer:           d.config,
 		issuerIsResource: asIssuer != "" && slices.Contains(d.allowedAudiences, asIssuer),
@@ -62,7 +64,9 @@ func (p grantProfile) defaultAudiences(ctx context.Context) []string {
 // validateAssertion verifies the assertion against the profile's default
 // audiences (or the issuer's accepted_audiences), then refuses an aud array
 // with more than one element and a cnf claim, for every issuer. It runs before
-// the assertion is consumed.
+// the assertion is consumed. A handler must also call requireJTI; it is a
+// separate step so the handler can run its own checks, such as the per-issuer
+// policy lookup, between the two and keep the order of refusals clients see.
 //
 // An RFC 7800 cnf claim means the issuer expects proof of possession of a key.
 // Draft section 9.11 says a server that cannot verify the confirmation method
@@ -90,7 +94,8 @@ func (p grantProfile) validateAssertion(
 // assertion (where many IdPs omit jti and the replay key falls back to an
 // assertion hash), the ID-JAG draft requires jti, and it is what makes the
 // assertion single-use. Absence means the token does not conform; reject
-// rather than fall back.
+// rather than fall back. Every handler that calls validateAssertion must call
+// this on the returned claims, or it accepts replayable assertions.
 func (p grantProfile) requireJTI(claims *ValidatedClaims) error {
 	if claims.JWTID == "" {
 		return invalidAssertion("The " + p.noun + " must carry a 'jti' claim.")

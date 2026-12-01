@@ -47,7 +47,7 @@ func TestGrantProfile(t *testing.T) {
 			deps.config.AccessTokenIssuer = tt.issuer
 			deps.allowedAudiences = tt.allowedAudiences
 
-			p := deps.grantProfile("ID-JAG assertion", tt.issuer)
+			p := deps.grantProfile(tt.issuer)
 
 			assert.Equal(t, tt.wantIsResource, p.issuerIsResource)
 			assert.Equal(t, tt.wantDefaults, p.defaultAudiences(context.Background()))
@@ -94,7 +94,7 @@ func TestGrantProfile_ValidateAssertion(t *testing.T) {
 			validator := &testJWTBearerAssertionValidator{err: tt.validatorErr, claims: tt.claims}
 			deps := testIssuanceDeps(validator, nil)
 			deps.config.AccessTokenIssuer = "https://as.example.com"
-			p := deps.grantProfile("ID-JAG assertion", deps.config.AccessTokenIssuer)
+			p := deps.grantProfile(deps.config.AccessTokenIssuer)
 
 			got, err := p.validateAssertion(context.Background(), validator, "assertion")
 
@@ -113,7 +113,7 @@ func TestGrantProfile_ValidateAssertion(t *testing.T) {
 func TestGrantProfile_RequireJTI(t *testing.T) {
 	t.Parallel()
 
-	p := testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil).grantProfile("ID-JAG assertion", "")
+	p := testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil).grantProfile("")
 
 	requireRefusal(t, p.requireJTI(&ValidatedClaims{}), "invalid_grant",
 		"invalid_assertion: The ID-JAG assertion must carry a 'jti' claim.")

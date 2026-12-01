@@ -32,13 +32,15 @@ type grantProfile struct {
 	issuerIsResource bool
 }
 
-// grantProfile builds the shared rules from the compose-time dependencies.
-// noun names the assertion in refusal hints. asIssuer is this server's issuer
-// identifier as the caller read it once at compose time, so the caller and the
-// profile's issuerIsResource decision use the same value.
-func (d issuanceDeps) grantProfile(noun, asIssuer string) grantProfile {
+// grantProfile builds the ID-JAG profile from the compose-time dependencies.
+// It fixes the ID-JAG wording and default-audience policy, so a profile for
+// another assertion type builds its own grantProfile value with its own noun.
+// asIssuer is this server's issuer identifier as the caller read it once at
+// compose time, so the caller and the profile's issuerIsResource decision use
+// the same value.
+func (d issuanceDeps) grantProfile(asIssuer string) grantProfile {
 	return grantProfile{
-		noun:             noun,
+		noun:             "ID-JAG assertion",
 		tokenEndpoint:    d.tokenEndpoint,
 		issuer:           d.config,
 		issuerIsResource: asIssuer != "" && slices.Contains(d.allowedAudiences, asIssuer),

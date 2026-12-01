@@ -160,7 +160,7 @@ func newIDJAGIssuanceHandler(
 	asIssuer := deps.config.GetAccessTokenIssuer(context.Background())
 	h := &IDJAGHandler{
 		validator: deps.validator,
-		profile:   deps.grantProfile("ID-JAG assertion", asIssuer),
+		profile:   deps.grantProfile(asIssuer),
 		// AcceptedAssertionTypes may exclude the ID-JAG type. Filtering here,
 		// rather than in HandleTokenEndpointRequest, is the entire enforcement
 		// mechanism: an issuer left out of the policy map is indistinguishable

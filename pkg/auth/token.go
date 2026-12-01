@@ -381,9 +381,7 @@ type TokenValidator struct {
 	registry          *Registry    // Token introspection providers
 	insecureAllowHTTP bool         // Allow HTTP (non-HTTPS) OIDC issuers for development/testing
 
-	// tokenHeader is the request header the token is read from. Empty means
-	// "Authorization: Bearer <token>". Any other header means a trusted
-	// identity-aware proxy signs the user in and forwards a signed JWT there.
+	// tokenHeader is the header the token is read from; empty means Authorization.
 	tokenHeader string
 
 	// upstreamTokenReader loads upstream provider tokens for identity enrichment.
@@ -473,16 +471,9 @@ type TokenValidatorConfig struct {
 	// If empty, defaults to ["openid"]
 	Scopes []string
 
-	// TokenHeader is the request header to read the token from. Empty (the
-	// default) or "Authorization" reads "Authorization: Bearer <token>". Any
-	// other value, such as "Cf-Access-Jwt-Assertion" or
-	// "X-Goog-Iap-Jwt-Assertion", reads a raw JWT forwarded by an
-	// identity-aware proxy that has already signed the user in. The JWT is
-	// validated exactly like a bearer token (signature, issuer, audience,
-	// expiry), so a header set by a client that bypassed the proxy is rejected.
-	// Audience is required when this is set, and the validator then sends no
-	// RFC 9728 resource metadata and serves no protected resource metadata
-	// endpoint, because the proxy owns the sign-in.
+	// TokenHeader is the request header to read the token from. Empty or
+	// "Authorization" reads a bearer token; any other header reads a raw JWT
+	// forwarded by an identity-aware proxy. Requires Audience.
 	TokenHeader string
 }
 
@@ -509,9 +500,8 @@ func isValidHeaderName(name string) bool {
 	return true
 }
 
-// validateTokenHeader checks a non-default token header: it must be a valid
-// header name, and an audience is required so an assertion minted by the proxy
-// for one application cannot be replayed against another.
+// validateTokenHeader checks a non-default token header. Audience is required so
+// a proxy assertion for one application can't be replayed against another.
 func validateTokenHeader(config TokenValidatorConfig) error {
 	if !config.usesProxyTokenHeader() {
 		return nil
@@ -1564,10 +1554,7 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 // buildWWWAuthenticate builds a RFC 6750 / RFC 9728 compliant value for the
 // WWW-Authenticate header from the validator's issuer, resource URL and scopes.
 // See BearerChallenge.Header.
-//
-// When tokens come from a proxy header, the challenge omits resource_metadata:
-// the proxy owns the sign-in, and pointing clients at ToolHive's own OAuth
-// metadata would start a second sign-in.
+// resource_metadata is omitted for a proxy token header, since the proxy owns sign-in.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
 	resourceURL := v.resourceURL
 	if !IsAuthorizationHeader(v.tokenHeader) {

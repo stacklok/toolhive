@@ -266,14 +266,9 @@ type MCPOIDCConfigReference struct {
 	// +optional
 	ResourceURL string `json:"resourceUrl,omitempty"`
 
-	// TokenHeader is the request header to read the incoming token from.
-	// Leave empty to read "Authorization: Bearer <token>". Set it when an
-	// identity-aware proxy in front of the server (Cloudflare Access, Google
-	// IAP, Pomerium) signs users in and forwards a signed JWT, for example
-	// "Cf-Access-Jwt-Assertion". The JWT is validated exactly like a bearer
-	// token, and the server then advertises no OAuth protected resource
-	// metadata of its own. Restrict network access so only the proxy can
-	// reach the server.
+	// TokenHeader is the request header to read the token from when behind an
+	// identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+	// "Authorization: Bearer". Requires audience.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9!#$%&'*+.^_|~-]+$`
 	// +kubebuilder:validation:MaxLength=256
 	// +optional

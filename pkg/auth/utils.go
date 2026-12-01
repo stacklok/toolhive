@@ -25,19 +25,14 @@ var (
 	ErrTokenHeaderMissing      = errors.New("token header required")
 )
 
-// IsAuthorizationHeader reports whether name is empty or names the standard
-// Authorization header (compared case-insensitively). Either means tokens are
-// read from "Authorization: Bearer <token>".
+// IsAuthorizationHeader reports whether name is empty or "Authorization" (any case).
 func IsAuthorizationHeader(name string) bool {
 	return name == "" || textproto.CanonicalMIMEHeaderKey(name) == "Authorization"
 }
 
-// ExtractTokenFromHeader returns the token a request carries in the named header.
-// For an empty name or "Authorization" it behaves exactly like ExtractBearerToken.
-// For any other header, such as Cf-Access-Jwt-Assertion set by an
-// identity-aware proxy, the whole header value is the token, with no "Bearer "
-// prefix. The token is not validated here: callers must validate it exactly as
-// they would a bearer token.
+// ExtractTokenFromHeader returns the token from the named header. An empty name or
+// "Authorization" behaves like ExtractBearerToken; any other header holds a raw
+// token with no "Bearer " prefix. Callers must validate the token.
 func ExtractTokenFromHeader(r *http.Request, name string) (string, error) {
 	if IsAuthorizationHeader(name) {
 		return ExtractBearerToken(r)
@@ -101,8 +96,7 @@ func GetAuthenticationMiddleware(ctx context.Context, oidcConfig *TokenValidator
 			return nil, nil, err
 		}
 
-		// With a proxy token header the proxy owns the sign-in, so ToolHive
-		// serves no protected resource metadata that would start a second one.
+		// The proxy owns sign-in, so serve no protected resource metadata.
 		if oidcConfig.usesProxyTokenHeader() {
 			slog.Info("reading tokens from a proxy header; protected resource metadata is disabled",
 				"header", oidcConfig.TokenHeader)

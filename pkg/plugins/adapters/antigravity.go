@@ -409,7 +409,7 @@ func antigravityMCPServers(root *os.Root, manifestServers json.RawMessage) (json
 	merged := map[string]json.RawMessage{}
 
 	// The root .mcp.json is optional, so a missing file adds nothing.
-	servers, _, err := mcpServersFromFile(root, claudeMCPConfigFile)
+	servers, rootMCPExists, err := mcpServersFromFile(root, claudeMCPConfigFile)
 	if err != nil {
 		return nil, err
 	}
@@ -431,20 +431,8 @@ func antigravityMCPServers(root *os.Root, manifestServers json.RawMessage) (json
 			return nil, err
 		}
 	}
-	for _, rel := range paths {
-		if err := checkNotGeneratedFile(root, rel); err != nil {
-			return nil, err
-		}
-		fileServers, exists, err := mcpServersFromFile(root, filepath.FromSlash(rel))
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			return nil, unprocessable(fmt.Errorf("mcpServers file %q declared in the plugin manifest does not exist", rel))
-		}
-		if err := mergeMCPServers(merged, fileServers, rel); err != nil {
-			return nil, err
-		}
+	if err := mergeManifestMCPFiles(root, merged, paths, rootMCPExists); err != nil {
+		return nil, err
 	}
 
 	if len(merged) == 0 {
@@ -455,6 +443,32 @@ func antigravityMCPServers(root *os.Root, manifestServers json.RawMessage) (json
 		return nil, fmt.Errorf("marshaling mcpServers: %w", err)
 	}
 	return data, nil
+}
+
+// mergeManifestMCPFiles merges the servers of each manifest mcpServers file
+// into merged. A declared file that does not exist is an error. A path that is
+// the root .mcp.json (in any case, or through a symlinked directory) is
+// skipped when that file exists, because it was already merged.
+func mergeManifestMCPFiles(root *os.Root, merged map[string]json.RawMessage, paths []string, rootMCPExists bool) error {
+	for _, rel := range paths {
+		if err := checkNotGeneratedFile(root, rel); err != nil {
+			return err
+		}
+		if rootMCPExists && resolvesTo(root, rel, claudeMCPConfigFile) {
+			continue
+		}
+		fileServers, exists, err := mcpServersFromFile(root, filepath.FromSlash(rel))
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return unprocessable(fmt.Errorf("mcpServers file %q declared in the plugin manifest does not exist", rel))
+		}
+		if err := mergeMCPServers(merged, fileServers, rel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mergeMCPServers adds servers read from source into merged, rejecting a
@@ -474,8 +488,7 @@ func mergeMCPServers(merged, servers map[string]json.RawMessage, source string) 
 // strings. It returns nil paths and no error when the value is absent, null,
 // or an object (inline servers, handled by the caller). Any other shape, an
 // empty, absolute, or escaping path, a duplicate path, or a path naming one
-// of the generated root files is an error. A path naming the root .mcp.json is
-// dropped, because that file is always read.
+// of the generated root files is an error.
 func manifestMCPServerPaths(raw json.RawMessage) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] == '{' {
@@ -509,9 +522,6 @@ func manifestMCPServerPaths(raw json.RawMessage) ([]string, error) {
 		clean, err := cleanMCPServerPath(p)
 		if err != nil {
 			return nil, err
-		}
-		if strings.EqualFold(clean, claudeMCPConfigFile) {
-			continue
 		}
 		if slices.Contains(paths, clean) {
 			return nil, unprocessable(fmt.Errorf("plugin manifest mcpServers declares %q more than once", p))
@@ -548,17 +558,27 @@ func cleanMCPServerPath(p string) (string, error) {
 // example through a symlinked directory, to one of the generated root files.
 // A missing path is left for the caller to report.
 func checkNotGeneratedFile(root *os.Root, rel string) error {
-	info, statErr := root.Stat(filepath.FromSlash(rel))
-	if statErr != nil {
-		// Reading the file reports the error.
-		return nil
-	}
-	for _, generated := range []string{antigravityManifestFile, antigravityMCPConfigFile} {
-		if g, err := root.Lstat(generated); err == nil && os.SameFile(info, g) {
-			return unprocessable(fmt.Errorf("plugin manifest mcpServers path %q names a file ToolHive generates", rel))
-		}
+	if resolvesTo(root, rel, antigravityManifestFile, antigravityMCPConfigFile) {
+		return unprocessable(fmt.Errorf("plugin manifest mcpServers path %q names a file ToolHive generates", rel))
 	}
 	return nil
+}
+
+// resolvesTo reports whether the slash path rel inside root is the same file
+// as one of the root-level targets. It compares files, not names, so case
+// folding and symlinked directories are handled. A missing file matches
+// nothing.
+func resolvesTo(root *os.Root, rel string, targets ...string) bool {
+	info, err := root.Stat(filepath.FromSlash(rel))
+	if err != nil {
+		return false
+	}
+	for _, target := range targets {
+		if t, err := root.Lstat(target); err == nil && os.SameFile(info, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // mcpServersFromFile reads rel inside root and returns its servers. exists is

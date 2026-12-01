@@ -1855,6 +1855,37 @@ func TestResolveJWTBearerGrantPolicies_ClonesActorIssuers(t *testing.T) {
 	assert.Equal(t, SubjectModeResolve, resolved[0].JWTBearerGrant.SubjectMode)
 }
 
+func TestJWTBearerSubjectBinding_Clone(t *testing.T) {
+	t.Parallel()
+
+	original := JWTBearerSubjectBinding{
+		Subject:          "alice",
+		AllowedResources: []string{"https://a.example.com", "https://b.example.com"},
+	}
+	clone := original.Clone()
+	assert.Equal(t, original, clone)
+
+	clone.AllowedResources[0] = "https://changed.example.com"
+
+	assert.Equal(t, "https://a.example.com", original.AllowedResources[0])
+}
+
+func TestCloneJWTBearerGrantPolicy_DeepCopiesBindings(t *testing.T) {
+	t.Parallel()
+
+	policy := &JWTBearerGrantPolicy{
+		MaxAssertionAge: "1h",
+		SubjectBindings: []JWTBearerSubjectBinding{
+			{Subject: "alice", AllowedResources: []string{"https://a.example.com"}},
+		},
+	}
+	clone := cloneJWTBearerGrantPolicy(policy)
+
+	clone.SubjectBindings[0].AllowedResources[0] = "https://changed.example.com"
+
+	assert.Equal(t, "https://a.example.com", policy.SubjectBindings[0].AllowedResources[0])
+}
+
 func TestNewMultiIssuerTokenValidator_EmptyAllowedActorsAccepted(t *testing.T) {
 	t.Parallel()
 

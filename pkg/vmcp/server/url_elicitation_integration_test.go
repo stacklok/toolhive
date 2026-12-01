@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -741,4 +742,204 @@ func TestIntegration_Legacy_URLElicitation_EmbedderFallback(t *testing.T) {
 		assert.NotContains(t, string(raw), fallbackHost, "the declined link is not handed back")
 		assert.NotContains(t, string(raw), urlElicitationHost)
 	})
+}
+
+// TestIntegration_URLElicitation_WithFallback pins WithFallback through the
+// real server: a Modern client without elicitation.url gets an isError result
+// carrying the text at HTTP 200 in place of -32021, and a real go-sdk client
+// sees it as a tool error; an undeclared Legacy client gets the same text,
+// directly and through the optimizer's call_tool; a declared Modern client
+// still gets input_required; and a Modern retry that declines gets the
+// elicitation message, not the text, even when it stops declaring URL mode.
+func TestIntegration_URLElicitation_WithFallback(t *testing.T) {
+	t.Parallel()
+
+	const fallbackHost = "console.example.com"
+	const fallback = "Reconnect GitHub at https://" + fallbackHost + "/github/connect, then retry."
+	answer, err := newURLAnswer(t).WithFallback(fallback)
+	require.NoError(t, err)
+
+	backendURL := startRealMCPBackend(t)
+	newHandler := func(configure ...func(*server.Config)) http.Handler {
+		return newRealTestHandlerWithBackendClient(t, backendURL, nil,
+			func(inner vmcp.BackendClient) vmcp.BackendClient {
+				return &urlElicitingBackendClient{BackendClient: inner, answering: answeringFlag(true), answer: answer}
+			}, configure...)
+	}
+	direct := httptest.NewServer(newHandler())
+	t.Cleanup(direct.Close)
+	viaOptimizer := httptest.NewServer(newHandler(newOptimizerConfig(t)))
+	t.Cleanup(viaOptimizer.Close)
+
+	assertFallbackResult := func(t *testing.T, res *gosdk.CallToolResult) {
+		t.Helper()
+		require.True(t, res.IsError, "%+v", res)
+		require.Len(t, res.Content, 1)
+		text, ok := res.Content[0].(*gosdk.TextContent)
+		require.True(t, ok)
+		assert.Equal(t, fallback, text.Text)
+		raw, err := json.Marshal(res)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), urlElicitationHost, "the elicitation URL stays out of the fallback")
+	}
+
+	for name, caps := range map[string]map[string]any{
+		"no elicitation": {},
+		"form only":      {"elicitation": map[string]any{"form": map[string]any{}}},
+	} {
+		t.Run("undeclared Modern gets the text at 200/"+name, func(t *testing.T) {
+			t.Parallel()
+			resp, decoded := postModern(t, direct.URL, "tools/call", echoCallParams(caps, nil), 9, "echo")
+			raw, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			require.Equal(t, http.StatusOK, resp.StatusCode, "decoded: %+v", decoded)
+			assert.NotContains(t, decoded, "error")
+			result, ok := decoded["result"].(map[string]any)
+			require.True(t, ok, "decoded: %+v", decoded)
+			assert.Equal(t, "complete", result["resultType"])
+			assert.Equal(t, true, result["isError"])
+			assert.Equal(t, []any{map[string]any{"type": "text", "text": fallback}}, result["content"])
+			assert.NotContains(t, string(raw), urlElicitationHost)
+		})
+	}
+
+	t.Run("go-sdk client without URL mode gets a tool error", func(t *testing.T) {
+		t.Parallel()
+		client := gosdk.NewClient(&gosdk.Implementation{Name: "no-url-mode", Version: "1.0.0"}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		t.Cleanup(cancel)
+		cs, err := client.Connect(ctx, &gosdk.StreamableClientTransport{Endpoint: direct.URL + "/mcp"}, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = cs.Close() })
+		require.Equal(t, mcpparser.MCPVersionModern, cs.InitializeResult().ProtocolVersion)
+
+		res, err := callEcho(t, cs, "echo", map[string]any{"input": "x"})
+		require.NoError(t, err, "the fallback is a tool result, not a protocol error")
+		assertFallbackResult(t, res)
+	})
+
+	t.Run("declared Modern still gets input_required", func(t *testing.T) {
+		t.Parallel()
+		resp, decoded := postModern(t, direct.URL, "tools/call", echoCallParams(urlCaps, nil), 9, "echo")
+		assertURLInputRequired(t, resp, decoded, 9)
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), fallbackHost)
+	})
+
+	t.Run("Modern decline without URL mode gets the message, not the text", func(t *testing.T) {
+		t.Parallel()
+		retry := echoCallParams(map[string]any{}, map[string]any{
+			"inputResponses": map[string]any{urlElicitationID: map[string]any{"action": "decline"}},
+		})
+		resp, decoded := postModern(t, direct.URL, "tools/call", retry, 9, "echo")
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode, "decoded: %+v", decoded)
+		result, ok := decoded["result"].(map[string]any)
+		require.True(t, ok, "decoded: %+v", decoded)
+		assert.Equal(t, true, result["isError"])
+		assert.Equal(t, []any{map[string]any{"type": "text", "text": urlElicitationMessage}}, result["content"])
+		assert.NotContains(t, string(raw), fallbackHost, "the declined link is not handed back")
+	})
+
+	for pathName, p := range map[string]struct {
+		baseURL  string
+		toolName string
+		args     map[string]any
+	}{
+		"direct tools/call":   {direct.URL, "echo", map[string]any{"input": "x"}},
+		"optimizer call_tool": {viaOptimizer.URL, "call_tool", optimizerEchoArgs},
+	} {
+		t.Run("undeclared Legacy gets the text/"+pathName, func(t *testing.T) {
+			t.Parallel()
+			cs := legacyClient(t, p.baseURL, mcpparser.MCPVersionLegacy, nil)
+			assertFallbackResult(t, callWhenRegistered(t, cs, p.toolName, p.args))
+		})
+	}
+}
+
+// nonceElicitingBackendClient answers every call with a URL elicitation whose
+// ID and URL are fresh per call (nonce-1, nonce-2, ...), as a decorator that
+// derives both from a per-call reference would.
+type nonceElicitingBackendClient struct {
+	vmcp.BackendClient
+	t        *testing.T
+	calls    atomic.Int64
+	fallback string
+}
+
+func (c *nonceElicitingBackendClient) CallTool(
+	context.Context, *vmcp.BackendTarget, string, map[string]any, map[string]any, map[string]string,
+) (*vmcp.ToolCallResult, error) {
+	n := c.calls.Add(1)
+	id := fmt.Sprintf("nonce-%d", n)
+	e, err := vmcp.NewURLElicitation(id, "https://"+urlElicitationHost+"/github?ref="+id, urlElicitationMessage)
+	require.NoError(c.t, err)
+	answer, err := vmcp.NewURLElicitationRequiredError(e)
+	require.NoError(c.t, err)
+	withFallback, err := answer.WithFallback(c.fallback)
+	require.NoError(c.t, err)
+	return nil, withFallback
+}
+
+// TestIntegration_Modern_URLElicitation_RefusalWithFreshIDs pins that a
+// decline or cancel ends the loop even when the decorator mints a fresh
+// elicitation ID per call, so the declined key is not in the answer the retry
+// gets: the retry gets the elicitation message, not another input_required,
+// and not the WithFallback text with its link when the retry stops declaring
+// elicitation.url.
+func TestIntegration_Modern_URLElicitation_RefusalWithFreshIDs(t *testing.T) {
+	t.Parallel()
+
+	const fallbackHost = "console.example.com"
+	const fallback = "Reconnect GitHub at https://" + fallbackHost + "/github/connect, then retry."
+
+	backendURL := startRealMCPBackend(t)
+	ts := httptest.NewServer(newRealTestHandlerWithBackendClient(t, backendURL, nil,
+		func(inner vmcp.BackendClient) vmcp.BackendClient {
+			return &nonceElicitingBackendClient{BackendClient: inner, t: t, fallback: fallback}
+		}))
+	t.Cleanup(ts.Close)
+
+	first, decoded := postModern(t, ts.URL, "tools/call", echoCallParams(urlCaps, nil), 9, "echo")
+	require.Equal(t, http.StatusOK, first.StatusCode, "decoded: %+v", decoded)
+	result, ok := decoded["result"].(map[string]any)
+	require.True(t, ok, "decoded: %+v", decoded)
+	require.Equal(t, "input_required", result["resultType"])
+	requests, ok := result["inputRequests"].(map[string]any)
+	require.True(t, ok, "decoded: %+v", decoded)
+	require.Len(t, requests, 1)
+	var firstKey string
+	for k := range requests {
+		firstKey = k
+	}
+
+	for _, action := range []string{"decline", "cancel"} {
+		for name, caps := range map[string]map[string]any{
+			"still declares URL mode": urlCaps,
+			"stops declaring it":      {},
+		} {
+			t.Run(action+", "+name, func(t *testing.T) {
+				t.Parallel()
+				retry := echoCallParams(caps, map[string]any{
+					"inputResponses": map[string]any{firstKey: map[string]any{"action": action}},
+				})
+				resp, decoded := postModern(t, ts.URL, "tools/call", retry, 10, "echo")
+				raw, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+
+				require.Equal(t, http.StatusOK, resp.StatusCode, "decoded: %+v", decoded)
+				result, ok := decoded["result"].(map[string]any)
+				require.True(t, ok, "decoded: %+v", decoded)
+				assert.Equal(t, "complete", result["resultType"], "the refusal ends the loop")
+				assert.Equal(t, true, result["isError"])
+				assert.Equal(t, []any{map[string]any{"type": "text", "text": urlElicitationMessage}}, result["content"])
+				assert.NotContains(t, string(raw), fallbackHost, "the refused link is not handed back")
+				assert.NotContains(t, string(raw), urlElicitationHost)
+			})
+		}
+	}
 }

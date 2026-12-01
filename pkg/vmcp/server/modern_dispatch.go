@@ -615,20 +615,30 @@ func writeModernCallFailure(
 // an unavailable delegated credential (-32603 with a fixed message, through
 // writeModernDispatchError). Every other error goes to writeModernCallFailure.
 //
-// The URL elicitation answer renders as follows:
+// The URL elicitation answer renders as follows, checked in this order:
 //
-//   - When the client did not declare clientCapabilities.elicitation.url, it
-//     renders as -32021 naming elicitation.url, with the elicitation messages
-//     and without the URL (writeModernURLElicitationUnsupported): the spec
+//   - When the request is a retry whose inputResponses decline or cancel an
+//     elicitation, it renders as an isError tool result carrying the
+//     messages, without the URL, whatever capabilities the retry declares
+//     and whatever elicitation IDs the decorator returned this time
+//     (modernURLElicitationRefused). The spec requires servers to handle
+//     decline and cancel; asking again would loop the user through the same
+//     prompt until the client's retry cap. vMCP does not pass inputResponses
+//     to the decorator, so the decorator answers the retry the same way, and
+//     this is where the user's refusal is honored. It comes first so that a
+//     retry which stops declaring elicitation.url cannot receive the
+//     embedder's fallback text, which may carry the link the user refused.
+//   - When the client did not declare clientCapabilities.elicitation.url
+//     (including a request that sends no client capabilities), it renders as
+//     -32021 naming elicitation.url, with the elicitation messages and
+//     without the URL (writeModernURLElicitationUnsupported): the spec
 //     forbids sending a mode the client did not declare, and the URL must not
-//     reach a client that would hand it to a model instead of a user.
-//   - When the request is a retry whose inputResponses decline or cancel one
-//     of the elicitations the answer asks for again, it renders as an isError
-//     tool result carrying the messages, without the URL. The spec requires
-//     servers to handle decline and cancel; asking again would loop the user
-//     through the same prompt until the client's retry cap. vMCP does not pass
-//     inputResponses to the decorator, so the decorator answers the retry the
-//     same way, and this is where the user's refusal is honored.
+//     reach a client that would hand it to a model instead of a user. When
+//     the embedder set vmcp.URLElicitationRequiredError.WithFallback, it
+//     renders instead as an isError tool result carrying that text: the
+//     embedder chose to finish the call with a tool error rather than ask for
+//     URL mode, so processing no longer requires the capability that -32021
+//     reports.
 //   - Otherwise it renders as resultType "input_required" carrying one
 //     elicitation/create request with mode "url" per elicitation
 //     (writeModernInputRequired). An accept response with the same answer
@@ -648,10 +658,7 @@ func writeModernToolCallFailure(
 	}
 	var authReq *authtypes.DelegatedAuthRequiredError
 	if errors.As(err, &authReq) && authReq != nil {
-		writeModernResult(w, parsed.ID, newModernCallToolResult(&vmcp.ToolCallResult{
-			Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: authReq.Error()}},
-			IsError: true,
-		}, serverName, serverVersion))
+		writeModernIsErrorText(w, parsed.ID, serverName, serverVersion, authReq.Error())
 		return
 	}
 	// Explicit, so a recorded capability refusal cannot mask the credential failure.
@@ -668,18 +675,28 @@ func writeModernURLElicitationAnswer(
 	w http.ResponseWriter, parsed *mcpparser.ParsedMCPRequest, serverName, serverVersion string,
 	answer *vmcp.URLElicitationRequiredError,
 ) {
+	if modernURLElicitationRefused(parsed.Params) {
+		writeModernIsErrorText(w, parsed.ID, serverName, serverVersion, answer.Message())
+		return
+	}
 	if !modernClientDeclaredURLElicitation(parsed.Meta) {
+		if text, ok := answer.MissingCapabilityFallback(); ok {
+			writeModernIsErrorText(w, parsed.ID, serverName, serverVersion, text)
+			return
+		}
 		writeModernURLElicitationUnsupported(w, parsed.ID, answer)
 		return
 	}
-	if modernURLElicitationRefused(parsed.Params, answer) {
-		writeModernResult(w, parsed.ID, newModernCallToolResult(&vmcp.ToolCallResult{
-			Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: answer.Message()}},
-			IsError: true,
-		}, serverName, serverVersion))
-		return
-	}
 	writeModernInputRequired(w, parsed.ID, inputRequiredFromURLElicitation(answer), serverName, serverVersion)
+}
+
+// writeModernIsErrorText writes a complete isError tool result whose only
+// content is text, at HTTP 200.
+func writeModernIsErrorText(w http.ResponseWriter, id any, serverName, serverVersion, text string) {
+	writeModernResult(w, id, newModernCallToolResult(&vmcp.ToolCallResult{
+		Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: text}},
+		IsError: true,
+	}, serverName, serverVersion))
 }
 
 // writeModernMissingCapability writes the MissingRequiredClientCapabilityError

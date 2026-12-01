@@ -72,6 +72,11 @@ func defaultConnectAnswerer(as connectLinker) vmcp.ConnectAnswerer {
 		// A client that cannot receive the link still gets a readable result
 		// that says what to do, rather than a protocol error. The text carries
 		// no link, so the user's consent step stays with the client.
+		// Deliberate deviation: the issue for this feature said vMCP's own
+		// answer would set no fallback, so a Modern client without
+		// elicitation.url would get -32021. We set a link-free fallback instead,
+		// accepting the trade-offs WithFallback documents (the client does not
+		// learn that declaring elicitation.url would work; audit records success).
 		return answer.WithFallback(fmt.Sprintf(
 			"Your %s account is not connected, so the %s server cannot be used yet. "+
 				"Connect the account from a client that can open the connect page, "+

@@ -36,7 +36,13 @@ type ConnectRequest struct {
 //
 // The core runs the answerer only for a tools/call that failed with an
 // authorization-required error for a provider. It does not run for other
-// errors, for composite tools, resources/read or prompts/get.
+// errors, for composite tools, resources/read or prompts/get, nor when the
+// error already carries a denial or a URL elicitation answer.
+//
+// A tool call made from a code-mode script (execute_tool_script) also reaches
+// the answerer. The script receives only the answer's Error() text, with no
+// URL and no fallback, so an answerer should not do expensive or stateful work
+// per call.
 //
 // The answerer must be safe for concurrent use: it runs on every tools/call
 // that needs a connect.

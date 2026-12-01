@@ -37,18 +37,20 @@ type URLElicitation struct {
 // NewURLElicitation validates and returns a URL-mode elicitation.
 //
 // elicitationID identifies the elicitation within one answer; the Modern
-// renderer uses it as the inputRequests key. Prefer an ID that stays the same
-// for the same pending page across retries (for example, derived from the user
-// and what the page connects) rather than a per-call value; vMCP's handling of
-// a Modern decline does not depend on it. message is the human-readable
-// reason shown to the user. Both must contain a non-whitespace character.
+// renderer uses it as the inputRequests key. It must be unique within the
+// answer; any unique value works, and a per-call random ID is fine. vMCP does
+// not compare IDs across calls and never sends
+// notifications/elicitation/complete. vMCP's handling of a Modern decline does
+// not depend on the ID. message is the human-readable reason shown to the
+// user. Both must contain a non-whitespace character.
 // rawURL must be an absolute https URL with a host and no userinfo; http is
 // accepted only for a loopback host (localhost, 127.0.0.0/8, or ::1), for
 // local development.
 //
 // The URL is the one value vMCP shows only to a client that declared URL-mode
 // elicitation. It must not carry credentials, PII, or a pre-authenticated
-// token: the page it points at verifies who opens it (see
+// token, and the page it points at must check who opens it. The default
+// connect answerer's link deliberately does not check this yet (see
 // docs/arch/vmcp-library.md).
 func NewURLElicitation(elicitationID, rawURL, message string) (URLElicitation, error) {
 	if strings.TrimSpace(elicitationID) == "" {

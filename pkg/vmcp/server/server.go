@@ -215,7 +215,8 @@ type Config struct {
 	// set: then New installs a default that answers with the embedded auth
 	// server's fixed connect link, for tokens that server issued. An embedder
 	// that builds the core with core.New and serves it with Serve gets no
-	// default.
+	// default. To keep the plain isError when AuthServer is set, set a
+	// ConnectAnswerer that returns nil, nil.
 	ConnectAnswerer vmcp.ConnectAnswerer
 
 	// TelemetryProvider is the optional telemetry provider.

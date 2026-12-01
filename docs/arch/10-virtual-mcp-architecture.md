@@ -230,8 +230,8 @@ refuses the call.
 
 1. The sign-in tool of a backend that is still pending returns the backend's
    delegated authorization error without contacting the backend. When a
-   connect answerer exists, it renders as the URL elicitation carrying the
-   connect link (see
+   connect answerer returns an answer, it renders as the URL elicitation
+   carrying the connect link (see
    [Answering an authorization-required call with a connect link](#answering-an-authorization-required-call-with-a-connect-link)
    and
    [Connecting one provider](11-auth-server-storage.md#connecting-one-provider-oauthconnect)).
@@ -818,9 +818,9 @@ the data of a wrapped one. Both build and find it through
 Properties worth knowing:
 
 - **No vMCP state.** The retry is an ordinary `tools/call` carrying the
-  client's `inputResponses`, served by any replica. The decorator decides
-  again whether to answer (the decorator or the connect answerer); vMCP does not pass `inputResponses` to it yet
-  (#6059 slice 2).
+  client's `inputResponses`, served by any replica. The decorator or the
+  connect answerer decides again whether to answer; vMCP does not pass
+  `inputResponses` to either (#6059 slice 2).
 - **Decline and cancel end the loop.** When the decorator answers the retry
   again and the retry's `inputResponses` decline or cancel any elicitation,
   vMCP returns the `isError` result above instead of asking again, as the
@@ -887,13 +887,14 @@ Properties worth knowing:
   result, so the audit log records it with outcome `success`. So do the
   Legacy fallback, the Modern `WithFallback` result and the Modern decline
   result, which are `isError` tool results inside a successful response. The
-  undeclared `-32021` is HTTP 400 and records as `failure`. The default answerer never produces it, because it sets a fallback.
-  The Legacy `-32042` is a JSON-RPC
-  error inside an HTTP 200 response: it records as `application_error` when
-  the response is a single JSON body whose `error` key and the opening `{` of
-  its object fall within the first 512 bytes, which application-error
-  detection parses (detection is on by default). The rest of the body may be cut off, so a large answer
-  (several elicitations, or URLs with long query strings) is still detected.
+  undeclared `-32021` is HTTP 400 and records as `failure`. The default
+  answerer never produces it, because it sets a fallback. The Legacy `-32042`
+  is a JSON-RPC error inside an HTTP 200 response: it records as
+  `application_error` when the response is a single JSON body whose `error`
+  key and the opening `{` of its object fall within the first 512 bytes,
+  which application-error detection parses (detection is on by default). The
+  rest of the body may be cut off, so a large answer (several elicitations,
+  or URLs with long query strings) is still detected.
   An answer on an SSE stream records as `success`, since detection does not
   inspect it. To count "needs the user to visit a URL" separately, count
   answers in the decorator that returns them.
@@ -943,7 +944,8 @@ instead, so the renderers above send the link to the user.
   server cannot connect the provider: no user-keyed storage, an unknown
   provider, or the identity provider itself. A token from another issuer also
   keeps the `isError`.
-- An explicit `ConnectAnswerer` replaces the default. A core built with
+- An explicit `ConnectAnswerer` replaces the default. To keep the plain
+  `isError` when `AuthServer` is set, set one that returns `nil, nil`. A core built with
   `core.New` and no answerer gets none. The answer replaces the error
   unwrapped, and `URLElicitationRequiredError` has no `Unwrap`, so when an
   answerer is set, a `VMCP` decorator that inspects the core's error for
@@ -961,16 +963,22 @@ auth server side, including who gets connected, is described in
 - A call to a real tool whose credential read says the user must authorize the
   provider. This includes the Legacy optimizer's `call_tool`.
 
+A tool call made from a code-mode script (`execute_tool_script`) goes through
+the core too, so the answerer runs. A script cannot carry an elicitation. When
+the answerer returns an answer, the script receives only its `Error()` text,
+`URL elicitation required: <messages>` (with the default answerer, "URL
+elicitation required: Connect your X account to use the Y server."), never the
+URL and never a fallback. Otherwise it receives `provider "X" requires
+upstream authorization`, as before.
+
 **What is not converted.**
 
 - Composite tools. A retry after the connect would re-run the whole workflow
   and repeat steps that already had side effects. A step's error keeps the
   `isError` result.
-- Code mode (`execute_tool_script`) is converted, but a script cannot carry an
-  elicitation. Its tool call goes through the core, so the answerer runs, and the
-  script receives the answer's `Error()` text, "URL elicitation required: Connect
-  your X account to use the Y server.", never the URL. Before, it received
-  `provider "X" requires upstream authorization`.
+- An error that already carries a denial (`vmcp.ErrAuthorizationFailed`) or a
+  URL elicitation answer. The core leaves it as it is and does not call the
+  answerer.
 - `resources/read` and `prompts/get`: no URL elicitation exists there.
 - An unavailable credential stays `-32603` with its fixed message.
 
@@ -985,23 +993,29 @@ identity.
 | Modern, declared `elicitation.url` | `isError`, HTTP 200 | `input_required`, HTTP 200 | `success` to `success` |
 | Modern, no `elicitation.url`, the default answerer (sets a fallback) | `isError`, HTTP 200 | `isError` with the fallback text | `success` to `success` |
 | Modern, no `elicitation.url`, an embedder answer with no fallback | `isError`, HTTP 200 | `-32021`, HTTP 400 | `success` to `failure` |
-| Legacy, declared URL mode | `isError` | `-32042` | `success` to `application_error` |
+| Legacy, declared URL mode (on the replica that saw `initialize`; a rehydrated session gets the fallback, see [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation)) | `isError` | `-32042` | `success` to `application_error` |
 | Legacy, no URL mode | `isError` naming the provider | `isError` with the elicitation message (the fallback text, if the answer sets one) | `success` to `success` |
 
 The default answerer sets a plain-text fallback that names the provider and
-the backend and tells the user to connect from a client that can open the connect page or to ask an administrator. It has no link,
-so a client that did not declare URL mode gets a readable result on both
-versions and not a protocol error. An embedder answer that sets no fallback
-gets `-32021` on a Modern client without URL mode, which tells it to declare
-`elicitation.url`. An embedder can set its own fallback text; the caution
-above applies, because the model sees that text. Through the
-optimizer's `call_tool`, a `-32042` counts in the request metric as
-`url_elicitation_required`, not as an error.
+the backend and tells the user to connect from a client that can open the
+connect page or to ask an administrator. It has no link, so a client that did
+not declare URL mode gets a readable result on both versions and not a
+protocol error. An embedder answer that sets no fallback gets `-32021` on a
+Modern client without URL mode, which tells it to declare `elicitation.url`.
+An embedder can set its own fallback text; the caution in the "embedder
+may replace the fallback text" bullet applies: a link in that text reaches the
+model. Through the optimizer's `call_tool`, a `-32042` is left
+out of the `call_tool` errors counter and the span's `outcome` attribute is
+`url_elicitation_required`; see the Optimizer telemetry bullet in
+[Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
 
 After the user connects, the client retries. A retried real-tool call
-succeeds with the new credential. A retried sign-in call returns the "No
-sign-in is pending" text. The answer carries no `requestState`, and no
-`notifications/elicitation/complete` is sent.
+succeeds with the new credential. A retried sign-in call from a caller
+without a call-bound token returns the "No sign-in is pending" text. A
+call-bound token gets 403 `tool_not_found` and should list tools again (see
+[Sign-in tools for pending backends](#sign-in-tools-for-pending-backends)). The
+answer carries no `requestState`, and no `notifications/elicitation/complete`
+is sent.
 
 The answer carries only the provider name and the operator-set backend ID. It
 holds no token, upstream error text, user ID or email.

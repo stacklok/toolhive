@@ -213,8 +213,14 @@ aggregator.WithSignInTools(func(backendID string) string {
 
 A call to a sign-in tool returns the backend's delegated authorization error
 from `VMCP.CallTool` while the backend is pending, and never reaches a
-`BackendClient`. To answer it with your own link, decorate `VMCP.CallTool` as
-described in [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
+`BackendClient`. The exception is a connect answerer that returns an answer:
+then `CallTool` returns the URL elicitation answer, and a decorator no longer
+sees `DelegatedAuthRequiredError`. The simpler way to answer with your own link
+is to set a `ConnectAnswerer`; see
+[Letting vMCP produce the answer](#letting-vmcp-produce-the-answer). You can
+also decorate `VMCP.CallTool` as described in
+[Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation),
+but a decorator that wants to win must answer before calling the core.
 For the name reservation, caching, the marker on list items, and what happens
 after a connect, see
 [Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
@@ -364,9 +370,9 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
   vMCP ends the loop with an `isError` result carrying your message instead
   of asking again, even if your elicitation ID changed between the two
   calls. If it answers again after an accept, the user is asked again, until
-  the client's retry cap. Keep the elicitation ID the same for the same
-  pending page (for example, derive it from the user and what the page
-  connects) and let only the URL change between calls.
+  the client's retry cap. The elicitation ID must be unique within the answer;
+  any unique value works, and a per-call random ID is fine. vMCP does not
+  compare IDs across calls and never sends `notifications/elicitation/complete`.
 - **Verify who opens the page.** The page must check that the user who opens
   it is the same vMCP-authenticated subject the answer was issued to (for
   example, by requiring the same sign-in and comparing the issuer and
@@ -419,12 +425,12 @@ logged at `DEBUG`. Put nothing sensitive in the URL, as above.
   issued. It sets a plain-text fallback that names the provider and the
   backend and says how to connect without giving a link, so clients
   without URL mode get a readable `isError` result and not a protocol error.
-  An explicit `ConnectAnswerer` always wins. The default link's
-  auth server stores the row under whoever signs in at the identity provider,
-  without checking that this is the user whose call was answered. That is the
-  accepted trade-off described in
-  [Who gets connected](11-auth-server-storage.md#who-gets-connected), and it
-  stands in for the "Verify who opens the page" obligation above.
+  An explicit `ConnectAnswerer` always wins. To keep the plain `isError` when
+  `AuthServer` is set, set a `ConnectAnswerer` that returns `nil, nil`. The
+  default link's auth server stores the row under whoever signs in at the
+  identity provider, without checking that this is the user whose call was
+  answered. That is the accepted trade-off described in
+  [Who gets connected](11-auth-server-storage.md#who-gets-connected).
 - **No default with `core.New`.** An embedder that builds the core with
   `core.New` and serves it with `Serve` gets no default answerer. Set
   `core.Config.ConnectAnswerer` if you want one.
@@ -432,21 +438,29 @@ logged at `DEBUG`. Put nothing sensitive in the URL, as above.
   `URLElicitationRequiredError` has no `Unwrap`. So when an answerer is set, a
   `VMCP` decorator that inspects the core's error for
   `DelegatedAuthRequiredError` no longer finds it. Only a decorator that
-  answers before, or instead of, calling the core still wins. A `BackendClient` decorator sits below the conversion, so
-  an answer it returns is not passed to the connect answerer.
+  answers before, or instead of, calling the core still wins. A
+  `BackendClient` decorator sits below the conversion, so an answer it returns
+  is not passed to the connect answerer.
 - **Code mode.** A script's tool call goes through the core, so the answerer
-  runs, but a script cannot carry an elicitation. It receives the answer's
-  `Error()` text, "URL elicitation required: Connect your X account to use the
-  Y server.", never the URL.
+  runs, but a script cannot carry an elicitation. When the answerer returns an
+  answer, the script receives its `Error()` text, `URL elicitation required:
+  <messages>` (with the default answerer, "URL elicitation required: Connect
+  your X account to use the Y server."), never the URL. Otherwise it receives
+  the provider-named error.
 - **Not converted.** Composite tools, `resources/read`, `prompts/get` and an
   unavailable credential (`-32603`) keep their current answers. See
   [the architecture page](10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
 
-vMCP meets the spec's requirement to bind the elicitation to the requesting
-user by rendering it in-band, on the same authenticated request, and holding
-no state: there is no elicitation ID to look up later and nothing a different
-caller can resume. The retry is an ordinary `tools/call`, which your decorator
-answers again from its own state.
+vMCP delivers the answer in-band, on the same authenticated request, and keeps
+no state to resume: there is no elicitation ID to look up later and nothing a
+different caller can resume. That is delivery, not binding. Binding who
+completes the page is the page's job: the "Verify who opens the page"
+obligation above applies to the answers you write. The default answerer's link
+deliberately does not check it. That is an accepted deviation from the MCP
+spec's requirement that the user who completes the flow is the user who
+started it, until the binding follow-up. The retry is an ordinary
+`tools/call`, which your decorator or answerer answers again from its own
+state.
 
 ### Writing a `VMCP` decorator
 

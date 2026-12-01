@@ -617,10 +617,11 @@ func writeModernCallFailure(
 //
 // The URL elicitation answer renders as follows, checked in this order:
 //
-//   - When the request is a retry whose inputResponses decline or cancel one
-//     of the elicitations the answer asks for again, it renders as an isError
-//     tool result carrying the messages, without the URL, whatever
-//     capabilities the retry declares. The spec requires servers to handle
+//   - When the request is a retry whose inputResponses decline or cancel an
+//     elicitation, it renders as an isError tool result carrying the
+//     messages, without the URL, whatever capabilities the retry declares
+//     and whatever elicitation IDs the decorator returned this time
+//     (modernURLElicitationRefused). The spec requires servers to handle
 //     decline and cancel; asking again would loop the user through the same
 //     prompt until the client's retry cap. vMCP does not pass inputResponses
 //     to the decorator, so the decorator answers the retry the same way, and
@@ -674,7 +675,7 @@ func writeModernURLElicitationAnswer(
 	w http.ResponseWriter, parsed *mcpparser.ParsedMCPRequest, serverName, serverVersion string,
 	answer *vmcp.URLElicitationRequiredError,
 ) {
-	if modernURLElicitationRefused(parsed.Params, answer) {
+	if modernURLElicitationRefused(parsed.Params) {
 		writeModernIsErrorText(w, parsed.ID, serverName, serverVersion, answer.Message())
 		return
 	}

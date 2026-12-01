@@ -766,7 +766,7 @@ capabilities. Callers get no capability query (vmcp-anti-patterns #1 and #8).
 | Client | Declared | Rendered |
 |---|---|---|
 | Modern (2026-07-28) | `elicitation.url` | `resultType: "input_required"` at HTTP 200, `inputRequests` keyed by elicitation ID, each `{method: "elicitation/create", params: {mode: "url", message, url}}`. No `requestState`, no `elicitationId` in params |
-| Modern | Anything, on a retry whose `inputResponses` decline or cancel one of the answer's elicitations | Complete `isError` tool result at HTTP 200 whose text is the elicitation message. No URL, and never the fallback text. Checked before the rows above and below |
+| Modern | Anything, on a retry whose `inputResponses` decline or cancel any elicitation | Complete `isError` tool result at HTTP 200 whose text is the elicitation message. No URL, and never the fallback text. Checked before the rows above and below |
 | Modern | `elicitation: {}`, only `form`, no elicitation, or no client capabilities in the request | `-32021` at HTTP 400, `data.requiredCapabilities: {elicitation: {url: {}}}`, a message carrying the elicitation message and telling the client to declare `elicitation.url` and retry. No URL. When the answer was built with `WithFallback`, an `isError` tool result at HTTP 200 carrying that text instead. `WithLegacyFallback` alone does not change this row |
 | Legacy (2025-11-25) | `elicitation.url`, on a session whose `initialize` this replica saw | JSON-RPC error `-32042` (`URLElicitationRequiredError`), message `URL elicitation required`, `data.elicitations` listing every elicitation in order as `{mode: "url", elicitationId, url, message}`. Same through a direct `tools/call` and through the optimizer's `call_tool` |
 | Legacy | `elicitation: {}`, only `form`, or no elicitation; or a revision older than 2025-11-25; or capabilities unknown (a rehydrated session) | `isError` tool result whose text is `LegacyFallback()`: the elicitation message, or the answer's text when it set one with `WithLegacyFallback` or `WithFallback`. Same through a direct `tools/call` and through the optimizer's `call_tool`. No elicitation URL |
@@ -813,10 +813,14 @@ Properties worth knowing:
   again whether to answer; vMCP does not pass `inputResponses` to it yet
   (#6059 slice 2).
 - **Decline and cancel end the loop.** When the decorator answers the retry
-  again and the retry's `inputResponses` decline or cancel one of the
-  answer's elicitation IDs, vMCP returns the `isError` result above instead
-  of asking again, as the spec requires servers to handle decline and cancel.
-  This holds whatever capabilities the retry declares, so a retry that stops
+  again and the retry's `inputResponses` decline or cancel any elicitation,
+  vMCP returns the `isError` result above instead of asking again, as the
+  spec requires servers to handle decline and cancel. vMCP does not compare
+  the declined key with the elicitation IDs of the answer it got this time,
+  because it keeps no state between rounds and a decorator may mint a fresh
+  ID per call; the URL elicitation answer is vMCP's only source of Modern
+  input requests, so every response on a `tools/call` retry answers it. This
+  holds whatever capabilities the retry declares, so a retry that stops
   declaring `elicitation.url` gets the elicitation message, not a fallback
   text that may carry the link the user refused.
   An accept that the decorator answers again asks again, bounded by the

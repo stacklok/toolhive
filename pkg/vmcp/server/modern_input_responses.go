@@ -5,8 +5,6 @@ package server
 
 import (
 	"encoding/json"
-
-	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 // Elicitation result actions (ElicitResult.action) that refuse the request.
@@ -17,17 +15,24 @@ const (
 )
 
 // modernURLElicitationRefused reports whether a Modern tools/call retry
-// declined or cancelled any elicitation the URL elicitation answer asks for
-// again. It reads params.inputResponses, which maps each input request key
-// (for the answer, the elicitation ID) to the client's response, and looks
-// only at the answer's own elicitation IDs.
+// declined or cancelled an elicitation. It reads params.inputResponses, which
+// maps each input request key to the client's response, and reports true when
+// any response's action is decline or cancel, whatever its key.
 //
-// Params that do not decode, a missing inputResponses, and a response with no
-// recognizable action all report false: the request is treated as a first
-// call or an accept, and the answer is asked again. That never shows the URL
-// to a client that did not declare URL mode, because this is reached only
-// after that check.
-func modernURLElicitationRefused(params json.RawMessage, answer *vmcp.URLElicitationRequiredError) bool {
+// It does not compare the keys with the elicitation IDs of the answer the
+// decorator returned this time. vMCP keeps no state between rounds, so a
+// decorator that mints a fresh elicitation ID per call would otherwise make
+// every refusal look like a first call: the user would be asked again until
+// the client's retry cap, and a retry that stopped declaring elicitation.url
+// would receive the embedder's fallback text, which may carry the link the
+// user refused. vMCP's URL elicitation answer is its only source of Modern
+// inputRequests today, so every response on a tools/call retry answers it.
+//
+// Params that do not decode, a missing inputResponses, and responses with no
+// refusing action all report false: the request is treated as a first call or
+// an accept, and the answer is rendered by the client's declared
+// capabilities.
+func modernURLElicitationRefused(params json.RawMessage) bool {
 	if len(params) == 0 {
 		return false
 	}
@@ -36,14 +41,10 @@ func modernURLElicitationRefused(params json.RawMessage, answer *vmcp.URLElicita
 			Action string `json:"action"`
 		} `json:"inputResponses"`
 	}
-	if err := json.Unmarshal(params, &p); err != nil || len(p.InputResponses) == 0 {
+	if err := json.Unmarshal(params, &p); err != nil {
 		return false
 	}
-	for _, e := range answer.Elicitations() {
-		resp, ok := p.InputResponses[e.ElicitationID()]
-		if !ok {
-			continue
-		}
+	for _, resp := range p.InputResponses {
 		if resp.Action == elicitActionDecline || resp.Action == elicitActionCancel {
 			return true
 		}

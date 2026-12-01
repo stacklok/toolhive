@@ -37,7 +37,10 @@ type URLElicitation struct {
 // NewURLElicitation validates and returns a URL-mode elicitation.
 //
 // elicitationID identifies the elicitation within one answer; the Modern
-// renderer uses it as the inputRequests key. message is the human-readable
+// renderer uses it as the inputRequests key. Prefer an ID that stays the same
+// for the same pending page across retries (for example, derived from the user
+// and what the page connects) rather than a per-call value; vMCP's handling of
+// a Modern decline does not depend on it. message is the human-readable
 // reason shown to the user. Both must contain a non-whitespace character.
 // rawURL must be an absolute https URL with a host and no userinfo; http is
 // accepted only for a loopback host (localhost, 127.0.0.0/8, or ::1), for
@@ -108,10 +111,13 @@ func (e URLElicitation) LogValue() slog.Value {
 // into this type.
 //
 // vMCP renders it per negotiated protocol at the tools/call render seam:
-//   - A Modern (2026-07-28) retry that declined or cancelled one of the
-//     answer's elicitations receives an isError tool result carrying
-//     Message(), without the URL, instead of being asked again, whatever
-//     capabilities the retry declares.
+//   - A Modern (2026-07-28) retry that declined or cancelled an elicitation
+//     receives an isError tool result carrying Message(), without the URL,
+//     instead of being asked again, whatever capabilities the retry declares.
+//     vMCP keeps no state between rounds and does not compare the declined
+//     key with this answer's elicitation IDs, so this holds even when the
+//     decorator mints a fresh elicitation ID per call. Keeping the ID stable
+//     for the same pending page is still good practice.
 //   - Otherwise, a Modern client that declared elicitation.url receives an
 //     InputRequiredResult carrying one elicitation/create request with
 //     mode "url" per elicitation.

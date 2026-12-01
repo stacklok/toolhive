@@ -362,8 +362,11 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
   client's `inputResponses` to your decorator, so it answers the retry from
   its own state. If it answers again after the user declined or cancelled,
   vMCP ends the loop with an `isError` result carrying your message instead
-  of asking again. If it answers again after an accept, the user is asked
-  again, until the client's retry cap.
+  of asking again, even if your elicitation ID changed between the two
+  calls. If it answers again after an accept, the user is asked again, until
+  the client's retry cap. Keep the elicitation ID the same for the same
+  pending page (for example, derive it from the user and what the page
+  connects) and let only the URL change between calls.
 - **Verify who opens the page.** The page must check that the user who opens
   it is the same vMCP-authenticated subject the answer was issued to (for
   example, by requiring the same sign-in and comparing the issuer and

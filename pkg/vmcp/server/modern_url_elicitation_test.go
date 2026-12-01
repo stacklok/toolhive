@@ -304,10 +304,11 @@ func TestWriteModernMissingCapability_StatusBadRequest(t *testing.T) {
 }
 
 // TestWriteModernToolCallFailure_URLElicitationRefused pins decline and
-// cancel handling: a retry whose inputResponses decline or cancel an
-// elicitation the answer asks for again gets a complete isError tool result
-// with the message and no URL, instead of another input_required. An accept,
-// a response for another key, or unusable params ask again.
+// cancel handling: a retry whose inputResponses decline or cancel any
+// elicitation gets a complete isError tool result with the message and no
+// URL, instead of another input_required, even when the declined key is not
+// an elicitation ID of the answer returned this time (a decorator that mints
+// a fresh ID per call). An accept or unusable params ask again.
 func TestWriteModernToolCallFailure_URLElicitationRefused(t *testing.T) {
 	t.Parallel()
 
@@ -323,7 +324,13 @@ func TestWriteModernToolCallFailure_URLElicitationRefused(t *testing.T) {
 		{name: "decline", params: responses("github", "decline"), wantRefused: true},
 		{name: "cancel", params: responses("github", "cancel"), wantRefused: true},
 		{name: "accept asks again", params: responses("github", "accept")},
-		{name: "decline for another key asks again", params: responses("jira", "decline")},
+		{name: "decline for a key the answer no longer uses", params: responses("nonce-1", "decline"), wantRefused: true},
+		{
+			name:        "accept for one key, cancel for another",
+			params:      json.RawMessage(`{"inputResponses":{"github":{"action":"accept"},"jira":{"action":"cancel"}}}`),
+			wantRefused: true,
+		},
+		{name: "unknown action asks again", params: responses("github", "later")},
 		{name: "no inputResponses asks again", params: json.RawMessage(`{"name":"echo"}`)},
 		{name: "no params asks again", params: nil},
 		{name: "params that do not decode ask again", params: json.RawMessage(`{"inputResponses":[1]}`)},

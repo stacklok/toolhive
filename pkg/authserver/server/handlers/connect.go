@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"time"
 
+	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
 
 // ConnectPath is the path of the connect entry point.
@@ -91,8 +93,7 @@ func (h *Handler) connectCallback(
 		return
 	}
 	if pending.SingleLeg {
-		// TODO: exchange the code and store the provider's tokens.
-		fail("provider_leg_unimplemented")
+		h.connectProviderLeg(ctx, w, req, pending, code, upstreamProvider, fail)
 		return
 	}
 	if pending.UpstreamProviderName != h.upstreams[0].Name {
@@ -147,6 +148,88 @@ func (h *Handler) connectCallback(
 	setConnectHeaders(w)
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
 	http.Redirect(w, req, leg.redirectURL, http.StatusSeeOther)
+}
+
+// connectProviderLeg finishes the provider leg of a connect: it checks the
+// record names a connectable provider, exchanges the code and stores the tokens.
+func (h *Handler) connectProviderLeg(
+	ctx context.Context, w http.ResponseWriter, req *http.Request, pending *storage.PendingAuthorization,
+	code string, upstreamProvider upstream.OAuth2Provider, fail func(reason string, attrs ...any),
+) {
+	if !h.Connectable(pending.UpstreamProviderName) {
+		fail("provider_unavailable")
+		return
+	}
+	result, err := upstreamProvider.ExchangeCodeForIdentity(
+		ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
+	if err != nil {
+		slog.Warn("connect: upstream code exchange failed", "upstream_provider", pending.UpstreamProviderName)
+		fail("exchange_failed", "error", err)
+		return
+	}
+	if !result.Synthetic {
+		h.userResolver.UpdateLastAuthenticated(ctx, pending.UpstreamProviderName, result.Subject)
+	}
+	carried, storeErr := h.storeConnectTokens(ctx, pending, result)
+	if storeErr != nil {
+		logStoreFailure("connect: failed to store upstream tokens", storeErr)
+		if isUpstreamWriteConflict(storeErr) {
+			h.endConnect(w, req, false)
+		} else {
+			h.endConnectFailure(w, req)
+		}
+		return
+	}
+	if carried {
+		slog.Warn("connect: provider returned no refresh token; kept the stored one",
+			"upstream_provider", pending.UpstreamProviderName,
+			"hint", "if the stored refresh token is dead, set prompt=consent "+
+				"(Google: access_type=offline) in the provider's additional_authorization_params")
+	}
+	h.endConnect(w, req, true)
+}
+
+// storeConnectTokens stores the provider's tokens as the user's row for
+// pending.UpstreamProviderName, the provider the leg checked and exchanged the
+// code with, through the same write a sign-in uses (storeWithCarryForward). A
+// provider that returns a refresh token replaces the row. One that returns none
+// keeps the row's refresh token only when both the row and the connect carry the
+// same stable upstream subject, since providers often send no refresh token on
+// re-consent while the old grant is still live. A synthetic subject, a different
+// account or a row without a refresh token is replaced by tokens without one.
+// carried reports that the old refresh token was kept.
+//
+// A carried token that turns out dead is not absorbed by the remembered
+// rejection, because the new access token changes the rejection's key: every
+// connect costs a fresh refresh grant, and a dead token lasts until the access
+// token expires. Only provider configuration (prompt=consent, or access_type=offline
+// for Google) makes the provider return a new refresh token.
+//
+// When the provider returns no refresh token, the write is a compare-and-swap
+// on the refresh token it read, so a refresh that rotated it in between is not
+// overwritten with the old one; a new refresh token is a plain replace. A
+// connect that loses a concurrent write to another upstream account, or loses a
+// second compare-and-swap, ends not connected and leaves the winner's row.
+func (h *Handler) storeConnectTokens(
+	ctx context.Context, pending *storage.PendingAuthorization, result *upstream.Identity,
+) (carried bool, err error) {
+	ctx = serveridentity.WithCanonicalUser(ctx, pending.ResolvedUserID)
+	providerID := pending.UpstreamProviderName
+	tokens := &storage.UpstreamTokens{
+		ProviderID:       providerID,
+		AccessToken:      result.Tokens.AccessToken,
+		RefreshToken:     result.Tokens.RefreshToken,
+		IDToken:          result.Tokens.IDToken,
+		ExpiresAt:        result.Tokens.ExpiresAt,
+		SessionExpiresAt: time.Now().Add(h.config.RefreshTokenLifespan),
+		UserID:           pending.ResolvedUserID,
+		UpstreamSubject:  result.Subject,
+	}
+	write := &connectWrite{}
+	err = h.storeWithCarryForward(
+		ctx, pending.SessionID, tokens, pending.ResolvedUserID, result.Subject, providerID, result.Synthetic, write,
+	)
+	return write.carried, err
 }
 
 // endConnect ends a connect: a 303 to the embedder's return URL carrying only

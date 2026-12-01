@@ -167,6 +167,8 @@ type testServerOptions struct {
 	authorizationEndpointBaseURL string
 	// userKeyedUpstreamStorage sets Config.UserKeyedUpstreamStorage.
 	userKeyedUpstreamStorage bool
+	// connectEntryPoint sets Config.ConnectEntryPoint.
+	connectEntryPoint bool
 }
 
 // testServerOption is a functional option for test server setup.
@@ -305,6 +307,14 @@ func withRefreshGrantHandlers(hs ...fosite.TokenEndpointHandler) testServerOptio
 func withUserKeyedUpstreamStorage() testServerOption {
 	return func(opts *testServerOptions) {
 		opts.userKeyedUpstreamStorage = true
+	}
+}
+
+// withConnectEntryPoint sets Config.ConnectEntryPoint, which also needs
+// withUserKeyedUpstreamStorage.
+func withConnectEntryPoint() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.connectEntryPoint = true
 	}
 }
 
@@ -4688,6 +4698,7 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 		UpstreamFilter:   options.upstreamFilter,
 
 		UserKeyedUpstreamStorage: options.userKeyedUpstreamStorage,
+		ConnectEntryPoint:        options.connectEntryPoint,
 	}
 
 	// 8. Create server using newServer with a factory that returns the correct provider per name

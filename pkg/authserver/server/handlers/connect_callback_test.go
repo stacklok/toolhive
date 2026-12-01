@@ -212,34 +212,6 @@ func TestConnectCallback_IdentityLeg(t *testing.T) {
 	})
 }
 
-func TestConnectCallback_ProviderLegStubTakesPriorityOverSingleLeg(t *testing.T) {
-	t.Parallel()
-	h, state, _ := newConnectTestHandler(t, true)
-	idp2 := h.upstreams[1].Provider.(*mockIDPProvider)
-	pending := &storage.PendingAuthorization{
-		InternalState:        "leg-state",
-		UpstreamPKCEVerifier: "verifier-123456789012345678901234567890",
-		UpstreamNonce:        "nonce",
-		UpstreamProviderName: "provider-2",
-		SessionID:            "connect-session",
-		SingleLeg:            true,
-		ResolvedUserID:       "linked-user",
-		Connect:              &storage.ConnectTarget{Provider: "provider-2"},
-		CreatedAt:            time.Now(),
-	}
-	cookie := bindPending(t, state, "leg-state", pending)
-	pending.ConsentStage = ""
-
-	rec := httptest.NewRecorder()
-	h.CallbackHandler(rec, newCallbackRequest("code=provider-code&state=leg-state", cookie))
-
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Body.String(), notConnectedMessage)
-	assert.Empty(t, state.pendingAuths)
-	assert.Empty(t, state.upstreamTokens)
-	assert.Empty(t, idp2.capturedCode, "the provider never exchanges a code")
-}
-
 // newHandlerWithoutEntryPoint returns a handler with user-keyed storage but
 // without WithConnectEntryPoint, over the same storage as the connect tests.
 func newHandlerWithoutEntryPoint(t *testing.T) (*Handler, *testStorageState, *mockIDPProvider) {

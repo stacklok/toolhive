@@ -358,6 +358,17 @@ func (r *Runner) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to add origin middleware: %w", err)
 	}
 
+	// Opt-in CORS for the MCP proxy endpoint, derived from the same
+	// --allowed-origins allowlist as Origin validation. Prepended after the
+	// origin middleware so it wraps it (runs first at request time) and can
+	// answer a genuine browser preflight before Origin validation would reject
+	// the OPTIONS request. Body-limit is still prepended below and stays
+	// outermost.
+	r.Config.MiddlewareConfigs, err = prependCorsMiddleware(r.Config.MiddlewareConfigs, r.Config)
+	if err != nil {
+		return fmt.Errorf("failed to add cors middleware: %w", err)
+	}
+
 	// Body-size limit is always the outermost middleware, regardless of how the
 	// chain was assembled (PopulateMiddlewareConfigs above, or WithMiddlewareFromFlags
 	// which pre-populates the slice and takes the else branch). Existing body-limit

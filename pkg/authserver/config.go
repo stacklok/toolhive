@@ -1607,16 +1607,25 @@ type OAuth2UpstreamRunConfig struct {
 // endpoint is resolved; RegistrationEndpoint is used directly when the upstream
 // does not publish discovery metadata.
 //
-// Trust assumption: DiscoveryURL and RegistrationEndpoint are operator-supplied
-// URLs validated only for HTTPS-or-loopback. The DCR resolver will issue
-// outbound HTTP requests — possibly carrying the RFC 7591 initial access token
-// as a bearer header — to whatever address those URLs resolve to. There is
-// currently no allowlist or RFC1918 / link-local / cloud-metadata-service
-// guard, because the operator role is fully trusted today. If the trust
-// boundary ever changes (e.g. a multi-tenant operator deployment, or a less-
-// privileged role gains write access to this struct via a CRD or YAML
-// surface), this field becomes a confused-deputy SSRF vector. Hardening is
-// tracked in https://github.com/stacklok/toolhive/issues/5135.
+// SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
+// validated only for HTTPS-or-loopback, but the resolver dials both of its
+// outbound calls (the discovery fetch and the registration POST, which may
+// carry the RFC 7591 initial access token as a bearer header) through a
+// private-IP-guarded client. Connections to private (RFC 1918), loopback and
+// link-local addresses, which include cloud metadata services such as
+// 169.254.169.254, are refused at connect time, so a hostname that rebinds to
+// one after validation is also refused. A localhost host stays reachable for
+// local development. The upstream's AllowPrivateIPs setting (allow_private_ips
+// on the OAuth2 or OIDC upstream config) opts in to private ranges for an
+// in-cluster IdP. The registration client also refuses redirects, and the
+// discovery fetch follows same-host redirects only.
+//
+// There is still no allowlist of permitted DCR hosts: the operator role is
+// trusted to choose which public host receives the request and the initial
+// access token. If the trust boundary ever changes (e.g. a multi-tenant
+// operator deployment, or a less-privileged role gains write access to this
+// struct via a CRD or YAML surface), a host allowlist or egress policy would
+// be needed on top of the address guard.
 type DCRUpstreamConfig struct {
 	// ClientName is the optional RFC 7591 "client_name" registration metadata
 	// sent when ToolHive registers with the upstream. When empty, ToolHive

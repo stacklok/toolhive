@@ -383,6 +383,10 @@ type AuthorizationServerMetadata struct {
 	// GrantTypesSupported lists the grant types supported (OPTIONAL).
 	GrantTypesSupported []string `json:"grant_types_supported,omitempty"`
 
+	// AuthorizationGrantProfilesSupported lists the JWT authorization grant
+	// profiles the token endpoint redeems (OPTIONAL).
+	AuthorizationGrantProfilesSupported []string `json:"authorization_grant_profiles_supported,omitempty"`
+
 	// CodeChallengeMethodsSupported lists the PKCE code challenge methods supported (OPTIONAL).
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
 

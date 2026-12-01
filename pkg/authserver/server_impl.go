@@ -341,6 +341,7 @@ func authorizationServerParams(
 		SupportsSPIFFEClientCredentialsGrant:      cfg.SPIFFETrust.permitsGrant(oauthproto.GrantTypeClientCredentials),
 		DisableTokenExchange:                      cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     JWTBearerGrantEnabled(cfg.TrustedIssuers),
+		AuthorizationGrantProfiles:                authorizationGrantProfiles(cfg.TrustedIssuers),
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
 		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,
@@ -830,6 +831,17 @@ func JWTBearerGrantEnabled(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 func idJAGRedeemable(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 	return len(tokenexchange.IssuersAcceptingAssertionType(
 		trustedIssuers, tokenexchange.JWTBearerAssertionTypeIDJAG)) > 0
+}
+
+// authorizationGrantProfiles returns the grant profile URNs advertised in
+// metadata: WAG when any trusted issuer accepts wag assertions, nil otherwise.
+// ID-JAG is redeemable but not advertised in this version.
+func authorizationGrantProfiles(trustedIssuers []tokenexchange.TrustedIssuer) []string {
+	if len(tokenexchange.IssuersAcceptingAssertionType(
+		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) == 0 {
+		return nil
+	}
+	return []string{oauthproto.GrantProfileWAG}
 }
 
 // exchangeRefreshTokenCaps converts a delegate client's exchange_refresh_tokens

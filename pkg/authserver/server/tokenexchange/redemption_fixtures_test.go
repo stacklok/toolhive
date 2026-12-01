@@ -46,6 +46,13 @@ func testIssuanceDeps(validator JWTBearerAssertionValidator, trustedIssuers []Tr
 	}
 }
 
+// setASIssuer sets the server issuer the way the factory does: the compose-time
+// value and the provider the profile reads per request.
+func (d *issuanceDeps) setASIssuer(issuer string) {
+	d.config.AccessTokenIssuer = issuer
+	d.asIssuer = issuer
+}
+
 func newTestJWTBearerHandler(t *testing.T, deps issuanceDeps) *JWTBearerHandler {
 	t.Helper()
 	handler, err := newJWTBearerIssuanceHandler(deps)

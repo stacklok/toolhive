@@ -73,7 +73,6 @@ func newJWTBearerIssuanceHandler(deps issuanceDeps) (*JWTBearerHandler, error) {
 	if err := deps.validate(); err != nil {
 		return nil, err
 	}
-	asIssuer := deps.config.GetAccessTokenIssuer(context.Background())
 	return &JWTBearerHandler{
 		validator:     deps.validator,
 		tokenEndpoint: deps.tokenEndpoint,
@@ -86,7 +85,7 @@ func newJWTBearerIssuanceHandler(deps issuanceDeps) (*JWTBearerHandler, error) {
 		// form is then rejected as not enabled.
 		policies:    deps.policiesFor(JWTBearerAssertionTypeJWTBearer),
 		wagPolicies: deps.policiesFor(JWTBearerAssertionTypeWAG),
-		wagProfile:  deps.grantProfile("WAG assertion", asIssuer),
+		wagProfile:  deps.grantProfile("WAG assertion"),
 		redeemer:    newRedeemer(deps),
 	}, nil
 }
@@ -602,6 +601,7 @@ func jwtBearerGrantFactory(
 			tokenEndpoint:    config.TokenURL,
 			consumer:         consumer,
 			config:           config.Config,
+			asIssuer:         config.GetAccessTokenIssuer(),
 			strategy:         atStrategy,
 			tokenStorage:     atStorage,
 			trustedIssuers:   resolvedIssuers,

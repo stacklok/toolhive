@@ -76,7 +76,7 @@ func newWAGFixture(t *testing.T, claims *ValidatedClaims, issuers []TrustedIssue
 	validator := &testJWTBearerAssertionValidator{claims: claims}
 	consumer := &recordingAssertionConsumer{}
 	deps := testIssuanceDeps(validator, issuers)
-	deps.config.AccessTokenIssuer = idJAGTestASIssuer
+	deps.setASIssuer(idJAGTestASIssuer)
 	deps.allowedAudiences = []string{idJAGTestResource}
 	deps.consumer = consumer
 	return wagFixture{handler: newTestJWTBearerHandler(t, deps), validator: validator, consumer: consumer}

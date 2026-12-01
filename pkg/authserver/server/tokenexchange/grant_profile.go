@@ -34,15 +34,14 @@ type grantProfile struct {
 
 // grantProfile builds a grant profile from the compose-time dependencies.
 // noun names the assertion in refusal hints, for example "ID-JAG assertion".
-// asIssuer is this server's issuer identifier as the caller read it once at
-// compose time, so the caller and the profile's issuerIsResource decision use
-// the same value.
-func (d issuanceDeps) grantProfile(noun, asIssuer string) grantProfile {
+// The issuerIsResource decision uses d.asIssuer, so every handler composed
+// from the same deps decides it from the same value.
+func (d issuanceDeps) grantProfile(noun string) grantProfile {
 	return grantProfile{
 		noun:             noun,
 		tokenEndpoint:    d.tokenEndpoint,
 		issuer:           d.config,
-		issuerIsResource: asIssuer != "" && slices.Contains(d.allowedAudiences, asIssuer),
+		issuerIsResource: d.asIssuer != "" && slices.Contains(d.allowedAudiences, d.asIssuer),
 	}
 }
 

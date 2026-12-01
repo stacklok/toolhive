@@ -25,6 +25,12 @@ type issuanceDeps struct {
 	tokenStorage     oauth2.AccessTokenStorage
 	trustedIssuers   []TrustedIssuer // resolved, NOT filtered by assertion type
 	allowedAudiences []string        // read by grantProfile and the ID-JAG handler
+
+	// asIssuer is this server's issuer identifier. The factory reads it once
+	// from the server config, which needs no context, so compose-time decisions
+	// do not read the fosite provider with a made-up context. The provider in
+	// config stays the source for request-time reads.
+	asIssuer string
 }
 
 // validate checks every dependency, in this order: validator, token

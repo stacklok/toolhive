@@ -21,7 +21,8 @@ const (
 )
 
 // MemoryLimitEnforced reports whether the OS enforces a Sandbox's memory limit
-// on this platform. It is true on Linux only; elsewhere a sandboxed script
+// on this platform. It is true on Linux only, and false in race-detector
+// builds there; elsewhere a sandboxed script
 // still runs in its own process, so a crash does not take the server down,
 // but its memory is not limited.
 const MemoryLimitEnforced = sandbox.MemoryLimitEnforced

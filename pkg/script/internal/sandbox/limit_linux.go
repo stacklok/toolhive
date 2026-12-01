@@ -1,6 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2025 Stacklok, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+// Race-detector builds use limit_other.go instead: the race runtime's shadow
+// memory counts against RLIMIT_DATA, so a child under the limit dies inside
+// the race runtime (exit status 66) instead of failing a Go allocation, and
+// scripts well within the limit can hit it. Release builds never use -race.
+
+//go:build !race
+
 package sandbox
 
 import (

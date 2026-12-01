@@ -3344,6 +3344,10 @@ type BuildSkillBadRequestApplicationJSON string
 
 func (*BuildSkillBadRequestApplicationJSON) buildSkillRes() {}
 
+type BuildSkillConflictApplicationJSON string
+
+func (*BuildSkillConflictApplicationJSON) buildSkillRes() {}
+
 type BuildSkillInternalServerErrorApplicationJSON string
 
 func (*BuildSkillInternalServerErrorApplicationJSON) buildSkillRes() {}
@@ -3351,10 +3355,17 @@ func (*BuildSkillInternalServerErrorApplicationJSON) buildSkillRes() {}
 // Request to build a skill from a local directory.
 // Ref: #/components/schemas/BuildSkillRequest
 type BuildSkillRequest struct {
+	// Force overwrites an existing local tag even if it points to a different skill or non-local artifact.
+	Force OptBool `json:"force"`
 	// Path to the skill definition directory.
 	Path string `json:"path"`
-	// OCI tag for the built artifact.
+	// Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>).
 	Tag OptString `json:"tag"`
+}
+
+// GetForce returns the value of Force.
+func (s *BuildSkillRequest) GetForce() OptBool {
+	return s.Force
 }
 
 // GetPath returns the value of Path.
@@ -3365,6 +3376,11 @@ func (s *BuildSkillRequest) GetPath() string {
 // GetTag returns the value of Tag.
 func (s *BuildSkillRequest) GetTag() OptString {
 	return s.Tag
+}
+
+// SetForce sets the value of Force.
+func (s *BuildSkillRequest) SetForce(val OptBool) {
+	s.Force = val
 }
 
 // SetPath sets the value of Path.
@@ -4855,6 +4871,10 @@ func (*DeleteRegistryNotFoundApplicationJSON) deleteRegistryRes() {}
 type DeleteSkillBadRequestApplicationJSON string
 
 func (*DeleteSkillBadRequestApplicationJSON) deleteSkillRes() {}
+
+type DeleteSkillBuildBadRequestApplicationJSON string
+
+func (*DeleteSkillBuildBadRequestApplicationJSON) deleteSkillBuildRes() {}
 
 type DeleteSkillBuildInternalServerErrorApplicationJSON string
 

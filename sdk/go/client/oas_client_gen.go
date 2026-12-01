@@ -130,6 +130,7 @@ type Invoker interface {
 	// DeleteSkillBuild invokes DeleteSkillBuild operation.
 	//
 	// Remove a locally-built OCI skill artifact and its blobs from the local store.
+	// The path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.
 	//
 	// DELETE /api/v1beta/skills/builds/{tag}
 	DeleteSkillBuild(ctx context.Context, params DeleteSkillBuildParams) (DeleteSkillBuildRes, error)
@@ -1946,6 +1947,7 @@ func (c *Client) sendDeleteSkill(ctx context.Context, params DeleteSkillParams) 
 // DeleteSkillBuild invokes DeleteSkillBuild operation.
 //
 // Remove a locally-built OCI skill artifact and its blobs from the local store.
+// The path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.
 //
 // DELETE /api/v1beta/skills/builds/{tag}
 func (c *Client) DeleteSkillBuild(ctx context.Context, params DeleteSkillBuildParams) (DeleteSkillBuildRes, error) {

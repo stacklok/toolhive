@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
 	ocimocks "github.com/stacklok/toolhive-core/oci/skills/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	gitmocks "github.com/stacklok/toolhive/pkg/skills/gitresolver/mocks"
@@ -1110,7 +1111,7 @@ func TestInstallUserScope_LocalBuildEmbeds(t *testing.T) {
 	store, err := ociskills.NewStore(t.TempDir())
 	require.NoError(t, err)
 	digest := buildSkillArtifact(t, store, "team-overrides", embeddingSkill(depRef))
-	require.NoError(t, store.Tag(t.Context(), digest, "team-overrides"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), store, digest, "team-overrides:latest"))
 	svc, projectRoot := newLockTestService(t, gr, WithOCIStore(store))
 
 	_, err = svc.Install(t.Context(), skills.InstallOptions{

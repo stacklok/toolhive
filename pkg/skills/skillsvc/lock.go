@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
+	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 )
 
@@ -59,7 +61,7 @@ func (s *service) recordLockState(
 	}
 	resolvedReference := opts.LockResolvedReference
 	if resolvedReference == "" {
-		resolvedReference = sk.Reference
+		resolvedReference = lockableResolvedReference(sk.Reference)
 	}
 	if err := recordLockEntry(sk.ProjectRoot, lockEntryInput{
 		Name:              sk.Metadata.Name,
@@ -415,4 +417,22 @@ func appendUnique(list []string, value string) []string {
 		return list
 	}
 	return append(list, value)
+}
+
+// lockableResolvedReference returns ref when it is a valid git:// or
+// registry-qualified OCI reference suitable for a lock entry's
+// resolvedReference, and empty otherwise. Local-only build tags (bare tags,
+// name:tag, org/name:tag) cannot be pulled on another machine and stay empty
+// so sync restores them as local-store pins by digest.
+func lockableResolvedReference(ref string) string {
+	if gitresolver.IsGitReference(ref) {
+		if _, err := gitresolver.ParseGitReference(ref); err == nil {
+			return ref
+		}
+		return ""
+	}
+	if oci.IsRegistryReference(ref) {
+		return ref
+	}
+	return ""
 }

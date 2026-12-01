@@ -9,13 +9,13 @@ import (
 	"net/http"
 	"testing"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/oci"
 	regmocks "github.com/stacklok/toolhive/pkg/registry/mocks"
 	storemocks "github.com/stacklok/toolhive/pkg/storage/mocks"
 )
@@ -23,6 +23,7 @@ import (
 // dispatchProbe records which leaf dispatchSource routed to.
 type dispatchProbe struct {
 	gitURL    string
+	localRef  string
 	ociRef    string
 	registry  *registryResolveResult
 	plainName string
@@ -30,16 +31,23 @@ type dispatchProbe struct {
 
 // probeOps returns ops whose leaves record the routing into probe and
 // return the given leaf results.
-func probeOps(probe *dispatchProbe, ociErr error) sourceOps[string] {
+func probeOps(probe *dispatchProbe, directErr error) sourceOps[string] {
 	return sourceOps[string]{
 		git: func(_ context.Context, gitURL string) (string, error) {
 			probe.gitURL = gitURL
 			return "git", nil
 		},
-		oci: func(_ context.Context, ref nameref.Reference) (string, error) {
+		local: func(_ context.Context, ref oci.Reference) (string, error) {
+			probe.localRef = ref.String()
+			if directErr != nil {
+				return "", directErr
+			}
+			return "local", nil
+		},
+		oci: func(_ context.Context, ref oci.Reference) (string, error) {
 			probe.ociRef = ref.String()
-			if ociErr != nil {
-				return "", ociErr
+			if directErr != nil {
+				return "", directErr
 			}
 			return "oci", nil
 		},
@@ -77,7 +85,7 @@ func TestDispatchSourceRouting(t *testing.T) {
 		assert.Equal(t, "git://github.com/org/skill@main", probe.gitURL)
 	})
 
-	t.Run("OCI reference routes to oci", func(t *testing.T) {
+	t.Run("registry-qualified OCI reference routes to oci", func(t *testing.T) {
 		t.Parallel()
 		svc := newDispatchTestService(t, nil)
 		var probe dispatchProbe
@@ -85,6 +93,26 @@ func TestDispatchSourceRouting(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "oci", got)
 		assert.Equal(t, "ghcr.io/org/skill:v1", probe.ociRef)
+	})
+
+	t.Run("registry-less name:tag routes to local", func(t *testing.T) {
+		t.Parallel()
+		svc := newDispatchTestService(t, nil)
+		var probe dispatchProbe
+		got, err := dispatchSource(t.Context(), svc, "my-skill:v0.1.0", probeOps(&probe, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "local", got)
+		assert.Equal(t, "my-skill:v0.1.0", probe.localRef)
+	})
+
+	t.Run("registry-less org/name:tag routes to local", func(t *testing.T) {
+		t.Parallel()
+		svc := newDispatchTestService(t, nil)
+		var probe dispatchProbe
+		got, err := dispatchSource(t.Context(), svc, "myorg/my-skill:v0.1.0", probeOps(&probe, nil))
+		require.NoError(t, err)
+		assert.Equal(t, "local", got)
+		assert.Equal(t, "myorg/my-skill:v0.1.0", probe.localRef)
 	})
 
 	t.Run("plain name routes to plainName leaf when set", func(t *testing.T) {
@@ -125,16 +153,11 @@ func TestDispatchSourceRouting(t *testing.T) {
 	})
 }
 
-// TestDispatchSourceOCIFallback pins the ambiguity-fallback rules whose
-// hand-copied divergence caused the upgrade-path majors: a failed direct
-// OCI operation falls back to the registry catalogue only for ambiguous
-// names, and the error precedence is fixed (registry error wins over the
-// OCI error; a registry miss returns the original OCI error).
 func TestDispatchSourceOCIFallback(t *testing.T) {
 	t.Parallel()
-	ociFailure := errors.New("name unknown")
+	directFailure := errors.New("not found")
 
-	t.Run("ambiguous name falls back to registry on OCI failure", func(t *testing.T) {
+	t.Run("ambiguous reverse-dns namespace/name falls back to registry on OCI failure", func(t *testing.T) {
 		t.Parallel()
 		lookup := regmocks.NewMockProvider(gomock.NewController(t))
 		lookup.EXPECT().SearchSkills("my-skill").Return([]regtypes.Skill{
@@ -144,19 +167,43 @@ func TestDispatchSourceOCIFallback(t *testing.T) {
 		}, nil)
 		svc := newDispatchTestService(t, lookup)
 		var probe dispatchProbe
-		got, err := dispatchSource(t.Context(), svc, "io.github.test/my-skill", probeOps(&probe, ociFailure))
+		got, err := dispatchSource(t.Context(), svc, "io.github.test/my-skill", probeOps(&probe, directFailure))
 		require.NoError(t, err)
 		assert.Equal(t, "registry", got)
 		require.NotNil(t, probe.registry)
 		assert.NotNil(t, probe.registry.OCIRef)
 	})
 
-	t.Run("unambiguous reference never falls back", func(t *testing.T) {
+	t.Run("ambiguous org/name falls back to registry on local miss", func(t *testing.T) {
 		t.Parallel()
-		svc := newDispatchTestService(t, nil) // no lookup: a fallback attempt would nil-panic expectations
+		lookup := regmocks.NewMockProvider(gomock.NewController(t))
+		lookup.EXPECT().SearchSkills("my-skill").Return([]regtypes.Skill{
+			{Namespace: "myorg", Name: "my-skill", Packages: []regtypes.SkillPackage{
+				{RegistryType: "oci", Identifier: "ghcr.io/myorg/my-skill:v2"},
+			}},
+		}, nil)
+		svc := newDispatchTestService(t, lookup)
 		var probe dispatchProbe
-		_, err := dispatchSource(t.Context(), svc, "ghcr.io/org/skill:v1", probeOps(&probe, ociFailure))
-		require.ErrorIs(t, err, ociFailure)
+		got, err := dispatchSource(t.Context(), svc, "myorg/my-skill", probeOps(&probe, directFailure))
+		require.NoError(t, err)
+		assert.Equal(t, "registry", got)
+		assert.Equal(t, "myorg/my-skill:latest", probe.localRef)
+	})
+
+	t.Run("explicit local name:tag never falls back to registry", func(t *testing.T) {
+		t.Parallel()
+		svc := newDispatchTestService(t, nil)
+		var probe dispatchProbe
+		_, err := dispatchSource(t.Context(), svc, "my-skill:v0.1.0", probeOps(&probe, directFailure))
+		require.ErrorIs(t, err, directFailure)
+	})
+
+	t.Run("unambiguous registry reference never falls back", func(t *testing.T) {
+		t.Parallel()
+		svc := newDispatchTestService(t, nil)
+		var probe dispatchProbe
+		_, err := dispatchSource(t.Context(), svc, "ghcr.io/org/skill:v1", probeOps(&probe, directFailure))
+		require.ErrorIs(t, err, directFailure)
 	})
 
 	t.Run("registry miss returns the original OCI error", func(t *testing.T) {
@@ -165,7 +212,7 @@ func TestDispatchSourceOCIFallback(t *testing.T) {
 		lookup.EXPECT().SearchSkills("my-skill").Return(nil, nil)
 		svc := newDispatchTestService(t, lookup)
 		var probe dispatchProbe
-		_, err := dispatchSource(t.Context(), svc, "io.github.test/my-skill", probeOps(&probe, ociFailure))
-		require.ErrorIs(t, err, ociFailure)
+		_, err := dispatchSource(t.Context(), svc, "io.github.test/my-skill", probeOps(&probe, directFailure))
+		require.ErrorIs(t, err, directFailure)
 	})
 }

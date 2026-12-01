@@ -64,7 +64,7 @@ func TestPlanUpgrade_OCITagLessSourceUpgrades(t *testing.T) {
 	t.Parallel()
 	ctrl := gomock.NewController(t)
 	reg := ocimocks.NewMockRegistryClient(ctrl)
-	reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill").
+	reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill:latest").
 		Return(godigest.Digest(ociTestDigest(2)), nil)
 	svc := newOCIUpgradeService(t, reg, nil)
 
@@ -122,7 +122,7 @@ func TestPlanUpgrade_OCIRefChangeGuard(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		reg := ocimocks.NewMockRegistryClient(ctrl)
-		reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill").
+		reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill:latest").
 			Return(godigest.Digest(ociTestDigest(2)), nil)
 		svc := newOCIUpgradeService(t, reg, nil)
 
@@ -136,7 +136,7 @@ func TestPlanUpgrade_OCIRefChangeGuard(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
 		reg := ocimocks.NewMockRegistryClient(ctrl)
-		reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill").
+		reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/org/skill:latest").
 			Return(godigest.Digest(ociTestDigest(2)), nil)
 		svc := newOCIUpgradeService(t, reg, nil)
 
@@ -158,7 +158,7 @@ func TestPlanUpgrade_RegistryFallbackSourceUpgrades(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	reg := ocimocks.NewMockRegistryClient(ctrl)
 	// The direct pull of the ambiguous source fails, as it did at install.
-	reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "io.github.test/my-skill").
+	reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "io.github.test/my-skill:latest").
 		Return(godigest.Digest(""), fmt.Errorf("name unknown"))
 	// The registry catalogue resolves it to a concrete OCI reference.
 	reg.EXPECT().Pull(gomock.Any(), gomock.Any(), "ghcr.io/test/my-skill:v2").

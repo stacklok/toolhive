@@ -146,5 +146,6 @@ func deriveCoreConfig(
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
 		HealthMonitorConfig:  cfg.HealthMonitorConfig,
 		Elicitation:          elicitation,
+		ConnectAnswerer:      cfg.ConnectAnswerer,
 	}
 }

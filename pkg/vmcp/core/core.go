@@ -431,4 +431,10 @@ type Config struct {
 	// workflow performs elicitation; New rejects a nil Elicitation when any
 	// configured workflow contains an elicitation step.
 	Elicitation vmcp.ElicitationRequester
+
+	// ConnectAnswerer converts the "requires upstream authorization" error of a
+	// tools/call into a URL elicitation answer. It is an embedder option with no
+	// YAML or CRD field. Nil keeps the plain error result. Composite tools,
+	// resources/read and prompts/get are never converted.
+	ConnectAnswerer vmcp.ConnectAnswerer
 }

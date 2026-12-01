@@ -104,7 +104,10 @@ type BackendCapabilitiesLookup interface {
 	//     aggregation and answered in the whole registry's;
 	//   - any other error when the view cannot be built now, including one
 	//     wrapping aggregator.ErrNoBackendCapabilities when no backend in the
-	//     registry answers discovery: every backendID gets that error alike.
+	//     registry answers discovery: every backendID gets that error alike. A
+	//     pending backend (its user has not connected the upstream provider)
+	//     counts as answering but offers nothing, so with every backend pending
+	//     each backendID gets the vmcp.ErrNotFound answer instead.
 	//
 	// The backend is looked up first in one aggregation of the backends the
 	// lists include, so conflict resolution matches the lists, and a backend

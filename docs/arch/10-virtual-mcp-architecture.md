@@ -126,6 +126,56 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+### Backends the user has not connected
+
+On a delegated request, the query stage reads the user's credential for the
+backend's provider. If that read says the user must authorize the provider, the
+backend is **pending**:
+
+- It stays in the view with no tools, resources, or prompts, and it is recorded
+  in `AggregatedCapabilities.Pending`.
+- It counts as having answered, so the session survives even when it is the only
+  backend. `initialize` on 2025-11-25 and `server/discover` on 2026-07-28
+  succeed, and the tool list is empty.
+- It is not reported as a failed or unavailable list, because a retry would
+  not change the answer until the user connects the provider.
+- The view is cached for 30 seconds like any other. On 2026-07-28, the next
+  request after that window shows the newly connected backend. On 2025-11-25, a
+  session whose tool store is empty (for example, every backend was pending)
+  picks up the tools on its next `tools/list` or `tools/call` after the window,
+  with no `list_changed` notification. A session that already has tools keeps
+  them until a new session starts. Resources, resource templates, and prompts
+  are not refreshed in either case.
+- When every backend in the group is pending, a call-bound per-server list call
+  (see [Call-bound access tokens](#call-bound-access-tokens)) gets 403
+  `server_not_found`, because a pending backend offers the caller nothing. It
+  used to get the 503 that an aggregation with no answering backend produces.
+- With the optimizer, which runs on 2025-11-25 sessions, any session whose core
+  tool set is empty (for example, when every backend is pending or
+  authorization admits no tools) lists no tools, instead of `find_tool` and
+  `call_tool` over an empty index, and builds its tools again on the next
+  request.
+- A 2026-07-28 backend that has no tools capability, and whose optional lists
+  (resources, prompts) fail the delegated credential read, is reported with
+  unavailable lists, not as pending.
+
+A revoked or expired grant with no usable refresh token also counts as needing
+authorization. Other credential failures, such as an unavailable credential, a
+mismatched owner, or a refresh that failed for a temporary reason, still drop
+the backend from the view. Health monitoring does not hide a pending backend: a
+probe carries no user credential, and a 401 or 403 from a backend with outgoing
+auth configured counts as healthy.
+
+The query stage records the number of pending backends as the span attribute
+`pending.backends` and in the `pending` field of its "successfully queried
+backends" log line. The `successful.backends` attribute and the `successful`
+field count only the backends that are not pending.
+
+`AggregatedCapabilities.Pending` is for consumers that need to know which
+backends are waiting for the user to connect a provider. It is filled before
+admission, so a consumer must filter it by admission before exposing it to a
+caller.
+
 ### Conflict Resolution
 
 When backends expose tools with the same name, vMCP resolves the conflict using one of three strategies:
@@ -1668,7 +1718,9 @@ another path that goes through the authenticated MCP chain is refused; `/health`
   backend's optional list, which the lists report as empty), or code mode refuses the
   backend's `tools/list` because it advertises `execute_tool_script`. One the caller
   could see only through a list that failed is not known to be in view, so it gets
-  403. While no backend in a non-empty group answers discovery, a list call that
+  403. A pending backend answers discovery but offers nothing, so with every backend
+  pending a per-server list gets 403 `server_not_found`. While no backend in a
+  non-empty group answers discovery, a list call that
   reaches the check on a capability-cache miss gets 503, whatever its `server`, so the
   outage tells nothing about which backends exist; an empty group has no backend to
   find, so every `server` gets 403. The check and the items come from one aggregation

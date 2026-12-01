@@ -5,6 +5,7 @@ package aggregator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -19,6 +20,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
@@ -112,6 +114,13 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 	// Query capabilities using the backend client
 	capabilities, err := a.backendClient.ListCapabilities(ctx, target)
 	if err != nil {
+		var dar *authtypes.DelegatedAuthRequiredError
+		if errors.As(vmcp.DelegatedCredentialFailure(err), &dar) && dar != nil {
+			slog.Debug("backend pending upstream authorization",
+				"backend", backend.ID, "provider", dar.Provider)
+			span.SetAttributes(attribute.Bool("backend.pending", true))
+			return &BackendCapabilities{BackendID: backend.ID, Pending: dar}, nil
+		}
 		return nil, fmt.Errorf("%w: %s: %w", ErrBackendQueryFailed, backend.ID, err)
 	}
 
@@ -204,13 +213,17 @@ func (a *defaultAggregator) QueryAllCapabilities(
 		return nil, ErrNoBackendCapabilities
 	}
 
+	pending := len(pendingBackends(capabilities))
+	successful := len(capabilities) - pending
 	span.SetAttributes(
-		attribute.Int("successful.backends", len(capabilities)),
+		attribute.Int("successful.backends", successful),
+		attribute.Int("pending.backends", pending),
 	)
 
 	a.warnUnmatchedToolConfigs(backends)
 
-	slog.Info("successfully queried backends", "successful", len(capabilities), "total", len(backends))
+	slog.Info("successfully queried backends",
+		"successful", successful, "pending", pending, "total", len(backends))
 	return capabilities, nil
 }
 
@@ -322,7 +335,8 @@ func (a *defaultAggregator) ResolveConflicts(
 
 	// Build resolved capabilities
 	resolved := &ResolvedCapabilities{
-		Tools: resolvedTools,
+		Tools:   resolvedTools,
+		Pending: pendingBackends(capabilities),
 	}
 
 	// Resolve conflicts for resources, resource templates, and prompts.
@@ -455,6 +469,7 @@ func (a *defaultAggregator) MergeCapabilities(
 	// alongside the routing tables above, so advertising and routing always
 	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
+		Pending:           resolved.Pending,
 		Tools:             tools,
 		Resources:         resources,
 		ResourceTemplates: templates,
@@ -499,6 +514,22 @@ func unavailableLists(capabilities map[string]*BackendCapabilities) map[string][
 			out = make(map[string][]string)
 		}
 		out[id] = slices.Clone(caps.UnavailableLists)
+	}
+	return out
+}
+
+// pendingBackends maps each queried backend that is pending upstream
+// authorization to its error, or returns nil when none is.
+func pendingBackends(capabilities map[string]*BackendCapabilities) map[string]*authtypes.DelegatedAuthRequiredError {
+	var out map[string]*authtypes.DelegatedAuthRequiredError
+	for id, caps := range capabilities {
+		if caps.Pending == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*authtypes.DelegatedAuthRequiredError)
+		}
+		out[id] = caps.Pending
 	}
 	return out
 }

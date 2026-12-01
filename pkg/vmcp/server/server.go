@@ -1384,7 +1384,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 }
 
 // lazyInjectSessionTools injects tools into the SDK ephemeral session for sessions
-// that were reconstructed from Redis on a different pod (cross-pod session sharing).
+// that were reconstructed from Redis on a different pod (cross-pod session sharing),
+// and for sessions whose tool store is empty, such as one whose backends were all
+// pending when it started.
 //
 // When a client connects to pod B with an existing session ID (established on pod A),
 // the SDK creates an ephemeral session with no tools because OnRegisterSession only fires
@@ -1392,8 +1394,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 // from OnBeforeListTools and OnBeforeCallTool hooks to lazily inject the tools before
 // the SDK handler reads from the per-session tool store.
 //
-// For sessions initialized on this pod (normal case), tools are already in the store
-// (set by setSessionToolsDirect during OnRegisterSession); this method is a no-op.
+// For sessions initialized on this pod with tools (normal case), tools are already in
+// the store (set by setSessionToolsDirect during OnRegisterSession); this method is a
+// no-op.
 func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 	sess := server.ClientSessionFromContext(ctx)
 	if sess == nil {

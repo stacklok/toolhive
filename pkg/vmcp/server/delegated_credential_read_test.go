@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,7 @@ import (
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/health"
 	"github.com/stacklok/toolhive/pkg/vmcp/mocks"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
 	"github.com/stacklok/toolhive/pkg/vmcp/server"
@@ -85,7 +87,7 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 	if failure == "no canonical user" {
 		// For a valid PlatformUserID, the real reader supplies the canonical user.
 		// Inject the storage-side failure instead of changing the admitted identity.
-		fault := &canonicalUserFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: &missingCanonicalUser}
+		fault := &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: &missingCanonicalUser}
 		outgoingReader = upstreamtoken.NewInProcessService(fault, as.UpstreamTokenRefresher())
 	}
 	incoming := credentialIncoming(t, as, reader, credentialIssuer)
@@ -144,37 +146,185 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 	assert.NotContains(t, response.Body.String(), storage.ErrNoCanonicalUser.Error())
 }
 
-func TestDelegatedCredentialNotDiscoveredBeforeConnection(t *testing.T) {
+// unconnectedCase describes one user/backend arrangement for a backend whose
+// user has not connected its provider.
+type unconnectedCase struct {
+	name string
+	// connectedB adds a second backend whose provider the user has connected.
+	connectedB bool
+	// fault makes provider A's credential read fail with this error.
+	fault error
+	// claims builds the token claims; nil means a delegated token.
+	claims func() map[string]any
+	health bool
+	// openFails pins the failure of initialize (Legacy) or server/discover
+	// (Modern) when the session cannot open.
+	openFails bool
+	// wantTools is the tool list a successful session returns.
+	wantTools []string
+}
+
+func TestDelegatedUnconnectedBackend(t *testing.T) {
 	t.Parallel()
+	cases := []unconnectedCase{
+		{name: "only backend unconnected"},
+		{name: "unconnected next to a connected backend", connectedB: true, wantTools: []string{"tool-b"}},
+		{name: "unconnected with health monitoring", health: true},
+		{name: "unconnected next to a connected backend with health monitoring", connectedB: true, health: true,
+			wantTools: []string{"tool-b"}},
+		{name: "unavailable credential drops the only backend", fault: storage.ErrNoCanonicalUser, openFails: true},
+		{name: "transient read failure drops the backend", fault: errors.New("storage timeout"), openFails: true},
+		{name: "transient read failure next to a connected backend", connectedB: true,
+			fault: errors.New("storage timeout"), wantTools: []string{"tool-b"}},
+		{name: "token without the delegated marker", claims: func() map[string]any { return map[string]any{} },
+			openFails: true},
+	}
 	for _, version := range []string{mcpparser.MCPVersionLegacy, mcpparser.MCPVersionModern} {
 		t.Run(version, func(t *testing.T) {
 			t.Parallel()
-			as, _ := newCredentialAuthServer(t, credentialIssuer, runner.WithUserKeyedUpstreamStorage())
-			stor := as.IDPTokenStorage()
-			reader := upstreamtoken.NewInProcessService(stor, as.UpstreamTokenRefresher())
-			// Keep one backend discoverable so discovery returns a partial view, not a sweep error.
-			seedCredential(t, stor, credentialUser, "provider-b", "user-upstream-b")
-			backendA := newCredentialBackend(t, credentialProvider, "tool-a")
-			backendB := newCredentialBackend(t, "provider-b", "tool-b")
-			incoming := credentialIncoming(t, as, reader, credentialIssuer)
-			strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
-			handler := newCredentialVMCP(t, incoming, strategy, nil, backendA.backend, backendB.backend)
-			rpc := credentialRPC{handler: handler, token: signCredentialToken(t, as, credentialIssuer, delegatedClaims()), version: version}
-			rpc.warm(t, backendB.tool)
-			assertCredentialToolHidden(t, rpc, backendA.tool, backendB.tool)
-
-			// Connecting does not update the existing capability view immediately.
-			seedCredential(t, stor, credentialUser, credentialProvider, credentialToken)
-			assertCredentialToolHidden(t, rpc, backendA.tool, backendB.tool)
-			assert.Empty(t, backendA.headers())
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					testUnconnectedBackend(t, version, tc)
+				})
+			}
 		})
 	}
+}
+
+func testUnconnectedBackend(t *testing.T, version string, tc unconnectedCase) {
+	t.Helper()
+	as, _ := newCredentialAuthServer(t, credentialIssuer, runner.WithUserKeyedUpstreamStorage())
+	stor := as.IDPTokenStorage()
+	// Provider A is never connected; provider B is connected when the case asks.
+	backendA := newCredentialBackend(t, credentialProvider, "tool-a")
+	backends := []vmcp.Backend{backendA.backend}
+	var backendB *credentialBackend
+	if tc.connectedB {
+		seedCredential(t, stor, credentialUser, "provider-b", "user-upstream-b")
+		backendB = newCredentialBackend(t, "provider-b", "tool-b")
+		backends = append(backends, backendB.backend)
+	}
+	readerStore := storage.UpstreamTokenStorage(stor)
+	if tc.fault != nil {
+		readerStore = &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, cause: tc.fault}
+	}
+	reader := upstreamtoken.NewInProcessService(readerStore, as.UpstreamTokenRefresher())
+	incoming := credentialIncoming(t, as, reader, credentialIssuer)
+	strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
+	var mutate func(*server.Config)
+	if tc.health {
+		mutate = func(cfg *server.Config) {
+			cfg.HealthMonitorConfig = &health.MonitorConfig{
+				CheckInterval: 50 * time.Millisecond, UnhealthyThreshold: 1, Timeout: 2 * time.Second,
+			}
+		}
+	}
+	srv, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, nil, backends...)
+	claims := delegatedClaims
+	if tc.claims != nil {
+		claims = tc.claims
+	}
+	rpc := credentialRPC{handler: handler, token: signCredentialToken(t, as, credentialIssuer, claims()), version: version}
+	if tc.health {
+		// Backend A answers its credential-less probes with 401. Wait until the
+		// monitor has published a status for every backend, so a health result
+		// exists before the session opens.
+		for _, backend := range backends {
+			require.Eventually(t, func() bool {
+				status, err := srv.GetBackendHealthStatus(backend.ID)
+				return err == nil && status != vmcp.BackendUnknown
+			}, 5*time.Second, 20*time.Millisecond, "no health status for %s", backend.ID)
+		}
+	}
+
+	opened := rpc.open(t)
+	if tc.openFails {
+		if version == mcpparser.MCPVersionLegacy {
+			// initialize is accepted, then the session is gone before the next request.
+			assert.Equal(t, http.StatusNotFound, opened.Code, opened.Body.String())
+		} else {
+			assertCredentialRPCError(t, opened, -32603, "internal error")
+		}
+		assertNoCredentialReached(t, backendA)
+		return
+	}
+	require.Equal(t, http.StatusOK, opened.Code, opened.Body.String())
+	assertNoRPCError(t, opened)
+	if version == mcpparser.MCPVersionModern {
+		assert.Equal(t, len(tc.wantTools) > 0, advertisesTools(t, opened), opened.Body.String())
+	}
+
+	// On Legacy this is the second request on the session: it must not be a 404.
+	list := rpc.post(t, "tools/list", "", nil)
+	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
+	assert.ElementsMatch(t, tc.wantTools, listedToolNames(t, list))
+	assertNoCredentialReached(t, backendA)
+
+	assertCredentialRPCError(t, rpc.call(t, backendA.tool, nil), -32602, unknownToolMessage(version, backendA.tool))
+	if backendB != nil {
+		rpc.requireSuccess(t, backendB.tool, nil)
+		// A health probe carries no credential; every request that does carries B's token.
+		var credentialed [][]string
+		for _, values := range backendB.headers() {
+			if len(values) > 0 {
+				credentialed = append(credentialed, values)
+			}
+		}
+		assertCredentialHeaders(t, credentialed, "user-upstream-b")
+	}
+	assertNoCredentialReached(t, backendA)
 }
 
 func assertCredentialToolHidden(t *testing.T, rpc credentialRPC, hidden, present string) {
 	t.Helper()
 	list := rpc.post(t, "tools/list", "", nil)
 	require.Equal(t, http.StatusOK, list.Code, list.Body.String())
+	names := listedToolNames(t, list)
+	assert.NotContains(t, names, hidden)
+	assert.Contains(t, names, present)
+	assertCredentialRPCError(t, rpc.call(t, hidden, nil), -32602, unknownToolMessage(rpc.version, hidden))
+}
+
+func unknownToolMessage(version, tool string) string {
+	if version == mcpparser.MCPVersionLegacy {
+		return fmt.Sprintf("tool %q not found", tool)
+	}
+	return "unknown tool"
+}
+
+// assertNoCredentialReached checks that the backend saw no request that carries
+// a credential. A health probe may reach it, but never with the user's token.
+func assertNoCredentialReached(t *testing.T, b *credentialBackend) {
+	t.Helper()
+	for _, values := range b.headers() {
+		assert.Empty(t, values, "backend must not receive a credential")
+	}
+}
+
+func assertNoRPCError(t *testing.T, response *httptest.ResponseRecorder) {
+	t.Helper()
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &envelope), response.Body.String())
+	require.Empty(t, envelope.Error, response.Body.String())
+}
+
+func advertisesTools(t *testing.T, response *httptest.ResponseRecorder) bool {
+	t.Helper()
+	var envelope struct {
+		Result struct {
+			Capabilities map[string]json.RawMessage `json:"capabilities"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &envelope), response.Body.String())
+	_, ok := envelope.Result.Capabilities["tools"]
+	return ok
+}
+
+func listedToolNames(t *testing.T, response *httptest.ResponseRecorder) []string {
+	t.Helper()
 	var envelope struct {
 		Result *struct {
 			Tools []struct {
@@ -183,21 +333,14 @@ func assertCredentialToolHidden(t *testing.T, rpc credentialRPC, hidden, present
 		} `json:"result"`
 		Error json.RawMessage `json:"error"`
 	}
-	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &envelope), list.Body.String())
-	require.Empty(t, envelope.Error, list.Body.String())
-	require.NotNil(t, envelope.Result, list.Body.String())
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &envelope), response.Body.String())
+	require.Empty(t, envelope.Error, response.Body.String())
+	require.NotNil(t, envelope.Result, response.Body.String())
 	names := make([]string, 0, len(envelope.Result.Tools))
 	for _, tool := range envelope.Result.Tools {
 		names = append(names, tool.Name)
 	}
-	assert.NotContains(t, names, hidden)
-	assert.Contains(t, names, present)
-
-	message := "unknown tool"
-	if rpc.version == mcpparser.MCPVersionLegacy {
-		message = fmt.Sprintf("tool %q not found", hidden)
-	}
-	assertCredentialRPCError(t, rpc.call(t, hidden, nil), -32602, message)
+	return names
 }
 
 func TestDelegatedCredentialWithoutReader(t *testing.T) {
@@ -368,6 +511,10 @@ func newCredentialBackend(t *testing.T, provider, tool string) *credentialBacken
 		b.mu.Lock()
 		b.authz = append(b.authz, r.Header.Values("Authorization"))
 		b.mu.Unlock()
+		if r.Header.Get("Authorization") == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		stream.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() {
@@ -399,6 +546,22 @@ func newCredentialVMCP(t *testing.T, incoming func(http.Handler) http.Handler, s
 	view aggregator.Aggregator, backends ...vmcp.Backend,
 ) http.Handler {
 	t.Helper()
+	return newCredentialVMCPConfigured(t, nil, incoming, strategy, view, backends...)
+}
+
+// newCredentialVMCPConfigured is newCredentialVMCP with a hook to adjust the server config.
+func newCredentialVMCPConfigured(t *testing.T, mutate func(*server.Config), incoming func(http.Handler) http.Handler,
+	strategy vmcpauth.Strategy, view aggregator.Aggregator, backends ...vmcp.Backend,
+) http.Handler {
+	t.Helper()
+	_, handler := newCredentialServerConfigured(t, mutate, incoming, strategy, view, backends...)
+	return handler
+}
+
+func newCredentialServerConfigured(t *testing.T, mutate func(*server.Config), incoming func(http.Handler) http.Handler,
+	strategy vmcpauth.Strategy, view aggregator.Aggregator, backends ...vmcp.Backend,
+) (*server.Server, http.Handler) {
+	t.Helper()
 	registry := mocks.NewMockBackendRegistry(gomock.NewController(t))
 	registry.EXPECT().List(gomock.Any()).Return(backends).AnyTimes()
 	names := make([]string, 0, len(backends))
@@ -415,15 +578,19 @@ func newCredentialVMCP(t *testing.T, incoming func(http.Handler) http.Handler, s
 		require.NoError(t, err)
 		view = aggregator.NewDefaultAggregator(client, resolver, nil, nil)
 	}
-	srv, err := server.New(t.Context(), &server.Config{
+	cfg := &server.Config{
 		Name: "credential-test", Host: "127.0.0.1", SessionTTL: time.Minute,
 		SessionFactory: vmcpsession.NewSessionFactory(outgoing), Aggregator: view, AuthMiddleware: incoming,
-	}, router.NewSessionRouter(&vmcp.RoutingTable{}), client, registry, nil)
+	}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	srv, err := server.New(t.Context(), cfg, router.NewSessionRouter(&vmcp.RoutingTable{}), client, registry, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
 	handler, err := srv.Handler(t.Context())
 	require.NoError(t, err)
-	return handler
+	return srv, handler
 }
 
 // credentialRequestID gives every request a fresh ID; MCP forbids reusing one within a session.
@@ -454,6 +621,29 @@ func (c *credentialRPC) warm(t *testing.T, tools ...string) {
 	for _, tool := range tools {
 		require.Contains(t, response.Body.String(), fmt.Sprintf(`"name":%q`, tool), "discovery must advertise the tool")
 	}
+}
+
+// open starts a session the way the version does: initialize on Legacy,
+// server/discover on Modern. It returns that first response, or on Legacy the
+// refused acknowledgement when the session ended right after initialize.
+func (c *credentialRPC) open(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	if c.version == mcpparser.MCPVersionModern {
+		return c.post(t, "server/discover", "", nil)
+	}
+	response := c.post(t, "initialize", "", map[string]any{
+		"protocolVersion": c.version, "clientInfo": map[string]string{"name": "test", "version": "1"},
+		"capabilities": map[string]any{},
+	})
+	if response.Code != http.StatusOK {
+		return response
+	}
+	c.session = response.Header().Get("Mcp-Session-Id")
+	require.NotEmpty(t, c.session)
+	if ack := c.post(t, "notifications/initialized", "", nil); ack.Code != http.StatusAccepted {
+		return ack
+	}
+	return response
 }
 
 func (c credentialRPC) call(t *testing.T, tool string, args map[string]any) *httptest.ResponseRecorder {
@@ -541,21 +731,28 @@ func assertCredentialRPCError(t *testing.T, response *httptest.ResponseRecorder,
 	assert.Equal(t, message, envelope.Error.Message)
 }
 
-// canonicalUserFault decorates the user-keyed storage, so the reader built on
-// it still reports UserKeyed, and fails reads for one provider on demand.
-type canonicalUserFault struct {
+// credentialReadFault decorates the user-keyed storage, so the reader built on
+// it still reports UserKeyed, and fails reads for one provider: always when on
+// is nil, otherwise while on is set.
+type credentialReadFault struct {
 	storage.UpstreamTokenStorage
 	provider string
 	on       *atomic.Bool
+	// cause is the error returned; nil means storage.ErrNoCanonicalUser.
+	cause error
 }
 
-func (f *canonicalUserFault) Unwrap() storage.UpstreamTokenStorage { return f.UpstreamTokenStorage }
+func (f *credentialReadFault) Unwrap() storage.UpstreamTokenStorage { return f.UpstreamTokenStorage }
 
-func (f *canonicalUserFault) GetUpstreamTokens(
+func (f *credentialReadFault) GetUpstreamTokens(
 	ctx context.Context, sid, provider string,
 ) (*storage.UpstreamTokens, error) {
-	if provider == f.provider && f.on.Load() {
-		return nil, fmt.Errorf("private storage detail: %w", storage.ErrNoCanonicalUser)
+	if provider == f.provider && (f.on == nil || f.on.Load()) {
+		cause := f.cause
+		if cause == nil {
+			cause = storage.ErrNoCanonicalUser
+		}
+		return nil, fmt.Errorf("private storage detail: %w", cause)
 	}
 	return f.UpstreamTokenStorage.GetUpstreamTokens(ctx, sid, provider)
 }

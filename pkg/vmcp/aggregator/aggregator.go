@@ -13,6 +13,7 @@ import (
 	"fmt"
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
 // BackendDiscoverer discovers backend MCP server workloads.
@@ -38,12 +39,15 @@ type BackendDiscoverer interface {
 type Aggregator interface {
 	// QueryCapabilities queries a backend for its MCP capabilities.
 	// Returns the raw capabilities (tools, resources, prompts) from the backend.
+	// A backend that is pending (the caller has not connected the upstream
+	// provider it needs) returns capabilities with only Pending set and a nil
+	// error.
 	QueryCapabilities(ctx context.Context, backend vmcp.Backend) (*BackendCapabilities, error)
 
 	// QueryAllCapabilities queries all backends for their capabilities in parallel.
 	// Handles backend failures gracefully (logs and continues with remaining backends).
-	// When no backend's capabilities could be queried, it returns an error
-	// wrapping ErrNoBackendCapabilities.
+	// A pending backend counts as having answered. When no backend's capabilities
+	// could be queried, it returns an error wrapping ErrNoBackendCapabilities.
 	QueryAllCapabilities(ctx context.Context, backends []vmcp.Backend) (map[string]*BackendCapabilities, error)
 
 	// ResolveConflicts applies conflict resolution strategy to handle
@@ -62,8 +66,8 @@ type Aggregator interface {
 	// 1. Query all backends
 	// 2. Resolve conflicts
 	// 3. Merge into final view
-	// When no backend's capabilities could be queried, it returns an error
-	// wrapping ErrNoBackendCapabilities.
+	// A pending backend counts as having answered. When no backend's capabilities
+	// could be queried, it returns an error wrapping ErrNoBackendCapabilities.
 	AggregateCapabilities(ctx context.Context, backends []vmcp.Backend) (*AggregatedCapabilities, error)
 }
 
@@ -93,6 +97,11 @@ type BackendCapabilities struct {
 	// UnavailableLists names the list methods whose listing failed
 	// transiently; see vmcp.CapabilityList.UnavailableLists.
 	UnavailableLists []string
+
+	// Pending is non-nil when this backend answered with no capabilities
+	// because the caller has not yet connected the upstream provider it needs.
+	// It is nil otherwise.
+	Pending *authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedCapabilities contains capabilities after conflict resolution.
@@ -126,6 +135,15 @@ type ResolvedCapabilities struct {
 
 	// SupportsSampling is true if any backend supports sampling.
 	SupportsSampling bool
+
+	// Pending maps a backend ID to the authorization it needs, for each queried
+	// backend that answered with no capabilities because the caller has not
+	// connected the upstream provider. It is for consumers that need to know
+	// which backends are waiting for the user to connect a provider. It is
+	// filled before admission, so a consumer must filter it by admission before
+	// exposing it to a caller. It is nil when no backend is pending and is
+	// carried onto AggregatedCapabilities by MergeCapabilities.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
 // ResolvedTool represents a tool after conflict resolution.
@@ -211,6 +229,16 @@ type AggregatedCapabilities struct {
 	// with every list available, or that failed discovery, has no entry, and
 	// an Aggregator that does not report it leaves it nil.
 	UnavailableLists map[string][]string
+
+	// Pending maps a backend ID to the authorization it needs. A backend
+	// listed here answered with no capabilities because the caller has not
+	// connected the upstream provider, so it contributes nothing to this view.
+	// It is for consumers that need to know which backends are waiting for the
+	// user to connect a provider. It is filled before admission, so a consumer
+	// must filter it by admission before exposing it to a caller. A pending
+	// backend is never in UnavailableLists. It is nil when no backend is
+	// pending.
+	Pending map[string]*authtypes.DelegatedAuthRequiredError
 }
 
 // AggregationMetadata contains information about the aggregation process.
@@ -279,7 +307,9 @@ var (
 	ErrNoBackendsFound = fmt.Errorf("no backends found in group")
 
 	// ErrNoBackendCapabilities indicates that no backend's capabilities could
-	// be queried: every backend aggregated failed discovery.
+	// be queried: every backend aggregated failed discovery. A backend that is
+	// pending (needs the caller to connect an upstream provider) counts as
+	// having answered, so a set of only pending backends does not return it.
 	ErrNoBackendCapabilities = fmt.Errorf("no backends returned capabilities")
 
 	// ErrBackendQueryFailed indicates a backend query failed.

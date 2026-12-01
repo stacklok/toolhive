@@ -128,23 +128,34 @@ re-probes a backend whose cached revision turned out to be wrong.
 
 ### Limitations
 
-These errors appear only when the backend's capabilities were listed
-successfully and the credential read failed on a later call. If the credential
-read fails while vMCP lists a backend's capabilities, vMCP leaves that backend
-out of the tool list, so a call to one of its tools reports that the tool was
-not found. On a Modern backend, when the read fails on an optional list
-(resources, resource templates, or prompts) after the tool list succeeded,
-that list is empty and vMCP logs a warning that names the credential failure.
+A backend whose user has not connected the provider is not an error at
+discovery. If the credential read says the user must authorize the provider
+while vMCP lists the backend's capabilities, vMCP keeps the backend in the view
+with no tools, resources, or prompts, and the session continues. A call to one
+of its tools gets an unknown-tool error (JSON-RPC `-32602`: `unknown tool` on
+Modern, `tool "<name>" not found` on Legacy), not a result naming the provider.
+When that backend is the only one, `initialize` (Legacy) and `server/discover`
+(Modern) succeed, the tool list is empty, and Modern `server/discover` does not
+advertise `tools`. A call-bound per-server list call for it gets 403
+`server_not_found`, because a pending backend offers the caller nothing; it used
+to get 503 when no backend answered.
 
-A never-connected user who calls an omitted tool gets an unknown-tool error
-(JSON-RPC `-32602`: `unknown tool` on Modern, `tool "<name>" not found` on
-Legacy), not a result naming the provider. If no backend returns
-capabilities, discovery itself fails instead of producing a tool list.
+Any other credential failure while listing, such as an unavailable credential
+or a refresh that failed for a temporary reason, still leaves the backend out
+of the view. If no backend returns capabilities, discovery itself fails instead
+of producing a tool list. On a Modern backend, when the read fails on an
+optional list (resources, resource templates, or prompts) after the tool list
+succeeded, that list is empty and vMCP logs a warning that names the credential
+failure. A Modern backend with no tools capability whose optional lists fail the
+delegated credential read is reported with unavailable lists, not as pending.
 
-After the user connects the provider, Modern requests can still see the old
-view until the capability cache TTL expires (30 seconds by default). On Legacy,
-the reliable way to pick up newly visible tools is a fresh session started
-after the cache expires. A `list_changed` resync triggered by a notification
+The view is cached for 30 seconds like any other. On Modern, the next request
+after that window shows the newly connected backend. On Legacy, a session whose
+tool store is empty (for example, every backend was pending) picks up the tools
+on its next `tools/list` or `tools/call` after the window, with no
+`list_changed` notification. A Legacy session that already has tools keeps them
+until a new session starts. Resources, resource templates, and prompts are not
+refreshed in either case. A `list_changed` resync triggered by a notification
 from an eligible backend can also update a live session, but connecting a
 provider does not trigger one.
 

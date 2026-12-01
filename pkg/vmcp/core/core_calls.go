@@ -40,8 +40,9 @@ import (
 // from the sign-in tool or from a real tool's backend call is passed to it, and
 // a non-nil answer (a *vmcp.URLElicitationRequiredError) is returned in its
 // place. A nil answer or an answerer error keeps the original error.
-// ErrDelegatedCredentialUnavailable, composite tool steps, resources/read and
-// prompts/get are never converted.
+// ErrDelegatedCredentialUnavailable, an error that already carries a denial
+// (vmcp.ErrAuthorizationFailed) or a URL elicitation, composite tool steps,
+// resources/read and prompts/get are never converted.
 //
 // "Unadvertised" here means the AGGREGATION view that ListTools filters — NOT
 // the routing table, which intentionally holds more (see the advertised-view
@@ -178,12 +179,25 @@ func (c *coreVMCP) CallTool(
 // connectAnswer returns the URL elicitation answer for err when err carries a
 // *authtypes.DelegatedAuthRequiredError and an answerer is configured and
 // returns one. In every other case, including an answerer that returns nil or
-// fails, it returns err. The identity is never logged.
+// fails, it returns err. An err that already carries a denial
+// (vmcp.ErrAuthorizationFailed) or a URL elicitation is returned as it is
+// without calling the answerer, because the renderers rank both above the
+// delegated authorization-required error. The identity is never logged.
 func (c *coreVMCP) connectAnswer(
 	ctx context.Context, identity *auth.Identity, backendID, name string, err error,
 ) error {
 	var authReq *authtypes.DelegatedAuthRequiredError
 	if c.connectAnswerer == nil || !errors.As(err, &authReq) || authReq == nil {
+		return err
+	}
+	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+		slog.DebugContext(ctx, "connect answerer skipped; the error is a denial",
+			"provider", authReq.Provider, "backend", backendID, "reason", "denied")
+		return err
+	}
+	if _, ok := vmcp.URLElicitationFromError(err); ok {
+		slog.DebugContext(ctx, "connect answerer skipped; the error already carries an answer",
+			"provider", authReq.Provider, "backend", backendID, "reason", "already_answered")
 		return err
 	}
 	answer, answerErr := c.connectAnswerer(ctx, vmcp.ConnectRequest{

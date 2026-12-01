@@ -46,6 +46,7 @@ func TestCallTool_ConnectAnswerer(t *testing.T) {
 
 	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "alice"}}
 	authReq := authtypes.NewDelegatedAuthRequiredError("gh", nil)
+	existingAnswer := testConnectAnswer(t)
 
 	tests := []struct {
 		name string
@@ -86,6 +87,10 @@ func TestCallTool_ConnectAnswerer(t *testing.T) {
 			wantBack: "slack", wantCalls: 1},
 		{name: "real tool, no answerer", tool: "slack_post",
 			backendErr: fmt.Errorf("backend call: %w", authReq), noAnswerer: true},
+		{name: "real tool, denial outranks delegated error", tool: "slack_post",
+			backendErr: errors.Join(authReq, vmcp.ErrAuthorizationFailed), withAnswer: true},
+		{name: "real tool, url elicitation outranks delegated error", tool: "slack_post",
+			backendErr: errors.Join(authReq, existingAnswer), withAnswer: true},
 		{name: "real tool, credential unavailable", tool: "slack_post",
 			backendErr: fmt.Errorf("backend call: %w", authtypes.ErrDelegatedCredentialUnavailable), withAnswer: true},
 		{name: "real tool, other error", tool: "slack_post",

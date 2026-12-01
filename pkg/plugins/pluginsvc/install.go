@@ -274,7 +274,7 @@ func (s *service) installFromRegistryLookup(
 // parses its reference, and dispatches to installFromOCI. It guards against a
 // malformed catalog package whose Reference is not structurally an OCI
 // reference (parseOCIReference returns (nil, false, nil) for such input),
-// which would otherwise nil-deref in validateOCIRegistryHost.
+// which would otherwise nil-deref in skills.ValidateOCIRegistryHost.
 func (s *service) installFromRegistryHit(
 	ctx context.Context,
 	opts plugins.InstallOptions,

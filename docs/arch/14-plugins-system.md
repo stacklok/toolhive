@@ -42,6 +42,11 @@ The API exposes install, uninstall, list, info, validate, build, push, local
 build listing/removal, content inspection, sync, and upgrade. `/sync` and
 `/upgrade` return `501 Not Implemented` only when an injected service does not
 implement `PluginLockService`; the normal `pluginsvc.New` service does.
+Content inspection (`GET /content`) refuses browser requests from other sites
+(`Sec-Fetch-Site` other than `same-origin` or `none`) with `403 Forbidden`, as
+the skill content route does; see the skills
+[API section](12-skills-system.md#api). Registry hosts are checked with the
+shared `skills.ValidateOCIRegistryHost` before every OCI pull.
 
 ## Core Concepts
 

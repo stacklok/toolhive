@@ -379,12 +379,37 @@ git://github.com/org/repo@main#skills/my-skill  # Branch + subdirectory
 
 **Resolution process:**
 1. Parse the git reference (host, repo, ref, path)
-2. Resolve authentication (`GITHUB_TOKEN` for github.com, `GITLAB_TOKEN` for gitlab.com — both host-scoped to prevent credential exfiltration; `GIT_TOKEN` as an unscoped fallback sent to any host)
+2. Resolve authentication (`GITHUB_TOKEN` for github.com, `GITLAB_TOKEN` for gitlab.com — both host-scoped to prevent credential exfiltration; otherwise `GIT_TOKEN`, scoped by `GIT_TOKEN_HOSTS` — see [Git token scoping](#git-token-scoping))
 3. Clone the repository (2-minute timeout; shallow clone when a branch or tag is specified)
 4. Extract the skill directory files
 5. Validate and install as normal
 
-**Security:** The resolver validates hosts against SSRF (no localhost, no private IPs unless in dev mode), validates refs against shell injection, and rejects path traversal.
+**Security:** The resolver validates hosts against SSRF (no localhost, no private IPs, no numeric host names such as `127.1` or `2130706433`, unless in dev mode), validates refs against shell injection, and rejects path traversal.
+
+#### Git token scoping
+
+ToolHive picks the first token that applies to the clone's host: `GITHUB_TOKEN`
+for github.com, `GITLAB_TOKEN` for gitlab.com, then `GIT_TOKEN`. `GIT_TOKEN`
+is therefore also used for github.com or gitlab.com when `GITHUB_TOKEN` or
+`GITLAB_TOKEN` is unset.
+
+Set `GIT_TOKEN_HOSTS` to the comma-separated hostnames it belongs to (for
+example `GIT_TOKEN_HOSTS=git.example.com,gitea.internal`): the token is then
+sent only to those hosts, matched exactly and case-insensitively on the
+hostname, never as a suffix. A port in an entry is ignored. A value with no usable entry (such as `,`) sends
+the token to no host.
+
+When `GIT_TOKEN_HOSTS` is unset, `GIT_TOKEN` is still sent to every host a
+clone contacts, as it always has been, and ToolHive logs a WARN the first time
+it sends the token to each host, naming the host and asking for
+`GIT_TOKEN_HOSTS`. A future release will stop sending `GIT_TOKEN` when
+`GIT_TOKEN_HOSTS` is unset.
+
+If you rely on `GIT_TOKEN` for github.com or gitlab.com, include that host in
+`GIT_TOKEN_HOSTS` (for example `GIT_TOKEN_HOSTS=github.com,git.example.com`),
+or set `GITHUB_TOKEN` or `GITLAB_TOKEN` instead; otherwise clones from it run
+without authentication. `GITHUB_TOKEN` and `GITLAB_TOKEN` are unaffected by
+`GIT_TOKEN_HOSTS`.
 
 **Implementation:** `pkg/skills/gitresolver/`
 
@@ -620,6 +645,16 @@ Exit codes follow a CI-oriented contract distinct from the generic `1` used else
 
 `/sync` and `/upgrade` are served only when the configured `SkillService` also implements `skills.SkillLockService` (as `skillsvc.New`'s does) — otherwise they return `501 Not Implemented`.
 
+`GET /content` (and the plugin service's `GET /api/v1beta/plugins/content`)
+starts an outbound pull or clone of the caller's reference, so it refuses
+browser requests from other sites: a request whose `Sec-Fetch-Site` header is
+anything other than `same-origin` or `none` gets `403 Forbidden` and a WARN
+log. A cross-site `<img>` load or link carries no `Origin` header, so the API's
+Origin check alone cannot stop it. Clients that send no `Sec-Fetch-Site` — the
+CLI, ToolHive Studio's main process, curl, SDKs — are unaffected. Browsers too
+old to send fetch metadata (Safari before 16.4, Firefox before 90) are not
+covered by this check.
+
 **Implementation:** `pkg/api/v1/skills.go`
 
 **Skill browsing** (mounted at `/registry/{name}/v0.1/x/dev.toolhive/skills`):
@@ -689,8 +724,9 @@ The skills system applies defense-in-depth across multiple layers:
 
 ### Supply Chain
 - OCI artifact skill name must match the last path component of the OCI repository
-- Git authentication is host-scoped (GitHub token only sent to github.com)
-- SSRF prevention: rejects localhost and private IPs in git references
+- Git authentication is host-scoped (GitHub token only sent to github.com; `GIT_TOKEN` scoped by `GIT_TOKEN_HOSTS`)
+- SSRF prevention: rejects localhost, literal private IPs and numeric host names (`127.1`, `0x7f.1`, `2130706433`, which system resolvers read as IPv4 addresses) in git references and in OCI registry hosts (install, content preview and upgrade), shared with the plugin service through `skills.ValidateOCIRegistryHost`
+- Content preview refuses cross-site browser requests (`Sec-Fetch-Site`)
 - Push signing is keyless by default; see "3. Publishing" above for the
   credential ladder and the CLI-acquires / server-signs split
   (`pkg/skills/identitytoken`, `toolhive-core/container/signer`)
@@ -701,7 +737,7 @@ The skills system applies defense-in-depth across multiple layers:
 - Dependency limit: 100 per skill
 - Git refs validated against shell injection characters
 
-**Implementation:** `pkg/skills/installer.go`, `pkg/skills/validator.go`, `pkg/skills/gitresolver/reference.go`, `pkg/skills/gitresolver/auth.go`
+**Implementation:** `pkg/skills/installer.go`, `pkg/skills/validator.go`, `pkg/skills/ociregistry.go`, `pkg/skills/gitresolver/reference.go`, `pkg/skills/gitresolver/auth.go`, `pkg/api/v1/fetchmetadata.go`
 
 ## Dependency on toolhive-core
 

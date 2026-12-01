@@ -16,6 +16,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	"github.com/stacklok/toolhive/pkg/plugins"
+	"github.com/stacklok/toolhive/pkg/skills"
 )
 
 // installFromOCI pulls a plugin artifact from a remote registry, extracts
@@ -47,7 +48,7 @@ func (s *service) installFromOCI(
 		)
 	}
 
-	if err := validateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
 		return nil, err
 	}
 

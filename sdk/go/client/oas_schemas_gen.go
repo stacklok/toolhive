@@ -4931,6 +4931,10 @@ type GetPluginContentBadRequestApplicationJSON string
 
 func (*GetPluginContentBadRequestApplicationJSON) getPluginContentRes() {}
 
+type GetPluginContentForbiddenApplicationJSON string
+
+func (*GetPluginContentForbiddenApplicationJSON) getPluginContentRes() {}
+
 type GetPluginContentGatewayTimeoutApplicationJSON string
 
 func (*GetPluginContentGatewayTimeoutApplicationJSON) getPluginContentRes() {}
@@ -5252,6 +5256,10 @@ func (*GetSkillContentBadGatewayApplicationJSON) getSkillContentRes() {}
 type GetSkillContentBadRequestApplicationJSON string
 
 func (*GetSkillContentBadRequestApplicationJSON) getSkillContentRes() {}
+
+type GetSkillContentForbiddenApplicationJSON string
+
+func (*GetSkillContentForbiddenApplicationJSON) getSkillContentRes() {}
 
 type GetSkillContentGatewayTimeoutApplicationJSON string
 

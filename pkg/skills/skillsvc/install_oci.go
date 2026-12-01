@@ -61,6 +61,10 @@ func (s *service) installFromOCI(
 		)
 	}
 
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+		return nil, err
+	}
+
 	ociRef := qualifiedOCIRef(ref)
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)

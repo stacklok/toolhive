@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/projecttxn"
+	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 	"github.com/stacklok/toolhive/pkg/skills/verifier"
@@ -1171,7 +1172,7 @@ func (s *service) resolveOCILatest(ctx context.Context, ref nameref.Reference) (
 	if s.registry == nil || s.ociStore == nil {
 		return "", "", httperr.WithCode(errors.New("OCI registry is not configured"), http.StatusInternalServerError)
 	}
-	if err := validateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
 		return "", "", err
 	}
 

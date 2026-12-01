@@ -55,7 +55,7 @@ func SkillsRouter(skillService skills.SkillService, opts ...RouterOption) http.H
 	r.With(longTimeout).Post("/push", apierrors.ErrorHandler(routes.pushSkill))
 	r.With(stdTimeout).Get("/builds", apierrors.ErrorHandler(routes.listBuilds))
 	r.With(stdTimeout).Delete("/builds/{tag}", apierrors.ErrorHandler(routes.deleteBuild))
-	r.With(stdTimeout).Get("/content", apierrors.ErrorHandler(routes.getSkillContent))
+	r.With(stdTimeout, rejectCrossSiteFetch).Get("/content", apierrors.ErrorHandler(routes.getSkillContent))
 	r.With(longTimeout).Post("/sync", apierrors.ErrorHandler(routes.syncSkills))
 	r.With(longTimeout).Post("/upgrade", apierrors.ErrorHandler(routes.upgradeSkills))
 
@@ -377,6 +377,7 @@ func (s *SkillsRoutes) deleteBuild(w http.ResponseWriter, r *http.Request) error
 //	@Success		200	{object}	skills.SkillContent
 //	@Failure		400	{string}	string	"Bad Request"
 //	@Failure		401	{string}	string	"Unauthorized (registry refused credentials)"
+//	@Failure		403	{string}	string	"Forbidden (browser request from another site, per Sec-Fetch-Site)"
 //	@Failure		404	{string}	string	"Not Found (artifact not present in registry)"
 //	@Failure		429	{string}	string	"Too Many Requests (registry rate limit)"
 //	@Failure		500	{string}	string	"Internal Server Error"

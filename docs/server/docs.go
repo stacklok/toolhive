@@ -7164,6 +7164,16 @@ const docTemplate = `{
                         },
                         "description": "Unauthorized (registry refused credentials)"
                     },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
+                    },
                     "404": {
                         "content": {
                             "application/json": {
@@ -8963,6 +8973,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Unauthorized (registry refused credentials)"
+                    },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
                     },
                     "404": {
                         "content": {

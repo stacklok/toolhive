@@ -54,12 +54,14 @@ func callToolAndConvert(ctx context.Context, fn callFunc, arguments map[string]i
 
 // argsToGoMap converts positional and keyword Starlark arguments into a
 // Go map. Positional args are keyed as "arg0", "arg1", etc. It fails when an
-// argument cannot be converted, such as a list that contains itself.
+// argument cannot be converted, such as a list that contains itself. One
+// converter covers all the arguments, so their sizes count against one budget.
 func argsToGoMap(args starlark.Tuple, kwargs []starlark.Tuple) (map[string]interface{}, error) {
+	var conv conversions.StarlarkConverter
 	m := make(map[string]interface{}, len(args)+len(kwargs))
 	for i, arg := range args {
 		key := fmt.Sprintf("arg%d", i)
-		v, err := conversions.StarlarkToGo(arg)
+		v, err := conv.Convert(arg)
 		if err != nil {
 			return nil, fmt.Errorf("argument %s: %w", key, err)
 		}
@@ -67,7 +69,7 @@ func argsToGoMap(args starlark.Tuple, kwargs []starlark.Tuple) (map[string]inter
 	}
 	for _, kv := range kwargs {
 		key := string(kv[0].(starlark.String))
-		v, err := conversions.StarlarkToGo(kv[1])
+		v, err := conv.Convert(kv[1])
 		if err != nil {
 			return nil, fmt.Errorf("argument %s: %w", key, err)
 		}

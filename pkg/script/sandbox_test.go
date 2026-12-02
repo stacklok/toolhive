@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/script/internal/conversions"
 )
 
 // These tests run every sandboxed script in a child process: this test
@@ -123,6 +124,20 @@ func TestSandbox_MatchesInProcess(t *testing.T) {
 		{name: "load is refused", script: `load("x.star", "y")`},
 		{name: "self-referencing result", script: "a = []\na.append(a)\nreturn a"},
 		{name: "self-referencing tool argument", script: "d = {}\nd[\"d\"] = d\nreturn echo_args(key=\"k\", d=d)"},
+		{
+			// The deepest value that converts must also fit in the protocol
+			// message that carries it to the parent.
+			name:   "tool argument nested to the depth limit",
+			script: nestScript(conversions.MaxNestingDepth) + "return len(echo_args(key=\"deep\", x=x))",
+		},
+		{
+			name:   "tool argument nested past the depth limit",
+			script: nestScript(conversions.MaxNestingDepth+1) + "return echo_args(key=\"deeper\", x=x)",
+		},
+		{
+			name:   "shared tool argument that expands past the size limit",
+			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn echo_args(key=\"big\", a=a)",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

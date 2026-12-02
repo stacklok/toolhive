@@ -250,6 +250,29 @@ func TestStarlarkToGo(t *testing.T) {
 			wantErr: ErrValueTooDeep,
 		},
 		{
+			// No cycle, but 2^40 values once expanded.
+			name: "value shared until it expands past the size limit",
+			input: func() starlark.Value {
+				v := starlark.NewList([]starlark.Value{starlark.None})
+				for range 40 {
+					v = starlark.NewList([]starlark.Value{v, v})
+				}
+				return v
+			},
+			wantErr: ErrValueTooLarge,
+		},
+		{
+			// The list itself and its elements are MaxNodes values.
+			name:   "list at the size limit",
+			input:  func() starlark.Value { return noneList(MaxNodes - 1) },
+			expect: make([]interface{}, MaxNodes-1),
+		},
+		{
+			name:    "list past the size limit",
+			input:   func() starlark.Value { return noneList(MaxNodes) },
+			wantErr: ErrValueTooLarge,
+		},
+		{
 			name: "dicts nested past the limit",
 			input: func() starlark.Value {
 				var v starlark.Value = starlark.NewDict(0)
@@ -277,6 +300,30 @@ func TestStarlarkToGo(t *testing.T) {
 			require.Equal(t, tt.expect, got)
 		})
 	}
+}
+
+// TestStarlarkConverter_SharedBudget pins that one converter's size limit
+// covers every value it converts, as it does for the arguments of a tool call.
+func TestStarlarkConverter_SharedBudget(t *testing.T) {
+	t.Parallel()
+
+	half := noneList(MaxNodes/2 - 1)
+	var c StarlarkConverter
+	_, err := c.Convert(half)
+	require.NoError(t, err)
+	_, err = c.Convert(half)
+	require.NoError(t, err)
+	_, err = c.Convert(starlark.None)
+	require.ErrorIs(t, err, ErrValueTooLarge)
+}
+
+// noneList returns a list of n Nones.
+func noneList(n int) *starlark.List {
+	elems := make([]starlark.Value, n)
+	for i := range elems {
+		elems[i] = starlark.None
+	}
+	return starlark.NewList(elems)
 }
 
 func value(v starlark.Value) func() starlark.Value {

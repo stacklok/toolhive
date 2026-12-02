@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/script/internal/conversions"
 )
 
 func TestExecutor(t *testing.T) {
@@ -198,11 +200,14 @@ return "done"
 			errMsg: "script result: value contains itself",
 		},
 		{
-			// The default step limit stops this loop first; an operator can raise it.
-			name:   "deeply nested result",
-			config: &Config{StepLimit: 1_000_000},
-			script: "x = []\nfor _ in range(10000):\n    x = [x]\nreturn x",
-			errMsg: "script result: value is nested more than 10000 levels deep",
+			name:   "result nested past the depth limit",
+			script: nestScript(conversions.MaxNestingDepth+1) + "return x",
+			errMsg: "script result: " + conversions.ErrValueTooDeep.Error(),
+		},
+		{
+			name:   "shared value that expands past the size limit",
+			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn a",
+			errMsg: "script result: " + conversions.ErrValueTooLarge.Error(),
 		},
 		{
 			name:   "self-referencing tool argument",
@@ -384,4 +389,11 @@ func TestExecute_OnStatsCountsChildSteps(t *testing.T) {
 	once := steps(body + "return work()")
 	viaParallel := steps(body + "return parallel([work, work, work])")
 	assert.Greater(t, viaParallel, 2*once, "steps run in parallel() children are added to the total")
+}
+
+// nestScript returns Starlark code that leaves x nested in depth lists. It
+// wraps 32 levels per loop step, so the default step limit is enough.
+func nestScript(depth int) string {
+	return fmt.Sprintf("x = None\nfor _ in range(%d):\n    x = %sx%s\nfor _ in range(%d):\n    x = [x]\n",
+		depth/32, strings.Repeat("[", 32), strings.Repeat("]", 32), depth%32)
 }

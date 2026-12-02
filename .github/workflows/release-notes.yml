@@ -102,7 +102,8 @@ jobs:
           go-version: 'stable'
 
       - name: Setup helm-docs
-        run: go install github.com/norwoodj/helm-docs/cmd/helm-docs@latest
+        # Keep in sync with HELM_DOCS_VERSION in the Taskfile helm-docs task.
+        run: go install github.com/norwoodj/helm-docs/cmd/helm-docs@v1.15.1
 
       - name: Generate release notes with Claude
         id: claude

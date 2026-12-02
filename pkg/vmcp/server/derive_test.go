@@ -188,6 +188,32 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	assert.NotNil(t, got.AuditSubjectEnricher)
 }
 
+func TestDeriveCoreConfigCopiesConnectAnswerer(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	called := false
+	cfg := &Config{ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+		called = true
+		return nil, nil
+	}}
+
+	got := deriveCoreConfig(
+		cfg,
+		aggmocks.NewMockAggregator(ctrl),
+		routermocks.NewMockRouter(ctrl),
+		vmcpmocks.NewMockBackendClient(ctrl),
+		vmcpmocks.NewMockBackendRegistry(ctrl),
+		nil, nil, nil,
+	)
+
+	if !assert.NotNil(t, got.ConnectAnswerer) {
+		return
+	}
+	_, _ = got.ConnectAnswerer(context.Background(), vmcp.ConnectRequest{})
+	assert.True(t, called)
+}
+
 func TestDeriveCoreConfigUsesRawServerNameAndNilDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -228,6 +254,9 @@ func TestDeriveCoreConfigMapsAllFields(t *testing.T) {
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
 		HealthMonitorConfig:  &health.MonitorConfig{},
+		ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+			return nil, nil
+		},
 	}
 
 	got := deriveCoreConfig(

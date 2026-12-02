@@ -89,7 +89,7 @@ func testDelegatedCredentialCall(t *testing.T, version, failure string) {
 		fault := &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, on: &missingCanonicalUser}
 		outgoingReader = upstreamtoken.NewInProcessService(fault, as.UpstreamTokenRefresher())
 	}
-	incoming := credentialIncoming(t, as, reader, credentialIssuer)
+	incoming := credentialIncoming(t, as, reader, credentialIssuer, credentialIssuer)
 	strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(outgoingReader))
 	handler := newCredentialVMCP(t, incoming, strategy, nil, backendA.backend, backendB.backend)
 	rpc := credentialRPC{handler: handler, token: signCredentialToken(t, as, credentialIssuer, delegatedClaims()), version: version}
@@ -315,7 +315,7 @@ func TestDelegatedCredentialWithoutReader(t *testing.T) {
 	t.Parallel()
 	as, _ := newCredentialAuthServer(t, credentialIssuer)
 	backend := newCredentialBackend(t, credentialProvider, "tool-a")
-	incoming := credentialIncoming(t, as, nil, credentialIssuer)
+	incoming := credentialIncoming(t, as, nil, credentialIssuer, credentialIssuer)
 	withSessionTokens := func(next http.Handler) http.Handler {
 		return incoming(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			id, _ := auth.IdentityFromContext(r.Context())
@@ -365,7 +365,7 @@ func TestDelegatedCredentialRouteNegatives(t *testing.T) {
 				// Trust the foreign issuer for authentication, not for access to the embedded user-keyed store.
 				reader = nil
 			}
-			incoming := credentialIncoming(t, signer, reader, issuer)
+			incoming := credentialIncoming(t, signer, reader, issuer, credentialIssuer)
 			observed := func(next http.Handler) http.Handler {
 				return incoming(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					id, _ := auth.IdentityFromContext(r.Context())
@@ -414,12 +414,14 @@ func newCredentialAuthServer(t *testing.T, issuer string, opts ...runner.Embedde
 	return as, raw
 }
 
-func credentialIncoming(t *testing.T, signer *runner.EmbeddedAuthServer, reader upstreamtoken.TokenReader, issuer string) func(http.Handler) http.Handler {
+// credentialIncoming validates tokens from issuer. embeddedIssuer is the embedded auth server's issuer,
+// the one whose tokens may read the user-keyed store.
+func credentialIncoming(t *testing.T, signer *runner.EmbeddedAuthServer, reader upstreamtoken.TokenReader, issuer, embeddedIssuer string) func(http.Handler) http.Handler {
 	t.Helper()
 	incoming, _, _, err := authfactory.NewIncomingAuthMiddleware(t.Context(), &config.IncomingAuthConfig{
 		Type: config.IncomingAuthTypeOIDC,
 		OIDC: &config.OIDCConfig{Issuer: issuer, Audience: credentialAudience, Resource: credentialAudience, JWKSURL: issuer + "/.well-known/jwks.json"},
-	}, "credential-test", nil, reader, signer.KeyProvider(), credentialIssuer)
+	}, "credential-test", nil, reader, signer.KeyProvider(), embeddedIssuer)
 	require.NoError(t, err)
 	return incoming
 }
@@ -580,6 +582,15 @@ type credentialRPC struct {
 	token   string
 	version string
 	session string
+	// caps are the client capabilities the request declares (Modern _meta, Legacy initialize); nil declares none.
+	caps map[string]any
+}
+
+func (c credentialRPC) capabilities() map[string]any {
+	if c.caps == nil {
+		return map[string]any{}
+	}
+	return c.caps
 }
 
 func (c *credentialRPC) warm(t *testing.T, tools ...string) {
@@ -587,7 +598,7 @@ func (c *credentialRPC) warm(t *testing.T, tools ...string) {
 	if c.version != mcpparser.MCPVersionModern {
 		response := c.post(t, "initialize", "", map[string]any{
 			"protocolVersion": c.version, "clientInfo": map[string]string{"name": "test", "version": "1"},
-			"capabilities": map[string]any{},
+			"capabilities": c.capabilities(),
 		})
 		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		c.session = response.Header().Get("Mcp-Session-Id")
@@ -612,7 +623,7 @@ func (c *credentialRPC) open(t *testing.T) *httptest.ResponseRecorder {
 	}
 	response := c.post(t, "initialize", "", map[string]any{
 		"protocolVersion": c.version, "clientInfo": map[string]string{"name": "test", "version": "1"},
-		"capabilities": map[string]any{},
+		"capabilities": c.capabilities(),
 	})
 	if response.Code != http.StatusOK {
 		return response
@@ -649,7 +660,7 @@ func (c credentialRPC) post(t *testing.T, method, name string, params map[string
 	}
 	if c.version == mcpparser.MCPVersionModern {
 		params["_meta"] = map[string]any{
-			"io.modelcontextprotocol/protocolVersion": c.version, "io.modelcontextprotocol/clientCapabilities": map[string]any{},
+			"io.modelcontextprotocol/protocolVersion": c.version, "io.modelcontextprotocol/clientCapabilities": c.capabilities(),
 		}
 	}
 	envelope := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}

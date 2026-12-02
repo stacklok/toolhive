@@ -118,7 +118,7 @@ func (s *service) syncProjectLocked(ctx context.Context, opts plugins.SyncOption
 func (s *service) syncOne(
 	ctx context.Context, opts plugins.SyncOptions, name string, result *plugins.SyncResult,
 ) {
-	targetClients, err := s.resolveSyncTargetClients(opts.Clients)
+	targetClients, err := s.resolveSyncTargetClients(opts.Clients, name)
 	if err != nil {
 		result.Failed = append(result.Failed, plugins.SyncFailure{
 			Name: name, Reason: classifySyncFailure(err), Error: err.Error(),
@@ -212,13 +212,14 @@ func (s *service) syncLockedEntry(
 // resolveSyncTargetClients returns the client set Sync should check and
 // restore. Empty requested — or the sole sentinel value "all", matching
 // Install and the CLI help text — expands to availableMaterializerClients
-// (detected + plugin-supporting). Explicit names are validated like Install
+// (detected + plugin-supporting), minus the clients that reserve pluginName.
+// Explicit names are validated like Install
 // (materializer + SupportsPlugins) but do not require IsClientInstalled —
 // the caller asked for them.
-func (s *service) resolveSyncTargetClients(requested []string) ([]string, error) {
+func (s *service) resolveSyncTargetClients(requested []string, pluginName string) ([]string, error) {
 	if len(requested) == 0 ||
 		(len(requested) == 1 && strings.EqualFold(requested[0], clientsAllSentinel)) {
-		return s.availableMaterializerClients(), nil
+		return s.withoutReservingClients(s.availableMaterializerClients(), pluginName), nil
 	}
 	for _, c := range requested {
 		if c == "" {
@@ -282,7 +283,7 @@ func (s *service) entryMatchesInstalled(
 		if err != nil {
 			return false
 		}
-		contentDigest, err := lockfile.ContentDigestFromDir(dir)
+		contentDigest, err := s.clientContentDigest(clientType, dir)
 		if err != nil || contentDigest != entry.ContentDigest {
 			return false
 		}
@@ -682,7 +683,7 @@ func (s *service) computeInstalledContentDigest(pl plugins.InstalledPlugin) (str
 		if err != nil {
 			return "", err
 		}
-		digest, err := lockfile.ContentDigestFromDir(dir)
+		digest, err := s.clientContentDigest(clientType, dir)
 		if err != nil {
 			return "", fmt.Errorf("hashing %s copy of %q: %w", clientType, pl.Metadata.Name, err)
 		}
@@ -692,6 +693,20 @@ func (s *service) computeInstalledContentDigest(pl plugins.InstalledPlugin) (str
 		last = digest
 	}
 	return last, nil
+}
+
+// clientContentDigest hashes a client's on-disk plugin directory, leaving out
+// files the client's adapter generates on top of the extracted layer (see
+// plugins.GeneratedFilesReporter) so they are not mistaken for drift against
+// the layer-derived lock contentDigest. Accepted trade-off: a plugin that
+// ships its own file at a generated path has it overwritten by the adapter,
+// so that client's copy no longer matches the pin and is reported as drifted.
+func (s *service) clientContentDigest(clientType, dir string) (string, error) {
+	var exclude []string
+	if r, ok := s.materializers[clientType].(plugins.GeneratedFilesReporter); ok {
+		exclude = r.GeneratedFiles()
+	}
+	return lockfile.ContentDigestFromDir(dir, exclude...)
 }
 
 // lockableResolvedReference returns ref when it is a valid git:// or OCI

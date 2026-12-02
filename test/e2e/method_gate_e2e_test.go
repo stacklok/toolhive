@@ -17,10 +17,13 @@ import (
 	"github.com/stacklok/toolhive/test/e2e"
 )
 
-// These tests verify that the HTTP proxy rejects a request carrying a body on any
+// These tests verify that the HTTP proxy refuses a request carrying a body on any
 // method other than POST. MCP transports send JSON-RPC messages only in POST
 // bodies, so such a request is never produced by a conforming client; the proxy
-// must refuse it rather than forward it unparsed.
+// must refuse it rather than forward it unparsed. The proxy forwards only the
+// methods GET, POST, DELETE, OPTIONS and HEAD, matched exactly, and an SSE
+// workload has no use for DELETE, so each method here is refused with 405 before
+// the body is read.
 var _ = Describe("Non-POST method handling", Label("middleware", "sse", "e2e"), Serial, func() {
 	var config *e2e.TestConfig
 
@@ -65,7 +68,7 @@ var _ = Describe("Non-POST method handling", Label("middleware", "sse", "e2e"), 
 			}
 		})
 
-		DescribeTable("rejects a JSON body on a non-POST method",
+		DescribeTable("refuses a JSON body on a non-POST method",
 			func(method string) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
@@ -80,13 +83,14 @@ var _ = Describe("Non-POST method handling", Label("middleware", "sse", "e2e"), 
 				defer resp.Body.Close()
 				_, _ = io.Copy(io.Discard, resp.Body)
 
-				Expect(resp.StatusCode).To(Equal(http.StatusBadRequest),
-					"method %q carrying a body must be rejected", method)
+				Expect(resp.StatusCode).To(Equal(http.StatusMethodNotAllowed),
+					"method %q carrying a body must be refused", method)
 			},
 			Entry("lower-case post", "post"),
 			Entry("mixed-case Post", "Post"),
 			Entry("PUT", http.MethodPut),
 			Entry("PATCH", http.MethodPatch),
+			Entry("DELETE on an SSE workload", http.MethodDelete),
 		)
 	})
 })

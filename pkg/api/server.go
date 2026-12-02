@@ -448,8 +448,9 @@ func (b *ServerBuilder) createDefaultPluginManager() error {
 	packager := ociplugins.NewPackager(ociStore)
 
 	materializers := map[string]plugins.MaterializationAdapter{
-		string(client.ClaudeCode): adapters.NewClaudeCodeAdapter(cm),
-		string(client.Codex):      adapters.NewCodexAdapter(cm),
+		string(client.ClaudeCode):  adapters.NewClaudeCodeAdapter(cm),
+		string(client.Codex):       adapters.NewCodexAdapter(cm),
+		string(client.Antigravity): adapters.NewAntigravityAdapter(cm),
 	}
 
 	pluginOpts := []pluginsvc.Option{

@@ -222,6 +222,8 @@ func (s AuthenticationServerTokenExchangeJWTBearerAssertionType) Validate() erro
 		return nil
 	case "id_jag":
 		return nil
+	case "wag":
+		return nil
 	default:
 		return errors.Errorf("invalid value: %v", s)
 	}
@@ -2401,6 +2403,8 @@ func (s TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) Validate() 
 	case "jwt_bearer":
 		return nil
 	case "id_jag":
+		return nil
+	case "wag":
 		return nil
 	default:
 		return errors.Errorf("invalid value: %v", s)

@@ -400,6 +400,7 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		"Aggregator":          {}, // core collaborator: fed to core.New via deriveCoreConfig, not the transport
 		"Authz":               {}, // core collaborator: fed to the core admission seam via deriveCoreConfig
 		"capabilityCacheTTL":  {}, // read by New when building the caching aggregator; only export_test.go sets it
+		"ConnectAnswerer":     {}, // core option: fed to core.New via deriveCoreConfig, not the transport
 		"CallBinding":         {}, // Serve builds the enforcement from ServerConfig.CallBinding; Config.CallBinding is only read by New
 	}
 

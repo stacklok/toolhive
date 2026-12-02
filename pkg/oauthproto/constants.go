@@ -111,6 +111,10 @@ const (
 	// draft-ietf-oauth-identity-assertion-authz-grant.
 	JWTTypeIDJAG = "oauth-id-jag+jwt"
 
+	// JWTTypeWAG is the JOSE typ header value of a Workload Authorization Grant,
+	// as defined by draft-carleton-workload-authz-grant.
+	JWTTypeWAG = "oauth-wag+jwt"
+
 	// TokenTypeRefreshToken indicates an OAuth 2.0 refresh token (RFC 8693 Section 3).
 	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
 )

@@ -2643,6 +2643,26 @@ func (s *RedisStorage) GetDCRCredentials(ctx context.Context, key dcrkey.Key) (*
 // Pending Authorization Storage
 // -----------------------
 
+// storedConnectTarget is the serialized form of ConnectTarget, which is public
+// API and carries no JSON tags.
+type storedConnectTarget struct {
+	Provider string `json:"provider"`
+}
+
+func newStoredConnectTarget(c *ConnectTarget) *storedConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &storedConnectTarget{Provider: c.Provider}
+}
+
+func (c *storedConnectTarget) target() *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &ConnectTarget{Provider: c.Provider}
+}
+
 // storedPendingAuthorization is a serializable wrapper for PendingAuthorization.
 type storedPendingAuthorization struct {
 	ClientID                string                  `json:"client_id"`
@@ -2669,6 +2689,7 @@ type storedPendingAuthorization struct {
 	ResolvedUserEmail       string                  `json:"resolved_user_email,omitempty"`
 	VerifiedUpstream        session.UpstreamSubject `json:"verified_upstream,omitzero"`
 	SingleLeg               bool                    `json:"single_leg,omitempty"`
+	Connect                 *storedConnectTarget    `json:"connect,omitempty"`
 	ChainUpstreams          []string                `json:"chain_upstreams,omitempty"`
 	SkippedUpstreams        []string                `json:"skipped_upstreams,omitempty"`
 	CreatedAt               int64                   `json:"created_at"`
@@ -2711,6 +2732,7 @@ func (s *RedisStorage) StorePendingAuthorization(ctx context.Context, state stri
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 newStoredConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt.Unix(),
@@ -2781,6 +2803,7 @@ func (s *RedisStorage) LoadPendingAuthorization(ctx context.Context, state strin
 		ResolvedUserEmail:       stored.ResolvedUserEmail,
 		VerifiedUpstream:        stored.VerifiedUpstream,
 		SingleLeg:               stored.SingleLeg,
+		Connect:                 stored.Connect.target(),
 		ChainUpstreams:          slices.Clone(stored.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(stored.SkippedUpstreams),
 		CreatedAt:               createdAt,

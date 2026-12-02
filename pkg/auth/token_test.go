@@ -478,10 +478,10 @@ func writeTestServerCert(t *testing.T, server *httptest.Server) string {
 	return tmpFile.Name()
 }
 
-// TestTokenValidator_IDJAGTypeWithoutAudience pins that a validator with no
-// audience configured, which skips the audience check, still refuses a token
-// typed as an ID-JAG on both key lookup paths (RFC 8725 Section 3.12).
-func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
+// TestTokenValidator_AuthorizationGrantTypeWithoutAudience pins that a validator
+// with no audience configured, which skips the audience check, still refuses a
+// token typed as an ID-JAG or WAG on both key lookup paths (RFC 8725 Section 3.12).
+func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	t.Parallel()
 
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -535,6 +535,7 @@ func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", omitTyp: true},
 	}
 	for _, lookup := range lookups {

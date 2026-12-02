@@ -157,10 +157,9 @@ func newIDJAGIssuanceHandler(
 	for _, id := range explicitGrantClientIDs {
 		explicitGrantClients[id] = struct{}{}
 	}
-	asIssuer := deps.config.GetAccessTokenIssuer(context.Background())
 	h := &IDJAGHandler{
 		validator: deps.validator,
-		profile:   deps.grantProfile(asIssuer),
+		profile:   deps.grantProfile("ID-JAG assertion"),
 		// AcceptedAssertionTypes may exclude the ID-JAG type. Filtering here,
 		// rather than in HandleTokenEndpointRequest, is the entire enforcement
 		// mechanism: an issuer left out of the policy map is indistinguishable
@@ -191,7 +190,7 @@ func newIDJAGIssuanceHandler(
 		logger.Warn("The issuer identifier is also a resource audience (allowed_audiences), "+
 			"so ID-JAGs with aud set to the issuer are not accepted by default; "+
 			"have the IdP use the token endpoint as aud, or stop listing the issuer in allowed_audiences",
-			"issuer", asIssuer)
+			"issuer", deps.asIssuer)
 	}
 	return h, nil
 }

@@ -502,9 +502,16 @@ func (w *sseStreamFilterWriter) filterEvent(event []sseLine) []sseLine {
 
 // newFilter returns a filter for one event, sharing this stream's authorizer and
 // annotation cache. method is "" for an error-only writer.
+//
+// A tools list answer on the stream writes the annotation cache, as on the POST
+// path: its tools are top-level result members, which only the server's own
+// tools/list answer carries. A find_tool answer is recognized by its shape alone,
+// and any tool can return output of that shape, so it is filtered but does not
+// write the cache (see findToolByShape).
 func (w *sseStreamFilterWriter) newFilter(method string) *ResponseFilteringWriter {
 	f := NewResponseFilteringWriter(nil, w.authorizer, w.request, method, w.annotationCache, w.passThroughTools)
 	f.streamWarn = true
+	f.findToolByShape = true
 	if method == "" {
 		f.selectMethod = resultMethod
 	}

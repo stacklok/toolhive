@@ -816,7 +816,7 @@ A filtered method's response that the filter cannot read as labeled is not forwa
 - A body, labeled `application/json` or not, that carries a result outside a clean JSON-RPC response, or names a `result` the decoder cannot read (such as one nested past `encoding/json`'s depth limit), gets HTTP 500 with a generic JSON-RPC internal error, served as `application/json`. The error carries the request id, or the body's own top-level id when the request has none.
 - An SSE event with a lone CR line break, whose data could carry a result when split at that CR, is replaced with one `data:` line carrying a JSON-RPC error with the request id. Clients disagree on whether a lone CR ends a line, so the filter cannot know which data the client will read.
 
-The SSE transport (`--transport sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. Each event is filtered as it arrives, with the filter chosen from the result's shape:
+The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. The proxy in front of `sse` and `streamable-http` workloads refuses any method other than `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively, and refuses `DELETE` for `sse` workloads. It also answers `502 Bad Gateway` in place of a 2xx `text/event-stream` response to a method that should not receive one: anything but `GET` for `sse` workloads, and `OPTIONS`, `DELETE` or `HEAD` for other transports. A backend that serves its stream whatever the method therefore cannot hand it out under another one. Each event is filtered as it arrives, with the filter chosen from the result's shape:
 
 - A list answer (tools, prompts, resources, resource templates, skills) is filtered by policy.
 - A `find_tool` answer is filtered.
@@ -824,6 +824,8 @@ The SSE transport (`--transport sse`) and the GET stream of streamable HTTP filt
 - A tool name under a member with another key, such as `related`, is not checked.
 - A result that is not a clean JSON-RPC response, carries more than one list, or is ambiguous fails closed with a JSON-RPC error that carries the request id.
 - Other results pass through unchanged.
+
+On the stream, only a `tools/list` answer updates the tool annotations (such as `readOnlyHint`) that `tools/call` policies read. A `find_tool` answer is filtered there but does not update them, because any tool's output can take its shape. On the POST path, the answer to a call to `find_tool` does update them.
 
 Permissions are taken from the request that opens the stream, and each event is checked against the authorizer as it arrives. A change to the caller's role or token takes effect when the client reconnects, not mid-stream.
 

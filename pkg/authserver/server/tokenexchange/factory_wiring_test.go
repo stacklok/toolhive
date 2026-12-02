@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestJWTBearerGrantFactories_RequireSharedValidator pins that both
@@ -72,6 +73,48 @@ func TestFactoryOptions_Refusals(t *testing.T) {
 			f, err := tt.build()
 			assert.ErrorContains(t, err, tt.wantErr)
 			assert.Nil(t, f)
+		})
+	}
+}
+
+// TestJWTBearerIssuanceFactory_ReadsIssuerFromServerConfig pins that the
+// factory passes the server's issuer into the handler's grant profile, which
+// decides issuerIsResource from it.
+func TestJWTBearerIssuanceFactory_ReadsIssuerFromServerConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		issuerIsAllowedAud bool
+		wantIsResource     bool
+	}{
+		{name: "issuer is not a resource audience", wantIsResource: false},
+		{name: "issuer is also a resource audience", issuerIsAllowedAud: true, wantIsResource: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := buildTestAuthServerConfig(t)
+			if tt.issuerIsAllowedAud {
+				cfg.AllowedAudiences = append(cfg.AllowedAudiences, cfg.GetAccessTokenIssuer())
+			}
+			issuers := []TrustedIssuer{testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeJWTBearer)}
+			shared, err := NewSharedTrustedIssuerValidator(cfg, issuers)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = shared.Close() })
+
+			f, err := JWTBearerIssuanceFactory(issuers, shared)
+			require.NoError(t, err)
+			result, err := f(cfg, &jwtBearerFactoryStorage{
+				fakeFactoryStorage:         fakeFactoryStorage{mockAccessTokenStorage: &mockAccessTokenStorage{}},
+				recordingAssertionConsumer: &recordingAssertionConsumer{},
+			}, &mockAccessTokenStrategy{})
+			require.NoError(t, err)
+			handler, ok := result.(*JWTBearerHandler)
+			require.True(t, ok, "factory closure must return *JWTBearerHandler, got %T", result)
+
+			assert.Equal(t, tt.wantIsResource, handler.wagProfile.issuerIsResource)
 		})
 	}
 }

@@ -83,6 +83,10 @@ type coreVMCP struct {
 	// table, generalizing server.New's sessionComposerFactory (server.go:393).
 	composerFactory func(sessionRT *vmcp.RoutingTable, sessionTools []vmcp.Tool) composer.Composer
 
+	// connectAnswerer converts a tools/call authorization-required error into a
+	// URL elicitation answer. Nil means no conversion.
+	connectAnswerer vmcp.ConnectAnswerer
+
 	// stopStore stops the workflow state store's background cleanup goroutine.
 	// Captured at construction (the store is created internally, not injected) so
 	// Close is not a silent capability assertion. Guarded by closeOnce.
@@ -250,6 +254,7 @@ func New(cfg *Config) (VMCP, error) {
 		workflowAuditor:    workflowAuditor,
 		composerFactory:    composerFactory,
 		stopStore:          stopStore,
+		connectAnswerer:    cfg.ConnectAnswerer,
 	}, nil
 }
 

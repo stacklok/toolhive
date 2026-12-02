@@ -32,7 +32,10 @@ func newCallTool(ctx context.Context, toolMap map[string]callFunc) *starlark.Bui
 		}
 
 		// Remaining positional args (after name) + kwargs
-		arguments := argsToGoMap(args[1:], kwargs)
+		arguments, err := argsToGoMap(args[1:], kwargs)
+		if err != nil {
+			return nil, err
+		}
 		return callToolAndConvert(ctx, fn, arguments)
 	})
 }

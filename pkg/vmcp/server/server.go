@@ -209,6 +209,16 @@ type Config struct {
 	// alongside the protected resource metadata endpoint.
 	AuthServer *asrunner.EmbeddedAuthServer
 
+	// ConnectAnswerer converts the "requires upstream authorization" error of a
+	// tools/call into a URL elicitation answer. It is an embedder option with no
+	// YAML or CRD field. Nil keeps the plain isError result unless AuthServer is
+	// set: then New installs a default that answers with the embedded auth
+	// server's fixed connect link, for tokens that server issued. An embedder
+	// that builds the core with core.New and serves it with Serve gets no
+	// default. To keep the plain isError when AuthServer is set, set a
+	// ConnectAnswerer that returns nil, nil.
+	ConnectAnswerer vmcp.ConnectAnswerer
+
 	// TelemetryProvider is the optional telemetry provider.
 	// If nil, no telemetry is recorded.
 	TelemetryProvider *telemetry.Provider

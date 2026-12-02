@@ -1872,27 +1872,17 @@ func TestAuthorizeAndServe(t *testing.T) {
 	featureOp := featureOperation{Feature: authorizers.MCPFeatureTool, Operation: authorizers.MCPOperationCall}
 
 	testCases := []struct {
-		name              string
-		allowed           bool
-		authErr           error
-		cacheAnnotation   *authorizers.ToolAnnotations // nil = no cache entry
-		expectHandlerHit  bool
-		expectStatus      int
-		expectAnnotations bool // whether annotations should be in handler context
+		name             string
+		allowed          bool
+		authErr          error
+		expectHandlerHit bool
+		expectStatus     int
 	}{
 		{
-			name:             "authorized with cache miss — next called, no annotations",
+			name:             "authorized — next called",
 			allowed:          true,
 			expectHandlerHit: true,
 			expectStatus:     http.StatusOK,
-		},
-		{
-			name:              "authorized with cache hit — next called and annotations injected",
-			allowed:           true,
-			cacheAnnotation:   &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)},
-			expectHandlerHit:  true,
-			expectStatus:      http.StatusOK,
-			expectAnnotations: true,
 		},
 		{
 			name:             "unauthorized (deny) — 403, next not called",
@@ -1925,11 +1915,6 @@ func TestAuthorizeAndServe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cache := NewAnnotationCache()
-			if tc.cacheAnnotation != nil {
-				cache.Set("weather", tc.cacheAnnotation)
-			}
-
 			stub := &stubAuthorizer{allowed: tc.allowed, err: tc.authErr}
 
 			var (
@@ -1946,14 +1931,118 @@ func TestAuthorizeAndServe(t *testing.T) {
 			require.NoError(t, err)
 			rr := httptest.NewRecorder()
 
-			authorizeAndServe(rr, req, stub, cache, featureOp.Feature, featureOp.Operation, 1, "weather", nil, next)
+			authorizeAndServe(rr, req, stub, featureOp.Feature, featureOp.Operation, 1, "weather", nil, next)
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)
-			if tc.expectAnnotations {
-				ann := authorizers.ToolAnnotationsFromContext(ctxInHandler)
-				require.NotNil(t, ann)
-				assert.Equal(t, tc.cacheAnnotation, ann)
+			// Annotations are injected by handleToolsCall, never by the generic path.
+			assert.Nil(t, authorizers.ToolAnnotationsFromContext(stub.lastCtx))
+			if tc.expectHandlerHit {
+				assert.Nil(t, authorizers.ToolAnnotationsFromContext(ctxInHandler))
+			}
+		})
+	}
+}
+
+func TestWithToolCallAnnotations(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// seed records "weather" in the cache before the lookup; nil leaves it unlisted.
+		seed     func(c *AnnotationCache)
+		nilCache bool
+		want     *authorizers.ToolAnnotations
+	}{
+		{
+			name: "never-listed tool gets all four defaults",
+			want: authorizers.WithMCPDefaults(nil),
+		},
+		{
+			name:     "nil cache gets all four defaults",
+			nilCache: true,
+			want:     authorizers.WithMCPDefaults(nil),
+		},
+		{
+			name: "listed tool without hints gets all four defaults",
+			seed: func(c *AnnotationCache) { seedCache(c, "weather", nil) },
+			want: authorizers.WithMCPDefaults(nil),
+		},
+		{
+			name: "listed tool with readOnlyHint false only gets destructiveHint true",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "weather", &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(false)})
+			},
+			want: &authorizers.ToolAnnotations{
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(true),
+				IdempotentHint:  boolPtr(false),
+				OpenWorldHint:   boolPtr(true),
+			},
+		},
+		{
+			name: "listed tool with readOnlyHint true only gets destructiveHint false",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "weather", &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)})
+			},
+			want: &authorizers.ToolAnnotations{
+				ReadOnlyHint:    boolPtr(true),
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  boolPtr(false),
+				OpenWorldHint:   boolPtr(true),
+			},
+		},
+		{
+			name: "listed tool keeps every hint it declares",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "weather", &authorizers.ToolAnnotations{
+					ReadOnlyHint:    boolPtr(true),
+					DestructiveHint: boolPtr(false),
+					IdempotentHint:  boolPtr(true),
+					OpenWorldHint:   boolPtr(false),
+				})
+			},
+			want: &authorizers.ToolAnnotations{
+				ReadOnlyHint:    boolPtr(true),
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  boolPtr(true),
+				OpenWorldHint:   boolPtr(false),
+			},
+		},
+		{
+			name: "tool name matching is exact",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "Weather", &authorizers.ToolAnnotations{DestructiveHint: boolPtr(false)})
+			},
+			want: authorizers.WithMCPDefaults(nil),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cache := NewAnnotationCache()
+			if tc.seed != nil {
+				tc.seed(cache)
+			}
+			if tc.nilCache {
+				cache = nil
+			}
+			cachedBefore, _ := cache.Lookup("weather")
+			cachedSnapshot := authorizers.AnnotationsToMap(cachedBefore)
+
+			req, err := http.NewRequest(http.MethodPost, "/messages", nil)
+			require.NoError(t, err)
+			got := authorizers.ToolAnnotationsFromContext(withToolCallAnnotations(req, cache, "weather").Context())
+
+			assert.Equal(t, tc.want, got)
+			assert.Nil(t, authorizers.ToolAnnotationsFromContext(req.Context()), "the original request is unchanged")
+			cachedAfter, _ := cache.Lookup("weather")
+			assert.Same(t, cachedBefore, cachedAfter)
+			assert.Equal(t, cachedSnapshot, authorizers.AnnotationsToMap(cachedAfter), "the cached hints are unchanged")
+			if cachedAfter != nil {
+				assert.NotSame(t, cachedAfter, got, "the injected value must not be the cached one")
 			}
 		})
 	}
@@ -1970,17 +2059,18 @@ func TestHandleToolsCall(t *testing.T) {
 	}
 
 	testCases := []struct {
-		name              string
-		toolName          string // parsedRequest.ResourceID
-		arguments         map[string]interface{}
-		allowed           bool
-		cacheAnnotation   *authorizers.ToolAnnotations // keyed by inner tool name
-		expectHandlerHit  bool
-		expectStatus      int
-		expectAnnotations bool
+		name             string
+		toolName         string // parsedRequest.ResourceID
+		arguments        map[string]interface{}
+		allowed          bool
+		cacheAnnotation  *authorizers.ToolAnnotations // keyed by inner tool name
+		expectHandlerHit bool
+		expectStatus     int
+		// wantAnnotations is what the authorizer and next see; nil means none are injected.
+		wantAnnotations *authorizers.ToolAnnotations
 	}{
 		{
-			name:     "call_tool with authorized inner tool — next called",
+			name:     "call_tool with authorized inner tool — next called, MCP defaults for never-listed inner tool",
 			toolName: "call_tool",
 			arguments: map[string]interface{}{
 				"tool_name":  "allowed_backend",
@@ -1989,6 +2079,7 @@ func TestHandleToolsCall(t *testing.T) {
 			allowed:          true,
 			expectHandlerHit: true,
 			expectStatus:     http.StatusOK,
+			wantAnnotations:  authorizers.WithMCPDefaults(nil),
 		},
 		{
 			name:     "call_tool with unauthorized inner tool — 403",
@@ -2002,17 +2093,22 @@ func TestHandleToolsCall(t *testing.T) {
 			expectStatus:     http.StatusForbidden,
 		},
 		{
-			name:     "call_tool injects inner tool annotations from cache",
+			name:     "call_tool injects inner tool annotations from cache, with defaults for missing hints",
 			toolName: "call_tool",
 			arguments: map[string]interface{}{
 				"tool_name":  "annotated_backend",
 				"parameters": map[string]interface{}{},
 			},
-			allowed:           true,
-			cacheAnnotation:   &authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)},
-			expectHandlerHit:  true,
-			expectStatus:      http.StatusOK,
-			expectAnnotations: true,
+			allowed:          true,
+			cacheAnnotation:  &authorizers.ToolAnnotations{DestructiveHint: boolPtr(false)},
+			expectHandlerHit: true,
+			expectStatus:     http.StatusOK,
+			wantAnnotations: &authorizers.ToolAnnotations{
+				ReadOnlyHint:    boolPtr(false),
+				DestructiveHint: boolPtr(false),
+				IdempotentHint:  boolPtr(false),
+				OpenWorldHint:   boolPtr(true),
+			},
 		},
 		{
 			// call_tool with no tool_name arg falls through to the find_tool path:
@@ -2039,7 +2135,7 @@ func TestHandleToolsCall(t *testing.T) {
 			expectStatus:     http.StatusOK,
 		},
 		{
-			name:     "normal tool (not pass-through) — authorized, next called",
+			name:     "normal tool (not pass-through) — authorized, next called, MCP defaults for never-listed tool",
 			toolName: "weather",
 			arguments: map[string]interface{}{
 				"location": "NYC",
@@ -2047,6 +2143,7 @@ func TestHandleToolsCall(t *testing.T) {
 			allowed:          true,
 			expectHandlerHit: true,
 			expectStatus:     http.StatusOK,
+			wantAnnotations:  authorizers.WithMCPDefaults(nil),
 		},
 		{
 			name:     "normal tool (not pass-through) — denied, 403",
@@ -2068,7 +2165,7 @@ func TestHandleToolsCall(t *testing.T) {
 			// For call_tool tests that expect annotations, cache them under the inner tool name.
 			if tc.cacheAnnotation != nil {
 				innerName, _ := tc.arguments["tool_name"].(string)
-				cache.Set(innerName, tc.cacheAnnotation)
+				seedCache(cache, innerName, tc.cacheAnnotation)
 			}
 
 			stub := &stubAuthorizer{allowed: tc.allowed}
@@ -2109,10 +2206,11 @@ func TestHandleToolsCall(t *testing.T) {
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)
-			if tc.expectAnnotations {
-				ann := authorizers.ToolAnnotationsFromContext(ctxInHandler)
-				require.NotNil(t, ann)
-				assert.Equal(t, tc.cacheAnnotation, ann)
+			if tc.expectHandlerHit {
+				assert.Equal(t, tc.wantAnnotations, authorizers.ToolAnnotationsFromContext(ctxInHandler))
+			}
+			if stub.calls > 0 && tc.wantAnnotations != nil {
+				assert.Equal(t, tc.wantAnnotations, authorizers.ToolAnnotationsFromContext(stub.lastCtx))
 			}
 		})
 	}

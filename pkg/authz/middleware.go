@@ -213,8 +213,10 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 //
 // An in-memory annotation cache is maintained per middleware instance. When a
 // tools/list response passes through, tool annotations are captured. When a
-// subsequent tools/call request arrives, the cached annotations are injected into
-// the request context so that authorizers can use them for policy decisions.
+// subsequent tools/call request arrives, the cached annotations, with the MCP
+// default for every hint the tool does not declare, are injected into the
+// request context so that authorizers can use them for policy decisions. A tool
+// this instance has never listed gets all four defaults.
 //
 // The authorizer parameter should implement the authorizers.Authorizer interface,
 // which can be created using authz.CreateMiddlewareFromConfig() or directly
@@ -326,7 +328,8 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		}
 
 		// For non-list, non-tool operations, perform authorization using parsed data.
-		authorizeAndServe(w, r, a, annotationCache,
+		// These carry no tool annotations.
+		authorizeAndServe(w, r, a,
 			featureOp.Feature, featureOp.Operation,
 			parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
 	})
@@ -497,25 +500,23 @@ func authorizeDerivedAndServe(
 	next.ServeHTTP(w, r)
 }
 
-// authorizeAndServe injects tool annotations from the cache, authorizes the request,
-// and calls next if authorized. It handles both the unauthorized response and the
-// successful serve path, so callers do not need to do either after calling this.
+// authorizeAndServe authorizes the request with the context r carries and calls
+// next if authorized. It adds no tool annotations; handleToolsCall injects them
+// for tools/call before calling it. It handles both the unauthorized response and
+// the successful serve path, so callers do not need to do either after calling
+// this.
 func authorizeAndServe(
 	w http.ResponseWriter,
 	r *http.Request,
 	a authorizers.Authorizer,
-	annotationCache *AnnotationCache,
 	feature authorizers.MCPFeature,
 	operation authorizers.MCPOperation,
 	msgID interface{},
-	toolName string,
+	resourceID string,
 	args map[string]interface{},
 	next http.Handler,
 ) {
-	if ann := annotationCache.Get(toolName); ann != nil {
-		r = r.WithContext(authorizers.WithToolAnnotations(r.Context(), ann))
-	}
-	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, toolName, args)
+	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, resourceID, args)
 	if err != nil || !authorized {
 		handleUnauthorized(w, msgID, err)
 		return
@@ -533,7 +534,8 @@ func authorizeAndServe(
 //   - find_tool (and other pass-through tools without a tool_name): allowed through
 //     as a discovery operation with no policy check.
 //
-// For normal tools: injects annotations from the cache and authorizes before serving.
+// For normal tools, and for the inner tool of call_tool, the tool's annotations are
+// injected (see withToolCallAnnotations) and the call is authorized before serving.
 func handleToolsCall(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -563,8 +565,8 @@ func handleToolsCall(
 			return
 		}
 		if input.ToolName != "" {
-			// call_tool: authorize the real backend tool name.
-			authorizeAndServe(w, r, a, annotationCache,
+			// call_tool: authorize the real backend tool name, with its annotations.
+			authorizeAndServe(w, withToolCallAnnotations(r, annotationCache, input.ToolName), a,
 				featureOp.Feature, featureOp.Operation,
 				parsedRequest.ID, input.ToolName, input.Parameters, next)
 			return
@@ -585,7 +587,7 @@ func handleToolsCall(
 	}
 
 	// Normal tool: inject annotations and authorize.
-	authorizeAndServe(w, r, a, annotationCache,
+	authorizeAndServe(w, withToolCallAnnotations(r, annotationCache, parsedRequest.ResourceID), a,
 		featureOp.Feature, featureOp.Operation,
 		parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
 }
@@ -649,4 +651,18 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	authzMw := &FactoryMiddleware{middleware: middleware}
 	runner.AddMiddleware(config.Type, authzMw)
 	return nil
+}
+
+// withToolCallAnnotations returns r with the annotations a tools/call for toolName
+// is authorized against: the hints the tool declared in a tools/list response seen
+// by this cache, with the MCP default for every hint it did not declare. A tool the
+// cache has never seen gets all four defaults, so a hint-based forbid applies to it
+// whether or not anyone has listed tools. The cached value is not modified.
+func withToolCallAnnotations(r *http.Request, annotationCache *AnnotationCache, toolName string) *http.Request {
+	ann, listed := annotationCache.Lookup(toolName)
+	if !listed {
+		slog.Debug("tool not seen in a tools/list on this proxy; applying MCP default annotations",
+			"tool", toolName)
+	}
+	return r.WithContext(authorizers.WithToolAnnotations(r.Context(), authorizers.WithMCPDefaults(ann)))
 }

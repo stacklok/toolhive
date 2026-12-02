@@ -634,8 +634,10 @@ When an embedder enables sign-in tools, vMCP lists a sign-in tool for a backend
 whose user has not connected their account (see
 [Virtual MCP](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends)).
 Cedar sees it as any other tool: `Tool::"github_sign_in"` with the parent
-`Backend::"github"`. It has no annotations. Listing it needs `read_tool` and
-calling it needs `call_tool`, as for any tool. The answer vMCP gives to a call
+`Backend::"github"`. It declares no annotations, so a call to it is evaluated
+with the MCP default hints (see
+[Tool annotation attributes](#tool-annotation-attributes)). Listing it needs
+`read_tool` and calling it needs `call_tool`, as for any tool. The answer vMCP gives to a call
 without a call-bound token for the sign-in name of a backend that is no longer
 pending ("No sign-in is pending") is authorized the same way, as a tool of the
 backend, so the permits below cover it. A caller with nothing admitted on the
@@ -652,8 +654,8 @@ permit(
 );
 ```
 
-Policies that admit tools by annotation do not match the sign-in tool, because it
-has none. Users then see no sign-in tool for that backend. To show it, add a
+Policies that admit tools by annotation do not list the sign-in tool, because it
+declares none. Users then see no sign-in tool for that backend. To show it, add a
 permit for its name with the same principal condition as the backend's other
 permits:
 
@@ -663,6 +665,18 @@ permit(
   action in [Action::"call_tool", Action::"read_tool"],
   resource in Backend::"github"
 ) when { resource.name == "github_sign_in" };
+```
+
+A `forbid` keyed on the default hints, such as the destructive-tool `forbid` in
+[Tool annotation attributes](#tool-annotation-attributes), also refuses calls to
+the sign-in tool, because the tool declares no hints and is evaluated with the
+defaults. A `permit` cannot override a `forbid`, so exempt the sign-in tool in the
+`forbid` itself:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource)
+when { resource has destructiveHint && resource.destructiveHint == true }
+unless { resource.name == "github_sign_in" };
 ```
 
 A policy that lists tool names admits the sign-in tool only when the list names
@@ -681,6 +695,18 @@ the backend's other tools. Otherwise users who cannot use the backend still see
 its sign-in tool. Avoid an unscoped `resource.name like "*_sign_in"` when
 backends differ in who may use them, because it shows every backend's sign-in
 tool to every user it matches.
+
+A hint-based `forbid`, such as the guarded `destructiveHint` rule in
+[Tool annotation attributes](#tool-annotation-attributes), lists the sign-in
+tool but refuses calls to it, because the default hints make it destructive. A
+permit cannot override a forbid, so exempt the sign-in tool in the forbid
+itself:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  resource has destructiveHint && resource.destructiveHint == true
+} unless { resource.name == "github_sign_in" };
+```
 
 ##### Allow a specific prompt
 
@@ -1521,6 +1547,95 @@ permit(principal, action == Action::"call_tool", resource == Tool::"sensitive_da
 
 This policy allows clients with the "data_analyst" role to access the sensitive_data tool, but only if their clearance level (from JWT claims) is sufficient for the requested data level (from tool arguments). Both values must be JSON numbers with at most four fractional digits and within about +/-922337203685477.5, or the request is denied.
 
+#### Tool annotation attributes
+
+For `call_tool`, the Cedar resource has the MCP tool hints as attributes:
+`readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`. The HTTP PDP
+authorizer receives the same values as `context.mcp.annotations`, whatever the
+`include_args` and `include_operation` settings are. A `tools/call` request
+does not carry them, so the proxy records them from `tools/list` responses and looks them
+up by tool name when a call arrives. The record is kept per proxy instance and is shared
+by all users of that instance. Each `tools/list` response, including each page, is merged
+into it, and nothing is removed.
+
+Every `tools/call` is authorized with all four attributes. A hint the tool declared in a
+`tools/list` response keeps its value. Every other hint takes the MCP default:
+`readOnlyHint` false, `destructiveHint` true, `idempotentHint` false and `openWorldHint`
+true. That covers hints a listed tool leaves out, a listed tool that declares no hints,
+and every hint of a tool this proxy instance has not listed yet. The MCP specification
+defines the same defaults in every version that has tool annotations. Tool names are
+matched exactly, so a call that spells the name differently from the list (for example, a
+different letter case) is treated as unlisted.
+
+One default depends on another hint: a tool that declares `readOnlyHint` true and does
+not declare `destructiveHint` gets `destructiveHint` false. The specification gives
+`destructiveHint` meaning only when `readOnlyHint` is false, and a tool that does not
+modify its environment cannot destroy anything in it. A declared `destructiveHint` is
+always kept. A tool with no `readOnlyHint` gets `readOnlyHint` false and therefore
+`destructiveHint` true.
+
+This applies to `thv run` and to the proxies the operator deploys, through the
+authorization middleware, and to Virtual MCP, whose admission takes the hints from the
+tool it advertises and gives a name it does not advertise all four defaults.
+
+When a tool has not been listed, the proxy writes a debug log line, "tool not seen in a
+tools/list on this proxy; applying MCP default annotations", with the tool name. Look for
+it when a call is denied unexpectedly.
+
+Prompts and resources have no annotation attributes. The `tools/list` filter, which
+decides which tools a user sees, evaluates each tool with only the hints it declares and
+applies no defaults. Under a hint-based `forbid` on `call_tool`, a tool that does not
+declare the hint can therefore be listed while its calls are refused.
+
+Write policies that block risky tools as `forbid` rules guarded by `has`:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  resource has destructiveHint && resource.destructiveHint == true
+};
+```
+
+Guidance:
+
+- Guard every attribute with `has`, and use `forbid` rules, not `permit` rules, to block
+  risky tools. A `tools/call` always has all four attributes, but the `tools/list` filter
+  sees only the hints a tool declares. There, an unguarded `resource.destructiveHint` is an
+  evaluation error for a tool that does not declare it, and ToolHive denies the request on
+  any evaluation error, which hides the tool.
+- `destructiveHint` and `idempotentHint` only mean something when `readOnlyHint` is false.
+  A tool that declares only `readOnlyHint: true` gets `destructiveHint` false, so the
+  `forbid` above allows it.
+- A `permit` that matches the default values also matches every tool that does not
+  declare the hint, listed or not. For example, `readOnlyHint == false`,
+  `destructiveHint == true`, `destructiveHint != false`, `openWorldHint == true` and
+  `idempotentHint == false` all match a call to a tool that declares no hints. "Role X may
+  use mutating tools" therefore also admits tools that declare nothing.
+- A rule such as `forbid ... when { !(resource has destructiveHint) }` ("deny tools that
+  declare no hint") never matches a `tools/call`, because every call has all four
+  attributes. It only hides such tools from `tools/list`. Use the guarded `forbid` above,
+  which refuses calls to tools that do not declare `destructiveHint`.
+- An allow-list written as `permit ... when { resource has readOnlyHint && resource.readOnlyHint == true }`
+  denies every tool that does not declare `readOnlyHint` true, listed or not.
+- Hint policies assume an honest backend. A backend can list a destructive tool as
+  `destructiveHint: false`. The MCP specification says clients must treat annotations from
+  untrusted servers as untrusted.
+
+Under a hint-based `forbid`, a tool whose declared hints would let it through is still
+denied for a client until a `tools/list` response reaches that proxy instance, because
+until then it has only the default hints. A tool that declares no hints is denied either
+way. This affects:
+
+- clients that call tools within the cache lifetime of a list obtained before a proxy
+  restart, rollout or scale-up, and clients that keep tool lists across sessions or
+  reconnects (for example, with Redis-backed sessions that survive a proxy pod restart);
+- requests spread across replicas with no session affinity, when the list went to a
+  different replica. `sessionAffinity: ClientIP` does not help behind an ingress or load
+  balancer, because the Service then sees the ingress address, not the client's;
+- scripted or agent clients that call fixed tool names and never list tools.
+
+Virtual MCP takes hints from its own aggregated tool list on every call, so none of these
+apply to it.
+
 ### Advanced Cedar topics
 
 #### Entity attributes
@@ -1721,6 +1836,7 @@ PORC:
 | MCP operation type | `context.mcp.operation` | The MCP operation - requires `include_operation: true` |
 | MCP resource ID | `context.mcp.resource_id` | The resource identifier - requires `include_operation: true` |
 | Tool arguments | `context.mcp.args` | Tool/prompt arguments - requires `include_args: true` |
+| Tool hints | `context.mcp.annotations` | `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` for `tool` requests. A `tools/call` always carries all four, with the MCP default for each hint the tool does not declare. The checks that filter `tools/list` carry only the hints a tool declares, and no `annotations` key for a tool that declares none. See [Tool annotation attributes](#tool-annotation-attributes) |
 
 ### Example PORC expressions
 

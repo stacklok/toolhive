@@ -15,9 +15,17 @@ import (
 // *AnnotationCache is a no-op that returns zero values.
 //
 // The cache is populated from tools/list responses (via SetFromToolsList)
-// and read during tools/call authorization (via Get). This bridges the gap
+// and read during tools/call authorization (via Lookup). This bridges the gap
 // between the two separate HTTP requests: annotations are visible in the
 // tools/list response but absent from the tools/call request body.
+//
+// Each tools/list response is merged into the cache; nothing is evicted. A
+// tool is recorded even if it declares no hints, so a Lookup miss means only
+// that this cache has never seen the tool in a tools/list response. The cache
+// is bounded by the tool set of the backend.
+//
+// The cache stores hints as declared. It does not apply the MCP defaults; the
+// middleware does that for every tools/call, listed or not.
 type AnnotationCache struct {
 	mu    sync.RWMutex
 	tools map[string]*authorizers.ToolAnnotations
@@ -30,19 +38,42 @@ func NewAnnotationCache() *AnnotationCache {
 	}
 }
 
-// Get retrieves annotations for a tool by name. Returns nil if the tool
-// is not cached or if the cache itself is nil.
-func (c *AnnotationCache) Get(toolName string) *authorizers.ToolAnnotations {
+// Lookup returns the cached hints for a tool and whether the tool has been
+// listed. A listed tool that declares no hints returns (nil, true). A tool
+// that was never listed returns (nil, false). A nil cache has listed nothing,
+// so it returns (nil, false) for every name.
+//
+// The returned hints are exactly what the tools/list response declared. The
+// authorization middleware fills in the MCP default for every missing hint
+// (see authorizers.WithMCPDefaults) before it authorizes a tools/call.
+// Callers must not modify the returned value, because it is shared.
+func (c *AnnotationCache) Lookup(toolName string) (ann *authorizers.ToolAnnotations, listed bool) {
 	if c == nil {
-		return nil
+		return nil, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.tools[toolName]
+	ann, listed = c.tools[toolName]
+	return ann, listed
 }
 
-// Set stores annotations for a single tool. It is a no-op if the cache
-// is nil.
+// Get returns the cached hints for a tool, as Lookup does, without reporting
+// whether the tool was listed. It returns nil for a tool that declares no
+// hints and for a tool that was never listed.
+//
+// Deprecated: Use Lookup, which tells the two nil cases apart. Get will be
+// removed in a future release.
+func (c *AnnotationCache) Get(toolName string) *authorizers.ToolAnnotations {
+	ann, _ := c.Lookup(toolName)
+	return ann
+}
+
+// Set records one tool as listed with the given hints. A nil annotations
+// records a listed tool that declares no hints. The cache keeps the pointer
+// and does not modify it. It is a no-op if the cache is nil.
+//
+// Deprecated: Use SetFromToolsList, which records tools as a tools/list
+// response declares them. Set will be removed in a future release.
 func (c *AnnotationCache) Set(toolName string, annotations *authorizers.ToolAnnotations) {
 	if c == nil {
 		return
@@ -52,31 +83,26 @@ func (c *AnnotationCache) Set(toolName string, annotations *authorizers.ToolAnno
 	c.tools[toolName] = annotations
 }
 
-// SetFromToolsList extracts annotations from a tools/list response and
-// replaces the entire cache contents. The full replacement ensures that
-// tools whose annotations were removed in a subsequent tools/list response
-// do not retain stale cached entries.
-//
-// Only tools that have at least one non-nil annotation hint are cached;
-// tools with all-nil hints (the zero value) are skipped to avoid
-// unnecessary memory consumption.
+// SetFromToolsList merges the tools of a tools/list response into the cache.
+// Tools in the response are added or overwritten with their current hints;
+// tools absent from the response keep their entries. Tools that declare no
+// hints are recorded with a nil entry so Lookup can tell them from tools
+// that were never listed.
 //
 // This method is a no-op if the cache is nil.
 func (c *AnnotationCache) SetFromToolsList(tools []mcp.Tool) {
 	if c == nil {
 		return
 	}
-	newTools := make(map[string]*authorizers.ToolAnnotations, len(tools))
-	for i := range tools {
-		ann := &tools[i].Annotations
-		if !hasAnyHint(ann) {
-			continue
-		}
-		newTools[tools[i].Name] = convertMCPAnnotation(ann)
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tools = newTools
+	for i := range tools {
+		var entry *authorizers.ToolAnnotations
+		if ann := &tools[i].Annotations; hasAnyHint(ann) {
+			entry = convertMCPAnnotation(ann)
+		}
+		c.tools[tools[i].Name] = entry
+	}
 }
 
 // hasAnyHint reports whether the MCP tool annotation has at least one

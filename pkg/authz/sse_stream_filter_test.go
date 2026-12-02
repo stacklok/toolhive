@@ -898,22 +898,25 @@ func TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST(t *testing.T) {
 				"delete_database": {authorized: false},
 			}}
 			cache := NewAnnotationCache()
-			cached := &authorizers.ToolAnnotations{}
-			cache.Set("previously-cached-tool", cached)
+			cache.SetFromToolsList([]mcp.Tool{{Name: "previously-cached-tool"}})
 
 			got := tc.serve(t, authorizer, cache)
 
 			assert.Contains(t, got, "weather")
 			assert.NotContains(t, got, "delete_database", "an unauthorized find_tool entry must be removed")
+			_, previouslyListed := cache.Lookup("previously-cached-tool")
+			assert.True(t, previouslyListed, "earlier entries must be kept")
 			if tc.expectCacheWritten {
-				require.NotNil(t, cache.Get("delete_database"))
-				assert.True(t, *cache.Get("delete_database").ReadOnlyHint)
-				assert.Nil(t, cache.Get("previously-cached-tool"), "the answer replaces the cached annotations")
+				ann, listed := cache.Lookup("delete_database")
+				require.True(t, listed)
+				require.NotNil(t, ann)
+				assert.True(t, *ann.ReadOnlyHint)
 				return
 			}
-			assert.Nil(t, cache.Get("weather"), "an answer recognized by shape must not write annotations")
-			assert.Nil(t, cache.Get("delete_database"), "an answer recognized by shape must not write annotations")
-			assert.Same(t, cached, cache.Get("previously-cached-tool"), "the cached annotations must be left unchanged")
+			_, listed := cache.Lookup("weather")
+			assert.False(t, listed, "an answer recognized by shape must not write annotations")
+			_, listed = cache.Lookup("delete_database")
+			assert.False(t, listed, "an answer recognized by shape must not write annotations")
 		})
 	}
 }

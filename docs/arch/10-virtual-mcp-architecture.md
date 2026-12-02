@@ -196,7 +196,9 @@ pending backend. Passing a nil `name` uses the default naming. See
 - The title is `Connect <backend ID>`. The description is built only from the
   operator-set backend ID, never from anything the backend reports.
 - The input schema is `{"type":"object","additionalProperties":false}`. The tool
-  has no annotations, so policies that admit tools by annotation do not match it.
+  declares no annotations, so policies that admit tools by annotation do not list
+  it, and a call to it is admitted with the MCP default hints (destructive,
+  open-world), which a hint-based `forbid` refuses.
 - The tool is added after conflict resolution and is not removed by tool
   filters, `excludeAll`, or the default tool visibility. Authorization still
   applies to it like to any tool.

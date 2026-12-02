@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 )
@@ -348,4 +351,101 @@ func TestFactory_ConfigKeyMatchesStructTag(t *testing.T) {
 	if cfg.Options == nil {
 		t.Fatal("Config.Options must be set after Unmarshal — if nil, Factory.ConfigKey() and the Options struct tag have drifted apart")
 	}
+}
+
+func TestAuthorizer_ToolAnnotationsInPORC(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		annotations     *authorizers.ToolAnnotations
+		feature         authorizers.MCPFeature
+		operation       authorizers.MCPOperation
+		wantAnnotations map[string]interface{} // nil = no annotations key at all
+	}{
+		{
+			name:        "MCP default hints for a tool that declares none",
+			annotations: authorizers.WithMCPDefaults(nil),
+			feature:     authorizers.MCPFeatureTool,
+			operation:   authorizers.MCPOperationCall,
+			wantAnnotations: map[string]interface{}{
+				"readOnlyHint":    false,
+				"destructiveHint": true,
+				"idempotentHint":  false,
+				"openWorldHint":   true,
+			},
+		},
+		{
+			name:        "declared hints with MCP defaults for the rest",
+			annotations: authorizers.WithMCPDefaults(&authorizers.ToolAnnotations{DestructiveHint: boolPtr(false)}),
+			feature:     authorizers.MCPFeatureTool,
+			operation:   authorizers.MCPOperationCall,
+			wantAnnotations: map[string]interface{}{
+				"readOnlyHint":    false,
+				"destructiveHint": false,
+				"idempotentHint":  false,
+				"openWorldHint":   true,
+			},
+		},
+		{
+			name:        "no annotations key when the context carries none",
+			annotations: nil,
+			feature:     authorizers.MCPFeatureTool,
+			operation:   authorizers.MCPOperationCall,
+		},
+		{
+			name:        "no annotations key for prompts even if the context carries some",
+			annotations: &authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)},
+			feature:     authorizers.MCPFeaturePrompt,
+			operation:   authorizers.MCPOperationGet,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got PORC
+			server := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, r *nethttp.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("Failed to decode PORC: %v", err)
+				}
+				_ = json.NewEncoder(w).Encode(DecisionResponse{Allow: true})
+			}))
+			defer server.Close()
+
+			authz, err := NewAuthorizer(ConfigOptions{
+				HTTP:         &ConnectionConfig{URL: server.URL},
+				ClaimMapping: "mpe",
+			}, "test")
+			require.NoError(t, err)
+			defer authz.Close()
+
+			ctx := auth.WithIdentity(context.Background(), &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+				Claims: map[string]interface{}{"sub": "user@example.com"},
+			}})
+			if tt.annotations != nil {
+				ctx = authorizers.WithToolAnnotations(ctx, tt.annotations)
+			}
+
+			_, err = authz.AuthorizeWithJWTClaims(ctx, tt.feature, tt.operation, "tool", nil)
+			require.NoError(t, err)
+
+			mcpCtx := mcpContext(got)
+			if tt.wantAnnotations == nil {
+				assert.NotContains(t, mcpCtx, "annotations")
+				return
+			}
+			assert.Equal(t, tt.wantAnnotations, mcpCtx["annotations"])
+		})
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// mcpContext returns porc["context"]["mcp"], or an empty map if absent.
+func mcpContext(porc PORC) map[string]interface{} {
+	porcCtx, _ := porc["context"].(map[string]interface{})
+	mcpCtx, _ := porcCtx["mcp"].(map[string]interface{})
+	return mcpCtx
 }

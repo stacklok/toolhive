@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -409,6 +410,117 @@ func TestBufferAndValidateResponse(t *testing.T) {
 				assert.Equal(t, validResult, string(got))
 				assert.Equal(t, limit, resp.ContentLength)
 				assert.Equal(t, strconv.Itoa(len(validResult)), resp.Header.Get("Content-Length"))
+			}
+		})
+	}
+}
+
+// TestTransparentProxyRefusesUnexpectedEventStream checks which request methods
+// may receive a 2xx event stream from the backend, per transport type, and that a
+// refused stream is answered with 502, carries none of the stream, and is closed
+// toward the backend.
+func TestTransparentProxyRefusesUnexpectedEventStream(t *testing.T) {
+	t.Parallel()
+
+	const (
+		sse        = "sse"
+		streamable = "streamable-http"
+		event      = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"secret\"}]}}\n\n"
+		pingBody   = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	)
+	eventStream := []string{"text/event-stream"}
+
+	tests := []struct {
+		name          string
+		transportType string
+		method        string
+		status        int
+		contentTypes  []string
+		expectRefused bool
+	}{
+		{"sse GET passes", sse, http.MethodGet, http.StatusOK, eventStream, false},
+		{"sse POST refused", sse, http.MethodPost, http.StatusOK, eventStream, true},
+		{"sse OPTIONS refused", sse, http.MethodOptions, http.StatusOK, eventStream, true},
+		{"sse DELETE refused", sse, http.MethodDelete, http.StatusOK, eventStream, true},
+		{"sse HEAD refused", sse, http.MethodHead, http.StatusOK, eventStream, true},
+		{"sse POST answered 202 without a stream passes", sse, http.MethodPost, http.StatusAccepted, nil, false},
+		{"sse POST non-2xx stream passes", sse, http.MethodPost, http.StatusNotFound, eventStream, false},
+		{"streamable-http GET passes", streamable, http.MethodGet, http.StatusOK, eventStream, false},
+		{"streamable-http POST passes", streamable, http.MethodPost, http.StatusOK, eventStream, false},
+		{"streamable-http OPTIONS refused", streamable, http.MethodOptions, http.StatusOK, eventStream, true},
+		{"streamable-http DELETE refused", streamable, http.MethodDelete, http.StatusOK, eventStream, true},
+		{"streamable-http HEAD refused", streamable, http.MethodHead, http.StatusOK, eventStream, true},
+		{"streamable-http OPTIONS with media type parameters refused", streamable, http.MethodOptions,
+			http.StatusOK, []string{"Text/Event-Stream; charset=utf-8"}, true},
+		{"streamable-http OPTIONS with second Content-Type refused", streamable, http.MethodOptions,
+			http.StatusOK, []string{"application/json", "text/event-stream"}, true},
+		{"streamable-http DELETE without a stream passes", streamable, http.MethodDelete, http.StatusOK, []string{"text/plain"}, false},
+		{"unspecified transport POST passes", "", http.MethodPost, http.StatusOK, eventStream, false},
+		{"unspecified transport DELETE refused", "", http.MethodDelete, http.StatusOK, eventStream, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// A refused stream is held open until the proxy closes it, which cancels
+			// the backend request. Any other response ends after its one event. The
+			// request body is read first: the server notices a closed connection only
+			// once it has.
+			released := make(chan struct{})
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				for _, ct := range tc.contentTypes {
+					w.Header().Add("Content-Type", ct)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, event)
+				w.(http.Flusher).Flush()
+				if tc.expectRefused {
+					select {
+					case <-r.Context().Done():
+						close(released)
+					case <-time.After(10 * time.Second):
+					}
+				}
+			}))
+			t.Cleanup(backend.Close)
+
+			p := NewTransparentProxy("127.0.0.1", 0, backend.URL, nil, nil, nil,
+				false, false, tc.transportType, nil, nil, "", false)
+			t.Cleanup(func() { _ = p.sessionManager.Stop() })
+			target, err := url.Parse(backend.URL)
+			require.NoError(t, err)
+			transport := &http.Transport{DisableKeepAlives: true}
+			t.Cleanup(transport.CloseIdleConnections)
+			handler := &httputil.ReverseProxy{
+				Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
+				Transport: newTracingTransport(transport, p),
+			}
+
+			var body io.Reader
+			if tc.method == http.MethodPost {
+				body = strings.NewReader(pingBody)
+			}
+			req := httptest.NewRequest(tc.method, "/sse", body)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if !tc.expectRefused {
+				assert.Equal(t, tc.status, rec.Code)
+				if tc.method != http.MethodHead {
+					assert.Contains(t, rec.Body.String(), "secret", "an allowed response must pass unchanged")
+				}
+				return
+			}
+			assert.Equal(t, http.StatusBadGateway, rec.Code)
+			assert.NotContains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+			assert.NotContains(t, rec.Body.String(), "secret", "no part of a refused stream may reach the client")
+			assert.NotContains(t, rec.Body.String(), "data:")
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the refused stream was not closed toward the backend")
 			}
 		})
 	}

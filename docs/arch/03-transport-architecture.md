@@ -187,6 +187,42 @@ Current admission is stricter than base JSON-RPC:
 - Invalid envelopes and unreadable bodies return `400`; bodies exceeding the configured limit return `413`.
 - Only a `POST` body is parsed as an MCP message. A request carrying a body on any other method (matched case-sensitively, so `post` is not `POST`) is rejected with `400` rather than forwarded unparsed: forwarding it would skip the request-level middleware that act on the parsed message. Bodyless `GET` (SSE stream), `DELETE` (session termination), and `OPTIONS` (CORS preflight) pass through unchanged; method-specific `405`/`Allow` responses stay with the transport handlers, which know the methods their endpoint serves.
 
+##### Request methods
+
+The backend-forwarding handler accepts only the methods an MCP HTTP transport
+uses: `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively.
+Any other method, including a lower-case spelling such as `get`, is answered
+with `405 Method Not Allowed` and an `Allow` header before any middleware runs,
+and never reaches the backend. A workload on the legacy `sse` transport also
+refuses `DELETE`, which that transport does not use, so its `Allow` header
+lists `GET, HEAD, POST, OPTIONS`; `streamable-http` workloads, and `thv proxy`
+with no transport type, keep `DELETE`. When the proxy runs `--stateless`, or a
+request carries the Modern (2026-07-28) `MCP-Protocol-Version`, `GET`, `HEAD`
+and `DELETE` are refused too, with `Allow: POST, OPTIONS`.
+
+The check (`methodGate`) reads only the request line and headers, never the
+body. It exists because Go forwards a method verbatim, and a backend that
+serves its event stream without checking the method would answer `get` or
+`DELETE` with that stream. Middleware that act on the stream match `GET`
+exactly (the authorization stream filter, the instructions middleware and
+audit), so such a stream would reach the client unfiltered. The local routes
+listed above (prefix handlers, `/health`, `/metrics` and `/.well-known/`) sit
+outside the check and keep their own method handling.
+
+The proxy also checks the backend's answer against the request method. A 2xx
+response whose `Content-Type` (any of its values) names `text/event-stream` is
+refused with `502 Bad Gateway` and a plain-text body when the method has no use
+for an event stream: on a legacy `sse` workload, any method other than `GET`,
+`POST` included, since legacy SSE answers a POST with `202` and delivers the
+result on the GET stream; on any other transport type (`streamable-http`, and
+`thv proxy` with no transport type), `OPTIONS`, `DELETE` or `HEAD`. `GET` and
+`POST` keep their event streams there. The refusal happens in the proxy's
+transport (`refuseUnexpectedEventStream`, applied to every response
+`RoundTrip` returns, including recovery replays) before any byte reaches the
+client, and the backend's stream is closed. It is logged at DEBUG. This covers a
+backend that serves its stream whatever the method, which would otherwise hand
+it out on a method the stream middleware do not act on.
+
 ##### Upstream response validation
 
 When a POST carries a JSON-RPC request with an `id`, the proxy checks the
@@ -711,6 +747,11 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
 `pkg/transport/proxy/httpsse/routing.go`
 
 - Unique client ID per connection, used as the `session_id` in the POST endpoint
+- One middleware chain serves both `/sse` and `/messages`, so a stateful
+  middleware sees a client's stream and its posts through the same instance:
+  the authorization middleware applies tool annotations learned from a
+  `tools/list` answer on the stream to `tools/call` requests posted to
+  `/messages`. `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)

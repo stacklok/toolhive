@@ -120,6 +120,11 @@ func TestSessionOwnershipHTTP(t *testing.T) {
 						if token == "" {
 							want = 401
 						}
+						if transport == "sse" && method == http.MethodDelete {
+							// Legacy SSE has no DELETE, so the proxy refuses it
+							// before authentication runs.
+							want = http.StatusMethodNotAllowed
+						}
 						require.Equal(t, want, resp.StatusCode)
 						require.NotContains(t, string(data), sid)
 						require.NotContains(t, string(data), "issuer")

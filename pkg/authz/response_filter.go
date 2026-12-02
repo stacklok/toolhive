@@ -47,6 +47,12 @@ type ResponseFilteringWriter struct {
 	// selectMethod, set only by the event-stream writer, names the list filter for a
 	// clean response from its result shape when method is "". Nil on the POST path.
 	selectMethod func(result json.RawMessage) (string, error)
+	// findToolByShape, set only by the event-stream writer, marks a find_tool answer
+	// recognized by the shape of its result rather than by the request it answers.
+	// Any tool's output can take that shape, so such an answer is filtered but does
+	// not write the annotation cache. The POST path knows the request was a call to
+	// find_tool and leaves it false.
+	findToolByShape bool
 }
 
 // responseMethod returns the list filter for a clean response. A writer with a fixed
@@ -1663,8 +1669,11 @@ func (rfw *ResponseFilteringWriter) filterFindToolResponse(response *jsonrpc2.Re
 	// Populate annotation cache before filtering, mirroring filterToolsResponse.
 	// Subsequent call_tool requests use these annotations for Cedar when-clause evaluation
 	// (e.g. resource.readOnlyHint). The cache is populated from the unfiltered list so
-	// that annotations are available even for tools that Cedar will deny.
-	rfw.annotationCache.SetFromToolsList(textOutput.output.Tools)
+	// that annotations are available even for tools that Cedar will deny. An answer
+	// recognized by shape alone may be another tool's output, so it does not write it.
+	if !rfw.findToolByShape {
+		rfw.annotationCache.SetFromToolsList(textOutput.output.Tools)
+	}
 
 	authorizedIndexes := authorizedToolIndexes(rfw.request.Context(), rfw.authorizer, textOutput.output.Tools)
 

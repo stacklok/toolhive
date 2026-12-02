@@ -325,6 +325,11 @@ func (s *service) fetchEmbeddedOCI(ctx context.Context, reference string) (*fetc
 	if err != nil {
 		return nil, httperr.WithCode(fmt.Errorf("invalid OCI reference: %w", err), http.StatusBadRequest)
 	}
+	// Same SSRF defense as a regular OCI install: a toolhive.requires entry
+	// must not make the server pull from localhost or a private address.
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+		return nil, err
+	}
 	ociRef := qualifiedOCIRef(ref)
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
@@ -513,9 +518,12 @@ func writeEmbeddedCopy(parent string, fetched *fetchedEmbed, replaceable bool) e
 
 // ensureReplaceableEmbedded refuses to replace a path that is not an earlier
 // embedded copy: the requiring skill may ship a file or directory with the
-// same name as its dependency. A project-scoped install decides from the
-// lock (replaceable); a user-scoped one, which has no lock, from the marker
-// file an embedded copy carries. root is the requiring skill's directory.
+// same name as its dependency. The path must carry the marker file an
+// embedded copy has; a project-scoped install additionally needs the lock to
+// record the dependency as embedded (replaceable), so a new release that
+// ships its own directory of that name is never overwritten. A user-scoped
+// install, which has no lock, relies on the marker alone. root is the
+// requiring skill's directory.
 func ensureReplaceableEmbedded(root *os.Root, name string, replaceable bool) error {
 	if _, err := root.Lstat(name); errors.Is(err, os.ErrNotExist) {
 		return nil

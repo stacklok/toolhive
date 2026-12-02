@@ -107,10 +107,7 @@ func (s *service) embedIfRequested(
 	if err != nil {
 		return nil, err
 	}
-	if err := deps.countEmbedded(sk.Metadata.Name, len(parsed.Requires)); err != nil {
-		return nil, err
-	}
-	embedded, err := s.embedForProject(ctx, opts, sk, parsed)
+	embedded, err := s.embedForProject(ctx, opts, sk, parsed, deps)
 	if err != nil {
 		return nil, fmt.Errorf("embedding dependencies: %w", err)
 	}
@@ -159,6 +156,14 @@ func (s *service) releaseSiblingDependencies(ctx context.Context, sk skills.Inst
 		return err
 	}
 	name := sk.Metadata.Name
+	// The common case — nothing lists sk in requiredBy — needs no rewrite.
+	current, err := lockfile.Load(root)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(current.Skills, func(e lockfile.Entry) bool { return slices.Contains(e.RequiredBy, name) }) {
+		return nil
+	}
 	var released, orphans []string
 	if err := lockfile.Update(root, func(lf *lockfile.Lockfile) error {
 		for _, entry := range lf.Skills {
@@ -174,6 +179,9 @@ func (s *service) releaseSiblingDependencies(ctx context.Context, sk skills.Inst
 	visited := map[string]struct{}{name: {}}
 	if err := s.cascadeUninstall(ctx, orphans, visited, sk.ProjectRoot, sk.Scope); err != nil {
 		return errors.Join(err, restoreRequiredBy(root, name, released))
+	}
+	if len(orphans) == 0 {
+		return nil
 	}
 	return lockfile.Update(root, func(lf *lockfile.Lockfile) error {
 		for _, orphan := range orphans {
@@ -210,6 +218,7 @@ func (s *service) embedForProject(
 	opts skills.InstallOptions,
 	sk skills.InstalledSkill,
 	parsed *skills.ParseResult,
+	deps *depState,
 ) ([]lockfile.EmbeddedEntry, error) {
 	root, err := lockfile.OpenRoot(sk.ProjectRoot)
 	if err != nil {
@@ -229,6 +238,11 @@ func (s *service) embedForProject(
 		if err != nil {
 			return nil, err
 		}
+	}
+	// Charged once the requests are chosen, so the budget counts what is
+	// actually embedded rather than what SKILL.md declares.
+	if err := deps.countEmbedded(sk.Metadata.Name, len(reqs)); err != nil {
+		return nil, err
 	}
 	return s.embedDependencies(ctx, opts, sk, reqs, lf)
 }
@@ -292,7 +306,7 @@ func (s *service) materializeDependencies(
 	}
 
 	for _, dep := range parsed.Requires {
-		if len(deps.completed)+len(deps.active) >= skills.MaxDependencies {
+		if deps.size() >= skills.MaxDependencies {
 			return fmt.Errorf("dependency tree for %q exceeds maximum of %d skills",
 				sk.Metadata.Name, skills.MaxDependencies)
 		}

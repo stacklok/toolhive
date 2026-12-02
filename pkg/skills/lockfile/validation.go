@@ -204,6 +204,12 @@ func validateEmbedded(entry Entry) error {
 		}); err != nil {
 			return fmt.Errorf("embedded: %w", err)
 		}
+		// An embedded dependency is always fetched from an OCI reference or
+		// a git:// URL, never built locally, so sync and reinstall need the
+		// pinned reference to restore it.
+		if emb.ResolvedReference == "" {
+			return fmt.Errorf("embedded %q: resolvedReference is required", emb.Name)
+		}
 		if emb.Path != emb.Name {
 			return fmt.Errorf("embedded %q: path must equal name, got %q", emb.Name, emb.Path)
 		}
@@ -214,6 +220,11 @@ func validateEmbedded(entry Entry) error {
 		// one without it was edited by hand.
 		if emb.Provenance == nil && !emb.Unsigned {
 			return fmt.Errorf("embedded %q: provenance or unsigned is required", emb.Name)
+		}
+		// Only keyless signatures can be embedded; VerifyOCI would fail
+		// closed on a key-pair anchor, but a lock file must not record one.
+		if emb.Provenance != nil && emb.Provenance.PublicKey != "" {
+			return fmt.Errorf("embedded %q: key-pair-signed dependencies cannot be embedded", emb.Name)
 		}
 		if _, dup := names[emb.Name]; dup {
 			return fmt.Errorf("duplicate embedded entry %q", emb.Name)

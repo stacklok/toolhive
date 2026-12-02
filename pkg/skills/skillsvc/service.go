@@ -152,12 +152,18 @@ func (d *depState) countEmbedded(skillName string, n int) error {
 		return nil
 	}
 	d.embedded += n
-	if len(d.completed)+len(d.active)+d.embedded > skills.MaxDependencies {
+	if d.size() > skills.MaxDependencies {
 		return httperr.WithCode(
 			fmt.Errorf("dependency tree for %q exceeds maximum of %d skills", skillName, skills.MaxDependencies),
 			http.StatusUnprocessableEntity)
 	}
 	return nil
+}
+
+// size is the number of dependencies charged against skills.MaxDependencies
+// so far: sibling skills installed or installing, plus embedded copies.
+func (d *depState) size() int {
+	return len(d.completed) + len(d.active) + d.embedded
 }
 
 func newDepState() *depState {

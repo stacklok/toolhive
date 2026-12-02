@@ -98,3 +98,25 @@ func TestResolveOCILatestRejectsPrivateRegistryHost(t *testing.T) {
 		})
 	}
 }
+
+// An embedded toolhive.requires entry is pulled by the server like any other
+// OCI install, so it gets the same registry host check.
+func TestFetchEmbeddedOCIRejectsPrivateRegistryHost(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range privateRegistryRefs {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			ociStore, err := ociskills.NewStore(tempDir(t))
+			require.NoError(t, err)
+
+			svc := New(&storage.NoopSkillStore{},
+				WithOCIStore(ociStore),
+				WithRegistryClient(ocimocks.NewMockRegistryClient(ctrl)),
+			).(*service) //nolint:forcetypeassert // white-box test in the same package
+			_, err = svc.fetchEmbedded(t.Context(), embedRequest{fetch: tt.ref})
+			assertSSRFRejection(t, err)
+		})
+	}
+}

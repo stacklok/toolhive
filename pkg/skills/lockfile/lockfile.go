@@ -508,8 +508,13 @@ func Update(root Root, fn func(*Lockfile) error) error {
 // save should be skipped without reporting an error.
 var errSkipSave = errors.New("lockfile: no changes to save")
 
+// sortEntries orders entries, and each entry's embedded dependencies, by name
+// so the file does not change when a skill reorders its toolhive.requires.
 func sortEntries(entries []Entry) {
 	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
+	for i := range entries {
+		slices.SortFunc(entries[i].Embedded, func(a, b EmbeddedEntry) int { return strings.Compare(a.Name, b.Name) })
+	}
 }
 
 func getNamed(entries []Entry, name string) (Entry, bool) {

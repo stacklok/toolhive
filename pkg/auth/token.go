@@ -26,6 +26,7 @@ import (
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -483,30 +484,14 @@ func (c TokenValidatorConfig) usesProxyTokenHeader() bool {
 	return !IsAuthorizationHeader(c.TokenHeader)
 }
 
-// isValidHeaderName reports whether name is a non-empty RFC 9110 token, the
-// grammar of an HTTP header field name.
-func isValidHeaderName(name string) bool {
-	if name == "" {
-		return false
-	}
-	for _, c := range name {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case strings.ContainsRune("!#$%&'*+-.^_`|~", c):
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// validateTokenHeader checks a non-default token header. Audience is required so
-// a proxy assertion for one application can't be replayed against another.
-func validateTokenHeader(config TokenValidatorConfig) error {
+// validateProxyTokenHeaderConfig checks the request header tokens are read from
+// when it is not Authorization. Audience is required so a proxy assertion for
+// one application can't be replayed against another.
+func validateProxyTokenHeaderConfig(config TokenValidatorConfig) error {
 	if !config.usesProxyTokenHeader() {
 		return nil
 	}
-	if !isValidHeaderName(config.TokenHeader) {
+	if !httpguts.ValidHeaderFieldName(config.TokenHeader) {
 		return fmt.Errorf("token header %q is not a valid HTTP header name", config.TokenHeader)
 	}
 	if config.Audience == "" {
@@ -813,7 +798,7 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 	if err := validateGoogleTokeninfoAudience(config); err != nil {
 		return nil, err
 	}
-	if err := validateTokenHeader(config); err != nil {
+	if err := validateProxyTokenHeaderConfig(config); err != nil {
 		return nil, err
 	}
 	if err := validateUserKeyedReader(config, o); err != nil {
@@ -1553,14 +1538,10 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 
 // buildWWWAuthenticate builds a RFC 6750 / RFC 9728 compliant value for the
 // WWW-Authenticate header from the validator's issuer, resource URL and scopes.
-// See BearerChallenge.Header.
-// resource_metadata is omitted for a proxy token header, since the proxy owns sign-in.
+// See BearerChallenge.Header and BearerChallenge.ForTokenHeader.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
-	resourceURL := v.resourceURL
-	if !IsAuthorizationHeader(v.tokenHeader) {
-		resourceURL = ""
-	}
-	return BearerChallenge{Realm: v.issuer, ResourceURL: resourceURL, Scopes: v.scopes}.
+	return BearerChallenge{Realm: v.issuer, ResourceURL: v.resourceURL, Scopes: v.scopes}.
+		ForTokenHeader(v.tokenHeader).
 		Header(errorCode, errDescription)
 }
 
@@ -1579,7 +1560,21 @@ type BearerChallenge struct {
 	Scopes []string
 }
 
-// Header returns the WWW-Authenticate value. It always includes realm and, if
+// ForTokenHeader returns the challenge a resource sends when it reads tokens
+// from the named request header. For Authorization (or an empty name) it
+// returns c unchanged. For any other header an identity-aware proxy owns
+// sign-in, so it drops realm and resource metadata: a client seeing either
+// would start an OAuth flow of its own against the resource.
+func (c BearerChallenge) ForTokenHeader(header string) BearerChallenge {
+	if IsAuthorizationHeader(header) {
+		return c
+	}
+	c.Realm = ""
+	c.ResourceURL = ""
+	return c
+}
+
+// Header returns the WWW-Authenticate value. It includes realm and, if
 // set, resource_metadata. When errorCode is non-empty ("invalid_request",
 // "invalid_token", or "insufficient_scope"), it appends the error and optional
 // error_description.

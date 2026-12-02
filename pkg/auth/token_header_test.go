@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +64,18 @@ func TestExtractTokenFromHeader(t *testing.T) {
 			header:  testProxyTokenHeader,
 			set:     map[string]string{"Authorization": "Bearer abc"},
 			wantErr: ErrTokenHeaderMissing,
+		},
+		{
+			name:      "proxy header value is trimmed",
+			header:    testProxyTokenHeader,
+			set:       map[string]string{testProxyTokenHeader: "  eyJ.raw.jwt\t"},
+			wantToken: "eyJ.raw.jwt",
+		},
+		{
+			name:      "proxy header keeps a Bearer prefix, so validation refuses it",
+			header:    testProxyTokenHeader,
+			set:       map[string]string{testProxyTokenHeader: "Bearer eyJ.raw.jwt"},
+			wantToken: "Bearer eyJ.raw.jwt",
 		},
 		{
 			name:    "proxy header blank value",
@@ -179,25 +190,13 @@ func TestGetAuthenticationMiddleware_ProxyHeaderDisablesResourceMetadata(t *test
 func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 	t.Parallel()
 
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
-	require.NoError(t, err)
-	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
-	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
-	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
-	keySet := jwk.NewSet()
-	require.NoError(t, keySet.AddKey(key))
-
-	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
-	t.Cleanup(jwksServer.Close)
+	privateKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
 
 	// A second key the issuer never published, standing in for a forger.
 	forgerKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 
-	ctx := context.Background()
-	validator, err := NewTokenValidator(ctx, TokenValidatorConfig{
+	validator, err := NewTokenValidator(context.Background(), TokenValidatorConfig{
 		Issuer:         "test-issuer",
 		Audience:       "test-audience",
 		JWKSURL:        jwksServer.URL,
@@ -217,14 +216,6 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 		_, _ = w.Write([]byte(identity.Subject))
 	}))
 
-	sign := func(t *testing.T, signer *rsa.PrivateKey, claims jwt.MapClaims) string {
-		t.Helper()
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["kid"] = testKeyID
-		s, err := tok.SignedString(signer)
-		require.NoError(t, err)
-		return s
-	}
 	valid := jwt.MapClaims{
 		"iss":   "test-issuer",
 		"aud":   "test-audience",
@@ -253,16 +244,44 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			name: "valid assertion in proxy header",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{testProxyTokenHeader: sign(t, privateKey, valid)}
+				return map[string]string{testProxyTokenHeader: signTestRS256(t, privateKey, valid)}
 			},
 			wantStatus: http.StatusOK,
 			wantBody:   "user-123",
 		},
 		{
-			name: "valid token in Authorization only is rejected",
+			name: "surrounding whitespace on the assertion is trimmed",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{"Authorization": "Bearer " + sign(t, privateKey, valid)}
+				return map[string]string{testProxyTokenHeader: "  " + signTestRS256(t, privateKey, valid) + "\t"}
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "user-123",
+		},
+		{
+			name: "valid token in Authorization only is refused",
+			headers: func(t *testing.T) map[string]string {
+				t.Helper()
+				return map[string]string{"Authorization": "Bearer " + signTestRS256(t, privateKey, valid)}
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "valid Authorization does not rescue an invalid proxy assertion",
+			headers: func(t *testing.T) map[string]string {
+				t.Helper()
+				return map[string]string{
+					"Authorization":      "Bearer " + signTestRS256(t, privateKey, valid),
+					testProxyTokenHeader: signTestRS256(t, forgerKey, valid),
+				}
+			},
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "Bearer prefix in the proxy header is refused",
+			headers: func(t *testing.T) map[string]string {
+				t.Helper()
+				return map[string]string{testProxyTokenHeader: "Bearer " + signTestRS256(t, privateKey, valid)}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -277,7 +296,7 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			name: "forged assertion signed with unpublished key",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{testProxyTokenHeader: sign(t, forgerKey, valid)}
+				return map[string]string{testProxyTokenHeader: signTestRS256(t, forgerKey, valid)}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -285,7 +304,7 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			name: "assertion for another application",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{testProxyTokenHeader: sign(t, privateKey, with(jwt.MapClaims{"aud": "other-app"}))}
+				return map[string]string{testProxyTokenHeader: signTestRS256(t, privateKey, with(jwt.MapClaims{"aud": "other-app"}))}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -293,7 +312,7 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			name: "expired assertion",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{testProxyTokenHeader: sign(t, privateKey,
+				return map[string]string{testProxyTokenHeader: signTestRS256(t, privateKey,
 					with(jwt.MapClaims{"exp": time.Now().Add(-time.Hour).Unix()}))}
 			},
 			wantStatus: http.StatusUnauthorized,
@@ -302,7 +321,7 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			name: "wrong issuer",
 			headers: func(t *testing.T) map[string]string {
 				t.Helper()
-				return map[string]string{testProxyTokenHeader: sign(t, privateKey, with(jwt.MapClaims{"iss": "evil"}))}
+				return map[string]string{testProxyTokenHeader: signTestRS256(t, privateKey, with(jwt.MapClaims{"iss": "evil"}))}
 			},
 			wantStatus: http.StatusUnauthorized,
 		},
@@ -325,8 +344,24 @@ func TestMiddleware_ProxyTokenHeader(t *testing.T) {
 			}
 			challenge := rec.Header().Get("WWW-Authenticate")
 			assert.NotEmpty(t, challenge)
-			assert.NotContains(t, challenge, "resource_metadata",
-				"the proxy owns sign-in, so the challenge must not start a second OAuth flow")
+			// The proxy owns sign-in: realm or resource_metadata would send a
+			// client into a second OAuth flow against this resource.
+			assert.NotContains(t, challenge, "resource_metadata")
+			assert.NotContains(t, challenge, "realm=")
 		})
 	}
+}
+
+func TestBearerChallengeForTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	c := BearerChallenge{
+		Realm:       "https://issuer.example.com",
+		ResourceURL: "https://mcp.example.com/mcp",
+		Scopes:      []string{"openid"},
+	}
+	assert.Equal(t, c, c.ForTokenHeader(""), "empty header keeps the challenge")
+	assert.Equal(t, c, c.ForTokenHeader("authorization"), "Authorization keeps the challenge")
+	assert.Equal(t, BearerChallenge{Scopes: []string{"openid"}}, c.ForTokenHeader(testProxyTokenHeader),
+		"a proxy header drops realm and resource metadata")
 }

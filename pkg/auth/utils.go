@@ -98,7 +98,7 @@ func GetAuthenticationMiddleware(ctx context.Context, oidcConfig *TokenValidator
 
 		// The proxy owns sign-in, so serve no protected resource metadata.
 		if oidcConfig.usesProxyTokenHeader() {
-			slog.Info("reading tokens from a proxy header; protected resource metadata is disabled",
+			slog.Debug("reading tokens from a proxy header; protected resource metadata is disabled",
 				"header", oidcConfig.TokenHeader)
 			return jwtValidator.Middleware, nil, nil
 		}

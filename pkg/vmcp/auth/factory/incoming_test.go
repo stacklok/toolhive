@@ -307,8 +307,8 @@ func TestIncomingBearerChallenge_ProxyTokenHeader(t *testing.T) {
 		Issuer: "https://team.cloudflareaccess.com", Resource: "https://vmcp.example.com/mcp",
 		TokenHeader: "Cf-Access-Jwt-Assertion",
 	}})
-	assert.Equal(t, pkgauth.BearerChallenge{Realm: "https://team.cloudflareaccess.com"}, got,
-		"the proxy owns sign-in, so no resource metadata is advertised")
+	assert.Equal(t, pkgauth.BearerChallenge{}, got,
+		"the proxy owns sign-in, so neither realm nor resource metadata is advertised")
 }
 
 func TestOIDCTokenValidatorConfig_TokenHeader(t *testing.T) {

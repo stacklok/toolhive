@@ -1093,7 +1093,8 @@ func (p *HTTPProxy) ensureSession(r *http.Request, id string) error {
 // Mcp-Session-Id header it carries (see the confidentiality note below). A
 // Legacy request falls through to the existing session rules: on initialize,
 // assigns a new session ID if none is provided and returns setSessionHeader=true;
-// a provided but unknown session ID returns 404.
+// a provided session ID, on initialize or any other method, must name the
+// caller's own live session, and a missing or foreign one returns 404.
 //
 // Sessionless requests (both the Modern branch and Legacy's sessionless
 // non-initialize branch) receive a per-request UUID used solely as an
@@ -1146,28 +1147,30 @@ func (p *HTTPProxy) resolveSessionForRequest(
 		return token.String(), false, nil
 	}
 
-	var setSessionHeader bool
 	sessID, carrierErr := sessionbinding.RequestID(r, "")
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, req.ID.Raw(), carrierErr)
 		return "", false, carrierErr
 	}
 
-	if req.Method == "initialize" {
-		if sessID == "" {
-			newID, err := uuid.NewRandom()
-			if err != nil {
-				writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate session ID: %v", err))
-				return "", false, fmt.Errorf("generate session ID: %w", err)
-			}
-			sessID = newID.String()
-			setSessionHeader = true
+	// Session IDs are server-minted. An initialize without an ID starts a new
+	// session; one carrying an ID falls through to the ownership check below,
+	// so it may only repeat initialize on the caller's own live session and
+	// never creates one. Routing state (subscriptions, standalone GET streams)
+	// is keyed by session ID alone and reaped on its own ticker, so it can
+	// outlive the session record; a session started under a reused ID would
+	// pick that state up.
+	if req.Method == "initialize" && sessID == "" {
+		newID, err := uuid.NewRandom()
+		if err != nil {
+			writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate session ID: %v", err))
+			return "", false, fmt.Errorf("generate session ID: %w", err)
 		}
-		if err := p.ensureSession(r, sessID); err != nil {
+		if err := p.ensureSession(r, newID.String()); err != nil {
 			sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
 			return "", false, err
 		}
-		return sessID, setSessionHeader, nil
+		return newID.String(), true, nil
 	}
 
 	// Sessionless non-initialize: generate a per-request routing token.

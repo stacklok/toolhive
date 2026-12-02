@@ -6,6 +6,7 @@ package streamable
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/transport/session"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 type replaceAfterMetadataStorage struct {
@@ -305,4 +307,106 @@ func sendOwnedProxyRequest(
 	rec := httptest.NewRecorder()
 	proxy.handleStreamableRequest(rec, req)
 	return rec
+}
+
+// TestInitializeNeverCreatesSessionUnderClientID pins that session IDs are
+// server-minted. Routing state (subscriptions, standalone GET streams) is keyed
+// by session ID alone and reaped on its own ticker, so it can outlive the
+// session record. An initialize carrying an ID with no live record gets 404
+// and never starts a session under that ID, whoever sends it.
+func TestInitializeNeverCreatesSessionUnderClientID(t *testing.T) {
+	t.Parallel()
+
+	const uri = "file:///docs/readme.md"
+	identityFromAuthorization := types.NamedMiddleware{
+		Name: "test-identity",
+		Function: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+					Claims: map[string]any{"iss": "issuer", "sub": r.Header.Get("Authorization")},
+				}}
+				next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
+			})
+		},
+	}
+	port := pickFreePort(t)
+	proxy := NewHTTPProxy("127.0.0.1", port, nil, []types.NamedMiddleware{identityFromAuthorization})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	require.NoError(t, proxy.Start(ctx))
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		_ = proxy.Stop(stopCtx)
+	})
+	waitForReady(t, fmt.Sprintf("127.0.0.1:%d", port))
+	upstream := make(chan string, proxyChannelBufferSize)
+	go func() {
+		for {
+			select {
+			case msg := <-proxy.GetMessageChannel():
+				if req, ok := msg.(*jsonrpc2.Request); ok && req.ID.IsValid() {
+					upstream <- req.Method
+					resp, _ := jsonrpc2.NewResponse(req.ID, map[string]any{}, nil)
+					_ = proxy.ForwardResponseToClients(ctx, resp)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d%s", port, StreamableHTTPEndpoint)
+	send := func(method, user, sessID, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", user)
+		if sessID != "" {
+			req.Header.Set("Mcp-Session-Id", sessID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+	const initialize = `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`
+	drainUpstream := func() {
+		for len(upstream) > 0 {
+			<-upstream
+		}
+	}
+
+	// The owner starts a session, subscribes, and may repeat initialize on it.
+	resp := send(http.MethodPost, "owner", "", initialize)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	sid := resp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, sid)
+	resp = send(http.MethodPost, "owner", sid,
+		`{"jsonrpc":"2.0","id":"sub","method":"resources/subscribe","params":{"uri":"`+uri+`"}}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, []string{sid}, proxy.routing.subscribersOf(uri))
+	resp = send(http.MethodPost, "owner", sid, initialize)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "the owner may repeat initialize on a live session")
+	require.Empty(t, resp.Header.Get("Mcp-Session-Id"), "repeat initialize keeps the existing session")
+
+	// The record expires before the reaper drops the routing state keyed by it.
+	require.NoError(t, proxy.sessionManager.Delete(sid))
+	require.Equal(t, []string{sid}, proxy.routing.subscribersOf(uri))
+	drainUpstream()
+
+	// initialize with the expired ID starts no session, for any caller.
+	for _, user := range []string{"other", "owner"} {
+		resp = send(http.MethodPost, user, sid, initialize)
+		require.Equal(t, http.StatusNotFound, resp.StatusCode, "%s re-initialized an expired ID", user)
+		require.Empty(t, resp.Header.Get("Mcp-Session-Id"))
+		_, err := proxy.sessionManager.LookupOwner(ctx, sid)
+		require.ErrorIs(t, err, session.ErrSessionNotFound)
+	}
+	require.Empty(t, upstream, "a rejected initialize must never reach the backend")
+
+	// No stream can attach to the expired ID either.
+	resp = send(http.MethodGet, "other", sid, "")
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	require.Zero(t, proxy.serverStreams.streamCount())
 }

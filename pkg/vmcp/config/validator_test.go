@@ -2090,4 +2090,8 @@ func TestValidateAuthServerIntegration_ProxyTokenHeader(t *testing.T) {
 		"an explicit Authorization header keeps the default behaviour")
 	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), nil),
 		"without the embedded auth server the token header is allowed")
+
+	// Standalone vmcp serve calls the token-header check on its own.
+	require.Error(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), rc))
+	require.NoError(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), nil))
 }

@@ -23,6 +23,7 @@ var (
 	ErrInvalidAuthHeaderFormat = errors.New("invalid authorization header format, expected 'Bearer <token>'")
 	ErrEmptyBearerToken        = errors.New("empty token in authorization header")
 	ErrTokenHeaderMissing      = errors.New("token header required")
+	ErrTokenHeaderRepeated     = errors.New("token header must appear only once")
 )
 
 // IsAuthorizationHeader reports whether name is empty or "Authorization" (any case).
@@ -32,12 +33,20 @@ func IsAuthorizationHeader(name string) bool {
 
 // ExtractTokenFromHeader returns the token from the named header. An empty name or
 // "Authorization" behaves like ExtractBearerToken; any other header holds a raw
-// token with no "Bearer " prefix. Callers must validate the token.
+// token with no "Bearer " prefix and must appear once, so a value a client adds
+// beside the proxy's cannot be picked instead. Callers must validate the token.
 func ExtractTokenFromHeader(r *http.Request, name string) (string, error) {
 	if IsAuthorizationHeader(name) {
 		return ExtractBearerToken(r)
 	}
-	token := strings.TrimSpace(r.Header.Get(name))
+	values := r.Header.Values(name)
+	if len(values) > 1 {
+		return "", ErrTokenHeaderRepeated
+	}
+	token := ""
+	if len(values) == 1 {
+		token = strings.TrimSpace(values[0])
+	}
 	if token == "" {
 		return "", ErrTokenHeaderMissing
 	}

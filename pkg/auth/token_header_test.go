@@ -103,6 +103,16 @@ func TestExtractTokenFromHeader(t *testing.T) {
 	}
 }
 
+func TestExtractTokenFromHeader_RepeatedProxyHeader(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Add(testProxyTokenHeader, "eyJ.client.supplied")
+	req.Header.Add(testProxyTokenHeader, "eyJ.proxy.appended")
+	_, err := ExtractTokenFromHeader(req, testProxyTokenHeader)
+	require.ErrorIs(t, err, ErrTokenHeaderRepeated)
+}
+
 func TestNewTokenValidator_TokenHeaderValidation(t *testing.T) {
 	t.Parallel()
 

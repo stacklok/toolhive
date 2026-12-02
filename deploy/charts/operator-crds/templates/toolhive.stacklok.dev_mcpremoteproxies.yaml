@@ -1757,7 +1757,8 @@ spec:
                 authzConfigRef to reference a shared MCPAuthzConfig
               rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
-              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)'
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPRemoteProxyStatus defines the observed state of MCPRemoteProxy
             properties:
@@ -3610,7 +3611,8 @@ spec:
                 authzConfigRef to reference a shared MCPAuthzConfig
               rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
-              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)'
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPRemoteProxyStatus defines the observed state of MCPRemoteProxy
             properties:

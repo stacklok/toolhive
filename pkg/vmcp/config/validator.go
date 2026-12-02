@@ -697,7 +697,7 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 
 	// Clients send the auth server's tokens in Authorization, which a proxy
 	// token header makes the middleware ignore.
-	if err := validateAuthServerTokenHeader(cfg, rc); err != nil {
+	if err := ValidateAuthServerTokenHeader(cfg, rc); err != nil {
 		return err
 	}
 
@@ -811,11 +811,12 @@ func validateAuthServerIncomingAuthConsistency(cfg *Config, rc *authserver.RunCo
 	return nil
 }
 
-// validateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
+// ValidateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
 // with the embedded auth server. Clients send the tokens the auth server issues
 // in Authorization, but with a proxy token header the OIDC middleware reads
-// only that header, so every request would be refused.
-func validateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
+// only that header, so every request would be refused. Standalone vmcp serve
+// calls it directly because it does not run ValidateAuthServerIntegration.
+func ValidateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
 	if rc == nil {
 		return nil
 	}

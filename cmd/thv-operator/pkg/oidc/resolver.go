@@ -99,18 +99,16 @@ func (r *resolver) ResolveFromConfigRef(
 		resourceURL = createServiceURL(serverName, namespace, proxyPort)
 	}
 
-	var (
-		result *OIDCConfig
-		err    error
-	)
-	switch oidcCfg.Spec.Type {
-	case mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount:
-		result, err = r.resolveFromK8sServiceAccountConfig(ctx, oidcCfg.Spec.KubernetesServiceAccount, ref, resourceURL, namespace)
-	case mcpv1beta1.MCPOIDCConfigTypeInline:
-		result, err = r.resolveFromInlineSharedConfig(oidcCfg.Spec.Inline, ref, resourceURL)
-	default:
-		return nil, fmt.Errorf("unknown MCPOIDCConfig type: %s", oidcCfg.Spec.Type)
-	}
+	result, err := func() (*OIDCConfig, error) {
+		switch oidcCfg.Spec.Type {
+		case mcpv1beta1.MCPOIDCConfigTypeKubernetesServiceAccount:
+			return r.resolveFromK8sServiceAccountConfig(ctx, oidcCfg.Spec.KubernetesServiceAccount, ref, resourceURL, namespace)
+		case mcpv1beta1.MCPOIDCConfigTypeInline:
+			return r.resolveFromInlineSharedConfig(oidcCfg.Spec.Inline, ref, resourceURL)
+		default:
+			return nil, fmt.Errorf("unknown MCPOIDCConfig type: %s", oidcCfg.Spec.Type)
+		}
+	}()
 	if err != nil || result == nil {
 		return result, err
 	}

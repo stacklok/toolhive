@@ -156,6 +156,9 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 			return err
 		}
 	}
+	if err := config.ValidateAuthServerTokenHeader(vmcpCfg, authServerRC); err != nil {
+		return err
+	}
 
 	// Auto-populate SubjectProviderName on backend auth strategies that
 	// omitted it when an embedded auth server is active.

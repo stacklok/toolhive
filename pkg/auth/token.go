@@ -1574,8 +1574,8 @@ func (c BearerChallenge) ForTokenHeader(header string) BearerChallenge {
 	return c
 }
 
-// Header returns the WWW-Authenticate value. It includes realm and, if
-// set, resource_metadata. When errorCode is non-empty ("invalid_request",
+// Header returns the WWW-Authenticate value. It includes realm and
+// resource_metadata when they are set. When errorCode is non-empty ("invalid_request",
 // "invalid_token", or "insufficient_scope"), it appends the error and optional
 // error_description.
 func (c BearerChallenge) Header(errorCode string, errDescription string) string {

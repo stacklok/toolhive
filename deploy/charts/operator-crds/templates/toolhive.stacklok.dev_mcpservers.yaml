@@ -1963,7 +1963,8 @@ spec:
               rule: '!has(self.rateLimiting) || !has(self.rateLimiting.tools) || self.rateLimiting.tools.all(t,
                 !has(t.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)'
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
-              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)'
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPServerStatus defines the observed state of MCPServer
             properties:
@@ -4027,7 +4028,8 @@ spec:
               rule: '!has(self.rateLimiting) || !has(self.rateLimiting.tools) || self.rateLimiting.tools.all(t,
                 !has(t.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)'
             - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
-              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)'
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPServerStatus defines the observed state of MCPServer
             properties:

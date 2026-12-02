@@ -378,6 +378,10 @@ type AuthTokenValidatorConfig struct {
 	// Scopes is the list of OAuth scopes to advertise in the well-known endpoint (RFC 9728)
 	// If empty, defaults to ["openid"].
 	Scopes []string `json:"scopes"`
+	// TokenHeader is the request header to read the token from. Empty or
+	// "Authorization" reads a bearer token; any other header reads a raw JWT
+	// forwarded by an identity-aware proxy. Requires Audience.
+	TokenHeader OptString `json:"tokenHeader"`
 }
 
 // GetAllowPrivateIP returns the value of AllowPrivateIP.
@@ -450,6 +454,11 @@ func (s *AuthTokenValidatorConfig) GetScopes() []string {
 	return s.Scopes
 }
 
+// GetTokenHeader returns the value of TokenHeader.
+func (s *AuthTokenValidatorConfig) GetTokenHeader() OptString {
+	return s.TokenHeader
+}
+
 // SetAllowPrivateIP sets the value of AllowPrivateIP.
 func (s *AuthTokenValidatorConfig) SetAllowPrivateIP(val OptBool) {
 	s.AllowPrivateIP = val
@@ -518,6 +527,11 @@ func (s *AuthTokenValidatorConfig) SetResourceURL(val OptString) {
 // SetScopes sets the value of Scopes.
 func (s *AuthTokenValidatorConfig) SetScopes(val []string) {
 	s.Scopes = val
+}
+
+// SetTokenHeader sets the value of TokenHeader.
+func (s *AuthTokenValidatorConfig) SetTokenHeader(val OptString) {
+	s.TokenHeader = val
 }
 
 // UpstreamSwapConfig contains configuration for upstream token swap middleware.

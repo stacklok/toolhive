@@ -179,6 +179,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "tokenHeader": {
+            "description": "TokenHeader is the request header to read the token from. Empty or\n\"Authorization\" reads a bearer token; any other header reads a raw JWT\nforwarded by an identity-aware proxy. Requires Audience.",
+            "type": "string"
           }
         },
         "type": "object"

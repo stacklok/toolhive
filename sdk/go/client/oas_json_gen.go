@@ -658,9 +658,15 @@ func (s *AuthTokenValidatorConfig) encodeFields(e *jx.Encoder) {
 			e.ArrEnd()
 		}
 	}
+	{
+		if s.TokenHeader.Set {
+			e.FieldStart("tokenHeader")
+			s.TokenHeader.Encode(e)
+		}
+	}
 }
 
-var jsonFieldsNameOfAuthTokenValidatorConfig = [14]string{
+var jsonFieldsNameOfAuthTokenValidatorConfig = [15]string{
 	0:  "allowPrivateIP",
 	1:  "audience",
 	2:  "authTokenFile",
@@ -675,6 +681,7 @@ var jsonFieldsNameOfAuthTokenValidatorConfig = [14]string{
 	11: "requiredSubjectPrefix",
 	12: "resourceURL",
 	13: "scopes",
+	14: "tokenHeader",
 }
 
 // Decode decodes AuthTokenValidatorConfig from json.
@@ -833,6 +840,16 @@ func (s *AuthTokenValidatorConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"scopes\"")
+			}
+		case "tokenHeader":
+			if err := func() error {
+				s.TokenHeader.Reset()
+				if err := s.TokenHeader.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"tokenHeader\"")
 			}
 		default:
 			return d.Skip()

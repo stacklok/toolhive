@@ -198,6 +198,12 @@ components:
                     items:
                         type: string
                     type: array
+                tokenHeader:
+                    description: |-
+                        TokenHeader is the request header to read the token from. Empty or
+                        "Authorization" reads a bearer token; any other header reads a raw JWT
+                        forwarded by an identity-aware proxy. Requires Audience.
+                    type: string
             type: object
         AuthUpstreamSwapConfig:
             description: |-

@@ -911,6 +911,16 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)
 		}
+		// Stop releases the auditor's log file handle. Without it, a stopped
+		// server would keep its audit log path open, and ReopenLogFile would
+		// keep reaching it. Once, so a retried Stop does not close it twice.
+		closeAuditor := sync.OnceValue(auditor.Close)
+		s.shutdownFuncs = append(s.shutdownFuncs, func(context.Context) error {
+			if err := closeAuditor(); err != nil {
+				return fmt.Errorf("failed to close request auditor: %w", err)
+			}
+			return nil
+		})
 		mcpHandler = auditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
 	}
@@ -1098,6 +1108,8 @@ func (s *Server) Start(ctx context.Context) error {
 // Stop serially with a fresh context after an incomplete drain. Stop does not
 // support arbitrary repeated or concurrent calls.
 // Embedders using Handler must fully drain their hosting HTTP server before Stop.
+// Stop also closes the request auditor of every handler Handler built, so
+// requests a hosting server still serves afterwards are not audited.
 func (s *Server) Stop(ctx context.Context) error {
 	slog.Info("stopping Virtual MCP Server")
 

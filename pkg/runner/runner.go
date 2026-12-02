@@ -414,6 +414,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		transportConfig.PrefixHandlers = r.embeddedAuthServer.Routes()
 	}
 
+	// A middleware such as audit can hold a process-wide resource, like a
+	// shared log file handle, that stays held until it is closed. Until the
+	// transport serves through the middlewares, a failed Run releases them
+	// here. Afterwards stopMCPServer releases them through Cleanup, or the
+	// doneCh branch below does once the container has exited; a return while
+	// the transport still serves leaves them open under it.
+	transportStarted := false
+	defer func() {
+		if !transportStarted {
+			// closeMiddlewares logs each failure itself.
+			_ = r.closeMiddlewares()
+		}
+	}()
+
 	// Create middleware from the MiddlewareConfigs instances in the RunConfig.
 	for _, middlewareConfig := range r.Config.MiddlewareConfigs {
 		// First, get the correct factory function for the middleware type.
@@ -645,6 +659,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := transportHandler.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start transport: %w", err)
 	}
+	transportStarted = true
 
 	slog.Debug("mcp server started successfully", "container", r.Config.ContainerName)
 
@@ -783,7 +798,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		stopMCPServer("Context cancelled")
 	case <-doneCh:
-		// The transport has already been stopped (likely by the container exit)
+		// The transport has already been stopped (likely by the container exit),
+		// so nothing serves through the middlewares any more. Release them: on a
+		// restart the caller builds a new Runner with its own. closeMiddlewares
+		// logs each failure itself.
+		_ = r.closeMiddlewares()
+
 		// Remove the old PID from the state file. Use PID-guarded reset to
 		// avoid clobbering a replacement process's PID.
 		if err := r.statusManager.ResetWorkloadPIDIfMatch(ctx, r.Config.BaseName, os.Getpid()); err != nil {
@@ -1137,15 +1157,7 @@ func (r *Runner) persistClientCredentials(
 // Cleanup performs cleanup operations for the runner, including shutting down all middleware.
 func (r *Runner) Cleanup(ctx context.Context) error {
 	// For simplicity, return the last error we encounter during cleanup.
-	var lastErr error
-
-	// Clean up all middleware instances
-	for i, middleware := range r.middlewares {
-		if err := middleware.Close(); err != nil {
-			slog.Warn("Failed to close middleware", "index", i, "error", err)
-			lastErr = err
-		}
-	}
+	lastErr := r.closeMiddlewares()
 
 	// Close embedded auth server
 	if r.embeddedAuthServer != nil {
@@ -1182,6 +1194,20 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 		r.monitoringCancel = nil
 	}
 
+	return lastErr
+}
+
+// closeMiddlewares closes every middleware instance and forgets them, so a
+// second call closes nothing. It logs each failure and returns the last one.
+func (r *Runner) closeMiddlewares() error {
+	var lastErr error
+	for i, middleware := range r.middlewares {
+		if err := middleware.Close(); err != nil {
+			slog.Warn("Failed to close middleware", "index", i, "error", err)
+			lastErr = err
+		}
+	}
+	r.middlewares = nil
 	return lastErr
 }
 

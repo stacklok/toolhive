@@ -461,7 +461,17 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 	// Send headers immediately so the client knows the stream is open.
 	flusher.Flush()
 
-	keepAliveTicker := time.NewTicker(sseKeepAliveInterval)
+	p.serveStream(w, r, flusher, sessID, s)
+}
+
+// serveStream writes s's notifications to the standalone GET stream for
+// sessID until the client disconnects, the stream is evicted or closed, the
+// proxy shuts down, or the session record is gone (see
+// keepStreamSessionAlive).
+func (p *HTTPProxy) serveStream(
+	w http.ResponseWriter, r *http.Request, flusher http.Flusher, sessID string, s *serverStream,
+) {
+	keepAliveTicker := time.NewTicker(p.streamKeepAliveInterval())
 	defer keepAliveTicker.Stop()
 
 	for {
@@ -478,6 +488,9 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-keepAliveTicker.C:
+			if !p.keepStreamSessionAlive(sessID) {
+				return
+			}
 			if err := writeSSEKeepAlive(w, flusher); err != nil {
 				slog.Debug("failed to write keep-alive", "error", err)
 				return
@@ -491,6 +504,36 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// streamKeepAliveInterval is how often handleGet writes a keep-alive and
+// checks its session: sseKeepAliveInterval, or half the session TTL when that
+// is shorter, so an open stream refreshes its session before it can expire.
+func (p *HTTPProxy) streamKeepAliveInterval() time.Duration {
+	return min(sseKeepAliveInterval, p.sessionTTL/2)
+}
+
+// keepStreamSessionAlive refreshes the TTL of the session behind an open
+// standalone GET stream, as the HTTP+SSE proxy does on its keep-alive, so a
+// client that only listens keeps its session. It reports false once the
+// session record is gone (expired, deleted on another replica, or evicted
+// from shared storage): the session's routing state is then dropped, as
+// handleDelete does, and the caller ends the stream, so the stream stops
+// receiving broadcasts and subscription notifications within one interval
+// instead of waiting for reapRoutingState. A storage error is not proof the
+// session is gone, so the stream stays open and the next tick checks again.
+func (p *HTTPProxy) keepStreamSessionAlive(sessID string) bool {
+	_, err := p.sessionManager.GetWithError(sessID)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, session.ErrSessionNotFound) {
+		slog.Debug("could not refresh session for standalone GET stream", "error", err)
+		return true
+	}
+	p.routing.purgeSession(sessID)
+	slog.Debug("ending standalone GET stream: session no longer exists")
+	return false
 }
 
 func (p *HTTPProxy) handleDelete(w http.ResponseWriter, r *http.Request) {

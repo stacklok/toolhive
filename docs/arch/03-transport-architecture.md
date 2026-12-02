@@ -934,18 +934,21 @@ that verbosity.
 **Lifecycle.** `sessionRouter`'s three tables (progress tokens, subscriptions,
 log levels) each have their own mutex (no shared locking). Progress tokens are
 request-scoped and dropped when their request completes.
-Subscriptions/log-levels are session-scoped and are purged in two ways: (1)
-explicitly, by `handleDelete` (`purgeSession`), and (2) periodically, by a
-reaper goroutine (`reapRoutingState`, started alongside `dispatchResponses` in
-`Start`) that ticks at `sessionTTL/2` (matching `session.Manager`'s own
-cleanup cadence) and drops state for any session `session.Manager` no longer
-reports as active. That liveness check is the session manager's ordinary
-`Get`, which -- by design, to keep genuinely active sessions alive -- refreshes
-the session's TTL on every call; using it here means a session that still owns
-routing state can have its expiry delayed by up to one reap tick beyond actual
-client inactivity. This is an accepted, documented tradeoff, not a leak: `Get`
-on an already-deleted session simply returns false without refreshing
-anything, so routing state can never outlive a session's true deletion.
+Subscriptions/log-levels are session-scoped and are purged in three ways:
+(1) explicitly, by `handleDelete` (`purgeSession`); (2) by an open standalone
+GET stream, which on each keep-alive tick (every 30 seconds, or every
+`sessionTTL/2` when that is shorter) refreshes its session's TTL through
+`session.Manager`'s `Get`, so a client that only listens keeps its session,
+and, once the session record is gone (expired, deleted on another replica, or
+evicted from shared storage), purges the session's routing state and ends the
+stream, so it stops receiving broadcasts and subscription notifications within
+one tick; and (3) periodically, by a reaper goroutine (`reapRoutingState`,
+started alongside `dispatchResponses` in `Start`) that ticks at `sessionTTL/2`
+(matching `session.Manager`'s own cleanup cadence) and drops state, and closes
+any stream, for every session whose record `LookupOwner` no longer finds. The
+reaper's check does not refresh the TTL, so reaping never keeps an idle
+session alive. A storage error during a stream's check is not treated as
+expiry: the stream stays open and the next tick checks again.
 
 Because the GET handler (and every POST) is registered through the same
 `applyMiddlewares` chain, tool-filter and other response-shaping middleware

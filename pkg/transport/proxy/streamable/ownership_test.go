@@ -377,8 +377,15 @@ func TestInitializeNeverCreatesSessionUnderClientID(t *testing.T) {
 		}
 	}
 
+	// An identity that cannot be bound (empty subject) starts no session.
+	resp := send(http.MethodPost, "", "", initialize)
+	require.Equal(t, http.StatusNotFound, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("Mcp-Session-Id"))
+	require.Zero(t, proxy.sessionManager.Count())
+	require.Empty(t, upstream, "a rejected initialize must never reach the backend")
+
 	// The owner starts a session, subscribes, and may repeat initialize on it.
-	resp := send(http.MethodPost, "owner", "", initialize)
+	resp = send(http.MethodPost, "owner", "", initialize)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	sid := resp.Header.Get("Mcp-Session-Id")
 	require.NotEmpty(t, sid)

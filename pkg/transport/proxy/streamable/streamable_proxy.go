@@ -1160,17 +1160,19 @@ func (p *HTTPProxy) resolveSessionForRequest(
 	// is keyed by session ID alone and reaped on its own ticker, so it can
 	// outlive the session record; a session started under a reused ID would
 	// pick that state up.
-	if req.Method == "initialize" && sessID == "" {
-		newID, err := uuid.NewRandom()
-		if err != nil {
-			writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate session ID: %v", err))
-			return "", false, fmt.Errorf("generate session ID: %w", err)
+	if req.Method == "initialize" {
+		if sessID == "" {
+			newID, err := uuid.NewRandom()
+			if err != nil {
+				writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate session ID: %v", err))
+				return "", false, fmt.Errorf("generate session ID: %w", err)
+			}
+			if err := p.ensureSession(r, newID.String()); err != nil {
+				sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
+				return "", false, err
+			}
+			return newID.String(), true, nil
 		}
-		if err := p.ensureSession(r, newID.String()); err != nil {
-			sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
-			return "", false, err
-		}
-		return newID.String(), true, nil
 	}
 
 	// Sessionless non-initialize: generate a per-request routing token.

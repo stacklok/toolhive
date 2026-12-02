@@ -2068,12 +2068,32 @@ the policy and rejects composite workflows when it is configured. Missing scopes
 produce `vmcp.InsufficientScopeError` with the complete operation requirement;
 malformed claims and Cedar refusals remain ordinary authorization failures.
 
-This core capability is opt-in for library embedders. `server.New` projects
+This core capability is opt-in. `server.New` projects
 `server.Config.ScopeAuthorization` into the core and transport; embedders using
-`core.New` and `server.Serve` separately supply the same policy to both. Existing
-CLI and operator deployments do not enable it yet. The core never forwards
-backend authentication headers or determines which authorization server grants
-new scopes.
+`core.New` and `server.Serve` separately supply the same policy to both. Standalone
+YAML and operator deployments enable it through optional
+`incomingAuth.scopeAuthorization`; omitting it preserves existing behavior. The
+core never forwards backend authentication headers or determines which
+authorization server grants new scopes.
+
+The unified configuration embeds the core policy and adds `responseMode` and
+`toolResultClients`. `config.ValidateScopeAuthorization` checks the assembled
+policy, OIDC authentication, canonical gateway resource URL, and unsupported
+execution paths. CLI `scopeServerConfig` validates before acquiring resources,
+including optimizer/embedding flag overrides, then copies the policy and response
+settings into `server.Config`. Scope challenges use the same explicit
+`incomingAuth.oidc.resource` as incoming authentication and protected-resource
+metadata; there is no audience fallback.
+
+The operator exposes the policy at `spec.incomingAuth.scopeAuthorization`. Its
+converter deep-copies the policy and resolves `oidcConfigRef.resourceUrl` into the
+runtime OIDC resource. Admission rejects unsupported combinations and the ignored
+`spec.config.incomingAuth.scopeAuthorization` location. Reconciliation validates
+the resolved configuration before creating the ConfigMap; an invalid policy or
+resource sets `AuthConfigured=False` and returns a terminal specification error.
+The existing configuration checksum rolls out policy changes through the normal
+deployment path. Optimizer, embedding optimization, enabled code mode, and
+composite tools/references are unsupported while scope authorization is enabled.
 
 ### Scope challenge rendering
 
@@ -2106,9 +2126,10 @@ schema's advice against behavior changes based on client information. Discovery
 always annotates mapped tools with their actual OAuth scope requirements, keeping
 the descriptors independent of response mode. No backend authentication headers
 are translated, and no denied operation is retried automatically. See
+[configuration examples](../authz.md#incoming-scope-authorization-for-vmcp) and
 [the embedding contract](../authz.md#incoming-scope-challenges-for-vmcp-embedders)
-for response modes and client verification requirements. YAML, CLI, and operator
-activation remain outside this transport API.
+for response modes and client verification requirements. Runtime configuration
+adapters activate the same transport API.
 
 ## Health Monitoring
 

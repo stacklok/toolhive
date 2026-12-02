@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -136,6 +137,10 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 			return nil, fmt.Errorf("either --config or --group must be specified")
 		}
 	}()
+	if err != nil {
+		return err
+	}
+	scopePolicy, scopeChallenge, err := scopeServerConfig(vmcpCfg, cfg)
 	if err != nil {
 		return err
 	}
@@ -469,6 +474,8 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		AuthMiddleware:          authMiddleware,
 		AuthzMiddleware:         authzMiddleware,
 		AuthInfoHandler:         authInfoHandler,
+		ScopeAuthorization:      scopePolicy,
+		ScopeChallenge:          scopeChallenge,
 		PassthroughHeaders:      vmcpCfg.PassthroughHeaders,
 		Instructions:            vmcpCfg.Instructions,
 		RateLimiter:             rateLimiter,
@@ -516,6 +523,28 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 
 	slog.Info(fmt.Sprintf("Starting Virtual MCP Server at %s", srv.Address()))
 	return srv.Start(ctx)
+}
+
+// scopeServerConfig resolves scope settings before startup acquires resources.
+// CLI optimizer flags must be checked here because they are applied after YAML validation.
+func scopeServerConfig(vmcpCfg *config.Config, cfg ServeConfig) (
+	*vmcp.ScopeAuthorizationConfig, *vmcpserver.ScopeChallengeConfig, error,
+) {
+	if err := config.ValidateScopeAuthorization(vmcpCfg); err != nil {
+		return nil, nil, err
+	}
+	if vmcpCfg == nil || vmcpCfg.IncomingAuth == nil || vmcpCfg.IncomingAuth.ScopeAuthorization == nil {
+		return nil, nil, nil
+	}
+	if cfg.EnableOptimizer || cfg.EnableEmbedding {
+		return nil, nil, fmt.Errorf("incomingAuth.scopeAuthorization does not support --enable-optimizer or --enable-embedding")
+	}
+	policy := vmcpCfg.IncomingAuth.ScopeAuthorization
+	return policy.ScopeAuthorizationConfig.DeepCopy(), &vmcpserver.ScopeChallengeConfig{
+		ResourceURL:       vmcpCfg.IncomingAuth.OIDC.Resource,
+		ResponseMode:      policy.ResponseMode,
+		ToolResultClients: slices.Clone(policy.ToolResultClients),
+	}, nil
 }
 
 // embeddingManager is the minimal interface over *EmbeddingServiceManager needed

@@ -53,6 +53,16 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 			SubjectBindings:        bindings,
 		}
 	}
+	// withTenant sets the tenant claim a wag policy must declare.
+	withTenant := func(g mcpv1beta1.JWTBearerGrantConfig) mcpv1beta1.JWTBearerGrantConfig {
+		g.TenantClaim = &mcpv1beta1.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+		return g
+	}
+	// withSingleTenant marks the issuer as signing for this server's tenant only.
+	withSingleTenant := func(g mcpv1beta1.JWTBearerGrantConfig) mcpv1beta1.JWTBearerGrantConfig {
+		g.SingleTenantIssuer = true
+		return g
+	}
 	canonical := func(g mcpv1beta1.JWTBearerGrantConfig) func(*mcpv1beta1.EmbeddedAuthServerConfig) {
 		return func(c *mcpv1beta1.EmbeddedAuthServerConfig) {
 			c.TrustedIssuers = []mcpv1beta1.TrustedIssuerConfig{{Name: "issuer", IssuerURL: "https://issuer.example.com"}}
@@ -76,40 +86,107 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 		shouldAdmit bool
 		errMatch    string
 	}
+	wagJWTBearer := []mcpv1beta1.JWTBearerAssertionType{
+		mcpv1beta1.JWTBearerAssertionTypeJWTBearer, mcpv1beta1.JWTBearerAssertionTypeWAG,
+	}
+	roles := claimBinding("roles", "databases-team")
+	// bothPaths runs one grant through the canonical and the legacy field, which
+	// share the same CEL rules through the inlined JWTBearerGrantConfig.
+	bothPaths := func(name string, g mcpv1beta1.JWTBearerGrantConfig, shouldAdmit bool, errMatch string) []validationCase {
+		return []validationCase{
+			{name: name + " (canonical)", mutate: canonical(g), shouldAdmit: shouldAdmit, errMatch: errMatch},
+			{name: name + " (legacy)", mutate: legacy(g), shouldAdmit: shouldAdmit, errMatch: errMatch},
+		}
+	}
 	cases := []validationCase{
 		{name: "subject binding with types omitted remains admitted", shouldAdmit: true,
 			mutate: canonical(grant(nil, subjectBinding("workload")))},
 		{name: "claim binding with [wag] is admitted", shouldAdmit: true,
-			mutate: canonical(grant(wagTypes, claimBinding("roles", "databases-team")))},
+			mutate: canonical(withTenant(grant(wagTypes, roles)))},
 		{name: "claim binding with [wag] on legacy jwtBearerGrant is admitted", shouldAdmit: true,
-			mutate: legacy(grant(wagTypes, claimBinding("roles", "databases-team")))},
+			mutate: legacy(withTenant(grant(wagTypes, roles)))},
 		{name: "subject binding with [wag] is admitted", shouldAdmit: true,
-			mutate: canonical(grant(wagTypes, subjectBinding("workload")))},
+			mutate: canonical(withTenant(grant(wagTypes, subjectBinding("workload"))))},
 		{name: "two claim bindings with the same claim are admitted", shouldAdmit: true,
-			mutate: canonical(grant(wagTypes, claimBinding("roles", "databases-team"), claimBinding("roles", "databases-team")))},
+			mutate: canonical(withTenant(grant(wagTypes, roles, roles)))},
 		{name: "binding with neither subject nor claim is refused", errMatch: "exactly one of subject or claim",
-			mutate: canonical(grant(wagTypes, mcpv1beta1.JWTBearerSubjectBinding{AllowedResources: resources}))},
+			mutate: canonical(withTenant(grant(wagTypes, mcpv1beta1.JWTBearerSubjectBinding{AllowedResources: resources})))},
 		{name: "binding with both subject and claim is refused", errMatch: "exactly one of subject or claim",
-			mutate: canonical(grant(wagTypes, both))},
+			mutate: canonical(withTenant(grant(wagTypes, both)))},
 		{name: "claim binding with types omitted is refused", errMatch: "claim bindings require acceptedAssertionTypes",
-			mutate: canonical(grant(nil, claimBinding("roles", "databases-team")))},
+			mutate: canonical(grant(nil, roles))},
 		{name: "claim binding with [jwt_bearer] is refused", errMatch: "claim bindings require acceptedAssertionTypes",
-			mutate: canonical(grant([]mcpv1beta1.JWTBearerAssertionType{mcpv1beta1.JWTBearerAssertionTypeJWTBearer},
-				claimBinding("roles", "databases-team")))},
-		{name: "claim binding with [wag, jwt_bearer] is refused", errMatch: "claim bindings require acceptedAssertionTypes",
-			mutate: canonical(grant([]mcpv1beta1.JWTBearerAssertionType{
-				mcpv1beta1.JWTBearerAssertionTypeWAG, mcpv1beta1.JWTBearerAssertionTypeJWTBearer,
-			}, claimBinding("roles", "databases-team")))},
+			mutate: canonical(grant([]mcpv1beta1.JWTBearerAssertionType{mcpv1beta1.JWTBearerAssertionTypeJWTBearer}, roles))},
+		{name: "claim binding with [jwt_bearer, wag] is refused", errMatch: "claim bindings require acceptedAssertionTypes",
+			mutate: canonical(withSingleTenant(grant(wagJWTBearer, roles)))},
 		{name: "reserved claim name sub is refused", errMatch: "claim name is reserved",
-			mutate: canonical(grant(wagTypes, claimBinding("sub", "workload")))},
+			mutate: canonical(withTenant(grant(wagTypes, claimBinding("sub", "workload"))))},
 		{name: "reserved claim name nickname is refused", errMatch: "claim name is reserved",
-			mutate: canonical(grant(wagTypes, claimBinding("nickname", "workload")))},
+			mutate: canonical(withTenant(grant(wagTypes, claimBinding("nickname", "workload"))))},
+		{name: "claim name with trailing white space is refused", errMatch: "claim name must not have leading or trailing white space",
+			mutate: canonical(withTenant(grant(wagTypes, claimBinding("roles ", "workload"))))},
 		{name: "unknown assertion type is refused", errMatch: `Unsupported value: "wag2"`,
 			mutate: canonical(grant([]mcpv1beta1.JWTBearerAssertionType{"wag2"}, subjectBinding("workload")))},
 		{name: "duplicate subjects are refused", errMatch: "must not contain duplicate subjects",
 			mutate: canonical(grant(nil, subjectBinding("workload"), subjectBinding("workload")))},
 		{name: "empty claim name is refused", errMatch: "should be at least 1 chars long",
-			mutate: canonical(grant(wagTypes, claimBinding("", "databases-team")))},
+			mutate: canonical(withTenant(grant(wagTypes, claimBinding("", "databases-team"))))},
+	}
+
+	// Tenancy rules: one accepted and one refused row per rule, on both paths.
+	reservedTenant := withTenant(grant(wagTypes, subjectBinding("workload")))
+	reservedTenant.TenantClaim.Name = "sub"
+	tenantBinding := withTenant(grant(wagTypes, claimBinding("tenant", "acme")))
+	otherTenantBinding := withTenant(grant(wagTypes, claimBinding("tenant", "other")))
+	paddedTenant := withTenant(grant(wagTypes, subjectBinding("workload")))
+	paddedTenant.TenantClaim.Name = " tenant"
+	emptyTenantValue := withTenant(grant(wagTypes, subjectBinding("workload")))
+	emptyTenantValue.TenantClaim.Value = ""
+	bothTenancy := withSingleTenant(withTenant(grant(wagTypes, subjectBinding("workload"))))
+	tenantClaimJWTBearerWAG := withTenant(grant(wagJWTBearer, subjectBinding("workload")))
+	tenantClaimNoTypes := withTenant(grant(nil, subjectBinding("workload")))
+	singleNoWAG := withSingleTenant(grant([]mcpv1beta1.JWTBearerAssertionType{
+		mcpv1beta1.JWTBearerAssertionTypeJWTBearer}, subjectBinding("workload")))
+	singleNoTypes := withSingleTenant(grant(nil, subjectBinding("workload")))
+	mixedWithAudiences := withSingleTenant(grant(wagJWTBearer, subjectBinding("workload")))
+	mixedWithAudiences.AcceptedAudiences = []string{"https://auth.example.com"}
+	wagOnlyWithAudiences := withTenant(grant(wagTypes, subjectBinding("workload")))
+	wagOnlyWithAudiences.AcceptedAudiences = []string{"https://auth.example.com"}
+	for _, group := range [][]validationCase{
+		bothPaths("wag with tenantClaim is admitted", withTenant(grant(wagTypes, subjectBinding("workload"))), true, ""),
+		bothPaths("wag with singleTenantIssuer is admitted", withSingleTenant(grant(wagTypes, subjectBinding("workload"))), true, ""),
+		bothPaths("[jwt_bearer, wag] with singleTenantIssuer is admitted",
+			withSingleTenant(grant(wagJWTBearer, subjectBinding("workload"))), true, ""),
+		bothPaths("a claim binding on a different claim than tenantClaim is admitted", withTenant(grant(wagTypes, roles)), true, ""),
+		bothPaths("a tenantClaim value may repeat as a binding value of another claim",
+			withTenant(grant(wagTypes, claimBinding("roles", "acme"))), true, ""),
+		bothPaths("wag without tenantClaim or singleTenantIssuer is refused", grant(wagTypes, subjectBinding("workload")), false,
+			"acceptedAssertionTypes lists wag, so set tenantClaim"),
+		bothPaths("[jwt_bearer, wag] without tenancy is refused", grant(wagJWTBearer, subjectBinding("workload")), false,
+			"acceptedAssertionTypes lists wag, so set tenantClaim"),
+		bothPaths("tenantClaim with singleTenantIssuer is refused", bothTenancy, false,
+			"tenantClaim and singleTenantIssuer are mutually exclusive"),
+		bothPaths("tenantClaim with [jwt_bearer, wag] is refused", tenantClaimJWTBearerWAG, false,
+			`tenantClaim requires acceptedAssertionTypes to be exactly ["wag"]`),
+		bothPaths("tenantClaim with types omitted is refused", tenantClaimNoTypes, false,
+			`tenantClaim requires acceptedAssertionTypes to be exactly ["wag"]`),
+		bothPaths("singleTenantIssuer without wag is refused", singleNoWAG, false,
+			"singleTenantIssuer requires wag in acceptedAssertionTypes"),
+		bothPaths("singleTenantIssuer with types omitted is refused", singleNoTypes, false,
+			"singleTenantIssuer requires wag in acceptedAssertionTypes"),
+		bothPaths("[jwt_bearer, wag] with acceptedAudiences is refused", mixedWithAudiences, false,
+			"acceptedAudiences must be omitted or empty when acceptedAssertionTypes lists both jwt_bearer and wag"),
+		bothPaths("[wag] alone with acceptedAudiences is admitted", wagOnlyWithAudiences, true, ""),
+		bothPaths("a binding on the tenantClaim name is refused", tenantBinding, false,
+			"a subject binding must not select on the tenantClaim name"),
+		bothPaths("a binding on the tenantClaim name with another value is refused", otherTenantBinding, false,
+			"a subject binding must not select on the tenantClaim name"),
+		bothPaths("a reserved tenantClaim name is refused", reservedTenant, false, "claim name is reserved"),
+		bothPaths("a tenantClaim name with leading white space is refused", paddedTenant, false,
+			"claim name must not have leading or trailing white space"),
+		bothPaths("an empty tenantClaim value is refused", emptyTenantValue, false, "should be at least 1 chars long"),
+	} {
+		cases = append(cases, group...)
 	}
 
 	for i, test := range cases {
@@ -131,7 +208,7 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 	It("reconciles a WAG claim-binding config to Valid=True", func() {
 		name := "wag-cel-reconciles-valid"
 		config := baseConfig(name)
-		canonical(grant(wagTypes, claimBinding("roles", "databases-team")))(config.Spec.EmbeddedAuthServer)
+		canonical(withTenant(grant(wagTypes, claimBinding("roles", "databases-team"))))(config.Spec.EmbeddedAuthServer)
 		Expect(k8sClient.Create(ctx, config)).To(Succeed())
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, config)).To(Succeed()) })
 

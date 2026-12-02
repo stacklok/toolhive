@@ -1133,6 +1133,12 @@ func buildInboundGrantsRunConfig(
 				SubjectBindings:        mcpv1beta1.BuildJWTBearerSubjectBindings(policy.SubjectBindings),
 				AcceptedAudiences:      append([]string(nil), policy.AcceptedAudiences...),
 				AcceptedAssertionTypes: buildJWTBearerAssertionTypes(policy.AcceptedAssertionTypes),
+				SingleTenantIssuer:     policy.SingleTenantIssuer,
+			}
+			if policy.TenantClaim != nil {
+				policies[i].TenantClaim = &tokenexchange.JWTBearerClaimMatch{
+					Name: policy.TenantClaim.Name, Value: policy.TenantClaim.Value,
+				}
 			}
 		}
 		grants.JWTBearer = &authserver.JWTBearerInboundGrantRunConfig{IssuerPolicies: policies}

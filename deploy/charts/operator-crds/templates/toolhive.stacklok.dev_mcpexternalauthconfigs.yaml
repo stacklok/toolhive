@@ -256,6 +256,8 @@ spec:
                                 maxAssertionAge:
                                   pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                singleTenantIssuer:
+                                  type: boolean
                                 subjectBindings:
                                   items:
                                     properties:
@@ -285,13 +287,16 @@ spec:
                                         type: object
                                         x-kubernetes-validations:
                                         - message: claim name is reserved; use a claim
-                                            the agent platform asserts, such as roles
+                                            the agent platform asserts
                                           rule: '!(self.name in [''sub'', ''iss'',
                                             ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
                                             ''name'', ''email'', ''scope'', ''scp'',
                                             ''may_act'', ''nickname'', ''act'', ''cnf'',
                                             ''authorization_details'', ''at_hash'',
                                             ''c_hash''])'
+                                        - message: claim name must not have leading
+                                            or trailing white space
+                                          rule: self.name == self.name.trim()
                                       subject:
                                         maxLength: 256
                                         minLength: 1
@@ -308,6 +313,31 @@ spec:
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: atomic
+                                tenantClaim:
+                                  properties:
+                                    name:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    value:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  - value
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: claim name is reserved; use a claim the
+                                      agent platform asserts
+                                    rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                      ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                      ''email'', ''scope'', ''scp'', ''may_act'',
+                                      ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                      ''at_hash'', ''c_hash''])'
+                                  - message: claim name must not have leading or trailing
+                                      white space
+                                    rule: self.name == self.name.trim()
                               required:
                               - issuerRef
                               - maxAssertionAge
@@ -326,6 +356,39 @@ spec:
                                 rule: '!self.subjectBindings.exists(binding, has(binding.claim))
                                   || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
                                   t == ''wag''))'
+                              - message: 'acceptedAssertionTypes lists wag, so set
+                                  tenantClaim (the claim that names this server''s
+                                  tenant at a shared agent platform) or singleTenantIssuer:
+                                  true (the issuer signs for this server''s tenant
+                                  only)'
+                                rule: '!(has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes) || has(self.tenantClaim)
+                                  || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                              - message: tenantClaim and singleTenantIssuer are mutually
+                                  exclusive; set only one
+                                rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                                  && self.singleTenantIssuer)'
+                              - message: tenantClaim requires acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                                  && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                              - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                                rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                                  || (has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes)'
+                              - message: acceptedAudiences must be omitted or empty
+                                  when acceptedAssertionTypes lists both jwt_bearer
+                                  and wag; a configured list would also let plain
+                                  assertions name the issuer
+                                rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                                  in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                                  || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                                  == 0'
+                              - message: a subject binding must not select on the
+                                  tenantClaim name; the tenant claim is checked for
+                                  every WAG before any binding, so remove that binding
+                                rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
+                                  has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -935,6 +998,8 @@ spec:
                             maxAssertionAge:
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                            singleTenantIssuer:
+                              type: boolean
                             subjectBindings:
                               items:
                                 properties:
@@ -964,12 +1029,15 @@ spec:
                                     type: object
                                     x-kubernetes-validations:
                                     - message: claim name is reserved; use a claim
-                                        the agent platform asserts, such as roles
+                                        the agent platform asserts
                                       rule: '!(self.name in [''sub'', ''iss'', ''aud'',
                                         ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
                                         ''email'', ''scope'', ''scp'', ''may_act'',
                                         ''nickname'', ''act'', ''cnf'', ''authorization_details'',
                                         ''at_hash'', ''c_hash''])'
+                                    - message: claim name must not have leading or
+                                        trailing white space
+                                      rule: self.name == self.name.trim()
                                   subject:
                                     maxLength: 256
                                     minLength: 1
@@ -986,6 +1054,31 @@ spec:
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: atomic
+                            tenantClaim:
+                              properties:
+                                name:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                value:
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                              x-kubernetes-validations:
+                              - message: claim name is reserved; use a claim the agent
+                                  platform asserts
+                                rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                  ''exp'', ''iat'', ''nbf'', ''jti'', ''name'', ''email'',
+                                  ''scope'', ''scp'', ''may_act'', ''nickname'', ''act'',
+                                  ''cnf'', ''authorization_details'', ''at_hash'',
+                                  ''c_hash''])'
+                              - message: claim name must not have leading or trailing
+                                  white space
+                                rule: self.name == self.name.trim()
                           required:
                           - maxAssertionAge
                           - subjectBindings
@@ -1002,6 +1095,37 @@ spec:
                             rule: '!self.subjectBindings.exists(binding, has(binding.claim))
                               || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
                               t == ''wag''))'
+                          - message: 'acceptedAssertionTypes lists wag, so set tenantClaim
+                              (the claim that names this server''s tenant at a shared
+                              agent platform) or singleTenantIssuer: true (the issuer
+                              signs for this server''s tenant only)'
+                            rule: '!(has(self.acceptedAssertionTypes) && ''wag'' in
+                              self.acceptedAssertionTypes) || has(self.tenantClaim)
+                              || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                          - message: tenantClaim and singleTenantIssuer are mutually
+                              exclusive; set only one
+                            rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                              && self.singleTenantIssuer)'
+                          - message: tenantClaim requires acceptedAssertionTypes to
+                              be exactly ["wag"]
+                            rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                              && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                          - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                            rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                              || (has(self.acceptedAssertionTypes) && ''wag'' in self.acceptedAssertionTypes)'
+                          - message: acceptedAudiences must be omitted or empty when
+                              acceptedAssertionTypes lists both jwt_bearer and wag;
+                              a configured list would also let plain assertions name
+                              the issuer
+                            rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                              in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                              || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                              == 0'
+                          - message: a subject binding must not select on the tenantClaim
+                              name; the tenant claim is checked for every WAG before
+                              any binding, so remove that binding
+                            rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
+                              has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                         name:
                           maxLength: 253
                           minLength: 1
@@ -2299,14 +2423,17 @@ spec:
                                     be redeemed on the credential-free plain jwt-bearer path. Set
                                     ["jwt_bearer"] to refuse ID-JAG.
 
-                                    When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                    include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                    draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                    token endpoint URL. When acceptedAudiences is empty the issuer is
-                                    accepted by default, unless it is also listed as an allowed audience
-                                    (resource), which fails startup. Subject bindings are shared between the
+                                    When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                    it must include this AS's own issuer identifier (the assertion's "aud",
+                                    per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                    not just the token endpoint URL. When acceptedAudiences is empty the
+                                    issuer is accepted by default, unless it is also listed as an allowed
+                                    audience (resource), which fails startup. Subject bindings are shared between the
                                     listed forms, so each binding also authorizes a plain jwt-bearer assertion
-                                    from that subject whenever "jwt_bearer" is accepted.
+                                    from that subject whenever "jwt_bearer" is accepted. When both
+                                    "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                    empty, because a configured list would also let plain assertions name the
+                                    issuer.
 
                                     "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
                                     never part of the default. Claim bindings require exactly ["wag"]. Each
@@ -2352,6 +2479,15 @@ spec:
                                     independently of exp.
                                   pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                singleTenantIssuer:
+                                  description: |-
+                                    SingleTenantIssuer declares that this issuer signs assertions for this
+                                    server's tenant only (for example a dedicated issuer URL per customer), so
+                                    no tenant claim is needed. Use it instead of tenantClaim only when the
+                                    issuer URL itself identifies the tenant. Requires wag in
+                                    acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                    this field) and is mutually exclusive with tenantClaim.
+                                  type: boolean
                                 subjectBindings:
                                   description: |-
                                     SubjectBindings maps an exact external subject, or for WAG an asserted
@@ -2386,8 +2522,9 @@ spec:
                                             minLength: 1
                                             type: string
                                           value:
-                                            description: Value is the exact string
-                                              the claim must equal or contain.
+                                            description: |-
+                                              Value is the claim value to match. See the type description for how a
+                                              subject binding and a tenantClaim compare it.
                                             maxLength: 256
                                             minLength: 1
                                             type: string
@@ -2397,13 +2534,16 @@ spec:
                                         type: object
                                         x-kubernetes-validations:
                                         - message: claim name is reserved; use a claim
-                                            the agent platform asserts, such as roles
+                                            the agent platform asserts
                                           rule: '!(self.name in [''sub'', ''iss'',
                                             ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
                                             ''name'', ''email'', ''scope'', ''scp'',
                                             ''may_act'', ''nickname'', ''act'', ''cnf'',
                                             ''authorization_details'', ''at_hash'',
                                             ''c_hash''])'
+                                        - message: claim name must not have leading
+                                            or trailing white space
+                                          rule: self.name == self.name.trim()
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -2422,6 +2562,53 @@ spec:
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: atomic
+                                tenantClaim:
+                                  description: |-
+                                    TenantClaim names the claim that tells this server's tenant apart from
+                                    the other customers of a shared agent platform issuer. Every WAG from
+                                    this issuer is refused unless the claim, taken from the verified
+                                    assertion, is a JSON string exactly equal to value, before any subject
+                                    or claim binding is evaluated. The comparison is case-sensitive, with no
+                                    trimming or normalization; arrays (even with one element), numbers,
+                                    booleans, null, objects and a missing claim never match. Unlike claim
+                                    bindings, a tenant claim does not match array members.
+
+                                    Use it when the issuer is shared by several customers (the usual case for
+                                    an agent platform). Prefer the platform's partition claim, such as
+                                    "tenant", and an immutable identifier over a display name. Be careful with
+                                    claims the customer can set themselves, such as aud_tenant. Use a value
+                                    that belongs to one customer only: a value that several customers of the
+                                    platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                    acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                    with singleTenantIssuer. No subject binding may select on this claim name.
+                                  properties:
+                                    name:
+                                      description: Name is the claim name.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    value:
+                                      description: |-
+                                        Value is the claim value to match. See the type description for how a
+                                        subject binding and a tenantClaim compare it.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  - value
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: claim name is reserved; use a claim the
+                                      agent platform asserts
+                                    rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                      ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                      ''email'', ''scope'', ''scp'', ''may_act'',
+                                      ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                      ''at_hash'', ''c_hash''])'
+                                  - message: claim name must not have leading or trailing
+                                      white space
+                                    rule: self.name == self.name.trim()
                               required:
                               - issuerRef
                               - maxAssertionAge
@@ -2440,6 +2627,39 @@ spec:
                                 rule: '!self.subjectBindings.exists(binding, has(binding.claim))
                                   || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
                                   t == ''wag''))'
+                              - message: 'acceptedAssertionTypes lists wag, so set
+                                  tenantClaim (the claim that names this server''s
+                                  tenant at a shared agent platform) or singleTenantIssuer:
+                                  true (the issuer signs for this server''s tenant
+                                  only)'
+                                rule: '!(has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes) || has(self.tenantClaim)
+                                  || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                              - message: tenantClaim and singleTenantIssuer are mutually
+                                  exclusive; set only one
+                                rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                                  && self.singleTenantIssuer)'
+                              - message: tenantClaim requires acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                                  && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                              - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                                rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                                  || (has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes)'
+                              - message: acceptedAudiences must be omitted or empty
+                                  when acceptedAssertionTypes lists both jwt_bearer
+                                  and wag; a configured list would also let plain
+                                  assertions name the issuer
+                                rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                                  in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                                  || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                                  == 0'
+                              - message: a subject binding must not select on the
+                                  tenantClaim name; the tenant claim is checked for
+                                  every WAG before any binding, so remove that binding
+                                rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
+                                  has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -3517,14 +3737,17 @@ spec:
                                 be redeemed on the credential-free plain jwt-bearer path. Set
                                 ["jwt_bearer"] to refuse ID-JAG.
 
-                                When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                token endpoint URL. When acceptedAudiences is empty the issuer is
-                                accepted by default, unless it is also listed as an allowed audience
-                                (resource), which fails startup. Subject bindings are shared between the
+                                When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                it must include this AS's own issuer identifier (the assertion's "aud",
+                                per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                not just the token endpoint URL. When acceptedAudiences is empty the
+                                issuer is accepted by default, unless it is also listed as an allowed
+                                audience (resource), which fails startup. Subject bindings are shared between the
                                 listed forms, so each binding also authorizes a plain jwt-bearer assertion
-                                from that subject whenever "jwt_bearer" is accepted.
+                                from that subject whenever "jwt_bearer" is accepted. When both
+                                "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                empty, because a configured list would also let plain assertions name the
+                                issuer.
 
                                 "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
                                 never part of the default. Claim bindings require exactly ["wag"]. Each
@@ -3565,6 +3788,15 @@ spec:
                                 independently of exp.
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                            singleTenantIssuer:
+                              description: |-
+                                SingleTenantIssuer declares that this issuer signs assertions for this
+                                server's tenant only (for example a dedicated issuer URL per customer), so
+                                no tenant claim is needed. Use it instead of tenantClaim only when the
+                                issuer URL itself identifies the tenant. Requires wag in
+                                acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                this field) and is mutually exclusive with tenantClaim.
+                              type: boolean
                             subjectBindings:
                               description: |-
                                 SubjectBindings maps an exact external subject, or for WAG an asserted
@@ -3599,8 +3831,9 @@ spec:
                                         minLength: 1
                                         type: string
                                       value:
-                                        description: Value is the exact string the
-                                          claim must equal or contain.
+                                        description: |-
+                                          Value is the claim value to match. See the type description for how a
+                                          subject binding and a tenantClaim compare it.
                                         maxLength: 256
                                         minLength: 1
                                         type: string
@@ -3610,12 +3843,15 @@ spec:
                                     type: object
                                     x-kubernetes-validations:
                                     - message: claim name is reserved; use a claim
-                                        the agent platform asserts, such as roles
+                                        the agent platform asserts
                                       rule: '!(self.name in [''sub'', ''iss'', ''aud'',
                                         ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
                                         ''email'', ''scope'', ''scp'', ''may_act'',
                                         ''nickname'', ''act'', ''cnf'', ''authorization_details'',
                                         ''at_hash'', ''c_hash''])'
+                                    - message: claim name must not have leading or
+                                        trailing white space
+                                      rule: self.name == self.name.trim()
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -3634,6 +3870,53 @@ spec:
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: atomic
+                            tenantClaim:
+                              description: |-
+                                TenantClaim names the claim that tells this server's tenant apart from
+                                the other customers of a shared agent platform issuer. Every WAG from
+                                this issuer is refused unless the claim, taken from the verified
+                                assertion, is a JSON string exactly equal to value, before any subject
+                                or claim binding is evaluated. The comparison is case-sensitive, with no
+                                trimming or normalization; arrays (even with one element), numbers,
+                                booleans, null, objects and a missing claim never match. Unlike claim
+                                bindings, a tenant claim does not match array members.
+
+                                Use it when the issuer is shared by several customers (the usual case for
+                                an agent platform). Prefer the platform's partition claim, such as
+                                "tenant", and an immutable identifier over a display name. Be careful with
+                                claims the customer can set themselves, such as aud_tenant. Use a value
+                                that belongs to one customer only: a value that several customers of the
+                                platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                with singleTenantIssuer. No subject binding may select on this claim name.
+                              properties:
+                                name:
+                                  description: Name is the claim name.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                value:
+                                  description: |-
+                                    Value is the claim value to match. See the type description for how a
+                                    subject binding and a tenantClaim compare it.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                              x-kubernetes-validations:
+                              - message: claim name is reserved; use a claim the agent
+                                  platform asserts
+                                rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                  ''exp'', ''iat'', ''nbf'', ''jti'', ''name'', ''email'',
+                                  ''scope'', ''scp'', ''may_act'', ''nickname'', ''act'',
+                                  ''cnf'', ''authorization_details'', ''at_hash'',
+                                  ''c_hash''])'
+                              - message: claim name must not have leading or trailing
+                                  white space
+                                rule: self.name == self.name.trim()
                           required:
                           - maxAssertionAge
                           - subjectBindings
@@ -3650,6 +3933,37 @@ spec:
                             rule: '!self.subjectBindings.exists(binding, has(binding.claim))
                               || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
                               t == ''wag''))'
+                          - message: 'acceptedAssertionTypes lists wag, so set tenantClaim
+                              (the claim that names this server''s tenant at a shared
+                              agent platform) or singleTenantIssuer: true (the issuer
+                              signs for this server''s tenant only)'
+                            rule: '!(has(self.acceptedAssertionTypes) && ''wag'' in
+                              self.acceptedAssertionTypes) || has(self.tenantClaim)
+                              || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                          - message: tenantClaim and singleTenantIssuer are mutually
+                              exclusive; set only one
+                            rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                              && self.singleTenantIssuer)'
+                          - message: tenantClaim requires acceptedAssertionTypes to
+                              be exactly ["wag"]
+                            rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                              && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                          - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                            rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                              || (has(self.acceptedAssertionTypes) && ''wag'' in self.acceptedAssertionTypes)'
+                          - message: acceptedAudiences must be omitted or empty when
+                              acceptedAssertionTypes lists both jwt_bearer and wag;
+                              a configured list would also let plain assertions name
+                              the issuer
+                            rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                              in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                              || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                              == 0'
+                          - message: a subject binding must not select on the tenantClaim
+                              name; the tenant claim is checked for every WAG before
+                              any binding, so remove that binding
+                            rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
+                              has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.

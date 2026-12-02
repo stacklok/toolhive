@@ -475,7 +475,7 @@ type TokenValidatorConfig struct {
 	// TokenHeader is the request header to read the token from. Empty or
 	// "Authorization" reads a bearer token; any other header reads a raw JWT
 	// forwarded by an identity-aware proxy. Requires Audience.
-	TokenHeader string
+	TokenHeader string `json:",omitempty"`
 }
 
 // usesProxyTokenHeader reports whether the config reads tokens from a header

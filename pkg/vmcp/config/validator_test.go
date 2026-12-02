@@ -2003,17 +2003,18 @@ func TestValidator_ValidateStaticBackends(t *testing.T) {
 	}
 }
 
-func TestValidator_ValidatePassthroughHeaders_ProxyTokenHeader(t *testing.T) {
+func TestValidateProxyTokenHeader(t *testing.T) {
 	t.Parallel()
 
-	cfgWith := func(tokenHeader string, headers ...string) *Config {
+	cfgWith := func(tokenHeader, introspectionURL string, headers ...string) *Config {
 		return &Config{
 			IncomingAuth: &IncomingAuthConfig{
 				Type: IncomingAuthTypeOIDC,
 				OIDC: &OIDCConfig{
-					Issuer:      "https://team.example.com",
-					Audience:    "app-audience",
-					TokenHeader: tokenHeader,
+					Issuer:           "https://team.example.com",
+					Audience:         "app-audience",
+					IntrospectionURL: introspectionURL,
+					TokenHeader:      tokenHeader,
 				},
 			},
 			PassthroughHeaders: headers,
@@ -2023,35 +2024,49 @@ func TestValidator_ValidatePassthroughHeaders_ProxyTokenHeader(t *testing.T) {
 	tests := []struct {
 		name    string
 		cfg     *Config
-		wantErr bool
+		wantErr string
 	}{
 		{
-			name:    "the proxy token header carries the credential, so it is refused",
-			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "Cf-Access-Jwt-Assertion"),
-			wantErr: true,
+			name:    "the proxy token header carries the credential, so it is not forwarded",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "Cf-Access-Jwt-Assertion"),
+			wantErr: "cannot be forwarded",
 		},
 		{
-			name:    "the comparison ignores case",
-			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "cf-access-jwt-assertion"),
-			wantErr: true,
+			name:    "the passthrough comparison ignores case",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "cf-access-jwt-assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "introspection cannot be combined with a proxy header",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "https://team.example.com/introspect"),
+			wantErr: "introspectionUrl cannot be used with tokenHeader",
+		},
+		{
+			name:    "an invalid header name is refused",
+			cfg:     cfgWith("Bad Header", ""),
+			wantErr: "not a valid HTTP header name",
 		},
 		{
 			name: "other headers are still forwarded",
-			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "X-Env"),
+			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "", "X-Env"),
 		},
 		{
 			name: "without a token header the same name is an ordinary header",
-			cfg:  cfgWith("", "Cf-Access-Jwt-Assertion"),
+			cfg:  cfgWith("", "", "Cf-Access-Jwt-Assertion"),
+		},
+		{
+			name: "Authorization keeps introspection available",
+			cfg:  cfgWith("Authorization", "https://team.example.com/introspect"),
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := NewValidator().validatePassthroughHeaders(tt.cfg)
-			if tt.wantErr {
+			err := ValidateProxyTokenHeader(tt.cfg)
+			if tt.wantErr != "" {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "incomingAuth.oidc.tokenHeader")
+				assert.Contains(t, err.Error(), tt.wantErr)
 				return
 			}
 			require.NoError(t, err)

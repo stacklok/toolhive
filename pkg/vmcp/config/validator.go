@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -55,6 +57,12 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 
 	// Validate incoming authentication
 	if err := v.validateIncomingAuth(cfg.IncomingAuth); err != nil {
+		errors = append(errors, err.Error())
+	}
+
+	// The proxy token header rules also read passthroughHeaders, so they take
+	// the whole config.
+	if err := ValidateProxyTokenHeader(cfg); err != nil {
 		errors = append(errors, err.Error())
 	}
 
@@ -641,15 +649,35 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 			return fmt.Errorf("passthroughHeaders[%d]: %q is a restricted header and cannot be forwarded", i, canonical)
 		}
 
-		// With a proxy token header, that header carries the caller's
-		// credential, like Authorization does by default.
-		if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" && canonical == http.CanonicalHeaderKey(tokenHeader) {
-			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
-				"credential, and cannot be forwarded", i, canonical)
-		}
-
 		if err := httpval.ValidateHeaderName(name); err != nil {
 			return fmt.Errorf("passthroughHeaders[%d]: invalid header name %q: %w", i, name, err)
+		}
+	}
+	return nil
+}
+
+// ValidateProxyTokenHeader refuses incomingAuth.oidc.tokenHeader settings that
+// cannot work: an invalid header name, token introspection (the proxy forwards
+// a signed JWT that is validated locally), and listing the header in
+// passthroughHeaders (it carries the caller's credential, like Authorization
+// does by default). The operator also runs it before writing the ConfigMap,
+// because a failure at vMCP startup shows up only as a crash loop.
+func ValidateProxyTokenHeader(cfg *Config) error {
+	tokenHeader := proxyTokenHeader(cfg)
+	if tokenHeader == "" {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(tokenHeader) {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q is not a valid HTTP header name", tokenHeader)
+	}
+	if cfg.IncomingAuth.OIDC.IntrospectionURL != "" {
+		return fmt.Errorf("incomingAuth.oidc.introspectionUrl cannot be used with tokenHeader %q: "+
+			"the proxy forwards a signed JWT, which is validated locally", tokenHeader)
+	}
+	for i, name := range cfg.PassthroughHeaders {
+		if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(tokenHeader) {
+			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
+				"credential, and cannot be forwarded", i, http.CanonicalHeaderKey(name))
 		}
 	}
 	return nil

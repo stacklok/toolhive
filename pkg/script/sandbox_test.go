@@ -135,8 +135,17 @@ func TestSandbox_MatchesInProcess(t *testing.T) {
 			script: nestScript(conversions.MaxNestingDepth+1) + "return echo_args(key=\"deeper\", x=x)",
 		},
 		{
-			name:   "shared tool argument that expands past the size limit",
+			name:   "shared tool argument that expands past the element limit",
 			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn echo_args(key=\"big\", a=a)",
+		},
+		{
+			// key, the list and its elements: MaxNodes values in one call.
+			name:   "tool argument at the element limit",
+			script: fmt.Sprintf("return len(echo_args(key=\"wide\", a=[None] * %d))", conversions.MaxNodes-2),
+		},
+		{
+			name:   "repeated long string tool argument past the byte limit",
+			script: "s = \"x\" * (1 << 20)\nreturn echo_args(key=\"long\", a=[s] * 4000)",
 		},
 	}
 	for _, tc := range tests {
@@ -206,7 +215,9 @@ func TestSandbox_Limits(t *testing.T) {
 	t.Run("result over the message limit", func(t *testing.T) {
 		t.Parallel()
 		ex := New(nil, &Config{Sandbox: sandbox})
-		_, err := ex.Execute(context.Background(), `return "a" * (9 << 20)`, nil)
+		// 2 MiB passes the conversion's size estimate, but each NUL byte
+		// encodes as \u0000, so the result outgrows the message.
+		_, err := ex.Execute(context.Background(), `return "\x00" * (2 << 20)`, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "script result is larger than")
 	})

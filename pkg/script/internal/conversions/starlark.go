@@ -54,12 +54,19 @@ func GoToStarlark(v interface{}) (starlark.Value, error) {
 const MaxNestingDepth = 10000 - 16
 
 // MaxNodes is the most values (lists, dicts, tuples, dict keys and scalars,
-// counting nested ones) StarlarkToGo converts. Every value takes at least two
-// bytes of JSON, so a value with more would not fit in one sandbox message
-// anyway. The limit also bounds a value that shares a list many times without
-// containing it, such as a = [a, a] repeated 40 times, whose conversion would
-// otherwise expand to 2^40 values.
-const MaxNodes = sandbox.MaxMessageBytes / 2
+// counting nested ones) StarlarkToGo converts. Converting costs up to about
+// 150 bytes per value (measured for dicts, the costliest shape; flat lists cost
+// 16 to 28), so a value at the limit stays far below the sandbox's 128 MiB
+// memory limit and fails the same way in the sandbox and in this process. The
+// limit also bounds a value that shares a list many times without containing
+// it, such as a = [a, a] repeated 40 times, which would otherwise expand to
+// 2^40 values.
+const MaxNodes = 1 << 18
+
+// MaxBytes bounds the JSON a converted value encodes to, estimated as two bytes
+// per value plus the length of each string. The estimate never exceeds the real
+// size, so the limit refuses only values too large for one sandbox message.
+const MaxBytes = sandbox.MaxMessageBytes
 
 // ErrCyclicValue is returned by StarlarkToGo for a value that contains itself,
 // such as a list appended to itself.
@@ -69,27 +76,31 @@ var ErrCyclicValue = errors.New("value contains itself")
 // MaxNestingDepth.
 var ErrValueTooDeep = fmt.Errorf("value is nested more than %d levels deep", MaxNestingDepth)
 
-// ErrValueTooLarge is returned by StarlarkToGo for a value made of more than
+// ErrTooManyElements is returned by StarlarkToGo for a value made of more than
 // MaxNodes values.
-var ErrValueTooLarge = fmt.Errorf("value has more than %d elements, counting nested ones", MaxNodes)
+var ErrTooManyElements = fmt.Errorf("value has more than %d elements, counting nested ones", MaxNodes)
+
+// ErrValueTooLarge is returned by StarlarkToGo for a value whose JSON would be
+// larger than MaxBytes.
+var ErrValueTooLarge = fmt.Errorf("value is larger than %d MiB as JSON", MaxBytes>>20)
 
 // StarlarkToGo converts a Starlark value to a Go value. A script can build a
 // list or dict that contains itself, nest values arbitrarily deep, or share one
 // value so often that it expands exponentially, so the conversion fails with
-// ErrCyclicValue, ErrValueTooDeep or ErrValueTooLarge instead of running
-// without bound.
+// ErrCyclicValue, ErrValueTooDeep, ErrTooManyElements or ErrValueTooLarge
+// instead of running without bound.
 func StarlarkToGo(v starlark.Value) (interface{}, error) {
 	var c StarlarkConverter
 	return c.Convert(v)
 }
 
 // StarlarkConverter converts Starlark values to Go values as StarlarkToGo does,
-// with one MaxNodes budget for every value it converts. A caller converting the
+// with one MaxNodes and MaxBytes budget for every value it converts. A caller converting the
 // parts of one message, such as the arguments of a tool call, uses one
 // converter for all of them. The zero value is ready to use.
 type StarlarkConverter struct {
-	// nodes counts the values checked so far.
-	nodes int
+	// nodes counts the values checked so far, and bytes their estimated JSON.
+	nodes, bytes int
 	// onPath holds the lists and dicts between the root and the value being
 	// checked. A value met again while it is on the path is a cycle. Values
 	// shared without a cycle, such as [x, x], count once per reference.
@@ -107,10 +118,15 @@ func (c *StarlarkConverter) Convert(v starlark.Value) (interface{}, error) {
 	return convert(v), nil
 }
 
-// check counts v against the MaxNodes budget and fails if v is cyclic or
-// nested too deep. depth is the number of lists, dicts and tuples around v.
+// check counts v against the MaxNodes and MaxBytes budgets and fails if v is
+// cyclic or nested too deep. depth is the number of lists, dicts and tuples
+// around v.
 func (c *StarlarkConverter) check(v starlark.Value, depth int) error {
 	if c.nodes++; c.nodes > MaxNodes {
+		return ErrTooManyElements
+	}
+	// Two bytes per value: the shortest value and a separator.
+	if c.bytes += 2 + stringLen(v); c.bytes > MaxBytes {
 		return ErrValueTooLarge
 	}
 	switch v := v.(type) {
@@ -140,6 +156,24 @@ func (c *StarlarkConverter) check(v starlark.Value, depth int) error {
 		return err
 	default:
 		return nil
+	}
+}
+
+// stringLen returns the length of the string convert makes of v, or zero for
+// a value it does not turn into a string.
+func stringLen(v starlark.Value) int {
+	switch v := v.(type) {
+	case starlark.String:
+		return len(v)
+	case starlark.Int:
+		if _, ok := v.Int64(); ok {
+			return 0
+		}
+		return len(v.String())
+	case starlark.NoneType, starlark.Bool, starlark.Float, starlark.Tuple, *starlark.List, *starlark.Dict:
+		return 0
+	default:
+		return len(v.String())
 	}
 }
 

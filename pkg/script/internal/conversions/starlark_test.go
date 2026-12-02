@@ -5,6 +5,7 @@ package conversions
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -251,7 +252,7 @@ func TestStarlarkToGo(t *testing.T) {
 		},
 		{
 			// No cycle, but 2^40 values once expanded.
-			name: "value shared until it expands past the size limit",
+			name: "value shared until it expands past the element limit",
 			input: func() starlark.Value {
 				v := starlark.NewList([]starlark.Value{starlark.None})
 				for range 40 {
@@ -259,17 +260,37 @@ func TestStarlarkToGo(t *testing.T) {
 				}
 				return v
 			},
-			wantErr: ErrValueTooLarge,
+			wantErr: ErrTooManyElements,
 		},
 		{
 			// The list itself and its elements are MaxNodes values.
-			name:   "list at the size limit",
+			name:   "list at the element limit",
 			input:  func() starlark.Value { return noneList(MaxNodes - 1) },
 			expect: make([]interface{}, MaxNodes-1),
 		},
 		{
-			name:    "list past the size limit",
+			name:    "list past the element limit",
 			input:   func() starlark.Value { return noneList(MaxNodes) },
+			wantErr: ErrTooManyElements,
+		},
+		{
+			// Two bytes for the string's own value bring it to MaxBytes.
+			name:   "string at the byte limit",
+			input:  value(starlark.String(strings.Repeat("x", MaxBytes-2))),
+			expect: strings.Repeat("x", MaxBytes-2),
+		},
+		{
+			name:    "string past the byte limit",
+			input:   value(starlark.String(strings.Repeat("x", MaxBytes-1))),
+			wantErr: ErrValueTooLarge,
+		},
+		{
+			// Few elements, but each repeats one long string.
+			name: "repeated long string past the byte limit",
+			input: func() starlark.Value {
+				s := starlark.String(strings.Repeat("x", 1<<20))
+				return starlark.NewList([]starlark.Value{s, s, s, s, s, s, s, s, s})
+			},
 			wantErr: ErrValueTooLarge,
 		},
 		{
@@ -302,8 +323,8 @@ func TestStarlarkToGo(t *testing.T) {
 	}
 }
 
-// TestStarlarkConverter_SharedBudget pins that one converter's size limit
-// covers every value it converts, as it does for the arguments of a tool call.
+// TestStarlarkConverter_SharedBudget pins that one converter's limits cover
+// every value it converts, as they do for the arguments of a tool call.
 func TestStarlarkConverter_SharedBudget(t *testing.T) {
 	t.Parallel()
 
@@ -314,6 +335,15 @@ func TestStarlarkConverter_SharedBudget(t *testing.T) {
 	_, err = c.Convert(half)
 	require.NoError(t, err)
 	_, err = c.Convert(starlark.None)
+	require.ErrorIs(t, err, ErrTooManyElements)
+
+	long := starlark.String(strings.Repeat("x", MaxBytes/2-2))
+	var b StarlarkConverter
+	_, err = b.Convert(long)
+	require.NoError(t, err)
+	_, err = b.Convert(long)
+	require.NoError(t, err)
+	_, err = b.Convert(starlark.None)
 	require.ErrorIs(t, err, ErrValueTooLarge)
 }
 

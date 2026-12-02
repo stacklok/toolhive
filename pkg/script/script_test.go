@@ -205,8 +205,13 @@ return "done"
 			errMsg: "script result: " + conversions.ErrValueTooDeep.Error(),
 		},
 		{
-			name:   "shared value that expands past the size limit",
+			name:   "shared value that expands past the element limit",
 			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn a",
+			errMsg: "script result: " + conversions.ErrTooManyElements.Error(),
+		},
+		{
+			name:   "repeated long string past the byte limit",
+			script: "s = \"x\" * (1 << 20)\nreturn [s] * 4000",
 			errMsg: "script result: " + conversions.ErrValueTooLarge.Error(),
 		},
 		{

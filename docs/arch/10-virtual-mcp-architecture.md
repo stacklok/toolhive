@@ -525,9 +525,15 @@ values. So the conversion refuses:
 - a value nested more than 9984 levels deep. That is 16 below encoding/json's decode
   limit, which leaves room for the sandbox message and the JSON-RPC request the value is
   sent in;
-- a value made of more than 4,194,304 values, counting nested ones and dict keys. Every
-  value takes at least two bytes of JSON, so anything larger would not fit in one 8 MiB
-  sandbox message anyway. For a tool call, the limit covers all its arguments together.
+- a value made of more than 262,144 values, counting nested ones and dict keys.
+  Converting costs up to about 150 bytes per value, so a value at the limit stays far
+  below the sandbox's 128 MiB memory limit;
+- a value whose JSON would be larger than 8 MiB, estimated as two bytes per value plus
+  the length of each string. The estimate never exceeds the real size, so it refuses only
+  values that could not fit in one sandbox message.
+
+The value is checked before any of it is converted, and for a tool call the limits cover
+all its arguments together.
 
 The script then fails with an error such as `script result: value contains itself` or
 `argument items: value contains itself`, and the tool is not called. The limits are the

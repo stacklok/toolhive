@@ -132,24 +132,137 @@ func TestStarlarkToGo(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name   string
-		input  starlark.Value
-		expect interface{}
+		name    string
+		input   func() starlark.Value
+		expect  interface{}
+		wantErr error
 	}{
-		{"None", starlark.None, nil},
-		{"Bool", starlark.True, true},
-		{"Int", starlark.MakeInt(42), int64(42)},
-		{"Float", starlark.Float(3.14), float64(3.14)},
-		{"String", starlark.String("hello"), "hello"},
+		{name: "None", input: value(starlark.None), expect: nil},
+		{name: "Bool", input: value(starlark.True), expect: true},
+		{name: "Int", input: value(starlark.MakeInt(42)), expect: int64(42)},
+		{name: "Float", input: value(starlark.Float(3.14)), expect: float64(3.14)},
+		{name: "String", input: value(starlark.String("hello")), expect: "hello"},
+		{
+			name: "list, tuple and dict",
+			input: func() starlark.Value {
+				d := starlark.NewDict(1)
+				_ = d.SetKey(starlark.String("t"), starlark.Tuple{starlark.MakeInt(1), starlark.None})
+				return starlark.NewList([]starlark.Value{d, starlark.String("x")})
+			},
+			expect: []interface{}{map[string]interface{}{"t": []interface{}{int64(1), nil}}, "x"},
+		},
+		{
+			// Sharing is not a cycle: the shared value converts once per reference.
+			name: "value shared without a cycle",
+			input: func() starlark.Value {
+				x := starlark.NewList([]starlark.Value{starlark.MakeInt(1)})
+				return starlark.NewList([]starlark.Value{x, starlark.Tuple{x}, x})
+			},
+			expect: []interface{}{[]interface{}{int64(1)}, []interface{}{[]interface{}{int64(1)}}, []interface{}{int64(1)}},
+		},
+		{
+			name: "self-referencing list",
+			input: func() starlark.Value {
+				l := starlark.NewList(nil)
+				_ = l.Append(l)
+				return l
+			},
+			wantErr: ErrCyclicValue,
+		},
+		{
+			// Two references back to the root: a walk bounded only by depth
+			// would take 2^depth steps before failing.
+			name: "self-referencing dict",
+			input: func() starlark.Value {
+				d := starlark.NewDict(2)
+				_ = d.SetKey(starlark.String("a"), d)
+				_ = d.SetKey(starlark.String("b"), d)
+				return d
+			},
+			wantErr: ErrCyclicValue,
+		},
+		{
+			name: "cycle through a tuple and a nested dict",
+			input: func() starlark.Value {
+				l := starlark.NewList(nil)
+				d := starlark.NewDict(1)
+				_ = d.SetKey(starlark.String("back"), starlark.Tuple{l})
+				_ = l.Append(d)
+				return starlark.Tuple{l}
+			},
+			wantErr: ErrCyclicValue,
+		},
+		{
+			name:   "lists nested to the limit",
+			input:  func() starlark.Value { return nestedLists(MaxNestingDepth) },
+			expect: nestedGoLists(MaxNestingDepth),
+		},
+		{
+			name:    "lists nested past the limit",
+			input:   func() starlark.Value { return nestedLists(MaxNestingDepth + 1) },
+			wantErr: ErrValueTooDeep,
+		},
+		{
+			name: "tuples nested past the limit",
+			input: func() starlark.Value {
+				var v starlark.Value = starlark.Tuple{}
+				for range MaxNestingDepth {
+					v = starlark.Tuple{v}
+				}
+				return v
+			},
+			wantErr: ErrValueTooDeep,
+		},
+		{
+			name: "dicts nested past the limit",
+			input: func() starlark.Value {
+				var v starlark.Value = starlark.NewDict(0)
+				for range MaxNestingDepth {
+					d := starlark.NewDict(1)
+					_ = d.SetKey(starlark.String("k"), v)
+					v = d
+				}
+				return v
+			},
+			wantErr: ErrValueTooDeep,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := StarlarkToGo(tt.input)
+			got, err := StarlarkToGo(tt.input())
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
 			require.Equal(t, tt.expect, got)
 		})
 	}
+}
+
+func value(v starlark.Value) func() starlark.Value {
+	return func() starlark.Value { return v }
+}
+
+// nestedLists returns depth lists, each holding the next, the innermost empty.
+func nestedLists(depth int) starlark.Value {
+	v := starlark.NewList(nil)
+	for range depth - 1 {
+		v = starlark.NewList([]starlark.Value{v})
+	}
+	return v
+}
+
+// nestedGoLists is what StarlarkToGo makes of nestedLists(depth).
+func nestedGoLists(depth int) interface{} {
+	v := []interface{}{}
+	for range depth - 1 {
+		v = []interface{}{v}
+	}
+	return v
 }
 
 func TestRoundTrip(t *testing.T) {
@@ -164,6 +277,7 @@ func TestRoundTrip(t *testing.T) {
 	sv, err := GoToStarlark(original)
 	require.NoError(t, err)
 
-	roundTripped := StarlarkToGo(sv)
+	roundTripped, err := StarlarkToGo(sv)
+	require.NoError(t, err)
 	require.Equal(t, original, roundTripped)
 }

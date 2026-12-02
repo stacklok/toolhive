@@ -516,6 +516,15 @@ the limit, so scripts fail sooner. On macOS and Windows
 (for example `thv vmcp serve` on a laptop) a script still runs in its own process, so a
 crash cannot take vMCP down, but its memory is not limited.
 
+**Values leaving a script.** The script's result and the arguments of each tool call it
+makes are converted from Starlark values to JSON-shaped Go values. A script can build a
+list or dict that contains itself, and with a raised `stepLimit` it can nest values
+arbitrarily deep, so the conversion refuses a value that contains itself and one nested
+more than 10000 levels deep (encoding/json's own decode limit, so any value a tool result
+brings into a script converts back). The script then fails with an error such as
+`script result: value contains itself` or `argument items: value contains itself`, and the
+tool is not called. This holds in the sandbox and with `sandbox: false`.
+
 **Implementation**: `pkg/vmcp/codemode/` (decorator, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
 

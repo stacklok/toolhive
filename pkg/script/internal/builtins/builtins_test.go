@@ -24,6 +24,7 @@ func TestBuild_ToolCallable(t *testing.T) {
 		name       string
 		script     string
 		expectArgs map[string]interface{}
+		wantErr    string
 	}{
 		{
 			name:       "kwargs",
@@ -39,6 +40,16 @@ func TestBuild_ToolCallable(t *testing.T) {
 			name:       "mixed",
 			script:     `return my_tool("positional", key="named")`,
 			expectArgs: map[string]interface{}{"arg0": "positional", "key": "named"},
+		},
+		{
+			name:    "self-referencing keyword argument",
+			script:  "a = []\na.append(a)\nreturn my_tool(key=a)",
+			wantErr: "argument key: value contains itself",
+		},
+		{
+			name:    "self-referencing positional argument",
+			script:  "d = {}\nd[\"d\"] = d\nreturn my_tool(\"x\", d)",
+			wantErr: "argument arg1: value contains itself",
 		},
 	}
 
@@ -57,6 +68,11 @@ func TestBuild_ToolCallable(t *testing.T) {
 
 			globals := Build(context.Background(), tools, 0)
 			_, err := core.ExecuteWithStats(context.Background(), tt.script, globals, 100_000, nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, captured, "tool must not be called")
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tt.expectArgs, captured)
 		})
@@ -92,6 +108,11 @@ func TestBuild_CallTool(t *testing.T) {
 			script:  `return call_tool("nonexistent")`,
 			wantErr: `unknown tool "nonexistent"`,
 		},
+		{
+			name:    "self-referencing argument",
+			script:  "a = []\na.append(a)\nreturn call_tool(\"my-tool\", \"x\", a)",
+			wantErr: "argument arg1: value contains itself",
+		},
 	}
 
 	for _, tt := range tests {
@@ -113,6 +134,7 @@ func TestBuild_CallTool(t *testing.T) {
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.wantErr)
+				require.Nil(t, captured, "tool must not be called")
 				return
 			}
 

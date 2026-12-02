@@ -121,6 +121,8 @@ func TestSandbox_MatchesInProcess(t *testing.T) {
 		{name: "runtime error", script: `return 1 // 0`},
 		{name: "syntax error", script: `return (`},
 		{name: "load is refused", script: `load("x.star", "y")`},
+		{name: "self-referencing result", script: "a = []\na.append(a)\nreturn a"},
+		{name: "self-referencing tool argument", script: "d = {}\nd[\"d\"] = d\nreturn echo_args(key=\"k\", d=d)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

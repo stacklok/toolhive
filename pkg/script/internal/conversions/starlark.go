@@ -7,6 +7,7 @@ package conversions
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 
@@ -41,48 +42,125 @@ func GoToStarlark(v interface{}) (starlark.Value, error) {
 	}
 }
 
-// StarlarkToGo converts a Starlark value to a Go value.
-func StarlarkToGo(v starlark.Value) interface{} {
+// MaxNestingDepth is the deepest a value may nest lists, dicts and tuples for
+// StarlarkToGo to convert it. It matches the nesting limit of encoding/json's
+// decoder, so every value a tool result can carry into a script converts back,
+// while the recursion stays a few MiB of stack.
+const MaxNestingDepth = 10000
+
+// ErrCyclicValue is returned by StarlarkToGo for a value that contains itself,
+// such as a list appended to itself.
+var ErrCyclicValue = errors.New("value contains itself")
+
+// ErrValueTooDeep is returned by StarlarkToGo for a value nested deeper than
+// MaxNestingDepth.
+var ErrValueTooDeep = fmt.Errorf("value is nested more than %d levels deep", MaxNestingDepth)
+
+// StarlarkToGo converts a Starlark value to a Go value. A script can build a
+// list or dict that contains itself, or nest values arbitrarily deep, so the
+// conversion fails with ErrCyclicValue or ErrValueTooDeep instead of recursing
+// without bound.
+func StarlarkToGo(v starlark.Value) (interface{}, error) {
+	c := starlarkConverter{onPath: make(map[starlark.Value]struct{})}
+	return c.convert(v, 0)
+}
+
+// starlarkConverter holds the state of one StarlarkToGo call.
+type starlarkConverter struct {
+	// onPath holds the lists and dicts between the root and the value being
+	// converted. A value met again while it is on the path is a cycle. Values
+	// shared without a cycle, such as [x, x], are converted once per reference.
+	// Tuples are immutable, so a cycle always passes through a list or dict.
+	onPath map[starlark.Value]struct{}
+}
+
+// convert converts v, which is nested inside depth lists, dicts and tuples.
+func (c *starlarkConverter) convert(v starlark.Value, depth int) (interface{}, error) {
 	switch v := v.(type) {
 	case starlark.NoneType:
-		return nil
+		return nil, nil
 	case starlark.Bool:
-		return bool(v)
+		return bool(v), nil
 	case starlark.Int:
 		if i, ok := v.Int64(); ok {
-			return i
+			return i, nil
 		}
-		return v.String()
+		return v.String(), nil
 	case starlark.Float:
-		return float64(v)
+		return float64(v), nil
 	case starlark.String:
-		return string(v)
+		return string(v), nil
 	case *starlark.List:
-		result := make([]interface{}, v.Len())
-		for i := range v.Len() {
-			result[i] = StarlarkToGo(v.Index(i))
-		}
-		return result
+		return c.convertList(v, depth)
 	case *starlark.Dict:
-		result := make(map[string]interface{})
-		for _, item := range v.Items() {
-			key := StarlarkToGo(item[0])
-			keyStr, ok := key.(string)
-			if !ok {
-				keyStr = fmt.Sprintf("%v", key)
-			}
-			result[keyStr] = StarlarkToGo(item[1])
-		}
-		return result
+		return c.convertDict(v, depth)
 	case starlark.Tuple:
-		result := make([]interface{}, len(v))
-		for i, elem := range v {
-			result[i] = StarlarkToGo(elem)
+		if depth >= MaxNestingDepth {
+			return nil, ErrValueTooDeep
 		}
-		return result
+		return c.convertElems(v, depth+1)
 	default:
-		return v.String()
+		return v.String(), nil
 	}
+}
+
+func (c *starlarkConverter) convertList(v *starlark.List, depth int) (interface{}, error) {
+	leave, err := c.enter(v, depth)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	return c.convertElems(v, depth+1)
+}
+
+func (c *starlarkConverter) convertDict(v *starlark.Dict, depth int) (interface{}, error) {
+	leave, err := c.enter(v, depth)
+	if err != nil {
+		return nil, err
+	}
+	defer leave()
+	result := make(map[string]interface{}, v.Len())
+	for _, item := range v.Items() {
+		key, err := c.convert(item[0], depth+1)
+		if err != nil {
+			return nil, err
+		}
+		keyStr, ok := key.(string)
+		if !ok {
+			keyStr = fmt.Sprintf("%v", key)
+		}
+		val, err := c.convert(item[1], depth+1)
+		if err != nil {
+			return nil, err
+		}
+		result[keyStr] = val
+	}
+	return result, nil
+}
+
+// convertElems converts the elements of a list or tuple, which are at depth.
+func (c *starlarkConverter) convertElems(seq starlark.Indexable, depth int) (interface{}, error) {
+	result := make([]interface{}, seq.Len())
+	for i := range result {
+		var err error
+		if result[i], err = c.convert(seq.Index(i), depth); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// enter puts the list or dict v on the path, or fails if it is already on it
+// or would nest past MaxNestingDepth. The caller calls leave when v is done.
+func (c *starlarkConverter) enter(v starlark.Value, depth int) (leave func(), err error) {
+	if depth >= MaxNestingDepth {
+		return nil, ErrValueTooDeep
+	}
+	if _, ok := c.onPath[v]; ok {
+		return nil, ErrCyclicValue
+	}
+	c.onPath[v] = struct{}{}
+	return func() { delete(c.onPath, v) }, nil
 }
 
 // goFloat64ToStarlark converts a float64 to a Starlark value, promoting

@@ -25,7 +25,10 @@ func makeToolCallable(ctx context.Context, displayName string, fn callFunc) *sta
 	return starlark.NewBuiltin(displayName, func(
 		_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple,
 	) (starlark.Value, error) {
-		arguments := argsToGoMap(args, kwargs)
+		arguments, err := argsToGoMap(args, kwargs)
+		if err != nil {
+			return nil, err
+		}
 		return callToolAndConvert(ctx, fn, arguments)
 	})
 }
@@ -50,15 +53,25 @@ func callToolAndConvert(ctx context.Context, fn callFunc, arguments map[string]i
 }
 
 // argsToGoMap converts positional and keyword Starlark arguments into a
-// Go map. Positional args are keyed as "arg0", "arg1", etc.
-func argsToGoMap(args starlark.Tuple, kwargs []starlark.Tuple) map[string]interface{} {
+// Go map. Positional args are keyed as "arg0", "arg1", etc. It fails when an
+// argument cannot be converted, such as a list that contains itself.
+func argsToGoMap(args starlark.Tuple, kwargs []starlark.Tuple) (map[string]interface{}, error) {
 	m := make(map[string]interface{}, len(args)+len(kwargs))
 	for i, arg := range args {
-		m[fmt.Sprintf("arg%d", i)] = conversions.StarlarkToGo(arg)
+		key := fmt.Sprintf("arg%d", i)
+		v, err := conversions.StarlarkToGo(arg)
+		if err != nil {
+			return nil, fmt.Errorf("argument %s: %w", key, err)
+		}
+		m[key] = v
 	}
 	for _, kv := range kwargs {
 		key := string(kv[0].(starlark.String))
-		m[key] = conversions.StarlarkToGo(kv[1])
+		v, err := conversions.StarlarkToGo(kv[1])
+		if err != nil {
+			return nil, fmt.Errorf("argument %s: %w", key, err)
+		}
+		m[key] = v
 	}
-	return m
+	return m, nil
 }

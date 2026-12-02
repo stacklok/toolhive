@@ -186,6 +186,30 @@ return "done"
 			data:   map[string]interface{}{"bad": struct{}{}},
 			errMsg: `data argument "bad"`,
 		},
+		// The cases below run in this process, without a sandbox.
+		{
+			name:   "self-referencing list result",
+			script: "a = []\na.append(a)\nreturn a",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			name:   "self-referencing dict result",
+			script: "d = {}\nd[\"a\"] = d\nd[\"b\"] = [d]\nreturn d",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			// The default step limit stops this loop first; an operator can raise it.
+			name:   "deeply nested result",
+			config: &Config{StepLimit: 1_000_000},
+			script: "x = []\nfor _ in range(10000):\n    x = [x]\nreturn x",
+			errMsg: "script result: value is nested more than 10000 levels deep",
+		},
+		{
+			name:   "self-referencing tool argument",
+			tools:  []Tool{echoTool},
+			script: "a = [1]\na.append(a)\nreturn echo(items=a)",
+			errMsg: "argument items: value contains itself",
+		},
 	}
 
 	for _, tt := range tests {

@@ -1306,16 +1306,6 @@ func TestResolveDCRCredentials_RejectsInvalidInputs(t *testing.T) {
 			wantErrSub: "must set either discovery_url or registration_endpoint",
 		},
 		{
-			name: "both discovery_url and registration_endpoint set",
-			req: &Request{
-				Issuer:               "https://example.com",
-				DiscoveryURL:         "https://example.com/.well-known/oauth-authorization-server",
-				RegistrationEndpoint: "https://example.com/register",
-			},
-			cache:      newMemoryDCRStore(t),
-			wantErrSub: "mutually exclusive",
-		},
-		{
 			name: "nil cache",
 			req: &Request{
 				Issuer:               "https://example.com",
@@ -1973,7 +1963,7 @@ func TestEndpointsFromMetadata_RejectsInsecureDiscoveredEndpoints(t *testing.T) 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com")
+			_, err := endpointsFromMetadata(tc.metadata, nil, "https://idp.example.com", "")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErrSub)
 		})

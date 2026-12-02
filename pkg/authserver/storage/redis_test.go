@@ -2916,6 +2916,28 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 		})
 	})
 
+	t.Run("connect target round trip", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			pending := makePending("connect-state")
+			pending.Connect = &ConnectTarget{Provider: "github"}
+			require.NoError(t, s.StorePendingAuthorization(ctx, "connect-state", pending))
+
+			raw, err := mr.Get(redisKey(s.keyPrefix, KeyTypePending, "connect-state"))
+			require.NoError(t, err)
+			assert.Contains(t, raw, `"connect":{"provider":"github"}`)
+
+			retrieved, err := s.LoadPendingAuthorization(ctx, "connect-state")
+			require.NoError(t, err)
+			require.NotNil(t, retrieved.Connect)
+			assert.Equal(t, "github", retrieved.Connect.Provider)
+
+			require.NoError(t, s.StorePendingAuthorization(ctx, "plain-state", makePending("plain-state")))
+			plain, err := s.LoadPendingAuthorization(ctx, "plain-state")
+			require.NoError(t, err)
+			assert.Nil(t, plain.Connect)
+		})
+	})
+
 	t.Run("re-store retains original deadline", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			pending := makePending("near-deadline")

@@ -34,6 +34,11 @@ var ErrIdentityBindingMismatch = errors.New("identity link was created under a d
 // current binding, or has no link at all.
 var ErrRememberedIdentityMismatch = errors.New("provider identity does not resolve to the expected user")
 
+// ErrNoLinkedUser is returned by LookupUser when the provider identity has no
+// link that is acceptable under the upstream's current binding, or the linked
+// user no longer exists.
+var ErrNoLinkedUser = errors.New("provider identity is not linked to a user")
+
 var errStampRaceLost = errors.New("provider identity changed again while it was being stamped")
 
 type identityBinding struct {
@@ -155,21 +160,55 @@ func (r *UserResolver) ResolveExpectedUser(
 	if providerID == "" || providerSubject == "" || expectedUserID == "" {
 		return nil, errors.New("provider ID, provider subject and expected user ID cannot be empty")
 	}
+	return r.lookupLinkedUser(ctx, providerID, providerSubject, expectedUserID, ErrRememberedIdentityMismatch)
+}
+
+// LookupUser finds the user already linked to the provider identity. It never
+// creates or replaces anything: it reads the provider identity once and accepts
+// it only when its binding matches (or the row is unstamped) and the linked
+// user still exists. An unstamped row is stamped like ResolveUser does,
+// including the one re-read after a lost stamp.
+//
+// A missing row, a mismatching binding or a missing user return
+// ErrNoLinkedUser. A failed provider identity read is returned wrapped, a
+// failed user read or stamp as is, and a stamp lost twice returns
+// errStampRaceLost.
+func (r *UserResolver) LookupUser(
+	ctx context.Context,
+	providerID string,
+	providerSubject string,
+) (*storage.User, error) {
+	if providerID == "" || providerSubject == "" {
+		return nil, errors.New("provider ID and provider subject cannot be empty")
+	}
+	return r.lookupLinkedUser(ctx, providerID, providerSubject, "", ErrNoLinkedUser)
+}
+
+// lookupLinkedUser is the never-create loop behind ResolveExpectedUser and
+// LookupUser. A non-empty expectedUserID also requires the link to belong to
+// that user. Every "no acceptable link" outcome returns errNotLinked.
+func (r *UserResolver) lookupLinkedUser(
+	ctx context.Context,
+	providerID string,
+	providerSubject string,
+	expectedUserID string,
+	errNotLinked error,
+) (*storage.User, error) {
 	binding, hasBinding := r.bindings[providerID]
 	for attempt := 0; ; attempt++ {
 		identity, err := r.storage.GetProviderIdentity(ctx, providerID, providerSubject)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
-				return nil, ErrRememberedIdentityMismatch
+				return nil, errNotLinked
 			}
 			return nil, fmt.Errorf("failed to lookup provider identity: %w", err)
 		}
-		if identity.UserID != expectedUserID || !identityAcceptable(identity, binding, hasBinding) {
-			return nil, ErrRememberedIdentityMismatch
+		if (expectedUserID != "" && identity.UserID != expectedUserID) || !identityAcceptable(identity, binding, hasBinding) {
+			return nil, errNotLinked
 		}
 		user, lost, err := r.loadAndStamp(ctx, identity, binding, hasBinding)
 		if errors.Is(err, storage.ErrNotFound) {
-			return nil, ErrRememberedIdentityMismatch
+			return nil, errNotLinked
 		}
 		if err != nil {
 			return nil, err

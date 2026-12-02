@@ -142,6 +142,7 @@ var removedClientExemptRoutes = map[string]string{
 	"GET /.well-known/openid-configuration":         "discovery: no client",
 	"GET /.well-known/openid-configuration/*":       "discovery: no client",
 	"GET /oauth/device":                             "verification form: only renders the form, resolves no client",
+	"GET /oauth/connect":                            "connect entry point: stores a pending record with no client",
 }
 
 var removalProbes = []removalProbe{

@@ -152,6 +152,29 @@ func TestStarlarkToGo(t *testing.T) {
 			expect: []interface{}{map[string]interface{}{"t": []interface{}{int64(1), nil}}, "x"},
 		},
 		{
+			name:   "integer outside int64 becomes its decimal string",
+			input:  value(starlark.MakeInt64(1 << 62).Mul(starlark.MakeInt(8))),
+			expect: "36893488147419103232",
+		},
+		{
+			name: "non-string dict key is formatted",
+			input: func() starlark.Value {
+				d := starlark.NewDict(1)
+				_ = d.SetKey(starlark.MakeInt(1), starlark.True)
+				return d
+			},
+			expect: map[string]interface{}{"1": true},
+		},
+		{
+			name: "other types use their Starlark string form",
+			input: func() starlark.Value {
+				set := starlark.NewSet(1)
+				_ = set.Insert(starlark.MakeInt(1))
+				return set
+			},
+			expect: "set([1])",
+		},
+		{
 			// Sharing is not a cycle: the shared value converts once per reference.
 			name: "value shared without a cycle",
 			input: func() starlark.Value {
@@ -210,6 +233,19 @@ func TestStarlarkToGo(t *testing.T) {
 					v = starlark.Tuple{v}
 				}
 				return v
+			},
+			wantErr: ErrValueTooDeep,
+		},
+		{
+			name: "dict key nested past the limit",
+			input: func() starlark.Value {
+				var key starlark.Value = starlark.Tuple{}
+				for range MaxNestingDepth {
+					key = starlark.Tuple{key}
+				}
+				d := starlark.NewDict(1)
+				_ = d.SetKey(key, starlark.None)
+				return d
 			},
 			wantErr: ErrValueTooDeep,
 		},

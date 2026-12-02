@@ -310,8 +310,14 @@ Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
 Missing, foreign, and legacy unowned sessions all return a non-disclosing 404;
-legacy clients must reinitialize. Storage failures return 503 before streaming;
-a binding failure discovered inside an upstream SSE stream terminates it without
+legacy clients must reinitialize. Session IDs are never taken from the client.
+On the stdio streamable proxy, an `initialize` that carries an `Mcp-Session-Id`
+is accepted only on the caller's own live session, and gets the same 404 for an
+expired or unknown ID instead of starting a session under it. That proxy's
+per-session routing state (resource subscriptions, standalone GET streams) is
+reaped on its own ticker and can briefly outlive the session record, so a
+session started under a reused ID would pick that state up. Storage
+failures return 503 before streaming; a binding failure discovered inside an upstream SSE stream terminates it without
 publishing the conflicting endpoint. Rejection does not delete or close the owner's session. With authentication disabled, only an
 actually absent identity uses the unauthenticated sentinel. Non-nil identities
 (including synthetic anonymous/local identities) require valid nonempty string

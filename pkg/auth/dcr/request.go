@@ -204,8 +204,8 @@ type Request struct {
 	// CodeChallengeMethodsSupported lists the PKCE challenge methods the
 	// upstream advertises. Only consulted when RegistrationEndpoint is set
 	// without DiscoveryURL; whenever DiscoveryURL is set the resolver reads
-	// this value from the fetched metadata document. Callers that have already performed
-	// multi-URL AS metadata discovery (e.g. via
+	// this value from the fetched metadata document. Callers that have
+	// already performed multi-URL AS metadata discovery (e.g. via
 	// oauthproto.FetchAuthorizationServerMetadata) should populate this
 	// field so the S256 PKCE gate fires correctly without a redundant
 	// round-trip.

@@ -636,9 +636,11 @@ func registerClient(
 	redirectURI string,
 	scopes []string,
 ) (*Resolution, error) {
-	// Endpoint resolution: discover metadata when configured, otherwise use
-	// the caller-supplied RegistrationEndpoint directly. The upstream's
-	// expected issuer is recovered from req.DiscoveryURL inside the helper.
+	// Endpoint resolution: discover metadata when DiscoveryURL is set, and
+	// register at the caller-supplied RegistrationEndpoint when that is set,
+	// with or without discovery (see resolveDCREndpoints for the three
+	// shapes). The upstream's expected issuer is recovered from
+	// req.DiscoveryURL inside the helper.
 	// req.Issuer here is *this caller's* issuer — correct for cache keying
 	// and redirect URI defaulting, but it must not be used for RFC 8414
 	// §3.3 metadata verification (which is the upstream's concern).
@@ -1175,11 +1177,11 @@ type dcrEndpoints struct {
 //
 //  1. Only req.RegistrationEndpoint set — use it directly and skip discovery
 //     entirely. Server-capability fields (token_endpoint_auth_methods_supported,
-//     scopes_supported) are unavailable on this branch; the caller is
+//     scopes_supported) are unavailable in this shape; the caller is
 //     expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
 //     explicit Scopes list. Auth method falls back to the
 //     selectTokenEndpointAuthMethod default.
-//  2. req.DiscoveryURL set — fetch the exact document the operator
+//  2. Only req.DiscoveryURL set — fetch the exact document the operator
 //     configured (bypassing the well-known path fallback). RFC 8414 §3.3
 //     requires the metadata's "issuer" field to match the authorization
 //     server's issuer identifier; that identifier is the upstream's, not
@@ -1266,8 +1268,8 @@ func resolveDCREndpoints(
 // single embedded authserver — so they receive distinct dynamically-
 // registered clients instead of colliding on one cache entry (issue #5823).
 //
-// The identity source mirrors resolveDCREndpoints' own branch order so the
-// key names the exact server the client registers against:
+// The identity source follows resolveDCREndpoints' three shapes so the key
+// names the exact server the client registers against:
 //
 //   - RegistrationEndpoint set: the registration endpoint URL itself, also
 //     when DiscoveryURL is set alongside it, because the configured endpoint
@@ -1277,27 +1279,29 @@ func resolveDCREndpoints(
 //     RFC 8414 §3.3 metadata verification.
 //
 // validateResolveInputs guarantees at least one of the two is set, so the
-// final return is only reached on the DiscoveryURL-only branch. The derivation is
-// pure URL parsing (no network I/O), so computing it before the cache lookup
-// keeps the cache-hit path free of I/O; a malformed DiscoveryURL that fails
-// here could never have produced a stored entry to hit anyway, because a
-// successful registration requires the same derivation to succeed first.
+// final return is only reached in the DiscoveryURL-only shape. The
+// derivation is pure URL parsing (no network I/O), so computing it before
+// the cache lookup keeps the cache-hit path free of I/O; a malformed
+// DiscoveryURL that fails here could never have produced a stored entry to
+// hit anyway, because a successful registration requires the same
+// derivation to succeed first.
 //
-// Residual limitation: on the DiscoveryURL branch the identity is the derived
-// upstream *issuer*, not the discovery URL. For a custom (non-well-known)
-// discovery URL, deriveExpectedIssuerFromDiscoveryURL falls back to the bare
-// origin and discards the path, so two upstreams on the same host with
-// distinct custom metadata paths, the same scopes, and both declaring that
-// origin as their metadata "issuer" derive the same UpstreamID and still
-// collide. This is intentional: UpstreamID names the authorization server
-// (aligned with the RFC 8414 §3.3 issuer used for metadata verification), so
-// two configs that resolve to the same issuer are the same AS and correctly
-// share one registration. The collision is therefore confined to the
-// nonstandard case where a single issuer serves distinct registration
-// endpoints under custom (non-well-known) discovery paths: both upstreams
-// resolve to that one issuer, so their UpstreamIDs match. Upstreams that
-// resolve to different issuers derive different UpstreamIDs and never collide
-// — the key itself keeps them apart, independent of §3.3 verification.
+// Residual limitation: in the DiscoveryURL-only shape the identity is the
+// derived upstream *issuer*, not the discovery URL. For a custom
+// (non-well-known) discovery URL, deriveExpectedIssuerFromDiscoveryURL falls
+// back to the bare origin and discards the path, so two upstreams on the same
+// host with distinct custom metadata paths, the same scopes, and both
+// declaring that origin as their metadata "issuer" derive the same UpstreamID
+// and still collide. This is intentional: UpstreamID names the authorization
+// server (aligned with the RFC 8414 §3.3 issuer used for metadata
+// verification), so two configs that resolve to the same issuer are the same
+// AS and correctly share one registration. The collision is therefore
+// confined to the nonstandard case where a single issuer serves distinct
+// registration endpoints under custom (non-well-known) discovery paths: both
+// upstreams resolve to that one issuer, so their UpstreamIDs match. Upstreams
+// that resolve to different issuers derive different UpstreamIDs and never
+// collide — the key itself keeps them apart, independent of §3.3
+// verification.
 func resolveUpstreamKeyIdentity(req *Request) (string, error) {
 	if req.RegistrationEndpoint != "" {
 		return req.RegistrationEndpoint, nil

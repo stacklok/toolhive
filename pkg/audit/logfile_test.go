@@ -191,6 +191,13 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 			}
 		}()
 	}
+	// Stopping the writers is also a cleanup, so a failed require below does
+	// not leave them writing after the test has finished.
+	stopWriters := sync.OnceFunc(func() {
+		close(stop)
+		waitOrFail(&finished, "writers to finish")
+	})
+	t.Cleanup(stopWriters)
 	waitOrFail(&started, "writers to start")
 
 	rotatedFiles := make([]string, 0, rotations)
@@ -200,8 +207,7 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 		require.NoError(t, ReopenLogFile(path))
 		rotatedFiles = append(rotatedFiles, rotated)
 	}
-	close(stop)
-	waitOrFail(&finished, "writers to finish")
+	stopWriters()
 
 	seen := make(map[string]bool)
 	for _, file := range append(rotatedFiles, path) {
@@ -288,12 +294,12 @@ func TestGetLogWriter_SharedPathErrors(t *testing.T) {
 		name string
 		// breakPath leaves dir/audit.log unusable for a new auditor while
 		// first is open, and returns where first's file now is.
-		breakPath func(t *testing.T, dir string, first io.WriteCloser) string
+		breakPath func(t *testing.T, dir string) string
 		wantErr   error
 	}{
 		{
 			name: "renamed and parent directory gone",
-			breakPath: func(t *testing.T, dir string, _ io.WriteCloser) string {
+			breakPath: func(t *testing.T, dir string) string {
 				t.Helper()
 				moved := dir + "-moved"
 				require.NoError(t, os.Rename(dir, moved))
@@ -303,22 +309,13 @@ func TestGetLogWriter_SharedPathErrors(t *testing.T) {
 		},
 		{
 			name: "parent directory replaced by a file",
-			breakPath: func(t *testing.T, dir string, _ io.WriteCloser) string {
+			breakPath: func(t *testing.T, dir string) string {
 				t.Helper()
 				moved := dir + "-moved"
 				require.NoError(t, os.Rename(dir, moved))
 				require.NoError(t, os.WriteFile(dir, nil, 0o600))
 				return filepath.Join(moved, "audit.log")
 			},
-		},
-		{
-			name: "open file closed underneath",
-			breakPath: func(t *testing.T, _ string, first io.WriteCloser) string {
-				t.Helper()
-				require.NoError(t, first.(*logFileHandle).shared.file.Close())
-				return ""
-			},
-			wantErr: os.ErrClosed,
 		},
 	}
 
@@ -332,7 +329,7 @@ func TestGetLogWriter_SharedPathErrors(t *testing.T) {
 
 			first := openTestLogWriter(t, path)
 			writeLine(t, first, "before")
-			openFile := tc.breakPath(t, dir, first)
+			openFile := tc.breakPath(t, dir)
 
 			w, err := (&Config{LogFile: path}).GetLogWriter()
 			require.Error(t, err)
@@ -342,12 +339,28 @@ func TestGetLogWriter_SharedPathErrors(t *testing.T) {
 			}
 
 			// The auditor already writing keeps its file.
-			if openFile != "" {
-				writeLine(t, first, "after")
-				assert.Equal(t, []string{"before", "after"}, readLines(t, openFile))
-			}
+			writeLine(t, first, "after")
+			assert.Equal(t, []string{"before", "after"}, readLines(t, openFile))
 		})
 	}
+}
+
+func TestGetLogWriter_ReplacesUnusableOpenFile(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "audit.log")
+
+	first := openTestLogWriter(t, path)
+	writeLine(t, first, "before")
+	// The open file can neither be stat'ed nor closed again, so the new
+	// auditor reopens the path and the failed close is only logged.
+	require.NoError(t, first.(*logFileHandle).shared.file.Close())
+
+	second := openTestLogWriter(t, path)
+	writeLine(t, second, "second")
+	writeLine(t, first, "first")
+
+	assert.Equal(t, []string{"before", "second", "first"}, readLines(t, path))
 }
 
 func TestReopenLogFile_ReportsPreviousFileCloseError(t *testing.T) {
@@ -402,6 +415,37 @@ func TestReopenLogFile_EquivalentPaths(t *testing.T) {
 
 	assert.Equal(t, []string{"before"}, readLines(t, rotated))
 	assert.Equal(t, []string{"after"}, readLines(t, path))
+}
+
+//nolint:paralleltest // t.Chdir changes the working directory of the whole process.
+func TestGetLogWriter_RelativePath(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	firstPath := filepath.Join(first, "audit.log")
+
+	t.Chdir(first)
+	relative := openTestLogWriter(t, "audit.log")
+	absolute := openTestLogWriter(t, firstPath)
+	assert.Same(t, relative.(*logFileHandle).shared, absolute.(*logFileHandle).shared,
+		"a relative and an absolute spelling of one file share it")
+
+	// After a chdir the same relative LogFile names another file, and the
+	// auditor already open keeps writing where it started.
+	t.Chdir(second)
+	other := openTestLogWriter(t, "audit.log")
+	assert.NotSame(t, relative.(*logFileHandle).shared, other.(*logFileHandle).shared)
+	writeLine(t, relative, "first")
+	writeLine(t, other, "second")
+
+	// A reopen by the absolute path reaches the auditor that opened the file
+	// by a relative one.
+	rotated := firstPath + ".1"
+	require.NoError(t, os.Rename(firstPath, rotated))
+	require.NoError(t, ReopenLogFile(firstPath))
+	writeLine(t, relative, "after")
+
+	assert.Equal(t, []string{"first"}, readLines(t, rotated))
+	assert.Equal(t, []string{"after"}, readLines(t, firstPath))
+	assert.Equal(t, []string{"second"}, readLines(t, filepath.Join(second, "audit.log")))
 }
 
 func TestLogFileHandle_Close(t *testing.T) {

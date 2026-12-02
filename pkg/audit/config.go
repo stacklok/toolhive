@@ -70,7 +70,7 @@ type Config struct {
 // is empty, otherwise a handle on LogFile, opened for appending and created
 // with mode 0600.
 //
-// Every handle on the same path (after filepath.Clean) in this process shares
+// Every handle on the same path (after filepath.Abs) in this process shares
 // one open file, so all auditors built from configs naming that path write
 // through one lock and follow ReopenLogFile together. The returned writer for
 // a file implements io.Closer; closing it releases this handle, and the file
@@ -80,8 +80,13 @@ func (c *Config) GetLogWriter() (io.Writer, error) {
 		return os.Stdout, nil
 	}
 
-	// Clean the path to prevent directory traversal; it is also the registry key.
-	handle, err := logFiles.acquire(filepath.Clean(c.LogFile))
+	// The absolute path is cleaned, which guards against directory traversal,
+	// and is the registry key.
+	key, err := logFileKey(c.LogFile)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := logFiles.acquire(key)
 	if err != nil {
 		return nil, err
 	}

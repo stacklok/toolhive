@@ -1456,6 +1456,10 @@ spec:
   computed by the same `jwtBearerGrantEnabled` helper that decides whether
   `buildProvider` registers the grant with fosite in the first place — the two
   can't drift out of sync).
+  `authorization_grant_profiles_supported` in the same two documents lists
+  `urn:ietf:params:oauth:grant-profile:wag` when at least one trusted issuer
+  accepts `wag` assertions, and is omitted otherwise. It is computed from the
+  same trusted issuers as the grant type. ID-JAG is not advertised.
 - **Validator sharing.** Whenever any trusted issuer is configured,
   `buildProvider` constructs a single `MultiIssuerTokenValidator`
   (`tokenexchange.NewSharedTrustedIssuerValidator`), holds it on the server, and
@@ -3798,7 +3802,7 @@ default case; see
 - `pkg/authserver/runner/embeddedauthserver.go` — delegate-client secret-reference resolution at startup, `WithActorTokenValidators`, and the early `id_jag` check
 - `pkg/authserver/server_impl.go` — `newSubjectResolver` (the resolver for `resolve` issuers, built from the first upstream), static delegate-client registration and precedence over an existing storage registration, `idJAGTargetPolicies`, `resolveActorProfile` (binds each profile to its validator), the DEBUG log in `configuredClientPolicies`
 - `pkg/authserver/server/endpoints.go` — `TokenEndpointPath`
-- `pkg/authserver/server/handlers/discovery.go` — advertised token-exchange and JWT-bearer grants, client-secret authentication methods
+- `pkg/authserver/server/handlers/discovery.go` — advertised token-exchange and JWT-bearer grants, authorization grant profiles, client-secret authentication methods
 - `cmd/thv-operator/api/v1beta1/mcpexternalauthconfig_types.go` — shared `DelegateClientConfig` CRD contract
 - `cmd/thv-operator/pkg/controllerutil/authserver.go` — Secret-reference to pod-environment conversion
 - `pkg/authserver/server/tokenexchange/jwt_bearer_handler.go` — `JWTBearerHandler`, `JWTBearerIssuanceFactory`, `NewSharedTrustedIssuerValidator`, synthetic client-ID minting

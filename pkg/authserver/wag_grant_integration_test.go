@@ -153,4 +153,12 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		assert.Equal(t, "invalid_assertion: The JWT bearer assertion issuer is not enabled for this grant.",
 			result.body["error_description"])
 	})
+
+	t.Run("discovery advertises the WAG profile beside the JWT bearer grant", func(t *testing.T) {
+		t.Parallel()
+		metadata := fetchDiscovery(t, srv.URL)
+
+		assert.Equal(t, []string{oauthproto.GrantProfileWAG}, metadata.AuthorizationGrantProfilesSupported)
+		assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer)
+	})
 }

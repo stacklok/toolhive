@@ -204,3 +204,37 @@ func TestIDJAGRedeemable(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthorizationGrantProfiles(t *testing.T) {
+	t.Parallel()
+
+	issuer := func(types ...tokenexchange.JWTBearerAssertionType) tokenexchange.TrustedIssuer {
+		return tokenexchange.TrustedIssuer{JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{AcceptedAssertionTypes: types}}
+	}
+	jwtBearer := tokenexchange.JWTBearerAssertionTypeJWTBearer
+	idJAG := tokenexchange.JWTBearerAssertionTypeIDJAG
+	wag := tokenexchange.JWTBearerAssertionTypeWAG
+
+	tests := []struct {
+		name    string
+		issuers []tokenexchange.TrustedIssuer
+		want    []string
+	}{
+		{name: "no issuers", want: nil},
+		{name: "unset types do not accept wag", issuers: []tokenexchange.TrustedIssuer{issuer()}, want: nil},
+		{name: "jwt_bearer only", issuers: []tokenexchange.TrustedIssuer{issuer(jwtBearer)}, want: nil},
+		{name: "id_jag only is not advertised", issuers: []tokenexchange.TrustedIssuer{issuer(idJAG)}, want: nil},
+		{name: "wag", issuers: []tokenexchange.TrustedIssuer{issuer(wag)}, want: []string{oauthproto.GrantProfileWAG}},
+		{
+			name:    "wag beside jwt_bearer and id_jag issuers",
+			issuers: []tokenexchange.TrustedIssuer{issuer(jwtBearer, idJAG), issuer(wag)},
+			want:    []string{oauthproto.GrantProfileWAG},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, authorizationGrantProfiles(tt.issuers))
+		})
+	}
+}

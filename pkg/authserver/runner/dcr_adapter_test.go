@@ -505,6 +505,13 @@ func TestConsumeOIDCResolution(t *testing.T) {
 	assert.Equal(t, "https://thv.example.com/oauth/callback", cfg.RedirectURI)
 	assert.Nil(t, cfg.DCRConfig)
 
-	applied := applyResolutionToOIDCConfig(upstream.OIDCConfig{}, &dcr.Resolution{ClientSecret: "secret"})
+	applied := applyResolutionToOIDCConfig(upstream.OIDCConfig{}, &dcr.Resolution{
+		ClientSecret:            "secret",
+		TokenEndpointAuthMethod: "client_secret_basic",
+	})
 	assert.Equal(t, "secret", applied.ClientSecret)
+	assert.Equal(t, "client_secret_basic", applied.TokenEndpointAuthMethod)
+
+	untouched := upstream.OIDCConfig{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientSecret: "static"}}
+	assert.Equal(t, untouched, applyResolutionToOIDCConfig(untouched, nil))
 }

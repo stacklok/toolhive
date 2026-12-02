@@ -158,7 +158,16 @@ type UserInfoConfig struct {
 }
 
 // Validate checks that UserInfoConfig has all required fields and valid values.
+// It is ValidateWithInsecure(false).
 func (c *UserInfoConfig) Validate() error {
+	return c.ValidateWithInsecure(false)
+}
+
+// ValidateWithInsecure is like Validate but also accepts an http:// endpoint_url
+// for a non-loopback host when insecureAllowHTTP is true. Callers pass the
+// owning provider's InsecureAllowHTTP, so the userinfo endpoint follows the same
+// scheme policy as that provider's authorization and token endpoints.
+func (c *UserInfoConfig) ValidateWithInsecure(insecureAllowHTTP bool) error {
 	if c.EndpointURL == "" {
 		return errors.New("endpoint_url is required")
 	}
@@ -176,9 +185,11 @@ func (c *UserInfoConfig) Validate() error {
 		return errors.New("endpoint_url must use http or https scheme")
 	}
 
-	// HTTP scheme is only allowed for loopback addresses unless URL validation is disabled.
-	// This is consistent with networking.ValidateEndpointURL which checks the same env var.
-	if parsed.Scheme == networking.HttpScheme && !networking.IsLocalhost(parsed.Host) {
+	// HTTP scheme is only allowed for loopback addresses unless the provider allows
+	// insecure HTTP or URL validation is disabled process-wide. This is consistent
+	// with networking.ValidateEndpointURLWithInsecure, which checks the same flag
+	// and env var.
+	if parsed.Scheme == networking.HttpScheme && !networking.IsLocalhost(parsed.Host) && !insecureAllowHTTP {
 		if !strings.EqualFold(os.Getenv("INSECURE_DISABLE_URL_VALIDATION"), "true") {
 			return errors.New("endpoint_url with http scheme requires loopback address (127.0.0.1, ::1, or localhost)")
 		}

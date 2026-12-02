@@ -334,6 +334,8 @@ An operator opt-in path that extracts identity claims directly from the token en
 
 Existing behavior. When `IdentityFromToken` is unconfigured and `userInfo` is set, `fetchUserInfo` is called with the upstream access token. Subject, name, and email come from the userinfo response. `UserResolver.ResolveUser` runs normally, `Identity.Synthetic` is false.
 
+The userinfo endpoint follows the same scheme rule as the upstream's authorization and token endpoints. It must use HTTPS unless its host is loopback, `insecureAllowHTTP` is set on the upstream or on the embedded auth server, or the process sets `INSECURE_DISABLE_URL_VALIDATION=true`. `UserInfoConfig.ValidateWithInsecure` enforces the rule at startup.
+
 ### Synthesis-mode subjects (priority 3)
 
 Reached when both `IdentityFromToken` is unconfigured AND `userInfo` is absent. The embedded auth server synthesizes a non-PII subject by hashing the upstream access token. The mode changes what `UserStorage` and `UpstreamTokenStorage` see and is observable to operators inspecting stored state.

@@ -1415,10 +1415,10 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	ClientSecretFile  OptString                                   `json:"client_secret_file"`
 	DcrConfig         OptAuthenticationDCRUpstreamConfig          `json:"dcr_config"`
 	IdentityFromToken OptAuthenticationIdentityFromTokenRunConfig `json:"identity_from_token"`
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	InsecureAllowHTTP OptBool `json:"insecure_allow_http"`
 	// OmitScopeOnRefresh stops the `scope` parameter from being sent on
 	// refresh_token grant requests. Scopes are still sent on the authorization

@@ -2970,6 +2970,56 @@ func TestOAuth2Config_AllowPrivateIPs(t *testing.T) {
 	})
 }
 
+// TestOAuth2Config_InsecureAllowHTTPCoversUserInfo verifies that the provider's
+// InsecureAllowHTTP admits a plain-HTTP userinfo endpoint on a non-loopback
+// host, through both OAuth2Config.Validate and NewOAuth2Provider. The mock
+// server is loopback, so only the userinfo endpoint depends on the flag.
+func TestOAuth2Config_InsecureAllowHTTPCoversUserInfo(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+
+	newConfig := func(insecureAllowHTTP bool) *OAuth2Config {
+		return &OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			UserInfo:              &UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"},
+			InsecureAllowHTTP:     insecureAllowHTTP,
+		}
+	}
+
+	tests := []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "allowed with InsecureAllowHTTP", insecureAllowHTTP: true},
+		{name: "rejected without InsecureAllowHTTP", wantErr: "invalid userinfo config: endpoint_url with http scheme requires loopback address"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			validateErr := newConfig(tt.insecureAllowHTTP).Validate()
+			provider, providerErr := NewOAuth2Provider(newConfig(tt.insecureAllowHTTP))
+			if tt.wantErr == "" {
+				require.NoError(t, validateErr)
+				require.NoError(t, providerErr)
+				t.Cleanup(provider.CloseIdleConnections)
+				return
+			}
+			require.ErrorContains(t, validateErr, tt.wantErr)
+			require.ErrorContains(t, providerErr, tt.wantErr)
+		})
+	}
+}
+
 func TestValidateAdditionalTokenParams(t *testing.T) {
 	t.Parallel()
 

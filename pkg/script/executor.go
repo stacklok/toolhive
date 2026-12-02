@@ -88,7 +88,10 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.
 func buildResult(execResult *core.ExecuteResult) (*mcp.CallToolResult, error) {
-	goVal := conversions.StarlarkToGo(execResult.Value)
+	goVal, err := conversions.StarlarkToGo(execResult.Value)
+	if err != nil {
+		return nil, fmt.Errorf("script result: %w", err)
+	}
 
 	resultJSON, err := json.Marshal(goVal)
 	if err != nil {

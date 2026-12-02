@@ -521,6 +521,29 @@ the limit, so scripts fail sooner. On macOS and Windows
 (for example `thv vmcp serve` on a laptop) a script still runs in its own process, so a
 crash cannot take vMCP down, but its memory is not limited.
 
+**Values leaving a script.** The script's result and the arguments of each tool call it
+makes are converted from Starlark values to JSON-shaped Go values. Within the default step
+limit a script can build a list or dict that contains itself, nest values thousands of
+levels deep, or reuse one list so often (`a = [a, a]`, 40 times) that it expands to 2^40
+values. So the conversion refuses:
+- a value that contains itself;
+- a value nested more than 9984 levels deep. That is 16 below encoding/json's decode
+  limit, which leaves room for the sandbox message and the JSON-RPC request the value is
+  sent in;
+- a value made of more than 262,144 values, counting nested ones and dict keys.
+  Converting costs up to about 150 bytes per value, so a value at the limit stays far
+  below the sandbox's 128 MiB memory limit;
+- a value whose JSON would be larger than 8 MiB, estimated as two bytes per value plus
+  the length of each string. The estimate never exceeds the real size, so it refuses only
+  values that could not fit in one sandbox message.
+
+The value is checked before any of it is converted, and for a tool call the limits cover
+all its arguments together.
+
+The script then fails with an error such as `script result: value contains itself` or
+`argument items: value contains itself`, and the tool is not called. The limits are the
+same in the sandbox and with `sandbox: false`.
+
 **Implementation**: `pkg/vmcp/codemode/` (decorator, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
 

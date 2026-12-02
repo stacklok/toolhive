@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/script/internal/conversions"
 )
 
 func TestExecutor(t *testing.T) {
@@ -185,6 +187,38 @@ return "done"
 			script: `return 1`,
 			data:   map[string]interface{}{"bad": struct{}{}},
 			errMsg: `data argument "bad"`,
+		},
+		// The cases below run in this process, without a sandbox.
+		{
+			name:   "self-referencing list result",
+			script: "a = []\na.append(a)\nreturn a",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			name:   "self-referencing dict result",
+			script: "d = {}\nd[\"a\"] = d\nd[\"b\"] = [d]\nreturn d",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			name:   "result nested past the depth limit",
+			script: nestScript(conversions.MaxNestingDepth+1) + "return x",
+			errMsg: "script result: " + conversions.ErrValueTooDeep.Error(),
+		},
+		{
+			name:   "shared value that expands past the element limit",
+			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn a",
+			errMsg: "script result: " + conversions.ErrTooManyElements.Error(),
+		},
+		{
+			name:   "repeated long string past the byte limit",
+			script: "s = \"x\" * (1 << 20)\nreturn [s] * 4000",
+			errMsg: "script result: " + conversions.ErrValueTooLarge.Error(),
+		},
+		{
+			name:   "self-referencing tool argument",
+			tools:  []Tool{echoTool},
+			script: "a = [1]\na.append(a)\nreturn echo(items=a)",
+			errMsg: "argument items: value contains itself",
 		},
 	}
 
@@ -360,4 +394,11 @@ func TestExecute_OnStatsCountsChildSteps(t *testing.T) {
 	once := steps(body + "return work()")
 	viaParallel := steps(body + "return parallel([work, work, work])")
 	assert.Greater(t, viaParallel, 2*once, "steps run in parallel() children are added to the total")
+}
+
+// nestScript returns Starlark code that leaves x nested in depth lists. It
+// wraps 32 levels per loop step, so the default step limit is enough.
+func nestScript(depth int) string {
+	return fmt.Sprintf("x = None\nfor _ in range(%d):\n    x = %sx%s\nfor _ in range(%d):\n    x = [x]\n",
+		depth/32, strings.Repeat("[", 32), strings.Repeat("]", 32), depth%32)
 }

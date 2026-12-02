@@ -38,6 +38,9 @@ const (
 	// oidcTestCode is the only authorization code the upstream redeems; any
 	// other code, such as a registration probe's random one, is invalid_grant.
 	oidcTestCode = "code"
+	// oidcLocalIssuer is this authorization server's own issuer in the
+	// registration-endpoint tests, and so the Issuer component of their keys.
+	oidcLocalIssuer = "http://localhost:8080"
 )
 
 // methodEnforcingOIDCUpstream is an OIDC provider with an RFC 7591
@@ -402,14 +405,12 @@ func (s *countingServer) UpdateUpstreamClientCredentials(string, upstream.Client
 func TestOIDCUpstreamDCR_RegistrationEndpoint(t *testing.T) {
 	t.Parallel()
 
-	const localIssuer = "http://localhost:8080"
 	basic := oauthproto.TokenEndpointAuthMethodClientSecretBasic
 	advertised := []string{basic, oauthproto.TokenEndpointAuthMethodClientSecretPost}
 
-	// setup builds the upstream once over a fresh store and checks the first
-	// registration.
-	setup := func(t *testing.T, probeInterval string) (
-		*methodEnforcingOIDCUpstream, authserver.UpstreamRunConfig, dcr.CredentialStore, *dcrRecheck,
+	// firstBuild builds the upstream once over a fresh store.
+	firstBuild := func(t *testing.T, probeInterval string) (
+		*methodEnforcingOIDCUpstream, authserver.UpstreamRunConfig, dcr.CredentialStore, *upstream.OIDCConfig, *dcrRecheck,
 	) {
 		t.Helper()
 		up := newMethodEnforcingOIDCUpstream(t, advertised)
@@ -417,23 +418,41 @@ func TestOIDCUpstreamDCR_RegistrationEndpoint(t *testing.T) {
 		rc.OIDCConfig.DCRConfig.RegistrationProbeInterval = probeInterval
 		store := newMemoryDCRStore(t)
 
-		cfg, recheck, err := buildOneUpstreamConfig(t.Context(), rc, localIssuer, store, true)
+		cfg, recheck, err := buildOneUpstreamConfig(t.Context(), rc, oidcLocalIssuer, store, true)
 		require.NoError(t, err)
 		require.NotNil(t, cfg.OIDCConfig)
-		assert.Equal(t, "client-1", cfg.OIDCConfig.ClientID)
-		assert.Equal(t, "secret-client-1", cfg.OIDCConfig.ClientSecret)
-		assert.Equal(t, basic, cfg.OIDCConfig.TokenEndpointAuthMethod)
+		return up, rc, store, cfg.OIDCConfig, recheck
+	}
+
+	// setup is firstBuild for subtests that start from a registered client,
+	// so it fails fast when the first registration did not happen.
+	setup := func(t *testing.T, probeInterval string) (
+		*methodEnforcingOIDCUpstream, authserver.UpstreamRunConfig, dcr.CredentialStore, *dcrRecheck,
+	) {
+		t.Helper()
+		up, rc, store, cfg, recheck := firstBuild(t, probeInterval)
+		require.Equal(t, "client-1", cfg.ClientID)
+		require.Equal(t, 1, up.count(oidcConfiguredRegisterPath))
+		return up, rc, store, recheck
+	}
+
+	t.Run("first build registers once at the configured endpoint", func(t *testing.T) {
+		t.Parallel()
+		up, rc, store, cfg, _ := firstBuild(t, "")
+
+		assert.Equal(t, "client-1", cfg.ClientID)
+		assert.Equal(t, "secret-client-1", cfg.ClientSecret)
+		assert.Equal(t, basic, cfg.TokenEndpointAuthMethod)
 		assert.Equal(t, 1, up.count(oidcConfiguredRegisterPath), "registers exactly once, at the configured endpoint")
 		assert.Zero(t, up.count(oidcDocRegisterPath), "the document's registration endpoint receives no request")
 		assertStoredClient(t, up, rc, store, "client-1")
-		return up, rc, store, recheck
-	}
+	})
 
 	t.Run("second build reuses the stored client after the probe", func(t *testing.T) {
 		t.Parallel()
 		up, rc, store, _ := setup(t, "")
 
-		cfg, _, err := buildOneUpstreamConfig(t.Context(), rc, localIssuer, store, true)
+		cfg, _, err := buildOneUpstreamConfig(t.Context(), rc, oidcLocalIssuer, store, true)
 		require.NoError(t, err)
 		assert.Equal(t, "client-1", cfg.OIDCConfig.ClientID)
 		assert.Equal(t, 1, up.count(oidcConfiguredRegisterPath), "a cache hit sends no registration")
@@ -446,7 +465,7 @@ func TestOIDCUpstreamDCR_RegistrationEndpoint(t *testing.T) {
 		up, rc, store, _ := setup(t, "")
 		up.forgetClients(advertised)
 
-		cfg, _, err := buildOneUpstreamConfig(t.Context(), rc, localIssuer, store, true)
+		cfg, _, err := buildOneUpstreamConfig(t.Context(), rc, oidcLocalIssuer, store, true)
 		require.NoError(t, err)
 		assert.Equal(t, "client-2", cfg.OIDCConfig.ClientID)
 		assert.Equal(t, 2, up.count(oidcConfiguredRegisterPath))
@@ -479,7 +498,7 @@ func assertStoredClient(
 ) {
 	t.Helper()
 	stored, ok, err := store.Get(t.Context(), dcr.Key{
-		Issuer:      "http://localhost:8080",
+		Issuer:      oidcLocalIssuer,
 		UpstreamID:  rc.OIDCConfig.DCRConfig.RegistrationEndpoint,
 		RedirectURI: rc.OIDCConfig.RedirectURI,
 		ScopesHash:  dcrkey.ScopesHash(rc.OIDCConfig.Scopes),

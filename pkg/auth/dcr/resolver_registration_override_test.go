@@ -136,6 +136,9 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 		redirectDoc     bool
 		serverSupplied  bool
 		allowPrivateIPs bool
+		// configured replaces the registration endpoint the request
+		// configures, which defaults to the upstream's configuredRegisterPath.
+		configured string
 		// wantErr is empty for a successful registration; otherwise the
 		// resolution must fail at the metadata step with an error containing it.
 		wantErr string
@@ -148,6 +151,15 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 			name: "document names the configured registration endpoint",
 			doc: overrideDocWith(func(doc map[string]any, base string) {
 				doc["registration_endpoint"] = base + configuredRegisterPath
+			}),
+		},
+		{
+			// The document's endpoint would fail validation on its own, so a
+			// success shows it is neither validated nor used once a configured
+			// endpoint wins.
+			name: "document names an http registration endpoint on a non-loopback host",
+			doc: overrideDocWith(func(doc map[string]any, _ string) {
+				doc["registration_endpoint"] = "http://other.example.test/register"
 			}),
 		},
 		{
@@ -201,6 +213,15 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 			allowPrivateIPs: true,
 		},
 		{
+			// The configured endpoint is validated before the fetch, so a bad
+			// one costs no network call; the assertions below check the
+			// discovery path received no request.
+			name:       "configured http registration endpoint on a non-loopback host is refused before the fetch",
+			doc:        overrideDoc,
+			configured: "http://idp.example.test/register",
+			wantErr:    `registration_endpoint "http://idp.example.test/register" must use https`,
+		},
+		{
 			name:        "redirect from the document to another host is refused",
 			redirectDoc: true,
 			wantErr:     "redirect",
@@ -222,6 +243,9 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 			up := newOverrideUpstream(t, tc.doc, redirectTo)
 			store := newMemoryDCRStore(t)
 			configured := up.URL + configuredRegisterPath
+			if tc.configured != "" {
+				configured = tc.configured
+			}
 
 			res, err := ResolveCredentials(ctx, &Request{
 				Issuer:                  issuer,
@@ -245,6 +269,9 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 				assert.Equal(t, dcrStepMetadata, stepErr.Step)
 				assert.ErrorContains(t, err, tc.wantErr)
 				assert.Zero(t, up.count(configuredRegisterPath), "a failed discovery must not reach the registration endpoint")
+				if tc.configured != "" {
+					assert.Zero(t, up.count(overrideDiscoveryPath), "a bad configured endpoint must fail before the discovery fetch")
+				}
 				return
 			}
 

@@ -86,6 +86,10 @@ jobs:
             exit 1
           fi
 
+      - name: Check operator-crds release size
+        # Helm stores a release in a Secret limited to 1 MiB; fails above 90%.
+        run: deploy/charts/operator-crds/hack/check-release-size.sh
+
       - name: Run chart-testing (lint)
         run: ct lint --config ct.yaml
 

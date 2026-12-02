@@ -21,11 +21,13 @@ on:
     paths:
       - 'cmd/thv-operator/api/**'
       # files/crds is the source of truth — controller-gen emits here, and
-      # helm-crd-wrapper copies from here into templates/. Any drift in
-      # templates/ is caught by operator-ci.yml's generate-crds job, so
-      # watching templates/ would be redundant. values.yaml and the
-      # helm-crd-wrapper only affect Helm conditionals and annotations the
-      # checker ignores, so they can't change what we compare.
+      # templates/ is generated from it (crd-strip-descriptions removes
+      # descriptions from deprecated versions, then helm-crd-wrapper wraps
+      # the result). Any drift in templates/ is caught by operator-ci.yml's
+      # generate-crds job, so watching templates/ would be redundant.
+      # values.yaml, the description stripping and helm-crd-wrapper only
+      # affect descriptions, Helm conditionals and annotations, none of
+      # which change the API surface we compare.
       - 'deploy/charts/operator-crds/files/crds/**'
       # Self-exercise when either workflow file (real or no-op companion)
       # changes. The companion file reports the same required check on

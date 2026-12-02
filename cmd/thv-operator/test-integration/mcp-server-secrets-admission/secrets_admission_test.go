@@ -7,7 +7,9 @@
 // must be admitted, while an exact (name, key) duplicate must still be
 // rejected. The Go-level Validate tests cannot see this — it is enforced by
 // the API server against the generated CRDs, which this suite installs from
-// deploy/charts/operator-crds/files/crds: the exact files the chart ships.
+// deploy/charts/operator-crds/files/crds: the source the chart's CRD templates
+// are generated from (the templates drop only descriptions of deprecated
+// versions, so the schema enforced is the same).
 package secretsadmission
 
 import (

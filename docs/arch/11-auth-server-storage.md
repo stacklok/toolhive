@@ -476,6 +476,8 @@ thv:auth:{default:my-server}:refresh:def456
 thv:auth:{default:my-server}:user:user-uuid
 ```
 
+Refresh token rotation adds two key types. `rotated_refresh:{signature}` is a tombstone with the request ID, client ID and rotation time (`rotated_at_ms`, Unix milliseconds) (about 300 bytes or more with the key, depending on the `client_id` length; CIMD client IDs are URLs). It lives until the rotated token would have expired. `revoked_grant:{request_id}` is a marker with value `1` (about 100 bytes with the key). It is written when reuse is detected, lives 30 days and 1 hour (the longest refresh token lifespan the server accepts, plus one hour), and makes the reuse warning log once per grant. A live refresh token of a marked grant is refused. Neither starts with `refresh:`, so key scans for refresh tokens and the migration code do not see them. They need no migration: both expire on their own and older binaries never read them.
+
 Secondary indexes use Redis Sets to enable reverse lookups:
 
 ```
@@ -514,9 +516,53 @@ The implementation uses different strategies based on consistency requirements:
 
 - **Lua scripts** for strict atomicity: upstream token storage with user reverse-index cleanup, last-used timestamp updates
 - **Pipelines** (`MULTI`/`EXEC`) for batched operations: authorization code invalidation, token session creation with secondary index updates
-- **Individual commands** with best-effort cleanup: token revocation, refresh token rotation — partial failures are safe since orphaned keys expire via TTL
+- A Lua script for refresh token rotation: it moves the live row to a tombstone, records the rotation time in it and removes the signature from the request index in one step
+- **Individual commands** with best-effort cleanup: token revocation, deleting the access tokens of a rotated refresh token — partial failures are safe since orphaned keys expire via TTL
+
+### Refresh Token Reuse Detection
+
+Both backends keep a tombstone for every rotated refresh token, with the request ID, client ID and rotation time. `GetRefreshTokenSession` then answers a rotated signature in one of two ways:
+
+- Less than `recentRotationWindow` (5 seconds, an unexported constant) after the rotation time stored in the tombstone, it returns not-found. The client gets `invalid_grant` ("malformed or not valid") and nothing is revoked. This is what a parallel refresh sees when it read the token just after the winner rotated it.
+- After the window, it returns a requester that holds only the request ID, together with `fosite.ErrInactiveToken`. fosite runs its reuse handling and calls `DeleteRefreshTokenSession`, then revokes the grant by request ID. The client gets `invalid_grant` ("already used") and must authorize again. Reuse handling does not check which client presents the rotated token, the same as fosite, which runs reuse handling before its client check, so any client presenting a rotated token after the window revokes the grant. In short, detected reuse revokes every refresh token of the grant and deletes its stored access-token rows, but access tokens (JWTs) already issued stay valid at resource servers until they expire.
+
+On Redis the window is measured from the rotation time in the tombstone. The rotation time in the tombstone comes from the clock of the replica that rotated the token. It is compared with the clock of the replica that later reads the tombstone. If the rotating replica's clock is behind the reader's by d, the window that reader sees shrinks by d. When d reaches the 5 second window, a parallel refresh that lands on the other replica right after the rotation is treated as reuse, and the grant is revoked. If the rotating replica's clock is ahead, detection is delayed by up to that amount. Replicas must therefore keep their clocks synchronised, for example with NTP. Normal NTP accuracy (milliseconds) is far inside the window. A tombstone with no valid `rotated_at_ms`, or no request ID, is an error, not reuse, so a damaged record never revokes a grant. The in-memory backend uses its own clock and the same comparison.
+
+`DeleteRefreshTokenSession` on a tombstone returns nil and keeps it. It also records the grant as revoked, by writing `revoked_grant:{request_id}` (`SET NX` in Redis, a map entry in memory). When that record is new, it logs one `refresh token reuse detected` warning with `client_id` and `request_id`; later deletes, also for other rotated tokens of the same grant, log at debug, so a client replaying tokens cannot control the warning volume. If the record cannot be written, for example because Redis is out of memory (which rejects `SET NX` even when the key exists), the delete still returns nil, so the revocation that follows is never blocked. It then runs `EXISTS` on the record, which works at `maxmemory`. If the record exists, the delete logs at debug. If not, or if the check fails, it logs `refresh token reuse detected; failed to record revoked grant`, through a process-level limiter of one warning a minute; the rest log at debug. Keeping the tombstone means every later replay revokes again.
+
+Reading a live refresh token also checks the record: one extra `EXISTS` on Redis, a map lookup in memory. A token of a revoked grant is returned as inactive, so fosite deletes it and revokes the grant again, and the read logs the warning `refresh token of a revoked grant refused` with `request_id` and `client_id`. A failed check on Redis is a plain error, so no tokens are issued. These are the two warnings an operator may see: `refresh token reuse detected` and `refresh token of a revoked grant refused`.
+
+`GetRefreshTokenSession` on a live row also checks the record for the row's request ID. When the grant is marked revoked, it returns a requester with only the request ID and `fosite.ErrInactiveToken`, so fosite deletes the row and revokes the grant again. This closes the gap between a thief's rotation and the storing of its successor: if the revocation runs in that gap, it finds no live row, and the successor stored afterwards is refused on its first use. It also covers a live token that a failed delete left behind. The check costs one extra read per refresh in Redis. A failed read returns a plain error (HTTP 500, no tokens issued).
+
+`RotateRefreshToken` is single-winner. It moves the live row to the tombstone atomically (one mutex section in memory, one Lua script in Redis). If the row is already gone it returns `fosite.ErrSerializationFailure` and cleans up nothing, because the access tokens of that request ID may belong to the winner. fosite maps that to 400 `invalid_request` ("multiple concurrent requests... Please retry"). An error from the atomic step is returned, so the refresh fails with 500 and issues no tokens.
+
+A race loser cannot succeed by retrying the same token. fosite tells it "Please retry" (`invalid_request`), but the winner has already committed, so the retry finds the tombstone. Inside the 5 seconds it gets `invalid_grant`. After the window it counts as reuse and revokes the grant, including the winner's new token. A client must use the winner's new token, or authorize again. Some clients keep their stored tokens when they get `invalid_request` (for example the MCP TypeScript SDK), so a client that runs several processes with separate copies of one refresh token can be signed out.
+
+Known limits:
+
+- A replay that lands between the winner's rotation and its storing of the successor revokes before the successor exists. The successor is refused on its first use and the grant is revoked again. The same holds for a refresh token that a failed delete left behind.
+- If the owner presents the old token within 5 seconds of a thief's rotation, the reuse is not detected.
+- Reuse revocation does not reach access tokens (JWTs) already issued: they stay valid at resource servers until they expire.
+- On Redis OSS, Valkey and ElastiCache, single-winner rotation and tombstones are best-effort across a failover, because replication is asynchronous. A failover can also lose the `revoked_grant` marker, which can reopen the successor gap described above. MemoryDB is not affected: it acknowledges a write only after its transaction log commits.
+- go-redis retries a command after a dropped connection. If the rotation script ran but its reply was lost, the retry finds no live row, and the client gets the concurrent-request error (`invalid_request`). It must authorize again. Nothing is issued wrongly.
+- go-redis can also retry the marker write when its reply was lost. The retry finds the marker it just wrote and reports it as existing, so the `refresh token reuse detected` warning may be logged at debug only. Revocation is not affected.
+- During a rolling deploy, protection starts only when every replica runs a version with rotation tombstones: an older replica deletes the row on rotation and leaves no tombstone.
+- An owner who returns after the old token would have expired anyway is not recognised.
+- A thief's still-valid access token can be exchanged (RFC 8693) for a refresh token under a new request ID, and reuse revocation does not reach it. Token exchange policy already limits this, and it is the same as any stolen access token.
+
+**Storage growth.** Each rotation leaves a tombstone of about 300 bytes or more, depending on the `client_id` length (CIMD client IDs are URLs), kept until the old token's expiry: up to the configured refresh token lifespan, which defaults to 7 days. A grant therefore holds about as many tombstones as it made rotations in one lifespan, and a client that refreshes in a tight loop grows storage at its request rate. The auth server has no rate limit on the token endpoint, so:
+
+- Rate limit `POST /oauth/token` at the ingress, gateway or mesh in front of the auth server.
+- Monitor Redis memory against `maxmemory`.
+- Use `noeviction` and keep memory headroom. With `noeviction`, nothing is evicted, and once `maxmemory` is reached rotation fails before it writes anything (HTTP 500, no tokens issued), while reads and deletes still work, so reuse revocation is never blocked.
+- Reuse detection requires `noeviction` with memory headroom. With an eviction policy that removes keys that have a TTL (`volatile-*`, or `allkeys-*`), Redis may evict a tombstone under memory pressure, and a later reuse of that token may go undetected. Eviction never revokes a grant by mistake.
+- Eviction of the `reqid:refresh:{request_id}` index set or of the `revoked_grant` marker weakens revocation the same way: revocation can miss live refresh tokens of the grant, or a successor stored in the gap, or left by a failed delete, is not refused on first use. Eviction of the marker also makes the warning log again on the next reuse.
+- Monitor memory and rate limit the token endpoint either way.
+- Managed defaults differ: the default ElastiCache parameter group uses `volatile-lru` (a custom parameter group is needed to change it), and MemoryDB defaults to `noeviction`.
 
 ### Refresh Coordination Scope
+
+A ToolHive authorization server that serves as the upstream of another ToolHive authorization server behaves as a strict single-use-rotation provider: it detects reuse of a rotated refresh token and revokes the grant. The refresher in the downstream server has the risk described below for strict providers. A replica that redeems the old upstream token more than 5 seconds after another replica rotated it revokes the upstream grant. A replica that loses the race inside the window gets `invalid_request` ("multiple concurrent requests") or `invalid_grant` without revocation.
 
 When an expired upstream access token is refreshed, `UpstreamTokenStorage` derives
 an opaque SHA-256 identity from its storage-defined row representation. For

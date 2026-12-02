@@ -649,6 +649,19 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
+#### Rotating the Log File
+
+Every auditor in a process whose `logFile` names the same path writes through one shared file handle. Paths are compared as absolute paths, so `/var/log/./audit.log` and `/var/log/audit.log` match, and a relative `logFile` is resolved against the working directory when the auditor is created. Symlinks are not resolved, so use one spelling of the path everywhere. A program that embeds ToolHive, for example one that runs the vMCP in-process, can rotate the file by renaming it and then calling `audit.ReopenLogFile(path)`:
+
+- Every event written before the call stays in the renamed file; every later event goes to the file at `path`. An event is never split between the two files.
+- If nothing is at `path`, ToolHive creates the file with 0600 permissions. If the rotation tool creates the new file first, ToolHive opens it as it is, so the tool must give it the permissions it needs.
+- If the new file cannot be opened, the auditors keep writing to the renamed file and `ReopenLogFile` returns the error.
+- If the new file opens but closing the renamed one fails, the auditors already write to the new file and `ReopenLogFile` still returns the error, since some earlier events may not have reached the disk.
+- When no auditor in the process has `path` open, `ReopenLogFile` returns an error wrapping `audit.ErrLogFileNotOpen`; test for it with `errors.Is`. Auditors are released when they are closed, which includes stopping a vMCP server and stopping or restarting a workload.
+- An auditor created after the file was renamed, with no `ReopenLogFile` call in between, writes to the file now at `path`, and the auditors already writing to that path switch to it too.
+
+ToolHive installs no signal handler for this; the embedding program calls `ReopenLogFile`, for example on `SIGHUP`. Use rename-and-reopen rather than `copytruncate`, which loses any event written between the copy and the truncate.
+
 #### Log Output Format
 
 Audit events are logged as structured JSON objects:

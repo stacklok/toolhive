@@ -144,7 +144,6 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 
 	const (
 		writers         = 8
-		linesPerWriter  = 500
 		rotations       = 20
 		linePaddingSize = 200
 	)
@@ -155,20 +154,44 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 	// Two handles, as two auditors on one path would hold.
 	handles := []io.WriteCloser{openTestLogWriter(t, path), openTestLogWriter(t, path)}
 
+	waitOrFail := func(wg *sync.WaitGroup, what string) {
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timeout waiting for %s", what)
+		}
+	}
+
+	// Writers run until every rotation is done, so each reopen happens while
+	// all of them are writing.
 	padding := strings.Repeat("x", linePaddingSize)
-	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	written := make([]int, writers)
+	var started, finished sync.WaitGroup
 	for i := range writers {
-		wg.Add(1)
+		started.Add(1)
+		finished.Add(1)
 		go func() {
-			defer wg.Done()
+			defer finished.Done()
 			h := handles[i%len(handles)]
-			for j := range linesPerWriter {
-				line := fmt.Sprintf("w%d-%d-%s\n", i, j, padding)
-				_, err := h.Write([]byte(line))
+			for j := 0; ; j++ {
+				select {
+				case <-stop:
+					written[i] = j
+					return
+				default:
+				}
+				_, err := fmt.Fprintf(h, "w%d-%d-%s\n", i, j, padding)
 				assert.NoError(t, err)
+				if j == 0 {
+					started.Done()
+				}
 			}
 		}()
 	}
+	waitOrFail(&started, "writers to start")
 
 	rotatedFiles := make([]string, 0, rotations)
 	for r := range rotations {
@@ -177,15 +200,10 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 		require.NoError(t, ReopenLogFile(path))
 		rotatedFiles = append(rotatedFiles, rotated)
 	}
-	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("timeout waiting for writers to finish")
-	}
+	close(stop)
+	waitOrFail(&finished, "writers to finish")
 
-	seen := make(map[string]bool, writers*linesPerWriter)
+	seen := make(map[string]bool)
 	for _, file := range append(rotatedFiles, path) {
 		f, err := os.Open(file)
 		require.NoError(t, err)
@@ -204,7 +222,11 @@ func TestReopenLogFile_ConcurrentWritesDuringReopen(t *testing.T) {
 		require.NoError(t, scanner.Err())
 		require.NoError(t, f.Close())
 	}
-	assert.Len(t, seen, writers*linesPerWriter, "every line must land in exactly one file")
+	for i, n := range written {
+		for j := range n {
+			require.True(t, seen[fmt.Sprintf("%d-%d", i, j)], "line %d of writer %d is missing", j, i)
+		}
+	}
 }
 
 func TestReopenLogFile_FailedReopenKeepsOldFile(t *testing.T) {
@@ -235,6 +257,28 @@ func TestReopenLogFile_FailedReopenKeepsOldFile(t *testing.T) {
 	require.NoError(t, ReopenLogFile(path))
 	writeLine(t, w, "after-retry")
 	assert.Equal(t, []string{"after-retry"}, readLines(t, path))
+}
+
+func TestGetLogWriter_JoinsMovedFileAtPath(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	rotated := filepath.Join(dir, "audit.log.1")
+
+	first := openTestLogWriter(t, path)
+	writeLine(t, first, "before")
+
+	// Renamed without a reopen: a new auditor on the path still writes to
+	// the file at the path, as it did when each auditor opened its own file,
+	// and the existing one follows it.
+	require.NoError(t, os.Rename(path, rotated))
+	second := openTestLogWriter(t, path)
+	writeLine(t, second, "second")
+	writeLine(t, first, "first")
+
+	assert.Equal(t, []string{"before"}, readLines(t, rotated))
+	assert.Equal(t, []string{"second", "first"}, readLines(t, path))
 }
 
 func TestReopenLogFile_NotOpen(t *testing.T) {

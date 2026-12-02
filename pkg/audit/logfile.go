@@ -27,8 +27,11 @@ var ErrLogFileNotOpen = errors.New("audit log file is not open")
 // ReopenLogFile returns ErrLogFileNotOpen when no auditor has the path open.
 //
 // If the new file cannot be opened, the auditors keep writing to the file
-// they had open, and the error is returned. The file is opened with the same
-// flags and mode as GetLogWriter uses (append, created 0600).
+// they had open, and the error is returned. If the new file opens but closing
+// the previous one fails, the auditors already write to the new file and the
+// close error is returned, since it can mean earlier events did not reach the
+// disk. The file is opened with the same flags and mode as GetLogWriter uses
+// (append, created 0600).
 //
 // ToolHive does not call ReopenLogFile itself or install a signal handler; a
 // program that embeds ToolHive calls it, for example on SIGHUP.
@@ -43,6 +46,32 @@ func ReopenLogFile(path string) error {
 		return fmt.Errorf("%w: %s", ErrLogFileNotOpen, path)
 	}
 	return shared.reopen()
+}
+
+// logFileHandle is the io.WriteCloser GetLogWriter returns for a log file.
+// Each handle holds one reference to the shared file; Close drops it.
+type logFileHandle struct {
+	shared *sharedLogFile
+	closed atomic.Bool
+}
+
+// Write writes p to the shared log file in one call, under the lock a reopen
+// takes.
+func (h *logFileHandle) Write(p []byte) (int, error) {
+	if h.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	return h.shared.write(p)
+}
+
+// Close releases this handle's reference to the shared log file. The file
+// itself is closed when the last handle on its path is closed. As with
+// *os.File, closing a handle again returns os.ErrClosed.
+func (h *logFileHandle) Close() error {
+	if !h.closed.CompareAndSwap(false, true) {
+		return os.ErrClosed
+	}
+	return logFiles.release(h.shared)
 }
 
 // logFiles holds one sharedLogFile per cleaned audit log path that some
@@ -62,13 +91,20 @@ type logFileRegistry struct {
 }
 
 // acquire returns a new handle on the shared file for key, opening the file
-// if no handle is open yet.
+// if no handle is open yet. If the open file is no longer the one at key (it
+// was renamed or removed and nobody called ReopenLogFile), the file is
+// reopened first, so a new auditor writes where its Config.LogFile points, as
+// it did when each auditor opened its own file.
 func (r *logFileRegistry) acquire(key string) (*logFileHandle, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	shared, ok := r.files[key]
-	if !ok {
+	if ok {
+		if err := shared.reopenIfMoved(); err != nil {
+			return nil, err
+		}
+	} else {
 		file, err := openLogFile(key)
 		if err != nil {
 			return nil, err
@@ -142,30 +178,22 @@ func (s *sharedLogFile) reopen() error {
 	return nil
 }
 
-// logFileHandle is the io.WriteCloser GetLogWriter returns for a log file.
-// Each handle holds one reference to the shared file; Close drops it.
-type logFileHandle struct {
-	shared *sharedLogFile
-	closed atomic.Bool
-}
-
-// Write writes p to the shared log file in one call, under the lock a reopen
-// takes.
-func (h *logFileHandle) Write(p []byte) (int, error) {
-	if h.closed.Load() {
-		return 0, os.ErrClosed
+// reopenIfMoved reopens s.path when the open file is no longer the file at
+// s.path. Called with logFileRegistry.mu held, which also keeps s.file from
+// changing.
+func (s *sharedLogFile) reopenIfMoved() error {
+	openInfo, err := s.file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat open audit log file %s: %w", s.path, err)
 	}
-	return h.shared.write(p)
-}
-
-// Close releases this handle's reference to the shared log file. The file
-// itself is closed when the last handle on its path is closed. As with
-// *os.File, closing a handle again returns os.ErrClosed.
-func (h *logFileHandle) Close() error {
-	if !h.closed.CompareAndSwap(false, true) {
-		return os.ErrClosed
+	pathInfo, err := os.Stat(s.path)
+	if err == nil && os.SameFile(openInfo, pathInfo) {
+		return nil
 	}
-	return logFiles.release(h.shared)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to stat audit log file %s: %w", s.path, err)
+	}
+	return s.reopen()
 }
 
 // openLogFile opens path for appending audit events, creating it with mode

@@ -656,6 +656,7 @@ Every auditor in a process whose `logFile` names the same path (compared after c
 - Every event written before the call stays in the renamed file; every later event goes to a new file created at `path` with 0600 permissions. An event is never split between the two files.
 - If the new file cannot be opened, the auditors keep writing to the renamed file and `ReopenLogFile` returns the error.
 - `ReopenLogFile` returns `audit.ErrLogFileNotOpen` when no auditor in the process has `path` open.
+- An auditor created after the file was renamed, with no `ReopenLogFile` call in between, writes to the file now at `path`, and the auditors already writing to that path switch to it with it.
 
 ToolHive installs no signal handler for this; the embedding program calls `ReopenLogFile`, for example on `SIGHUP`. Use rename-and-reopen rather than `copytruncate`, which loses any event written between the copy and the truncate.
 

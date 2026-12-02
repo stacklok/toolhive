@@ -2828,8 +2828,8 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 			for _, resource := range binding.AllowedResources {
 				if !slices.Contains(allowedAudiences, resource) {
 					return fmt.Errorf(
-						"trusted_issuers: issuer_url %q: jwt_bearer_grant subject %q resource %q is not in allowed_audiences",
-						issuer.IssuerURL, binding.Subject, resource)
+						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
+						issuer.IssuerURL, binding.Label(), resource)
 				}
 			}
 		}

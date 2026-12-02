@@ -6,6 +6,7 @@ package streamable
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -410,41 +411,78 @@ func TestInitializeNeverCreatesSessionUnderClientID(t *testing.T) {
 	}
 }
 
-// hiddenSessionStorage reports every session as missing from Load while
-// leaving LoadMetadata intact, as when a record expires between the ownership
-// check (which reads metadata) and the later Manager.Get.
-type hiddenSessionStorage struct {
+// erroringLoadStorage fails every Load with err while leaving metadata reads,
+// and therefore ownership checks, intact: the state when a record expires, or
+// storage fails, between the ownership check and the later Manager.Get. A
+// non-nil deleteErr also fails every Delete.
+type erroringLoadStorage struct {
 	session.Storage
+	err       error
+	deleteErr error
 }
 
-func (hiddenSessionStorage) Load(context.Context, string) (session.Session, error) {
-	return nil, session.ErrSessionNotFound
+func (s erroringLoadStorage) Load(context.Context, string) (session.Session, error) {
+	return nil, s.err
 }
 
-// TestInitializeOnSessionExpiredAfterOwnershipCheck pins that an initialize
-// whose session expires after the ownership check gets 404 rather than being
-// forwarded to the stdio backend, which accepts a single initialize.
-func TestInitializeOnSessionExpiredAfterOwnershipCheck(t *testing.T) {
+func (s erroringLoadStorage) Delete(ctx context.Context, id string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.Storage.Delete(ctx, id)
+}
+
+// TestInitializeOnSessionMissedAfterOwnershipCheck pins that an initialize
+// whose session Manager.Get misses after the ownership check is never
+// forwarded to the stdio backend, which accepts a single initialize: an
+// expired session gets 404, a storage failure 503, and a session minted for
+// the request is not left behind.
+func TestInitializeOnSessionMissedAfterOwnershipCheck(t *testing.T) {
 	t.Parallel()
-	proxy := NewHTTPProxy("127.0.0.1", 0, nil, nil,
-		WithSessionStorage(hiddenSessionStorage{Storage: session.NewLocalStorage()}))
-	t.Cleanup(func() { require.NoError(t, proxy.Stop(context.Background())) })
-	// Fail fast instead of waiting the default timeout if initialize is forwarded.
-	proxy.requestTimeout = 100 * time.Millisecond
-	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": "owner"}}}
-	seed := httptest.NewRequest(http.MethodPost, StreamableHTTPEndpoint, nil)
-	sid := uuid.NewString()
-	require.NoError(t, proxy.ensureSession(seed.WithContext(auth.WithIdentity(seed.Context(), identity)), sid))
+	const initialize = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`
+	tests := []struct {
+		name         string
+		loadErr      error
+		deleteErr    error
+		repeat       bool
+		wantStatus   int
+		wantSessions int
+	}{
+		{name: "session expired before a repeat initialize", loadErr: session.ErrSessionNotFound,
+			repeat: true, wantStatus: http.StatusNotFound, wantSessions: 1},
+		{name: "storage failure on a repeat initialize", loadErr: errors.New("storage unavailable"),
+			repeat: true, wantStatus: http.StatusServiceUnavailable, wantSessions: 1},
+		{name: "storage failure on a first initialize", loadErr: errors.New("storage unavailable"),
+			wantStatus: http.StatusServiceUnavailable},
+		{name: "storage failure on a first initialize, delete fails too", loadErr: errors.New("storage unavailable"),
+			deleteErr: errors.New("storage unavailable"), wantStatus: http.StatusServiceUnavailable, wantSessions: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			local := session.NewLocalStorage()
+			proxy := NewHTTPProxy("127.0.0.1", 0, nil, nil,
+				WithSessionStorage(erroringLoadStorage{Storage: local, err: tc.loadErr, deleteErr: tc.deleteErr}))
+			t.Cleanup(func() { require.NoError(t, proxy.Stop(context.Background())) })
+			// Fail fast instead of waiting the default timeout if initialize is forwarded.
+			proxy.requestTimeout = 100 * time.Millisecond
+			identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": "owner"}}}
+			req := httptest.NewRequest(http.MethodPost, StreamableHTTPEndpoint, strings.NewReader(initialize))
+			req.Header.Set("Content-Type", "application/json")
+			req = req.WithContext(auth.WithIdentity(req.Context(), identity))
+			if tc.repeat {
+				sid := uuid.NewString()
+				require.NoError(t, proxy.ensureSession(req, sid))
+				req.Header.Set("Mcp-Session-Id", sid)
+			}
+			rec := httptest.NewRecorder()
 
-	req := httptest.NewRequest(http.MethodPost, StreamableHTTPEndpoint,
-		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"t","version":"0"},"capabilities":{}}}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Mcp-Session-Id", sid)
-	req = req.WithContext(auth.WithIdentity(req.Context(), identity))
-	rec := httptest.NewRecorder()
+			proxy.handleStreamableRequest(rec, req)
 
-	proxy.handleStreamableRequest(rec, req)
-
-	require.Equal(t, http.StatusNotFound, rec.Code)
-	require.Empty(t, proxy.messageCh, "initialize must never be forwarded to the backend")
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Empty(t, rec.Header().Get("Mcp-Session-Id"))
+			require.Empty(t, proxy.messageCh, "initialize must never be forwarded to the backend")
+			require.Equal(t, tc.wantSessions, local.Count())
+		})
+	}
 }

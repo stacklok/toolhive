@@ -650,12 +650,7 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		return
 	}
 	if req.Method == string(sdkmcp.MethodInitialize) {
-		// initialize always names a real session here (one just minted, or the
-		// caller's own that resolveSessionForRequest checked), so it goes
-		// unhandled only when that session expired after the check. Never
-		// forward it: the stdio backend accepts a single initialize, which is
-		// why interceptInitialize serves repeats from its cache.
-		session.WriteNotFound(w, req.ID.Raw())
+		p.rejectUnservedInitialize(w, req, sessID, setSessionHeader)
 		return
 	}
 
@@ -667,6 +662,32 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 
 	// Request/response path with correlation (JSON response)
 	p.handleSingleRequest(ctx, w, sessID, req, setSessionHeader)
+}
+
+// rejectUnservedInitialize answers an initialize that
+// interceptSessionScopedRequest did not serve. initialize always names a real
+// session there (one just minted, or the caller's own that
+// resolveSessionForRequest checked), so this happens only when Manager.Get
+// missed it afterwards. It is never forwarded: the stdio backend accepts a
+// single initialize, which is why interceptInitialize serves repeats from its
+// cache. A session that expired after the check gets 404; a storage failure
+// gets 503, as on the other session paths, so the client backs off instead of
+// dropping its session. A session minted for this request is deleted on that
+// path, since its ID is never returned to the client.
+func (p *HTTPProxy) rejectUnservedInitialize(
+	w http.ResponseWriter, req *jsonrpc2.Request, sessID string, minted bool,
+) {
+	_, err := p.sessionManager.GetWithError(sessID)
+	if errors.Is(err, session.ErrSessionNotFound) {
+		session.WriteNotFound(w, req.ID.Raw())
+		return
+	}
+	if minted {
+		if err := p.sessionManager.Delete(sessID); err != nil {
+			slog.Debug("could not delete session minted for an unserved initialize", "error", err)
+		}
+	}
+	http.Error(w, "Session store unavailable", http.StatusServiceUnavailable)
 }
 
 // handleSingleRequest handles a single JSON-RPC request message end-to-end.

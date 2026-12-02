@@ -2867,7 +2867,9 @@ func (c *Config) warnTrustedIssuerAudiences() {
 
 // Validate checks that the OIDCUpstreamRunConfig has either a pre-provisioned
 // client ID or a DCR configuration, but not both. OIDC DCR may omit both endpoint
-// selectors because discovery is derived from IssuerURL.
+// selectors because discovery is derived from IssuerURL; IssuerURL is therefore
+// required whenever the DCR configuration omits DiscoveryURL, including when it
+// sets RegistrationEndpoint.
 func (c *OIDCUpstreamRunConfig) Validate() error {
 	hasClientID := c.ClientID != ""
 	hasDCR := c.DCRConfig != nil
@@ -2880,13 +2882,16 @@ func (c *OIDCUpstreamRunConfig) Validate() error {
 	if c.DCRConfig.DiscoveryURL != "" && c.DCRConfig.RegistrationEndpoint != "" {
 		return fmt.Errorf("oidc upstream: dcr_config discovery_url and registration_endpoint are mutually exclusive")
 	}
+	// Without discovery_url the runner derives the discovery document from
+	// issuer_url, also when registration_endpoint is set, so issuer_url is
+	// required on both of those paths.
+	if c.DCRConfig.DiscoveryURL == "" && c.IssuerURL == "" {
+		return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url")
+	}
 	if c.DCRConfig.DiscoveryURL == "" && c.DCRConfig.RegistrationEndpoint == "" {
 		if c.DCRConfig.InitialAccessTokenFile != "" && c.DCRConfig.InitialAccessTokenEnvVar != "" {
 			return fmt.Errorf(
 				"oidc upstream: dcr_config initial_access_token_file and initial_access_token_env_var are mutually exclusive")
-		}
-		if c.IssuerURL == "" {
-			return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url and registration_endpoint")
 		}
 		return nil
 	}

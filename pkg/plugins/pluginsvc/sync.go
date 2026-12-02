@@ -118,7 +118,7 @@ func (s *service) syncProjectLocked(ctx context.Context, opts plugins.SyncOption
 func (s *service) syncOne(
 	ctx context.Context, opts plugins.SyncOptions, name string, result *plugins.SyncResult,
 ) {
-	targetClients, err := s.resolveSyncTargetClients(opts.Clients)
+	targetClients, err := s.resolveSyncTargetClients(opts.Clients, name)
 	if err != nil {
 		result.Failed = append(result.Failed, plugins.SyncFailure{
 			Name: name, Reason: classifySyncFailure(err), Error: err.Error(),
@@ -212,13 +212,14 @@ func (s *service) syncLockedEntry(
 // resolveSyncTargetClients returns the client set Sync should check and
 // restore. Empty requested — or the sole sentinel value "all", matching
 // Install and the CLI help text — expands to availableMaterializerClients
-// (detected + plugin-supporting). Explicit names are validated like Install
+// (detected + plugin-supporting), minus the clients that reserve pluginName.
+// Explicit names are validated like Install
 // (materializer + SupportsPlugins) but do not require IsClientInstalled —
 // the caller asked for them.
-func (s *service) resolveSyncTargetClients(requested []string) ([]string, error) {
+func (s *service) resolveSyncTargetClients(requested []string, pluginName string) ([]string, error) {
 	if len(requested) == 0 ||
 		(len(requested) == 1 && strings.EqualFold(requested[0], clientsAllSentinel)) {
-		return s.availableMaterializerClients(), nil
+		return s.withoutReservingClients(s.availableMaterializerClients(), pluginName), nil
 	}
 	for _, c := range requested {
 		if c == "" {

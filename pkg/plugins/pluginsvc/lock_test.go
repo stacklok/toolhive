@@ -1126,3 +1126,51 @@ func TestInstall_ReservedAntigravityNameLeavesCodexMarketplace(t *testing.T) {
 	require.NoError(t, err, "the symlink inside the Codex marketplace directory must survive")
 	assert.Equal(t, os.ModeSymlink, info.Mode().Type())
 }
+
+// A name Antigravity reserves still installs for the other detected clients
+// when the client list is expanded from "all"; naming Antigravity explicitly
+// still fails.
+func TestClientExpansion_SkipsClientsReservingTheName(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	for _, dir := range []string{filepath.Join(".gemini", "config"), ".codex"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(home, dir), 0o750))
+	}
+	cm := client.NewTestClientManagerWithHome(home)
+	svc := &service{
+		clientManager: cm,
+		materializers: map[string]plugins.MaterializationAdapter{
+			"antigravity": adapters.NewAntigravityAdapter(cm),
+			"codex":       adapters.NewCodexAdapter(cm),
+		},
+	}
+
+	for _, clients := range [][]string{nil, {"all"}} {
+		got, err := svc.resolveAndValidateClients(plugins.InstallOptions{Name: "toolhive", Clients: clients}, plugins.ScopeUser)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"codex"}, got, "install with clients %v", clients)
+
+		got, err = svc.resolveSyncTargetClients(clients, "toolhive")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"codex"}, got, "sync with clients %v", clients)
+	}
+
+	got, err := svc.resolveAndValidateClients(plugins.InstallOptions{Name: "other"}, plugins.ScopeUser)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"antigravity", "codex"}, got, "an unreserved name targets every detected client")
+
+	got, err = svc.resolveAndValidateClients(
+		plugins.InstallOptions{Name: "toolhive", Clients: []string{"antigravity"}}, plugins.ScopeUser)
+	require.NoError(t, err, "an explicit client is not filtered; path resolution rejects it")
+	assert.Equal(t, []string{"antigravity"}, got)
+
+	onlyReserving := &service{
+		clientManager: cm,
+		materializers: map[string]plugins.MaterializationAdapter{"antigravity": adapters.NewAntigravityAdapter(cm)},
+	}
+	_, err = onlyReserving.resolveAndValidateClients(plugins.InstallOptions{Name: "toolhive"}, plugins.ScopeUser)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reserved by every detected client")
+	assert.Equal(t, http.StatusBadRequest, httperr.Code(err))
+}

@@ -35,6 +35,15 @@ func TestSupportsPlugins(t *testing.T) {
 	assert.False(t, cm.SupportsPlugins(ClientApp("nonexistent")))
 }
 
+func TestReservesPluginName(t *testing.T) {
+	t.Parallel()
+	cm := newPluginsTestManager()
+	assert.True(t, cm.ReservesPluginName(Antigravity, "toolhive"))
+	assert.False(t, cm.ReservesPluginName(Antigravity, "other"))
+	assert.False(t, cm.ReservesPluginName(Codex, "toolhive"))
+	assert.False(t, cm.ReservesPluginName(ClientApp("unknown"), "toolhive"))
+}
+
 func TestListPluginSupportingClients(t *testing.T) {
 	t.Parallel()
 	cm := newPluginsTestManager()

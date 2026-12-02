@@ -31,6 +31,14 @@ func (cm *ClientManager) SupportsPlugins(clientType ClientApp) bool {
 	return cfg != nil && cfg.SupportsPlugins
 }
 
+// ReservesPluginName reports whether pluginName is one of the client's
+// reserved plugin names, which GetPluginPath rejects with
+// [ErrReservedPluginName].
+func (cm *ClientManager) ReservesPluginName(clientType ClientApp, pluginName string) bool {
+	cfg := cm.lookupClientAppConfig(clientType)
+	return cfg != nil && slices.Contains(cfg.ReservedPluginNames, pluginName)
+}
+
 // ListPluginSupportingClients returns a sorted slice of all clients that support plugins.
 func (cm *ClientManager) ListPluginSupportingClients() []ClientApp {
 	var clients []ClientApp

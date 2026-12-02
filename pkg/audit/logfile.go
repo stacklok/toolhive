@@ -128,11 +128,11 @@ func (r *logFileRegistry) release(shared *sharedLogFile) error {
 	}
 	delete(r.files, shared.path)
 
+	// Take the write lock so the file is not closed in the middle of a write.
+	// A write that still reaches it afterwards fails with os.ErrClosed.
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
-	err := shared.file.Close()
-	shared.file = nil
-	return err
+	return shared.file.Close()
 }
 
 // sharedLogFile is one open audit log file shared by every handle on its path.
@@ -150,9 +150,6 @@ type sharedLogFile struct {
 func (s *sharedLogFile) write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file == nil {
-		return 0, os.ErrClosed
-	}
 	return s.file.Write(p)
 }
 

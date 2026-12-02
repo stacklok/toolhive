@@ -281,6 +281,96 @@ func TestGetLogWriter_JoinsMovedFileAtPath(t *testing.T) {
 	assert.Equal(t, []string{"second", "first"}, readLines(t, path))
 }
 
+func TestGetLogWriter_SharedPathErrors(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// breakPath leaves dir/audit.log unusable for a new auditor while
+		// first is open, and returns where first's file now is.
+		breakPath func(t *testing.T, dir string, first io.WriteCloser) string
+		wantErr   error
+	}{
+		{
+			name: "renamed and parent directory gone",
+			breakPath: func(t *testing.T, dir string, _ io.WriteCloser) string {
+				t.Helper()
+				moved := dir + "-moved"
+				require.NoError(t, os.Rename(dir, moved))
+				return filepath.Join(moved, "audit.log")
+			},
+			wantErr: os.ErrNotExist,
+		},
+		{
+			name: "parent directory replaced by a file",
+			breakPath: func(t *testing.T, dir string, _ io.WriteCloser) string {
+				t.Helper()
+				moved := dir + "-moved"
+				require.NoError(t, os.Rename(dir, moved))
+				require.NoError(t, os.WriteFile(dir, nil, 0o600))
+				return filepath.Join(moved, "audit.log")
+			},
+		},
+		{
+			name: "open file closed underneath",
+			breakPath: func(t *testing.T, dir string, first io.WriteCloser) string {
+				t.Helper()
+				require.NoError(t, first.(*logFileHandle).shared.file.Close())
+				return ""
+			},
+			wantErr: os.ErrClosed,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := filepath.Join(t.TempDir(), "logs")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			path := filepath.Join(dir, "audit.log")
+
+			first := openTestLogWriter(t, path)
+			writeLine(t, first, "before")
+			openFile := tc.breakPath(t, dir, first)
+
+			w, err := (&Config{LogFile: path}).GetLogWriter()
+			require.Error(t, err)
+			assert.Nil(t, w)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			}
+
+			// The auditor already writing keeps its file.
+			if openFile != "" {
+				writeLine(t, first, "after")
+				assert.Equal(t, []string{"before", "after"}, readLines(t, openFile))
+			}
+		})
+	}
+}
+
+func TestReopenLogFile_ReportsPreviousFileCloseError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	rotated := filepath.Join(dir, "audit.log.1")
+
+	w := openTestLogWriter(t, path)
+	require.NoError(t, os.Rename(path, rotated))
+	// Closing the previous file will fail because it is already closed.
+	require.NoError(t, w.(*logFileHandle).shared.file.Close())
+
+	err := ReopenLogFile(path)
+	require.ErrorIs(t, err, os.ErrClosed)
+	assert.Contains(t, err.Error(), "reopened")
+
+	// The swap stands: events go to the new file at path.
+	writeLine(t, w, "after")
+	assert.Equal(t, []string{"after"}, readLines(t, path))
+}
+
 func TestReopenLogFile_NotOpen(t *testing.T) {
 	t.Parallel()
 

@@ -66,19 +66,26 @@ type Config struct {
 	LogFile string `json:"logFile,omitempty" yaml:"logFile,omitempty"`
 }
 
-// GetLogWriter creates and returns the appropriate io.Writer based on the configuration.
+// GetLogWriter returns the writer audit events go to: os.Stdout when LogFile
+// is empty, otherwise a handle on LogFile, opened for appending and created
+// with mode 0600.
+//
+// Every handle on the same path (after filepath.Clean) in this process shares
+// one open file, so all auditors built from configs naming that path write
+// through one lock and follow ReopenLogFile together. The returned writer for
+// a file implements io.Closer; closing it releases this handle, and the file
+// is closed when the last handle on its path is closed.
 func (c *Config) GetLogWriter() (io.Writer, error) {
 	if c == nil || c.LogFile == "" {
 		return os.Stdout, nil
 	}
 
-	// Clean the path to prevent directory traversal
-	file, err := os.OpenFile(filepath.Clean(c.LogFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	// Clean the path to prevent directory traversal; it is also the registry key.
+	handle, err := logFiles.acquire(filepath.Clean(c.LogFile))
 	if err != nil {
-		return nil, fmt.Errorf("failed to open audit log file %s: %w", c.LogFile, err)
+		return nil, err
 	}
-
-	return file, nil
+	return handle, nil
 }
 
 // DefaultConfig returns a default audit configuration.

@@ -649,6 +649,16 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
+#### Rotating the Log File
+
+Every auditor in a process whose `logFile` names the same path (compared after cleaning, so `/var/log/./audit.log` and `/var/log/audit.log` match) writes through one shared file handle. A program that embeds ToolHive, for example one that runs the vMCP in-process, can rotate the file by renaming it and then calling `audit.ReopenLogFile(path)`:
+
+- Every event written before the call stays in the renamed file; every later event goes to a new file created at `path` with 0600 permissions. An event is never split between the two files.
+- If the new file cannot be opened, the auditors keep writing to the renamed file and `ReopenLogFile` returns the error.
+- `ReopenLogFile` returns `audit.ErrLogFileNotOpen` when no auditor in the process has `path` open.
+
+ToolHive installs no signal handler for this; the embedding program calls `ReopenLogFile`, for example on `SIGHUP`. Use rename-and-reopen rather than `copytruncate`, which loses any event written between the copy and the truncate.
+
 #### Log Output Format
 
 Audit events are logged as structured JSON objects:

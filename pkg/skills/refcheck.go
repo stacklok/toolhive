@@ -63,7 +63,10 @@ type refChecker struct {
 	statRoot  string // code paths are only stat'ed below this: the root's grandparent
 	rootLabel string // "skill" or "plugin", for messages
 	checkExec bool
-	md        parser.Parser
+	// embedded holds the names of the skill's embedded dependencies, which
+	// are installed in subdirectories of skillDir of the same name.
+	embedded map[string]bool
+	md       parser.Parser
 
 	visited  map[string]bool
 	queue    []string
@@ -71,7 +74,10 @@ type refChecker struct {
 	capped   map[string]bool // truncation reasons already reported
 }
 
-func newRefChecker(skillDir, root string, checkExec bool) *refChecker {
+// newRefChecker returns a checker for the skill at skillDir. embedded names
+// the skill's embedded dependencies (nil when it has none): a link into one of
+// them cannot be checked before install, see checkLink.
+func newRefChecker(skillDir, root string, checkExec bool, embedded map[string]bool) *refChecker {
 	rootLabel := "skill"
 	if root != skillDir {
 		rootLabel = "plugin"
@@ -82,6 +88,7 @@ func newRefChecker(skillDir, root string, checkExec bool) *refChecker {
 		statRoot:  filepath.Dir(filepath.Dir(root)),
 		rootLabel: rootLabel,
 		checkExec: checkExec,
+		embedded:  embedded,
 		md:        goldmark.DefaultParser(),
 		visited:   map[string]bool{},
 		capped:    map[string]bool{},
@@ -149,6 +156,10 @@ func (c *refChecker) scan(file string, src []byte, firstLine int) {
 
 // checkLink checks a link, image or link reference definition destination.
 // Relative markdown targets inside the skill directory are queued for scanning.
+// A missing target inside an embedded dependency's directory is not reported
+// when that directory is absent from the source tree: it only exists once the
+// skill is installed. A link to the dependency's SKILL.md is the exception,
+// since install renames that file to EmbeddedSkillMDFileName.
 func (c *refChecker) checkLink(file, rel, dest string, line int) {
 	target, ok := refTarget(dest, true)
 	if !ok {
@@ -162,7 +173,15 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 	}
 	info, err := os.Lstat(p)
 	if err != nil {
-		c.add(RuleRefUnresolved, rel, line, fmt.Sprintf("link %q does not exist", dest))
+		dep, inDep := c.embeddedDependency(p)
+		switch {
+		case !inDep:
+			c.add(RuleRefUnresolved, rel, line, fmt.Sprintf("link %q does not exist", dest))
+		case p == filepath.Join(c.skillDir, dep, SkillMDFile):
+			c.add(RuleRefUnresolved, rel, line, fmt.Sprintf(
+				"link %q points at the %s of embedded dependency %q, which install renames; link to %q instead",
+				dest, SkillMDFile, dep, dep+"/"+EmbeddedSkillMDFileName))
+		}
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(p))
@@ -299,6 +318,24 @@ func (c *refChecker) checkExecWord(file, rel, cmd string, line int) {
 			return
 		}
 	}
+}
+
+// embeddedDependency returns the embedded dependency whose directory contains
+// p, and whether there is one whose directory is absent from the source tree.
+// p must be clean.
+func (c *refChecker) embeddedDependency(p string) (string, bool) {
+	rel, ok := relWithin(c.skillDir, p)
+	if !ok {
+		return "", false
+	}
+	dep, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if !c.embedded[dep] {
+		return "", false
+	}
+	if _, err := os.Lstat(filepath.Join(c.skillDir, dep)); err == nil {
+		return "", false
+	}
+	return dep, true
 }
 
 // bases returns the directories that code paths in file are resolved against.

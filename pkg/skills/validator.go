@@ -13,7 +13,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	nameref "github.com/google/go-containerregistry/pkg/name"
 )
+
+// gitReferenceScheme is the prefix of a git:// skill reference.
+const gitReferenceScheme = "git://"
 
 // skillNameRegex validates skill names: 2-64 chars, lowercase alphanumeric and hyphens,
 // must start and end with alphanumeric.
@@ -120,12 +125,71 @@ func validateSkillDir(path, root string, checkExec bool) (*ValidationResult, err
 	for _, f := range collectWarnings(result, content) {
 		res.AddFinding(f)
 	}
-	for _, f := range newRefChecker(path, root, checkExec).checkReferences(result.Body, result.bodyLine) {
+	// Only a standalone install embeds dependencies; a plugin install ignores
+	// a bundled skill's toolhive.requires.
+	embedded := func() map[string]bool {
+		if root != path || result.RequiresMode != RequiresModeEmbedded {
+			return nil
+		}
+		return embeddedDependencyNames(result.Requires)
+	}()
+	for _, f := range newRefChecker(path, root, checkExec, embedded).checkReferences(result.Body, result.bodyLine) {
 		res.AddFinding(f)
 	}
 
 	res.Valid = len(res.Errors) == 0
 	return res, nil
+}
+
+// embeddedDependencyNames returns the names of the directories that deps are
+// installed in when embedded, as far as they can be told from the references
+// alone. References that install refuses to embed or that cannot be parsed
+// are left out.
+func embeddedDependencyNames(deps []Dependency) map[string]bool {
+	names := make(map[string]bool, len(deps))
+	for _, dep := range deps {
+		if name, ok := embeddedDependencyName(dep.Reference); ok {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// embeddedDependencyName returns the name an embedded dependency is installed
+// under. For an OCI reference it is the last segment of the repository, which
+// install requires the skill's name to match. For a git:// reference it is the
+// last segment of the in-repo skill path, or else the repository name, as in
+// gitresolver.GitReference.SkillName; install takes the name from the fetched
+// SKILL.md, which conventionally matches. That function cannot be called from
+// here because gitresolver imports this package. A bare name is refused by
+// install in embedded mode and yields no name.
+func embeddedDependencyName(reference string) (string, bool) {
+	name := func() string {
+		if rest, ok := strings.CutPrefix(reference, gitReferenceScheme); ok {
+			rest, skillPath, _ := strings.Cut(rest, "#")
+			rest, _, _ = strings.Cut(rest, "@")
+			_, repoPath, ok := strings.Cut(rest, "/")
+			if !ok || !strings.Contains(repoPath, "/") {
+				return ""
+			}
+			if skillPath != "" {
+				return pathpkg.Base(skillPath)
+			}
+			return pathpkg.Base(strings.TrimSuffix(repoPath, ".git"))
+		}
+		if !strings.Contains(reference, "/") {
+			return ""
+		}
+		ref, err := nameref.ParseReference(reference)
+		if err != nil {
+			return ""
+		}
+		return pathpkg.Base(ref.Context().RepositoryStr())
+	}()
+	if ValidateSkillName(name) != nil {
+		return "", false
+	}
+	return name, true
 }
 
 // FilesystemError is returned by CheckFilesystem for a symlink or path

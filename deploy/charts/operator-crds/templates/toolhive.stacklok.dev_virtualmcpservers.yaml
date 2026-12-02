@@ -5191,9 +5191,10 @@ spec:
                         description: |-
                           TokenHeader is the request header to read the token from when behind an
                           identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
-                          "Authorization: Bearer". Requires audience.
+                          "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                          only: MCPServer and MCPRemoteProxy reject it.
                         maxLength: 256
-                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]+$
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
                         type: string
                     required:
                     - audience
@@ -11029,9 +11030,10 @@ spec:
                         description: |-
                           TokenHeader is the request header to read the token from when behind an
                           identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
-                          "Authorization: Bearer". Requires audience.
+                          "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                          only: MCPServer and MCPRemoteProxy reject it.
                         maxLength: 256
-                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]+$
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
                         type: string
                     required:
                     - audience

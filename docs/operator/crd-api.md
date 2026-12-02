@@ -2985,7 +2985,7 @@ _Appears in:_
 | `audience` _string_ | Audience is the expected audience for token validation.<br />This MUST be unique per server to prevent token replay attacks. |  | MinLength: 1 <br />Required: \{\} <br /> |
 | `scopes` _string array_ | Scopes is the list of OAuth scopes to advertise in the well-known endpoint (RFC 9728).<br />If empty, defaults to ["openid"]. |  | Optional: \{\} <br /> |
 | `resourceUrl` _string_ | ResourceURL is the public URL for OAuth protected resource metadata (RFC 9728).<br />When the server is exposed via Ingress or gateway, set this to the external<br />URL that MCP clients connect to. If not specified, defaults to the internal<br />Kubernetes service URL. |  | Optional: \{\} <br /> |
-| `tokenHeader` _string_ | TokenHeader is the request header to read the token from when behind an<br />identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to<br />"Authorization: Bearer". Requires audience. |  | MaxLength: 256 <br />Optional: \{\} <br />Pattern: `^[A-Za-z0-9!#$%&'*+.^_\|~-]+$` <br /> |
+| `tokenHeader` _string_ | TokenHeader is the request header to read the token from when behind an<br />identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to<br />"Authorization: Bearer". Requires audience. Supported on VirtualMCPServer<br />only: MCPServer and MCPRemoteProxy reject it. |  | MaxLength: 256 <br />Pattern: `^[A-Za-z0-9!#$%&'*+.^_\|~-]*$` <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPOIDCConfigSourceType

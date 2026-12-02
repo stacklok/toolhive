@@ -184,7 +184,7 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 	if claims.JWTID == "" {
 		purpose = jwtBearerNoJTIReplayPurpose
 	}
-	return h.redeemer.complete(ctx, requester, redemption{
+	if err := h.redeemer.complete(ctx, requester, redemption{
 		claims:   claims,
 		resource: resource,
 		// Namespaced by issuer, so a resource server sees one consistent
@@ -195,7 +195,13 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		replayPurpose:     purpose,
 		replayKey:         assertionReplayKey(segments, claims.JWTID),
 		syntheticClientID: clientID,
-	})
+	}); err != nil {
+		return err
+	}
+	if isWAG {
+		logWAGBindings(ctx, claims, policy, resource, clientID)
+	}
+	return nil
 }
 
 // acceptAssertion validates the assertion according to its form and returns
@@ -275,6 +281,26 @@ var (
 	errResourceUnbound = errors.New("resource is not allowed for the assertion subject")
 )
 
+// evaluateBindings reports which of the policy's bindings admit resource for
+// the assertion, by index, and whether any binding matched the assertion at
+// all. Claim bindings are evaluated only when allowClaim is true (the WAG
+// branch). checkBindings decides from it and logWAGBindings names from it, so
+// the log can never disagree with the decision.
+func evaluateBindings(
+	claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool,
+) (admitting []int, matched bool) {
+	for i, binding := range policy.SubjectBindings {
+		if !binding.matches(claims, allowClaim) {
+			continue
+		}
+		matched = true
+		if slices.Contains(binding.AllowedResources, resource) {
+			admitting = append(admitting, i)
+		}
+	}
+	return admitting, matched
+}
+
 // checkBindings allows resource when any binding that matches the assertion
 // lists it. Matching bindings combine (union); order does not matter. Claim
 // bindings are evaluated only when allowClaim is true (the WAG branch). It
@@ -282,17 +308,11 @@ var (
 // some binding matches but none lists resource; each handler maps them to its
 // own response.
 func checkBindings(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool) error {
-	matched := false
-	for _, binding := range policy.SubjectBindings {
-		if !binding.matches(claims, allowClaim) {
-			continue
-		}
-		if slices.Contains(binding.AllowedResources, resource) {
-			return nil
-		}
-		matched = true
-	}
-	if matched {
+	admitting, matched := evaluateBindings(claims, policy, resource, allowClaim)
+	switch {
+	case len(admitting) > 0:
+		return nil
+	case matched:
 		return errResourceUnbound
 	}
 	return errSubjectUnbound
@@ -316,6 +336,32 @@ func plainBindingRefusal(err error) error {
 			"The JWT bearer assertion subject is not configured for this grant."))
 	}
 	return err
+}
+
+// logWAGBindings records at Debug which bindings admitted a redeemed WAG, so
+// an operator can trace a token back to the configuration that allowed it.
+// Bindings are named from configuration only: a claim binding by its index
+// and label, a subject binding by its index alone, because its subject is the
+// assertion's sub, which is never logged. No claim value is taken from the
+// assertion. It runs after the token is minted, so a refused or replayed WAG
+// is never logged as admitted.
+func logWAGBindings(
+	ctx context.Context, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource, clientID string,
+) {
+	if !slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	admitting, _ := evaluateBindings(claims, policy, resource, true)
+	matched := make([]string, 0, len(admitting))
+	for _, i := range admitting {
+		name := fmt.Sprintf("subject_bindings[%d]", i)
+		if binding := policy.SubjectBindings[i]; binding.Claim != nil {
+			name += " " + binding.Label()
+		}
+		matched = append(matched, name)
+	}
+	slog.DebugContext(ctx, "WAG redeemed",
+		"client_id", clientID, "issuer", claims.Issuer, "resource", resource, "bindings", matched)
 }
 
 // wagBindingRefusal maps a checkBindings error for a WAG. The assertion is

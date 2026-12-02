@@ -5,7 +5,9 @@ package tokenexchange
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"strings"
 	"testing"
@@ -346,6 +348,74 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			} else {
 				assert.Empty(t, f.consumer.key, "a refused assertion must not be consumed")
 			}
+		})
+	}
+}
+
+// TestJWTBearerHandler_WAGLogsMatchedBindings pins the Debug line that names
+// the bindings which admitted a WAG: configuration labels only, never the
+// assertion's sub or claim values, and no line for a refused WAG.
+//
+//nolint:paralleltest // slog.SetDefault is process-wide, so this test cannot run in parallel.
+func TestJWTBearerHandler_WAGLogsMatchedBindings(t *testing.T) {
+	const otherResource = "https://other.example.com"
+	issuer := testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeWAG)
+	issuer.JWTBearerGrant.SubjectBindings = []JWTBearerSubjectBinding{
+		{Subject: wagTestSubject, AllowedResources: []string{idJAGTestResource}},
+		{Claim: &JWTBearerClaimMatch{Name: "roles", Value: wagTestRole}, AllowedResources: []string{idJAGTestResource}},
+		// Matches the WAG (web-team) but does not list the resource.
+		{Claim: &JWTBearerClaimMatch{Name: "roles", Value: "web-team"}, AllowedResources: []string{otherResource}},
+	}
+	issuers, err := ResolveJWTBearerGrantPolicies([]TrustedIssuer{issuer})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		resource     string
+		wantBindings []string // nil means no line
+	}{
+		{
+			name:         "redeemed",
+			resource:     idJAGTestResource,
+			wantBindings: []string{"subject_bindings[0]", `subject_bindings[1] claim "roles"="databases-team"`},
+		},
+		{name: "refused", resource: "https://unbound.example.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf syncBuffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			f := newWAGFixture(t, validWAGClaims(wagTestSubject), issuers)
+			_ = f.handler.HandleTokenEndpointRequest(context.Background(),
+				newWAGRequest(t, oauthproto.JWTTypeWAG, tt.resource))
+
+			var lines []map[string]any
+			for _, raw := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+				var line map[string]any
+				if raw == "" || json.Unmarshal([]byte(raw), &line) != nil || line["msg"] != "WAG redeemed" {
+					continue
+				}
+				lines = append(lines, line)
+			}
+			if tt.wantBindings == nil {
+				assert.Empty(t, lines)
+				return
+			}
+			require.Len(t, lines, 1)
+			line := lines[0]
+			assert.Equal(t, idJAGTestIssuer, line["issuer"])
+			assert.Equal(t, tt.resource, line["resource"])
+			assert.Equal(t, jwtBearerClientID(idJAGTestIssuer, wagTestSubject), line["client_id"])
+			var got []string
+			for _, b := range line["bindings"].([]any) {
+				got = append(got, b.(string))
+			}
+			assert.Equal(t, tt.wantBindings, got)
+			assert.NotContains(t, buf.String(), wagTestSubject, "the assertion's sub is never logged")
+			assert.NotContains(t, buf.String(), "web-team", "claim values from the assertion are never logged")
 		})
 	}
 }

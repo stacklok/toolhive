@@ -1638,8 +1638,14 @@ too:
   Plain JWT-bearer tokens carry both too, so they do not show that a token
   came from a WAG. Write policies on the subject if the claim binding is too
   coarse.
-- **Logging.** No new log line is added. Claim values, `sub` and `nickname`
-  are never logged, and binding refusals are not logged.
+- **Logging.** After a WAG is redeemed, the server logs "WAG redeemed" at debug
+  level with the internal `client_id`, the issuer, the resource and the
+  bindings that admitted it, so a token can be traced back to the
+  configuration that allowed it. A claim binding is named by its index and
+  its configured claim name and value; a subject binding by its index only.
+  Claim values from the assertion, `sub` and `nickname` are never logged, and
+  binding refusals are not logged. The line is a diagnostic, not an audit
+  record: it is off unless debug logging is enabled.
 
 ### Subject mode (Go only)
 

@@ -313,7 +313,7 @@ func TestGetLogWriter_SharedPathErrors(t *testing.T) {
 		},
 		{
 			name: "open file closed underneath",
-			breakPath: func(t *testing.T, dir string, first io.WriteCloser) string {
+			breakPath: func(t *testing.T, _ string, first io.WriteCloser) string {
 				t.Helper()
 				require.NoError(t, first.(*logFileHandle).shared.file.Close())
 				return ""

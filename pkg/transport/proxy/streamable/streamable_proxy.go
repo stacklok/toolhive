@@ -649,6 +649,15 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		writeInterceptedResponse(w, r, interceptedMsg, sessID, setSessionHeader)
 		return
 	}
+	if req.Method == string(sdkmcp.MethodInitialize) {
+		// initialize always names a real session here (one just minted, or the
+		// caller's own that resolveSessionForRequest checked), so it goes
+		// unhandled only when that session expired after the check. Never
+		// forward it: the stdio backend accepts a single initialize, which is
+		// why interceptInitialize serves repeats from its cache.
+		session.WriteNotFound(w, req.ID.Raw())
+		return
+	}
 
 	// If client accepts SSE, stream the response on an SSE stream for this request
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
@@ -1077,10 +1086,9 @@ func (p *HTTPProxy) applyMiddlewares(handler http.Handler) http.Handler {
 	return handler
 }
 
+// ensureSession binds a new session under id, which the proxy itself minted
+// (see resolveSessionForRequest), to the caller and publishes it.
 func (p *HTTPProxy) ensureSession(r *http.Request, id string) error {
-	if _, err := uuid.Parse(id); err != nil {
-		return sessionbinding.ErrNotFound
-	}
 	return sessionbinding.AddOwnedSession(r.Context(), p.sessionManager, session.NewProxySession(id))
 }
 
@@ -1188,6 +1196,11 @@ func (p *HTTPProxy) resolveSessionForRequest(
 	}
 
 	if err := sessionbinding.Check(r, sessID, p.sessionManager.LookupOwner); err != nil {
+		if req.Method == "initialize" && errors.Is(err, sessionbinding.ErrNotFound) {
+			// The ID is deliberately not logged: a caller may send any value.
+			slog.Debug("rejected initialize carrying an Mcp-Session-Id that is not the caller's live session; " +
+				"the client must initialize without the header")
+		}
 		sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
 		return "", false, err
 	}

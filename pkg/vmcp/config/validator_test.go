@@ -2002,3 +2002,92 @@ func TestValidator_ValidateStaticBackends(t *testing.T) {
 		})
 	}
 }
+
+func TestValidator_ValidatePassthroughHeaders_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	cfgWith := func(tokenHeader string, headers ...string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:      "https://team.example.com",
+					Audience:    "app-audience",
+					TokenHeader: tokenHeader,
+				},
+			},
+			PassthroughHeaders: headers,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		cfg     *Config
+		wantErr bool
+	}{
+		{
+			name:    "the proxy token header carries the credential, so it is refused",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "Cf-Access-Jwt-Assertion"),
+			wantErr: true,
+		},
+		{
+			name:    "the comparison ignores case",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "cf-access-jwt-assertion"),
+			wantErr: true,
+		},
+		{
+			name: "other headers are still forwarded",
+			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "X-Env"),
+		},
+		{
+			name: "without a token header the same name is an ordinary header",
+			cfg:  cfgWith("", "Cf-Access-Jwt-Assertion"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := NewValidator().validatePassthroughHeaders(tt.cfg)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "incomingAuth.oidc.tokenHeader")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateAuthServerIntegration_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	rc := &authserver.RunConfig{
+		Issuer: "http://localhost:9090",
+		Upstreams: []authserver.UpstreamRunConfig{
+			{Name: "entra", Type: authserver.UpstreamProviderTypeOIDC},
+		},
+		AllowedAudiences: []string{"https://my-vmcp"},
+	}
+	cfgWith := func(tokenHeader string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:      "http://localhost:9090",
+					Audience:    "https://my-vmcp",
+					TokenHeader: tokenHeader,
+				},
+			},
+		}
+	}
+
+	err := ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), rc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be used with the embedded auth server")
+
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Authorization"), rc),
+		"an explicit Authorization header keeps the default behaviour")
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), nil),
+		"without the embedded auth server the token header is allowed")
+}

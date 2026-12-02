@@ -12,6 +12,7 @@ import (
 	"time"
 
 	httpval "github.com/stacklok/toolhive-core/validation/http"
+	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/vmcp"
@@ -640,11 +641,27 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 			return fmt.Errorf("passthroughHeaders[%d]: %q is a restricted header and cannot be forwarded", i, canonical)
 		}
 
+		// With a proxy token header, that header carries the caller's
+		// credential, like Authorization does by default.
+		if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" && canonical == http.CanonicalHeaderKey(tokenHeader) {
+			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
+				"credential, and cannot be forwarded", i, canonical)
+		}
+
 		if err := httpval.ValidateHeaderName(name); err != nil {
 			return fmt.Errorf("passthroughHeaders[%d]: invalid header name %q: %w", i, name, err)
 		}
 	}
 	return nil
+}
+
+// proxyTokenHeader returns incomingAuth.oidc.tokenHeader when OIDC incoming
+// auth reads tokens from a header other than Authorization, and "" otherwise.
+func proxyTokenHeader(cfg *Config) string {
+	if !hasOIDCIncoming(cfg) || pkgauth.IsAuthorizationHeader(cfg.IncomingAuth.OIDC.TokenHeader) {
+		return ""
+	}
+	return cfg.IncomingAuth.OIDC.TokenHeader
 }
 
 // Note: Workflow step validation is now handled by the shared ValidateWorkflowSteps function
@@ -675,6 +692,12 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 
 	// Auth server requires OIDC incoming auth to validate issued tokens.
 	if err := validateAuthServerRequiresOIDC(cfg); err != nil {
+		return err
+	}
+
+	// Clients send the auth server's tokens in Authorization, which a proxy
+	// token header makes the middleware ignore.
+	if err := validateAuthServerTokenHeader(cfg, rc); err != nil {
 		return err
 	}
 
@@ -785,6 +808,21 @@ func validateAuthServerIncomingAuthConsistency(cfg *Config, rc *authserver.RunCo
 		)
 	}
 
+	return nil
+}
+
+// validateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
+// with the embedded auth server. Clients send the tokens the auth server issues
+// in Authorization, but with a proxy token header the OIDC middleware reads
+// only that header, so every request would be refused.
+func validateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
+	if rc == nil {
+		return nil
+	}
+	if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q cannot be used with the embedded auth server: "+
+			"its clients send tokens in Authorization, which tokenHeader makes vMCP ignore", tokenHeader)
+	}
 	return nil
 }
 

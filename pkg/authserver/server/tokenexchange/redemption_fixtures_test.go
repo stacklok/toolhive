@@ -4,6 +4,7 @@
 package tokenexchange
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 // testRedemptionIssuer returns a trusted issuer with one subject binding and
 // the given accepted audiences and assertion types (none means unset).
 func testRedemptionIssuer(issuerURL string, acceptedAudiences []string, types ...JWTBearerAssertionType) TrustedIssuer {
-	return TrustedIssuer{
+	ti := TrustedIssuer{
 		IssuerURL:              issuerURL,
 		ExpectedAudience:       idJAGTestResource,
 		AllowedDelegateClients: []string{anyDelegateClient},
@@ -27,6 +28,14 @@ func testRedemptionIssuer(issuerURL string, acceptedAudiences []string, types ..
 			AcceptedAssertionTypes: types,
 		},
 	}
+	if slices.Contains(types, JWTBearerAssertionTypeWAG) {
+		if len(types) == 1 {
+			ti.JWTBearerGrant.TenantClaim = &JWTBearerClaimMatch{Name: wagTestTenantClaim, Value: wagTestTenant}
+		} else {
+			ti.JWTBearerGrant.SingleTenantIssuer = true
+		}
+	}
+	return ti
 }
 
 // testIssuanceDeps returns dependencies a redemption handler builds from.

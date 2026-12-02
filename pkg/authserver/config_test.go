@@ -3200,6 +3200,21 @@ func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
 	bindings := []tokenexchange.JWTBearerSubjectBinding{{
 		Claim: &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{resource},
 	}}
+	// Every row declares a valid tenancy for its types, so only the
+	// claim-binding rule under test can refuse it: a tenant claim for exactly
+	// [wag], the single-tenant acknowledgement for a mixed list with wag.
+	wagOnly := func(types []tokenexchange.JWTBearerAssertionType) bool {
+		return slices.Equal(types, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG})
+	}
+	tenantClaim := func(types []tokenexchange.JWTBearerAssertionType) *tokenexchange.JWTBearerClaimMatch {
+		if wagOnly(types) {
+			return &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+		}
+		return nil
+	}
+	singleTenant := func(types []tokenexchange.JWTBearerAssertionType) bool {
+		return !wagOnly(types) && slices.Contains(types, tokenexchange.JWTBearerAssertionTypeWAG)
+	}
 	canonical := func(types []tokenexchange.JWTBearerAssertionType) RunConfig {
 		return RunConfig{
 			Issuer:           "https://example.com",
@@ -3208,6 +3223,7 @@ func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
 			InboundGrants: &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
 				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
 					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+					TenantClaim: tenantClaim(types), SingleTenantIssuer: singleTenant(types),
 				}},
 			}},
 		}
@@ -3220,6 +3236,7 @@ func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
 				IssuerURL: "https://platform.example.com",
 				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
 					MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+					TenantClaim: tenantClaim(types), SingleTenantIssuer: singleTenant(types),
 				},
 			}},
 		}
@@ -3259,6 +3276,77 @@ func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
 				return
 			}
 			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestRunConfig_WAGTenancyReachesPolicy pins that the canonical and the legacy
+// layout carry tenant_claim and single_tenant_issuer into the policy, with a
+// copy of the claim, and that a policy without either is refused.
+func TestRunConfig_WAGTenancyReachesPolicy(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://mcp.example.com"
+	wag := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG}
+	bindings := []tokenexchange.JWTBearerSubjectBinding{{Subject: "agent", AllowedResources: []string{resource}}}
+	canonical := func(tenant *tokenexchange.JWTBearerClaimMatch, single bool) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers:   []tokenexchange.TrustedIssuer{{Name: "platform", IssuerURL: "https://platform.example.com"}},
+			InboundGrants: &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
+					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: wag,
+					TenantClaim: tenant, SingleTenantIssuer: single,
+				}},
+			}},
+		}
+	}
+	legacy := func(tenant *tokenexchange.JWTBearerClaimMatch, single bool) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers: []tokenexchange.TrustedIssuer{{
+				IssuerURL: "https://platform.example.com",
+				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+					MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: wag,
+					TenantClaim: tenant, SingleTenantIssuer: single,
+				},
+			}},
+		}
+	}
+	const wantErr = `trusted_issuers: issuer_url "https://platform.example.com": jwt_bearer_grant accepts wag, ` +
+		"so it must set tenant_claim (the claim that names this server's tenant at a shared agent platform) " +
+		"or single_tenant_issuer: true (the issuer signs for this server's tenant only)"
+	layouts := map[string]func(*tokenexchange.JWTBearerClaimMatch, bool) RunConfig{"canonical": canonical, "legacy": legacy}
+	for name, build := range layouts {
+		t.Run(name+" tenant claim", func(t *testing.T) {
+			t.Parallel()
+			tenant := &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+			cfg := build(tenant, false)
+			require.NoError(t, cfg.Validate())
+
+			normalized, err := NormalizeInboundGrants(&cfg)
+			require.NoError(t, err)
+			got := normalized.TrustedIssuers[0].JWTBearerGrant.TenantClaim
+			require.NotNil(t, got)
+			assert.Equal(t, *tenant, *got)
+			assert.NotSame(t, tenant, got, "the policy holds a copy")
+		})
+		t.Run(name+" single tenant issuer", func(t *testing.T) {
+			t.Parallel()
+			cfg := build(nil, true)
+			require.NoError(t, cfg.Validate())
+
+			normalized, err := NormalizeInboundGrants(&cfg)
+			require.NoError(t, err)
+			assert.True(t, normalized.TrustedIssuers[0].JWTBearerGrant.SingleTenantIssuer)
+			assert.Nil(t, normalized.TrustedIssuers[0].JWTBearerGrant.TenantClaim)
+		})
+		t.Run(name+" neither", func(t *testing.T) {
+			t.Parallel()
+			cfg := build(nil, false)
+			require.EqualError(t, cfg.Validate(), wantErr)
 		})
 	}
 }

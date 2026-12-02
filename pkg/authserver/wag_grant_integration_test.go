@@ -50,6 +50,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 					IssuerRef:              "mock-idp",
 					MaxAssertionAge:        "5m",
 					AcceptedAssertionTypes: []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG},
+					SingleTenantIssuer:     true,
 					SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
 						Subject: cfgSubject, AllowedResources: []string{cfgAudienceA},
 					}},
@@ -57,6 +58,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 					IssuerRef:              "agent-platform",
 					MaxAssertionAge:        "5m",
 					AcceptedAssertionTypes: []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG},
+					TenantClaim:            &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
 					SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
 						Claim:            &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
 						AllowedResources: []string{cfgAudienceA},
@@ -105,7 +107,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		platformWAG := func(jti string, roles ...string) string {
 			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
 				Issuer: wagPlatformIssuer, Subject: "agent-never-seen", Audience: jwt.Audience{issuer}, ID: jti,
-			}, map[string]any{"roles": roles})
+			}, map[string]any{"roles": roles, "tenant": "acme"})
 		}
 
 		granted := redeem(t, platformWAG("platform-jti-granted", "databases-team"))
@@ -118,6 +120,26 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, denied.status, denied.body)
 		assert.Equal(t, "invalid_target", denied.body["error"])
 		assert.Equal(t, "resource_denied", denied.body["error_description"])
+	})
+
+	t.Run("a WAG for another tenant is refused and not consumed", func(t *testing.T) {
+		t.Parallel()
+		platformWAG := func(tenant string) string {
+			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
+				Issuer: wagPlatformIssuer, Subject: "agent-never-seen", Audience: jwt.Audience{issuer}, ID: "tenant-jti",
+			}, map[string]any{"roles": []string{"databases-team"}, "tenant": tenant})
+		}
+
+		foreign := redeem(t, platformWAG("evil"))
+		assert.Equal(t, http.StatusBadRequest, foreign.status, foreign.body)
+		assert.Equal(t, "invalid_grant", foreign.body["error"])
+		assert.Equal(t, "invalid_assertion: The WAG assertion issuer is not enabled for this grant.",
+			foreign.body["error_description"])
+
+		// The refusal did not consume the jti: the same jti from the right
+		// tenant still redeems.
+		own := redeem(t, platformWAG("acme"))
+		assert.Equal(t, http.StatusOK, own.status, own.body)
 	})
 
 	t.Run("a plain assertion from a WAG-only issuer is refused", func(t *testing.T) {

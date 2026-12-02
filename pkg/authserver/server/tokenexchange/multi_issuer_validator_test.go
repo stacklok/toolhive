@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1888,6 +1889,134 @@ func TestJWTBearerSubjectBinding_Clone(t *testing.T) {
 	assert.Equal(t, "db", original.Claim.Value)
 }
 
+// withTestWAGTenancy declares tenancy on a policy that lists wag: a tenant
+// claim for exactly [wag], single_tenant_issuer for a mixed list.
+func withTestWAGTenancy(policy *JWTBearerGrantPolicy) {
+	if !slices.Contains(policy.AcceptedAssertionTypes, JWTBearerAssertionTypeWAG) {
+		return
+	}
+	if len(policy.AcceptedAssertionTypes) == 1 {
+		policy.TenantClaim = &JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+		return
+	}
+	policy.SingleTenantIssuer = true
+}
+
+func TestValidateJWTBearerGrantPolicy_Tenancy(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://api.example.com/resource"
+	wagOnly := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	plainAndWAG := []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeWAG}
+	subjectBinding := JWTBearerSubjectBinding{Subject: "agent", AllowedResources: []string{resource}}
+	claimBinding := func(name string) JWTBearerSubjectBinding {
+		return JWTBearerSubjectBinding{Claim: &JWTBearerClaimMatch{Name: name, Value: "db"}, AllowedResources: []string{resource}}
+	}
+	tenant := func(name, value string) *JWTBearerClaimMatch { return &JWTBearerClaimMatch{Name: name, Value: value} }
+	prefix := `issuer_url "` + testExternalIssuer + `": jwt_bearer_grant`
+	const missingTenancy = " accepts wag, so it must set tenant_claim (the claim that names this server's tenant at a shared agent platform) " +
+		"or single_tenant_issuer: true (the issuer signs for this server's tenant only)"
+	tests := []struct {
+		name     string
+		types    []JWTBearerAssertionType
+		bindings []JWTBearerSubjectBinding
+		tenant   *JWTBearerClaimMatch
+		single   bool
+		wantErr  string
+	}{
+		{name: "tenant claim on a [wag] policy", types: wagOnly, tenant: tenant("tenant", "acme")},
+		{name: "single-tenant issuer on a [wag] policy", types: wagOnly, single: true},
+		{name: "single-tenant issuer on a mixed policy", types: plainAndWAG, single: true},
+		{name: "no wag and no tenancy", types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}},
+		{name: "unset types and no tenancy"},
+		{
+			name: "binding on another claim than the tenant claim", types: wagOnly,
+			bindings: []JWTBearerSubjectBinding{claimBinding("roles")}, tenant: tenant("tenant", "acme"),
+		},
+		{name: "wag without tenancy", types: wagOnly, wantErr: prefix + missingTenancy},
+		{name: "mixed types without tenancy", types: plainAndWAG, wantErr: prefix + missingTenancy},
+		{
+			name: "both fields", types: wagOnly, tenant: tenant("tenant", "acme"), single: true,
+			wantErr: prefix + " must not set both tenant_claim and single_tenant_issuer",
+		},
+		{
+			name: "tenant claim with a mixed list", types: plainAndWAG, tenant: tenant("tenant", "acme"),
+			wantErr: prefix + ".tenant_claim requires accepted_assertion_types [wag]",
+		},
+		{
+			name: "tenant claim with unset types", tenant: tenant("tenant", "acme"),
+			wantErr: prefix + ".tenant_claim requires accepted_assertion_types [wag]",
+		},
+		{
+			name: "single-tenant issuer without wag", types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, single: true,
+			wantErr: prefix + ".single_tenant_issuer requires wag in accepted_assertion_types",
+		},
+		{
+			name: "single-tenant issuer with unset types", single: true,
+			wantErr: prefix + ".single_tenant_issuer requires wag in accepted_assertion_types",
+		},
+		{
+			name: "empty tenant name", types: wagOnly, tenant: tenant("", "acme"),
+			wantErr: prefix + ".tenant_claim.name is required",
+		},
+		{
+			name: "tenant name with leading space", types: wagOnly, tenant: tenant(" tenant", "acme"),
+			wantErr: prefix + ".tenant_claim.name must not have leading or trailing whitespace",
+		},
+		{
+			name: "tenant name with trailing space", types: wagOnly, tenant: tenant("tenant ", "acme"),
+			wantErr: prefix + ".tenant_claim.name must not have leading or trailing whitespace",
+		},
+		{
+			name: "reserved tenant name", types: wagOnly, tenant: tenant("sub", "acme"),
+			wantErr: prefix + `.tenant_claim name "sub" is reserved`,
+		},
+		{
+			name: "empty tenant value", types: wagOnly, tenant: tenant("tenant", ""),
+			wantErr: prefix + ".tenant_claim.value is required",
+		},
+		{
+			name: "binding selects on the tenant claim", types: wagOnly,
+			bindings: []JWTBearerSubjectBinding{claimBinding("roles"), claimBinding("tenant")}, tenant: tenant("tenant", "acme"),
+			wantErr: prefix + `.subject_bindings[1] selects on the tenant claim "tenant"; ` +
+				"the tenant claim is checked for every WAG before any binding, so remove this binding",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			bindings := tt.bindings
+			if bindings == nil {
+				bindings = []JWTBearerSubjectBinding{subjectBinding}
+			}
+			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: &JWTBearerGrantPolicy{
+				MaxAssertionAge:        "1h",
+				SubjectBindings:        bindings,
+				AcceptedAssertionTypes: tt.types,
+				TenantClaim:            tt.tenant,
+				SingleTenantIssuer:     tt.single,
+			}}, testIssuer, nil)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestCloneJWTBearerGrantPolicy_DeepCopiesTenantClaim(t *testing.T) {
+	t.Parallel()
+
+	policy := &JWTBearerGrantPolicy{MaxAssertionAge: "1h", TenantClaim: &JWTBearerClaimMatch{Name: "tenant", Value: "acme"}}
+	clone := cloneJWTBearerGrantPolicy(policy)
+
+	clone.TenantClaim.Value = "changed"
+
+	assert.Equal(t, "acme", policy.TenantClaim.Value)
+	assert.Nil(t, cloneJWTBearerGrantPolicy(&JWTBearerGrantPolicy{MaxAssertionAge: "1h"}).TenantClaim)
+}
+
 func TestValidateJWTBearerSubjectBindings_Claims(t *testing.T) {
 	t.Parallel()
 
@@ -2009,9 +2138,11 @@ func TestValidateJWTBearerSubjectBindings_Claims(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: &JWTBearerGrantPolicy{
+			policy := &JWTBearerGrantPolicy{
 				MaxAssertionAge: "1h", SubjectBindings: tt.bindings, AcceptedAssertionTypes: tt.types,
-			}}, testIssuer, nil)
+			}
+			withTestWAGTenancy(policy)
+			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: policy}, testIssuer, nil)
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -2071,12 +2202,14 @@ func TestValidateJWTBearerGrantPolicy_WAGRequirements(t *testing.T) {
 			if types == nil {
 				types = wagOnly
 			}
-			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: &JWTBearerGrantPolicy{
+			policy := &JWTBearerGrantPolicy{
 				MaxAssertionAge:        "1h",
 				SubjectBindings:        subjectBindings,
 				AcceptedAssertionTypes: types,
 				AcceptedAudiences:      tt.audiences,
-			}}, testIssuer, tt.allowed)
+			}
+			withTestWAGTenancy(policy)
+			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: policy}, testIssuer, tt.allowed)
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 				return
@@ -3499,6 +3632,63 @@ func TestBridgeJWKSet_DropsUnsupportedKeys(t *testing.T) {
 				gotKids = append(gotKids, k.KeyID)
 			}
 			assert.Equal(t, tt.wantKids, gotKids)
+		})
+	}
+}
+
+// TestWarnSingleTenantClaimBindings pins the startup warning for the one
+// combination that turns the tenant check off while a claim binding such as a
+// role name can still admit a WAG.
+//
+//nolint:paralleltest // slog.SetDefault is process-wide, so this test cannot run in parallel.
+func TestWarnSingleTenantClaimBindings(t *testing.T) {
+	const resource = "https://api.example.com/resource"
+	claimBinding := JWTBearerSubjectBinding{
+		Claim: &JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{resource},
+	}
+	subjectBinding := JWTBearerSubjectBinding{Subject: "agent", AllowedResources: []string{resource}}
+	tests := []struct {
+		name     string
+		policy   *JWTBearerGrantPolicy
+		wantWarn bool
+	}{
+		{
+			name: "single-tenant issuer with a claim binding",
+			policy: &JWTBearerGrantPolicy{
+				SingleTenantIssuer: true, SubjectBindings: []JWTBearerSubjectBinding{claimBinding},
+			},
+			wantWarn: true,
+		},
+		{
+			name: "single-tenant issuer with subject bindings only",
+			policy: &JWTBearerGrantPolicy{
+				SingleTenantIssuer: true, SubjectBindings: []JWTBearerSubjectBinding{subjectBinding},
+			},
+		},
+		{
+			name: "tenant claim with a claim binding",
+			policy: &JWTBearerGrantPolicy{
+				TenantClaim:     &JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
+				SubjectBindings: []JWTBearerSubjectBinding{claimBinding},
+			},
+		},
+		{name: "no JWT-bearer policy"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf syncBuffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			warnSingleTenantClaimBindings(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: tt.policy})
+
+			if !tt.wantWarn {
+				assert.Empty(t, buf.String())
+				return
+			}
+			assert.Contains(t, buf.String(), "single_tenant_issuer with claim bindings")
+			assert.Contains(t, buf.String(), testExternalIssuer)
 		})
 	}
 }

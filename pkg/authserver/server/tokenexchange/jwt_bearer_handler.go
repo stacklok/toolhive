@@ -713,14 +713,25 @@ var _ fosite.TokenEndpointHandler = (*JWTBearerHandler)(nil)
 // enabledPolicy returns the issuer's policy from policies, the map of the
 // assertion's form; noun names that form in the refusal. It refuses an issuer
 // that is not enabled for the form first, so an issuer the validator trusts
-// for another grant or form gets that refusal, and only then an assertion that
-// carries authorization_details: the details refusal and its log line name only
-// issuers this form accepts. It runs before the assertion is consumed.
+// for another grant or form gets that refusal. The tenant check is part of "is
+// this issuer enabled for this form": a WAG for a foreign tenant gets the same
+// refusal as an issuer that is not enabled for the form (WAG draft -02
+// section 6.1, "matches no registration") and learns nothing about which
+// tenants are trusted. Only then
+// is an assertion that carries authorization_details refused: the details
+// refusal and its log line name only issuers this form accepts. It runs before
+// the assertion is consumed.
 func (h *JWTBearerHandler) enabledPolicy(
 	ctx context.Context, policies map[string]*JWTBearerGrantPolicy, noun string, claims *ValidatedClaims,
 ) (*JWTBearerGrantPolicy, error) {
 	policy, ok := policies[claims.Issuer]
 	if !ok {
+		return nil, invalidAssertion("The " + noun + " issuer is not enabled for this grant.")
+	}
+	if claim := policy.TenantClaim; claim != nil && !claim.matchesString(claims) {
+		level := h.redeemer.firstRefusalLevel(claims.Issuer, reasonTenantMismatch)
+		slog.Log(ctx, level, "Assertion refused", "reason", reasonTenantMismatch,
+			"issuer", claims.Issuer, "tenant_claim", claim.Name)
 		return nil, invalidAssertion("The " + noun + " issuer is not enabled for this grant.")
 	}
 	if err := h.redeemer.refuseSignedDetails(ctx, claims); err != nil {

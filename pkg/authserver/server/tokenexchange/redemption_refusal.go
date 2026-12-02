@@ -42,6 +42,11 @@ const (
 // to the client, which sees invalid_assertion.
 const reasonAuthorizationDetailsAssertion = "authorization_details_assertion"
 
+// reasonTenantMismatch is the logged reason where a WAG from an enabled issuer
+// does not carry the policy's tenant claim. It is not sent to the client, which
+// sees the refusal for an issuer that is not enabled.
+const reasonTenantMismatch = "tenant_mismatch"
+
 const hintAssertionValidationFailed = "The assertion could not be validated."
 
 // redemptionRefusal builds a JWT-bearer or ID-JAG redemption refusal whose

@@ -119,14 +119,21 @@ var _ SubjectTokenValidator = (*MultiIssuerTokenValidator)(nil)
 // Compile-time check that MultiIssuerTokenValidator implements JWTBearerAssertionValidator.
 var _ JWTBearerAssertionValidator = (*MultiIssuerTokenValidator)(nil)
 
-// JWTBearerClaimMatch selects assertions by one verified top-level claim: the
-// claim is a string equal to Value, or an array of strings containing Value.
-// Names and values compare exactly (case-sensitive). Any other claim type,
-// including numbers, booleans, objects and arrays with a non-string element,
-// never matches; values are never converted to strings.
+// JWTBearerClaimMatch names one verified top-level claim and a value. Names
+// and values compare exactly (case-sensitive), and values are never converted
+// to strings. A binding's claim matches a string equal to Value, or an array of
+// strings containing Value; numbers, booleans, objects and arrays with a
+// non-string element never match. A tenant claim matches only a string equal
+// to Value.
 type JWTBearerClaimMatch struct {
 	Name  string `json:"name" yaml:"name"`
 	Value string `json:"value" yaml:"value"`
+}
+
+// matchesString reports whether the claim is a string equal to Value.
+func (m JWTBearerClaimMatch) matchesString(claims *ValidatedClaims) bool {
+	s, ok := claims.Claims[m.Name].(string)
+	return ok && s == m.Value
 }
 
 // JWTBearerSubjectBinding restricts which assertions may obtain an access
@@ -184,6 +191,9 @@ func (b JWTBearerSubjectBinding) matches(claims *ValidatedClaims, allowClaim boo
 
 // JWTBearerGrantPolicy enables RFC 7523 JWT-bearer assertions for an issuer.
 // MaxAssertionAge uses Go's duration syntax in serialized RunConfig.
+//
+// A new reference-typed field (slice, map, pointer) must be deep-copied in
+// cloneJWTBearerGrantPolicy and in authserver.cloneTrustedIssuers.
 type JWTBearerGrantPolicy struct {
 	MaxAssertionAge string                    `json:"max_assertion_age" yaml:"max_assertion_age"`
 	SubjectBindings []JWTBearerSubjectBinding `json:"subject_bindings" yaml:"subject_bindings"`
@@ -216,9 +226,21 @@ type JWTBearerGrantPolicy struct {
 	// never part of the default; listing it triggers the same issuer-audience
 	// rule, and listing it together with jwt_bearer requires an empty
 	// AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
-	// accepted_assertion_types of exactly [wag]. See
+	// accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+	// exactly one of TenantClaim and SingleTenantIssuer. See
 	// docs/arch/17-token-exchange-delegation.md.
 	AcceptedAssertionTypes []JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty" enums:"jwt_bearer,id_jag,wag"` //nolint:lll // struct tag cannot be wrapped
+
+	// TenantClaim names this server's tenant at a shared agent platform. A WAG
+	// must carry it as a JSON string exactly equal to Value (case-sensitive, no
+	// trimming; arrays and non-strings never match) before any binding is
+	// evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+	// that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+	TenantClaim *JWTBearerClaimMatch `json:"tenant_claim,omitempty" yaml:"tenant_claim,omitempty"`
+
+	// SingleTenantIssuer states that the issuer signs WAGs for this server's
+	// tenant only, so no claim is required. It changes no redemption behaviour.
+	SingleTenantIssuer bool `json:"single_tenant_issuer,omitempty" yaml:"single_tenant_issuer,omitempty"`
 
 	// SubjectMode selects how an ID-JAG's subject becomes the issued token's
 	// sub. Empty or "namespaced" issues <iss>#<sub>. "resolve" maps the subject
@@ -567,6 +589,7 @@ func NewMultiIssuerTokenValidator(
 			}()
 			slog.Warn(message, "issuer", ti.IssuerURL)
 		}
+		warnSingleTenantClaimBindings(ti)
 		if !looksLikeResourceIdentifier(ti.ExpectedAudience) {
 			slog.Warn("Trusted issuer's expected_audience does not look like a resource identifier "+
 				"(no URI scheme, e.g. \"https://\" or \"api://\"); it may actually be a client ID. "+
@@ -635,6 +658,10 @@ func cloneJWTBearerGrantPolicy(policy *JWTBearerGrantPolicy) *JWTBearerGrantPoli
 	clone.AcceptedAudiences = slices.Clone(policy.AcceptedAudiences)
 	clone.AcceptedAssertionTypes = slices.Clone(policy.AcceptedAssertionTypes)
 	clone.ActorIssuers = slices.Clone(policy.ActorIssuers)
+	if policy.TenantClaim != nil {
+		tenant := *policy.TenantClaim
+		clone.TenantClaim = &tenant
+	}
 	clone.SubjectBindings = make([]JWTBearerSubjectBinding, len(policy.SubjectBindings))
 	for i, binding := range policy.SubjectBindings {
 		clone.SubjectBindings[i] = binding.Clone()
@@ -1549,7 +1576,80 @@ func validateJWTBearerGrantPolicy(ti TrustedIssuer, selfIssuer string, allowedAu
 	if err := validateJWTBearerAssertionTypes(ti, selfIssuer, allowedAudiences); err != nil {
 		return err
 	}
+	if err := validateJWTBearerTenancy(ti); err != nil {
+		return err
+	}
 	return validateJWTBearerAcceptedAudiences(ti, policy.AcceptedAudiences, allowedAudiences)
+}
+
+// warnSingleTenantClaimBindings warns when single_tenant_issuer is set on a
+// policy with claim bindings. That setting turns off the tenant check, so a
+// claim binding such as a role name then admits any assertion the issuer
+// signs, whichever customer it was signed for. The flag is only correct when
+// the issuer signs for this server's tenant alone.
+func warnSingleTenantClaimBindings(ti TrustedIssuer) {
+	policy := ti.JWTBearerGrant
+	if policy == nil || !policy.SingleTenantIssuer {
+		return
+	}
+	for _, binding := range policy.SubjectBindings {
+		if binding.Claim != nil {
+			slog.Warn("Trusted issuer sets single_tenant_issuer with claim bindings; every WAG the issuer "+
+				"signs is matched against them, so the issuer must sign for this server's tenant only",
+				"issuer", ti.IssuerURL)
+			return
+		}
+	}
+}
+
+// validateJWTBearerTenancy requires a policy that accepts WAGs to say how the
+// issuer's tenants are told apart: tenant_claim for a shared platform issuer,
+// or single_tenant_issuer for an issuer that signs for this tenant only.
+func validateJWTBearerTenancy(ti TrustedIssuer) error {
+	policy := ti.JWTBearerGrant
+	acceptsWAG := slices.Contains(policy.AcceptedAssertionTypes, JWTBearerAssertionTypeWAG)
+	wagOnly := slices.Equal(policy.AcceptedAssertionTypes, []JWTBearerAssertionType{JWTBearerAssertionTypeWAG})
+	switch {
+	case policy.TenantClaim != nil && policy.SingleTenantIssuer:
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant must not set both tenant_claim and single_tenant_issuer",
+			ti.IssuerURL)
+	case policy.TenantClaim != nil && !wagOnly:
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.tenant_claim requires accepted_assertion_types [wag]",
+			ti.IssuerURL)
+	case policy.SingleTenantIssuer && !acceptsWAG:
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.single_tenant_issuer requires wag in accepted_assertion_types",
+			ti.IssuerURL)
+	case acceptsWAG && policy.TenantClaim == nil && !policy.SingleTenantIssuer:
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant accepts wag, so it must set tenant_claim "+
+			"(the claim that names this server's tenant at a shared agent platform) or single_tenant_issuer: true "+
+			"(the issuer signs for this server's tenant only)", ti.IssuerURL)
+	}
+	return validateJWTBearerTenantClaim(ti, policy.TenantClaim)
+}
+
+func validateJWTBearerTenantClaim(ti TrustedIssuer, claim *JWTBearerClaimMatch) error {
+	if claim == nil {
+		return nil
+	}
+	switch {
+	case strings.TrimSpace(claim.Name) == "":
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.tenant_claim.name is required", ti.IssuerURL)
+	case claim.Name != strings.TrimSpace(claim.Name):
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.tenant_claim.name must not have leading or trailing whitespace",
+			ti.IssuerURL)
+	case slices.Contains(reservedBindingClaimNames, claim.Name):
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.tenant_claim name %q is reserved", ti.IssuerURL, claim.Name)
+	case claim.Value == "":
+		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.tenant_claim.value is required", ti.IssuerURL)
+	}
+	for i, binding := range ti.JWTBearerGrant.SubjectBindings {
+		if binding.Claim != nil && binding.Claim.Name == claim.Name {
+			return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_bindings[%d] selects on the tenant claim %q; "+
+				"the tenant claim is checked for every WAG before any binding, so remove this binding",
+				ti.IssuerURL, i, claim.Name)
+		}
+	}
+	return nil
 }
 
 // validateJWTBearerAssertionTypes checks accepted_assertion_types and the rules

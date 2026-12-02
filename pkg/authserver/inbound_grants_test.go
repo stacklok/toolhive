@@ -330,6 +330,25 @@ func TestNormalizeInboundGrantsDeepCopiesCallerInput(t *testing.T) {
 	assert.Equal(t, "changed", got.TrustedIssuers[0].JWTBearerGrant.SubjectBindings[1].Claim.Value)
 }
 
+func TestNormalizeInboundGrantsDeepCopiesTenantClaim(t *testing.T) {
+	t.Parallel()
+
+	cfg := &RunConfig{
+		TrustedIssuers: []tokenexchange.TrustedIssuer{{
+			IssuerURL: "https://platform.example.com",
+			JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+				TenantClaim: &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
+			},
+		}},
+	}
+
+	got, err := NormalizeInboundGrants(cfg)
+	require.NoError(t, err)
+	got.TrustedIssuers[0].JWTBearerGrant.TenantClaim.Value = "changed"
+
+	assert.Equal(t, "acme", cfg.TrustedIssuers[0].JWTBearerGrant.TenantClaim.Value)
+}
+
 func TestInboundGrantsRunConfigSerializationLayouts(t *testing.T) {
 	t.Parallel()
 
@@ -377,20 +396,38 @@ func TestInboundGrantsRunConfigSerializationLayouts(t *testing.T) {
 		},
 		{
 			name:             "canonical YAML claim binding",
-			input:            "trusted_issuers:\n  - name: platform\n    issuer_url: https://platform.example.com\n    expected_audience: \"\"\ninbound_grants:\n  jwt_bearer:\n    issuer_policies:\n      - issuer_ref: platform\n        max_assertion_age: 5m\n        accepted_assertion_types: [wag]\n        subject_bindings:\n          - claim: {name: roles, value: db}\n            allowed_resources: [resource]\n",
+			input:            "trusted_issuers:\n  - name: platform\n    issuer_url: https://platform.example.com\n    expected_audience: \"\"\ninbound_grants:\n  jwt_bearer:\n    issuer_policies:\n      - issuer_ref: platform\n        max_assertion_age: 5m\n        accepted_assertion_types: [wag]\n        tenant_claim: {name: tenant, value: acme}\n        subject_bindings:\n          - claim: {name: roles, value: db}\n            allowed_resources: [resource]\n",
 			unmarshal:        func(data []byte, cfg *RunConfig) error { return yaml.Unmarshal(data, cfg) },
 			marshal:          func(cfg *RunConfig) ([]byte, error) { return yaml.Marshal(cfg) },
-			serializedFields: []string{"claim:", "name: roles", "value: db"},
+			serializedFields: []string{"claim:", "name: roles", "value: db", "tenant_claim:", "name: tenant", "value: acme"},
 			absentFields:     []string{" subject:"},
 			wantCapabilities: InboundGrantCapabilities{JWTBearer: true},
 		},
 		{
 			name:             "legacy JSON claim binding",
-			input:            `{"trusted_issuers":[{"issuer_url":"https://platform.example.com","expected_audience":"","jwt_bearer_grant":{"max_assertion_age":"5m","accepted_assertion_types":["wag"],"subject_bindings":[{"claim":{"name":"roles","value":"db"},"allowed_resources":["resource"]}]}}]}`,
+			input:            `{"trusted_issuers":[{"issuer_url":"https://platform.example.com","expected_audience":"","jwt_bearer_grant":{"max_assertion_age":"5m","accepted_assertion_types":["wag"],"tenant_claim":{"name":"tenant","value":"acme"},"subject_bindings":[{"claim":{"name":"roles","value":"db"},"allowed_resources":["resource"]}]}}]}`,
 			unmarshal:        func(data []byte, cfg *RunConfig) error { return json.Unmarshal(data, cfg) },
 			marshal:          func(cfg *RunConfig) ([]byte, error) { return json.Marshal(cfg) },
-			serializedFields: []string{`"jwt_bearer_grant"`, `"claim":{"name":"roles","value":"db"}`},
+			serializedFields: []string{`"jwt_bearer_grant"`, `"claim":{"name":"roles","value":"db"}`, `"tenant_claim":{"name":"tenant","value":"acme"}`},
 			absentFields:     []string{`"subject":`},
+			wantCapabilities: InboundGrantCapabilities{TokenExchange: true, JWTBearer: true},
+		},
+		{
+			name:             "canonical JSON single-tenant issuer",
+			input:            `{"trusted_issuers":[{"name":"platform","issuer_url":"https://platform.example.com","expected_audience":""}],"inbound_grants":{"jwt_bearer":{"issuer_policies":[{"issuer_ref":"platform","max_assertion_age":"5m","accepted_assertion_types":["wag"],"single_tenant_issuer":true,"subject_bindings":[{"subject":"workload","allowed_resources":["resource"]}]}]}}}`,
+			unmarshal:        func(data []byte, cfg *RunConfig) error { return json.Unmarshal(data, cfg) },
+			marshal:          func(cfg *RunConfig) ([]byte, error) { return json.Marshal(cfg) },
+			serializedFields: []string{`"single_tenant_issuer":true`},
+			absentFields:     []string{`"tenant_claim"`},
+			wantCapabilities: InboundGrantCapabilities{JWTBearer: true},
+		},
+		{
+			name:             "legacy YAML single-tenant issuer",
+			input:            "trusted_issuers:\n  - issuer_url: https://platform.example.com\n    expected_audience: \"\"\n    jwt_bearer_grant:\n      max_assertion_age: 5m\n      accepted_assertion_types: [wag]\n      single_tenant_issuer: true\n      subject_bindings:\n        - subject: workload\n          allowed_resources: [resource]\n",
+			unmarshal:        func(data []byte, cfg *RunConfig) error { return yaml.Unmarshal(data, cfg) },
+			marshal:          func(cfg *RunConfig) ([]byte, error) { return yaml.Marshal(cfg) },
+			serializedFields: []string{"single_tenant_issuer: true"},
+			absentFields:     []string{"tenant_claim:"},
 			wantCapabilities: InboundGrantCapabilities{TokenExchange: true, JWTBearer: true},
 		},
 	}

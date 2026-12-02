@@ -41,6 +41,11 @@ func TestJWTBearerGrantFactory_RequiresPolicyMatchingSharedValidator(t *testing.
 
 	otherAudiences := guardTestClaimIssuer(JWTBearerAssertionTypeWAG)
 	otherAudiences.JWTBearerGrant.AcceptedAudiences = []string{"https://auth.example.com", "https://auth.example.com/token"}
+	otherTenant := guardTestClaimIssuer(JWTBearerAssertionTypeWAG)
+	otherTenant.JWTBearerGrant.TenantClaim.Value = "evil"
+	singleTenant := guardTestClaimIssuer(JWTBearerAssertionTypeWAG)
+	singleTenant.JWTBearerGrant.TenantClaim = nil
+	singleTenant.JWTBearerGrant.SingleTenantIssuer = true
 	absent := guardTestClaimIssuer(JWTBearerAssertionTypeWAG)
 	absent.IssuerURL = "https://absent-issuer.example.com"
 
@@ -57,6 +62,16 @@ func TestJWTBearerGrantFactory_RequiresPolicyMatchingSharedValidator(t *testing.
 		{
 			name:       "different accepted_audiences",
 			factory:    []TrustedIssuer{otherAudiences},
+			wantIssuer: guardTestIssuer,
+		},
+		{
+			name:       "different tenant_claim",
+			factory:    []TrustedIssuer{otherTenant},
+			wantIssuer: guardTestIssuer,
+		},
+		{
+			name:       "single_tenant_issuer instead of tenant_claim",
+			factory:    []TrustedIssuer{singleTenant},
 			wantIssuer: guardTestIssuer,
 		},
 		{

@@ -2362,6 +2362,12 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) encodeFields(e *jx.Encode
 		}
 	}
 	{
+		if s.SingleTenantIssuer.Set {
+			e.FieldStart("single_tenant_issuer")
+			s.SingleTenantIssuer.Encode(e)
+		}
+	}
+	{
 		if s.SubjectBindings != nil {
 			e.FieldStart("subject_bindings")
 			e.ArrStart()
@@ -2371,14 +2377,22 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) encodeFields(e *jx.Encode
 			e.ArrEnd()
 		}
 	}
+	{
+		if s.TenantClaim.Set {
+			e.FieldStart("tenant_claim")
+			s.TenantClaim.Encode(e)
+		}
+	}
 }
 
-var jsonFieldsNameOfAuthenticationJWTBearerIssuerPolicyRunConfig = [5]string{
+var jsonFieldsNameOfAuthenticationJWTBearerIssuerPolicyRunConfig = [7]string{
 	0: "accepted_assertion_types",
 	1: "accepted_audiences",
 	2: "issuer_ref",
 	3: "max_assertion_age",
-	4: "subject_bindings",
+	4: "single_tenant_issuer",
+	5: "subject_bindings",
+	6: "tenant_claim",
 }
 
 // Decode decodes AuthenticationJWTBearerIssuerPolicyRunConfig from json.
@@ -2445,6 +2459,16 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) Decode(d *jx.Decoder) err
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"max_assertion_age\"")
 			}
+		case "single_tenant_issuer":
+			if err := func() error {
+				s.SingleTenantIssuer.Reset()
+				if err := s.SingleTenantIssuer.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"single_tenant_issuer\"")
+			}
 		case "subject_bindings":
 			if err := func() error {
 				s.SubjectBindings = make([]AuthenticationServerTokenExchangeJWTBearerSubjectBinding, 0)
@@ -2461,6 +2485,16 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) Decode(d *jx.Decoder) err
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"subject_bindings\"")
+			}
+		case "tenant_claim":
+			if err := func() error {
+				s.TenantClaim.Reset()
+				if err := s.TenantClaim.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"tenant_claim\"")
 			}
 		default:
 			return d.Skip()
@@ -4780,6 +4814,8 @@ func (s *AuthenticationServerTokenExchangeJWTBearerAssertionType) Decode(d *jx.D
 		*s = AuthenticationServerTokenExchangeJWTBearerAssertionTypeJwtBearer
 	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag:
 		*s = AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag
+	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag:
+		*s = AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag
 	default:
 		*s = AuthenticationServerTokenExchangeJWTBearerAssertionType(v)
 	}
@@ -4796,6 +4832,86 @@ func (s AuthenticationServerTokenExchangeJWTBearerAssertionType) MarshalJSON() (
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *AuthenticationServerTokenExchangeJWTBearerAssertionType) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode implements json.Marshaler.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) Encode(e *jx.Encoder) {
+	e.ObjStart()
+	s.encodeFields(e)
+	e.ObjEnd()
+}
+
+// encodeFields encodes fields.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) encodeFields(e *jx.Encoder) {
+	{
+		if s.Name.Set {
+			e.FieldStart("name")
+			s.Name.Encode(e)
+		}
+	}
+	{
+		if s.Value.Set {
+			e.FieldStart("value")
+			s.Value.Encode(e)
+		}
+	}
+}
+
+var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerClaimMatch = [2]string{
+	0: "name",
+	1: "value",
+}
+
+// Decode decodes AuthenticationServerTokenExchangeJWTBearerClaimMatch from json.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode AuthenticationServerTokenExchangeJWTBearerClaimMatch to nil")
+	}
+
+	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
+		switch string(k) {
+		case "name":
+			if err := func() error {
+				s.Name.Reset()
+				if err := s.Name.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"name\"")
+			}
+		case "value":
+			if err := func() error {
+				s.Value.Reset()
+				if err := s.Value.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"value\"")
+			}
+		default:
+			return d.Skip()
+		}
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "decode AuthenticationServerTokenExchangeJWTBearerClaimMatch")
+	}
+
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -4820,6 +4936,12 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 		}
 	}
 	{
+		if s.Claim.Set {
+			e.FieldStart("claim")
+			s.Claim.Encode(e)
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -4827,9 +4949,10 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 	}
 }
 
-var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [2]string{
+var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [3]string{
 	0: "allowed_resources",
-	1: "subject",
+	1: "claim",
+	2: "subject",
 }
 
 // Decode decodes AuthenticationServerTokenExchangeJWTBearerSubjectBinding from json.
@@ -4858,6 +4981,16 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) Decode(d *jx.
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"allowed_resources\"")
+			}
+		case "claim":
+			if err := func() error {
+				s.Claim.Reset()
+				if err := s.Claim.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"claim\"")
 			}
 		case "subject":
 			if err := func() error {
@@ -18551,6 +18684,39 @@ func (s *OptAuthenticationSPIFFEFileBundleSourceRunConfig) UnmarshalJSON(data []
 	return s.Decode(d)
 }
 
+// Encode encodes AuthenticationServerTokenExchangeJWTBearerClaimMatch as json.
+func (o OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) Encode(e *jx.Encoder) {
+	if !o.Set {
+		return
+	}
+	o.Value.Encode(e)
+}
+
+// Decode decodes AuthenticationServerTokenExchangeJWTBearerClaimMatch from json.
+func (o *OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) Decode(d *jx.Decoder) error {
+	if o == nil {
+		return errors.New("invalid: unable to decode OptAuthenticationServerTokenExchangeJWTBearerClaimMatch to nil")
+	}
+	o.Set = true
+	if err := o.Value.Decode(d); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
 // Encode encodes AuthenticationSigningKeyRunConfig as json.
 func (o OptAuthenticationSigningKeyRunConfig) Encode(e *jx.Encoder) {
 	if !o.Set {
@@ -22020,6 +22186,39 @@ func (s OptTokenExchangeConfig) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptTokenExchangeConfig) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes TokenExchangeJWTBearerClaimMatch as json.
+func (o OptTokenExchangeJWTBearerClaimMatch) Encode(e *jx.Encoder) {
+	if !o.Set {
+		return
+	}
+	o.Value.Encode(e)
+}
+
+// Decode decodes TokenExchangeJWTBearerClaimMatch from json.
+func (o *OptTokenExchangeJWTBearerClaimMatch) Decode(d *jx.Decoder) error {
+	if o == nil {
+		return errors.New("invalid: unable to decode OptTokenExchangeJWTBearerClaimMatch to nil")
+	}
+	o.Set = true
+	if err := o.Value.Decode(d); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s OptTokenExchangeJWTBearerClaimMatch) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *OptTokenExchangeJWTBearerClaimMatch) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -39510,6 +39709,86 @@ func (s *TokenExchangeConfig) UnmarshalJSON(data []byte) error {
 }
 
 // Encode implements json.Marshaler.
+func (s *TokenExchangeJWTBearerClaimMatch) Encode(e *jx.Encoder) {
+	e.ObjStart()
+	s.encodeFields(e)
+	e.ObjEnd()
+}
+
+// encodeFields encodes fields.
+func (s *TokenExchangeJWTBearerClaimMatch) encodeFields(e *jx.Encoder) {
+	{
+		if s.Name.Set {
+			e.FieldStart("name")
+			s.Name.Encode(e)
+		}
+	}
+	{
+		if s.Value.Set {
+			e.FieldStart("value")
+			s.Value.Encode(e)
+		}
+	}
+}
+
+var jsonFieldsNameOfTokenExchangeJWTBearerClaimMatch = [2]string{
+	0: "name",
+	1: "value",
+}
+
+// Decode decodes TokenExchangeJWTBearerClaimMatch from json.
+func (s *TokenExchangeJWTBearerClaimMatch) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode TokenExchangeJWTBearerClaimMatch to nil")
+	}
+
+	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
+		switch string(k) {
+		case "name":
+			if err := func() error {
+				s.Name.Reset()
+				if err := s.Name.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"name\"")
+			}
+		case "value":
+			if err := func() error {
+				s.Value.Reset()
+				if err := s.Value.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"value\"")
+			}
+		default:
+			return d.Skip()
+		}
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "decode TokenExchangeJWTBearerClaimMatch")
+	}
+
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s *TokenExchangeJWTBearerClaimMatch) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *TokenExchangeJWTBearerClaimMatch) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode implements json.Marshaler.
 func (s *TokenExchangeJWTBearerGrantPolicy) Encode(e *jx.Encoder) {
 	e.ObjStart()
 	s.encodeFields(e)
@@ -39545,6 +39824,12 @@ func (s *TokenExchangeJWTBearerGrantPolicy) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.SingleTenantIssuer.Set {
+			e.FieldStart("single_tenant_issuer")
+			s.SingleTenantIssuer.Encode(e)
+		}
+	}
+	{
 		if s.SubjectBindings != nil {
 			e.FieldStart("subject_bindings")
 			e.ArrStart()
@@ -39554,13 +39839,21 @@ func (s *TokenExchangeJWTBearerGrantPolicy) encodeFields(e *jx.Encoder) {
 			e.ArrEnd()
 		}
 	}
+	{
+		if s.TenantClaim.Set {
+			e.FieldStart("tenant_claim")
+			s.TenantClaim.Encode(e)
+		}
+	}
 }
 
-var jsonFieldsNameOfTokenExchangeJWTBearerGrantPolicy = [4]string{
+var jsonFieldsNameOfTokenExchangeJWTBearerGrantPolicy = [6]string{
 	0: "accepted_assertion_types",
 	1: "accepted_audiences",
 	2: "max_assertion_age",
-	3: "subject_bindings",
+	3: "single_tenant_issuer",
+	4: "subject_bindings",
+	5: "tenant_claim",
 }
 
 // Decode decodes TokenExchangeJWTBearerGrantPolicy from json.
@@ -39617,6 +39910,16 @@ func (s *TokenExchangeJWTBearerGrantPolicy) Decode(d *jx.Decoder) error {
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"max_assertion_age\"")
 			}
+		case "single_tenant_issuer":
+			if err := func() error {
+				s.SingleTenantIssuer.Reset()
+				if err := s.SingleTenantIssuer.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"single_tenant_issuer\"")
+			}
 		case "subject_bindings":
 			if err := func() error {
 				s.SubjectBindings = make([]TokenExchangeJWTBearerSubjectBinding, 0)
@@ -39633,6 +39936,16 @@ func (s *TokenExchangeJWTBearerGrantPolicy) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"subject_bindings\"")
+			}
+		case "tenant_claim":
+			if err := func() error {
+				s.TenantClaim.Reset()
+				if err := s.TenantClaim.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"tenant_claim\"")
 			}
 		default:
 			return d.Skip()
@@ -39678,6 +39991,8 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) Decode(d *
 		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemJwtBearer
 	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag:
 		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag
+	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag:
+		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag
 	default:
 		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem(v)
 	}
@@ -39718,6 +40033,12 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Claim.Set {
+			e.FieldStart("claim")
+			s.Claim.Encode(e)
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -39725,9 +40046,10 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [2]string{
+var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [3]string{
 	0: "allowed_resources",
-	1: "subject",
+	1: "claim",
+	2: "subject",
 }
 
 // Decode decodes TokenExchangeJWTBearerSubjectBinding from json.
@@ -39756,6 +40078,16 @@ func (s *TokenExchangeJWTBearerSubjectBinding) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"allowed_resources\"")
+			}
+		case "claim":
+			if err := func() error {
+				s.Claim.Reset()
+				if err := s.Claim.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"claim\"")
 			}
 		case "subject":
 			if err := func() error {

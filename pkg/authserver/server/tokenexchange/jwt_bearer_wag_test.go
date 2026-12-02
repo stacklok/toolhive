@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	wagTestSubject = "agent-7f3a"
-	wagTestJTI     = "wag-jti"
-	wagTestRole    = "databases-team"
+	wagTestTenantClaim = "tenant"
+	wagTestTenant      = "acme"
+	wagTestSubject     = "agent-7f3a"
+	wagTestJTI         = "wag-jti"
+	wagTestRole        = "databases-team"
 )
 
 // wagTestIssuers returns the resolved test issuer with the given assertion
@@ -59,9 +61,10 @@ func validWAGClaims(subject string) *ValidatedClaims {
 		IssuedAt: now,
 		Expiry:   now.Add(time.Minute),
 		Claims: map[string]any{
-			"iss":   idJAGTestIssuer,
-			"sub":   subject,
-			"roles": []any{"web-team", wagTestRole},
+			"iss":              idJAGTestIssuer,
+			"sub":              subject,
+			wagTestTenantClaim: wagTestTenant,
+			"roles":            []any{"web-team", wagTestRole},
 		},
 		Extra: map[string]any{},
 	}
@@ -418,4 +421,126 @@ func TestJWTBearerHandler_WAGLogsMatchedBindings(t *testing.T) {
 			assert.NotContains(t, buf.String(), "web-team", "claim values from the assertion are never logged")
 		})
 	}
+}
+
+func TestJWTBearerHandler_WAGTenantClaim(t *testing.T) {
+	t.Parallel()
+
+	const notEnabled = "invalid_assertion: The WAG assertion issuer is not enabled for this grant."
+	subjectOnly := func(t *testing.T) []TrustedIssuer {
+		t.Helper()
+		issuer := testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeWAG)
+		issuer.JWTBearerGrant.SubjectBindings = []JWTBearerSubjectBinding{
+			{Subject: wagTestSubject, AllowedResources: []string{idJAGTestResource}},
+		}
+		resolved, err := ResolveJWTBearerGrantPolicies([]TrustedIssuer{issuer})
+		require.NoError(t, err)
+		return resolved
+	}
+	singleTenant := func(t *testing.T) []TrustedIssuer {
+		t.Helper()
+		issuers := wagTestIssuers(t, JWTBearerAssertionTypeWAG)
+		issuers[0].JWTBearerGrant.TenantClaim = nil
+		issuers[0].JWTBearerGrant.SingleTenantIssuer = true
+		return issuers
+	}
+	setTenant := func(v any) func(*ValidatedClaims) {
+		return func(c *ValidatedClaims) { c.Claims[wagTestTenantClaim] = v }
+	}
+
+	tests := []struct {
+		name     string
+		issuers  func(*testing.T) []TrustedIssuer
+		mutate   func(*ValidatedClaims)
+		wantOK   bool
+		wantDesc string
+	}{
+		{name: "matching tenant redeems", wantOK: true},
+		{name: "other tenant", mutate: setTenant("evil")},
+		{name: "array containing the tenant", mutate: setTenant([]any{wagTestTenant})},
+		{name: "wrong case", mutate: setTenant("ACME")},
+		{name: "leading space", mutate: setTenant(" acme")},
+		{name: "tenant claim missing", mutate: func(c *ValidatedClaims) { delete(c.Claims, wagTestTenantClaim) }},
+		{name: "tenant claim is a number", mutate: setTenant(float64(7))},
+		{
+			name: "other tenant before the authorization_details claim",
+			mutate: func(c *ValidatedClaims) {
+				c.Claims[wagTestTenantClaim] = "evil"
+				c.Claims[authorizationDetailsParam] = []any{}
+			},
+		},
+		{
+			name:   "other tenant before the missing jti",
+			mutate: func(c *ValidatedClaims) { c.Claims[wagTestTenantClaim] = "evil"; c.JWTID = "" },
+		},
+		{name: "subject binding is gated", issuers: subjectOnly, mutate: setTenant("evil")},
+		{name: "subject binding with matching tenant", issuers: subjectOnly, wantOK: true},
+		{name: "single-tenant issuer needs no claim", issuers: singleTenant, mutate: func(c *ValidatedClaims) {
+			delete(c.Claims, wagTestTenantClaim)
+		}, wantOK: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			claims := validWAGClaims(wagTestSubject)
+			if tt.mutate != nil {
+				tt.mutate(claims)
+			}
+			build := tt.issuers
+			if build == nil {
+				build = func(t *testing.T) []TrustedIssuer {
+					t.Helper()
+					return wagTestIssuers(t, JWTBearerAssertionTypeWAG)
+				}
+			}
+			f := newWAGFixture(t, claims, build(t))
+
+			err := f.handler.HandleTokenEndpointRequest(context.Background(),
+				newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource))
+
+			if tt.wantOK {
+				require.NoError(t, err)
+				assert.Equal(t, wagTestJTI, f.consumer.key)
+				return
+			}
+			requireRefusal(t, err, "invalid_grant", notEnabled)
+			assert.Empty(t, f.consumer.key, "a refused assertion must not be consumed")
+		})
+	}
+}
+
+// TestJWTBearerHandler_WAGTenantRefusalLog pins that the tenant refusal names
+// the configured claim and never a value from the assertion.
+//
+//nolint:paralleltest // slog.SetDefault is process-wide, so this test cannot run in parallel.
+func TestJWTBearerHandler_WAGTenantRefusalLog(t *testing.T) {
+	var buf syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	claims := validWAGClaims(wagTestSubject)
+	claims.Claims[wagTestTenantClaim] = "evil-tenant"
+	f := newWAGFixture(t, claims, wagTestIssuers(t, JWTBearerAssertionTypeWAG))
+	// Two refusals from the same issuer: the first is logged at Warn, later
+	// ones at Debug, so a misbehaving platform cannot flood the log.
+	for range 2 {
+		_ = f.handler.HandleTokenEndpointRequest(context.Background(),
+			newWAGRequest(t, oauthproto.JWTTypeWAG, idJAGTestResource))
+	}
+
+	var levels []any
+	for _, raw := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var line map[string]any
+		if raw == "" || json.Unmarshal([]byte(raw), &line) != nil || line["reason"] != reasonTenantMismatch {
+			continue
+		}
+		levels = append(levels, line["level"])
+		assert.Equal(t, "Assertion refused", line["msg"])
+		assert.Equal(t, idJAGTestIssuer, line["issuer"])
+		assert.Equal(t, wagTestTenantClaim, line["tenant_claim"])
+	}
+	assert.Equal(t, []any{"WARN", "DEBUG"}, levels)
+	assert.NotContains(t, buf.String(), "evil-tenant", "claim values from the assertion are never logged")
+	assert.NotContains(t, buf.String(), wagTestSubject, "the assertion's sub is never logged")
 }

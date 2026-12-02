@@ -44,6 +44,11 @@ type JWTBearerIssuerPolicyRunConfig struct {
 	// and wag only when listed.
 	AcceptedAssertionTypes []tx.JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty"` //nolint:lll // struct tag cannot be wrapped
 
+	// TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+	// of the same names for the canonical config path.
+	TenantClaim        *tx.JWTBearerClaimMatch `json:"tenant_claim,omitempty" yaml:"tenant_claim,omitempty"`
+	SingleTenantIssuer bool                    `json:"single_tenant_issuer,omitempty" yaml:"single_tenant_issuer,omitempty"`
+
 	// SubjectMode and ActorIssuers mirror the JWTBearerGrantPolicy fields of the
 	// same names for the canonical config path. They are Go-only: set only from
 	// Go (embedders), so config files cannot set them.
@@ -216,9 +221,19 @@ func applyJWTBearerPolicies(
 			AcceptedAssertionTypes: slices.Clone(policy.AcceptedAssertionTypes),
 			SubjectMode:            policy.SubjectMode,
 			ActorIssuers:           slices.Clone(policy.ActorIssuers),
+			TenantClaim:            cloneTenantClaim(policy.TenantClaim),
+			SingleTenantIssuer:     policy.SingleTenantIssuer,
 		}
 	}
 	return nil
+}
+
+func cloneTenantClaim(claim *tx.JWTBearerClaimMatch) *tx.JWTBearerClaimMatch {
+	if claim == nil {
+		return nil
+	}
+	clone := *claim
+	return &clone
 }
 
 func resolveIssuerRef(byName map[string]int, seen map[string]int, ref, path string) (int, error) {
@@ -263,6 +278,7 @@ func cloneTrustedIssuers(issuers []tx.TrustedIssuer) []tx.TrustedIssuer {
 			policy.AcceptedAudiences = slices.Clone(policy.AcceptedAudiences)
 			policy.AcceptedAssertionTypes = slices.Clone(policy.AcceptedAssertionTypes)
 			policy.ActorIssuers = slices.Clone(policy.ActorIssuers)
+			policy.TenantClaim = cloneTenantClaim(policy.TenantClaim)
 			cloned[i].JWTBearerGrant = &policy
 		}
 	}

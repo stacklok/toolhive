@@ -586,11 +586,15 @@ components:
           type: string
         max_assertion_age:
           type: string
+        single_tenant_issuer:
+          type: boolean
         subject_bindings:
           items:
             $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding'
           type: array
           uniqueItems: false
+        tenant_claim:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch'
       type: object
     authserver.OAuth2UpstreamRunConfig:
       description: |-
@@ -1576,6 +1580,16 @@ components:
       - JWTBearerAssertionTypeJWTBearer
       - JWTBearerAssertionTypeIDJAG
       - JWTBearerAssertionTypeWAG
+    github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch:
+      description: |-
+        TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+        of the same names for the canonical config path.
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+      type: object
     github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding:
       properties:
         allowed_resources:
@@ -5777,6 +5791,12 @@ components:
           type: string
       type: object
     tokenexchange.JWTBearerClaimMatch:
+      description: |-
+        TenantClaim names this server's tenant at a shared agent platform. A WAG
+        must carry it as a JSON string exactly equal to Value (case-sensitive, no
+        trimming; arrays and non-strings never match) before any binding is
+        evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+        that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
       properties:
         name:
           type: string
@@ -5806,7 +5826,8 @@ components:
             never part of the default; listing it triggers the same issuer-audience
             rule, and listing it together with jwt_bearer requires an empty
             AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
-            accepted_assertion_types of exactly [wag]. See
+            accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+            exactly one of TenantClaim and SingleTenantIssuer. See
             docs/arch/17-token-exchange-delegation.md.
           items:
             enum:
@@ -5840,11 +5861,18 @@ components:
           uniqueItems: false
         max_assertion_age:
           type: string
+        single_tenant_issuer:
+          description: |-
+            SingleTenantIssuer states that the issuer signs WAGs for this server's
+            tenant only, so no claim is required. It changes no redemption behaviour.
+          type: boolean
         subject_bindings:
           items:
             $ref: '#/components/schemas/tokenexchange.JWTBearerSubjectBinding'
           type: array
           uniqueItems: false
+        tenant_claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
       type: object
     tokenexchange.JWTBearerSubjectBinding:
       properties:

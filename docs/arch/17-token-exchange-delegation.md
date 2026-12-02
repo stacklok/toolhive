@@ -1520,6 +1520,7 @@ inbound_grants:
       - issuer_ref: platform-a
         max_assertion_age: 5m
         accepted_assertion_types: [wag]
+        tenant_claim: {name: tenant, value: acme}
         subject_bindings:
           - claim: {name: roles, value: databases-team}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
@@ -1527,14 +1528,55 @@ inbound_grants:
             allowed_resources: [https://tickets.mcp.example.com/mcp]
 ```
 
-**One issuer URL per customer.** In this release, each customer of an agent
-platform needs its own issuer URL. If one platform signs WAGs for several
-customers under one issuer URL, a binding cannot be limited to one customer.
-Matching bindings combine, so a request is allowed when any matching binding
-lists the resource. A role binding therefore admits any customer's agent that
-carries that role, and adding a second binding for a tenant claim does not
-make the rule "tenant and role". This server keeps one policy per issuer URL
-and refuses a second entry for the same URL.
+**Tenancy.** An agent platform often signs WAGs for many customers under one
+issuer URL. The server keeps one policy per issuer URL, and matching bindings
+combine with OR. Without more, a binding on `roles: databases-team` admits the
+agent of any customer that carries that role, and a second binding on a
+tenant claim would not turn the rule into "tenant and role". So a policy that
+lists `wag` must say how this server's tenant is told apart. It sets exactly
+one of:
+
+- `tenant_claim: {name, value}`: for an issuer shared by several customers. The
+  claim names this server's tenant. Only for `accepted_assertion_types` of
+  exactly `[wag]`.
+- `single_tenant_issuer: true`: the issuer signs WAGs for this server's tenant
+  only, so no claim is needed. It changes nothing at redemption. It is the
+  only choice when the policy lists `wag` together with another form.
+
+Startup refuses a policy that lists `wag` and sets neither or both. It also
+refuses `tenant_claim` without exactly `[wag]`, `single_tenant_issuer` without
+`wag`, and a binding whose claim name is the tenant claim's name, because the
+tenant claim is checked first and that binding would repeat it or never match.
+The tenant claim name must not be empty, have leading or trailing white space,
+or be a reserved claim name (see claim bindings below), and its value must not
+be empty.
+
+`single_tenant_issuer: true` with a claim binding is allowed, but startup logs a
+warning naming the issuer. With no tenant check, a binding such as a role name
+admits every assertion the issuer signs, for any customer, so the setting is
+right only when the issuer signs for this server's tenant alone.
+
+A WAG matches the tenant claim only when the claim is a JSON string exactly
+equal to `value`. The comparison is case-sensitive, nothing is trimmed, and an
+array (even with one element), a number, a boolean, null, an object or a
+missing claim never matches. The check runs for every WAG from the issuer,
+before any binding, so subject bindings are limited to the tenant too. A WAG
+that fails it is refused as if the issuer were not enabled for `wag`:
+`400 invalid_grant`, `invalid_assertion: The WAG assertion issuer is not
+enabled for this grant.` The refusal does not say which tenants the server
+trusts, and the `jti` is not consumed. The server logs "Assertion refused"
+with reason `tenant_mismatch`, the issuer and the configured claim name,
+at warn level for the first refusal per issuer and at debug level after that.
+The log never contains a value from the assertion.
+
+Use the partition claim the platform defines for this (`tenant` in
+draft-carleton-workload-authz-grant -02, section 6.3) and a value that cannot
+be renamed, such as an ID, not a display name. Check who sets the claim:
+`aud_tenant` is often a value the customer can choose, and `personal` and
+`organization` are reserved `tenant` values that are not unique to one
+customer. The server does not enforce this. Several customers of one issuer on
+one server are not supported: the policy holds one tenant value, and a second
+policy for the same issuer URL is refused.
 
 **Claim bindings.** A binding selects assertions by one top-level claim
 instead of a subject: `claim: {name, value}`. A binding sets exactly one of
@@ -1601,7 +1643,7 @@ too:
 | Signature or claims fail, issuer not trusted, wrong `aud` | `invalid_assertion: The WAG assertion is invalid or could not be verified.` |
 | `aud` with more than one value | `invalid_assertion: The WAG assertion aud must name exactly one audience.` |
 | `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
-| Issuer does not list `wag` | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
+| Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
 | No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
 | `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
 | `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |

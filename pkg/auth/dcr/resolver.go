@@ -514,10 +514,10 @@ func revalidateCachedResolution(
 	}
 
 	status, reason := verifyCachedRegistration(ctx, req, cached)
-	if status == registrationUnverified {
+	if status == ClientProbeUnverified {
 		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, reason)
 	}
-	if status != registrationRejected {
+	if status != ClientProbeRejected {
 		return cached, nil
 	}
 

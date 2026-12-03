@@ -105,6 +105,39 @@ func TestClientBehavior(t *testing.T) {
 		require.Error(t, err)
 		require.Empty(t, health)
 	})
+
+	t.Run("DeleteSkillBuild encodes tags containing slashes and colons", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			tag             string
+			wantEscapedPath string
+		}{
+			{
+				tag:             "myorg/my-skill:v0.1.0",
+				wantEscapedPath: "/api/v1beta/skills/builds/myorg%2Fmy-skill:v0.1.0",
+			},
+			{
+				tag:             "ghcr.io/org/my-skill:v1.0.0",
+				wantEscapedPath: "/api/v1beta/skills/builds/ghcr.io%2Forg%2Fmy-skill:v1.0.0",
+			},
+		} {
+			t.Run(tc.tag, func(t *testing.T) {
+				t.Parallel()
+				httpClient := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					require.Equal(t, http.MethodDelete, r.Method)
+					require.Equal(t, tc.wantEscapedPath, r.URL.EscapedPath())
+					return response(http.StatusNotFound, "application/json", `"missing"`), nil
+				})}
+
+				api, err := NewClient("https://example.invalid", WithClient(httpClient))
+				require.NoError(t, err)
+				res, err := api.DeleteSkillBuild(context.Background(), DeleteSkillBuildParams{Tag: tc.tag})
+				require.NoError(t, err)
+				_, ok := res.(*DeleteSkillBuildNotFoundApplicationJSON)
+				require.True(t, ok)
+			})
+		}
+	})
 }
 
 func TestNewClientPolicy(t *testing.T) {

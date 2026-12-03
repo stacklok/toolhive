@@ -166,17 +166,24 @@ Skills are discovered through the registry system:
 Build a local skill directory into an OCI artifact:
 
 ```bash
-thv skill build ./my-skill/         # Build with auto-detected tag
-thv skill build ./my-skill/ --tag v1.0.0
+thv skill build ./my-skill/                                     # Stored as my-skill:latest
+thv skill build ./my-skill/ --tag v1.0.0                        # Bare tag scoped to my-skill:v1.0.0
+thv skill build ./my-skill/ --tag my-skill:v1.0.0               # Local name:tag reference
+thv skill build ./my-skill/ --tag org/my-skill:v1.0.0           # Local org/name:tag reference
+thv skill build ./my-skill/ --tag ghcr.io/org/my-skill:v1.0.0   # Registry-qualified reference
 ```
 
 **Build process:**
-1. Load and parse `SKILL.md` from the directory
-2. Validate the skill definition (name, frontmatter, filesystem safety)
+1. Validate the local path and `--tag` syntax fail-fast via `pkg/oci` (digest references are rejected on build)
+2. Load and parse `SKILL.md` from the directory and validate the skill definition (name, frontmatter, filesystem safety)
 3. Package all files into a tar.gz OCI layer
-4. Store in the local OCI store with the specified tag
+4. Resolve the target tag via `pkg/oci`: omitted `--tag` defaults to `<skill-name>:latest`, bare tags scope to `<skill-name>:<tag>`, and tag-less references with `/` default to `:latest`
+5. Guard against cross-skill collisions: retagging the same skill overwrites silently (including over an unmarked pull-cache entry at a registry-qualified reference), while overwriting a tag belonging to a different skill, an unknown/non-skill artifact, or an unmarked non-registry tag fails with HTTP `409 Conflict` unless `--force` is passed
+6. Store in the local OCI store stamped with `dev.stacklok.toolhive.local-build`
 
-**Implementation:** `pkg/skills/skillsvc/build.go` (Build), `toolhive-core/oci/skills` (SkillPackager)
+> **Legacy bare-tag migration note:** Previously, bare tags (such as `--tag v1.0.0` or an omitted `--tag`) were stored unscoped as `v1.0.0` or `my-skill` in the shared local store. Existing legacy bare-tagged builds remain listable in `thv skill builds`, removable via `thv skill builds remove`, and resolvable via fallback lookup during plain-name `thv skill install`; all new builds are written in the scoped `<name>:<tag>` format.
+
+**Implementation:** `pkg/oci` (`ref.go`, `local_build.go`), `pkg/skills/skillsvc/build.go` (Build), `toolhive-core/oci/skills` (SkillPackager)
 
 ### 3. Publishing
 
@@ -185,6 +192,8 @@ Push a locally-built artifact to a remote OCI registry:
 ```bash
 thv skill push ghcr.io/org/my-skill:v1.0.0
 ```
+
+`push` requires a registry-qualified reference (with an explicit registry host); bare tags and registry-less local references (`my-skill:v1.0.0`, `org/my-skill:v1.0.0`) are rejected with HTTP `400` rather than implicitly targeting Docker Hub.
 
 **Implementation:** `pkg/skills/skillsvc/build.go` (Push), `toolhive-core/oci/skills` (RegistryClient)
 
@@ -293,8 +302,10 @@ reach; to exercise it on a branch, dispatch the "Main build" workflow there.
 ### 4. Installation
 
 ```bash
-thv skill install code-review                          # By name (registry lookup)
-thv skill install ghcr.io/org/skill:v1.0.0             # By OCI reference
+thv skill install code-review                                   # By name (local store, then registry)
+thv skill install my-skill:v1.0.0                               # Local build by name:tag
+thv skill install org/my-skill:v1.0.0                           # Local build by org/name:tag
+thv skill install ghcr.io/org/skill:v1.0.0                      # By registry-qualified OCI reference
 thv skill install git://github.com/org/repo@v1#skills/my-skill  # From git
 ```
 
@@ -304,14 +315,15 @@ thv skill install git://github.com/org/repo@v1#skills/my-skill  # From git
 flowchart TD
     A[Install Request] --> B{Reference Type?}
     B -->|git://| C[Git Resolver]
-    B -->|OCI ref| D[OCI Pull]
-    B -->|Plain name| E[Registry Lookup]
+    B -->|Local ref| I[Use local artifact]
+    B -->|Registry OCI ref| D[OCI Pull]
+    B -->|Plain name| E[Local Store / Registry Lookup]
 
     C --> F[Clone repo with timeout]
     F --> G[Extract skill files]
 
     E --> H{Found in local store?}
-    H -->|Yes| I[Use local artifact]
+    H -->|Yes| I
     H -->|No| J[Query registry/index]
     J --> D
 
@@ -338,10 +350,13 @@ flowchart TD
 
 **Key details:**
 
-1. **Reference parsing**: The service determines the source type from the reference format:
+1. **Reference parsing (`pkg/oci`)**: The service classifies the source string into four forms:
    - Starts with `git://` -> git resolver
-   - Contains `/`, `:`, or `@` -> OCI reference
-   - Otherwise -> plain name (registry lookup)
+   - Registry-less OCI reference (`name:tag`, `org/name[:tag]`, first `/`-segment has no `.` or `:` and is not `localhost`) -> local OCI store only (returns `404` on miss; tag-less `org/name` falls back to the registry catalog when absent locally)
+   - Registry-qualified OCI reference (`ghcr.io/org/skill:v1`, `localhost:5000/skill:v1`, `@sha256:...`) -> remote OCI pull (never shadowed by local builds)
+   - Plain name -> local OCI store (`<name>:latest`, legacy bare `<name>`, or local-build scan), then registry catalog lookup
+
+   > **Explicit registry host requirement:** References without an explicit registry host (such as `org/skill:v1`) are no longer expanded implicitly to Docker Hub (`index.docker.io`). To pull from Docker Hub, specify the host explicitly (`docker.io/org/skill:v1` or `index.docker.io/org/skill:v1`). Registry catalog entries whose OCI package identifier omits a registry host are rejected with HTTP `422`. Pre-existing lockfile entries with an unqualified `resolvedReference` still restore via `sync`, while `upgrade` re-resolves unqualified `source` values locally instead of pulling from Docker Hub.
 
 2. **Mutation locking**: User-scoped operations use a per-skill mutex.
    Project-scoped `install`, `uninstall`, `sync`, and `upgrade` operations share

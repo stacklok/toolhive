@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -54,7 +55,7 @@ func SkillsRouter(skillService skills.SkillService, opts ...RouterOption) http.H
 	r.With(longTimeout).Post("/build", apierrors.ErrorHandler(routes.buildSkill))
 	r.With(longTimeout).Post("/push", apierrors.ErrorHandler(routes.pushSkill))
 	r.With(stdTimeout).Get("/builds", apierrors.ErrorHandler(routes.listBuilds))
-	r.With(stdTimeout).Delete("/builds/{tag}", apierrors.ErrorHandler(routes.deleteBuild))
+	r.With(stdTimeout).Delete("/builds/*", apierrors.ErrorHandler(routes.deleteBuild))
 	r.With(stdTimeout, rejectCrossSiteFetch).Get("/content", apierrors.ErrorHandler(routes.getSkillContent))
 	r.With(longTimeout).Post("/sync", apierrors.ErrorHandler(routes.syncSkills))
 	r.With(longTimeout).Post("/upgrade", apierrors.ErrorHandler(routes.upgradeSkills))
@@ -260,6 +261,7 @@ func (s *SkillsRoutes) validateSkill(w http.ResponseWriter, r *http.Request) err
 //	@Param			request	body		buildSkillRequest	true	"Build request"
 //	@Success		200		{object}	skills.BuildResult
 //	@Failure		400		{string}	string	"Bad Request"
+//	@Failure		409		{string}	string	"Conflict"
 //	@Failure		500		{string}	string	"Internal Server Error"
 //	@Router			/api/v1beta/skills/build [post]
 func (s *SkillsRoutes) buildSkill(w http.ResponseWriter, r *http.Request) error {
@@ -272,8 +274,9 @@ func (s *SkillsRoutes) buildSkill(w http.ResponseWriter, r *http.Request) error 
 	}
 
 	result, err := s.skillService.Build(r.Context(), skills.BuildOptions{
-		Path: req.Path,
-		Tag:  req.Tag,
+		Path:  req.Path,
+		Tag:   req.Tag,
+		Force: req.Force,
 	})
 	if err != nil {
 		return err
@@ -350,15 +353,24 @@ func (s *SkillsRoutes) listBuilds(w http.ResponseWriter, r *http.Request) error 
 // deleteBuild removes a locally-built OCI skill artifact from the local store.
 //
 //	@Summary		Delete a locally-built skill artifact
-//	@Description	Remove a locally-built OCI skill artifact and its blobs from the local store
+//	@Description	Remove a locally-built OCI skill artifact and its blobs from the local store.
+//	@Description	The path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.
 //	@Tags			skills
-//	@Param			tag	path		string	true	"Artifact tag"
+//	@Param			tag	path		string	true	"Artifact tag or reference (may contain '/')"
 //	@Success		204	{string}	string	"No Content"
+//	@Failure		400	{string}	string	"Bad Request"
 //	@Failure		404	{string}	string	"Not Found"
 //	@Failure		500	{string}	string	"Internal Server Error"
 //	@Router			/api/v1beta/skills/builds/{tag} [delete]
 func (s *SkillsRoutes) deleteBuild(w http.ResponseWriter, r *http.Request) error {
-	tag := chi.URLParam(r, "tag")
+	rawTag := chi.URLParam(r, "*")
+	tag, err := url.PathUnescape(rawTag)
+	if err != nil {
+		return httperr.WithCode(fmt.Errorf("invalid tag encoding: %w", err), http.StatusBadRequest)
+	}
+	if tag == "" {
+		return httperr.WithCode(errors.New("tag is required"), http.StatusBadRequest)
+	}
 	if err := s.skillService.DeleteBuild(r.Context(), tag); err != nil {
 		return err
 	}

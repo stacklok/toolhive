@@ -14,9 +14,8 @@ import (
 	"slices"
 	"strings"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
-
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -321,16 +320,22 @@ func (s *service) fetchEmbeddedOCI(ctx context.Context, reference string) (*fetc
 	if s.registry == nil || s.ociStore == nil {
 		return nil, httperr.WithCode(errors.New("OCI registry is not configured"), http.StatusInternalServerError)
 	}
-	ref, err := nameref.ParseReference(reference)
+	ref, err := oci.ParseRef(reference)
 	if err != nil {
 		return nil, httperr.WithCode(fmt.Errorf("invalid OCI reference: %w", err), http.StatusBadRequest)
 	}
+	if !ref.HasRegistry() {
+		return nil, httperr.WithCode(
+			fmt.Errorf("embedded dependency %q must be a registry-qualified OCI reference or a git:// URL", reference),
+			http.StatusUnprocessableEntity,
+		)
+	}
 	// Same SSRF defense as a regular OCI install: a toolhive.requires entry
 	// must not make the server pull from localhost or a private address.
-	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref.NameRef()); err != nil {
 		return nil, err
 	}
-	ociRef := qualifiedOCIRef(ref)
+	ociRef := ref.String()
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
 	defer cancel()
@@ -348,10 +353,7 @@ func (s *service) fetchEmbeddedOCI(ctx context.Context, reference string) (*fetc
 	}
 	// Same supply chain defense as a regular OCI install: the declared name
 	// must match the repository it was pulled from.
-	repo := ref.Context().RepositoryStr()
-	if idx := strings.LastIndex(repo, "/"); idx >= 0 {
-		repo = repo[idx+1:]
-	}
+	repo := ref.RepoBasename()
 	if repo != skillConfig.Name {
 		return nil, httperr.WithCode(
 			fmt.Errorf("skill name %q in artifact does not match OCI reference repository %q", skillConfig.Name, repo),

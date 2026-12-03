@@ -852,6 +852,67 @@ func TestOAuth2UpstreamRunConfigValidate(t *testing.T) {
 	}
 }
 
+func TestOIDCUpstreamRunConfigValidate(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "https://idp.example.com"
+
+	tests := []struct {
+		name    string
+		config  OIDCUpstreamRunConfig
+		wantErr bool
+		errMsg  string
+	}{
+		{
+			name:    "neither client_id nor dcr_config rejects",
+			config:  OIDCUpstreamRunConfig{IssuerURL: issuer},
+			wantErr: true,
+			errMsg:  "exactly one of client_id or dcr_config must be set",
+		},
+		{
+			name:   "dcr_config with no endpoint selectors derives discovery from issuer_url",
+			config: OIDCUpstreamRunConfig{IssuerURL: issuer, DCRConfig: &DCRUpstreamConfig{}},
+		},
+		{
+			name:    "dcr_config with no endpoint selectors and no issuer_url rejects",
+			config:  OIDCUpstreamRunConfig{DCRConfig: &DCRUpstreamConfig{}},
+			wantErr: true,
+			errMsg:  "issuer_url is required when dcr_config omits discovery_url",
+		},
+		{
+			name: "dcr_config registration_endpoint with issuer_url is valid",
+			config: OIDCUpstreamRunConfig{
+				IssuerURL: issuer,
+				DCRConfig: &DCRUpstreamConfig{RegistrationEndpoint: issuer + "/dcr"},
+			},
+		},
+		{
+			// The runner reads endpoints from {issuer_url}/.well-known/openid-configuration
+			// on this path, so a missing issuer_url must be refused here rather
+			// than surface later as a malformed discovery URL.
+			name: "dcr_config registration_endpoint without issuer_url rejects",
+			config: OIDCUpstreamRunConfig{
+				DCRConfig: &DCRUpstreamConfig{RegistrationEndpoint: issuer + "/dcr"},
+			},
+			wantErr: true,
+			errMsg:  "issuer_url is required when dcr_config omits discovery_url",
+		},
+		{
+			name: "dcr_config discovery_url without issuer_url passes run-config validation",
+			config: OIDCUpstreamRunConfig{
+				DCRConfig: &DCRUpstreamConfig{DiscoveryURL: issuer + "/.well-known/openid-configuration"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assertError(t, tt.config.Validate(), tt.wantErr, tt.errMsg)
+		})
+	}
+}
+
 func TestRunConfigValidate(t *testing.T) {
 	t.Parallel()
 

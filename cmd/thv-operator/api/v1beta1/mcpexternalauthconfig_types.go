@@ -1730,8 +1730,10 @@ type OIDCUpstreamConfig struct {
 	ClientID string `json:"clientId,omitempty"`
 
 	// DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-	// and ClientSecretRef must be omitted. If neither discoveryUrl nor
-	// registrationEndpoint is set, discovery is derived from issuerUrl.
+	// and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+	// is derived from issuerUrl, also when registrationEndpoint is set; the
+	// client then registers at registrationEndpoint instead of the endpoint the
+	// discovery document names.
 	// +optional
 	DCRConfig *DCRUpstreamConfig `json:"dcrConfig,omitempty"`
 
@@ -2016,13 +2018,15 @@ type OAuth2UpstreamConfig struct {
 }
 
 // DCRUpstreamConfig configures RFC 7591 Dynamic Client Registration for an
-// OAuth2 or OIDC upstream. OAuth2 requires one of DiscoveryURL or
-// RegistrationEndpoint; OIDC may omit both and derive discovery from IssuerURL.
+// OAuth2 or OIDC upstream. At most one of DiscoveryURL or RegistrationEndpoint
+// may be set. OAuth2 requires one of them; OIDC may omit both.
 //
-// Exactly one of DiscoveryURL or RegistrationEndpoint must be set. DiscoveryURL
-// points at an RFC 8414 / OIDC Discovery document from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// DiscoveryURL points at an RFC 8414 / OIDC Discovery document from which the
+// registration endpoint is resolved. On an OAuth2 upstream,
+// RegistrationEndpoint is used directly when the upstream does not publish
+// discovery metadata. On an OIDC upstream, discovery is derived from IssuerURL
+// whenever DiscoveryURL is omitted, and RegistrationEndpoint, when set,
+// replaces the registration endpoint the discovery document names.
 //
 // The XOR rule uses has() alone (not has() + size() > 0) to keep the rule's
 // estimated CEL cost under the apiserver's per-rule static budget. With
@@ -2064,10 +2068,14 @@ type DCRUpstreamConfig struct {
 	// +kubebuilder:validation:MaxLength=2048
 	DiscoveryURL string `json:"discoveryUrl,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. When using this field, the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamConfig.
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	// For an OAuth2 upstream it is used directly, bypassing discovery, and the
+	// caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+	// and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+	// OIDC upstream the client registers here, while the authorization and
+	// token endpoints come from the issuer's discovery document
+	// ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+	// any registration_endpoint that document names.
 	// Mutually exclusive with DiscoveryURL.
 	// HTTPS is required because the registration endpoint carries the initial
 	// access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).

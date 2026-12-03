@@ -80,8 +80,13 @@ func newDCRRequest(rc *authserver.UpstreamRunConfig, localIssuer string) (*dcr.R
 		return nil, nil
 	}
 
+	// An OIDC upstream discovers its authorization and token endpoints from
+	// the issuer, so without a DiscoveryURL it reads the issuer's OpenID
+	// Connect discovery document. That holds with a RegistrationEndpoint too:
+	// the resolver then registers at the configured endpoint and takes the
+	// other endpoints from the document, which the stored resolution needs.
 	discoveryURL := dcrConfig.DiscoveryURL
-	if rc.Type == authserver.UpstreamProviderTypeOIDC && discoveryURL == "" && dcrConfig.RegistrationEndpoint == "" {
+	if rc.Type == authserver.UpstreamProviderTypeOIDC && discoveryURL == "" {
 		discoveryURL = strings.TrimRight(rc.OIDCConfig.IssuerURL, "/") + "/.well-known/openid-configuration"
 	}
 	initialAccessToken, err := resolveSecret(dcrConfig.InitialAccessTokenFile, dcrConfig.InitialAccessTokenEnvVar)

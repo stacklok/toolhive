@@ -166,7 +166,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "registration_endpoint": {
-                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL used\ndirectly, bypassing discovery. Because no discovery is performed,\nserver-capability fields (token_endpoint_auth_methods_supported,\nscopes_supported) are unavailable on this code path; the caller is\nexpected to also supply AuthorizationEndpoint, TokenEndpoint, and an\nexplicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth\nmethod falls back to the resolver's default (client_secret_basic).\n\nMutually exclusive with DiscoveryURL.",
+                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL.\n\nFor an OAuth2 upstream it is used directly, bypassing discovery.\nBecause no discovery is performed, server-capability fields\n(token_endpoint_auth_methods_supported, scopes_supported) are\nunavailable on this code path; the caller is expected to also supply\nAuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on\nthe parent OAuth2UpstreamRunConfig. Auth method falls back to the\nresolver's default (client_secret_basic).\n\nFor an OIDC upstream the client registers here, while the\nauthorization and token endpoints and the advertised auth methods come\nfrom the issuer's discovery document\n({issuer_url}/.well-known/openid-configuration). This endpoint replaces\nany registration_endpoint that document names.\n\nMutually exclusive with DiscoveryURL.",
                         "type": "string"
                     },
                     "registration_probe": {

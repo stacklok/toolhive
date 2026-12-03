@@ -1602,11 +1602,13 @@ type OAuth2UpstreamRunConfig struct {
 // a ClientID.
 //
 // OAuth2 upstreams must set exactly one of DiscoveryURL or
-// RegistrationEndpoint. OIDC upstreams may omit both and derive DiscoveryURL
-// from IssuerURL.
+// RegistrationEndpoint; OIDC upstreams may set at most one. DiscoveryURL
 // points at RFC 8414 / OIDC Discovery metadata from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// endpoint is resolved. On an OAuth2 upstream, RegistrationEndpoint is used
+// directly when the upstream does not publish discovery metadata. On an OIDC
+// upstream, DiscoveryURL is derived from IssuerURL whenever it is omitted, and
+// RegistrationEndpoint, when set, replaces the registration endpoint the
+// discovery document names.
 //
 // SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
 // validated only for HTTPS-or-loopback, but the resolver dials both of its
@@ -1664,13 +1666,21 @@ type DCRUpstreamConfig struct {
 	// Mutually exclusive with RegistrationEndpoint.
 	DiscoveryURL string `json:"discovery_url,omitempty" yaml:"discovery_url,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. Because no discovery is performed,
-	// server-capability fields (token_endpoint_auth_methods_supported,
-	// scopes_supported) are unavailable on this code path; the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-	// method falls back to the resolver's default (client_secret_basic).
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	//
+	// For an OAuth2 upstream it is used directly, bypassing discovery.
+	// Because no discovery is performed, server-capability fields
+	// (token_endpoint_auth_methods_supported, scopes_supported) are
+	// unavailable on this code path; the caller is expected to also supply
+	// AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+	// the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+	// resolver's default (client_secret_basic).
+	//
+	// For an OIDC upstream the client registers here, while the
+	// authorization and token endpoints and the advertised auth methods come
+	// from the issuer's discovery document
+	// ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+	// any registration_endpoint that document names.
 	//
 	// Mutually exclusive with DiscoveryURL.
 	RegistrationEndpoint string `json:"registration_endpoint,omitempty" yaml:"registration_endpoint,omitempty"`
@@ -2859,7 +2869,9 @@ func (c *Config) warnTrustedIssuerAudiences() {
 
 // Validate checks that the OIDCUpstreamRunConfig has either a pre-provisioned
 // client ID or a DCR configuration, but not both. OIDC DCR may omit both endpoint
-// selectors because discovery is derived from IssuerURL.
+// selectors because discovery is derived from IssuerURL; IssuerURL is therefore
+// required whenever the DCR configuration omits DiscoveryURL, including when it
+// sets RegistrationEndpoint.
 func (c *OIDCUpstreamRunConfig) Validate() error {
 	hasClientID := c.ClientID != ""
 	hasDCR := c.DCRConfig != nil
@@ -2872,13 +2884,16 @@ func (c *OIDCUpstreamRunConfig) Validate() error {
 	if c.DCRConfig.DiscoveryURL != "" && c.DCRConfig.RegistrationEndpoint != "" {
 		return fmt.Errorf("oidc upstream: dcr_config discovery_url and registration_endpoint are mutually exclusive")
 	}
+	// Without discovery_url the runner derives the discovery document from
+	// issuer_url, also when registration_endpoint is set, so issuer_url is
+	// required on both of those paths.
+	if c.DCRConfig.DiscoveryURL == "" && c.IssuerURL == "" {
+		return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url")
+	}
 	if c.DCRConfig.DiscoveryURL == "" && c.DCRConfig.RegistrationEndpoint == "" {
 		if c.DCRConfig.InitialAccessTokenFile != "" && c.DCRConfig.InitialAccessTokenEnvVar != "" {
 			return fmt.Errorf(
 				"oidc upstream: dcr_config initial_access_token_file and initial_access_token_env_var are mutually exclusive")
-		}
-		if c.IssuerURL == "" {
-			return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url and registration_endpoint")
 		}
 		return nil
 	}
@@ -2979,9 +2994,11 @@ func (c *OAuth2UpstreamRunConfig) validateTokenEndpointAuthMethod() error {
 // InitialAccessTokenEnvVar) are not both set.
 //
 // DiscoveryURL triggers runtime resolution of the registration endpoint via
-// RFC 8414 / OIDC Discovery; RegistrationEndpoint bypasses discovery for
-// providers that do not publish metadata. Requiring exactly one prevents
-// ambiguity about which URL the authserver should contact for registration.
+// RFC 8414 / OIDC Discovery; RegistrationEndpoint names the registration
+// endpoint directly, bypassing discovery on an OAuth2 upstream (an OIDC
+// upstream still reads its other endpoints from the issuer's discovery
+// document). Requiring exactly one prevents ambiguity about which URL the
+// authserver should contact for registration.
 //
 // URL well-formedness and HTTPS are enforced here at the schema-validation
 // boundary so misconfiguration fails fast at startup rather than at first DCR

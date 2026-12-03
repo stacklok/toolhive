@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,13 +116,16 @@ func TestMiddlewareExpiredTokenAdmission(t *testing.T) {
 	require.Contains(t, strict.rr.Header().Get("WWW-Authenticate"), `error="invalid_token"`)
 	require.Contains(t, strict.rr.Body.String(), "token is expired")
 
-	// requireStrict asserts the response is exactly the strict validator's.
+	// requireStrict asserts the response is exactly the strict validator's,
+	// apart from the "expired by" duration jwt adds to the message, which grows
+	// by a second whenever a second passes between the two requests.
 	requireStrict := func(t *testing.T, got result) {
 		t.Helper()
 		require.Nil(t, got.identity, "the handler must not run")
 		require.Equal(t, strict.rr.Code, got.rr.Code)
-		require.Equal(t, strict.rr.Header().Get("WWW-Authenticate"), got.rr.Header().Get("WWW-Authenticate"))
-		require.Equal(t, strict.rr.Body.String(), got.rr.Body.String())
+		require.Equal(t, withoutExpiredBy(strict.rr.Header().Get("WWW-Authenticate")),
+			withoutExpiredBy(got.rr.Header().Get("WWW-Authenticate")))
+		require.Equal(t, withoutExpiredBy(strict.rr.Body.String()), withoutExpiredBy(got.rr.Body.String()))
 	}
 
 	t.Run("WithStrictExpiry undoes an earlier admission", func(t *testing.T) {
@@ -215,4 +219,14 @@ func TestNewTokenValidatorRefusesInvalidExpiredTokenAdmission(t *testing.T) {
 			require.ErrorContains(t, err, "expired token admission")
 		})
 	}
+}
+
+// expiredByDuration matches the elapsed time jwt appends to its expired-token
+// error ("token is expired by 1m3s").
+var expiredByDuration = regexp.MustCompile(`expired by [0-9hmsµn.]+`)
+
+// withoutExpiredBy replaces the elapsed time in an expired-token message with
+// a fixed placeholder.
+func withoutExpiredBy(s string) string {
+	return expiredByDuration.ReplaceAllString(s, "expired by <elapsed>")
 }

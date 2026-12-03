@@ -81,8 +81,9 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 		errors = append(errors, err.Error())
 	}
 
-	if cfg.SessionStorage != nil && cfg.SessionStorage.TLS != nil && cfg.SessionStorage.Provider != "redis" {
-		errors = append(errors, "session storage TLS requires provider redis")
+	// Validate session storage
+	if err := v.validateSessionStorage(cfg.SessionStorage); err != nil {
+		errors = append(errors, err.Error())
 	}
 
 	// Validate static backends
@@ -481,6 +482,14 @@ func (*DefaultValidator) validateToolOverrides(overrides map[string]*ToolOverrid
 		if override.Name == "" && override.Description == "" {
 			return fmt.Errorf("tools[%d].overrides.%s: at least one of name or description must be specified", toolIndex, toolName)
 		}
+	}
+	return nil
+}
+
+// validateSessionStorage checks that TLS is only configured for the redis provider.
+func (*DefaultValidator) validateSessionStorage(storage *SessionStorageConfig) error {
+	if storage != nil && storage.TLS != nil && storage.Provider != "redis" {
+		return fmt.Errorf("session storage TLS requires provider redis")
 	}
 	return nil
 }

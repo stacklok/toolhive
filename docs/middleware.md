@@ -680,7 +680,13 @@ ToolHive installs no signal handler for this; the embedding program calls `Reope
 
 #### Log Output Format
 
-Audit events are logged as structured JSON objects:
+Audit events are logged as structured JSON objects, one per line. Each line
+also carries `"level": "AUDIT"`, `"logger": "audit"`, `"msg": "audit_event"`
+and a `time` key, which the example below leaves out; select audit records in
+a log pipeline with `logger=audit`. The lines are written by toolhive-core's
+audit handler middleware (`audit.HandlerMiddleware`), unless an embedder routes
+the events through its own logger (see
+[Embedder-supplied logger](#embedder-supplied-logger) below).
 
 ```json
 {
@@ -847,6 +853,26 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
   `client_version`) are reserved: the enricher can neither overwrite nor
   supply them.
 - With no enricher set, events are unchanged.
+
+#### Embedder-supplied logger
+
+A program that embeds ToolHive can route every audit event through its own
+`*slog.Logger`, for example one whose handler is built with toolhive-core's
+`audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
+the same audit handler. Pass `audit.WithLogger(logger)` to
+`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
+vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
+and `core.Config` when it calls `core.New` and `server.Serve` directly.
+
+- It is set from Go only. It has no key in the audit configuration file.
+- Every event, including the `sse_connection` event of a stream and every
+  composite-tool workflow and step event, is logged to it at
+  `audit.LevelAudit`. The logger's handler decides where the event is written
+  and how it is marked: ToolHive adds no `logger=audit` key of its own.
+- The auditor then opens no log writer, so closing it releases nothing.
+- An audit configuration that sets `logFile` is rejected when a logger is
+  given, and no file is opened: the logger decides where events go.
+- On the vMCP it has no effect when `AuditConfig` is nil.
 
 #### CLI Usage
 

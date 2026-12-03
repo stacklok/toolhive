@@ -435,6 +435,39 @@ func TestHTTPMiddleware_SanitizeArguments(t *testing.T) {
 			expected: "long_text=" + strings.Repeat("a", 100) + "...",
 		},
 		{
+			name: "sensitive key in nested map",
+			arguments: map[string]interface{}{
+				"config": map[string]interface{}{
+					"api_key": "secret123",
+					"region":  "us",
+				},
+			},
+			expected: "config=map[api_key:[REDACTED] region:us]",
+		},
+		{
+			name: "sensitive key inside array",
+			arguments: map[string]interface{}{
+				"items": []interface{}{
+					map[string]interface{}{"token": "bearer-token"},
+					"plain",
+				},
+			},
+			expected: "items=[map[token:[REDACTED]] plain]",
+		},
+		{
+			name: "sensitive key deeply nested",
+			arguments: map[string]interface{}{
+				"a": map[string]interface{}{
+					"b": []interface{}{
+						[]interface{}{
+							map[string]interface{}{"password": "mysecret"},
+						},
+					},
+				},
+			},
+			expected: "a=map[b:[[map[password:[REDACTED]]]]]",
+		},
+		{
 			name: "very long result truncation",
 			arguments: map[string]interface{}{
 				"field1": strings.Repeat("a", 80),
@@ -2679,6 +2712,22 @@ func dataPointAttributes(m metricdata.Metrics) []map[string]any {
 		}
 	}
 	return out
+}
+
+func TestHTTPMiddleware_SanitizeArguments_DoesNotMutateInput(t *testing.T) {
+	t.Parallel()
+
+	middleware := &HTTPMiddleware{}
+	nested := map[string]interface{}{"api_key": "secret123"}
+	list := []interface{}{map[string]interface{}{"token": "bearer-token"}}
+
+	middleware.sanitizeArguments(map[string]interface{}{
+		"config": nested,
+		"items":  list,
+	})
+
+	require.Equal(t, "secret123", nested["api_key"])
+	require.Equal(t, map[string]interface{}{"token": "bearer-token"}, list[0])
 }
 
 func TestHTTPMiddleware_SanitizeArguments_MultiByteTruncation(t *testing.T) {

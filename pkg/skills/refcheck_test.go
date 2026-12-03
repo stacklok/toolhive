@@ -483,13 +483,16 @@ func TestValidateSkillDir_EmbeddedDependencyLinks(t *testing.T) {
 	}
 
 	tests := []struct {
-		name    string
-		mode    string
-		body    string
-		files   map[string]string
-		plugin  bool   // validate as a skill bundled in a plugin
-		wantMsg string // substring of every finding's message
-		want    []refHit
+		name   string
+		mode   string
+		body   string
+		files  map[string]string
+		plugin bool // validate as a skill bundled in a plugin
+		// pluginAtSkill validates as a bundled skill whose directory is the
+		// plugin root.
+		pluginAtSkill bool
+		wantMsg       string // substring of every finding's message
+		want          []refHit
 	}{
 		{name: "embedded mode tolerates links into absent dependencies", mode: embedded, body: depLinks},
 		{
@@ -504,6 +507,14 @@ func TestValidateSkillDir_EmbeddedDependencyLinks(t *testing.T) {
 			body:    "[b](base-skill/SKILL.md)\n\n[g](git-dep/SKILL.md#usage)\n",
 			wantMsg: "/" + EmbeddedSkillMDFileName,
 			want:    []refHit{{RuleRefUnresolved, "SKILL.md", 10}, {RuleRefUnresolved, "SKILL.md", 12}},
+		},
+		{
+			name:    "embedded mode suggests a link relative to the linking file",
+			mode:    embedded,
+			body:    "[a](docs/a.md)\n",
+			files:   map[string]string{"docs/a.md": "[b](../base-skill/SKILL.md)\n"},
+			wantMsg: `"../base-skill/` + EmbeddedSkillMDFileName + `"`,
+			want:    []refHit{{RuleRefUnresolved, "docs/a.md", 1}},
 		},
 		{
 			name:  "embedded mode checks a dependency directory present in the source tree",
@@ -537,6 +548,13 @@ func TestValidateSkillDir_EmbeddedDependencyLinks(t *testing.T) {
 			plugin: true,
 			want:   []refHit{{RuleRefUnresolved, "sk/SKILL.md", 10}},
 		},
+		{
+			name:          "bundled skill at the plugin root reports links into dependencies",
+			mode:          embedded,
+			body:          "[a](base-skill/SKILL.embedded.md)\n",
+			pluginAtSkill: true,
+			want:          []refHit{{RuleRefUnresolved, "SKILL.md", 10}},
+		},
 	}
 
 	for _, tt := range tests {
@@ -547,6 +565,9 @@ func TestValidateSkillDir_EmbeddedDependencyLinks(t *testing.T) {
 			var opts []ValidateOption
 			if tt.plugin {
 				opts = append(opts, WithPluginRoot(filepath.Dir(dir)))
+			}
+			if tt.pluginAtSkill {
+				opts = append(opts, WithPluginRoot(dir))
 			}
 			assert.Equal(t, tt.want, refHits(t, dir, opts...))
 
@@ -586,6 +607,7 @@ func TestEmbeddedDependencyName(t *testing.T) {
 		{reference: "ghcr.io/org/base_skill"},
 		{reference: "git://github.com/repo"},
 		{reference: "git://github.com"},
+		{reference: "git:///org/repo"},
 		{reference: "git://github.com/org/repo#."},
 	}
 

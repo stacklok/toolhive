@@ -180,7 +180,7 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 		case p == filepath.Join(c.skillDir, dep, SkillMDFile):
 			c.add(RuleRefUnresolved, rel, line, fmt.Sprintf(
 				"link %q points at the %s of embedded dependency %q, which install renames; link to %q instead",
-				dest, SkillMDFile, dep, dep+"/"+EmbeddedSkillMDFileName))
+				dest, SkillMDFile, dep, embeddedSkillMDLink(file, filepath.Join(c.skillDir, dep))))
 		}
 		return
 	}
@@ -324,6 +324,9 @@ func (c *refChecker) checkExecWord(file, rel, cmd string, line int) {
 // p, and whether there is one whose directory is absent from the source tree.
 // p must be clean.
 func (c *refChecker) embeddedDependency(p string) (string, bool) {
+	if len(c.embedded) == 0 {
+		return "", false
+	}
 	rel, ok := relWithin(c.skillDir, p)
 	if !ok {
 		return "", false
@@ -338,6 +341,18 @@ func (c *refChecker) embeddedDependency(p string) (string, bool) {
 		return "", false
 	}
 	return dep, true
+}
+
+// embeddedSkillMDLink returns the link that file should use for the renamed
+// SKILL.md of the embedded dependency installed at depDir, relative to file's
+// directory as markdown links are resolved.
+func embeddedSkillMDLink(file, depDir string) string {
+	target := filepath.Join(depDir, EmbeddedSkillMDFileName)
+	link, err := filepath.Rel(filepath.Dir(file), target)
+	if err != nil {
+		return filepath.ToSlash(target)
+	}
+	return filepath.ToSlash(link)
 }
 
 // bases returns the directories that code paths in file are resolved against.

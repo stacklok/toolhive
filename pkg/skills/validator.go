@@ -48,6 +48,8 @@ type validateConfig struct {
 //   - references are contained by the plugin directory instead of the skill
 //     directory, so "../shared/x.md" inside the plugin is not reported;
 //   - the script-direct-exec check is disabled;
+//   - links into embedded dependencies get no allowance, since a plugin
+//     install ignores a bundled skill's toolhive.requires;
 //   - Finding.File is relative to pluginDir instead of the skill directory.
 func WithPluginRoot(pluginDir string) ValidateOption {
 	return func(c *validateConfig) { c.pluginRoot = pluginDir }
@@ -94,8 +96,10 @@ func ValidateSkillDir(path string, opts ...ValidateOption) (*ValidationResult, e
 }
 
 // validateSkillDir runs every check on the skill at path, with references
-// contained by root. Finding.File is relative to path.
-func validateSkillDir(path, root string, checkExec bool) (*ValidationResult, error) {
+// contained by root. Finding.File is relative to path. standalone is false
+// for a skill bundled in a plugin, even one whose directory is the plugin
+// root.
+func validateSkillDir(path, root string, standalone bool) (*ValidationResult, error) {
 	res := &ValidationResult{}
 
 	// Check SKILL.md exists
@@ -128,12 +132,12 @@ func validateSkillDir(path, root string, checkExec bool) (*ValidationResult, err
 	// Only a standalone install embeds dependencies; a plugin install ignores
 	// a bundled skill's toolhive.requires.
 	embedded := func() map[string]bool {
-		if root != path || result.RequiresMode != RequiresModeEmbedded {
+		if !standalone || result.RequiresMode != RequiresModeEmbedded {
 			return nil
 		}
 		return embeddedDependencyNames(result.Requires)
 	}()
-	for _, f := range newRefChecker(path, root, checkExec, embedded).checkReferences(result.Body, result.bodyLine) {
+	for _, f := range newRefChecker(path, root, standalone, embedded).checkReferences(result.Body, result.bodyLine) {
 		res.AddFinding(f)
 	}
 
@@ -168,8 +172,8 @@ func embeddedDependencyName(reference string) (string, bool) {
 		if rest, ok := strings.CutPrefix(reference, gitReferenceScheme); ok {
 			rest, skillPath, _ := strings.Cut(rest, "#")
 			rest, _, _ = strings.Cut(rest, "@")
-			_, repoPath, ok := strings.Cut(rest, "/")
-			if !ok || !strings.Contains(repoPath, "/") {
+			host, repoPath, ok := strings.Cut(rest, "/")
+			if !ok || host == "" || !strings.Contains(repoPath, "/") {
 				return ""
 			}
 			if skillPath != "" {

@@ -97,6 +97,19 @@ definition is reported once, on its own line.
 definitions, resolved against the directory of the file that contains them. A
 link to an existing directory counts as resolved.
 
+A standalone skill with `toolhive.requires-mode: embedded` gets each
+`toolhive.requires` dependency installed in a subdirectory named after it (the
+last segment of an OCI reference's repository; for a `git://` reference, the
+last segment of the in-repo skill path, else the repository name). Those
+subdirectories do not exist in the source tree, so a link whose target is
+missing and lies inside one of them is not reported, for example
+`base-skill/SKILL.embedded.md` or `base-skill/scripts/run.sh`. This applies
+only while the dependency's directory is absent from the source tree; when it
+exists, its links are checked as usual. The exception is a link to
+`<dep>/SKILL.md`: install renames that file to `SKILL.embedded.md`, so the link
+is reported, and the message names the path to link to instead. Bare
+dependency names, which embedded mode refuses, get no allowance.
+
 **`ref-escapes-root`** checks the same destinations, plus inline code spans
 that contain `/` (outside link text) and words in fenced or indented code
 blocks (in `console` blocks, prompt lines only). A standalone

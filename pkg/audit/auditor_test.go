@@ -2024,3 +2024,57 @@ func TestAddMetadataAdmittedAfterExpiry(t *testing.T) {
 		})
 	}
 }
+
+// TestAuditor_DelegationDepthDefaultIsCore pins that, with maxDelegationDepth
+// unset, the Auditor records delegation chains up to toolhive-core's default
+// depth (16), not ToolHive's minting cap (10) the identity layer parses at.
+func TestAuditor_DelegationDepthDefaultIsCore(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		hops          int
+		wantHops      int
+		wantTruncated bool
+		wantOmitted   int
+	}{
+		{name: "12-hop chain is recorded in full", hops: 12, wantHops: 12},
+		{name: "20-hop chain is cut at 16", hops: 20, wantHops: 16, wantTruncated: true, wantOmitted: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			subs := make([]string, tt.hops)
+			for i := range subs {
+				subs[i] = fmt.Sprintf("agent-%d", i+1)
+			}
+			act := nestedActClaim(subs...)
+			// Shaped like auth.claimsToIdentity's output: the identity layer
+			// parses at ToolHive's minting cap and keeps the raw claim.
+			identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+				Subject:         "user-123",
+				Claims:          map[string]any{"act": act},
+				DelegationChain: coreaudit.ParseDelegationChain(act, auth.DefaultMaxDelegationDepth),
+			}}
+
+			auditor, logBuf := newBufferAuditor(t)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			req := newToolsCallRequest()
+			req = req.WithContext(auth.WithIdentity(req.Context(), identity))
+			auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), req)
+
+			events := decodeAuditEvents(t, logBuf)
+			require.Len(t, events, 1)
+			chain, ok := events[0]["delegation"].(map[string]any)
+			require.True(t, ok, "event must carry the delegation chain")
+			hops, ok := chain["chain"].([]any)
+			require.True(t, ok)
+			assert.Len(t, hops, tt.wantHops)
+			assert.Equal(t, tt.wantTruncated, chain["truncated"])
+			assert.Equal(t, float64(tt.wantOmitted), chain["omitted"])
+		})
+	}
+}

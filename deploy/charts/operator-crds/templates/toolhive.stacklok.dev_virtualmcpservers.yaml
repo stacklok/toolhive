@@ -1603,7 +1603,7 @@ spec:
                         default: 1024
                         type: integer
                       maxDelegationDepth:
-                        default: 10
+                        default: 16
                         minimum: 1
                         type: integer
                     type: object
@@ -6257,11 +6257,11 @@ spec:
                           data included in audit logs (in bytes).
                         type: integer
                       maxDelegationDepth:
-                        default: 10
+                        default: 16
                         description: |-
                           MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
                           recorded in an audit event's delegation chain. Deeper chains are
-                          truncated (marked with truncated=true). Defaults to 10 when unset.
+                          truncated (marked with truncated=true). Defaults to 16 when unset.
                         minimum: 1
                         type: integer
                     type: object

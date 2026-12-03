@@ -774,9 +774,11 @@ Audit events are logged as structured JSON objects:
       (data minimization per RFC 8693 §6); per OpenID Connect Core §5.7 the
       (`iss`, `sub`) pair is the stable actor identifier
   - `truncated`: `true` when the chain exceeded the configured maximum depth
-    (`maxDelegationDepth` in the audit config, default 10) and inner hops
-    were dropped; the outermost hops — including `chain[0]`, the current
-    actor — are always kept. Always present
+    (`maxDelegationDepth` in the audit config, default 16, toolhive-core's
+    default) and inner hops were dropped; the outermost hops — including
+    `chain[0]`, the current actor — are always kept. Always present. The
+    default is above ToolHive's own minting cap of 10 hops, so a recorded
+    chain longer than 10 hops was not minted by ToolHive
   - `omitted`: Number of well-formed hops dropped due to the depth cap.
     Always present; `0` when nothing was dropped
   - `malformed`: `true` when the token's `act` claim violated RFC 8693

@@ -592,7 +592,7 @@ func extractDelegationChainFromIdentity(identity *auth.Identity, maxDepth int) *
 // dropped by this re-binding.
 func rebindDelegationChain(chain *coreaudit.DelegationChain, maxDepth int) *coreaudit.DelegationChain {
 	if maxDepth <= 0 {
-		maxDepth = auth.DefaultMaxDelegationDepth
+		maxDepth = coreaudit.DefaultMaxDelegationDepth
 	}
 	bound := *chain
 	if len(bound.Chain) > maxDepth {

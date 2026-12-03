@@ -87,6 +87,17 @@ type InstallOptions struct {
 	// normal "same digest means content is already correct" fast path must
 	// not apply. Internal use only — NOT exposed via HTTP API.
 	SyncRestore bool `json:"-"`
+	// RequiresMode is the toolhive.requires-mode the artifact's SKILL.md
+	// declares, read when the artifact is fetched, so a user-scope install
+	// reads SKILL.md back from disk only when it embeds. Internal use only —
+	// NOT exposed via HTTP API.
+	RequiresMode RequiresMode `json:"-"`
+	// FormerEmbedded is the trust state the lock recorded for the embedded
+	// dependencies of RequiredByParent, which now installs them as siblings.
+	// The entry whose Name matches the resolved skill is enforced when no
+	// top-level entry pins it yet. Internal use only — NOT exposed via HTTP
+	// API.
+	FormerEmbedded []EmbeddedTrust `json:"-"`
 	// RefreshMetadata updates the installed record when content is already at
 	// the requested digest and no client needs extraction. Upgrade sets it
 	// when an explicitly allowed resolved-reference change must be persisted.

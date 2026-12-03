@@ -34,6 +34,7 @@ const (
 	RuleBundledSkillUnreadable = "bundled-skill-unreadable"
 	RuleAllowedToolsComma      = "allowed-tools-comma"
 	RuleSkillMDTooLong         = "skill-md-too-long"
+	RuleUnknownRequiresMode    = "unknown-requires-mode"
 )
 
 // SkillMDFile is the Finding.File value for findings about a skill's SKILL.md.

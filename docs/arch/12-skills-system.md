@@ -110,6 +110,7 @@ Instructions for how the AI assistant should perform code reviews...
 | `version` | No | Semantic version |
 | `allowed-tools` | No | Space or comma-delimited tool names |
 | `toolhive.requires` | No | OCI references for skill dependencies |
+| `toolhive.requires-mode` | No | How `toolhive.requires` dependencies are installed: `sibling` (default) or `embedded`; see [Embedded dependencies](#embedded-dependencies) |
 | `license` | No | SPDX license identifier |
 | `compatibility` | No | Client compatibility string (max 500 chars) |
 | `metadata` | No | Arbitrary string-keyed, string-valued metadata |
@@ -553,17 +554,50 @@ skills:
     explicit: true                                 # false for a dependency that was never directly installed by name
 ```
 
-Entries are sorted by name for stable diffs. `source` is never rewritten by `sync` or `upgrade` — only `upgrade` re-resolves it, and only to decide whether newer content exists.
+`version` is the schema version: `1`, or `2` when any entry lists `embedded` dependencies (see [Embedded dependencies](#embedded-dependencies)). A file is always written at the lowest version that can hold it, and a release refuses a version it does not know rather than half-reading it. Entries, and the `embedded` list of each entry, are sorted by name for stable diffs. `source` is never rewritten by `sync` or `upgrade` — only `upgrade` re-resolves it, and only to decide whether newer content exists.
 
 **Implementation:** `pkg/skills/lockfile/` (schema, load/save, atomic writes via `os.Root`, `contentDigest` dirhash algorithm)
+
+### Embedded dependencies
+
+By default each `toolhive.requires` dependency is installed as a separate skill next to the one that requires it (`toolhive.requires-mode: sibling`, also used for any value this release does not recognize, which `thv skill validate` reports). With `toolhive.requires-mode: embedded`, each dependency is installed inside the requiring skill instead, so a client discovers only the requiring skill. This suits a skill that layers rules or scripts on top of another skill: the base keeps its own source, pin and signature, and the agent sees one skill.
+
+- **Location.** A dependency named `base-skill` is written to `<skill-dir>/base-skill/`, and its `SKILL.md` is renamed to `SKILL.embedded.md`. Some clients discover a `SKILL.md` at any depth below their skills directory; the rename keeps the dependency a resource of the requiring skill. The requiring skill's own instructions point the agent at `base-skill/SKILL.embedded.md`.
+- **Lock.** The requiring skill's entry lists its dependencies under `embedded`, each with its own `source`, `resolvedReference`, `digest`, `contentDigest` and trust state (`provenance` or `unsigned`). An embedded dependency has no top-level entry. The entry's `contentDigest` covers the whole directory, embedded copies included.
+
+  ```yaml
+  - name: team-overrides
+    source: ghcr.io/org/team-overrides:1.0.0
+    digest: sha256:…
+    contentDigest: sha256:…                      # whole directory, embedded copies included
+    provenance: { … }                             # signer of team-overrides only
+    embedded:
+      - name: base-skill
+        path: base-skill                          # always equal to name
+        source: ghcr.io/org/base-skill:1.2.0
+        resolvedReference: ghcr.io/org/base-skill:1.2.0
+        digest: sha256:…
+        contentDigest: sha256:…
+        provenance: { … }                         # signer of base-skill, verified on its own
+  ```
+- **Trust.** A project-scoped install verifies each embedded dependency against its own signer; the requiring skill's signature never covers it. The identity recorded for a dependency is enforced on later installs. As for sibling dependencies, the requiring skill's `--allow-unsigned` and `--allow-signer-change` do not extend to its dependencies: an unsigned or re-signed dependency is refused, except that a sync restore honors an unsigned state the lock already records. A dependency that an upgrade newly requires is a fresh trust decision, except that a skill switching between sibling and embedded mode carries each dependency's recorded signer across, matched by name: the first embed is checked against the sibling entry the requiring skill required, and a sibling that replaces an embedded copy against the embedded entry. An unrelated top-level skill with the same name is not an anchor. User-scoped installs embed without verification, like every user-scoped install.
+- **Known gaps.** `sync` checks an intact embedded copy by `contentDigest` only; unlike a top-level OCI entry, no signature bundle is stored for it to re-verify offline. A dependency republished by a new signer cannot be accepted with `--allow-signer-change`, which applies to the requiring skill alone; it needs a fresh install of the requiring skill. A dependency signed with a cosign key pair cannot be embedded. Reinstalling or upgrading a requiring skill snapshots its directory in memory, embedded copies included. If releasing the former sibling dependencies of a skill that switches to embedded mode fails midway, the siblings already removed are not reinstalled, though every surviving sibling keeps the skill in its `requiredBy` and so its signer pin. An embedded dependency must be a full OCI reference or a `git://` URL; a bare registry name is refused.
+- **Versions follow the requiring skill.** In project scope, embedded dependencies move only with a new release of the requiring skill: a reinstall or upgrade that finds the same release keeps them at the digests the lock pins, and an intact copy is not fetched again, so `upgrade` reports a skill up to date even when a dependency's source has newer content. A new release re-resolves the references its `SKILL.md` declares, and a skill that pins its dependencies by version or digest gets reproducible content. A user-scoped install has no lock to pin them in, so it re-resolves them on every install.
+- **Sync, uninstall, failures.** `sync` restores embedded dependencies at their pinned digests, and restores an entry recorded without `embedded` (by a release that installed the dependencies as siblings) as it is recorded: it never embeds behind the user's back, and the lock stays at version 1. Switching such a project to embedded mode takes an explicit install; an intact copy is checked by `contentDigest`, and a restored one is verified against its recorded signer as it is fetched. Uninstalling the requiring skill removes its embedded copies with it. A failed embed restores the dependency directories it wrote; a later failure on a reinstall of the same release (writing the lock entry, releasing siblings) leaves the new copies in place, which `sync` reports and repairs. A skill that moves from sibling to embedded mode releases its former sibling dependencies, which are removed when nothing else requires them.
+- **Limits.** An embedded dependency may not itself declare `toolhive.requires`, and embedded dependencies count against the same `skills.MaxDependencies` budget as the rest of the install's dependency tree. Embedded copies are never shared: two skills that embed the same dependency each get their own copy, and an embedded copy neither satisfies nor conflicts with a sibling install of the same skill. A dependency whose name matches a file or directory the requiring skill already ships is refused. Only an earlier embedded copy is replaced: it must carry the `SKILL.embedded.md` marker, and a project-scoped install also requires the lock to record the dependency as embedded, so a new release that ships its own directory of that name is not overwritten. A user-scoped install relies on the marker alone. Because of the marker check, a project-scoped reinstall of the same release whose embedded copy lost its `SKILL.embedded.md` is refused with a conflict; `thv skill sync` repairs it.
+- **Compatibility.** A ToolHive release without this mode ignores the `SKILL.md` key and installs the dependencies as siblings. A lock file with `embedded` entries is written at schema version 2, which such a release refuses to load: ignoring the list would report the skill as modified on every sync and drop the list on its next write. A project that embeds nothing keeps version 1. Such a release also leaves the requiring skill's links to `<dep>/SKILL.embedded.md` unresolved, since the dependency is installed next to it with its own `SKILL.md`: a skill author who relies on embedded mode needs every consumer on a release that supports it. In a source repository, before install, `thv skill validate` reports those links as `ref-unresolved`, because the embedded copy does not exist yet.
+
+**Implementation:** `pkg/skills/skillsvc/embed.go`, `pkg/skills/skillsvc/lock.go` (`embedForProject`, `embedForUser`), `pkg/skills/lockfile/lockfile.go` (`EmbeddedEntry`)
 
 ### Install and Uninstall Hooks
 
 For project-scope installs, `skillsvc.Install`'s single existing choke point (`installAndRegister` — every dispatch path, OCI or git, direct or registry-resolved, converges there) additionally:
 
-1. Computes `contentDigest` from the extracted files.
-2. Materializes `toolhive.requires` dependencies recursively — reading `SKILL.md` back from disk (not from the resolver's own parse, so this works uniformly across OCI and git sources), with a `Visited` set guarding cycles and `skills.MaxDependencies` bounding the whole tree.
-3. Upserts the lock entry, merging `requiredBy` when a dependency is shared by multiple parents.
+1. For `toolhive.requires-mode: embedded`, writes each dependency inside the skill (see [Embedded dependencies](#embedded-dependencies)).
+2. Computes `contentDigest` from the files on disk, embedded copies included.
+3. Upserts the lock entry.
+4. Otherwise materializes `toolhive.requires` dependencies recursively — reading `SKILL.md` back from disk (not from the resolver's own parse, so this works uniformly across OCI and git sources), with a `Visited` set guarding cycles and `skills.MaxDependencies` bounding the whole tree.
+   Each materialized dependency's entry merges `requiredBy` when it is shared by multiple parents. A skill in embedded mode instead releases its former sibling dependencies.
 
 **A lock-write failure fails the entire install** (rolling back the DB record, matching the existing group-registration failure/rollback pattern) — RFC THV-0080 treats "installed but unpinned" as worse than "not installed."
 

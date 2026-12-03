@@ -193,6 +193,7 @@ func (s *service) installByName(
 		}
 		applyDecisionToOpts(&opts, decision)
 	}
+	opts.RequiresMode = skills.RequiresModeFromLayer(opts.LayerData)
 
 	result, err := s.installWithExtraction(ctx, opts, scope)
 	if err != nil {
@@ -342,6 +343,7 @@ func (s *service) mergeRequiredByOnly(
 		Unsigned:          e.Unsigned,
 		RequiredByParent:  opts.RequiredByParent,
 		PreserveExplicit:  true,
+		Embedded:          e.Embedded,
 	}); err != nil {
 		return nil, fmt.Errorf("merging RequiredBy for shared dependency %q: %w", skillName, err)
 	}
@@ -413,6 +415,12 @@ func (s *service) installAndRegister(
 		return nil, errors.Join(fmt.Errorf("registering skill in group: %w", err), rollback(false))
 	}
 	addedToGroup = added
+
+	if !lockScoped && opts.RequiresMode == skills.RequiresModeEmbedded {
+		if err := s.embedForUser(ctx, opts, result.Skill); err != nil {
+			return nil, errors.Join(fmt.Errorf("embedding dependencies: %w", err), rollback(false))
+		}
+	}
 
 	if lockScoped {
 		var expected *lockfile.Entry

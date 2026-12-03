@@ -332,6 +332,8 @@ func (c *refChecker) embeddedDependency(p string) (string, bool) {
 	if !c.embedded[dep] {
 		return "", false
 	}
+	// dep is one of the embedded dependency names, each a valid skill name
+	// (no separators or dots), so the path is a direct child of skillDir.
 	if _, err := os.Lstat(filepath.Join(c.skillDir, dep)); err == nil {
 		return "", false
 	}

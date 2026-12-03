@@ -579,7 +579,7 @@ func TestEmbeddedDependencyName(t *testing.T) {
 		{reference: "git://github.com/org/repo#skills/git-dep", want: "git-dep"},
 		{reference: "git://github.com/org/repo@feature/x#skills/git-dep/", want: "git-dep"},
 		{reference: "git://github.com/org/repo@feature/x", want: "repo"},
-		// Refused or unparseable.
+		// Refused or unparsable.
 		{reference: "base-skill"},
 		{reference: "ghcr.io/org/Base-Skill:1.0.0"},
 		{reference: "ghcr.io/org/base-skill:bad tag"},

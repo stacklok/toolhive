@@ -139,6 +139,9 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 		// configured replaces the registration endpoint the request
 		// configures, which defaults to the upstream's configuredRegisterPath.
 		configured string
+		// configuredElsewhere serves the configured registration endpoint
+		// from a second server, so its authority differs from the issuer's.
+		configuredElsewhere bool
 		// wantErr is empty for a successful registration; otherwise the
 		// resolution must fail at the metadata step with an error containing it.
 		wantErr string
@@ -222,6 +225,15 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 			wantErr:    `registration_endpoint "http://idp.example.test/register" must use https`,
 		},
 		{
+			// A registration endpoint the document named on another
+			// authority would get the strict policy and be refused on
+			// loopback. The operator configured this one, so it keeps the
+			// host-scoped policy and registers.
+			name:                "configured endpoint on another authority keeps the host-scoped policy",
+			doc:                 overrideDoc,
+			configuredElsewhere: true,
+		},
+		{
 			name:        "redirect from the document to another host is refused",
 			redirectDoc: true,
 			wantErr:     "redirect",
@@ -242,7 +254,11 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 			}
 			up := newOverrideUpstream(t, tc.doc, redirectTo)
 			store := newMemoryDCRStore(t)
-			configured := up.URL + configuredRegisterPath
+			registrar := up
+			if tc.configuredElsewhere {
+				registrar = newOverrideUpstream(t, nil, "")
+			}
+			configured := registrar.URL + configuredRegisterPath
 			if tc.configured != "" {
 				configured = tc.configured
 			}
@@ -277,7 +293,7 @@ func TestResolveCredentials_RegistrationEndpointOverridesDiscovery(t *testing.T)
 
 			require.NoError(t, err)
 			assert.Equal(t, 1, up.count(overrideDiscoveryPath))
-			assert.Equal(t, 1, up.count(configuredRegisterPath), "the client registers once, at the configured endpoint")
+			assert.Equal(t, 1, registrar.count(configuredRegisterPath), "the client registers once, at the configured endpoint")
 			assert.Equal(t, "configured-client", res.ClientID)
 			assert.Equal(t, up.URL+"/authorize", res.AuthorizationEndpoint)
 			assert.Equal(t, up.URL+"/token", res.TokenEndpoint)

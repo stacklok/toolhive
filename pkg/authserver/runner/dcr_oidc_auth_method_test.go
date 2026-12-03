@@ -456,6 +456,7 @@ func TestOIDCUpstreamDCR_RegistrationEndpoint(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "client-1", cfg.OIDCConfig.ClientID)
 		assert.Equal(t, 1, up.count(oidcConfiguredRegisterPath), "a cache hit sends no registration")
+		assert.Equal(t, 1, up.count(oidcDiscoveryPath), "a cache hit does not re-fetch the discovery document")
 		assert.Equal(t, 1, up.count(oidcTokenPath), "the probe calls the stored token endpoint")
 		assert.Equal(t, 1, up.invalidGrantCount(), "the upstream answers the probe with invalid_grant")
 	})

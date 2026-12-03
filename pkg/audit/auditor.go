@@ -227,6 +227,14 @@ func ensureAuditContext(r *http.Request) *http.Request {
 }
 
 // Middleware creates an HTTP middleware that logs audit events.
+//
+// Each event is logged with the request context the middleware was given, so it
+// carries only a request id set outside it. To record one, generate the id in a
+// middleware that wraps this one and store it with toolhive-core's
+// audit.ContextWithRequestID; it is then written to metadata.extra.request_id,
+// on the events of requests an inner middleware refused too. An id set inside
+// this middleware is never seen, and the client's X-Request-ID header is never
+// read.
 func (a *Auditor) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = ensureAuditContext(r)
@@ -490,30 +498,21 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 		source.Extra[SourceExtraKeyUserAgent] = userAgent
 	}
 
-	// Add request ID if available
-	if requestID := r.Header.Get("X-Request-ID"); requestID != "" {
-		source.Extra[SourceExtraKeyRequestID] = requestID
-	}
+	// The client's X-Request-ID header is deliberately not recorded: a client
+	// can set it to any value. The request id comes from the context only (see
+	// stampRequestID).
 
 	return source
 }
 
-// getClientIP extracts the client IP address from the request.
+// getClientIP returns the address of the connection the request arrived on,
+// from RemoteAddr. Behind a proxy that is the proxy's address.
+//
+// X-Forwarded-For and X-Real-IP are never read: a client can set both, so they
+// cannot be trusted as the source of an audit event. To find the original
+// client, join the event's request id (metadata.extra.request_id) to the
+// proxy's access log.
 func (*Auditor) getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For header first
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Take the first IP in the list
-		if ips := strings.Split(xff, ","); len(ips) > 0 {
-			return strings.TrimSpace(ips[0])
-		}
-	}
-
-	// Check X-Real-IP header
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-
-	// Fall back to RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
@@ -721,6 +720,7 @@ func (a *Auditor) addMetadata(event *AuditEvent, r *http.Request, duration time.
 
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
+	stampRequestID(r.Context(), event)
 }
 
 // stampAdmittedAfterExpiry marks the event of a request whose access token the
@@ -766,6 +766,21 @@ func stampTraceContext(ctx context.Context, event *AuditEvent) {
 	}
 	event.Metadata.Extra[MetadataExtraKeyTraceID] = sc.TraceID().String()
 	event.Metadata.Extra[MetadataExtraKeySpanID] = sc.SpanID().String()
+}
+
+// stampRequestID records the request id ctx carries, set with toolhive-core's
+// audit.ContextWithRequestID, as metadata.extra.request_id. It adds nothing
+// when ctx carries none. The id is never taken from the request: the program
+// that embeds the auditor generates it.
+func stampRequestID(ctx context.Context, event *AuditEvent) {
+	requestID, ok := coreaudit.RequestIDFromContext(ctx)
+	if !ok {
+		return
+	}
+	if event.Metadata.Extra == nil {
+		event.Metadata.Extra = make(map[string]any)
+	}
+	event.Metadata.Extra[MetadataExtraKeyRequestID] = requestID
 }
 
 // addEventData adds request/response data to the audit event if configured.
@@ -902,6 +917,7 @@ func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
 	}
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
+	stampRequestID(r.Context(), event)
 
 	// Log the event
 	event.LogTo(r.Context(), a.auditLogger, LevelAudit)

@@ -15,7 +15,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
-// WorkflowAuditor provides audit logging for workflow execution.
+// WorkflowAuditor provides audit logging for workflow execution. Each event
+// carries the request id of the context it is logged with, set with
+// toolhive-core's audit.ContextWithRequestID, as metadata.extra.request_id.
 // This struct abstracts workflow-specific audit operations from the
 // HTTP middleware-based Auditor.
 type WorkflowAuditor struct {
@@ -110,7 +112,7 @@ func (w *WorkflowAuditor) LogWorkflowStarted(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowCompleted logs successful workflow completion.
@@ -153,7 +155,7 @@ func (w *WorkflowAuditor) LogWorkflowCompleted(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowFailed logs workflow failure.
@@ -184,7 +186,7 @@ func (w *WorkflowAuditor) LogWorkflowFailed(
 		MetadataExtraKeyStepCount: stepCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowTimedOut logs workflow timeout.
@@ -214,7 +216,7 @@ func (w *WorkflowAuditor) LogWorkflowTimedOut(
 		MetadataExtraKeyStepCount: stepCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepStarted logs the start of step execution.
@@ -242,7 +244,7 @@ func (w *WorkflowAuditor) LogStepStarted(
 	}
 	event.WithTarget(target)
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepCompleted logs successful step completion.
@@ -271,7 +273,7 @@ func (w *WorkflowAuditor) LogStepCompleted(
 		MetadataExtraKeyRetryCount: retryCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepFailed logs step failure.
@@ -301,7 +303,7 @@ func (w *WorkflowAuditor) LogStepFailed(
 		MetadataExtraKeyRetryCount: retryCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepSkipped logs conditional step skip.
@@ -331,7 +333,7 @@ func (w *WorkflowAuditor) LogStepSkipped(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // newEvent creates an audit event of the given type and outcome with the
@@ -348,6 +350,14 @@ func (w *WorkflowAuditor) newEvent(ctx context.Context, eventType, outcome strin
 	)
 	w.attachDelegation(ctx, event)
 	return event
+}
+
+// logEvent stamps the request id ctx carries on event and logs it. Every Log*
+// method MUST log through this helper, after setting its own metadata, so the
+// request id is never overwritten or forgotten.
+func (w *WorkflowAuditor) logEvent(ctx context.Context, event *AuditEvent) {
+	stampRequestID(ctx, event)
+	event.LogTo(ctx, w.auditLogger, LevelAudit)
 }
 
 // extractSource extracts source information from context.

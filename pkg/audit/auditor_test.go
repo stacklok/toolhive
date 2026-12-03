@@ -442,14 +442,16 @@ func TestGetClientIP(t *testing.T) {
 		expected   string
 	}{
 		{
-			name:     "X-Forwarded-For header",
-			headers:  map[string]string{"X-Forwarded-For": "192.168.1.100, 10.0.0.1"},
-			expected: "192.168.1.100",
+			name:       "X-Forwarded-For header is ignored",
+			headers:    map[string]string{"X-Forwarded-For": "192.168.1.100, 10.0.0.1"},
+			remoteAddr: "192.0.2.7:4431",
+			expected:   "192.0.2.7",
 		},
 		{
-			name:     "X-Real-IP header",
-			headers:  map[string]string{"X-Real-IP": "203.0.113.1"},
-			expected: "203.0.113.1",
+			name:       "X-Real-IP header is ignored",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.1"},
+			remoteAddr: "192.0.2.7:4431",
+			expected:   "192.0.2.7",
 		},
 		{
 			name:       "RemoteAddr with port",
@@ -1112,7 +1114,8 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	assert.Equal(t, SourceTypeNetwork, source.Type)
 	assert.Equal(t, "192.168.1.100", source.Value)
 	assert.Equal(t, "TestAgent/1.0", source.Extra[SourceExtraKeyUserAgent])
-	assert.Equal(t, "req-12345", source.Extra[SourceExtraKeyRequestID])
+	assert.NotContains(t, source.Extra, SourceExtraKeyRequestID,
+		"the client's X-Request-ID header is never recorded")
 }
 
 func TestErrorDetectionBodyCapture(t *testing.T) {

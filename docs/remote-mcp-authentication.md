@@ -234,7 +234,7 @@ When no client credentials are provided ([`pkg/oauthproto/dcr.go`](../pkg/oauthp
      "response_types": ["code"]
    }
    ```
-3. **Register Client**: POST to registration endpoint
+3. **Register Client**: POST to registration endpoint. Non-200/201 responses return `*oauthproto.RegistrationError`, allowing callers using `errors.As` (including through `dcr.ResolveCredentials`) to inspect `StatusCode`, the sanitized RFC 7591 `ErrorCode`, and `Unsupported` (true for HTTP 404, 405, and 501) without parsing raw upstream response bodies.
 4. **Store Credentials**: Use returned client_id (and client_secret if provided)
 5. **Proceed with OAuth Flow**: Using registered credentials
 

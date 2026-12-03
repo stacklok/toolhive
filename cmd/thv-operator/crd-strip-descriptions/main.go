@@ -3,13 +3,19 @@
 
 // Command crd-strip-descriptions copies CRD manifests from a source directory
 // to a target directory and removes all schema descriptions from deprecated
-// versions (spec.versions[].deprecated == true).
+// versions other than the preferred version.
 //
-// Why: Helm stores each release in a Secret limited to 1 MiB, and every CRD
-// serves a deprecated version with a full copy of the preferred version's
+// Why: Helm stores each release in a Secret limited to 1 MiB, and most CRDs
+// serve a deprecated version with a full copy of the preferred version's
 // schema. Descriptions are prose that compresses badly, so dropping them from
-// the deprecated copy keeps the operator-crds release well below the limit.
-// `kubectl explain` uses the preferred version, which keeps its descriptions.
+// the deprecated copies keeps the operator-crds release well below the limit.
+//
+// The preferred version is the served version with the highest Kubernetes
+// version priority (v1 > v1beta1 > v1alpha1). It is the version API discovery
+// advertises first and `kubectl explain` shows by default, so it always keeps
+// its descriptions, even when the whole kind is deprecated. Storage does not
+// matter: during a migration the storage version can be an older, deprecated
+// one that users no longer read.
 //
 // The output is written the way controller-gen v0.17.3 writes CRDs (a "---"
 // header, sorted keys, no status, no creationTimestamp), so everything that is
@@ -28,13 +34,14 @@ import (
 	"path/filepath"
 
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/version"
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
 func main() {
 	source := flag.String("source", "", "directory with the full CRD manifests")
 	target := flag.String("target", "", "directory to write the processed manifests to")
-	strip := flag.Bool("strip", true, "remove descriptions from deprecated versions; false only re-serializes")
+	strip := flag.Bool("strip", true, "strip descriptions from deprecated non-preferred versions; false only re-serializes")
 	flag.Parse()
 
 	if *source == "" || *target == "" {
@@ -75,7 +82,8 @@ func run(source, target string, strip bool) error {
 }
 
 // process parses one CRD manifest, optionally strips descriptions from the
-// schema of its deprecated versions, and serializes it like controller-gen.
+// schema of its deprecated versions (other than the preferred version), and
+// serializes it like controller-gen.
 func process(in []byte, strip bool) ([]byte, error) {
 	var crd apiextv1.CustomResourceDefinition
 	if err := sigsyaml.UnmarshalStrict(in, &crd); err != nil {
@@ -88,16 +96,35 @@ func process(in []byte, strip bool) ([]byte, error) {
 }
 
 // stripDeprecated clears the descriptions in the schema of every deprecated
-// version. Working on the typed schema means a property named "description"
-// is a map key and is never confused with a description string.
+// version except the preferred one. When a whole kind is deprecated (for
+// example MCPRegistry), the preferred version is still the one users read, so
+// it keeps its docs. Working on the typed schema means a property named
+// "description" is a map key and is never confused with a description string.
 func stripDeprecated(crd *apiextv1.CustomResourceDefinition) {
+	preferred := preferredVersion(crd)
 	for i := range crd.Spec.Versions {
 		v := &crd.Spec.Versions[i]
-		if !v.Deprecated || v.Schema == nil {
+		if !v.Deprecated || v.Name == preferred || v.Schema == nil {
 			continue
 		}
 		stripSchema(v.Schema.OpenAPIV3Schema)
 	}
+}
+
+// preferredVersion returns the served version with the highest Kubernetes
+// version priority, which is what API discovery and `kubectl explain` use by
+// default. It returns "" when no version is served.
+func preferredVersion(crd *apiextv1.CustomResourceDefinition) string {
+	preferred := ""
+	for _, v := range crd.Spec.Versions {
+		if !v.Served {
+			continue
+		}
+		if preferred == "" || version.CompareKubeAwareVersionStrings(v.Name, preferred) > 0 {
+			preferred = v.Name
+		}
+	}
+	return preferred
 }
 
 func stripSchema(s *apiextv1.JSONSchemaProps) {

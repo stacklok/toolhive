@@ -201,8 +201,9 @@ tasks:
       # Wrap CRDs with Helm templates for conditional installation. files/crds
       # keeps the full descriptions (release tarball, api-compat). The chart
       # templates are built from a copy with descriptions removed from the
-      # deprecated versions, to keep the Helm release under the 1 MiB Secret
-      # limit (see cmd/thv-operator/crd-strip-descriptions).
+      # deprecated versions other than the preferred version, to keep the Helm
+      # release under the 1 MiB Secret limit (see
+      # cmd/thv-operator/crd-strip-descriptions).
       - go install github.com/stacklok/helm-crd-wrapper@v0.0.1
       - |
         set -e

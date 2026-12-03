@@ -22,9 +22,10 @@ on:
       - 'cmd/thv-operator/api/**'
       # files/crds is the source of truth — controller-gen emits here, and
       # templates/ is generated from it (crd-strip-descriptions removes
-      # descriptions from deprecated versions, then helm-crd-wrapper wraps
-      # the result). Any drift in templates/ is caught by operator-ci.yml's
-      # generate-crds job, so watching templates/ would be redundant.
+      # descriptions from deprecated versions other than the preferred version,
+      # then helm-crd-wrapper wraps the result). Any drift in templates/ is
+      # caught by operator-ci.yml's generate-crds job, so watching templates/
+      # would be redundant.
       # values.yaml, the description stripping and helm-crd-wrapper only
       # affect descriptions, Helm conditionals and annotations, none of
       # which change the API surface we compare.

@@ -9,7 +9,8 @@
 // the API server against the generated CRDs, which this suite installs from
 // deploy/charts/operator-crds/files/crds: the source the chart's CRD templates
 // are generated from (the templates drop only descriptions of deprecated
-// versions, so the schema enforced is the same).
+// versions other than the preferred version, so the schema enforced is the
+// same).
 package secretsadmission
 
 import (

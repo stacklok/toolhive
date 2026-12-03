@@ -6,12 +6,14 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/version"
 	sigsyaml "sigs.k8s.io/yaml"
 )
 
@@ -71,17 +73,98 @@ spec:
     storage: true
 `
 
+// testDeprecatedKindCRD is a kind deprecated as a whole that still stores the
+// older version: v1beta1 is preferred, v1alpha1 is the storage version.
+const testDeprecatedKindCRD = `---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gadgets.example.dev
+spec:
+  group: example.dev
+  names:
+    kind: Gadget
+    plural: gadgets
+  scope: Namespaced
+  versions:
+  - deprecated: true
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: old kind top
+        properties:
+          spec:
+            description: old kind nested
+            type: string
+        type: object
+    served: true
+    storage: true
+  - deprecated: true
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: preferred top
+        properties:
+          spec:
+            description: preferred nested
+            type: string
+        type: object
+    served: true
+    storage: false
+`
+
+// testMigrationCRD is a kind in the middle of a migration to v1: v1 is new and
+// preferred, v1beta1 is deprecated but still the storage version.
+const testMigrationCRD = `---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: things.example.dev
+spec:
+  group: example.dev
+  names:
+    kind: Thing
+    plural: things
+  scope: Namespaced
+  versions:
+  - name: v1
+    schema:
+      openAPIV3Schema:
+        description: v1 top
+        type: object
+    served: true
+    storage: false
+  - deprecated: true
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: v1alpha1 top
+        type: object
+    served: true
+    storage: false
+  - deprecated: true
+    name: v1beta1
+    schema:
+      openAPIV3Schema:
+        description: v1beta1 top
+        type: object
+    served: true
+    storage: true
+`
+
 func TestProcess(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name       string
+		input      string
 		strip      bool
 		contains   []string
 		notContain []string
 	}{
 		{
 			name:  "strips deprecated version and keeps the current one",
+			input: testCRD,
 			strip: true,
 			contains: []string{
 				"description: new top",
@@ -91,14 +174,29 @@ func TestProcess(t *testing.T) {
 		},
 		{
 			name:     "pass-through keeps everything",
+			input:    testCRD,
 			strip:    false,
 			contains: []string{"old top", "list item", "nested leaf", "map value", "new top"},
+		},
+		{
+			name:       "keeps the preferred version of a kind deprecated as a whole",
+			input:      testDeprecatedKindCRD,
+			strip:      true,
+			contains:   []string{"description: preferred top", "description: preferred nested"},
+			notContain: []string{"old kind top", "old kind nested"},
+		},
+		{
+			name:       "strips a deprecated storage version during a migration",
+			input:      testMigrationCRD,
+			strip:      true,
+			contains:   []string{"description: v1 top"},
+			notContain: []string{"v1alpha1 top", "v1beta1 top"},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			out, err := process([]byte(testCRD), tt.strip)
+			out, err := process([]byte(tt.input), tt.strip)
 			require.NoError(t, err)
 			s := string(out)
 			assert.True(t, strings.HasPrefix(s, "---\n"))
@@ -132,10 +230,10 @@ func TestProcessIsIdempotent(t *testing.T) {
 }
 
 // TestProcessRealCRDs guards the claim that the tool changes nothing but
-// descriptions in deprecated versions. CI only diffs the generated templates
-// against the committed ones, and this tool produces both, so a lossy
-// round-trip (for example after a controller-gen or apiextensions bump) would
-// otherwise pass unnoticed.
+// descriptions in deprecated versions other than the preferred version. CI only
+// diffs the generated templates against the committed ones, and this tool
+// produces both, so a lossy round-trip (for example after a controller-gen or
+// apiextensions bump) would otherwise pass unnoticed.
 func TestProcessRealCRDs(t *testing.T) {
 	t.Parallel()
 
@@ -154,16 +252,65 @@ func TestProcessRealCRDs(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, string(in), string(out))
 
-			// With stripping, every non-deprecated version is unchanged.
+			// With stripping, every non-deprecated version and the preferred
+			// version are unchanged. The preferred version is worked out here
+			// by sorting, not with the tool's helper.
 			stripped, err := process(in, true)
 			require.NoError(t, err)
 			src, dst := parseCRD(t, in), parseCRD(t, stripped)
 			require.Len(t, dst.Spec.Versions, len(src.Spec.Versions))
+			var served []string
+			for _, v := range src.Spec.Versions {
+				if v.Served {
+					served = append(served, v.Name)
+				}
+			}
+			require.NotEmpty(t, served)
+			sort.Slice(served, func(i, j int) bool {
+				return version.CompareKubeAwareVersionStrings(served[i], served[j]) > 0
+			})
 			for i, v := range src.Spec.Versions {
-				if !v.Deprecated {
+				if !v.Deprecated || v.Name == served[0] {
 					assert.Equal(t, v, dst.Spec.Versions[i], "version %s changed", v.Name)
 				}
 			}
+		})
+	}
+}
+
+func TestRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		files   map[string]string
+		wantErr string
+	}{
+		{name: "no YAML files", files: nil, wantErr: "no *.yaml files"},
+		{name: "invalid CRD", files: map[string]string{"bad.yaml": "not: [valid"}, wantErr: "bad.yaml"},
+		{name: "strips and writes", files: map[string]string{"widgets.yaml": testCRD}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			source := t.TempDir()
+			for name, content := range tt.files {
+				require.NoError(t, os.WriteFile(filepath.Join(source, name), []byte(content), 0o600))
+			}
+			// A nested target that does not exist exercises MkdirAll.
+			target := filepath.Join(t.TempDir(), "a", "b")
+
+			err := run(source, target, true)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			want, err := process([]byte(testCRD), true)
+			require.NoError(t, err)
+			got, err := os.ReadFile(filepath.Join(target, "widgets.yaml"))
+			require.NoError(t, err)
+			assert.Equal(t, string(want), string(got))
 		})
 	}
 }

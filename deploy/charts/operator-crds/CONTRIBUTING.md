@@ -8,7 +8,7 @@ Before making a contribution to the Operator-CRDs Chart you will need to ensure 
 
 ## How the CRD templates are generated
 
-`task operator-manifests` writes full CRDs (with all descriptions) to `files/crds`. That directory is the source of truth for the release tarball and the API compatibility check. The files in `templates/` are built from a copy of it in which descriptions are removed from deprecated versions (for example `v1alpha1`), by `cmd/thv-operator/crd-strip-descriptions`. This keeps the Helm release under the 1 MiB Secret limit. Do not edit `templates/` by hand.
+`task operator-manifests` writes full CRDs (with all descriptions) to `files/crds`. That directory is the source of truth for the release tarball and the API compatibility check. The files in `templates/` are built from a copy of it in which descriptions are removed from deprecated versions other than the preferred version (for example `v1alpha1`), by `cmd/thv-operator/crd-strip-descriptions`. This keeps the Helm release under the 1 MiB Secret limit. Do not edit `templates/` by hand.
 
 This buys headroom but does not remove the limit: the CRDs keep growing, and the deprecated versions still carry a full copy of the schema structure. Once `v1alpha1` is no longer served and is removed from the CRDs, the release roughly halves and this step has nothing left to strip.
 

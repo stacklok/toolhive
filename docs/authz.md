@@ -1455,6 +1455,25 @@ an error on one. ToolHive reads every JSON number as a 64-bit floating-point
 value first, so a number with more than about 15 significant digits may be
 rounded, and the rules below apply to the rounded value.
 
+A tool call made from a vMCP code-mode script (`execute_tool_script`) follows
+the same rules. Before the call is authorized, its arguments are encoded as
+JSON and decoded the way a `tools/call` request is, and the backend receives
+that decoded value. An integer the script passes, such as `amount=100`, is
+therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
+it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
+member names in one object that are equal ignoring letter case (`Path` and
+`path`), at any depth, is refused before authorization, as the HTTP path
+refuses such a request, and the script gets an error. A string that is not
+valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
+invalid byte with U+FFFD, so the policy and the backend both see the replaced
+value.
+
+Because a script's integers become JSON numbers, an integer above 2^53 reaches
+the policy and the backend rounded to the nearest 64-bit float, exactly as it
+does over HTTP. Pass large integer IDs from a script as strings. An integer
+beyond the 64-bit integer range is passed as a string, so a decimal method or
+`<` comparison on it is an evaluation error, and the request is denied.
+
 A decimal holds at most four fractional digits and values up to about
 +/-922337203685477.5. A number within that range and with at most four
 fractional digits is converted exactly (the rounded value, see above). Any other

@@ -490,7 +490,8 @@ bounded by running every script in a **sandbox process**:
   tool result, or the script's result). The parent makes the call through the decorator's
   normal path (admission, per-call timeout, telemetry, counters), so the caller's identity
   and credentials never enter the child. Integer and float arguments keep their Go types
-  across the boundary, which Cedar argument policies rely on (Long versus Decimal).
+  across the boundary, so a call reaches the decorator with the same arguments with or
+  without the sandbox.
 - The parent treats the child as untrusted: it answers only calls to the tools the script
   was given, at most `parallelMaxConcurrency` at a time and holding at most 8 MiB of their
   encoded arguments, recovers a tool call that panics, caps every message, and kills the
@@ -546,7 +547,25 @@ The script then fails with an error such as `script result: value contains itsel
 `argument items: value contains itself`, and the tool is not called. The limits are the
 same in the sandbox and with `sandbox: false`.
 
-**Implementation**: `pkg/vmcp/codemode/` (decorator, outcomes, telemetry), `pkg/script/`
+**Tool-call arguments.** Before the decorator passes a call to the inner core's
+`CallTool`, which authorizes it and forwards the arguments to the backend, it encodes
+the arguments as JSON and decodes them the way the MCP parser decodes `tools/call`
+params (`normalizeArguments` in `pkg/vmcp/codemode/arguments.go`). Authorization and
+the backend get that decoded value, so a script's call is decided and executed as the
+same call sent over HTTP would be: every number is a float64, which Cedar reads as a
+decimal (a script integer would otherwise be a Long, which never equals the
+`decimal("...")` a policy compares a JSON number with). Like the HTTP parser, and with
+the same checker (`pkg/mcp.HasAmbiguousJSONMembers`), the decorator refuses two member
+names in one object, at any depth, that are equal ignoring letter case, which Cedar and a
+case-insensitive backend could each read differently. It refuses a value with no JSON
+form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
+from the `data` argument alike, since all of them reach the decorator through the same
+binding. A refused call fails in the script with an error, and the tool is not called.
+Because every number becomes a float64, an integer above 2^53 reaches the backend rounded
+to the nearest float64, as it would over HTTP, so scripts should pass large integer IDs as
+strings. An integer beyond the int64 range is still passed as a string.
+
+**Implementation**: `pkg/vmcp/codemode/` (decorator, argument normalization, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
 
 ## Backend MCP Revision Classification

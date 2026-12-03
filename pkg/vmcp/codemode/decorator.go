@@ -471,7 +471,9 @@ func virtualTool(innerTools []vmcp.Tool) vmcp.Tool {
 // engine itself imposes none — see the [script.Tool].Call contract). The virtual tool is
 // never bound, so a script cannot recurse into execute_tool_script. Every call,
 // including one that fails or is denied, is counted on run, and runs in its own
-// child span of the script span.
+// child span of the script span. Arguments are normalized by normalizeArguments
+// before the inner call, so a call it rejects never reaches authorization or a
+// backend.
 func (d *decorator) bindTools(identity *auth.Identity, tools []vmcp.Tool, run *scriptRun) []script.Tool {
 	out := make([]script.Tool, 0, len(tools))
 	for _, t := range tools {
@@ -485,6 +487,13 @@ func (d *decorator) bindTools(identity *auth.Identity, tools []vmcp.Tool, run *s
 			Call: func(callCtx context.Context, arguments map[string]any) (*mcp.CallToolResult, error) {
 				run.toolCalls.Add(1)
 				callCtx, span := d.cfg.Telemetry.startToolCall(callCtx, name)
+				// Authorization and the backend both get the normalized
+				// arguments, so the backend acts on exactly what was authorized.
+				arguments, err := normalizeArguments(arguments)
+				if err != nil {
+					endToolCall(span, true)
+					return nil, err
+				}
 				if d.cfg.ToolCallTimeout > 0 {
 					var cancel context.CancelFunc
 					callCtx, cancel = context.WithTimeout(callCtx, d.cfg.ToolCallTimeout)

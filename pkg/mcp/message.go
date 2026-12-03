@@ -56,7 +56,7 @@ func decodeMessage(body []byte) (jsonrpc2.Message, error) {
 	}
 	var envelope map[string]json.RawMessage
 	if body[0] != '{' || json.Unmarshal(body, &envelope) != nil ||
-		hasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
+		HasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
 		return nil, ambiguousRequest
 	}
 	if !validMessageEnvelope(envelope) {

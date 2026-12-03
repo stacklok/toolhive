@@ -618,6 +618,10 @@ span, the latest outcome replaces earlier values (last write wins).
 | `gen_ai.operation.name` | string | Always `"execute_tool"` |
 | `gen_ai.tool.call.arguments` | string | Sanitized tool arguments (max 200 chars) |
 
+Argument values under keys that look sensitive (containing `password`, `token`,
+`secret`, `key`, `auth`, `credential`, or `private`, case-insensitive) are
+replaced with `[REDACTED]` at any nesting depth, including inside arrays.
+
 **For `prompts/get`:**
 
 | Attribute | Type | Description |

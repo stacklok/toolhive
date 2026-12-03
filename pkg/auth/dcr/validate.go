@@ -119,8 +119,14 @@ type AuthorizationProbeRequest struct {
 	AllowPrivateIPs bool
 
 	// ServerSuppliedEndpoint selects the strict server-supplied SSRF dial
-	// policy, under which private/loopback/link-local addresses are allowed
-	// only when AllowPrivateIPs is true.
+	// policy, under which private, loopback, and link-local addresses are
+	// allowed only when AllowPrivateIPs is true.
+	//
+	// The zero value (false) mirrors Request.ServerSuppliedEndpoints and uses
+	// the operator-configured host-scoped policy, which permits loopback hosts
+	// and honors INSECURE_DISABLE_URL_VALIDATION. Callers MUST set this to true
+	// whenever AuthorizationEndpoint came from discovery metadata, a remote MCP
+	// server, or any untrusted/non-operator source.
 	ServerSuppliedEndpoint bool
 
 	// CAFilePath is an optional path to a PEM CA bundle added to system roots.
@@ -161,8 +167,14 @@ type TokenProbeRequest struct {
 	AllowPrivateIPs bool
 
 	// ServerSuppliedEndpoint selects the strict server-supplied SSRF dial
-	// policy, under which private/loopback/link-local addresses are allowed
-	// only when AllowPrivateIPs is true.
+	// policy, under which private, loopback, and link-local addresses are
+	// allowed only when AllowPrivateIPs is true.
+	//
+	// The zero value (false) mirrors Request.ServerSuppliedEndpoints and uses
+	// the operator-configured host-scoped policy, which permits loopback hosts
+	// and honors INSECURE_DISABLE_URL_VALIDATION. Callers MUST set this to true
+	// whenever TokenEndpoint came from discovery metadata, a remote MCP server,
+	// or any untrusted/non-operator source.
 	ServerSuppliedEndpoint bool
 
 	// CAFilePath is an optional path to a PEM CA bundle added to system roots.
@@ -240,7 +252,8 @@ func ProbeClientAuthorizationEndpoint(ctx context.Context, req *AuthorizationPro
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return ClientProbeResult{Status: ClientProbeUnverified}, fmt.Errorf("dcr: authorization endpoint probe: %w", err)
+		return ClientProbeResult{Status: ClientProbeUnverified},
+			fmt.Errorf("dcr: authorization endpoint probe: %w", sanitizeURLError(err))
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, authorizationProbeBodyLimit))
@@ -251,7 +264,7 @@ func ProbeClientAuthorizationEndpoint(ctx context.Context, req *AuthorizationPro
 		return ClientProbeResult{
 			Status:     ClientProbeUnverified,
 			HTTPStatus: resp.StatusCode,
-		}, fmt.Errorf("dcr: authorization endpoint probe: read response: %w", err)
+		}, fmt.Errorf("dcr: authorization endpoint probe: read response: %w", sanitizeURLError(err))
 	}
 
 	status, errorCode := classifyAuthorizationProbe(resp.StatusCode, body)
@@ -398,17 +411,17 @@ var errProbeDisabled = errors.New("dcr: registration probe disabled by configura
 //
 // The returned error is non-nil only for an unverified status and says why;
 // it never carries the upstream's response body (see probeErrorAttrs).
-func verifyCachedRegistration(ctx context.Context, req *Request, cached *Resolution) (ClientProbeStatus, error) {
+func verifyCachedRegistration(ctx context.Context, req *Request, cached *Resolution) (ClientProbeResult, error) {
 	switch probe := req.RegistrationProbe.effective(); probe {
 	case ProbeTokenEndpoint:
 		return verifyViaTokenEndpoint(ctx, req, cached)
 	case ProbeAuthorizationEndpoint:
 		return verifyViaAuthorizationEndpoint(ctx, req, cached)
 	case ProbeNone:
-		return ClientProbeUnverified, errProbeDisabled
+		return ClientProbeResult{Status: ClientProbeUnverified}, errProbeDisabled
 	default:
 		// validateResolveInputs rejects unknown values before resolution starts.
-		return ClientProbeUnverified, fmt.Errorf("dcr: unknown registration probe %q", string(probe))
+		return ClientProbeResult{Status: ClientProbeUnverified}, fmt.Errorf("dcr: unknown registration probe %q", string(probe))
 	}
 }
 
@@ -416,13 +429,13 @@ func verifyCachedRegistration(ctx context.Context, req *Request, cached *Resolut
 // registration. The configured token endpoint wins over the cached one,
 // mirroring applyExplicitEndpointOverrides, so a tampered cached endpoint
 // cannot receive the client secret when the operator configured the endpoint.
-func verifyViaTokenEndpoint(ctx context.Context, req *Request, cached *Resolution) (ClientProbeStatus, error) {
+func verifyViaTokenEndpoint(ctx context.Context, req *Request, cached *Resolution) (ClientProbeResult, error) {
 	tokenEndpoint, operatorSupplied := req.TokenEndpoint, true
 	if tokenEndpoint == "" {
 		tokenEndpoint = cached.TokenEndpoint
 		operatorSupplied = networking.AuthorityMatchesAny(tokenEndpoint, req.DiscoveryURL, req.RegistrationEndpoint)
 	}
-	result, err := ProbeClientTokenEndpoint(ctx, &TokenProbeRequest{
+	return ProbeClientTokenEndpoint(ctx, &TokenProbeRequest{
 		TokenEndpoint:           tokenEndpoint,
 		ClientID:                cached.ClientID,
 		ClientSecret:            cached.ClientSecret,
@@ -432,13 +445,12 @@ func verifyViaTokenEndpoint(ctx context.Context, req *Request, cached *Resolutio
 		ServerSuppliedEndpoint:  req.ServerSuppliedEndpoints || !operatorSupplied,
 		CAFilePath:              req.CAFilePath,
 	})
-	return result.Status, err
 }
 
 // verifyViaAuthorizationEndpoint delegates to ProbeClientAuthorizationEndpoint
 // for a cached registration. The configured authorization endpoint wins over
 // the cached one, mirroring verifyViaTokenEndpoint.
-func verifyViaAuthorizationEndpoint(ctx context.Context, req *Request, cached *Resolution) (ClientProbeStatus, error) {
+func verifyViaAuthorizationEndpoint(ctx context.Context, req *Request, cached *Resolution) (ClientProbeResult, error) {
 	authzEndpoint, operatorSupplied := req.AuthorizationEndpoint, true
 	if authzEndpoint == "" {
 		authzEndpoint = cached.AuthorizationEndpoint
@@ -448,10 +460,10 @@ func verifyViaAuthorizationEndpoint(ctx context.Context, req *Request, cached *R
 	if redirectURI == "" {
 		var err error
 		if redirectURI, err = resolveUpstreamRedirectURI(req.RedirectURI, req.Issuer); err != nil {
-			return ClientProbeUnverified, fmt.Errorf("dcr: authorization endpoint probe: %w", err)
+			return ClientProbeResult{Status: ClientProbeUnverified}, fmt.Errorf("dcr: authorization endpoint probe: %w", err)
 		}
 	}
-	result, err := ProbeClientAuthorizationEndpoint(ctx, &AuthorizationProbeRequest{
+	return ProbeClientAuthorizationEndpoint(ctx, &AuthorizationProbeRequest{
 		AuthorizationEndpoint:  authzEndpoint,
 		ClientID:               cached.ClientID,
 		RedirectURI:            redirectURI,
@@ -460,7 +472,6 @@ func verifyViaAuthorizationEndpoint(ctx context.Context, req *Request, cached *R
 		ServerSuppliedEndpoint: req.ServerSuppliedEndpoints || !operatorSupplied,
 		CAFilePath:             req.CAFilePath,
 	})
-	return result.Status, err
 }
 
 // authorizationProbeURL builds the probe's authorization request URL,
@@ -523,12 +534,16 @@ func classifyAuthorizationProbe(statusCode int, body []byte) (ClientProbeStatus,
 	return ClientProbeUnverified, errorCode
 }
 
-// probeErrorAttrs renders why a probe was unverified as log attributes.
-// Both ProbeClientAuthorizationEndpoint and ProbeClientTokenEndpoint already
-// strip upstream response bodies and error_description before returning; this
-// additionally passes the error through SanitizeErrorForLog to strip any
-// URL query or userinfo components.
-func probeErrorAttrs(err error) []any {
+// probeErrorAttrs renders why a probe was unverified as structured log
+// attributes. When the upstream returned an HTTP response (result.HTTPStatus != 0),
+// it emits structured "error_code" and "status" attributes without any raw body.
+// Otherwise (transport failures, refused redirects, unusable endpoints), it
+// passes err through SanitizeErrorForLog, which strips userinfo, query, and
+// fragment components from embedded http(s) and redis(s) URLs.
+func probeErrorAttrs(result ClientProbeResult, err error) []any {
+	if result.HTTPStatus != 0 {
+		return []any{"error_code", result.ErrorCode, "status", result.HTTPStatus}
+	}
 	return []any{"error", SanitizeErrorForLog(err)}
 }
 
@@ -615,7 +630,8 @@ func classifyProbe(err error) ClientProbeResult {
 
 // sanitizeTokenProbeError produces a safe error for an unverified token-endpoint
 // probe without leaking raw upstream response bodies, error_description values,
-// redirect target URLs, or client secrets.
+// redirect target URLs, URL query/userinfo/fragment components, or client
+// secrets, while preserving errors.Is / errors.As on underlying transport causes.
 func sanitizeTokenProbeError(err error, result ClientProbeResult) error {
 	if _, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		if result.ErrorCode != "" {
@@ -629,5 +645,26 @@ func sanitizeTokenProbeError(err error, result ClientProbeResult) error {
 	if oautherr.IsParseError(err) {
 		return errors.New("dcr: token endpoint returned an unparsable response")
 	}
-	return fmt.Errorf("dcr: token endpoint probe: %w", err)
+	return fmt.Errorf("dcr: token endpoint probe: %w", sanitizeURLError(err))
+}
+
+// sanitizeURLError strips userinfo, query, and fragment components from a
+// *url.Error's embedded URL while preserving the underlying Err for errors.Is
+// and errors.As checks (for example context.DeadlineExceeded).
+func sanitizeURLError(err error) error {
+	urlErr, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+	u, parseErr := url.Parse(urlErr.URL)
+	if parseErr != nil {
+		return &url.Error{Op: urlErr.Op, URL: "<redacted>", Err: urlErr.Err}
+	}
+	if u.User == nil && u.RawQuery == "" && u.Fragment == "" {
+		return err
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return &url.Error{Op: urlErr.Op, URL: u.String(), Err: urlErr.Err}
 }

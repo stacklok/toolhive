@@ -836,7 +836,7 @@ func TestAuthorizationProbeErrorAttrs_OmitsServerResponse(t *testing.T) {
 	})
 	req := preloadForAuthorizationProbe(t, newMemoryDCRStore(t), upstream)
 
-	status, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
+	result, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
 		ClientID:                "cached-client-id",
 		ClientSecret:            "cached-client-secret",
 		AuthorizationEndpoint:   upstream.URL + "/authorize",
@@ -844,10 +844,10 @@ func TestAuthorizationProbeErrorAttrs_OmitsServerResponse(t *testing.T) {
 		TokenEndpointAuthMethod: "client_secret_basic",
 		RedirectURI:             upstream.URL + "/oauth/callback",
 	})
-	require.Equal(t, ClientProbeUnverified, status)
+	require.Equal(t, ClientProbeUnverified, result.Status)
 	require.Error(t, reason)
 	assert.NotContains(t, reason.Error(), secretish)
-	assert.Equal(t, []any{"error", "dcr: authorization endpoint answered HTTP 429"}, probeErrorAttrs(reason))
+	assert.Equal(t, []any{"error_code", "", "status", http.StatusTooManyRequests}, probeErrorAttrs(result, reason))
 }
 
 // TestAuthorizationProbeErrorAttrs_RepeatsOnlyTheErrorCode pins that a
@@ -865,17 +865,17 @@ func TestAuthorizationProbeErrorAttrs_RepeatsOnlyTheErrorCode(t *testing.T) {
 	})
 	req := preloadForAuthorizationProbe(t, newMemoryDCRStore(t), upstream)
 
-	status, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
+	result, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
 		ClientID:                "cached-client-id",
 		AuthorizationEndpoint:   upstream.URL + "/authorize",
 		TokenEndpoint:           upstream.URL + "/token",
 		TokenEndpointAuthMethod: "none",
 		RedirectURI:             upstream.URL + "/oauth/callback",
 	})
-	require.Equal(t, ClientProbeUnverified, status)
+	require.Equal(t, ClientProbeUnverified, result.Status)
 	require.Error(t, reason)
 	assert.NotContains(t, reason.Error(), secretish)
-	assert.Equal(t, []any{"error", `dcr: authorization endpoint answered HTTP 400 (error "server_error")`}, probeErrorAttrs(reason))
+	assert.Equal(t, []any{"error_code", "server_error", "status", http.StatusBadRequest}, probeErrorAttrs(result, reason))
 }
 
 // TestResolveCredentials_AuthorizationProbeVerifiesPrivateKeyJWTClients pins
@@ -917,7 +917,7 @@ func TestProbeErrorAttrs_OmitsServerResponse(t *testing.T) {
 					"error": "invalid_request", "error_description": secretish,
 				})
 			},
-			want: []any{"error", `dcr: token endpoint answered HTTP 400 (error "invalid_request")`},
+			want: []any{"error_code", "invalid_request", "status", http.StatusBadRequest},
 		},
 		{
 			name: "non-oauth body",
@@ -925,7 +925,7 @@ func TestProbeErrorAttrs_OmitsServerResponse(t *testing.T) {
 				w.WriteHeader(http.StatusBadGateway)
 				_, _ = w.Write([]byte(secretish))
 			},
-			want: []any{"error", "dcr: token endpoint answered HTTP 502"},
+			want: []any{"error_code", "", "status", http.StatusBadGateway},
 		},
 	}
 	for _, tt := range tests {
@@ -933,16 +933,16 @@ func TestProbeErrorAttrs_OmitsServerResponse(t *testing.T) {
 			t.Parallel()
 			upstream := newProbeUpstream(t, tt.token, http.StatusCreated)
 			req := preloadCachedRegistration(t, newMemoryDCRStore(t), upstream, "client_secret_basic")
-			status, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
+			result, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
 				ClientID:                "cached-client-id",
 				ClientSecret:            "cached-client-secret",
 				TokenEndpoint:           upstream.URL + "/token",
 				TokenEndpointAuthMethod: "client_secret_basic",
 			})
-			require.Equal(t, ClientProbeUnverified, status)
+			require.Equal(t, ClientProbeUnverified, result.Status)
 			require.Error(t, reason)
 			assert.NotContains(t, reason.Error(), secretish, "the returned error must never carry the server's raw text")
-			attrs := probeErrorAttrs(reason)
+			attrs := probeErrorAttrs(result, reason)
 			assert.Equal(t, tt.want, attrs)
 		})
 	}
@@ -979,7 +979,7 @@ func TestVerifyCachedRegistration_InvalidProbeEndpointIsUnverified(t *testing.T)
 			req.RegistrationProbe = tt.probe
 			tt.set(req)
 
-			status, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
+			result, reason := verifyCachedRegistration(context.Background(), req, &Resolution{
 				ClientID:                "cached-client-id",
 				ClientSecret:            "cached-client-secret",
 				AuthorizationEndpoint:   upstream.URL + "/authorize",
@@ -987,7 +987,7 @@ func TestVerifyCachedRegistration_InvalidProbeEndpointIsUnverified(t *testing.T)
 				TokenEndpointAuthMethod: "client_secret_basic",
 				RedirectURI:             upstream.URL + "/oauth/callback",
 			})
-			assert.Equal(t, ClientProbeUnverified, status)
+			assert.Equal(t, ClientProbeUnverified, result.Status)
 			require.Error(t, reason)
 			assert.Zero(t, upstream.tokenRequests.Load(), "the cached token endpoint must not be probed instead")
 			assert.Zero(t, upstream.authzRequests.Load(), "the cached authorization endpoint must not be probed instead")
@@ -1018,9 +1018,9 @@ func TestVerifyCachedRegistration_AuthorizationProbeRedirectURIFallback(t *testi
 		req := preloadForAuthorizationProbe(t, newMemoryDCRStore(t), upstream)
 		req.RedirectURI = "https://proxy.example.com/oauth/callback"
 
-		status, reason := verifyCachedRegistration(context.Background(), req, cached(upstream))
+		result, reason := verifyCachedRegistration(context.Background(), req, cached(upstream))
 		require.NoError(t, reason)
-		assert.Equal(t, ClientProbeLive, status)
+		assert.Equal(t, ClientProbeLive, result.Status)
 		r := upstream.authorizeRequest()
 		require.NotNil(t, r)
 		assert.Equal(t, "https://proxy.example.com/oauth/callback", r.URL.Query().Get("redirect_uri"))
@@ -1033,8 +1033,8 @@ func TestVerifyCachedRegistration_AuthorizationProbeRedirectURIFallback(t *testi
 		req := preloadForAuthorizationProbe(t, newMemoryDCRStore(t), upstream)
 		req.Issuer = "not a url"
 
-		status, reason := verifyCachedRegistration(context.Background(), req, cached(upstream))
-		assert.Equal(t, ClientProbeUnverified, status)
+		result, reason := verifyCachedRegistration(context.Background(), req, cached(upstream))
+		assert.Equal(t, ClientProbeUnverified, result.Status)
 		require.Error(t, reason)
 		assert.Zero(t, upstream.authzRequests.Load(), "no probe without a redirect URI")
 	})
@@ -1402,7 +1402,7 @@ func TestProbeClientAuthorizationEndpoint_Timeout(t *testing.T) {
 	})
 
 	res, err := ProbeClientAuthorizationEndpoint(context.Background(), &AuthorizationProbeRequest{
-		AuthorizationEndpoint: srv.URL + "/authorize",
+		AuthorizationEndpoint: srv.URL + "/authorize?secret_param=authz-query-canary",
 		ClientID:              "cid",
 		RedirectURI:           "https://app.example.com/callback",
 		Timeout:               50 * time.Millisecond,
@@ -1411,6 +1411,7 @@ func TestProbeClientAuthorizationEndpoint_Timeout(t *testing.T) {
 	assert.Zero(t, res.HTTPStatus)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotContains(t, err.Error(), "authz-query-canary", "URL query parameters must not leak in transport errors")
 }
 
 func TestProbeClientTokenEndpoint(t *testing.T) {
@@ -1773,7 +1774,7 @@ func TestProbeClientTokenEndpoint_InputValidationTimeoutAndSSRF(t *testing.T) {
 		})
 
 		res, err := ProbeClientTokenEndpoint(context.Background(), &TokenProbeRequest{
-			TokenEndpoint:           hanging.URL + "/token",
+			TokenEndpoint:           hanging.URL + "/token?secret_param=token-query-canary",
 			ClientID:                "cid",
 			TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodNone,
 			Timeout:                 50 * time.Millisecond,
@@ -1782,6 +1783,7 @@ func TestProbeClientTokenEndpoint_InputValidationTimeoutAndSSRF(t *testing.T) {
 		assert.Zero(t, res.HTTPStatus)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotContains(t, err.Error(), "token-query-canary", "URL query parameters must not leak in transport errors")
 	})
 }
 

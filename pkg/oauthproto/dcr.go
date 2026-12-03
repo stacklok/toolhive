@@ -31,6 +31,14 @@ var registrationErrorCodePattern = regexp.MustCompile(`^[a-z_]{1,40}$`)
 // ErrorCode is populated only when the response body is a JSON object whose
 // "error" member matches ^[a-z_]{1,40}$; raw response bodies and
 // error_description values are never stored on exported fields.
+//
+// Note on Error(): to preserve backward compatibility with existing operator
+// diagnostic messages, Error() intentionally includes the capped (up to 8 KiB)
+// raw upstream response body — unlike the client probes in pkg/auth/dcr, which
+// omit upstream bodies from returned errors. Callers that log to untrusted
+// sinks or surface errors to end users / UIs MUST NOT render Error() verbatim;
+// extract *RegistrationError via errors.As and format from StatusCode,
+// ErrorCode, and Unsupported instead.
 type RegistrationError struct {
 	// StatusCode is the HTTP status code returned by the registration endpoint.
 	StatusCode int

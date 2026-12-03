@@ -513,11 +513,11 @@ func revalidateCachedResolution(
 		return replaceCachedRegistration(ctx, req, redirectURI, scopes, key, replacer, cached)
 	}
 
-	status, reason := verifyCachedRegistration(ctx, req, cached)
-	if status == ClientProbeUnverified {
-		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, reason)
+	result, reason := verifyCachedRegistration(ctx, req, cached)
+	if result.Status == ClientProbeUnverified {
+		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, result, reason)
 	}
-	if status != ClientProbeRejected {
+	if result.Status != ClientProbeRejected {
 		return cached, nil
 	}
 
@@ -569,7 +569,7 @@ func replaceCachedRegistration(
 // private_key_jwt clients and ProbeNone asks for no probe, so those log at
 // Debug on every resolve; any other reason is unexpected and logs at Warn.
 func logUnverifiedRegistration(
-	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, reason error,
+	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, result ClientProbeResult, reason error,
 ) {
 	level := slog.LevelWarn
 	attrs := []any{
@@ -584,7 +584,7 @@ func logUnverifiedRegistration(
 	if errors.Is(reason, errProbeUnsupportedAuthMethod) || errors.Is(reason, errProbeDisabled) {
 		level = slog.LevelDebug
 	} else {
-		attrs = append(attrs, probeErrorAttrs(reason)...)
+		attrs = append(attrs, probeErrorAttrs(result, reason)...)
 	}
 	//nolint:gosec // G706: client_id is public metadata per RFC 7591.
 	slog.Log(ctx, level, "dcr: cached registration not verified; using it as-is", attrs...)

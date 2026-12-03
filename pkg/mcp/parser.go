@@ -113,6 +113,16 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
+		// The body is read below as UTF-8 and forwarded with the client's
+		// headers unchanged. A backend that decodes it by a declared charset
+		// or content coding reads a different message from the same bytes
+		// (in UTF-7, "+ACI-" is a double quote), so such a body is refused.
+		if reason := unreadableRequestEncoding(r.Header); reason != "" {
+			slog.WarnContext(r.Context(), "rejected unreadable MCP request body", "reason", reason)
+			WriteClassificationError(w, nil, ambiguousRequest)
+			return
+		}
+
 		// Read the request body
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -295,6 +305,25 @@ func GetParsedMCPRequest(ctx context.Context) *ParsedMCPRequest {
 // forwarding it unparsed (see requestCarriesBody).
 func shouldParseMCPRequest(r *http.Request) bool {
 	return r.Method == http.MethodPost
+}
+
+// unreadableRequestEncoding returns a fixed reason when a request's headers
+// declare its body in an encoding other than the UTF-8 ParsingMiddleware
+// reads it in: "content_coding" for a content coding other than identity, or
+// "charset" for a charset other than UTF-8 or US-ASCII, or one whose
+// declaration parsers disagree on (see unreadableCharset). It returns an
+// empty string otherwise, including when the request has no Content-Type or
+// names no charset. The reason is fixed so that no header value a client
+// chose is logged. The media type itself is not checked (see
+// shouldParseMCPRequest).
+func unreadableRequestEncoding(header http.Header) string {
+	if contentCoding(header) != "" {
+		return "content_coding"
+	}
+	if _, unreadable := unreadableCharset(header); unreadable {
+		return "charset"
+	}
+	return ""
 }
 
 // requestCarriesBody reports whether r has a non-empty body. When the length

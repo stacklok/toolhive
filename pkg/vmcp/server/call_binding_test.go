@@ -1278,8 +1278,8 @@ func TestCallBinding_RefusalVectors(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &file))
 	require.NotEmpty(t, file.Refusals)
 
-	// The parser refuses what it cannot decode as one JSON-RPC message;
-	// call binding refuses arguments it cannot hash (invalid_arguments) and
+	// The parser refuses what it cannot decode as one JSON-RPC message,
+	// including bytes that are not well-formed UTF-8; call binding refuses arguments it cannot hash (invalid_arguments) and
 	// params it cannot read as dispatch does (invalid_params).
 	const (
 		parseError     = "-32700"
@@ -1303,10 +1303,10 @@ func TestCallBinding_RefusalVectors(t *testing.T) {
 		"top-level string":                            badArguments,
 		"top-level number":                            badArguments,
 		"top-level true":                              badArguments,
-		"invalid UTF-8 in value":                      badParams,
-		"invalid UTF-8 in key":                        badParams,
-		"truncated UTF-8":                             badParams,
-		"UTF-8 encoded surrogate":                     badParams,
+		"invalid UTF-8 in value":                      parseError,
+		"invalid UTF-8 in key":                        parseError,
+		"truncated UTF-8":                             parseError,
+		"UTF-8 encoded surrogate":                     parseError,
 		`lone \ud800`:                                 badParams,
 		`lone \udc00`:                                 badParams,
 		`lone \ud800 in key`:                          badParams,

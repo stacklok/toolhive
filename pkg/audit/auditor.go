@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -71,26 +72,22 @@ type Auditor struct {
 
 // NewAuditorWithTransport creates a new Auditor with the given configuration and transport information.
 // opts set behavior that is configured from Go rather than the serialized Config,
-// such as WithSubjectEnricher.
+// such as WithSubjectEnricher and WithLogger.
+//
+// Without WithLogger the auditor writes to stdout, or to config.LogFile, and
+// every line carries level AUDIT and logger=audit. With WithLogger every event
+// goes to the caller's logger, and a config that sets LogFile is rejected.
 func NewAuditorWithTransport(config *Config, transportType string, opts ...Option) (*Auditor, error) {
-	var logWriter io.Writer = os.Stdout // default to stdout
-
-	if config != nil {
-		w, err := config.GetLogWriter()
-		if err != nil {
-			// Log error and fall back to stdout
-			slog.Error("failed to open audit log file, falling back to stdout",
-				"error", err)
-			return nil, err
-		}
-		logWriter = w
-	}
-
 	o := buildOptions(opts)
+
+	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create audit logger: %w", err)
+	}
 
 	return &Auditor{
 		config:          config,
-		auditLogger:     NewAuditLogger(logWriter),
+		auditLogger:     auditLogger,
 		transportType:   transportType,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
@@ -99,14 +96,15 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 
 // Close releases the auditor's log writer if it implements io.Closer. For a
 // log file this releases the auditor's handle; the file itself closes when the
-// last auditor writing to that path is closed.
+// last auditor writing to that path is closed. An auditor built with
+// WithLogger owns no writer, so Close releases nothing.
 // This should be called when the auditor is no longer needed to properly release resources.
 func (a *Auditor) Close() error {
 	return closeLogWriter(a.logWriter)
 }
 
 func closeLogWriter(logWriter io.Writer) error {
-	if logWriter == os.Stdout || logWriter == os.Stderr {
+	if logWriter == nil || logWriter == os.Stdout || logWriter == os.Stderr {
 		return nil
 	}
 

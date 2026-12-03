@@ -31,15 +31,21 @@ type WorkflowAuditor struct {
 // NewWorkflowAuditor creates a new workflow auditor.
 // If config is nil, creates a default configuration with stdout logging.
 // opts set behavior that is configured from Go rather than the serialized Config,
-// such as WithSubjectEnricher.
+// such as WithSubjectEnricher and WithLogger.
+//
+// Without WithLogger the auditor writes to stdout, or to config.LogFile, and
+// every line carries level AUDIT and logger=audit. With WithLogger every event
+// goes to the caller's logger, and a config that sets LogFile is rejected.
 func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error) {
 	if config == nil {
 		config = DefaultConfig()
 	}
 
-	logWriter, err := config.GetLogWriter()
+	o := buildOptions(opts)
+
+	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create log writer: %w", err)
+		return nil, fmt.Errorf("failed to create audit logger: %w", err)
 	}
 
 	// Use configured component or default to vmcp-composer
@@ -48,10 +54,8 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 		component = "vmcp-composer"
 	}
 
-	o := buildOptions(opts)
-
 	return &WorkflowAuditor{
-		auditLogger:     NewAuditLogger(logWriter),
+		auditLogger:     auditLogger,
 		config:          config,
 		component:       component,
 		logWriter:       logWriter,
@@ -61,7 +65,8 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 
 // Close releases the underlying log writer if it owns a closeable resource.
 // For a log file this releases the auditor's handle; the file itself closes
-// when the last auditor writing to that path is closed.
+// when the last auditor writing to that path is closed. A workflow auditor
+// built with WithLogger owns no writer, so Close releases nothing.
 // This should be called when the workflow auditor is no longer needed.
 func (w *WorkflowAuditor) Close() error {
 	return closeLogWriter(w.logWriter)

@@ -36,29 +36,12 @@ import (
 // subjects.
 type SubjectEnricher func(ctx context.Context) map[string]string
 
-// Option configures an Auditor or a WorkflowAuditor.
-type Option func(*options)
-
-// options holds the settings both auditor constructors accept.
-type options struct {
-	subjectEnricher SubjectEnricher
-}
-
 // WithSubjectEnricher sets the enricher whose subjects are added to every
 // audit event. A nil enricher is ignored.
 func WithSubjectEnricher(enricher SubjectEnricher) Option {
 	return func(o *options) {
 		o.subjectEnricher = enricher
 	}
-}
-
-// buildOptions applies opts to a zero options value.
-func buildOptions(opts []Option) options {
-	var o options
-	for _, opt := range opts {
-		opt(&o)
-	}
-	return o
 }
 
 // reservedSubjectKeys are the subject keys the auditor itself writes. An

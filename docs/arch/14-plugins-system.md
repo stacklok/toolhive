@@ -139,14 +139,39 @@ name clobbering; it is not proof of publisher identity.
 `thv ai-plugin validate <path>` validates a local plugin tree, including each
 bundled skill; see [Skill and plugin validation](../skills-validation.md) for
 the result format and rule IDs. `thv ai-plugin
-build <path>` parses the manifest, packages the complete tree as one tar.gz OCI
+build <path>` validates the path and `--tag` syntax fail-fast via `pkg/oci`,
+parses the manifest, packages the complete tree as one tar.gz OCI
 layer, records the component inventory in the OCI config, and writes the
-artifact to the local plugin OCI store. Local-build metadata distinguishes
-builds from artifacts cached by pull or content inspection.
+artifact to the local plugin OCI store.
+
+Tag resolution shares `pkg/oci` with skills: omitting `--tag` defaults to
+`<plugin-name>:latest`, bare tags (e.g. `--tag v1.0.0`) scope to
+`<plugin-name>:<tag>`, and `name:tag`, `org/name[:tag]`, and registry-qualified
+references are all accepted. Retagging the same plugin overwrites silently
+(including over an unmarked pull-cache entry at a registry-qualified reference);
+overwriting a tag pointing to a different plugin, an unknown/non-plugin
+artifact, or an unmarked non-registry tag fails with HTTP `409 Conflict` unless
+`--force` is passed. Local-build metadata
+(`dev.stacklok.toolhive.local-build`) distinguishes builds from artifacts
+cached by pull or content inspection. Existing legacy bare-tagged builds remain
+listable, removable, and resolvable via fallback lookup.
+
+> **Explicit registry host requirement:** References without an explicit
+> registry host (such as `org/plugin:v1`) are resolved only against the local
+> OCI store and are no longer expanded implicitly to Docker Hub
+> (`index.docker.io`). To pull from Docker Hub, specify the host explicitly
+> (`docker.io/org/plugin:v1` or `index.docker.io/org/plugin:v1`). Registry
+> catalog entries whose OCI package identifier omits a registry host are
+> rejected with HTTP `422`. Pre-existing lockfile entries with an unqualified
+> `resolvedReference` still restore via `sync`, while `upgrade` re-resolves
+> unqualified `source` values locally instead of pulling from Docker Hub.
 
 ### 3. Publishing
 
-`thv ai-plugin push <reference>` publishes a local build. Push is signed by
+`thv ai-plugin push <reference>` publishes a local build and requires an
+explicit registry host (bare tags and registry-less local references like
+`my-plugin:v1.0.0` or `org/my-plugin:v1.0.0` are rejected with HTTP `400`). Push
+is signed by
 default, keylessly unless a key is given: an OIDC identity token can be supplied
 with `--identity-token`, acquired from GitHub Actions OIDC, or acquired through
 an interactive browser sign-in, and `--key` signs with a cosign private key

@@ -3479,12 +3479,16 @@ const docTemplate = `{
             "pkg_api_v1.buildPluginRequest": {
                 "description": "Request to build a plugin from a local directory",
                 "properties": {
+                    "force": {
+                        "description": "Force overwrites an existing local tag even if it points to a different plugin or non-local artifact",
+                        "type": "boolean"
+                    },
                     "path": {
                         "description": "Path to the plugin definition directory",
                         "type": "string"
                     },
                     "tag": {
-                        "description": "OCI tag for the built artifact",
+                        "description": "Tag or OCI reference for the built artifact (bare tags are scoped to \u003cname\u003e:\u003ctag\u003e)",
                         "type": "string"
                     }
                 },
@@ -7069,6 +7073,16 @@ const docTemplate = `{
                         },
                         "description": "Bad Request"
                     },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -7119,10 +7133,10 @@ const docTemplate = `{
         },
         "/api/v1beta/plugins/builds/{tag}": {
             "delete": {
-                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store",
+                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store.\nThe path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.",
                 "parameters": [
                     {
-                        "description": "Artifact tag",
+                        "description": "Artifact tag or reference (may contain '/')",
                         "in": "path",
                         "name": "tag",
                         "required": true,
@@ -7141,6 +7155,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "No Content"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Bad Request"
                     },
                     "404": {
                         "content": {

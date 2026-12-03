@@ -14,6 +14,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/projecttxn"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
@@ -87,20 +88,19 @@ func (s *service) install(
 	}
 
 	// Splice opts.Version as the tag for tag-less OCI-like references.
-	if opts.Version != "" &&
-		strings.ContainsRune(opts.Name, '/') &&
-		!strings.ContainsAny(opts.Name, ":@") {
-		opts.Name = opts.Name + ":" + opts.Version
-	}
+	opts.Name = spliceOCIVersion(opts.Name, opts.Version)
 
-	ref, isOCI, err := parseOCIReference(opts.Name)
-	if err != nil {
-		return nil, httperr.WithCode(
-			fmt.Errorf("invalid OCI reference %q: %w", opts.Name, err),
-			http.StatusBadRequest,
-		)
-	}
-	if isOCI {
+	if strings.ContainsAny(opts.Name, "/:@") {
+		ref, err := oci.ParseRef(opts.Name)
+		if err != nil {
+			return nil, httperr.WithCode(
+				fmt.Errorf("invalid OCI reference %q: %w", opts.Name, err),
+				http.StatusBadRequest,
+			)
+		}
+		if ref.IsLocal() {
+			return s.installFromLocalRef(ctx, opts, scope, ref, alreadyLocked, constraints)
+		}
 		// installFromOCI holds the applicable user-plugin or project
 		// transaction lock across extraction, DB, group, lock-file, and
 		// rollback unless the caller already holds it.
@@ -113,6 +113,20 @@ func (s *service) install(
 	}
 
 	return s.installByName(ctx, opts, scope, alreadyLocked, constraints)
+}
+
+// spliceOCIVersion appends ":<version>" to a tag-less OCI-like reference
+// containing '/' when version is non-empty and name carries no explicit tag or
+// digest.
+func spliceOCIVersion(name, version string) string {
+	if version == "" || !strings.ContainsRune(name, '/') {
+		return name
+	}
+	parsed, err := oci.ParseRef(name)
+	if err != nil || parsed.HasExplicitTag || parsed.IsDigest() {
+		return name
+	}
+	return name + ":" + version
 }
 
 // validateExpectedCanonicalName rejects an install whose resolved plugin name
@@ -294,14 +308,14 @@ func (s *service) installFromRegistryHit(
 	opts.CatalogProvenance = hit.Provenance
 	slog.Info("resolved plugin from registry", "name", opts.Name, "reference", pkg.Reference)
 	opts.Name = pkg.Reference
-	ref, isOCIRef, parseErr := parseOCIReference(pkg.Reference)
+	ref, parseErr := oci.ParseRef(pkg.Reference)
 	if parseErr != nil {
 		return nil, httperr.WithCode(
 			fmt.Errorf("registry returned invalid OCI reference %q: %w", pkg.Reference, parseErr),
 			http.StatusUnprocessableEntity,
 		)
 	}
-	if !isOCIRef || ref == nil {
+	if !ref.HasRegistry() {
 		return nil, httperr.WithCode(
 			fmt.Errorf("registry returned invalid OCI reference %q", pkg.Reference),
 			http.StatusUnprocessableEntity,

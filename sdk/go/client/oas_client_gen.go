@@ -112,6 +112,7 @@ type Invoker interface {
 	// DeletePluginBuild invokes DeletePluginBuild operation.
 	//
 	// Remove a locally-built OCI plugin artifact and its blobs from the local store.
+	// The path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.
 	//
 	// DELETE /api/v1beta/plugins/builds/{tag}
 	DeletePluginBuild(ctx context.Context, params DeletePluginBuildParams) (DeletePluginBuildRes, error)
@@ -1636,6 +1637,7 @@ func (c *Client) sendDeletePlugin(ctx context.Context, params DeletePluginParams
 // DeletePluginBuild invokes DeletePluginBuild operation.
 //
 // Remove a locally-built OCI plugin artifact and its blobs from the local store.
+// The path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.
 //
 // DELETE /api/v1beta/plugins/builds/{tag}
 func (c *Client) DeletePluginBuild(ctx context.Context, params DeletePluginBuildParams) (DeletePluginBuildRes, error) {

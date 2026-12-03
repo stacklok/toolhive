@@ -15,6 +15,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/client"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/projecttxn"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
@@ -709,10 +710,11 @@ func (s *service) clientContentDigest(clientType, dir string) (string, error) {
 	return lockfile.ContentDigestFromDir(dir, exclude...)
 }
 
-// lockableResolvedReference returns ref when it is a valid git:// or OCI
-// reference suitable for a lock entry's resolvedReference, and empty otherwise.
-// Adopted installs from a LayerData/plain-name path may only have the plugin
-// name recorded as Reference, which lock validation would reject.
+// lockableResolvedReference returns ref when it is a valid git:// or
+// registry-qualified OCI reference suitable for a lock entry's
+// resolvedReference, and empty otherwise. Local-only build tags (bare tags,
+// name:tag, org/name:tag) cannot be pulled on another machine and stay empty
+// so sync restores them as local-store pins by digest.
 func lockableResolvedReference(ref string) string {
 	if gitresolver.IsGitReference(ref) {
 		if _, err := gitresolver.ParseGitReference(ref); err == nil {
@@ -720,11 +722,10 @@ func lockableResolvedReference(ref string) string {
 		}
 		return ""
 	}
-	parsed, isOCI, err := parseOCIReference(ref)
-	if err != nil || !isOCI || parsed == nil {
-		return ""
+	if oci.IsRegistryReference(ref) {
+		return ref
 	}
-	return ref
+	return ""
 }
 
 // classifySyncFailure maps an error from the install/uninstall path to an

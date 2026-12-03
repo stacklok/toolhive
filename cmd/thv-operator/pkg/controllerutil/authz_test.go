@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -690,6 +691,68 @@ func getKey(namespace, name string) struct {
 // override semantics for these fields; this test locks the inline half of that
 // promise on the MCPServer / MCPRemoteProxy runner code path, where they were
 // previously dropped on the floor.
+func TestLoadAuthzConfigFromConfigMap_YAMLAliases(t *testing.T) {
+	t.Parallel()
+
+	const header = "version: \"1.0\"\ntype: cedarv1\ncedar:\n  entities_json: \"[]\"\n  policies:\n"
+	scheme := testutil.NewScheme(t)
+
+	tests := []struct {
+		name         string
+		data         string
+		wantErr      string
+		wantPolicies int
+	}{
+		{
+			name: "YAML config parses",
+			data: header +
+				"  - permit(principal, action == Action::\"call_tool\", resource);\n" +
+				"  - permit(principal, action == Action::\"list_tools\", resource);\n",
+			wantPolicies: 2,
+		},
+		{
+			name:         "small aliases still parse",
+			data:         header + "  - &p permit(principal, action, resource);\n  - *p\n",
+			wantPolicies: 2,
+		},
+		{
+			// About 200 KiB that expands to 200 MB of JSON in
+			// sigs.k8s.io/yaml, enough to OOM the operator.
+			name: "alias bomb is rejected before expansion",
+			data: header + "  - &p \"// " + strings.Repeat("A", 20<<10) + "\"\n" +
+				strings.Repeat("  - *p\n", 10000),
+			wantErr: "with its aliases expanded",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cm := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: "authz", Namespace: "default"},
+				Data:       map[string]string{DefaultAuthzKey: tt.data},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
+			ref := &mcpv1beta1.AuthzConfigRef{
+				Type:      mcpv1beta1.AuthzConfigTypeConfigMap,
+				ConfigMap: &mcpv1beta1.ConfigMapAuthzRef{Name: "authz"},
+			}
+
+			cfg, err := LoadAuthzConfigFromConfigMap(context.Background(), c, "default", ref)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, cfg)
+				return
+			}
+			require.NoError(t, err)
+			opts, err := ExtractCedarAuthzOptions(cfg)
+			require.NoError(t, err)
+			assert.Len(t, opts.Policies, tt.wantPolicies)
+		})
+	}
+}
+
 func TestBuildInlineCedarAuthzConfig(t *testing.T) {
 	t.Parallel()
 

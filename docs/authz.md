@@ -436,7 +436,10 @@ Deployment, Service and authorization ConfigMap keep their last valid
 configuration in the meantime.
 
 Inline policies on `MCPServer` and `VirtualMCPServer`, and policies in a
-referenced ConfigMap, are not size-checked.
+referenced ConfigMap, are not size-checked. A referenced ConfigMap written in
+YAML may use anchors and aliases (`&name`, `*name`, `<<:` merge keys), but the
+operator rejects it as malformed if expanding every alias would make the
+config larger than 1 MiB.
 
 For large allowlists, use group or claim membership, or `entitiesJson`,
 instead of listing every value in a policy. Do not split a `forbid ... unless`

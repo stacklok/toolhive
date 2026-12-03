@@ -374,7 +374,7 @@ var _ = Describe("NetworkIsolation", Label("proxy", "network", "isolation", "e2e
 				"--allow-docker-gateway must remove the gateway IP deny rule")
 			Expect(allowConf).To(ContainSubstring("http_access allow docker_gateway_hosts"),
 				"--allow-docker-gateway must grant access to the gateway hostnames")
-			Expect(allowConf).To(ContainSubstring("dstdomain host.docker.internal gateway.docker.internal"))
+			Expect(allowConf).To(ContainSubstring("dstdomain -n host.docker.internal gateway.docker.internal"))
 			Expect(allowConf).To(ContainSubstring("http_access allow docker_gateway_ip"),
 				"--allow-docker-gateway must grant access to the gateway IP")
 		})

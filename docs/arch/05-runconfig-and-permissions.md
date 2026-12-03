@@ -498,6 +498,11 @@ Three formats supported:
 }
 ```
 
+Entries match the host the workload asks the egress proxy for, as text. A
+request for an IP address matches only if that address is itself listed; the
+proxy does not look up the address's reverse DNS name to match it against a
+host-name entry. Both the Squid and Envoy backends behave this way.
+
 **Whitelist ports:**
 ```json
 {

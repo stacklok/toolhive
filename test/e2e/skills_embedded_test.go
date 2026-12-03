@@ -26,13 +26,17 @@ import (
 const (
 	embedBaseSkill   = "e2e-embed-base"
 	embedParentSkill = "e2e-embed-parent"
+	// embedBaseDescription is the first revision's description, which tells
+	// it apart from a later revision pushed to the same tag.
+	embedBaseDescription = "A base skill that is embedded"
 )
 
 // createEmbeddingSkillDir creates a skill directory whose SKILL.md embeds
 // each of requires (toolhive.requires-mode: embedded).
 func createEmbeddingSkillDir(skillName, description string, requires ...string) string {
+	GinkgoHelper()
 	skillDir := filepath.Join(GinkgoT().TempDir(), skillName)
-	ExpectWithOffset(1, os.MkdirAll(skillDir, 0o755)).To(Succeed())
+	Expect(os.MkdirAll(skillDir, 0o755)).To(Succeed())
 
 	skillMD := fmt.Sprintf("---\nname: %s\ndescription: %s\nversion: 0.1.0\n"+
 		"toolhive.requires-mode: embedded\ntoolhive.requires:\n", skillName, description)
@@ -41,44 +45,47 @@ func createEmbeddingSkillDir(skillName, description string, requires ...string) 
 	}
 	skillMD += fmt.Sprintf("---\n\n# %s\n\nLayers rules on top of the embedded dependency.\n", skillName)
 
-	ExpectWithOffset(1, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillMD), 0o644)).To(Succeed())
+	Expect(os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillMD), 0o644)).To(Succeed())
 	return skillDir
 }
 
 // pushEmbeddingSkill builds a skill that embeds depRef and pushes it to
 // ociRegistry, returning its OCI reference.
 func pushEmbeddingSkill(server *e2e.Server, ociRegistry *httptest.Server, skillName, depRef string) string {
+	GinkgoHelper()
 	ociRef := fmt.Sprintf("%s/e2e-test/%s:v0.1.0", ociRegistry.Listener.Addr().String(), skillName)
 
 	skillDir := createEmbeddingSkillDir(skillName, "A skill that embeds its dependency", depRef)
 	buildResp := buildSkill(server, skillDir, ociRef)
 	defer buildResp.Body.Close()
-	ExpectWithOffset(1, buildResp.StatusCode).To(Equal(http.StatusOK))
+	Expect(buildResp.StatusCode).To(Equal(http.StatusOK))
 
 	pushResp := pushSkill(server, ociRef)
 	defer pushResp.Body.Close()
-	ExpectWithOffset(1, pushResp.StatusCode).To(Equal(http.StatusNoContent))
+	Expect(pushResp.StatusCode).To(Equal(http.StatusNoContent))
 
 	return ociRef
 }
 
 // pushEmbeddedPair pushes the base skill and a skill embedding it to a fresh
-// in-process registry, returning their OCI references.
-func pushEmbeddedPair(server *e2e.Server) (baseRef, parentRef string) {
-	ociRegistry := httptest.NewServer(registry.New())
+// in-process registry, returning the registry and their OCI references.
+func pushEmbeddedPair(server *e2e.Server) (ociRegistry *httptest.Server, baseRef, parentRef string) {
+	GinkgoHelper()
+	ociRegistry = httptest.NewServer(registry.New())
 	DeferCleanup(ociRegistry.Close)
-	baseRef = buildAndPushSkill(server, ociRegistry, embedBaseSkill, "A base skill that is embedded")
+	baseRef = buildAndPushSkill(server, ociRegistry, embedBaseSkill, embedBaseDescription)
 	parentRef = pushEmbeddingSkill(server, ociRegistry, embedParentSkill, baseRef)
-	return baseRef, parentRef
+	return ociRegistry, baseRef, parentRef
 }
 
 // loadProjectLock loads projectRoot's lock file through the same validation
 // thv applies.
 func loadProjectLock(projectRoot string) *lockfile.Lockfile {
+	GinkgoHelper()
 	root, err := lockfile.OpenRoot(projectRoot)
-	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	Expect(err).ToNot(HaveOccurred())
 	lf, err := lockfile.Load(root)
-	ExpectWithOffset(1, err).ToNot(HaveOccurred())
+	Expect(err).ToNot(HaveOccurred())
 	return lf
 }
 
@@ -86,12 +93,13 @@ func loadProjectLock(projectRoot string) *lockfile.Lockfile {
 // dep: its SKILL.md renamed so clients do not discover it as a skill, and no
 // sibling install next to the requiring skill.
 func expectEmbeddedCopy(skillsDir, parent, dep string) {
+	GinkgoHelper()
 	embeddedDir := filepath.Join(skillsDir, parent, dep)
-	ExpectWithOffset(1, filepath.Join(skillsDir, parent, "SKILL.md")).To(BeARegularFile())
-	ExpectWithOffset(1, filepath.Join(embeddedDir, "SKILL.embedded.md")).To(BeARegularFile())
-	ExpectWithOffset(1, filepath.Join(embeddedDir, "SKILL.md")).ToNot(BeAnExistingFile(),
+	Expect(filepath.Join(skillsDir, parent, "SKILL.md")).To(BeARegularFile())
+	Expect(filepath.Join(embeddedDir, "SKILL.embedded.md")).To(BeARegularFile())
+	Expect(filepath.Join(embeddedDir, "SKILL.md")).ToNot(BeAnExistingFile(),
 		"an embedded dependency must not keep a SKILL.md clients would discover")
-	ExpectWithOffset(1, filepath.Join(skillsDir, dep)).ToNot(BeAnExistingFile(),
+	Expect(filepath.Join(skillsDir, dep)).ToNot(BeAnExistingFile(),
 		"an embedded dependency must not also be installed as a sibling")
 }
 
@@ -115,8 +123,9 @@ var _ = Describe("Skills embedded dependencies",
 		}
 
 		exitCodeOf := func(err error) int {
+			GinkgoHelper()
 			var exitErr *exec.ExitError
-			ExpectWithOffset(1, errors.As(err, &exitErr)).To(BeTrue(), "expected an *exec.ExitError, got %T: %v", err, err)
+			Expect(errors.As(err, &exitErr)).To(BeTrue(), "expected an *exec.ExitError, got %T: %v", err, err)
 			return exitErr.ExitCode()
 		}
 
@@ -127,7 +136,7 @@ var _ = Describe("Skills embedded dependencies",
 			userSkillsDir := filepath.Join(sharedConfigDir, ".claude", "skills")
 
 			By("Pushing a base skill and a skill that embeds it")
-			_, parentRef := pushEmbeddedPair(apiServer)
+			_, _, parentRef := pushEmbeddedPair(apiServer)
 
 			By("Installing the requiring skill in user scope")
 			installResp := installSkill(apiServer, installSkillRequest{Name: parentRef})
@@ -169,7 +178,7 @@ var _ = Describe("Skills embedded dependencies",
 			projectSkillsDir := filepath.Join(projectRoot, ".claude", "skills")
 
 			By("Pushing a base skill and a skill that embeds it, both unsigned")
-			_, parentRef := pushEmbeddedPair(apiServer)
+			_, _, parentRef := pushEmbeddedPair(apiServer)
 
 			By("Installing the requiring skill with allow_unsigned and expecting a 403")
 			// allow_unsigned covers the requiring skill only: each embedded
@@ -184,7 +193,8 @@ var _ = Describe("Skills embedded dependencies",
 			Expect(string(body)).To(ContainSubstring(embedBaseSkill))
 
 			By("Verifying nothing was embedded or recorded")
-			Expect(filepath.Join(projectSkillsDir, embedParentSkill, embedBaseSkill)).ToNot(BeAnExistingFile())
+			Expect(filepath.Join(projectSkillsDir, embedParentSkill)).ToNot(BeAnExistingFile(),
+				"a rejected install must roll back the requiring skill, embedded copy included")
 			Expect(filepath.Join(projectSkillsDir, embedBaseSkill)).ToNot(BeAnExistingFile())
 			lf := loadProjectLock(projectRoot)
 			Expect(lf.Version).To(Equal(lockfile.CurrentVersion), "a failed embed must not leave a version 2 lock")
@@ -199,7 +209,7 @@ var _ = Describe("Skills embedded dependencies",
 			projectSkillsDir := filepath.Join(projectRoot, ".claude", "skills")
 
 			By("Pushing a base skill and a skill that embeds it")
-			baseRef, parentRef := pushEmbeddedPair(apiServer)
+			ociRegistry, baseRef, parentRef := pushEmbeddedPair(apiServer)
 			baseDigest, err := crane.Digest(baseRef, crane.Insecure)
 			Expect(err).ToNot(HaveOccurred())
 			parentDigest, err := crane.Digest(parentRef, crane.Insecure)
@@ -240,12 +250,26 @@ var _ = Describe("Skills embedded dependencies",
 			Expect(err).To(HaveOccurred(), "the CI gate must not green-light a checkout with nothing installed")
 			Expect(exitCodeOf(err)).To(Equal(2))
 
+			By("Moving the base skill's tag to a new revision")
+			// The registry keeps the first revision addressable by digest, so
+			// only a sync that fetches the pinned digest restores it.
+			Expect(buildAndPushSkill(apiServer, ociRegistry, embedBaseSkill,
+				"A later revision of the base skill")).To(Equal(baseRef))
+			movedDigest, err := crane.Digest(baseRef, crane.Insecure)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(movedDigest).ToNot(Equal(baseDigest), "the tag must now point at a different manifest")
+
 			By("Syncing the project")
 			stdout, stderr, err := thvSkillCmd("sync", "--yes", "--project-root", projectRoot).Run()
 			Expect(err).ToNot(HaveOccurred(), "stdout: %s\nstderr: %s", stdout, stderr)
 
 			By("Verifying the dependency was restored inside the requiring skill")
 			expectEmbeddedCopy(projectSkillsDir, embedParentSkill, embedBaseSkill)
+			embeddedSkillMD := filepath.Join(projectSkillsDir, embedParentSkill, embedBaseSkill, "SKILL.embedded.md")
+			restored, err := os.ReadFile(embeddedSkillMD)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(restored)).To(ContainSubstring(embedBaseDescription),
+				"sync must restore the pinned revision, not the one the tag moved to")
 
 			lf := loadProjectLock(projectRoot)
 			Expect(lf.Version).To(Equal(lockfile.EmbeddedVersion))
@@ -265,6 +289,22 @@ var _ = Describe("Skills embedded dependencies",
 			By("Checking the project is now up to date")
 			stdout, _ = thvSkillCmd("sync", "--check", "--project-root", projectRoot).ExpectSuccess()
 			Expect(stdout).To(ContainSubstring(embedParentSkill))
+
+			By("Deleting only the embedded copy, keeping the requiring skill's files")
+			Expect(os.RemoveAll(filepath.Join(projectSkillsDir, embedParentSkill, embedBaseSkill))).To(Succeed())
+			Expect(filepath.Join(projectSkillsDir, embedParentSkill, "SKILL.md")).To(BeARegularFile())
+			_, _, err = thvSkillCmd("sync", "--check", "--project-root", projectRoot).Run()
+			Expect(err).To(HaveOccurred(), "a missing embedded copy is drift")
+			Expect(exitCodeOf(err)).To(Equal(2))
+
+			By("Repairing the embedded copy with sync")
+			stdout, stderr, err = thvSkillCmd("sync", "--yes", "--project-root", projectRoot).Run()
+			Expect(err).ToNot(HaveOccurred(), "stdout: %s\nstderr: %s", stdout, stderr)
+			expectEmbeddedCopy(projectSkillsDir, embedParentSkill, embedBaseSkill)
+			restored, err = os.ReadFile(embeddedSkillMD)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(string(restored)).To(ContainSubstring(embedBaseDescription))
+			thvSkillCmd("sync", "--check", "--project-root", projectRoot).ExpectSuccess()
 
 			By("Uninstalling the requiring skill")
 			uninstallResp := uninstallScopedSkill(apiServer, embedParentSkill, projectRoot)

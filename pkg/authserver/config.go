@@ -1602,11 +1602,13 @@ type OAuth2UpstreamRunConfig struct {
 // a ClientID.
 //
 // OAuth2 upstreams must set exactly one of DiscoveryURL or
-// RegistrationEndpoint. OIDC upstreams may omit both and derive DiscoveryURL
-// from IssuerURL.
+// RegistrationEndpoint; OIDC upstreams may set at most one. DiscoveryURL
 // points at RFC 8414 / OIDC Discovery metadata from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// endpoint is resolved. On an OAuth2 upstream, RegistrationEndpoint is used
+// directly when the upstream does not publish discovery metadata. On an OIDC
+// upstream, DiscoveryURL is derived from IssuerURL whenever it is omitted, and
+// RegistrationEndpoint, when set, replaces the registration endpoint the
+// discovery document names.
 //
 // SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
 // validated only for HTTPS-or-loopback, but the resolver dials both of its

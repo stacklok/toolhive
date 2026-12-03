@@ -1983,13 +1983,15 @@ _Appears in:_
 
 
 DCRUpstreamConfig configures RFC 7591 Dynamic Client Registration for an
-OAuth2 or OIDC upstream. OAuth2 requires one of DiscoveryURL or
-RegistrationEndpoint; OIDC may omit both and derive discovery from IssuerURL.
+OAuth2 or OIDC upstream. At most one of DiscoveryURL or RegistrationEndpoint
+may be set. OAuth2 requires one of them; OIDC may omit both.
 
-Exactly one of DiscoveryURL or RegistrationEndpoint must be set. DiscoveryURL
-points at an RFC 8414 / OIDC Discovery document from which the registration
-endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-does not publish discovery metadata.
+DiscoveryURL points at an RFC 8414 / OIDC Discovery document from which the
+registration endpoint is resolved. On an OAuth2 upstream,
+RegistrationEndpoint is used directly when the upstream does not publish
+discovery metadata. On an OIDC upstream, discovery is derived from IssuerURL
+whenever DiscoveryURL is omitted, and RegistrationEndpoint, when set,
+replaces the registration endpoint the discovery document names.
 
 The XOR rule uses has() alone (not has() + size() > 0) to keep the rule's
 estimated CEL cost under the apiserver's per-rule static budget. With
@@ -3935,7 +3937,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `issuerUrl` _string_ | IssuerURL is the OIDC issuer URL for automatic endpoint discovery.<br />Must be a valid HTTPS URL. |  | Pattern: `^https://.*$` <br />Required: \{\} <br /> |
 | `clientId` _string_ | ClientID is the OAuth 2.0 client identifier registered with the upstream IdP. |  | Optional: \{\} <br /> |
-| `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID<br />and ClientSecretRef must be omitted. If neither discoveryUrl nor<br />registrationEndpoint is set, discovery is derived from issuerUrl. |  | Optional: \{\} <br /> |
+| `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID<br />and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery<br />is derived from issuerUrl, also when registrationEndpoint is set; the<br />client then registers at registrationEndpoint instead of the endpoint the<br />discovery document names. |  | Optional: \{\} <br /> |
 | `clientSecretRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | ClientSecretRef references a Kubernetes Secret containing the OAuth 2.0 client secret.<br />Optional for public clients using PKCE instead of client secret. |  | Optional: \{\} <br /> |
 | `redirectUri` _string_ | RedirectURI is the callback URL where the upstream IdP will redirect after authentication.<br />When not specified, defaults to `\{resourceUrl\}/oauth/callback` where `resourceUrl` is the<br />URL associated with the resource (e.g., MCPServer or vMCP) using this config.<br />Its hostname must match the browser-facing authorization endpoint (`issuer`, or<br />`authorizationEndpointBaseUrl` when set): the callback is bound to the browser that<br />started the login by a host-only cookie, so a different host rejects every browser login. |  | Optional: \{\} <br /> |
 | `scopes` _string array_ | Scopes are the OAuth scopes to request from the upstream IdP.<br />If not specified, defaults to ["openid", "offline_access"].<br />When using additionalAuthorizationParams with provider-specific refresh token<br />mechanisms (e.g., Google's access_type=offline), set explicit scopes to avoid<br />sending both offline_access and the provider-specific parameter. |  | Optional: \{\} <br /> |

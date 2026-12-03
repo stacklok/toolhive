@@ -2240,8 +2240,10 @@ spec:
                             dcrConfig:
                               description: |-
                                 DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-                                and ClientSecretRef must be omitted. If neither discoveryUrl nor
-                                registrationEndpoint is set, discovery is derived from issuerUrl.
+                                and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+                                is derived from issuerUrl, also when registrationEndpoint is set; the
+                                client then registers at registrationEndpoint instead of the endpoint the
+                                discovery document names.
                               properties:
                                 clientName:
                                   description: |-
@@ -8093,8 +8095,10 @@ spec:
                             dcrConfig:
                               description: |-
                                 DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-                                and ClientSecretRef must be omitted. If neither discoveryUrl nor
-                                registrationEndpoint is set, discovery is derived from issuerUrl.
+                                and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+                                is derived from issuerUrl, also when registrationEndpoint is set; the
+                                client then registers at registrationEndpoint instead of the endpoint the
+                                discovery document names.
                               properties:
                                 clientName:
                                   description: |-

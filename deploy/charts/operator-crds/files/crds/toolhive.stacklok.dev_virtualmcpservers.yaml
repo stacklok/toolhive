@@ -1964,10 +1964,10 @@ spec:
                               type: object
                             insecureAllowHTTP:
                               description: |-
-                                InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                                for this upstream. Only for in-cluster development environments (e.g. an
-                                OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                                available. Never set this in production.
+                                InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                                endpoint URLs for this upstream. Only for in-cluster development
+                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                                where TLS is not available. Never set this in production.
                               type: boolean
                             omitScopeOnRefresh:
                               description: |-
@@ -3123,6 +3123,17 @@ spec:
                           Enabled turns code mode on. When false (the default), execute_tool_script is not
                           advertised in tools/list and scripts cannot be executed.
                         type: boolean
+                      maxConcurrentScripts:
+                        default: 2
+                        description: |-
+                          MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+                          server; another script waits for a free slot until its deadline. A script holds
+                          its slot until it ends, including while it waits on backends. Defaults to 2 if
+                          unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+                          on the total, so size the pod's memory limit for the expected number of
+                          concurrent scripts. Applies only when sandbox is enabled.
+                        minimum: 0
+                        type: integer
                       parallelMaxConcurrency:
                         default: 10
                         description: |-
@@ -3130,6 +3141,16 @@ spec:
                           may run concurrently. Defaults to 10 if unset or zero.
                         minimum: 1
                         type: integer
+                      sandbox:
+                        default: true
+                        description: |-
+                          Sandbox runs every script in a separate process with a 128 MiB memory limit
+                          (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+                          Setting it to false runs scripts inside the vMCP process with no memory bound:
+                          one script can then allocate until the pod is OOM-killed, failing every request
+                          it serves. Disable it only when every client that can call execute_tool_script is
+                          fully trusted.
+                        type: boolean
                       stepLimit:
                         default: 100000
                         description: |-
@@ -7803,10 +7824,10 @@ spec:
                               type: object
                             insecureAllowHTTP:
                               description: |-
-                                InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                                for this upstream. Only for in-cluster development environments (e.g. an
-                                OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                                available. Never set this in production.
+                                InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                                endpoint URLs for this upstream. Only for in-cluster development
+                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                                where TLS is not available. Never set this in production.
                               type: boolean
                             omitScopeOnRefresh:
                               description: |-
@@ -8962,6 +8983,17 @@ spec:
                           Enabled turns code mode on. When false (the default), execute_tool_script is not
                           advertised in tools/list and scripts cannot be executed.
                         type: boolean
+                      maxConcurrentScripts:
+                        default: 2
+                        description: |-
+                          MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+                          server; another script waits for a free slot until its deadline. A script holds
+                          its slot until it ends, including while it waits on backends. Defaults to 2 if
+                          unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+                          on the total, so size the pod's memory limit for the expected number of
+                          concurrent scripts. Applies only when sandbox is enabled.
+                        minimum: 0
+                        type: integer
                       parallelMaxConcurrency:
                         default: 10
                         description: |-
@@ -8969,6 +9001,16 @@ spec:
                           may run concurrently. Defaults to 10 if unset or zero.
                         minimum: 1
                         type: integer
+                      sandbox:
+                        default: true
+                        description: |-
+                          Sandbox runs every script in a separate process with a 128 MiB memory limit
+                          (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+                          Setting it to false runs scripts inside the vMCP process with no memory bound:
+                          one script can then allocate until the pod is OOM-killed, failing every request
+                          it serves. Disable it only when every client that can call execute_tool_script is
+                          fully trusted.
+                        type: boolean
                       stepLimit:
                         default: 100000
                         description: |-

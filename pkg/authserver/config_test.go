@@ -246,6 +246,9 @@ func TestConfigValidate(t *testing.T) {
 		{name: "OAuth2 with oidc_config set rejects", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "test", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream, OIDCConfig: validOIDCUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}, wantErr: true, errMsg: "oidc_config must not be set"},
 
 		{name: "OAuth2 HTTP endpoints require an upstream or global insecure allow flag", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: &upstream.OAuth2Config{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"}, AuthorizationEndpoint: "http://idp.default.svc.cluster.local/authorize", TokenEndpoint: "http://idp.default.svc.cluster.local/token", InsecureAllowHTTP: true}}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "OAuth2 HTTP userinfo endpoint passes with the upstream insecure allow flag", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: &upstream.OAuth2Config{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"}, AuthorizationEndpoint: "https://idp.example.com/authorize", TokenEndpoint: "https://idp.example.com/token", UserInfo: &upstream.UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"}, InsecureAllowHTTP: true}}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "OAuth2 HTTP userinfo endpoint passes with the global insecure allow flag", config: Config{Issuer: "https://example.com", InsecureAllowHTTP: true, KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: &upstream.OAuth2Config{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"}, AuthorizationEndpoint: "https://idp.example.com/authorize", TokenEndpoint: "https://idp.example.com/token", UserInfo: &upstream.UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"}}}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "OAuth2 HTTP userinfo endpoint without an insecure allow flag rejects", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: &upstream.OAuth2Config{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"}, AuthorizationEndpoint: "https://idp.example.com/authorize", TokenEndpoint: "https://idp.example.com/token", UserInfo: &upstream.UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"}}}}, AllowedAudiences: []string{"https://mcp.example.com"}}, wantErr: true, errMsg: `upstream "default": invalid userinfo config: endpoint_url with http scheme requires loopback address`},
 		{name: "OIDC HTTP issuer requires an upstream or global insecure allow flag", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOIDC, OIDCConfig: &upstream.OIDCConfig{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"}, Issuer: "http://idp.default.svc.cluster.local", InsecureAllowHTTP: true}}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
 
 		// BaselineClientScopes subset gate (mirrors RunConfig.Validate but on the
@@ -3186,6 +3189,167 @@ func TestRunConfigValidate_TrustedIssuers(t *testing.T) {
 			t.Parallel()
 			cfg := RunConfig{Issuer: "https://example.com", TrustedIssuers: tt.issuers}
 			assertError(t, cfg.Validate(), tt.wantErr, tt.errMsg)
+		})
+	}
+}
+
+// TestRunConfigValidate_ClaimBindingNeedsWAG asserts that RunConfig.Validate
+// refuses a claim binding unless accepted_assertion_types is exactly [wag], in
+// both the canonical and the legacy layout.
+func TestRunConfigValidate_ClaimBindingNeedsWAG(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://mcp.example.com"
+	bindings := []tokenexchange.JWTBearerSubjectBinding{{
+		Claim: &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{resource},
+	}}
+	// Every row declares a valid tenancy for its types, so only the
+	// claim-binding rule under test can refuse it: a tenant claim for exactly
+	// [wag], the single-tenant acknowledgement for a mixed list with wag.
+	wagOnly := func(types []tokenexchange.JWTBearerAssertionType) bool {
+		return slices.Equal(types, []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG})
+	}
+	tenantClaim := func(types []tokenexchange.JWTBearerAssertionType) *tokenexchange.JWTBearerClaimMatch {
+		if wagOnly(types) {
+			return &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+		}
+		return nil
+	}
+	singleTenant := func(types []tokenexchange.JWTBearerAssertionType) bool {
+		return !wagOnly(types) && slices.Contains(types, tokenexchange.JWTBearerAssertionTypeWAG)
+	}
+	canonical := func(types []tokenexchange.JWTBearerAssertionType) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers:   []tokenexchange.TrustedIssuer{{Name: "platform", IssuerURL: "https://platform.example.com"}},
+			InboundGrants: &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
+					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+					TenantClaim: tenantClaim(types), SingleTenantIssuer: singleTenant(types),
+				}},
+			}},
+		}
+	}
+	legacy := func(types []tokenexchange.JWTBearerAssertionType) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers: []tokenexchange.TrustedIssuer{{
+				IssuerURL: "https://platform.example.com",
+				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+					MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+					TenantClaim: tenantClaim(types), SingleTenantIssuer: singleTenant(types),
+				},
+			}},
+		}
+	}
+	const wantErr = `trusted_issuers: issuer_url "https://platform.example.com": ` +
+		`jwt_bearer_grant.subject_bindings with a claim require accepted_assertion_types [wag]`
+	jwtBearer := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeJWTBearer}
+	wag := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG}
+	tests := []struct {
+		name    string
+		cfg     RunConfig
+		wantErr string
+	}{
+		{name: "canonical layout with unset types", cfg: canonical(nil), wantErr: wantErr},
+		{name: "canonical layout with jwt_bearer", cfg: canonical(jwtBearer), wantErr: wantErr},
+		{name: "canonical layout with wag", cfg: canonical(wag)},
+		{name: "legacy layout with unset types", cfg: legacy(nil), wantErr: wantErr},
+		{name: "legacy layout with jwt_bearer", cfg: legacy(jwtBearer), wantErr: wantErr},
+		{name: "legacy layout with wag", cfg: legacy(wag)},
+		{
+			name: "claim binding resource outside allowed_audiences is named by its claim",
+			cfg: func() RunConfig {
+				cfg := legacy(wag)
+				cfg.AllowedAudiences = []string{"https://other.example.com"}
+				return cfg
+			}(),
+			wantErr: `trusted_issuers: issuer_url "https://platform.example.com": ` +
+				`jwt_bearer_grant claim "roles"="db" resource "` + resource + `" is not in allowed_audiences`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.cfg.Validate()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+// TestRunConfig_WAGTenancyReachesPolicy pins that the canonical and the legacy
+// layout carry tenant_claim and single_tenant_issuer into the policy, with a
+// copy of the claim, and that a policy without either is refused.
+func TestRunConfig_WAGTenancyReachesPolicy(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://mcp.example.com"
+	wag := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG}
+	bindings := []tokenexchange.JWTBearerSubjectBinding{{Subject: "agent", AllowedResources: []string{resource}}}
+	canonical := func(tenant *tokenexchange.JWTBearerClaimMatch, single bool) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers:   []tokenexchange.TrustedIssuer{{Name: "platform", IssuerURL: "https://platform.example.com"}},
+			InboundGrants: &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
+					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: wag,
+					TenantClaim: tenant, SingleTenantIssuer: single,
+				}},
+			}},
+		}
+	}
+	legacy := func(tenant *tokenexchange.JWTBearerClaimMatch, single bool) RunConfig {
+		return RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			TrustedIssuers: []tokenexchange.TrustedIssuer{{
+				IssuerURL: "https://platform.example.com",
+				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+					MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: wag,
+					TenantClaim: tenant, SingleTenantIssuer: single,
+				},
+			}},
+		}
+	}
+	const wantErr = `trusted_issuers: issuer_url "https://platform.example.com": jwt_bearer_grant accepts wag, ` +
+		"so it must set tenant_claim (the claim that names this server's tenant at a shared agent platform) " +
+		"or single_tenant_issuer: true (the issuer signs for this server's tenant only)"
+	layouts := map[string]func(*tokenexchange.JWTBearerClaimMatch, bool) RunConfig{"canonical": canonical, "legacy": legacy}
+	for name, build := range layouts {
+		t.Run(name+" tenant claim", func(t *testing.T) {
+			t.Parallel()
+			tenant := &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+			cfg := build(tenant, false)
+			require.NoError(t, cfg.Validate())
+
+			normalized, err := NormalizeInboundGrants(&cfg)
+			require.NoError(t, err)
+			got := normalized.TrustedIssuers[0].JWTBearerGrant.TenantClaim
+			require.NotNil(t, got)
+			assert.Equal(t, *tenant, *got)
+			assert.NotSame(t, tenant, got, "the policy holds a copy")
+		})
+		t.Run(name+" single tenant issuer", func(t *testing.T) {
+			t.Parallel()
+			cfg := build(nil, true)
+			require.NoError(t, cfg.Validate())
+
+			normalized, err := NormalizeInboundGrants(&cfg)
+			require.NoError(t, err)
+			assert.True(t, normalized.TrustedIssuers[0].JWTBearerGrant.SingleTenantIssuer)
+			assert.Nil(t, normalized.TrustedIssuers[0].JWTBearerGrant.TenantClaim)
+		})
+		t.Run(name+" neither", func(t *testing.T) {
+			t.Parallel()
+			cfg := build(nil, false)
+			require.EqualError(t, cfg.Validate(), wantErr)
 		})
 	}
 }

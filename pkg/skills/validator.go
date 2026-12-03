@@ -206,6 +206,12 @@ func collectWarnings(result *ParseResult, content []byte) []Finding {
 			"allowed-tools uses comma-delimited format, which is a ToolHive extension; "+
 				"the Agent Skills spec defines space-delimited as the canonical format")
 	}
+	if fm, _, _, err := extractFrontmatter(content); err == nil && fm.RequiresMode != "" &&
+		RequiresMode(fm.RequiresMode) != RequiresModeSibling && RequiresMode(fm.RequiresMode) != RequiresModeEmbedded {
+		add(RuleUnknownRequiresMode,
+			fmt.Sprintf("toolhive.requires-mode %q is not recognized; dependencies install as separate skills",
+				fm.RequiresMode))
+	}
 	lineCount := bytes.Count(content, []byte("\n")) + 1
 	if lineCount > RecommendedMaxSkillMDLines {
 		add(RuleSkillMDTooLong,

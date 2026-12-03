@@ -490,6 +490,8 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 //   - StatusReporter: Serve assigns ServerConfig.StatusReporter to the Server field
 //     directly; nothing reads Config.StatusReporter on the Serve path, so mapping it here
 //     would be dead.
+//   - Aggregator, Authz, ConnectAnswerer: core collaborators and options, fed to core.New
+//     through deriveCoreConfig, not the transport.
 //   - SessionFactory, OptimizerFactory, OptimizerConfig: the vMCP session manager is
 //     built directly in Serve from ServerConfig.SessionManagerConfig (a pre-built
 //     *sessionmanager.FactoryConfig that carries the session factory and optimizer

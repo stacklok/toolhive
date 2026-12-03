@@ -65,7 +65,7 @@ type Telemetry struct {
 //   - toolhive_vmcp_script_tool_calls: histogram of inner tool calls started per script, attribute status.
 //   - toolhive_vmcp_script_parallel_tasks: counter of callables started by parallel(), attribute status.
 //
-// status holds one of the four [ScriptOutcome] values. It also creates a
+// status holds one of the five [ScriptOutcome] values. It also creates a
 // codemode.ExecuteToolScript span per script and a codemode.CallTool child span
 // per inner tool call. A nil provider is replaced by a no-op one.
 func NewTelemetry(mp metric.MeterProvider, tp trace.TracerProvider) (*Telemetry, error) {

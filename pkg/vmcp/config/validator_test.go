@@ -1287,6 +1287,33 @@ func TestValidator_ValidateOperationalTimeouts(t *testing.T) {
 	}
 }
 
+func TestValidateCodeMode(t *testing.T) {
+	t.Parallel()
+	zero, two, negative := 0, 2, -1
+	tests := []struct {
+		name    string
+		in      *CodeModeConfig
+		wantErr bool
+	}{
+		{name: "unset", in: nil},
+		{name: "maxConcurrentScripts unset", in: &CodeModeConfig{Enabled: true}},
+		{name: "zero maxConcurrentScripts removes the cap", in: &CodeModeConfig{MaxConcurrentScripts: &zero}},
+		{name: "positive maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &two}},
+		{name: "negative maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &negative}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateCodeMode(tt.in)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "codeMode.maxConcurrentScripts must not be negative")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestValidateAuthServerIntegration(t *testing.T) {
 	t.Parallel()
 

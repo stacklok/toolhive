@@ -184,6 +184,10 @@ func (s *service) getContentFromOCI(ctx context.Context, ref string) (*skills.Sk
 			)
 		}
 
+		if err := skills.ValidateOCIRegistryHost(ociRef); err != nil {
+			return nil, err
+		}
+
 		qualifiedRef := qualifiedOCIRef(ociRef)
 		pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
 		defer cancel()

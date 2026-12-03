@@ -15,6 +15,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
@@ -28,6 +29,20 @@ import (
 // identity's access token is bound to one call (pkg/vmcp/callbinding) and the
 // name dispatches to a composite tool or to a backend other than the one the
 // token names.
+//
+// With sign-in tools enabled (aggregator.WithSignInTools), a backend whose
+// upstream provider identity has not connected is answered without calling it:
+// its sign-in tool returns the backend's *authtypes.DelegatedAuthRequiredError,
+// and the sign-in name of a backend that is no longer pending, called without
+// a call-bound token, gets a text result (see unadvertisedCall).
+//
+// When a ConnectAnswerer is configured, a *authtypes.DelegatedAuthRequiredError
+// from the sign-in tool or from a real tool's backend call is passed to it, and
+// a non-nil answer (a *vmcp.URLElicitationRequiredError) is returned in its
+// place. A nil answer or an answerer error keeps the original error.
+// ErrDelegatedCredentialUnavailable, an error that already carries a denial
+// (vmcp.ErrAuthorizationFailed) or a URL elicitation, composite tool steps,
+// resources/read and prompts/get are never converted.
 //
 // "Unadvertised" here means the AGGREGATION view that ListTools filters — NOT
 // the routing table, which intentionally holds more (see the advertised-view
@@ -69,7 +84,8 @@ func (c *coreVMCP) CallTool(
 	advertised := advertisedToolsWith(agg, composites)
 	tool := findAdvertisedTool(advertised, name)
 
-	if err := c.authorizeToolCall(ctx, identity, name, argsCopy, tool); err != nil {
+	if err := c.authorizeToolCall(ctx, identity, name, argsCopy,
+		toolForAuthorization(identity, agg, tool, name)); err != nil {
 		return nil, err
 	}
 
@@ -94,7 +110,7 @@ func (c *coreVMCP) CallTool(
 	// advertised name. That alias exists for workflow step definitions and keeps
 	// working there, inside the composer.
 	if tool == nil {
-		return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
+		return c.answerUnadvertised(ctx, identity, agg, name, argsCopy)
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
@@ -106,6 +122,9 @@ func (c *coreVMCP) CallTool(
 		if err := checkCallBinding(ctx, identity, name, nil); err != nil {
 			return nil, err
 		}
+		// A composite step's authorization error is not converted: a retry after
+		// the connect would re-run the whole workflow, repeating steps that
+		// already had side effects.
 		engine := c.composerFactory(agg.RoutingTable, agg.Tools)
 		return executeComposite(ctx, identity, engine, def, argsCopy)
 	}
@@ -113,6 +132,21 @@ func (c *coreVMCP) CallTool(
 	// Backend tool: route through a session router bound to the fresh table. The
 	// backend client translates the advertised name to the backend's capability
 	// name internally (client.go:772), mirroring the legacy tool handler.
+	// The sign-in tool is not in the routing table and never reaches its backend:
+	// the call binding is checked against the tool's own backend, then answered.
+	if tool.SignIn != nil {
+		if err := checkCallBinding(ctx, identity, name, &vmcp.BackendTarget{WorkloadID: tool.BackendID}); err != nil {
+			return nil, err
+		}
+		if err := requireNoSignInArgs(name, argsCopy); err != nil {
+			return nil, err
+		}
+		result, err := answerSignIn(agg, tool.BackendID)
+		if err != nil {
+			return nil, c.connectAnswer(ctx, identity, tool.BackendID, name, err)
+		}
+		return result, nil
+	}
 	target, err := router.NewSessionRouter(agg.RoutingTable).RouteTool(ctx, name)
 	if err != nil {
 		if errors.Is(err, router.ErrToolNotFound) {
@@ -136,10 +170,57 @@ func (c *coreVMCP) CallTool(
 
 	result, err := c.backendClient.CallTool(ctx, target, name, argsCopy, metaCopy, paramHeaders)
 	if err != nil {
-		return nil, err
+		return nil, c.connectAnswer(ctx, identity, target.WorkloadID, name, err)
 	}
 	result.BackendID = target.WorkloadID
 	return result, nil
+}
+
+// connectAnswer returns the URL elicitation answer for err when err carries a
+// *authtypes.DelegatedAuthRequiredError and an answerer is configured and
+// returns one. In every other case, including an answerer that returns nil or
+// fails, it returns err. An err that already carries a denial
+// (vmcp.ErrAuthorizationFailed) or a URL elicitation is returned as it is
+// without calling the answerer, because the renderers rank both above the
+// delegated authorization-required error. The identity is never logged.
+func (c *coreVMCP) connectAnswer(
+	ctx context.Context, identity *auth.Identity, backendID, name string, err error,
+) error {
+	var authReq *authtypes.DelegatedAuthRequiredError
+	if c.connectAnswerer == nil || !errors.As(err, &authReq) || authReq == nil {
+		return err
+	}
+	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+		slog.DebugContext(ctx, "connect answerer skipped; the error is a denial",
+			"provider", authReq.Provider, "backend", backendID, "reason", "denied")
+		return err
+	}
+	if _, ok := vmcp.URLElicitationFromError(err); ok {
+		slog.DebugContext(ctx, "connect answerer skipped; the error already carries an answer",
+			"provider", authReq.Provider, "backend", backendID, "reason", "already_answered")
+		return err
+	}
+	answer, answerErr := c.connectAnswerer(ctx, vmcp.ConnectRequest{
+		Identity:  identity,
+		Provider:  authReq.Provider,
+		BackendID: backendID,
+		ToolName:  name,
+	})
+	switch {
+	case answerErr != nil:
+		slog.DebugContext(ctx, "connect answerer failed; keeping the authorization error",
+			"provider", authReq.Provider, "backend", backendID, "reason", "answerer_error", "error", answerErr)
+	case answer == nil:
+		slog.DebugContext(ctx, "connect answerer gave no answer; keeping the authorization error",
+			"provider", authReq.Provider, "backend", backendID, "reason", "no_answer")
+	default:
+		if _, ok := vmcp.URLElicitationFromError(answer); ok {
+			return answer
+		}
+		slog.DebugContext(ctx, "connect answerer gave an unusable answer; keeping the authorization error",
+			"provider", authReq.Provider, "backend", backendID, "reason", "invalid_answer")
+	}
+	return err
 }
 
 // checkCallBinding holds a call made with a call-bound access token (see

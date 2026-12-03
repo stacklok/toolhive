@@ -651,7 +651,8 @@ components:
                 accepted_assertion_types:
                     description: |-
                         AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-                        for the canonical config path; unset accepts both jwt_bearer and id_jag.
+                        for the canonical config path; unset accepts both jwt_bearer and id_jag,
+                        and wag only when listed.
                     items:
                         $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerAssertionType'
                     type: array
@@ -665,11 +666,15 @@ components:
                     type: string
                 max_assertion_age:
                     type: string
+                single_tenant_issuer:
+                    type: boolean
                 subject_bindings:
                     items:
                         $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerSubjectBinding'
                     type: array
                     uniqueItems: false
+                tenant_claim:
+                    $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch'
             type: object
         AuthenticationOAuth2UpstreamRunConfig:
             description: |-
@@ -732,10 +737,10 @@ components:
                     $ref: '#/components/schemas/AuthenticationIdentityFromTokenRunConfig'
                 insecure_allow_http:
                     description: |-
-                        InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                        for this upstream. Only for in-cluster development environments (e.g. an
-                        OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                        available. Never set this in production.
+                        InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                        endpoint URLs for this upstream. Only for in-cluster development
+                        environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                        where TLS is not available. Never set this in production.
                     type: boolean
                 omit_scope_on_refresh:
                     description: |-
@@ -1275,10 +1280,22 @@ components:
             enum:
                 - jwt_bearer
                 - id_jag
+                - wag
             type: string
             x-enum-varnames:
                 - JWTBearerAssertionTypeJWTBearer
                 - JWTBearerAssertionTypeIDJAG
+                - JWTBearerAssertionTypeWAG
+        AuthenticationServerTokenExchangeJWTBearerClaimMatch:
+            description: |-
+                TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+                of the same names for the canonical config path.
+            properties:
+                name:
+                    type: string
+                value:
+                    type: string
+            type: object
         AuthenticationServerTokenExchangeJWTBearerSubjectBinding:
             properties:
                 allowed_resources:
@@ -1286,6 +1303,8 @@ components:
                         type: string
                     type: array
                     uniqueItems: false
+                claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
                 subject:
                     type: string
             type: object
@@ -5174,6 +5193,19 @@ components:
                     description: TokenURL is the OAuth 2.0 token endpoint URL
                     type: string
             type: object
+        TokenExchangeJWTBearerClaimMatch:
+            description: |-
+                TenantClaim names this server's tenant at a shared agent platform. A WAG
+                must carry it as a JSON string exactly equal to Value (case-sensitive, no
+                trimming; arrays and non-strings never match) before any binding is
+                evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+                that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+            properties:
+                name:
+                    type: string
+                value:
+                    type: string
+            type: object
         TokenExchangeJWTBearerGrantPolicy:
             description: |-
                 JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
@@ -5193,12 +5225,18 @@ components:
                         redeemed on the credential-free plain path; set {jwt_bearer} to refuse
                         ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
                         accepted: AcceptedAudiences, when set, must include it, and when empty
-                        the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+                        the issuer must not also be an allowed audience. wag is opt-in only and
+                        never part of the default; listing it triggers the same issuer-audience
+                        rule, and listing it together with jwt_bearer requires an empty
+                        AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+                        accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+                        exactly one of TenantClaim and SingleTenantIssuer. See
                         docs/arch/17-token-exchange-delegation.md.
                     items:
                         enum:
                             - jwt_bearer
                             - id_jag
+                            - wag
                         type: string
                     type: array
                     uniqueItems: false
@@ -5212,11 +5250,13 @@ components:
                         identifier — a bare resource audience is deliberately not accepted
                         here, that would let any RFC 8707 resource-scoped token satisfy the
                         grant instead of only tokens minted for this AS. When empty, the plain
-                        JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-                        the token endpoint and this server's issuer identifier, unless the issuer
-                        is also an allowed resource audience. A configured list replaces both
-                        defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-                        one value matches; the ID-JAG grant refuses any "aud" array with more
+                        JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+                        grants accept the token endpoint and this server's issuer identifier,
+                        unless the issuer is also an allowed resource audience. A configured
+                        list replaces those defaults for every enabled assertion form, plain
+                        included, and must be empty when both jwt_bearer and wag are listed.
+                        The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+                        matches; the ID-JAG and WAG grants refuse any "aud" array with more
                         than one value.
                     items:
                         type: string
@@ -5224,11 +5264,18 @@ components:
                     uniqueItems: false
                 max_assertion_age:
                     type: string
+                single_tenant_issuer:
+                    description: |-
+                        SingleTenantIssuer states that the issuer signs WAGs for this server's
+                        tenant only, so no claim is required. It changes no redemption behaviour.
+                    type: boolean
                 subject_bindings:
                     items:
                         $ref: '#/components/schemas/TokenExchangeJWTBearerSubjectBinding'
                     type: array
                     uniqueItems: false
+                tenant_claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
             type: object
         TokenExchangeJWTBearerSubjectBinding:
             properties:
@@ -5237,6 +5284,8 @@ components:
                         type: string
                     type: array
                     uniqueItems: false
+                claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
                 subject:
                     type: string
             type: object
@@ -6713,6 +6762,12 @@ paths:
                             schema:
                                 type: string
                     description: Unauthorized (registry refused credentials)
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Forbidden (browser request from another site, per Sec-Fetch-Site)
                 "404":
                     content:
                         application/json:
@@ -7817,6 +7872,12 @@ paths:
                             schema:
                                 type: string
                     description: Unauthorized (registry refused credentials)
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Forbidden (browser request from another site, per Sec-Fetch-Site)
                 "404":
                     content:
                         application/json:

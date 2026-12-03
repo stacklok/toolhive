@@ -352,6 +352,8 @@ _Appears in:_
 | `stepLimit` _integer_ | StepLimit is the maximum number of Starlark execution steps per script. It bounds<br />runaway loops and computation. Defaults to 100000 if unset or zero. | 100000 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `parallelMaxConcurrency` _integer_ | ParallelMaxConcurrency caps the number of goroutines a script's parallel() builtin<br />may run concurrently. Defaults to 10 if unset or zero. | 10 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `toolCallTimeout` _[vmcp.config.Duration](#vmcpconfigduration)_ | ToolCallTimeout bounds each individual backend tool call made from within a script.<br />A call exceeding it is cancelled and surfaces a timeout error to the script.<br />Defaults to 30s if unset. | 30s | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
+| `sandbox` _boolean_ | Sandbox runs every script in a separate process with a 128 MiB memory limit<br />(enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.<br />Setting it to false runs scripts inside the vMCP process with no memory bound:<br />one script can then allocate until the pod is OOM-killed, failing every request<br />it serves. Disable it only when every client that can call execute_tool_script is<br />fully trusted. | true | Optional: \{\} <br /> |
+| `maxConcurrentScripts` _integer_ | MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP<br />server; another script waits for a free slot until its deadline. A script holds<br />its slot until it ends, including while it waits on backends. Defaults to 2 if<br />unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound<br />on the total, so size the pod's memory limit for the expected number of<br />concurrent scripts. Applies only when sandbox is enabled. | 2 | Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### vmcp.config.CompositeToolConfig
@@ -3860,7 +3862,7 @@ _Appears in:_
 | `additionalTokenParams` _object (keys:string, values:string)_ | AdditionalTokenParams are extra form-body parameters to include in<br />token requests (authorization code exchange and refresh) sent to the<br />upstream provider's token endpoint.<br />This is useful for providers that enforce RFC 8707 resource indicators<br />on token requests, where the resource parameter must accompany the code<br />exchange and refresh, not only the authorization request.<br />Framework-managed parameters (grant_type, code, redirect_uri, client_id,<br />client_secret, code_verifier, refresh_token, scope) are not allowed. |  | MaxProperties: 16 <br />Optional: \{\} <br /> |
 | `omitScopeOnRefresh` _boolean_ | OmitScopeOnRefresh stops the scope parameter from being sent on<br />refresh_token grant requests to the upstream provider's token endpoint.<br />Scopes are still sent on the authorization request.<br />By default (false), the configured scopes are sent on refresh as well,<br />which some providers require to avoid narrowing the refreshed token.<br />Set it for providers that reject scope on refresh, such as Salesforce<br />("invalid_request - scope parameter not supported"). |  | Optional: \{\} <br /> |
 | `caBundleRef` _[api.v1beta1.CABundleSource](#apiv1beta1cabundlesource)_ | CABundleRef references a ConfigMap containing a CA bundle added to the<br />system roots when connecting to this upstream; it does not restrict trust<br />to this bundle or disable public-root trust. The selected key is projected<br />as ca.crt. |  | Optional: \{\} <br /> |
-| `insecureAllowHTTP` _boolean_ | InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs<br />for this upstream. Only for in-cluster development environments (e.g. an<br />OAuth2 provider served over HTTP in a kind cluster) where TLS is not<br />available. Never set this in production. |  | Optional: \{\} <br /> |
+| `insecureAllowHTTP` _boolean_ | InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo<br />endpoint URLs for this upstream. Only for in-cluster development<br />environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)<br />where TLS is not available. Never set this in production. |  | Optional: \{\} <br /> |
 | `allowPrivateIPs` _boolean_ | AllowPrivateIPs permits the upstream provider's HTTP client to connect to<br />private IP ranges (RFC-1918, link-local). Use only when the upstream is<br />hosted inside the same cluster and has no public endpoint. HTTP-scheme<br />restrictions are unchanged — HTTPS is still required for non-localhost<br />hosts unless InsecureAllowHTTP is set. Defaults to false. |  | Optional: \{\} <br /> |
 | `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration against the upstream<br />authorization server. When set, the client credentials are obtained at<br />runtime rather than being pre-provisioned, and ClientID must be left empty.<br />Mutually exclusive with ClientID. |  | Optional: \{\} <br /> |
 
@@ -5390,6 +5392,10 @@ _Appears in:_
 
 
 
+
+
+
+
 #### pkg.vmcp.DiscoveredBackend
 
 
@@ -5414,6 +5420,8 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `circuitLastChanged` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | CircuitLastChanged is the timestamp when the circuit breaker state last changed.<br />Empty when circuit breaker is disabled or has never changed state. |  | Optional: \{\} <br /> |
 | `consecutiveFailures` _integer_ | ConsecutiveFailures is the current count of consecutive health check failures.<br />Resets to 0 when the backend becomes healthy again. |  | Optional: \{\} <br /> |
 | `mcpRevision` _string_ | MCPRevision is the backend's negotiated MCP protocol revision<br />("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed. |  | Optional: \{\} <br /> |
+
+
 
 
 

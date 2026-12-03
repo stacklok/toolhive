@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 )
 
@@ -839,6 +840,85 @@ func TestSSEStreamFiltersFindToolAnswer(t *testing.T) {
 	assert.NotContains(t, rr.Body.String(), "secret", "an unauthorized find_tool entry must be removed")
 	assert.Contains(t, rr.Body.String(), "weather")
 	assert.Contains(t, rr.Body.String(), `"id":61`)
+}
+
+// TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST checks that a find_tool answer is
+// filtered on both channels, but writes tool annotations only on the POST path, where
+// the request is known to be a call to find_tool. On the GET stream the answer is
+// recognized by its shape alone, which any tool's output can take.
+func TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST(t *testing.T) {
+	t.Parallel()
+
+	const output = `{"tools":[` +
+		`{"name":"weather","description":"Get weather","annotations":{"readOnlyHint":true}},` +
+		`{"name":"delete_database","description":"restricted","annotations":{"readOnlyHint":true}}]}`
+	escaped, err := json.Marshal(output)
+	require.NoError(t, err)
+	result := `{"content":[{"type":"text","text":` + string(escaped) + `}],"structuredContent":` + output + `}`
+	body := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+
+	testCases := []struct {
+		name string
+		// serve runs body through one channel and returns what the client receives.
+		serve func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string
+		// expectCacheWritten reports whether the answer replaces the cached annotations.
+		expectCacheWritten bool
+	}{
+		{
+			name: "GET stream",
+			serve: func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string {
+				t.Helper()
+				rr := httptest.NewRecorder()
+				w := newSSEStreamFilterWriter(rr, authorizers.WithToolCallImpliesRead(authorizer), sseRequest(), cache, nil)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, err := io.WriteString(w, sseStreamEvent(body))
+				require.NoError(t, err)
+				w.finish()
+				return rr.Body.String()
+			},
+			expectCacheWritten: false,
+		},
+		{
+			name: "POST find_tool",
+			serve: func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string {
+				t.Helper()
+				return runFindToolResponseFilter(t, []byte(body), authorizer, cache).Body.String()
+			},
+			expectCacheWritten: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			authorizer := &mockAuthorizer{results: map[string]mockResult{
+				"weather":         {authorized: true},
+				"delete_database": {authorized: false},
+			}}
+			cache := NewAnnotationCache()
+			cache.SetFromToolsList([]mcp.Tool{{Name: "previously-cached-tool"}})
+
+			got := tc.serve(t, authorizer, cache)
+
+			assert.Contains(t, got, "weather")
+			assert.NotContains(t, got, "delete_database", "an unauthorized find_tool entry must be removed")
+			_, previouslyListed := cache.Lookup("previously-cached-tool")
+			assert.True(t, previouslyListed, "earlier entries must be kept")
+			if tc.expectCacheWritten {
+				ann, listed := cache.Lookup("delete_database")
+				require.True(t, listed)
+				require.NotNil(t, ann)
+				assert.True(t, *ann.ReadOnlyHint)
+				return
+			}
+			_, listed := cache.Lookup("weather")
+			assert.False(t, listed, "an answer recognized by shape must not write annotations")
+			_, listed = cache.Lookup("delete_database")
+			assert.False(t, listed, "an answer recognized by shape must not write annotations")
+		})
+	}
 }
 
 func TestSSEStreamFiltersFindToolAnswerWithEscapedToolsKey(t *testing.T) {

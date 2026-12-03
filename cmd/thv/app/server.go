@@ -23,6 +23,7 @@ import (
 var (
 	host                   string
 	port                   int
+	serveAllowedOrigins    []string
 	enableDocs             bool
 	socketPath             string
 	sentryDSN              string
@@ -139,6 +140,7 @@ var serveCmd = &cobra.Command{
 			WithNonce(nonce).
 			WithKeySigningCapability(keySigningCapability).
 			WithOIDCConfig(oidcConfig).
+			WithAllowedOrigins(serveAllowedOrigins).
 			WithOtelEnabled(otelEnabled)
 
 		if ApplyServerExtensions != nil {
@@ -156,6 +158,12 @@ var serveCmd = &cobra.Command{
 func init() {
 	serveCmd.Flags().StringVar(&host, "host", "127.0.0.1", "Host address to bind the server to")
 	serveCmd.Flags().IntVar(&port, "port", 8080, "Port to bind the server to")
+	serveCmd.Flags().StringArrayVar(&serveAllowedOrigins, "allowed-origins", nil,
+		"Exact-match allowlist for the HTTP Origin header (repeatable), each entry scheme://host[:port]; "+
+			"replaces the loopback defaults a loopback bind derives, so re-add http://localhost:PORT if you use "+
+			"/api/doc. Without it, non-loopback binds reject every browser request that carries an Origin. "+
+			"The host name of each entry is also accepted in the Host header, which is how a client reaching "+
+			"the API by another DNS name is admitted. Example: https://toolhive.example.com")
 	serveCmd.Flags().BoolVar(&enableDocs, "openapi", false,
 		"Enable OpenAPI documentation endpoints (/api/openapi.json and /api/doc)")
 	serveCmd.Flags().StringVar(&socketPath, "socket", "",

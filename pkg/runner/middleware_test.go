@@ -151,6 +151,15 @@ func TestPrependOriginMiddleware(t *testing.T) {
 			wantPrepended: false,
 		},
 		{
+			// A RunConfig that skipped the builder (--from-config, restored
+			// state) can carry an empty Host; the transport binds 127.0.0.1,
+			// so the loopback allowlist must apply.
+			name:             "empty host is treated as the 127.0.0.1 default bind",
+			config:           &RunConfig{Host: "", Port: 8080},
+			wantPrepended:    true,
+			wantAllowedCount: 3,
+		},
+		{
 			name:             "loopback bind derives default allowlist and prepends",
 			config:           &RunConfig{Host: "127.0.0.1", Port: 8080},
 			wantPrepended:    true,

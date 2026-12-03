@@ -45,7 +45,8 @@ type Admission interface {
 	// (log-and-continue), it is not a hard failure.
 	FilterTools(ctx context.Context, identity *auth.Identity, tools []vmcp.Tool) ([]vmcp.Tool, error)
 	// AllowToolCall mirrors the pkg/authz tool:call check (MCPFeatureTool/Call),
-	// sourcing the tool's annotations for when-clause evaluation.
+	// sourcing the tool's annotations for when-clause evaluation, with the MCP
+	// default for every hint the tool does not declare.
 	AllowToolCall(ctx context.Context, identity *auth.Identity, tool *vmcp.Tool, args map[string]any) (bool, error)
 	// FilterResources / AllowResourceRead / AllowResourceTemplateRead use
 	// MCPFeatureResource/Read. Implementations may refuse a URI that
@@ -200,7 +201,10 @@ func (a *cedarAdmission) FilterTools(
 }
 
 // AllowToolCall mirrors the pkg/authz tool:call check (MCPFeatureTool/Call), sourcing
-// the tool's annotations for when-clause evaluation. It authorizes the tool named in
+// the tool's annotations for when-clause evaluation. Every hint the tool does not
+// declare takes its MCP default (authorizers.WithMCPDefaults), as on the HTTP path,
+// so a tool without hints, or a stub for a name that is not advertised, is
+// evaluated as destructive and open-world. It authorizes the tool named in
 // `tool.Name` — there is no optimizer meta-tool special-casing here (see the
 // [Admission] doc): the optimizer's call_tool inner-target authorization is deferred
 // to a dedicated optimizer-admission PR; the (Authz + optimizer) fail-fast that keeps that
@@ -209,10 +213,11 @@ func (a *cedarAdmission) AllowToolCall(
 	ctx context.Context, identity *auth.Identity, tool *vmcp.Tool, args map[string]any,
 ) (bool, error) {
 	ctx = auth.WithIdentity(ctx, identity)
-	// Keep the list and call paths identical for backendless composite tools.
+	// BackendID matches the list path, including the empty one of backendless
+	// composite tools. Annotations differ: only the call fills in the MCP defaults.
 	ctx = authorizers.WithResourceMetadata(ctx, authorizers.ResourceMetadata{
 		BackendID:   tool.BackendID,
-		Annotations: convertAnnotations(tool.Annotations),
+		Annotations: authorizers.WithMCPDefaults(convertAnnotations(tool.Annotations)),
 	})
 	return a.authorizer.AuthorizeWithJWTClaims(
 		ctx, authorizers.MCPFeatureTool, authorizers.MCPOperationCall, tool.Name, args)
@@ -366,17 +371,11 @@ func (allowAllAdmission) AllowPromptGet(_ context.Context, _ *auth.Identity, _ *
 }
 
 // convertAnnotations maps vmcp.ToolAnnotations to authorizers.ToolAnnotations,
-// returning nil when no hint field is set so the adapter only writes annotation
-// ctx when a hint exists (matching the existing hasAnyHint gate). Only
-// authorization-relevant hints are mapped; informational fields like Title are not
-// used in policy evaluation.
-//
-// This duplicates server.convertAnnotations (annotation_enrichment.go:92) rather
-// than reusing it: that copy lives in package server, which imports this core
-// package, so importing it here would create a cycle (server -> core). Like the
-// filterHealthyBackends C2 duplication in this package, it is intentional and
-// temporary — Phase 3 (#5445) retires the server-side middleware (and its copy) on the
-// domain path. Keep the two in sync until then.
+// returning nil when no hint field is set, as pkg/authz does for a listed tool
+// that declares no hints. Only authorization-relevant hints are mapped;
+// informational fields like Title are not used in policy evaluation. It applies no
+// defaults: FilterTools uses the result as is, and AllowToolCall passes it through
+// authorizers.WithMCPDefaults.
 func convertAnnotations(ann *vmcp.ToolAnnotations) *authorizers.ToolAnnotations {
 	if ann == nil {
 		return nil
@@ -396,8 +395,9 @@ func convertAnnotations(ann *vmcp.ToolAnnotations) *authorizers.ToolAnnotations 
 // findAdvertisedTool returns a pointer to the advertised tool with the given name,
 // or nil. CallTool uses it to source the tool's annotations for the admission
 // decision — mirroring the annotation cache the HTTP middleware populates from
-// tools/list. A name absent from the advertised set carries no annotations
-// (nil), and routing remains the authority on whether the call resolves.
+// tools/list. A name absent from the advertised set returns nil; AllowToolCall
+// then evaluates it with all four MCP default hints, and routing remains the
+// authority on whether the call resolves.
 func findAdvertisedTool(tools []vmcp.Tool, name string) *vmcp.Tool {
 	for i := range tools {
 		if tools[i].Name == name {

@@ -236,4 +236,13 @@ func TestCallTool_LogsOmitScriptBody(t *testing.T) {
 	assert.Contains(t, out, `"tool_calls":1`)
 	assert.Contains(t, out, `"error":"script execution failed`)
 	assert.Contains(t, out, `"duration":`)
+
+	if script.MemoryLimitEnforced {
+		callScript(context.Background(), t, d, `x = "`+marker+`"`+"\nreturn len([None] * (1 << 27))")
+		out = buf.String()
+		assert.NotContains(t, out, marker, "script content must never be logged")
+		assert.Contains(t, out, `"level":"WARN","msg":"codemode: script exceeded its memory limit"`)
+		assert.Contains(t, out, `"status":"memory_limit"`)
+		assert.Contains(t, out, `"memory_limit_bytes":134217728`)
+	}
 }

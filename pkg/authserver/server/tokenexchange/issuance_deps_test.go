@@ -75,7 +75,7 @@ func TestIDJAGConstructor_IssuerIsResourceWarnReadsUnfilteredIssuers(t *testing.
 			})
 			require.NoError(t, err)
 			deps := testIssuanceDeps(&testJWTBearerAssertionValidator{}, resolved)
-			deps.config.AccessTokenIssuer = idJAGTestASIssuer
+			deps.setASIssuer(idJAGTestASIssuer)
 			deps.allowedAudiences = []string{idJAGTestASIssuer, idJAGTestResource}
 			var buf strings.Builder
 			logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{

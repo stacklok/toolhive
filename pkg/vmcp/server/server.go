@@ -91,13 +91,21 @@ const (
 	defaultHost          = "127.0.0.1"
 	defaultEndpointPath  = "/mcp"
 
-	// capabilityCacheTTL bounds how long the per-identity aggregated capability view is
+	// defaultCapabilityCacheTTL bounds how long the per-identity aggregated capability view is
 	// reused before re-sweeping backends. The core re-aggregates on every call (it holds no
 	// per-session cache), so without this the Serve path does a full backend tools/list sweep
 	// per tool call; a short TTL collapses bursts of calls into ~one sweep while keeping
 	// staleness tighter than the legacy once-per-session refresh.
-	capabilityCacheTTL = 30 * time.Second
+	defaultCapabilityCacheTTL = 30 * time.Second
 )
+
+// cacheTTL returns the capability cache TTL: the default unless a test overrode it.
+func (c *Config) cacheTTL() time.Duration {
+	if c.capabilityCacheTTL != 0 {
+		return c.capabilityCacheTTL
+	}
+	return defaultCapabilityCacheTTL
+}
 
 // heartbeatInterval returns the configured heartbeat interval, or the default
 // when the configured value is zero or negative (unset or invalid).
@@ -121,6 +129,10 @@ type Watcher interface {
 
 // Config holds the Virtual MCP Server configuration.
 type Config struct {
+	// capabilityCacheTTL overrides defaultCapabilityCacheTTL when non-zero; a negative value
+	// disables the cache. Only export_test.go sets it.
+	capabilityCacheTTL time.Duration
+
 	// ScopeAuthorization is passed to the core and used for discovery metadata.
 	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
 	// ScopeChallenge configures refusal encoding; New wires policy and transport together.
@@ -196,6 +208,16 @@ type Config struct {
 	// When non-nil, the routes returned by Routes() are registered on the mux
 	// alongside the protected resource metadata endpoint.
 	AuthServer *asrunner.EmbeddedAuthServer
+
+	// ConnectAnswerer converts the "requires upstream authorization" error of a
+	// tools/call into a URL elicitation answer. It is an embedder option with no
+	// YAML or CRD field. Nil keeps the plain isError result unless AuthServer is
+	// set: then New installs a default that answers with the embedded auth
+	// server's fixed connect link, for tokens that server issued. An embedder
+	// that builds the core with core.New and serves it with Serve gets no
+	// default. To keep the plain isError when AuthServer is set, set a
+	// ConnectAnswerer that returns nil, nil.
+	ConnectAnswerer vmcp.ConnectAnswerer
 
 	// TelemetryProvider is the optional telemetry provider.
 	// If nil, no telemetry is recorded.
@@ -582,7 +604,7 @@ func New(
 	// tools/list per tool call. The cache is keyed on the session binding, platform user ID,
 	// forwarded headers and backend IDs, so it does not serve one caller's view to a caller with
 	// a different issuer, subject or delegated client. It does not key on the caller's tokens.
-	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, capabilityCacheTTL)
+	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, cfg.cacheTTL())
 
 	if err := cfg.validateScopeExecution(); err != nil {
 		return nil, err
@@ -899,6 +921,16 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)
 		}
+		// Stop releases the auditor's log file handle. Without it, a stopped
+		// server would keep its audit log path open, and ReopenLogFile would
+		// keep reaching it. Once, so a retried Stop does not close it twice.
+		closeAuditor := sync.OnceValue(auditor.Close)
+		s.shutdownFuncs = append(s.shutdownFuncs, func(context.Context) error {
+			if err := closeAuditor(); err != nil {
+				return fmt.Errorf("failed to close request auditor: %w", err)
+			}
+			return nil
+		})
 		mcpHandler = auditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
 	}
@@ -1086,6 +1118,8 @@ func (s *Server) Start(ctx context.Context) error {
 // Stop serially with a fresh context after an incomplete drain. Stop does not
 // support arbitrary repeated or concurrent calls.
 // Embedders using Handler must fully drain their hosting HTTP server before Stop.
+// Stop also closes the request auditor of every handler Handler built, so
+// requests a hosting server still serves afterwards are not audited.
 func (s *Server) Stop(ctx context.Context) error {
 	slog.Info("stopping Virtual MCP Server")
 
@@ -1384,7 +1418,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 }
 
 // lazyInjectSessionTools injects tools into the SDK ephemeral session for sessions
-// that were reconstructed from Redis on a different pod (cross-pod session sharing).
+// that were reconstructed from Redis on a different pod (cross-pod session sharing),
+// and for sessions whose tool store is empty, such as one whose backends were all
+// pending when it started.
 //
 // When a client connects to pod B with an existing session ID (established on pod A),
 // the SDK creates an ephemeral session with no tools because OnRegisterSession only fires
@@ -1392,8 +1428,9 @@ func setSessionToolsDirect(session server.ClientSession, tools []server.ServerTo
 // from OnBeforeListTools and OnBeforeCallTool hooks to lazily inject the tools before
 // the SDK handler reads from the per-session tool store.
 //
-// For sessions initialized on this pod (normal case), tools are already in the store
-// (set by setSessionToolsDirect during OnRegisterSession); this method is a no-op.
+// For sessions initialized on this pod with tools (normal case), tools are already in
+// the store (set by setSessionToolsDirect during OnRegisterSession); this method is a
+// no-op.
 func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 	sess := server.ClientSessionFromContext(ctx)
 	if sess == nil {

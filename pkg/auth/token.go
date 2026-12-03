@@ -34,7 +34,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/pkg/oauthproto/idjag"
 )
 
 // TokenIntrospector defines the interface for token introspection providers
@@ -1090,14 +1089,14 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 	}
 
 	// RFC 8725 Section 3.12: validation rules for different token types must
-	// be mutually exclusive. An ID-JAG is not an access token. An issuer that
-	// signs ID-JAGs with the same key as its access tokens (an external IdP
+	// be mutually exclusive. An ID-JAG or WAG is not an access token. An issuer
+	// that signs them with the same key as its access tokens (an external IdP
 	// today, the embedded auth server once it issues ID-JAGs) would otherwise
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); idjag.IsIDJAG(typ) {
-		return "", errors.New("an ID-JAG is not accepted as an access token")
+	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
 	}
 
 	kid, ok := token.Header["kid"].(string)

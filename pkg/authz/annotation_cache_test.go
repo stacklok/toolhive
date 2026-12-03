@@ -6,6 +6,7 @@ package authz
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -16,40 +17,122 @@ import (
 
 func boolPtr(b bool) *bool { return &b }
 
-func TestAnnotationCache_Get(t *testing.T) {
+// cachedHints returns the hints stored for a tool, or nil if the tool has none
+// or was never listed.
+func cachedHints(c *AnnotationCache, name string) *authorizers.ToolAnnotations {
+	ann, _ := c.Lookup(name)
+	return ann
+}
+
+// seedCache records one tool in the cache as a tools/list response would.
+// A nil annotations argument records a listed tool that declares no hints.
+func seedCache(c *AnnotationCache, name string, ann *authorizers.ToolAnnotations) {
+	tool := mcp.Tool{Name: name}
+	if ann != nil {
+		tool.Annotations = mcp.ToolAnnotation{
+			ReadOnlyHint:    ann.ReadOnlyHint,
+			DestructiveHint: ann.DestructiveHint,
+			IdempotentHint:  ann.IdempotentHint,
+			OpenWorldHint:   ann.OpenWorldHint,
+		}
+	}
+	c.SetFromToolsList([]mcp.Tool{tool})
+}
+
+func TestAnnotationCache_SetFromToolsListAndLookup(t *testing.T) {
 	t.Parallel()
 
+	type entry struct {
+		hints  *authorizers.ToolAnnotations
+		listed bool
+	}
+	destructive := mcp.ToolAnnotation{DestructiveHint: boolPtr(true)}
+	readOnly := mcp.ToolAnnotation{ReadOnlyHint: boolPtr(true)}
+	listedNoHints := entry{listed: true}
+
 	tests := []struct {
-		name     string
-		setup    func(*AnnotationCache)
-		toolName string
-		want     *authorizers.ToolAnnotations
+		name  string
+		lists [][]mcp.Tool // applied in order, like successive tools/list responses
+		want  map[string]entry
 	}{
 		{
-			name:     "returns nil for unknown tool",
-			setup:    func(_ *AnnotationCache) {},
-			toolName: "nonexistent",
-			want:     nil,
-		},
-		{
-			name: "returns stored annotations",
-			setup: func(c *AnnotationCache) {
-				c.Set("weather", &authorizers.ToolAnnotations{
-					ReadOnlyHint: boolPtr(true),
-				})
-			},
-			toolName: "weather",
-			want: &authorizers.ToolAnnotations{
-				ReadOnlyHint: boolPtr(true),
+			name: "records hints of every listed tool",
+			lists: [][]mcp.Tool{{
+				{Name: "weather", Annotations: readOnly},
+				{Name: "deploy", Annotations: mcp.ToolAnnotation{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)}},
+			}},
+			want: map[string]entry{
+				"weather": {&authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}, true},
+				"deploy":  {&authorizers.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(true)}, true},
 			},
 		},
 		{
-			name: "returns nil annotations when explicitly stored as nil",
-			setup: func(c *AnnotationCache) {
-				c.Set("tool-with-nil", nil)
+			name:  "tool with no hints is listed without hints",
+			lists: [][]mcp.Tool{{{Name: "plain"}, {Name: "idem", Annotations: mcp.ToolAnnotation{IdempotentHint: boolPtr(false)}}}},
+			want: map[string]entry{
+				"plain": listedNoHints,
+				"idem":  {&authorizers.ToolAnnotations{IdempotentHint: boolPtr(false)}, true},
 			},
-			toolName: "tool-with-nil",
-			want:     nil,
+		},
+		{
+			name:  "title alone is not a hint",
+			lists: [][]mcp.Tool{{{Name: "titled", Annotations: mcp.ToolAnnotation{Title: "Titled"}}}},
+			want:  map[string]entry{"titled": listedNoHints},
+		},
+		{
+			name:  "never-listed tool is not listed",
+			lists: [][]mcp.Tool{{{Name: "plain"}}},
+			want:  map[string]entry{"never-listed": {}},
+		},
+		{
+			name: "later page merges with earlier page",
+			lists: [][]mcp.Tool{
+				{{Name: "page1", Annotations: destructive}},
+				{{Name: "page2", Annotations: readOnly}},
+			},
+			want: map[string]entry{
+				"page1": {&authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)}, true},
+				"page2": {&authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}, true},
+			},
+		},
+		{
+			name: "entries absent from a later list are kept",
+			lists: [][]mcp.Tool{
+				{{Name: "weather", Annotations: readOnly}, {Name: "deploy", Annotations: destructive}},
+				{{Name: "weather", Annotations: readOnly}},
+			},
+			want: map[string]entry{
+				"deploy": {&authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)}, true},
+			},
+		},
+		{
+			name: "empty and nil lists change nothing",
+			lists: [][]mcp.Tool{
+				{{Name: "deploy", Annotations: destructive}},
+				{},
+				nil,
+			},
+			want: map[string]entry{
+				"deploy": {&authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)}, true},
+			},
+		},
+		{
+			name: "re-list overwrites hints",
+			lists: [][]mcp.Tool{
+				{{Name: "tool", Annotations: readOnly}},
+				{{Name: "tool", Annotations: mcp.ToolAnnotation{ReadOnlyHint: boolPtr(false), DestructiveHint: boolPtr(true)}}},
+			},
+			want: map[string]entry{
+				"tool": {&authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(false), DestructiveHint: boolPtr(true)}, true},
+			},
+		},
+		{
+			name: "re-list without hints leaves the tool listed with no hints",
+			lists: [][]mcp.Tool{
+				{{Name: "tool", Annotations: readOnly}},
+				{{Name: "tool"}},
+			},
+			want: map[string]entry{"tool": listedNoHints},
 		},
 	}
 
@@ -58,129 +141,77 @@ func TestAnnotationCache_Get(t *testing.T) {
 			t.Parallel()
 
 			cache := NewAnnotationCache()
-			tc.setup(cache)
-
-			got := cache.Get(tc.toolName)
-			assert.Equal(t, tc.want, got)
+			for _, list := range tc.lists {
+				cache.SetFromToolsList(list)
+			}
+			for name, want := range tc.want {
+				got, listed := cache.Lookup(name)
+				assert.Equal(t, want.hints, got, "hints for %q", name)
+				assert.Equal(t, want.listed, listed, "listed for %q", name)
+			}
 		})
 	}
 }
 
-func TestAnnotationCache_SetAndGet(t *testing.T) {
+func TestAnnotationCache_DeprecatedGet(t *testing.T) {
 	t.Parallel()
 
-	cache := NewAnnotationCache()
-	ann := &authorizers.ToolAnnotations{
-		ReadOnlyHint:    boolPtr(true),
-		DestructiveHint: boolPtr(false),
-		IdempotentHint:  boolPtr(true),
-		OpenWorldHint:   boolPtr(false),
-	}
-
-	cache.Set("calculator", ann)
-	got := cache.Get("calculator")
-
-	require.NotNil(t, got)
-	assert.Equal(t, ann, got)
-}
-
-func TestAnnotationCache_SetFromToolsList(t *testing.T) {
-	t.Parallel()
+	hints := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
 
 	tests := []struct {
-		name          string
-		tools         []mcp.Tool
-		expectCached  map[string]*authorizers.ToolAnnotations
-		expectMissing []string
+		name string
+		seed func(c *AnnotationCache)
+		want *authorizers.ToolAnnotations
 	}{
-		{
-			name: "caches tools with annotation hints",
-			tools: []mcp.Tool{
-				{
-					Name: "weather",
-					Annotations: mcp.ToolAnnotation{
-						ReadOnlyHint: boolPtr(true),
-					},
-				},
-				{
-					Name: "deploy",
-					Annotations: mcp.ToolAnnotation{
-						DestructiveHint: boolPtr(true),
-						OpenWorldHint:   boolPtr(true),
-					},
-				},
-			},
-			expectCached: map[string]*authorizers.ToolAnnotations{
-				"weather": {
-					ReadOnlyHint: boolPtr(true),
-				},
-				"deploy": {
-					DestructiveHint: boolPtr(true),
-					OpenWorldHint:   boolPtr(true),
-				},
-			},
-		},
-		{
-			name: "skips tools with no annotation hints",
-			tools: []mcp.Tool{
-				{
-					Name:        "no-hints",
-					Annotations: mcp.ToolAnnotation{},
-				},
-				{
-					Name: "has-hints",
-					Annotations: mcp.ToolAnnotation{
-						IdempotentHint: boolPtr(false),
-					},
-				},
-			},
-			expectCached: map[string]*authorizers.ToolAnnotations{
-				"has-hints": {
-					IdempotentHint: boolPtr(false),
-				},
-			},
-			expectMissing: []string{"no-hints"},
-		},
-		{
-			name: "skips tools with only title (no hint fields)",
-			tools: []mcp.Tool{
-				{
-					Name: "titled-only",
-					Annotations: mcp.ToolAnnotation{
-						Title: "A Tool With Title Only",
-					},
-				},
-			},
-			expectCached:  map[string]*authorizers.ToolAnnotations{},
-			expectMissing: []string{"titled-only"},
-		},
-		{
-			name:          "handles empty tools list",
-			tools:         []mcp.Tool{},
-			expectCached:  map[string]*authorizers.ToolAnnotations{},
-			expectMissing: []string{},
-		},
+		{"listed tool with hints", func(c *AnnotationCache) { seedCache(c, "tool", hints) }, hints},
+		{"listed tool without hints", func(c *AnnotationCache) { seedCache(c, "tool", nil) }, nil},
+		{"never-listed tool", func(*AnnotationCache) {}, nil},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
 			cache := NewAnnotationCache()
-			cache.SetFromToolsList(tc.tools)
-
-			for name, wantAnn := range tc.expectCached {
-				got := cache.Get(name)
-				require.NotNil(t, got, "expected cache hit for tool %q", name)
-				assert.Equal(t, wantAnn, got, "annotations mismatch for tool %q", name)
-			}
-
-			for _, name := range tc.expectMissing {
-				got := cache.Get(name)
-				assert.Nil(t, got, "expected cache miss for tool %q", name)
-			}
+			tc.seed(cache)
+			want, _ := cache.Lookup("tool")
+			assert.Equal(t, tc.want, cache.Get("tool"))
+			assert.Same(t, want, cache.Get("tool"))
 		})
 	}
+
+	var nilCache *AnnotationCache
+	assert.Nil(t, nilCache.Get("tool"))
+}
+
+func TestAnnotationCache_DeprecatedSet(t *testing.T) {
+	t.Parallel()
+
+	hints := &authorizers.ToolAnnotations{DestructiveHint: boolPtr(false)}
+
+	tests := []struct {
+		name string
+		ann  *authorizers.ToolAnnotations
+	}{
+		{"records the tool as listed with its hints", hints},
+		{"nil records the tool as listed without hints", nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cache := NewAnnotationCache()
+			cache.Set("tool", tc.ann)
+
+			got, listed := cache.Lookup("tool")
+			assert.True(t, listed)
+			assert.Same(t, tc.ann, got)
+			_, otherListed := cache.Lookup("other")
+			assert.False(t, otherListed, "Set records only the named tool")
+		})
+	}
+
+	var nilCache *AnnotationCache
+	assert.NotPanics(t, func() { nilCache.Set("tool", hints) })
 }
 
 func TestAnnotationCache_NilSafety(t *testing.T) {
@@ -188,15 +219,11 @@ func TestAnnotationCache_NilSafety(t *testing.T) {
 
 	var cache *AnnotationCache
 
-	// All methods should be safe to call on a nil cache.
-	assert.Nil(t, cache.Get("anything"))
+	// A nil cache has listed nothing, so callers apply the MCP defaults.
+	got, listed := cache.Lookup("anything")
+	assert.Nil(t, got)
+	assert.False(t, listed)
 
-	// Set should not panic.
-	assert.NotPanics(t, func() {
-		cache.Set("tool", &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)})
-	})
-
-	// SetFromToolsList should not panic.
 	assert.NotPanics(t, func() {
 		cache.SetFromToolsList([]mcp.Tool{
 			{Name: "weather", Annotations: mcp.ToolAnnotation{ReadOnlyHint: boolPtr(true)}},
@@ -212,70 +239,35 @@ func TestAnnotationCache_ConcurrentAccess(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(goroutines * 2)
-
-	// Half the goroutines write, half read.
 	for i := range goroutines {
-		go func(idx int) {
-			defer wg.Done()
-			ann := &authorizers.ToolAnnotations{
-				ReadOnlyHint: boolPtr(idx%2 == 0),
-			}
-			cache.Set("shared-tool", ann)
-		}(i)
-
 		go func() {
 			defer wg.Done()
-			// Get may return nil or a valid pointer; we just need no data race.
-			_ = cache.Get("shared-tool")
+			cache.SetFromToolsList([]mcp.Tool{
+				{Name: "shared", Annotations: mcp.ToolAnnotation{ReadOnlyHint: boolPtr(i%2 == 0)}},
+				{Name: "plain"},
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = cache.Lookup("shared")
+			_, _ = cache.Lookup("plain")
 		}()
 	}
 
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("concurrent SetFromToolsList and Lookup did not finish")
+	}
 
-	// After all goroutines finish, the cache should still be functional.
-	got := cache.Get("shared-tool")
-	require.NotNil(t, got, "cache should contain the tool after concurrent writes")
-	assert.NotNil(t, got.ReadOnlyHint, "ReadOnlyHint should be set")
-}
-
-func TestAnnotationCache_SetFromToolsListEvictsStaleEntries(t *testing.T) {
-	t.Parallel()
-
-	cache := NewAnnotationCache()
-
-	// First tools/list: two tools with annotations.
-	cache.SetFromToolsList([]mcp.Tool{
-		{Name: "weather", Annotations: mcp.ToolAnnotation{ReadOnlyHint: boolPtr(true)}},
-		{Name: "deploy", Annotations: mcp.ToolAnnotation{DestructiveHint: boolPtr(true)}},
-	})
-
-	require.NotNil(t, cache.Get("weather"))
-	require.NotNil(t, cache.Get("deploy"))
-
-	// Second tools/list: "deploy" is gone, only "weather" remains.
-	cache.SetFromToolsList([]mcp.Tool{
-		{Name: "weather", Annotations: mcp.ToolAnnotation{ReadOnlyHint: boolPtr(true)}},
-	})
-
-	assert.NotNil(t, cache.Get("weather"), "weather should still be cached")
-	assert.Nil(t, cache.Get("deploy"), "deploy should be evicted after second SetFromToolsList")
-}
-
-func TestAnnotationCache_SetOverwritesPrevious(t *testing.T) {
-	t.Parallel()
-
-	cache := NewAnnotationCache()
-
-	cache.Set("tool", &authorizers.ToolAnnotations{
-		ReadOnlyHint: boolPtr(true),
-	})
-	cache.Set("tool", &authorizers.ToolAnnotations{
-		ReadOnlyHint:    boolPtr(false),
-		DestructiveHint: boolPtr(true),
-	})
-
-	got := cache.Get("tool")
+	got, listed := cache.Lookup("shared")
+	require.True(t, listed)
 	require.NotNil(t, got)
-	assert.Equal(t, boolPtr(false), got.ReadOnlyHint)
-	assert.Equal(t, boolPtr(true), got.DestructiveHint)
+	_, listed = cache.Lookup("plain")
+	assert.True(t, listed)
 }

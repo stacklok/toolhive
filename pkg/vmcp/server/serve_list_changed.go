@@ -275,17 +275,19 @@ func (s *Server) runListChangedResync(
 }
 
 // resyncSessionTools re-derives sessionID's advertised tool set (via
-// serveSessionTools — the core, cache now cold, plus optimizer meta-tools when
-// enabled) and REPLACES the SDK session's tool store with it, so a tool the
-// backend removed (and the core therefore no longer advertises) disappears
-// rather than lingering (unlike setSessionToolsDirect's registration-time
-// MERGE, which only adds). The go-sdk server then auto-emits
+// serveSessionTools — the core plus optimizer meta-tools when enabled) and
+// REPLACES the SDK session's tool store with it, so a tool the backend removed
+// (and the core therefore no longer advertises) disappears rather than
+// lingering (unlike setSessionToolsDirect's registration-time MERGE, which
+// only adds). The go-sdk server then auto-emits
 // notifications/tools/list_changed to the downstream client, since serve.go
 // enables WithToolCapabilities(true).
 //
-// ctx must already carry the resyncing principal's identity and forwarded
-// headers (runListChangedResync builds it) so serveSessionTools ->
-// core.ListTools enumerates backends with the correct credentials and cache key.
+// identity is passed explicitly: core.ListTools derives the identity that
+// backend authentication and the cache key read from it, not from ctx. ctx must
+// still carry the request's forwarded headers, which the aggregator and backend
+// client read from ctx. The caller says why it resyncs in its own log line; this
+// function logs only the result.
 func (s *Server) resyncSessionTools(
 	ctx context.Context, session server.ClientSession, sessionID string, identity *auth.Identity,
 ) error {
@@ -305,8 +307,7 @@ func (s *Server) resyncSessionTools(
 	}
 	sessionWithTools.SetSessionTools(toolMap)
 
-	slog.Debug("resynced session tools after backend list_changed",
-		"session_id", sessionID, "tool_count", len(tools))
+	slog.Debug("resynced session tools", "session_id", sessionID, "tool_count", len(tools))
 	return nil
 }
 

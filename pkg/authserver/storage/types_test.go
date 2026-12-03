@@ -26,6 +26,8 @@ import (
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 )
 
 func TestExchangeGrantLive(t *testing.T) {
@@ -753,4 +755,12 @@ func TestClientFingerprintReservedWiring(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"id":"legacy","scopes":["a"]}`), &legacy))
 		assert.False(t, legacy.fingerprint().reserved)
 	})
+}
+
+func TestRevokedGrantTTL_OutlivesRefreshTokenLifespanCap(t *testing.T) {
+	t.Parallel()
+
+	assert.Greater(t, revokedGrantTTL, server.MaxRefreshTokenLifespan,
+		"a marker that expires before the longest refresh token would reopen the successor gap")
+	assert.Greater(t, revokedGrantTTL, DefaultRefreshTokenTTL)
 }

@@ -96,7 +96,9 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 	}, nil
 }
 
-// Close closes the underlying log writer if it implements io.Closer.
+// Close releases the auditor's log writer if it implements io.Closer. For a
+// log file this releases the auditor's handle; the file itself closes when the
+// last auditor writing to that path is closed.
 // This should be called when the auditor is no longer needed to properly release resources.
 func (a *Auditor) Close() error {
 	return closeLogWriter(a.logWriter)

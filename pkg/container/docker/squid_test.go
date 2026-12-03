@@ -174,7 +174,7 @@ func TestCreateTempEgressSquidConf_WithACLs(t *testing.T) {
 
 	assert.Contains(t, s, "visible_hostname edge-egress")
 	assert.Contains(t, s, "# Define allowed ports\nacl allowed_ports port 80 443")
-	assert.Contains(t, s, "# Define allowed destinations\nacl allowed_dsts dstdomain example.com api.github.com")
+	assert.Contains(t, s, "# Define allowed destinations\nacl allowed_dsts dstdomain -n example.com api.github.com")
 	assert.Contains(t, s, "\n# Define http_access rules\n")
 	assert.Contains(t, s, "http_access allow allowed_ports allowed_dsts")
 	assert.True(t, strings.HasSuffix(strings.TrimSpace(s), "http_access deny all"))
@@ -191,6 +191,88 @@ func TestCreateTempEgressSquidConf_WithACLs(t *testing.T) {
 	info, err := os.Stat(fp)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
+// Every dstdomain ACL that grants egress access must carry -n. Without it Squid
+// matches an IP-literal target that is not itself listed by its reverse-DNS
+// name, which whoever controls the address's reverse zone sets, so any server
+// could claim an allowed host name. Deny-only ACLs may keep the lookup: it can
+// only widen a deny.
+func TestCreateTempEgressSquidConf_AllowACLsDisableReverseLookup(t *testing.T) {
+	t.Parallel()
+
+	allowlist := &permissions.NetworkPermissions{
+		Outbound: &permissions.OutboundNetworkPermissions{
+			AllowPort: []int{443},
+			AllowHost: []string{"api.github.com", ".example.com", "192.0.2.10"},
+		},
+	}
+	allowAll := &permissions.NetworkPermissions{
+		Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true},
+	}
+
+	tests := []struct {
+		name               string
+		permissions        *permissions.NetworkPermissions
+		allowDockerGateway bool
+		wantAllowACLs      []string
+	}{
+		{
+			name:          "allowlist",
+			permissions:   allowlist,
+			wantAllowACLs: []string{"allowed_dsts"},
+		},
+		{
+			name:               "allowlist with allow-docker-gateway",
+			permissions:        allowlist,
+			allowDockerGateway: true,
+			wantAllowACLs:      []string{"allowed_dsts", "docker_gateway_hosts"},
+		},
+		{
+			name:               "allow-all with allow-docker-gateway",
+			permissions:        allowAll,
+			allowDockerGateway: true,
+			wantAllowACLs:      []string{"docker_gateway_hosts"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fp, err := createTempEgressSquidConf(tt.permissions, "edge", tt.allowDockerGateway, testGatewayIPs)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.Remove(fp) })
+
+			b, err := os.ReadFile(fp)
+			require.NoError(t, err)
+			lines := strings.Split(string(b), "\n")
+
+			// ACL names referenced by any http_access allow line.
+			allowed := map[string]bool{}
+			for _, line := range lines {
+				if fields := strings.Fields(line); len(fields) > 2 && fields[0] == "http_access" && fields[1] == "allow" {
+					for _, name := range fields[2:] {
+						allowed[name] = true
+					}
+				}
+			}
+
+			var checked []string
+			for _, line := range lines {
+				fields := strings.Fields(line)
+				if len(fields) < 4 || fields[0] != "acl" || !allowed[fields[1]] {
+					continue
+				}
+				if fields[2] != "dstdomain" && fields[2] != "dstdom_regex" {
+					continue
+				}
+				checked = append(checked, fields[1])
+				assert.Equal(t, "-n", fields[3], "allow ACL %q must disable reverse lookups: %q", fields[1], line)
+			}
+			assert.ElementsMatch(t, tt.wantAllowACLs, checked)
+		})
+	}
 }
 
 func TestCreateTempIngressSquidConf_Basics(t *testing.T) {
@@ -365,7 +447,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 			expectAllowAll:     false,
 			expectContains: []string{
 				"acl allowed_ports port 443",
-				"acl allowed_dsts dstdomain example.com",
+				"acl allowed_dsts dstdomain -n example.com",
 				"http_access allow allowed_ports allowed_dsts",
 			},
 		},
@@ -386,7 +468,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 			expectDenyRule:     true,
 			expectAllowAll:     false,
 			expectContains: []string{
-				"acl allowed_dsts dstdomain host.docker.internal",
+				"acl allowed_dsts dstdomain -n host.docker.internal",
 				"http_access allow allowed_ports allowed_dsts",
 			},
 		},
@@ -405,7 +487,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 			expectAllowRule:    true,
 			expectAllowAll:     false,
 			expectContains: []string{
-				"acl allowed_dsts dstdomain host.docker.internal",
+				"acl allowed_dsts dstdomain -n host.docker.internal",
 				"http_access allow allowed_ports allowed_dsts",
 			},
 		},
@@ -443,7 +525,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 						"docker gateway deny must appear before any http_access allow")
 				}
 			case tt.expectAllowRule:
-				assert.Contains(t, s, "acl docker_gateway_hosts dstdomain host.docker.internal gateway.docker.internal")
+				assert.Contains(t, s, "acl docker_gateway_hosts dstdomain -n host.docker.internal gateway.docker.internal")
 				assert.Contains(t, s, "acl docker_gateway_ip dst 172.17.0.1")
 				assert.Contains(t, s, "http_access allow docker_gateway_hosts")
 				assert.Contains(t, s, "http_access allow docker_gateway_ip")

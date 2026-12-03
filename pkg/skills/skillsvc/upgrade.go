@@ -1113,6 +1113,9 @@ func (s *service) resolveOCILatest(ctx context.Context, ref nameref.Reference) (
 	if s.registry == nil || s.ociStore == nil {
 		return "", "", httperr.WithCode(errors.New("OCI registry is not configured"), http.StatusInternalServerError)
 	}
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+		return "", "", err
+	}
 	d, err := s.registry.Pull(ctx, s.ociStore, ref.String())
 	if err != nil {
 		return "", "", httperr.WithCode(fmt.Errorf("pulling %q: %w", ref.String(), err), classifyPullError(err))

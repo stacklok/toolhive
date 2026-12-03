@@ -582,6 +582,30 @@ func TestServeOptimizerLazyInjectsForRehydratedSession(t *testing.T) {
 		"re-injection must rebuild the optimizer over the freshly aggregated set")
 }
 
+// TestServeSessionToolsOptimizerEmptyCoreSet pins that an empty core set yields
+// no tools even with the optimizer on, so lazyInjectSessionTools retries.
+func TestServeSessionToolsOptimizerEmptyCoreSet(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeCore{tools: []vmcp.Tool{{Name: "tool-a"}}}
+	srv, sessionID, _, optFactory := registerServeOptimizerSession(t, fc, fc.tools)
+	buildsBefore := optFactory.calls.Load()
+
+	fc.tools = nil
+	tools, err := srv.serveSessionTools(context.Background(), sessionID, nil)
+	require.NoError(t, err)
+	assert.Empty(t, tools)
+	assert.Equal(t, buildsBefore, optFactory.calls.Load(), "no optimizer is built over an empty set")
+
+	rehydrated := &fakeSDKSession{id: sessionID, tools: map[string]server.ServerTool{}}
+	srv.lazyInjectSessionTools(srv.mcpServer.WithContext(context.Background(), rehydrated))
+	assert.Empty(t, rehydrated.tools)
+
+	fc.tools = []vmcp.Tool{{Name: "tool-a"}}
+	srv.lazyInjectSessionTools(srv.mcpServer.WithContext(context.Background(), rehydrated))
+	assert.Contains(t, rehydrated.tools, optimizerdec.FindToolName, "the next request retries")
+}
+
 // TestWithSharedEmbeddings pins when Serve shares optimizer embeddings through
 // the session-storage Redis: only for an optimizer built from config over Redis
 // session storage, and never by modifying the caller's config.

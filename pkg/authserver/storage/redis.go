@@ -18,6 +18,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
@@ -116,7 +117,8 @@ type RedisStorage struct {
 	maxDCRClients int
 
 	// now is the clock every DCR cap index score, exchange grant TTL and
-	// exchange grant expiry decision is computed from.
+	// exchange grant expiry decision is computed from. It also stamps the
+	// refresh token rotation time and measures the rotation window.
 	now func() time.Time
 }
 
@@ -1259,22 +1261,138 @@ func (s *RedisStorage) CreateRefreshTokenSession(
 	return err
 }
 
-// GetRefreshTokenSession retrieves the refresh token session by its signature.
-func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
-	key := redisKey(s.keyPrefix, KeyTypeRefresh, signature)
-
-	data, err := s.client.Get(ctx, key).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, notFoundRFC6749Error("Refresh token not found")
-		}
-		return nil, fmt.Errorf("failed to get refresh token: %w", err)
-	}
-
-	return unmarshalRequester(ctx, data, s)
+// rotatedRefreshTombstone is the value stored under KeyTypeRotatedRefresh.
+type rotatedRefreshTombstone struct {
+	RequestID   string `json:"request_id"`
+	ClientID    string `json:"client_id"`
+	RotatedAtMs int64  `json:"rotated_at_ms"`
 }
 
-// DeleteRefreshTokenSession removes the refresh token session.
+// decodeRotatedRefreshTombstone decodes a tombstone and requires a request ID.
+// Its errors name the failed check and carry no token or signature data.
+func decodeRotatedRefreshTombstone(data []byte) (rotatedRefreshTombstone, error) {
+	var tomb rotatedRefreshTombstone
+	if err := json.Unmarshal(data, &tomb); err != nil {
+		return rotatedRefreshTombstone{}, fmt.Errorf("rotated refresh token record is not valid JSON: %w", err)
+	}
+	if tomb.RequestID == "" {
+		return rotatedRefreshTombstone{}, errors.New("rotated refresh token record has no request ID")
+	}
+	return tomb, nil
+}
+
+// rotateRefreshTokenScript moves a live refresh token row to a tombstone, in
+// one atomic step, only if the row exists.
+// KEYS: live row, tombstone, request ID refresh index.
+// ARGV: request ID, default TTL in ms, signature, rotation time in Unix ms.
+//
+// The tombstone records the rotation time and expires with the live row. A key
+// on its last millisecond still passes GET but reports a PTTL below 1, which
+// SET PX rejects, so the TTL is floored at 1. Returns 1 when the row was moved
+// and 0 when it was absent, in which case nothing is written.
+var rotateRefreshTokenScript = redis.NewScript(`
+local data = redis.call('GET', KEYS[1])
+if not data then return 0 end
+-- PTTL can be below 1 on a key's last millisecond; SET PX rejects that.
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl == -1 then pttl = tonumber(ARGV[2]) elseif pttl < 1 then pttl = 1 end
+local ok, d = pcall(cjson.decode, data)
+local cid = (ok and type(d) == 'table' and type(d.client_id) == 'string') and d.client_id or ''
+redis.call('SET', KEYS[2], cjson.encode({request_id = ARGV[1], client_id = cid, rotated_at_ms = tonumber(ARGV[4])}), 'PX', pttl)
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[3], ARGV[3])
+return 1
+`)
+
+// GetRefreshTokenSession retrieves the refresh token session by its signature.
+//
+// A live token whose grant is marked revoked is reported as inactive. A rotated
+// token is answered in one of two ways. Less than
+// recentRotationWindow after the rotation time stored in its tombstone it is
+// reported as not found, which includes a rotation time ahead of this
+// replica's clock. After that it is reported as reuse: a requester carrying
+// only the request ID is returned together with fosite.ErrInactiveToken, so
+// fosite revokes the grant. Both keys are read in one MGET so a concurrent
+// rotation cannot make the token look absent.
+func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+	vals, err := s.client.MGet(ctx,
+		redisKey(s.keyPrefix, KeyTypeRefresh, signature),
+		redisKey(s.keyPrefix, KeyTypeRotatedRefresh, signature),
+	).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get refresh token: %w", err)
+	}
+	if len(vals) != 2 {
+		return nil, fmt.Errorf("failed to get refresh token: unexpected MGET reply length %d", len(vals))
+	}
+
+	if vals[0] != nil {
+		data, err := mgetBytes(vals[0])
+		if err != nil {
+			return nil, fmt.Errorf("failed to get refresh token: %w", err)
+		}
+		requester, err := unmarshalRequester(ctx, data, s)
+		if err != nil {
+			return nil, err
+		}
+		return s.refuseIfGrantRevoked(ctx, requester)
+	}
+	if vals[1] == nil {
+		return nil, notFoundRFC6749Error("Refresh token not found")
+	}
+
+	data, err := mgetBytes(vals[1])
+	if err != nil {
+		return nil, fmt.Errorf("failed to get rotated refresh token: %w", err)
+	}
+	tomb, err := decodeRotatedRefreshTombstone(data)
+	if err != nil {
+		return nil, err
+	}
+	if tomb.RotatedAtMs <= 0 {
+		return nil, errors.New("rotated refresh token record has a missing or invalid rotated_at_ms")
+	}
+	if s.now().Sub(time.UnixMilli(tomb.RotatedAtMs)) < recentRotationWindow {
+		return nil, notFoundRFC6749Error("Refresh token not found")
+	}
+	return &fosite.Request{ID: tomb.RequestID}, fosite.ErrInactiveToken
+}
+
+// refuseIfGrantRevoked reports a live refresh token whose grant is marked
+// revoked as inactive, so fosite deletes the row and revokes the grant again.
+// A failed marker read is returned as a plain error, so no tokens are issued.
+func (s *RedisStorage) refuseIfGrantRevoked(ctx context.Context, requester fosite.Requester) (fosite.Requester, error) {
+	id := requester.GetID()
+	if id == "" {
+		return requester, nil
+	}
+	n, err := s.client.Exists(ctx, redisKey(s.keyPrefix, KeyTypeRevokedGrant, id)).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to check revoked grant: %w", err)
+	}
+	if n > 0 {
+		attrs := []any{"request_id", id}
+		if c := requester.GetClient(); c != nil {
+			attrs = append(attrs, "client_id", c.GetID())
+		}
+		slog.Warn("refresh token of a revoked grant refused", attrs...)
+		return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+	}
+	return requester, nil
+}
+
+// mgetBytes returns an MGET element, which go-redis delivers as a string.
+func mgetBytes(v any) ([]byte, error) {
+	str, ok := v.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected value type %T", v)
+	}
+	return []byte(str), nil
+}
+
+// DeleteRefreshTokenSession removes the refresh token session. Deleting the
+// signature of a rotated token is how fosite revokes the grant after reuse: it
+// returns nil and keeps the tombstone, so every later replay revokes again.
 func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature string) error {
 	key := redisKey(s.keyPrefix, KeyTypeRefresh, signature)
 
@@ -1282,7 +1400,7 @@ func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature 
 	data, err := s.client.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
-			return notFoundRFC6749Error("Refresh token not found")
+			return s.deleteRotatedRefreshTokenSession(ctx, signature)
 		}
 		return fmt.Errorf("failed to get refresh token: %w", err)
 	}
@@ -1302,27 +1420,89 @@ func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature 
 	return nil
 }
 
-// RotateRefreshToken invalidates a refresh token and all its related token data.
-// This is a no-op if the token does not exist (returns nil), matching the behavior
-// of the in-memory implementation. All cleanup operations are best-effort
-// (see warnOnCleanupErr); the new refresh token has already been issued by fosite,
-// so partial cleanup is acceptable.
-func (s *RedisStorage) RotateRefreshToken(ctx context.Context, requestID string, refreshTokenSignature string) error {
-	// Delete the specific refresh token. Del returns the number of keys removed;
-	// 0 means the token did not exist (already rotated or never created).
-	refreshKey := redisKey(s.keyPrefix, KeyTypeRefresh, refreshTokenSignature)
-	deleted, err := s.client.Del(ctx, refreshKey).Result()
+// deleteRotatedRefreshTokenSession handles DeleteRefreshTokenSession for a
+// signature with no live row. A tombstone means reuse was detected: the grant is
+// marked revoked, the reuse warning is logged when the mark is new, and the
+// tombstone stays in place. Without a tombstone the token is not found. A
+// failed marker write is logged and ignored, because the revocation that follows
+// must never be blocked by it.
+func (s *RedisStorage) deleteRotatedRefreshTokenSession(ctx context.Context, signature string) error {
+	data, err := s.client.Get(ctx, redisKey(s.keyPrefix, KeyTypeRotatedRefresh, signature)).Bytes()
 	if err != nil {
-		warnOnCleanupErr(err, "Del", refreshKey)
-	}
-	if deleted == 0 {
-		slog.Debug("refresh token not found during rotation, treating as no-op",
-			"request_id", requestID, "signature", refreshTokenSignature)
+		if errors.Is(err, redis.Nil) {
+			return notFoundRFC6749Error("Refresh token not found")
+		}
+		return fmt.Errorf("failed to get rotated refresh token: %w", err)
 	}
 
-	// Remove from the request ID index
-	reqIDRefreshKey := redisSetKey(s.keyPrefix, KeyTypeReqIDRefresh, requestID)
-	warnOnCleanupErr(s.client.SRem(ctx, reqIDRefreshKey, refreshTokenSignature).Err(), "SRem", reqIDRefreshKey)
+	tomb, err := decodeRotatedRefreshTombstone(data)
+	if err != nil {
+		return err
+	}
+
+	markerKey := redisKey(s.keyPrefix, KeyTypeRevokedGrant, tomb.RequestID)
+	created, err := s.client.SetNX(ctx, markerKey, 1, revokedGrantTTL).Result()
+	switch {
+	case err != nil:
+		s.logMarkerWriteFailure(ctx, markerKey, tomb, err)
+	case created:
+		slog.Warn("refresh token reuse detected", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+	default:
+		slog.Debug("refresh token reuse replayed", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+	}
+	return nil
+}
+
+// revokedGrantWriteWarn bounds the warning for a failed marker write to one per
+// minute per process, so replaying a dead token cannot drive the log volume.
+var revokedGrantWriteWarn = &rate.Sometimes{Interval: time.Minute}
+
+// logMarkerWriteFailure logs a failed revoked-grant marker write. Under an
+// out-of-memory error Redis rejects SET NX even when the key exists, so the
+// marker is checked first: a marker that exists means this is a replay. The
+// check is a read, which still works at maxmemory. A failed check counts as
+// "marker not known to exist".
+func (s *RedisStorage) logMarkerWriteFailure(
+	ctx context.Context, markerKey string, tomb rotatedRefreshTombstone, writeErr error,
+) {
+	if n, err := s.client.Exists(ctx, markerKey).Result(); err == nil && n > 0 {
+		slog.Debug("refresh token reuse replayed", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+		return
+	}
+	logged := false
+	revokedGrantWriteWarn.Do(func() {
+		logged = true
+		slog.Warn("refresh token reuse detected; failed to record revoked grant",
+			"client_id", tomb.ClientID, "request_id", tomb.RequestID, "error", writeErr)
+	})
+	if !logged {
+		slog.Debug("refresh token reuse detected; failed to record revoked grant",
+			"client_id", tomb.ClientID, "request_id", tomb.RequestID, "error", writeErr)
+	}
+}
+
+// RotateRefreshToken moves a refresh token to a tombstone and deletes the
+// access tokens issued under the same request ID. Only the first rotation of a
+// token wins: when the token's row is already gone, it returns
+// fosite.ErrSerializationFailure and changes nothing, because the access
+// tokens of that request ID may belong to the winner. A failure of the atomic
+// move is returned, so no token pair is issued. The access token cleanup that
+// follows is best-effort (see warnOnCleanupErr).
+func (s *RedisStorage) RotateRefreshToken(ctx context.Context, requestID string, refreshTokenSignature string) error {
+	moved, err := rotateRefreshTokenScript.Run(ctx, s.client,
+		[]string{
+			redisKey(s.keyPrefix, KeyTypeRefresh, refreshTokenSignature),
+			redisKey(s.keyPrefix, KeyTypeRotatedRefresh, refreshTokenSignature),
+			redisSetKey(s.keyPrefix, KeyTypeReqIDRefresh, requestID),
+		},
+		requestID, DefaultRefreshTokenTTL.Milliseconds(), refreshTokenSignature, s.now().UnixMilli(),
+	).Int()
+	if err != nil {
+		return fmt.Errorf("failed to rotate refresh token: %w", err)
+	}
+	if moved == 0 {
+		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+	}
 
 	// Delete all access tokens associated with this request ID
 	reqIDAccessKey := redisSetKey(s.keyPrefix, KeyTypeReqIDAccess, requestID)
@@ -2643,6 +2823,26 @@ func (s *RedisStorage) GetDCRCredentials(ctx context.Context, key dcrkey.Key) (*
 // Pending Authorization Storage
 // -----------------------
 
+// storedConnectTarget is the serialized form of ConnectTarget, which is public
+// API and carries no JSON tags.
+type storedConnectTarget struct {
+	Provider string `json:"provider"`
+}
+
+func newStoredConnectTarget(c *ConnectTarget) *storedConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &storedConnectTarget{Provider: c.Provider}
+}
+
+func (c *storedConnectTarget) target() *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &ConnectTarget{Provider: c.Provider}
+}
+
 // storedPendingAuthorization is a serializable wrapper for PendingAuthorization.
 type storedPendingAuthorization struct {
 	ClientID                string                  `json:"client_id"`
@@ -2669,6 +2869,7 @@ type storedPendingAuthorization struct {
 	ResolvedUserEmail       string                  `json:"resolved_user_email,omitempty"`
 	VerifiedUpstream        session.UpstreamSubject `json:"verified_upstream,omitzero"`
 	SingleLeg               bool                    `json:"single_leg,omitempty"`
+	Connect                 *storedConnectTarget    `json:"connect,omitempty"`
 	ChainUpstreams          []string                `json:"chain_upstreams,omitempty"`
 	SkippedUpstreams        []string                `json:"skipped_upstreams,omitempty"`
 	CreatedAt               int64                   `json:"created_at"`
@@ -2711,6 +2912,7 @@ func (s *RedisStorage) StorePendingAuthorization(ctx context.Context, state stri
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 newStoredConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt.Unix(),
@@ -2781,6 +2983,7 @@ func (s *RedisStorage) LoadPendingAuthorization(ctx context.Context, state strin
 		ResolvedUserEmail:       stored.ResolvedUserEmail,
 		VerifiedUpstream:        stored.VerifiedUpstream,
 		SingleLeg:               stored.SingleLeg,
+		Connect:                 stored.Connect.target(),
 		ChainUpstreams:          slices.Clone(stored.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(stored.SkippedUpstreams),
 		CreatedAt:               createdAt,

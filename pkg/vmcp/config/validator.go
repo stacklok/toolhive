@@ -115,6 +115,16 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	return nil
 }
 
+// validateCodeMode checks what the CRD schema enforces, for the CLI/YAML path,
+// which has no admission; serve would refuse it at startup. Defaults are
+// applied by the codemode package.
+func validateCodeMode(c *CodeModeConfig) error {
+	if c != nil && c.MaxConcurrentScripts != nil && *c.MaxConcurrentScripts < 0 {
+		return fmt.Errorf("codeMode.maxConcurrentScripts must not be negative")
+	}
+	return nil
+}
+
 func (*DefaultValidator) validateBasicFields(cfg *Config) error {
 	if cfg.Name == "" {
 		return fmt.Errorf("name is required")
@@ -131,7 +141,7 @@ func (*DefaultValidator) validateBasicFields(cfg *Config) error {
 		}
 	}
 
-	return nil
+	return validateCodeMode(cfg.CodeMode)
 }
 
 func (*DefaultValidator) validateStaticBackends(backends []StaticBackendConfig) error {

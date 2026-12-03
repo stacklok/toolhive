@@ -480,7 +480,7 @@
       "AuthenticationJWTBearerIssuerPolicyRunConfig": {
         "properties": {
           "accepted_assertion_types": {
-            "description": "AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes\nfor the canonical config path; unset accepts both jwt_bearer and id_jag.",
+            "description": "AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes\nfor the canonical config path; unset accepts both jwt_bearer and id_jag,\nand wag only when listed.",
             "items": {
               "$ref": "#/components/schemas/AuthenticationServerTokenExchangeJWTBearerAssertionType"
             },
@@ -500,12 +500,18 @@
           "max_assertion_age": {
             "type": "string"
           },
+          "single_tenant_issuer": {
+            "type": "boolean"
+          },
           "subject_bindings": {
             "items": {
               "$ref": "#/components/schemas/AuthenticationServerTokenExchangeJWTBearerSubjectBinding"
             },
             "type": "array",
             "uniqueItems": false
+          },
+          "tenant_claim": {
+            "$ref": "#/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch"
           }
         },
         "type": "object"
@@ -558,7 +564,7 @@
             "$ref": "#/components/schemas/AuthenticationIdentityFromTokenRunConfig"
           },
           "insecure_allow_http": {
-            "description": "InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs\nfor this upstream. Only for in-cluster development environments (e.g. an\nOAuth2 provider served over HTTP in a kind cluster) where TLS is not\navailable. Never set this in production.",
+            "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs for this upstream. Only for in-cluster development\nenvironments (e.g. an OAuth2 provider served over HTTP in a kind cluster)\nwhere TLS is not available. Never set this in production.",
             "type": "boolean"
           },
           "omit_scope_on_refresh": {
@@ -948,13 +954,27 @@
       "AuthenticationServerTokenExchangeJWTBearerAssertionType": {
         "enum": [
           "jwt_bearer",
-          "id_jag"
+          "id_jag",
+          "wag"
         ],
         "type": "string",
         "x-enum-varnames": [
           "JWTBearerAssertionTypeJWTBearer",
-          "JWTBearerAssertionTypeIDJAG"
+          "JWTBearerAssertionTypeIDJAG",
+          "JWTBearerAssertionTypeWAG"
         ]
+      },
+      "AuthenticationServerTokenExchangeJWTBearerClaimMatch": {
+        "description": "TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields\nof the same names for the canonical config path.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "type": "object"
       },
       "AuthenticationServerTokenExchangeJWTBearerSubjectBinding": {
         "properties": {
@@ -964,6 +984,9 @@
             },
             "type": "array",
             "uniqueItems": false
+          },
+          "claim": {
+            "$ref": "#/components/schemas/TokenExchangeJWTBearerClaimMatch"
           },
           "subject": {
             "type": "string"
@@ -5375,15 +5398,28 @@
         },
         "type": "object"
       },
+      "TokenExchangeJWTBearerClaimMatch": {
+        "description": "TenantClaim names this server's tenant at a shared agent platform. A WAG\nmust carry it as a JSON string exactly equal to Value (case-sensitive, no\ntrimming; arrays and non-strings never match) before any binding is\nevaluated. Only for accepted_assertion_types of exactly [wag]. A policy\nthat lists wag sets exactly one of TenantClaim and SingleTenantIssuer.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "TokenExchangeJWTBearerGrantPolicy": {
         "description": "JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.\nIt accepts assertions from this issuer without client authentication and\nlimits their maximum age, subjects, and RFC 8707 resources. It is\nindependent from RFC 8693 delegation policy.\n\nThis legacy field is deprecated; configure RFC 7523 policy under\ninbound_grants.jwt_bearer.issuer_policies.",
         "properties": {
           "accepted_assertion_types": {
-            "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See\ndocs/arch/17-token-exchange-delegation.md.",
+            "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. wag is opt-in only and\nnever part of the default; listing it triggers the same issuer-audience\nrule, and listing it together with jwt_bearer requires an empty\nAcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require\naccepted_assertion_types of exactly [wag]. A policy that lists wag must set\nexactly one of TenantClaim and SingleTenantIssuer. See\ndocs/arch/17-token-exchange-delegation.md.",
             "items": {
               "enum": [
                 "jwt_bearer",
-                "id_jag"
+                "id_jag",
+                "wag"
               ],
               "type": "string"
             },
@@ -5391,7 +5427,7 @@
             "uniqueItems": false
           },
           "accepted_audiences": {
-            "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. When empty, the plain\nJWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts\nthe token endpoint and this server's issuer identifier, unless the issuer\nis also an allowed resource audience. A configured list replaces both\ndefaults. The plain JWT-bearer grant accepts a multi-valued \"aud\" when\none value matches; the ID-JAG grant refuses any \"aud\" array with more\nthan one value.",
+            "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. When empty, the plain\nJWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG\ngrants accept the token endpoint and this server's issuer identifier,\nunless the issuer is also an allowed resource audience. A configured\nlist replaces those defaults for every enabled assertion form, plain\nincluded, and must be empty when both jwt_bearer and wag are listed.\nThe plain JWT-bearer grant accepts a multi-valued \"aud\" when one value\nmatches; the ID-JAG and WAG grants refuse any \"aud\" array with more\nthan one value.",
             "items": {
               "type": "string"
             },
@@ -5401,12 +5437,19 @@
           "max_assertion_age": {
             "type": "string"
           },
+          "single_tenant_issuer": {
+            "description": "SingleTenantIssuer states that the issuer signs WAGs for this server's\ntenant only, so no claim is required. It changes no redemption behaviour.",
+            "type": "boolean"
+          },
           "subject_bindings": {
             "items": {
               "$ref": "#/components/schemas/TokenExchangeJWTBearerSubjectBinding"
             },
             "type": "array",
             "uniqueItems": false
+          },
+          "tenant_claim": {
+            "$ref": "#/components/schemas/TokenExchangeJWTBearerClaimMatch"
           }
         },
         "type": "object"
@@ -5419,6 +5462,9 @@
             },
             "type": "array",
             "uniqueItems": false
+          },
+          "claim": {
+            "$ref": "#/components/schemas/TokenExchangeJWTBearerClaimMatch"
           },
           "subject": {
             "type": "string"
@@ -7185,6 +7231,16 @@
             },
             "description": "Unauthorized (registry refused credentials)"
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
+          },
           "404": {
             "content": {
               "application/json": {
@@ -8942,6 +8998,16 @@
               }
             },
             "description": "Unauthorized (registry refused credentials)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
           },
           "404": {
             "content": {

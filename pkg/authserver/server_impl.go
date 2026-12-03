@@ -80,6 +80,8 @@ type server struct {
 	// spiffeBundleSource supplies both X.509 and JWT bundles and owns the
 	// refresh workers for the server lifetime.
 	spiffeBundleSource *spiffeMultiDomainBundleSource
+	// connectBaseURL is the base of the links ConnectURL builds.
+	connectBaseURL string
 }
 
 // DefaultUpstreamFactory creates the production upstream provider based on type.
@@ -339,6 +341,7 @@ func authorizationServerParams(
 		SupportsSPIFFEClientCredentialsGrant:      cfg.SPIFFETrust.permitsGrant(oauthproto.GrantTypeClientCredentials),
 		DisableTokenExchange:                      cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     JWTBearerGrantEnabled(cfg.TrustedIssuers),
+		AuthorizationGrantProfiles:                authorizationGrantProfiles(cfg.TrustedIssuers),
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
 		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,
@@ -436,7 +439,8 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	}
 
 	handlerInstance, err := handlers.NewHandler(fositeProvider, authServerConfig, stor, upstreams,
-		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs)...)
+		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs,
+			cfg.ConnectEntryPoint, cfg.ConnectReturnURL)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
@@ -459,6 +463,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 		upstreamRefresher:      refresher,
 		trustedIssuerValidator: trustedIssuerValidator,
 		spiffeBundleSource:     bundleSource,
+		connectBaseURL:         cmp.Or(cfg.AuthorizationEndpointBaseURL, cfg.Issuer),
 	}, nil
 }
 
@@ -826,6 +831,17 @@ func JWTBearerGrantEnabled(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 func idJAGRedeemable(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 	return len(tokenexchange.IssuersAcceptingAssertionType(
 		trustedIssuers, tokenexchange.JWTBearerAssertionTypeIDJAG)) > 0
+}
+
+// authorizationGrantProfiles returns the grant profile URNs advertised in
+// metadata: WAG when any trusted issuer accepts wag assertions, nil otherwise.
+// ID-JAG is redeemable but not advertised in this version.
+func authorizationGrantProfiles(trustedIssuers []tokenexchange.TrustedIssuer) []string {
+	if len(tokenexchange.IssuersAcceptingAssertionType(
+		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) == 0 {
+		return nil
+	}
+	return []string{oauthproto.GrantProfileWAG}
 }
 
 // exchangeRefreshTokenCaps converts a delegate client's exchange_refresh_tokens
@@ -1246,12 +1262,15 @@ func buildDeviceFlowFactory(cfg Config, stor storage.Storage) (oauthserver.Facto
 // refresher is always wired, the filter is added only when configured so a nil
 // filter preserves walking every upstream, the register rate limit only when
 // configured so a nil one keeps the handler default, and consent-exempt IDs
-// only when the caller supplied a non-empty allowlist.
+// only when the caller supplied a non-empty allowlist, and the connect return
+// URL only when set.
 func buildHandlerOptions(
 	refresher storage.UpstreamTokenRefresher,
 	filter upstreamfilter.UpstreamFilter,
 	registrationRateLimit *RegistrationRateLimitRunConfig,
 	consentExemptClientIDs []string,
+	connectEntryPoint bool,
+	connectReturnURL string,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {
@@ -1263,6 +1282,12 @@ func buildHandlerOptions(
 	}
 	if len(consentExemptClientIDs) > 0 {
 		opts = append(opts, handlers.WithConsentExemptClientIDs(consentExemptClientIDs))
+	}
+	if connectEntryPoint {
+		opts = append(opts, handlers.WithConnectEntryPoint())
+	}
+	if connectReturnURL != "" {
+		opts = append(opts, handlers.WithConnectReturnURL(connectReturnURL))
 	}
 	return opts
 }

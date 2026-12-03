@@ -50,6 +50,7 @@ type testSetupOptions struct {
 	HasStaticPrivateKeyJWTClients       bool
 	DisableTokenExchange                bool
 	JWTBearerGrantEnabled               bool
+	AuthorizationGrantProfiles          []string
 	SPIFFEX509ClientAuthentication      bool
 	SPIFFEJWTClientAuthentication       bool
 	SPIFFEClientCredentialsGrant        bool
@@ -95,6 +96,7 @@ func testSetupWithOptions(t *testing.T, opts testSetupOptions) *Handler {
 		HasStaticPrivateKeyJWTClients:          opts.HasStaticPrivateKeyJWTClients,
 		DisableTokenExchange:                   opts.DisableTokenExchange,
 		JWTBearerGrantEnabled:                  opts.JWTBearerGrantEnabled,
+		AuthorizationGrantProfiles:             opts.AuthorizationGrantProfiles,
 		SupportsSPIFFEX509ClientAuthentication: opts.SPIFFEX509ClientAuthentication,
 		SupportsSPIFFEJWTClientAuthentication:  opts.SPIFFEJWTClientAuthentication,
 		SupportsSPIFFEClientCredentialsGrant:   opts.SPIFFEClientCredentialsGrant,
@@ -522,10 +524,16 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 		name                  string
 		disableTokenExchange  bool
 		jwtBearerGrantEnabled bool
+		grantProfiles         []string
 		clientCredentials     bool
 	}{
 		{name: "historical token exchange default"},
 		{name: "token exchange and JWT bearer", jwtBearerGrantEnabled: true},
+		{
+			name:                  "JWT bearer with WAG profile",
+			jwtBearerGrantEnabled: true,
+			grantProfiles:         []string{sharedobauth.GrantProfileWAG},
+		},
 		{name: "all inbound grants disabled", disableTokenExchange: true},
 		{name: "JWT bearer independent of token exchange", disableTokenExchange: true, jwtBearerGrantEnabled: true},
 		{name: "SPIFFE client credentials", clientCredentials: true},
@@ -535,6 +543,7 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 			handler := testSetupWithOptions(t, testSetupOptions{
 				DisableTokenExchange:         tc.disableTokenExchange,
 				JWTBearerGrantEnabled:        tc.jwtBearerGrantEnabled,
+				AuthorizationGrantProfiles:   tc.grantProfiles,
 				SPIFFEClientCredentialsGrant: tc.clientCredentials,
 			})
 
@@ -553,13 +562,18 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 					require.Equal(t, http.StatusOK, rec.Code)
 
 					var meta sharedobauth.AuthorizationServerMetadata
-					require.NoError(t, json.NewDecoder(rec.Body).Decode(&meta))
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &meta))
+					var raw map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
 					assert.Equal(t, !tc.disableTokenExchange,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeTokenExchange))
 					assert.Equal(t, tc.jwtBearerGrantEnabled,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeJWTBearer))
 					assert.Equal(t, tc.clientCredentials,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeClientCredentials))
+					assert.Equal(t, tc.grantProfiles, meta.AuthorizationGrantProfilesSupported)
+					_, profilesPresent := raw["authorization_grant_profiles_supported"]
+					assert.Equal(t, len(tc.grantProfiles) > 0, profilesPresent)
 				})
 			}
 		})

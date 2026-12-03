@@ -185,7 +185,44 @@ Current admission is stricter than base JSON-RPC:
 - IDs, when present, must be strings or signed-int64 values written as lexical JSON integers. `null`, fractional spellings such as `1.0`, and exponent spellings such as `1e0` are rejected.
 - Valid client error responses may omit the ID, as MCP permits; successful responses require an ID. Client responses remain subject to transport and authorization handling.
 - Invalid envelopes and unreadable bodies return `400`; bodies exceeding the configured limit return `413`.
+- The body must be UTF-8 JSON as sent. A POST whose `Content-Type` declares a charset other than UTF-8 or US-ASCII (such as `charset=utf-7`, `charset=utf-16` or an empty `charset=""`), names the charset in a form parsers disagree on (two charsets, a malformed parameter, or the RFC 2231 `charset*=` form), or whose `Content-Encoding` is anything other than `identity` is rejected with `400` and JSON-RPC error `-32600` before the body is read. The body is forwarded with the client's headers unchanged, so a backend that decoded it by the declared encoding would read a different message than the one authorized. A missing `Content-Type`, or one without a charset, is still accepted. A body that is not well-formed UTF-8 is a parse error (`-32700`).
 - Only a `POST` body is parsed as an MCP message. A request carrying a body on any other method (matched case-sensitively, so `post` is not `POST`) is rejected with `400` rather than forwarded unparsed: forwarding it would skip the request-level middleware that act on the parsed message. Bodyless `GET` (SSE stream), `DELETE` (session termination), and `OPTIONS` (CORS preflight) pass through unchanged; method-specific `405`/`Allow` responses stay with the transport handlers, which know the methods their endpoint serves.
+
+##### Request methods
+
+The backend-forwarding handler accepts only the methods an MCP HTTP transport
+uses: `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively.
+Any other method, including a lower-case spelling such as `get`, is answered
+with `405 Method Not Allowed` and an `Allow` header before any middleware runs,
+and never reaches the backend. A workload on the legacy `sse` transport also
+refuses `DELETE`, which that transport does not use, so its `Allow` header
+lists `GET, HEAD, POST, OPTIONS`; `streamable-http` workloads, and `thv proxy`
+with no transport type, keep `DELETE`. When the proxy runs `--stateless`, or a
+request carries the Modern (2026-07-28) `MCP-Protocol-Version`, `GET`, `HEAD`
+and `DELETE` are refused too, with `Allow: POST, OPTIONS`.
+
+The check (`methodGate`) reads only the request line and headers, never the
+body. It exists because Go forwards a method verbatim, and a backend that
+serves its event stream without checking the method would answer `get` or
+`DELETE` with that stream. Middleware that act on the stream match `GET`
+exactly (the authorization stream filter, the instructions middleware and
+audit), so such a stream would reach the client unfiltered. The local routes
+listed above (prefix handlers, `/health`, `/metrics` and `/.well-known/`) sit
+outside the check and keep their own method handling.
+
+The proxy also checks the backend's answer against the request method. A 2xx
+response whose `Content-Type` (any of its values) names `text/event-stream` is
+refused with `502 Bad Gateway` and a plain-text body when the method has no use
+for an event stream: on a legacy `sse` workload, any method other than `GET`,
+`POST` included, since legacy SSE answers a POST with `202` and delivers the
+result on the GET stream; on any other transport type (`streamable-http`, and
+`thv proxy` with no transport type), `OPTIONS`, `DELETE` or `HEAD`. `GET` and
+`POST` keep their event streams there. The refusal happens in the proxy's
+transport (`refuseUnexpectedEventStream`, applied to every response
+`RoundTrip` returns, including recovery replays) before any byte reaches the
+client, and the backend's stream is closed. It is logged at DEBUG. This covers a
+backend that serves its stream whatever the method, which would otherwise hand
+it out on a method the stream middleware do not act on.
 
 ##### Upstream response validation
 
@@ -310,8 +347,14 @@ Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
 Missing, foreign, and legacy unowned sessions all return a non-disclosing 404;
-legacy clients must reinitialize. Storage failures return 503 before streaming;
-a binding failure discovered inside an upstream SSE stream terminates it without
+legacy clients must reinitialize. Session IDs are never taken from the client.
+On the stdio streamable proxy, an `initialize` that carries an `Mcp-Session-Id`
+is accepted only on the caller's own live session, and gets the same 404 for an
+expired or unknown ID instead of starting a session under it. That proxy's
+per-session routing state (resource subscriptions, standalone GET streams) is
+reaped on its own ticker and can briefly outlive the session record, so a
+session started under a reused ID would pick that state up. Storage
+failures return 503 before streaming; a binding failure discovered inside an upstream SSE stream terminates it without
 publishing the conflicting endpoint. Rejection does not delete or close the owner's session. With authentication disabled, only an
 actually absent identity uses the unauthenticated sentinel. Non-nil identities
 (including synthetic anonymous/local identities) require valid nonempty string
@@ -705,6 +748,11 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
 `pkg/transport/proxy/httpsse/routing.go`
 
 - Unique client ID per connection, used as the `session_id` in the POST endpoint
+- One middleware chain serves both `/sse` and `/messages`, so a stateful
+  middleware sees a client's stream and its posts through the same instance:
+  the authorization middleware applies tool annotations learned from a
+  `tools/list` answer on the stream to `tools/call` requests posted to
+  `/messages`. `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)
@@ -887,18 +935,21 @@ that verbosity.
 **Lifecycle.** `sessionRouter`'s three tables (progress tokens, subscriptions,
 log levels) each have their own mutex (no shared locking). Progress tokens are
 request-scoped and dropped when their request completes.
-Subscriptions/log-levels are session-scoped and are purged in two ways: (1)
-explicitly, by `handleDelete` (`purgeSession`), and (2) periodically, by a
-reaper goroutine (`reapRoutingState`, started alongside `dispatchResponses` in
-`Start`) that ticks at `sessionTTL/2` (matching `session.Manager`'s own
-cleanup cadence) and drops state for any session `session.Manager` no longer
-reports as active. That liveness check is the session manager's ordinary
-`Get`, which -- by design, to keep genuinely active sessions alive -- refreshes
-the session's TTL on every call; using it here means a session that still owns
-routing state can have its expiry delayed by up to one reap tick beyond actual
-client inactivity. This is an accepted, documented tradeoff, not a leak: `Get`
-on an already-deleted session simply returns false without refreshing
-anything, so routing state can never outlive a session's true deletion.
+Subscriptions/log-levels are session-scoped and are purged in three ways:
+(1) explicitly, by `handleDelete` (`purgeSession`); (2) by an open standalone
+GET stream, which on each keep-alive tick (every 30 seconds, or every
+`sessionTTL/2` when that is shorter) refreshes its session's TTL through
+`session.Manager`'s `Get`, so a client that only listens keeps its session,
+and, once the session record is gone (expired, deleted on another replica, or
+evicted from shared storage), purges the session's routing state and ends the
+stream, so it stops receiving broadcasts and subscription notifications within
+one tick; and (3) periodically, by a reaper goroutine (`reapRoutingState`,
+started alongside `dispatchResponses` in `Start`) that ticks at `sessionTTL/2`
+(matching `session.Manager`'s own cleanup cadence) and drops state, and closes
+any stream, for every session whose record `LookupOwner` no longer finds. The
+reaper's check does not refresh the TTL, so reaping never keeps an idle
+session alive. A storage error during a stream's check is not treated as
+expiry: the stream stays open and the next tick checks again.
 
 Because the GET handler (and every POST) is registered through the same
 `applyMiddlewares` chain, tool-filter and other response-shaping middleware

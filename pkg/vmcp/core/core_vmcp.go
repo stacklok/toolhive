@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -81,6 +82,10 @@ type coreVMCP struct {
 	// composerFactory builds a per-call composite-tool engine bound to a routing
 	// table, generalizing server.New's sessionComposerFactory (server.go:393).
 	composerFactory func(sessionRT *vmcp.RoutingTable, sessionTools []vmcp.Tool) composer.Composer
+
+	// connectAnswerer converts a tools/call authorization-required error into a
+	// URL elicitation answer. Nil means no conversion.
+	connectAnswerer vmcp.ConnectAnswerer
 
 	// stopStore stops the workflow state store's background cleanup goroutine.
 	// Captured at construction (the store is created internally, not injected) so
@@ -249,6 +254,7 @@ func New(cfg *Config) (VMCP, error) {
 		workflowAuditor:    workflowAuditor,
 		composerFactory:    composerFactory,
 		stopStore:          stopStore,
+		connectAnswerer:    cfg.ConnectAnswerer,
 	}, nil
 }
 
@@ -725,13 +731,9 @@ func (c *coreVMCP) admittedIn(
 	if err != nil {
 		return nil, nil, err
 	}
-	caps, err := c.admitted(ctx, identity, agg, func(id string) bool { return id == backendID })
-	if err != nil {
+	caps, err := c.admittedOn(ctx, identity, agg, backendID)
+	if err != nil || caps == nil {
 		return nil, agg, err
-	}
-	if len(caps.Tools) == 0 && len(caps.Resources) == 0 &&
-		len(caps.ResourceTemplates) == 0 && len(caps.Prompts) == 0 {
-		return nil, agg, nil
 	}
 	for _, method := range agg.UnavailableLists[backendID] {
 		if caps.ListErrors == nil {
@@ -741,6 +743,22 @@ func (c *coreVMCP) admittedIn(
 			vmcp.ErrBackendUnavailable, backendID, method)
 	}
 	return caps, agg, nil
+}
+
+// admittedOn is admitted for the one backend backendID, or nil when identity is
+// admitted to nothing on it.
+func (c *coreVMCP) admittedOn(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, backendID string,
+) (*AdmittedBackendCapabilities, error) {
+	caps, err := c.admitted(ctx, identity, agg, func(id string) bool { return id == backendID })
+	if err != nil {
+		return nil, err
+	}
+	if len(caps.Tools) == 0 && len(caps.Resources) == 0 &&
+		len(caps.ResourceTemplates) == 0 && len(caps.Prompts) == 0 {
+		return nil, nil
+	}
+	return caps, nil
 }
 
 // admitted runs admission over agg's items whose backend keep accepts, with
@@ -960,7 +978,8 @@ func (c *coreVMCP) accessibleComposites(
 		return nil
 	}
 
-	defs := compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable)
+	defs := withoutReservedNames(
+		compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable), agg.SignInNames)
 	if len(defs) == 0 {
 		return nil
 	}
@@ -974,6 +993,36 @@ func (c *coreVMCP) accessibleComposites(
 	// Annotation guardrail: drop contradicting composites so CallTool and
 	// ListTools share the same set (advertised equals executed).
 	return compositetools.FilterWorkflowDefsByAnnotations(defs, stepAnnotationResolver(agg))
+}
+
+// withoutReservedNames returns defs without the composites named like a sign-in
+// tool in signInNames, which are reserved for the sign-in answer. It returns
+// defs itself when none is.
+func withoutReservedNames(
+	defs map[string]*composer.WorkflowDefinition, signInNames map[string]string,
+) map[string]*composer.WorkflowDefinition {
+	if len(signInNames) == 0 {
+		return defs
+	}
+	reserved := make(map[string]struct{}, len(signInNames))
+	for _, name := range signInNames {
+		reserved[name] = struct{}{}
+	}
+	var out map[string]*composer.WorkflowDefinition
+	for name := range defs {
+		if _, ok := reserved[name]; !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(defs)
+		}
+		slog.Debug("omitting composite tool whose name is reserved for a sign-in tool", "tool", name)
+		delete(out, name)
+	}
+	if out == nil {
+		return defs
+	}
+	return out
 }
 
 // stepAnnotationResolver returns a StepAnnotationResolver that maps a composite

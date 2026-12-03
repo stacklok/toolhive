@@ -860,16 +860,20 @@ func addAWSStsMiddleware(middlewares []types.MiddlewareConfig, config *RunConfig
 // that is the only point where the effective Host/Port/AllowedOrigins are
 // fully resolved — the CLI builder defers port resolution to validateConfig.
 //
+// An empty Host resolves to the transport's 127.0.0.1 default bind first, so
+// a config that skipped the builder still gets the loopback allowlist.
+//
 // When the effective allowlist is empty — which happens when the operator
 // binds to a non-loopback host without supplying --allowed-origins — the
 // middleware is skipped entirely and a WARN is logged so the security-disabled
 // state is visible in operator logs. A follow-up PR hardens the non-loopback
 // path by requiring an explicit opt-in flag (see audit row 22).
 func prependOriginMiddleware(middlewares []types.MiddlewareConfig, config *RunConfig) ([]types.MiddlewareConfig, error) {
-	allowed := origin.ResolveAllowedOrigins(config.Host, config.Port, config.AllowedOrigins)
+	host := effectiveBindHost(config)
+	allowed := origin.ResolveAllowedOrigins(host, config.Port, config.AllowedOrigins)
 	if len(allowed) == 0 {
 		slog.Warn("Origin validation disabled — no allowlist configured for non-loopback bind",
-			"host", config.Host,
+			"host", host,
 			"port", config.Port,
 			"hint", "pass --allowed-origins=https://your-client.example to enable DNS-rebind protection",
 		)

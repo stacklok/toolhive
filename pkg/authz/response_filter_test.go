@@ -82,7 +82,7 @@ func assertFindToolFilterFailedClosed(
 	t.Helper()
 	assert.Equal(t, http.StatusInternalServerError, rr.Code)
 	assert.Empty(t, authorizer.calls, "invalid output must be rejected before authorization")
-	assert.Same(t, cachedAnnotations, cache.Get("previously-cached-tool"),
+	assert.Equal(t, cachedAnnotations, cachedHints(cache, "previously-cached-tool"),
 		"invalid output must not replace the annotation cache")
 
 	message, err := jsonrpc2.DecodeMessage(rr.Body.Bytes())
@@ -103,7 +103,7 @@ func assertFindToolFilterFailedClosed(
 	assert.Equal(t, "internal error", envelope.Error.Message)
 }
 
-func TestFindToolResponseFilter_FiltersEveryOutputRepresentation(t *testing.T) {
+func TestFindToolResponseFilter_FiltersEveryOutputAndMergesCache(t *testing.T) {
 	t.Parallel()
 
 	const protectedDescriptor = "protected-find-tool-sentinel"
@@ -140,9 +140,14 @@ func TestFindToolResponseFilter_FiltersEveryOutputRepresentation(t *testing.T) {
 				protectedDescriptor: {authorized: false},
 			}}
 			cache := NewAnnotationCache()
+			seededHints := &authorizers.ToolAnnotations{DestructiveHint: boolPtr(true)}
+			seedCache(cache, "seeded-earlier", seededHints)
 			rr := runFindToolResponseFilter(t, findToolJSONRPCResponse(t, tc.result), authorizer, cache)
 
 			assert.Equal(t, http.StatusOK, rr.Code)
+			seeded, listed := cache.Lookup("seeded-earlier")
+			assert.True(t, listed, "a find_tool result must merge into the cache, not replace it")
+			assert.Equal(t, seededHints, seeded)
 			assert.NotContains(t, rr.Body.String(), protectedDescriptor,
 				"an unauthorized tool must be removed from the whole wire response")
 			result := decodeFindToolResultMap(t, rr.Body.Bytes())
@@ -169,8 +174,8 @@ func TestFindToolResponseFilter_FiltersEveryOutputRepresentation(t *testing.T) {
 				assert.Equal(t, "weather", tool["name"])
 			}
 
-			assert.NotNil(t, cache.Get("weather"))
-			assert.NotNil(t, cache.Get(protectedDescriptor),
+			assert.NotNil(t, cachedHints(cache, "weather"))
+			assert.NotNil(t, cachedHints(cache, protectedDescriptor),
 				"authorization needs annotations from the unfiltered output")
 		})
 	}
@@ -246,8 +251,8 @@ func TestFindToolResponseFilter_RejectsMalformedOrAmbiguousSuccessfulOutput(t *t
 				protectedDescriptor: {authorized: false},
 			}}
 			cache := NewAnnotationCache()
-			cachedAnnotations := &authorizers.ToolAnnotations{}
-			cache.Set("previously-cached-tool", cachedAnnotations)
+			cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+			seedCache(cache, "previously-cached-tool", cachedAnnotations)
 			rr := runFindToolResponseFilter(t, findToolJSONRPCResponse(t, tc.result), authorizer, cache)
 
 			assert.NotContains(t, rr.Body.String(), protectedDescriptor)
@@ -295,8 +300,8 @@ func TestFindToolResponseFilter_RejectsMalformedOrDivergentStructuredContent(t *
 				protectedDescriptor: {authorized: false},
 			}}
 			cache := NewAnnotationCache()
-			cachedAnnotations := &authorizers.ToolAnnotations{}
-			cache.Set("previously-cached-tool", cachedAnnotations)
+			cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+			seedCache(cache, "previously-cached-tool", cachedAnnotations)
 			rr := runFindToolResponseFilter(t, findToolJSONRPCResponse(t, result), authorizer, cache)
 
 			assert.NotContains(t, rr.Body.String(), protectedDescriptor)
@@ -315,14 +320,14 @@ func TestFindToolResponseFilter_ErrorResultsDoNotBypassOutputValidation(t *testi
 			`{"content":[{"type":"text","text":"tool execution failed"}],"isError":true}`)
 		authorizer := &mockAuthorizer{results: map[string]mockResult{}}
 		cache := NewAnnotationCache()
-		cachedAnnotations := &authorizers.ToolAnnotations{}
-		cache.Set("previously-cached-tool", cachedAnnotations)
+		cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+		seedCache(cache, "previously-cached-tool", cachedAnnotations)
 		rr := runFindToolResponseFilter(t, body, authorizer, cache)
 
 		assert.Equal(t, http.StatusOK, rr.Code)
 		assert.JSONEq(t, string(body), rr.Body.String())
 		assert.Empty(t, authorizer.calls)
-		assert.Same(t, cachedAnnotations, cache.Get("previously-cached-tool"))
+		assert.Equal(t, cachedAnnotations, cachedHints(cache, "previously-cached-tool"))
 	})
 
 	t.Run("tool error containing a tools payload fails closed", func(t *testing.T) {
@@ -333,8 +338,8 @@ func TestFindToolResponseFilter_ErrorResultsDoNotBypassOutputValidation(t *testi
 			protectedDescriptor: {authorized: false},
 		}}
 		cache := NewAnnotationCache()
-		cachedAnnotations := &authorizers.ToolAnnotations{}
-		cache.Set("previously-cached-tool", cachedAnnotations)
+		cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+		seedCache(cache, "previously-cached-tool", cachedAnnotations)
 		rr := runFindToolResponseFilter(t, findToolJSONRPCResponse(t, result), authorizer, cache)
 
 		assert.NotContains(t, rr.Body.String(), protectedDescriptor)
@@ -724,7 +729,7 @@ func TestResponseFilteringWriter_ListsPreserveResultMembers(t *testing.T) {
 					assert.JSONEq(t, r.expected(m), string(response.Result))
 
 					if m.listField == "tools" {
-						cached := annotationCache.Get(m.allowedID)
+						cached := cachedHints(annotationCache, m.allowedID)
 						require.NotNil(t, cached, "tools/list must still populate the annotation cache")
 						require.NotNil(t, cached.ReadOnlyHint)
 						assert.True(t, *cached.ReadOnlyHint)
@@ -873,8 +878,8 @@ func TestResponseFilteringWriter_LegacyListsRejectMalformedOrAmbiguousResults(t 
 					protectedDescriptor: {authorized: false},
 				}}
 				annotationCache := NewAnnotationCache()
-				cachedAnnotations := &authorizers.ToolAnnotations{}
-				annotationCache.Set("previously-cached-tool", cachedAnnotations)
+				cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+				seedCache(annotationCache, "previously-cached-tool", cachedAnnotations)
 				rr := httptest.NewRecorder()
 				rfw := newTestFilteringWriter(
 					rr, authorizer, newUser1Request(t), method.method, annotationCache, nil,
@@ -889,9 +894,10 @@ func TestResponseFilteringWriter_LegacyListsRejectMalformedOrAmbiguousResults(t 
 					"an invalid list result must not expose an unfiltered descriptor")
 				assert.Empty(t, authorizer.calls,
 					"the whole list must be validated before any authorization decision")
-				assert.Same(t, cachedAnnotations, annotationCache.Get("previously-cached-tool"),
+				assert.Equal(t, cachedAnnotations, cachedHints(annotationCache, "previously-cached-tool"),
 					"a malformed response must not replace the existing annotation cache")
-				assert.Nil(t, annotationCache.Get(protectedDescriptor),
+				_, listed := annotationCache.Lookup(protectedDescriptor)
+				assert.False(t, listed,
 					"a malformed descriptor must not be partially added to the annotation cache")
 
 				message, err := jsonrpc2.DecodeMessage(rr.Body.Bytes())
@@ -980,8 +986,8 @@ func TestResponseFilteringWriter_ToolsListRejectsAmbiguousAnnotations(t *testing
 				protectedDescriptor: {authorized: true},
 			}}
 			annotationCache := NewAnnotationCache()
-			cachedAnnotations := &authorizers.ToolAnnotations{}
-			annotationCache.Set("previously-cached-tool", cachedAnnotations)
+			cachedAnnotations := &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)}
+			seedCache(annotationCache, "previously-cached-tool", cachedAnnotations)
 			rr := httptest.NewRecorder()
 			rfw := newTestFilteringWriter(
 				rr, authorizer, newUser1Request(t), string(mcp.MethodToolsList), annotationCache, nil,
@@ -996,9 +1002,10 @@ func TestResponseFilteringWriter_ToolsListRejectsAmbiguousAnnotations(t *testing
 				"a descriptor with ambiguous annotations must not be forwarded")
 			assert.Empty(t, authorizer.calls,
 				"ambiguous annotations must be rejected before any authorization decision")
-			assert.Same(t, cachedAnnotations, annotationCache.Get("previously-cached-tool"),
+			assert.Equal(t, cachedAnnotations, cachedHints(annotationCache, "previously-cached-tool"),
 				"ambiguous annotations must not replace the existing annotation cache")
-			assert.Nil(t, annotationCache.Get(protectedDescriptor),
+			_, listed := annotationCache.Lookup(protectedDescriptor)
+			assert.False(t, listed,
 				"ambiguous annotations must not be added to the annotation cache")
 
 			var envelope struct {
@@ -1064,15 +1071,17 @@ func TestResponseFilteringWriter_ToolsListAuthorizesAnnotationsAndForwardsRawDes
 	assert.Equal(t, reader, string(result.Tools[0]))
 	assert.Equal(t, plain, string(result.Tools[1]))
 
-	cachedReader := annotationCache.Get("reader")
+	cachedReader := cachedHints(annotationCache, "reader")
 	require.NotNil(t, cachedReader)
 	require.NotNil(t, cachedReader.ReadOnlyHint)
 	assert.True(t, *cachedReader.ReadOnlyHint)
-	cachedDeleter := annotationCache.Get("deleter")
+	cachedDeleter := cachedHints(annotationCache, "deleter")
 	require.NotNil(t, cachedDeleter)
 	require.NotNil(t, cachedDeleter.DestructiveHint)
 	assert.True(t, *cachedDeleter.DestructiveHint)
-	assert.Nil(t, annotationCache.Get("plain"))
+	plainHints, plainListed := annotationCache.Lookup("plain")
+	assert.Nil(t, plainHints)
+	assert.True(t, plainListed, "a listed tool without hints is still recorded")
 }
 
 // TestJSONMemberNames verifies that the member names validated for a typed

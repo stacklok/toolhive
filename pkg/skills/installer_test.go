@@ -304,3 +304,39 @@ func TestRemoveEmptyParents(t *testing.T) {
 		assert.NoError(t, err, "directory must not be removed when it equals stopAt")
 	})
 }
+
+func TestRequiresModeFromLayer(t *testing.T) {
+	t.Parallel()
+
+	skillMD := func(extra string) ociskills.FileEntry {
+		return ociskills.FileEntry{
+			Path:    "SKILL.md",
+			Content: []byte("---\nname: my-skill\ndescription: test\n" + extra + "---\n# body\n"),
+			Mode:    0o644,
+		}
+	}
+	tests := []struct {
+		name  string
+		layer []byte
+		want  RequiresMode
+	}{
+		{name: "embedded", layer: makeLayerData(t, []ociskills.FileEntry{skillMD("toolhive.requires-mode: embedded\n")}),
+			want: RequiresModeEmbedded},
+		{name: "absent key", layer: makeLayerData(t, []ociskills.FileEntry{skillMD("")}), want: RequiresModeSibling},
+		// Deciding whether to embed never rejects an artifact; Extract and the
+		// paths that parse SKILL.md report a broken one.
+		{name: "unknown mode", layer: makeLayerData(t, []ociskills.FileEntry{skillMD("toolhive.requires-mode: nested\n")}),
+			want: RequiresModeSibling},
+		{name: "SKILL.md that does not parse", layer: makeLayerData(t, []ociskills.FileEntry{skillMD("toolhive.requires: [\n")}),
+			want: RequiresModeSibling},
+		{name: "no SKILL.md", layer: makeLayerData(t, []ociskills.FileEntry{{Path: "README.md", Content: []byte("x"), Mode: 0o644}}),
+			want: RequiresModeSibling},
+		{name: "not a layer", layer: []byte("not gzip"), want: RequiresModeSibling},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, RequiresModeFromLayer(tt.layer))
+		})
+	}
+}

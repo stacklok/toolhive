@@ -15,6 +15,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociartifact "github.com/stacklok/toolhive-core/oci/artifact"
 	"github.com/stacklok/toolhive/pkg/plugins"
+	"github.com/stacklok/toolhive/pkg/skills"
 )
 
 // ociPullTimeout is the maximum time allowed for pulling an OCI plugin artifact
@@ -85,7 +86,7 @@ func (s *service) getContentFromOCI(ctx context.Context, ref string) (*plugins.P
 			)
 		}
 
-		if err := validateOCIRegistryHost(ociRef); err != nil {
+		if err := skills.ValidateOCIRegistryHost(ociRef); err != nil {
 			return nil, err
 		}
 

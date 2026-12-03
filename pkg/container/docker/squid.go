@@ -193,6 +193,9 @@ func createSquidContainer(
 // gatewayIPs contains every bridge gateway and discovered Podman host-alias IP.
 // hostGatewayNames covers hostname-based access; the dst rule also covers direct
 // IPs and other names resolving to a protected address.
+//
+// Unlike the allow-side hostname ACLs, this one omits -n: Squid's reverse-DNS
+// fallback for an IP-literal target can only widen a deny, never bypass it.
 func writeDockerGatewayDenyRules(sb *strings.Builder, gatewayIPs []netip.Addr) {
 	sb.WriteString(
 		"# Block Docker gateway addresses — opt in with --allow-docker-gateway\n" +
@@ -221,12 +224,16 @@ func writeDockerGatewayDenyRules(sb *strings.Builder, gatewayIPs []netip.Addr) {
 // Like the deny rules, these MUST precede any later http_access allow/deny so
 // they are reached under Squid's first-match-wins evaluation.
 //
+// The hostname ACL carries -n for the reason given on writeOutboundACLs. The
+// gateway IPs are granted by the dst ACL beside it, so no IP-literal target needs
+// the reverse lookup to match.
+//
 // See writeDockerGatewayDenyRules for the meaning of gatewayIPs and the gateway
 // hostnames.
 func writeDockerGatewayAllowRules(sb *strings.Builder, gatewayIPs []netip.Addr) {
 	sb.WriteString(
 		"# Grant Docker gateway access — enabled via --allow-docker-gateway\n" +
-			"acl docker_gateway_hosts dstdomain " +
+			"acl docker_gateway_hosts dstdomain -n " +
 			strings.Join(hostGatewayNames[:], " ") + "\n" +
 			"acl docker_gateway_ip dst " + gatewayAddrList(gatewayIPs) + "\n" +
 			"http_access allow docker_gateway_hosts\n" +
@@ -329,7 +336,12 @@ func writeOutboundACLs(sb *strings.Builder, outbound *permissions.OutboundNetwor
 	}
 
 	if len(outbound.AllowHost) > 0 {
-		sb.WriteString("# Define allowed destinations\nacl allowed_dsts dstdomain")
+		// -n disables Squid's reverse-DNS fallback. Without it, an IP-literal
+		// target that is not itself listed is matched by its PTR name, which
+		// whoever controls the address's reverse zone sets, so any server could
+		// claim an allowed host name. With -n, an IP literal matches only when
+		// the literal itself is listed, as in the Envoy backend.
+		sb.WriteString("# Define allowed destinations\nacl allowed_dsts dstdomain -n")
 		for _, host := range outbound.AllowHost {
 			sb.WriteString(" " + host)
 		}

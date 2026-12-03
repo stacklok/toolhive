@@ -59,7 +59,9 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 	}, nil
 }
 
-// Close closes the underlying log writer if it owns a closeable resource.
+// Close releases the underlying log writer if it owns a closeable resource.
+// For a log file this releases the auditor's handle; the file itself closes
+// when the last auditor writing to that path is closed.
 // This should be called when the workflow auditor is no longer needed.
 func (w *WorkflowAuditor) Close() error {
 	return closeLogWriter(w.logWriter)

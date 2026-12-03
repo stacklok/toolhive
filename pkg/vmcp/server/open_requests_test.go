@@ -251,7 +251,7 @@ func TestHandlersSkipEndedSession(t *testing.T) {
 	t.Parallel()
 
 	tools := map[string]func(*Server) server.ToolHandlerFunc{
-		"tools/call": func(s *Server) server.ToolHandlerFunc { return s.coreToolHandler("a", "t", "b") },
+		"tools/call": func(s *Server) server.ToolHandlerFunc { return s.coreToolHandler("a", "t", "b", false) },
 		"find_tool":  func(s *Server) server.ToolHandlerFunc { return s.optimizerFindToolHandler("a", nil) },
 	}
 	for name, handler := range tools {

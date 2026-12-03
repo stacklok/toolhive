@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
@@ -1587,10 +1588,10 @@ type OAuth2UpstreamRunConfig struct {
 	// to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
 
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	//nolint:lll // field tags require full JSON+YAML names
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 }
@@ -1607,16 +1608,25 @@ type OAuth2UpstreamRunConfig struct {
 // endpoint is resolved; RegistrationEndpoint is used directly when the upstream
 // does not publish discovery metadata.
 //
-// Trust assumption: DiscoveryURL and RegistrationEndpoint are operator-supplied
-// URLs validated only for HTTPS-or-loopback. The DCR resolver will issue
-// outbound HTTP requests — possibly carrying the RFC 7591 initial access token
-// as a bearer header — to whatever address those URLs resolve to. There is
-// currently no allowlist or RFC1918 / link-local / cloud-metadata-service
-// guard, because the operator role is fully trusted today. If the trust
-// boundary ever changes (e.g. a multi-tenant operator deployment, or a less-
-// privileged role gains write access to this struct via a CRD or YAML
-// surface), this field becomes a confused-deputy SSRF vector. Hardening is
-// tracked in https://github.com/stacklok/toolhive/issues/5135.
+// SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
+// validated only for HTTPS-or-loopback, but the resolver dials both of its
+// outbound calls (the discovery fetch and the registration POST, which may
+// carry the RFC 7591 initial access token as a bearer header) through a
+// private-IP-guarded client. Connections to private (RFC 1918), loopback and
+// link-local addresses, which include cloud metadata services such as
+// 169.254.169.254, are refused at connect time, so a hostname that rebinds to
+// one after validation is also refused. A localhost host stays reachable for
+// local development. The upstream's AllowPrivateIPs setting (allow_private_ips
+// on the OAuth2 or OIDC upstream config) opts in to private ranges for an
+// in-cluster IdP. The registration client also refuses redirects, and the
+// discovery fetch follows same-host redirects only.
+//
+// There is still no allowlist of permitted DCR hosts: the operator role is
+// trusted to choose which public host receives the request and the initial
+// access token. If the trust boundary ever changes (e.g. a multi-tenant
+// operator deployment, or a less-privileged role gains write access to this
+// struct via a CRD or YAML surface), a host allowlist or egress policy would
+// be needed on top of the address guard.
 type DCRUpstreamConfig struct {
 	// ClientName is the optional RFC 7591 "client_name" registration metadata
 	// sent when ToolHive registers with the upstream. When empty, ToolHive
@@ -2219,6 +2229,9 @@ type Config struct {
 	// together with UpstreamFilter, because the read side does not apply the
 	// filter per user yet.
 	//
+	// It does not open the connect route: that is separate and off unless
+	// ConnectEntryPoint is set.
+	//
 	// The bearer validator loads upstream tokens for a user only when it is
 	// bound to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to
 	// its issuer), verifies tokens with the in-process key provider
@@ -2241,6 +2254,21 @@ type Config struct {
 	// it, go through "Adopting user-keyed storage in an embedder" in
 	// docs/arch/11-auth-server-storage.md.
 	UserKeyedUpstreamStorage bool
+
+	// ConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+	// provider for whoever signs in at the identity provider. It requires
+	// UserKeyedUpstreamStorage; Validate refuses it without. The route is
+	// unauthenticated, rate limited on its own, and off by default. See
+	// "Connecting one provider" in docs/arch/11-auth-server-storage.md.
+	ConnectEntryPoint bool
+
+	// ConnectReturnURL, when set, is where the connect entry point sends the
+	// browser when a connect ends: a 303 to this URL with only result=connected
+	// or result=not_connected added. Empty shows a fixed auth-server page
+	// instead. It must be absolute https (http only on a loopback host), with a
+	// host, no userinfo, no fragment and a query that parses. Validate refuses
+	// a bad URL, and refuses any URL without ConnectEntryPoint.
+	ConnectReturnURL string
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -2301,6 +2329,9 @@ func (c *Config) Validate() error {
 	c.warnOnAuthorizeCallbackHostMismatch()
 
 	if err := c.validateUpstreamFilter(); err != nil {
+		return err
+	}
+	if err := c.validateConnectEntryPoint(); err != nil {
 		return err
 	}
 
@@ -2797,8 +2828,8 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 			for _, resource := range binding.AllowedResources {
 				if !slices.Contains(allowedAudiences, resource) {
 					return fmt.Errorf(
-						"trusted_issuers: issuer_url %q: jwt_bearer_grant subject %q resource %q is not in allowed_audiences",
-						issuer.IssuerURL, binding.Subject, resource)
+						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
+						issuer.IssuerURL, binding.Label(), resource)
 				}
 			}
 		}
@@ -3158,7 +3189,8 @@ func (u *UpstreamConfig) redirectURI() string {
 // silently never be invoked; this fails loudly instead of letting it no-op
 // without any indication to the caller. It also rejects an UpstreamFilter
 // together with UserKeyedUpstreamStorage: the read side does not apply the
-// filter per user yet.
+// filter per user yet. The connect entry point relies on that refusal, because
+// handlers.Handler.Connectable does not apply the filter.
 func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && len(c.Upstreams) < 2 {
 		return fmt.Errorf("upstream_filter is configured but has no effect with fewer than 2 upstreams")
@@ -3166,6 +3198,25 @@ func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && c.UserKeyedUpstreamStorage {
 		return fmt.Errorf("UpstreamFilter cannot be combined with UserKeyedUpstreamStorage: " +
 			"the read side does not apply the filter per user yet")
+	}
+	return nil
+}
+
+// validateConnectEntryPoint checks the connect entry point's settings: it needs
+// user-keyed upstream storage, and a return URL needs the entry point and must
+// be acceptable to the handler.
+func (c *Config) validateConnectEntryPoint() error {
+	if c.ConnectEntryPoint && !c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("ConnectEntryPoint requires UserKeyedUpstreamStorage")
+	}
+	if c.ConnectReturnURL == "" {
+		return nil
+	}
+	if !c.ConnectEntryPoint {
+		return fmt.Errorf("ConnectReturnURL requires ConnectEntryPoint")
+	}
+	if err := handlers.ValidateConnectReturnURL(c.ConnectReturnURL); err != nil {
+		return fmt.Errorf("connect return URL: %w", err)
 	}
 	return nil
 }

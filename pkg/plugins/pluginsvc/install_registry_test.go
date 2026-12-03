@@ -315,7 +315,7 @@ func TestInstallRegistryResolution(t *testing.T) {
 	// has no '/', ':', or '@' must not reach installFromOCI with a nil ref.
 	// parseOCIReference returns (nil, false, nil) for such input; previously
 	// the isOCI bool was discarded and the nil ref caused a panic in
-	// validateOCIRegistryHost via ref.Context(). Must return 422 instead.
+	// skills.ValidateOCIRegistryHost via ref.Context(). Must return 422 instead.
 	t.Run("malformed oci package reference returns 422 no panic", func(t *testing.T) {
 		t.Parallel()
 

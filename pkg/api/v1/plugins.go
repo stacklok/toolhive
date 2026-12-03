@@ -55,7 +55,7 @@ func PluginsRouter(pluginService plugins.PluginService, opts ...RouterOption) ht
 	r.With(longTimeout).Post("/push", apierrors.ErrorHandler(routes.pushPlugin))
 	r.With(stdTimeout).Get("/builds", apierrors.ErrorHandler(routes.listBuilds))
 	r.With(stdTimeout).Delete("/builds/{tag}", apierrors.ErrorHandler(routes.deleteBuild))
-	r.With(stdTimeout).Get("/content", apierrors.ErrorHandler(routes.getPluginContent))
+	r.With(stdTimeout, rejectCrossSiteFetch).Get("/content", apierrors.ErrorHandler(routes.getPluginContent))
 	r.With(longTimeout).Post("/sync", apierrors.ErrorHandler(routes.syncPlugins))
 	r.With(longTimeout).Post("/upgrade", apierrors.ErrorHandler(routes.upgradePlugins))
 
@@ -424,6 +424,7 @@ func (s *PluginsRoutes) deleteBuild(w http.ResponseWriter, r *http.Request) erro
 //	@Success		200	{object}	plugins.PluginContent
 //	@Failure		400	{string}	string	"Bad Request"
 //	@Failure		401	{string}	string	"Unauthorized (registry refused credentials)"
+//	@Failure		403	{string}	string	"Forbidden (browser request from another site, per Sec-Fetch-Site)"
 //	@Failure		404	{string}	string	"Not Found (artifact not present in registry)"
 //	@Failure		429	{string}	string	"Too Many Requests (registry rate limit)"
 //	@Failure		500	{string}	string	"Internal Server Error"

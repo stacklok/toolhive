@@ -60,9 +60,9 @@ Note that RBAC `destination_ip` is **not** usable for target filtering in a
 forward proxy: `destination_ip` resolves to Envoy's own listener socket (the
 address the client connected to), not the proxied target, so a CIDR match on it
 is inert. All target enforcement therefore happens through `:authority` regexes,
-which mirror Squid's `dstdomain`/`dst` denies. The `Internal: true` Docker
+which mirror Squid's `dstdomain`/`dst` denies. The workload's internal Docker
 network remains the fail-closed backstop for non-cooperative traffic that ignores
-the proxy entirely.
+the proxy entirely (see [Host isolation of the internal network](05-runconfig-and-permissions.md#host-isolation-of-the-internal-network)).
 
 ### Proper dynamic forward proxy
 
@@ -98,8 +98,9 @@ listener and iptables rules that Envoy handles cleanly.
   and then relays the encrypted stream as-is. No certificate inspection, no
   man-in-the-middle.
 - **Block non-cooperative traffic.** A workload that opens a raw TCP connection
-  ignoring `HTTP_PROXY` is contained by the `Internal: true` Docker network
-  blackhole, not by Envoy. Envoy only sees traffic that goes through the proxy.
+  ignoring `HTTP_PROXY` is contained by the internal Docker network, which has
+  no route out and no host address on its bridge, not by Envoy. Envoy only sees
+  traffic that goes through the proxy.
 - **Replace dnsmasq.** DNS for the workload's internal network is still served by
   the dnsmasq container.
 - **Run in Kubernetes.** Network isolation is a local-Docker feature only; the
@@ -259,7 +260,7 @@ come later once the backend is stable.
   authorities are denied since port 80 is not listed. This is fail-closed (over-
   blocks rather than a bypass).
 - **No transparent L3/L4.** Non-cooperative traffic (workloads that ignore
-  `HTTP_PROXY`) is contained by the `Internal: true` network, not Envoy. True
+  `HTTP_PROXY`) is contained by the internal network, not Envoy. True
   non-bypassable enforcement requires iptables TPROXY + an init container with
   `CAP_NET_ADMIN` — this is Phase 2 and requires its own architecture doc.
 - **IPv4-only DFP DNS.** The `dynamic_forward_proxy` cluster's DNS lookup is

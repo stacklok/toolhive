@@ -25,6 +25,14 @@ type executor struct {
 
 // Execute runs a Starlark script against the bound tools.
 func (e *executor) Execute(ctx context.Context, script string, data map[string]interface{}) (*mcp.CallToolResult, error) {
+	if e.config.Sandbox != nil {
+		var stats Stats
+		if e.config.OnStats != nil {
+			defer func() { e.config.OnStats(stats) }()
+		}
+		return e.config.Sandbox.execute(ctx, e.tools, e.config, script, data, &stats)
+	}
+
 	var stats *core.Stats
 	if e.config.OnStats != nil {
 		stats = &core.Stats{}
@@ -80,7 +88,10 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.
 func buildResult(execResult *core.ExecuteResult) (*mcp.CallToolResult, error) {
-	goVal := conversions.StarlarkToGo(execResult.Value)
+	goVal, err := conversions.StarlarkToGo(execResult.Value)
+	if err != nil {
+		return nil, fmt.Errorf("script result: %w", err)
+	}
 
 	resultJSON, err := json.Marshal(goVal)
 	if err != nil {

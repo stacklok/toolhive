@@ -6,6 +6,7 @@ package codemode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -196,6 +197,9 @@ func TestCallTool_ObserverOutcomes(t *testing.T) {
 		wantParallelTasks int
 		wantSteps         bool
 		wantIsError       bool
+		// linuxOnly marks a case that needs the OS to enforce the sandbox
+		// memory limit.
+		linuxOnly bool
 	}{
 		{
 			name:          "success",
@@ -280,6 +284,16 @@ return parallel([spin, spin])`},
 			wantIsError:       true,
 		},
 		{
+			// The sandbox dies before it can report its stats, so none are
+			// recorded.
+			name:        "memory limit",
+			inner:       echoBackend,
+			args:        map[string]any{"script": `return len([None] * (1 << 27))`},
+			wantOutcome: OutcomeMemoryLimit,
+			wantIsError: true,
+			linuxOnly:   true,
+		},
+		{
 			name: "tool call timeout whose error does not wrap the deadline",
 			inner: func() *fakeCore {
 				inner := echoBackend()
@@ -302,6 +316,10 @@ return parallel([spin, spin])`},
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+
+			if tt.linuxOnly && !script.MemoryLimitEnforced {
+				t.Skip("the sandbox memory limit is enforced on Linux only")
+			}
 
 			rec := &recordingObserver{}
 			cfg := tt.cfg
@@ -344,6 +362,8 @@ func TestClassifyOutcome(t *testing.T) {
 		{name: "no error ignores timed-out flag", ctx: live, timedOut: true, want: OutcomeSuccess},
 		{name: "step limit", ctx: live, err: errors.Join(errors.New("x"), script.ErrStepLimitExceeded), want: OutcomeStepLimit},
 		{name: "step limit wins over expired deadline", ctx: expired, err: script.ErrStepLimitExceeded, want: OutcomeStepLimit},
+		{name: "memory limit", ctx: live, err: fmt.Errorf("x: %w", script.ErrMemoryLimitExceeded), want: OutcomeMemoryLimit},
+		{name: "memory limit wins over expired deadline", ctx: expired, err: script.ErrMemoryLimitExceeded, want: OutcomeMemoryLimit},
 		{name: "wrapped deadline", ctx: live, err: errors.Join(errors.New("x"), context.DeadlineExceeded), want: OutcomeTimeout},
 		{name: "script deadline expired", ctx: expired, err: errors.New("x"), want: OutcomeTimeout},
 		{name: "inner call timed out", ctx: live, err: errors.New("x"), timedOut: true, want: OutcomeTimeout},

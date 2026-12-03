@@ -75,7 +75,12 @@ func (s *Server) serveSessionTools(
 	if err != nil {
 		return nil, err
 	}
-	if s.optimizerFactory == nil {
+	// An empty core set yields no tools even with the optimizer on, so
+	// lazyInjectSessionTools (which returns early only when the store is
+	// non-empty) retries on the next request instead of settling on find_tool and
+	// call_tool over an empty index. The side effect: an optimizer session whose
+	// identity sees no tools lists nothing, where it used to list those two.
+	if s.optimizerFactory == nil || len(coreTools) == 0 {
 		return coreTools, nil
 	}
 	return s.optimizerSessionTools(ctx, sessionID, coreTools)

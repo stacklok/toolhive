@@ -1303,6 +1303,27 @@ type CodeModeConfig struct {
 	// +kubebuilder:default="30s"
 	// +optional
 	ToolCallTimeout Duration `json:"toolCallTimeout,omitempty" yaml:"toolCallTimeout,omitempty"`
+
+	// Sandbox runs every script in a separate process with a 128 MiB memory limit
+	// (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+	// Setting it to false runs scripts inside the vMCP process with no memory bound:
+	// one script can then allocate until the pod is OOM-killed, failing every request
+	// it serves. Disable it only when every client that can call execute_tool_script is
+	// fully trusted.
+	// +kubebuilder:default=true
+	// +optional
+	Sandbox *bool `json:"sandbox,omitempty" yaml:"sandbox,omitempty"`
+
+	// MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+	// server; another script waits for a free slot until its deadline. A script holds
+	// its slot until it ends, including while it waits on backends. Defaults to 2 if
+	// unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+	// on the total, so size the pod's memory limit for the expected number of
+	// concurrent scripts. Applies only when sandbox is enabled.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:default=2
+	// +optional
+	MaxConcurrentScripts *int `json:"maxConcurrentScripts,omitempty" yaml:"maxConcurrentScripts,omitempty"`
 }
 
 // SessionStorageConfig configures session storage for stateful horizontal scaling.

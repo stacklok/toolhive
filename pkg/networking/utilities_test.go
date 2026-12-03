@@ -890,3 +890,35 @@ func TestValidateLoopbackAddress(t *testing.T) {
 		})
 	}
 }
+
+func TestIsNumericHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"2130706433", true},
+		{"0x7f.1", true},
+		{"0x7f000001", true},
+		{"0X7F.0.0.1", true},
+		{"127.1", true},
+		{"0177.0.0.1", true},
+		{"10.1", true},
+		{"127.1.", true},
+		{"127.0.0.1", false}, // a canonical IP, handled by net.ParseIP
+		{"::1", false},
+		{"ghcr.io", false},
+		{"registry-1.docker.io", false},
+		{"1password.com", false},
+		{"123.example", false},
+		{"localhost", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsNumericHost(tt.host))
+		})
+	}
+}

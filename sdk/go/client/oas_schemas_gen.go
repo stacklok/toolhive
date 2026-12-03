@@ -1333,12 +1333,15 @@ func (s *AuthenticationJWTBearerInboundGrantRunConfig) SetIssuerPolicies(val []A
 // Ref: #/components/schemas/AuthenticationJWTBearerIssuerPolicyRunConfig
 type AuthenticationJWTBearerIssuerPolicyRunConfig struct {
 	// AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-	// for the canonical config path; unset accepts both jwt_bearer and id_jag.
+	// for the canonical config path; unset accepts both jwt_bearer and id_jag,
+	// and wag only when listed.
 	AcceptedAssertionTypes []AuthenticationServerTokenExchangeJWTBearerAssertionType  `json:"accepted_assertion_types"`
 	AcceptedAudiences      []string                                                   `json:"accepted_audiences"`
 	IssuerRef              OptString                                                  `json:"issuer_ref"`
 	MaxAssertionAge        OptString                                                  `json:"max_assertion_age"`
+	SingleTenantIssuer     OptBool                                                    `json:"single_tenant_issuer"`
 	SubjectBindings        []AuthenticationServerTokenExchangeJWTBearerSubjectBinding `json:"subject_bindings"`
+	TenantClaim            OptAuthenticationServerTokenExchangeJWTBearerClaimMatch    `json:"tenant_claim"`
 }
 
 // GetAcceptedAssertionTypes returns the value of AcceptedAssertionTypes.
@@ -1361,9 +1364,19 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) GetMaxAssertionAge() OptS
 	return s.MaxAssertionAge
 }
 
+// GetSingleTenantIssuer returns the value of SingleTenantIssuer.
+func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) GetSingleTenantIssuer() OptBool {
+	return s.SingleTenantIssuer
+}
+
 // GetSubjectBindings returns the value of SubjectBindings.
 func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) GetSubjectBindings() []AuthenticationServerTokenExchangeJWTBearerSubjectBinding {
 	return s.SubjectBindings
+}
+
+// GetTenantClaim returns the value of TenantClaim.
+func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) GetTenantClaim() OptAuthenticationServerTokenExchangeJWTBearerClaimMatch {
+	return s.TenantClaim
 }
 
 // SetAcceptedAssertionTypes sets the value of AcceptedAssertionTypes.
@@ -1386,9 +1399,19 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) SetMaxAssertionAge(val Op
 	s.MaxAssertionAge = val
 }
 
+// SetSingleTenantIssuer sets the value of SingleTenantIssuer.
+func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) SetSingleTenantIssuer(val OptBool) {
+	s.SingleTenantIssuer = val
+}
+
 // SetSubjectBindings sets the value of SubjectBindings.
 func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) SetSubjectBindings(val []AuthenticationServerTokenExchangeJWTBearerSubjectBinding) {
 	s.SubjectBindings = val
+}
+
+// SetTenantClaim sets the value of TenantClaim.
+func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) SetTenantClaim(val OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) {
+	s.TenantClaim = val
 }
 
 // OAuth2Config contains OAuth 2.0-specific configuration.
@@ -1429,10 +1452,10 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	ClientSecretFile  OptString                                   `json:"client_secret_file"`
 	DcrConfig         OptAuthenticationDCRUpstreamConfig          `json:"dcr_config"`
 	IdentityFromToken OptAuthenticationIdentityFromTokenRunConfig `json:"identity_from_token"`
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	InsecureAllowHTTP OptBool `json:"insecure_allow_http"`
 	// OmitScopeOnRefresh stops the `scope` parameter from being sent on
 	// refresh_token grant requests. Scopes are still sent on the authorization
@@ -2667,6 +2690,7 @@ type AuthenticationServerTokenExchangeJWTBearerAssertionType string
 const (
 	AuthenticationServerTokenExchangeJWTBearerAssertionTypeJwtBearer AuthenticationServerTokenExchangeJWTBearerAssertionType = "jwt_bearer"
 	AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag     AuthenticationServerTokenExchangeJWTBearerAssertionType = "id_jag"
+	AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag       AuthenticationServerTokenExchangeJWTBearerAssertionType = "wag"
 )
 
 // AllValues returns all AuthenticationServerTokenExchangeJWTBearerAssertionType values.
@@ -2674,6 +2698,7 @@ func (AuthenticationServerTokenExchangeJWTBearerAssertionType) AllValues() []Aut
 	return []AuthenticationServerTokenExchangeJWTBearerAssertionType{
 		AuthenticationServerTokenExchangeJWTBearerAssertionTypeJwtBearer,
 		AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag,
+		AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag,
 	}
 }
 
@@ -2683,6 +2708,8 @@ func (s AuthenticationServerTokenExchangeJWTBearerAssertionType) MarshalText() (
 	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeJwtBearer:
 		return []byte(s), nil
 	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag:
+		return []byte(s), nil
+	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag:
 		return []byte(s), nil
 	default:
 		return nil, errors.Errorf("invalid value: %q", s)
@@ -2698,20 +2725,57 @@ func (s *AuthenticationServerTokenExchangeJWTBearerAssertionType) UnmarshalText(
 	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag:
 		*s = AuthenticationServerTokenExchangeJWTBearerAssertionTypeIDJag
 		return nil
+	case AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag:
+		*s = AuthenticationServerTokenExchangeJWTBearerAssertionTypeWag
+		return nil
 	default:
 		return errors.Errorf("invalid value: %q", data)
 	}
 }
 
+// TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+// of the same names for the canonical config path.
+// Ref: #/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch
+type AuthenticationServerTokenExchangeJWTBearerClaimMatch struct {
+	Name  OptString `json:"name"`
+	Value OptString `json:"value"`
+}
+
+// GetName returns the value of Name.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) GetName() OptString {
+	return s.Name
+}
+
+// GetValue returns the value of Value.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) GetValue() OptString {
+	return s.Value
+}
+
+// SetName sets the value of Name.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetName(val OptString) {
+	s.Name = val
+}
+
+// SetValue sets the value of Value.
+func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptString) {
+	s.Value = val
+}
+
 // Ref: #/components/schemas/AuthenticationServerTokenExchangeJWTBearerSubjectBinding
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
-	AllowedResources []string  `json:"allowed_resources"`
-	Subject          OptString `json:"subject"`
+	AllowedResources []string                            `json:"allowed_resources"`
+	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
+	Subject          OptString                           `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 	return s.AllowedResources
+}
+
+// GetClaim returns the value of Claim.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
+	return s.Claim
 }
 
 // GetSubject returns the value of Subject.
@@ -2722,6 +2786,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetSubject() 
 // SetAllowedResources sets the value of AllowedResources.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string) {
 	s.AllowedResources = val
+}
+
+// SetClaim sets the value of Claim.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
+	s.Claim = val
 }
 
 // SetSubject sets the value of Subject.
@@ -4945,6 +5014,10 @@ type GetPluginContentBadRequestApplicationJSON string
 
 func (*GetPluginContentBadRequestApplicationJSON) getPluginContentRes() {}
 
+type GetPluginContentForbiddenApplicationJSON string
+
+func (*GetPluginContentForbiddenApplicationJSON) getPluginContentRes() {}
+
 type GetPluginContentGatewayTimeoutApplicationJSON string
 
 func (*GetPluginContentGatewayTimeoutApplicationJSON) getPluginContentRes() {}
@@ -5266,6 +5339,10 @@ func (*GetSkillContentBadGatewayApplicationJSON) getSkillContentRes() {}
 type GetSkillContentBadRequestApplicationJSON string
 
 func (*GetSkillContentBadRequestApplicationJSON) getSkillContentRes() {}
+
+type GetSkillContentForbiddenApplicationJSON string
+
+func (*GetSkillContentForbiddenApplicationJSON) getSkillContentRes() {}
 
 type GetSkillContentGatewayTimeoutApplicationJSON string
 
@@ -8254,6 +8331,52 @@ func (o OptAuthenticationSPIFFEFileBundleSourceRunConfig) Get() (v Authenticatio
 
 // Or returns value if set, or given parameter if does not.
 func (o OptAuthenticationSPIFFEFileBundleSourceRunConfig) Or(d AuthenticationSPIFFEFileBundleSourceRunConfig) AuthenticationSPIFFEFileBundleSourceRunConfig {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
+// NewOptAuthenticationServerTokenExchangeJWTBearerClaimMatch returns new OptAuthenticationServerTokenExchangeJWTBearerClaimMatch with value set to v.
+func NewOptAuthenticationServerTokenExchangeJWTBearerClaimMatch(v AuthenticationServerTokenExchangeJWTBearerClaimMatch) OptAuthenticationServerTokenExchangeJWTBearerClaimMatch {
+	return OptAuthenticationServerTokenExchangeJWTBearerClaimMatch{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptAuthenticationServerTokenExchangeJWTBearerClaimMatch is optional AuthenticationServerTokenExchangeJWTBearerClaimMatch.
+type OptAuthenticationServerTokenExchangeJWTBearerClaimMatch struct {
+	Value AuthenticationServerTokenExchangeJWTBearerClaimMatch
+	Set   bool
+}
+
+// IsSet returns true if OptAuthenticationServerTokenExchangeJWTBearerClaimMatch was set.
+func (o OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) Reset() {
+	var v AuthenticationServerTokenExchangeJWTBearerClaimMatch
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) SetTo(v AuthenticationServerTokenExchangeJWTBearerClaimMatch) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) Get() (v AuthenticationServerTokenExchangeJWTBearerClaimMatch, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptAuthenticationServerTokenExchangeJWTBearerClaimMatch) Or(d AuthenticationServerTokenExchangeJWTBearerClaimMatch) AuthenticationServerTokenExchangeJWTBearerClaimMatch {
 	if v, ok := o.Get(); ok {
 		return v
 	}
@@ -13314,6 +13437,52 @@ func (o OptTokenExchangeConfig) Get() (v TokenExchangeConfig, ok bool) {
 
 // Or returns value if set, or given parameter if does not.
 func (o OptTokenExchangeConfig) Or(d TokenExchangeConfig) TokenExchangeConfig {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
+// NewOptTokenExchangeJWTBearerClaimMatch returns new OptTokenExchangeJWTBearerClaimMatch with value set to v.
+func NewOptTokenExchangeJWTBearerClaimMatch(v TokenExchangeJWTBearerClaimMatch) OptTokenExchangeJWTBearerClaimMatch {
+	return OptTokenExchangeJWTBearerClaimMatch{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptTokenExchangeJWTBearerClaimMatch is optional TokenExchangeJWTBearerClaimMatch.
+type OptTokenExchangeJWTBearerClaimMatch struct {
+	Value TokenExchangeJWTBearerClaimMatch
+	Set   bool
+}
+
+// IsSet returns true if OptTokenExchangeJWTBearerClaimMatch was set.
+func (o OptTokenExchangeJWTBearerClaimMatch) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptTokenExchangeJWTBearerClaimMatch) Reset() {
+	var v TokenExchangeJWTBearerClaimMatch
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptTokenExchangeJWTBearerClaimMatch) SetTo(v TokenExchangeJWTBearerClaimMatch) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptTokenExchangeJWTBearerClaimMatch) Get() (v TokenExchangeJWTBearerClaimMatch, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptTokenExchangeJWTBearerClaimMatch) Or(d TokenExchangeJWTBearerClaimMatch) TokenExchangeJWTBearerClaimMatch {
 	if v, ok := o.Get(); ok {
 		return v
 	}
@@ -22045,6 +22214,37 @@ func (s *TokenExchangeConfig) SetTokenURL(val OptString) {
 	s.TokenURL = val
 }
 
+// TenantClaim names this server's tenant at a shared agent platform. A WAG
+// must carry it as a JSON string exactly equal to Value (case-sensitive, no
+// trimming; arrays and non-strings never match) before any binding is
+// evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+// that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+// Ref: #/components/schemas/TokenExchangeJWTBearerClaimMatch
+type TokenExchangeJWTBearerClaimMatch struct {
+	Name  OptString `json:"name"`
+	Value OptString `json:"value"`
+}
+
+// GetName returns the value of Name.
+func (s *TokenExchangeJWTBearerClaimMatch) GetName() OptString {
+	return s.Name
+}
+
+// GetValue returns the value of Value.
+func (s *TokenExchangeJWTBearerClaimMatch) GetValue() OptString {
+	return s.Value
+}
+
+// SetName sets the value of Name.
+func (s *TokenExchangeJWTBearerClaimMatch) SetName(val OptString) {
+	s.Name = val
+}
+
+// SetValue sets the value of Value.
+func (s *TokenExchangeJWTBearerClaimMatch) SetValue(val OptString) {
+	s.Value = val
+}
+
 // JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
 // It accepts assertions from this issuer without client authentication and
 // limits their maximum age, subjects, and RFC 8707 resources. It is
@@ -22060,7 +22260,12 @@ type TokenExchangeJWTBearerGrantPolicy struct {
 	// redeemed on the credential-free plain path; set {jwt_bearer} to refuse
 	// ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
 	// accepted: AcceptedAudiences, when set, must include it, and when empty
-	// the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+	// the issuer must not also be an allowed audience. wag is opt-in only and
+	// never part of the default; listing it triggers the same issuer-audience
+	// rule, and listing it together with jwt_bearer requires an empty
+	// AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+	// accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+	// exactly one of TenantClaim and SingleTenantIssuer. See
 	// docs/arch/17-token-exchange-delegation.md.
 	AcceptedAssertionTypes []TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem `json:"accepted_assertion_types"`
 	// AcceptedAudiences is the set of "this AS" identity strings an
@@ -22071,15 +22276,21 @@ type TokenExchangeJWTBearerGrantPolicy struct {
 	// identifier — a bare resource audience is deliberately not accepted
 	// here, that would let any RFC 8707 resource-scoped token satisfy the
 	// grant instead of only tokens minted for this AS. When empty, the plain
-	// JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-	// the token endpoint and this server's issuer identifier, unless the issuer
-	// is also an allowed resource audience. A configured list replaces both
-	// defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-	// one value matches; the ID-JAG grant refuses any "aud" array with more
+	// JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+	// grants accept the token endpoint and this server's issuer identifier,
+	// unless the issuer is also an allowed resource audience. A configured
+	// list replaces those defaults for every enabled assertion form, plain
+	// included, and must be empty when both jwt_bearer and wag are listed.
+	// The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+	// matches; the ID-JAG and WAG grants refuse any "aud" array with more
 	// than one value.
-	AcceptedAudiences []string                               `json:"accepted_audiences"`
-	MaxAssertionAge   OptString                              `json:"max_assertion_age"`
-	SubjectBindings   []TokenExchangeJWTBearerSubjectBinding `json:"subject_bindings"`
+	AcceptedAudiences []string  `json:"accepted_audiences"`
+	MaxAssertionAge   OptString `json:"max_assertion_age"`
+	// SingleTenantIssuer states that the issuer signs WAGs for this server's
+	// tenant only, so no claim is required. It changes no redemption behaviour.
+	SingleTenantIssuer OptBool                                `json:"single_tenant_issuer"`
+	SubjectBindings    []TokenExchangeJWTBearerSubjectBinding `json:"subject_bindings"`
+	TenantClaim        OptTokenExchangeJWTBearerClaimMatch    `json:"tenant_claim"`
 }
 
 // GetAcceptedAssertionTypes returns the value of AcceptedAssertionTypes.
@@ -22097,9 +22308,19 @@ func (s *TokenExchangeJWTBearerGrantPolicy) GetMaxAssertionAge() OptString {
 	return s.MaxAssertionAge
 }
 
+// GetSingleTenantIssuer returns the value of SingleTenantIssuer.
+func (s *TokenExchangeJWTBearerGrantPolicy) GetSingleTenantIssuer() OptBool {
+	return s.SingleTenantIssuer
+}
+
 // GetSubjectBindings returns the value of SubjectBindings.
 func (s *TokenExchangeJWTBearerGrantPolicy) GetSubjectBindings() []TokenExchangeJWTBearerSubjectBinding {
 	return s.SubjectBindings
+}
+
+// GetTenantClaim returns the value of TenantClaim.
+func (s *TokenExchangeJWTBearerGrantPolicy) GetTenantClaim() OptTokenExchangeJWTBearerClaimMatch {
+	return s.TenantClaim
 }
 
 // SetAcceptedAssertionTypes sets the value of AcceptedAssertionTypes.
@@ -22117,9 +22338,19 @@ func (s *TokenExchangeJWTBearerGrantPolicy) SetMaxAssertionAge(val OptString) {
 	s.MaxAssertionAge = val
 }
 
+// SetSingleTenantIssuer sets the value of SingleTenantIssuer.
+func (s *TokenExchangeJWTBearerGrantPolicy) SetSingleTenantIssuer(val OptBool) {
+	s.SingleTenantIssuer = val
+}
+
 // SetSubjectBindings sets the value of SubjectBindings.
 func (s *TokenExchangeJWTBearerGrantPolicy) SetSubjectBindings(val []TokenExchangeJWTBearerSubjectBinding) {
 	s.SubjectBindings = val
+}
+
+// SetTenantClaim sets the value of TenantClaim.
+func (s *TokenExchangeJWTBearerGrantPolicy) SetTenantClaim(val OptTokenExchangeJWTBearerClaimMatch) {
+	s.TenantClaim = val
 }
 
 type TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem string
@@ -22127,6 +22358,7 @@ type TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem string
 const (
 	TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemJwtBearer TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem = "jwt_bearer"
 	TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag     TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem = "id_jag"
+	TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag       TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem = "wag"
 )
 
 // AllValues returns all TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem values.
@@ -22134,6 +22366,7 @@ func (TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) AllValues() [
 	return []TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem{
 		TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemJwtBearer,
 		TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag,
+		TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag,
 	}
 }
 
@@ -22143,6 +22376,8 @@ func (s TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) MarshalText
 	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemJwtBearer:
 		return []byte(s), nil
 	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag:
+		return []byte(s), nil
+	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag:
 		return []byte(s), nil
 	default:
 		return nil, errors.Errorf("invalid value: %q", s)
@@ -22158,6 +22393,9 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag:
 		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemIDJag
 		return nil
+	case TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag:
+		*s = TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItemWag
+		return nil
 	default:
 		return errors.Errorf("invalid value: %q", data)
 	}
@@ -22165,13 +22403,19 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 
 // Ref: #/components/schemas/TokenExchangeJWTBearerSubjectBinding
 type TokenExchangeJWTBearerSubjectBinding struct {
-	AllowedResources []string  `json:"allowed_resources"`
-	Subject          OptString `json:"subject"`
+	AllowedResources []string                            `json:"allowed_resources"`
+	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
+	Subject          OptString                           `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 	return s.AllowedResources
+}
+
+// GetClaim returns the value of Claim.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
+	return s.Claim
 }
 
 // GetSubject returns the value of Subject.
@@ -22182,6 +22426,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetSubject() OptString {
 // SetAllowedResources sets the value of AllowedResources.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string) {
 	s.AllowedResources = val
+}
+
+// SetClaim sets the value of Claim.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
+	s.Claim = val
 }
 
 // SetSubject sets the value of Subject.

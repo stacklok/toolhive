@@ -32,13 +32,14 @@ type backendRequest struct {
 // TestTransparentProxyRejectsNonPOSTBodies proves, through the middleware chain
 // the runner installs in front of a real transparent proxy, that:
 //   - an authorized POST still reaches the backend;
-//   - a request carrying a body on any method other than an exact POST is
-//     rejected with 400 and never reaches the backend;
+//   - a request carrying a body on any method other than an exact POST never
+//     reaches the backend: a method the proxy does not forward (a lower-case
+//     or mixed-case post, PUT, PATCH) is refused with 405, and a forwarded
+//     method carrying a body (DELETE) is rejected with 400;
 //   - a bodyless GET and DELETE still reach the backend unchanged.
 //
-// The non-POST-with-body cases fail on the pre-fix parser (the body is forwarded
-// unparsed) and pass with the fix. A backend that answers a JSON-RPC message
-// regardless of the HTTP method stands in for a method-lenient MCP server.
+// A backend that answers a JSON-RPC message regardless of the HTTP method
+// stands in for a method-lenient MCP server.
 func TestTransparentProxyRejectsNonPOSTBodies(t *testing.T) {
 	t.Parallel()
 
@@ -104,11 +105,20 @@ func TestTransparentProxyRejectsNonPOSTBodies(t *testing.T) {
 	assert.Equal(t, http.StatusOK, allowedResp.StatusCode, "an authorized POST must reach the backend")
 	drain(allowedResp)
 
-	// Every non-POST method carrying a body is rejected with 400.
-	for _, method := range []string{"post", "Post", http.MethodPut, http.MethodPatch, http.MethodDelete} {
-		resp := do(method, deniedCall)
-		assert.Equal(t, http.StatusBadRequest, resp.StatusCode,
-			"method %q carrying a body must be rejected with 400", method)
+	// Every non-POST method carrying a body is rejected before the backend.
+	for _, tc := range []struct {
+		method string
+		status int
+	}{
+		{"post", http.StatusMethodNotAllowed},
+		{"Post", http.StatusMethodNotAllowed},
+		{http.MethodPut, http.StatusMethodNotAllowed},
+		{http.MethodPatch, http.StatusMethodNotAllowed},
+		{http.MethodDelete, http.StatusBadRequest},
+	} {
+		resp := do(tc.method, deniedCall)
+		assert.Equal(t, tc.status, resp.StatusCode,
+			"method %q carrying a body must be rejected with %d", tc.method, tc.status)
 		drain(resp)
 	}
 
@@ -177,7 +187,7 @@ func startTransparentProxyForMethodTest(
 	t.Cleanup(backendServer.Close)
 
 	proxy := transparent.NewTransparentProxy(
-		"127.0.0.1", 0, backendServer.URL, nil, nil, nil, false, false, "sse", nil, nil, "", false, runner.namedMiddlewares...,
+		"127.0.0.1", 0, backendServer.URL, nil, nil, nil, false, false, "streamable-http", nil, nil, "", false, runner.namedMiddlewares...,
 	)
 	proxyCtx, cancelProxy := context.WithCancel(t.Context())
 	t.Cleanup(cancelProxy)

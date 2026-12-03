@@ -61,6 +61,10 @@ func (s *service) installFromOCI(
 		)
 	}
 
+	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+		return nil, err
+	}
+
 	ociRef := qualifiedOCIRef(ref)
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
@@ -158,6 +162,8 @@ func (s *service) installFromOCI(
 		}
 		applyDecisionToOpts(opts, decision)
 	}
+	// Read after the signature check, which a project-scope install runs first.
+	opts.RequiresMode = skills.RequiresModeFromLayer(layerData)
 
 	result, err := s.installWithExtraction(ctx, *opts, scope)
 	if err != nil {

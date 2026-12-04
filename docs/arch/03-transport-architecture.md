@@ -340,7 +340,9 @@ record conditionally (memory/Redis SET NX) before publishing an ID or SSE endpoi
 
 Ownership is checked after authentication, before forwarding, stream replacement,
 delete, or backend recovery. SSE-to-stdio uses the `session_id` query parameter;
-direct Streamable HTTP uses `Mcp-Session-Id`; transparent proxies validate both
+direct Streamable HTTP uses `Mcp-Session-Id` and validates a session query
+parameter the same way, as the authz middleware scopes tool hints by it (an unknown
+one gets 404, not sessionless handling); transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
 carriers, including a query key that differs from a known spelling only in case
 (such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for

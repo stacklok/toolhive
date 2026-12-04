@@ -52,7 +52,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 ## Development Commands
 
-See `.claude/rules/operator.md` for the full list of operator `task` commands.
+Operator tasks live in `cmd/thv-operator/Taskfile.yml` (flattened into the root Taskfile).
 
 ## Resources
 

@@ -27,21 +27,6 @@ a Kubernetes operator (`cmd/thv-operator`), the proxy runner
 - PRs follow `.github/pull_request_template.md`, why before what; CI checks the
   title and required sections. Commit subjects: imperative, capitalized, at most
   50 characters, no Conventional Commits prefix.
-- When a developer states a convention, propose the lint or test that enforces
-  it first; add prose under `.claude/rules/` only for what no check can express.
-
-## Architecture docs
-
-To understand the system, start with the [Architecture Documentation](docs/arch/README.md):
-the [Architecture Overview](docs/arch/00-overview.md) and
-[Core Concepts](docs/arch/02-core-concepts.md), then the component deep-dives
-relevant to your task. When making changes that affect architecture, update the
-relevant docs in `docs/arch/`.
-
-## Subagents
-
-Agents in `.claude/agents/` MUST be invoked for tasks matching their expertise:
-golang-code-writer (new Go code), unit-test-writer (tests), code-reviewer
-(review), tech-lead-orchestrator (multi-component work), toolhive-expert
-(codebase navigation), kubernetes-expert, mcp-protocol-expert, oauth-expert,
-site-reliability-engineer, documentation-writer, security-advisor.
+- When a developer states a convention, encode it as a check first
+  (`.golangci.yml` or `test/conventions/`). Add a line here only for what no
+  check can express, and only with evidence that it changes outcomes.

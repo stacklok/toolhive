@@ -32,7 +32,6 @@ Uses OpenTelemetry Go SDK (`go.opentelemetry.io/otel/*`):
 - MCP operation tracing for lifecycle and container operations
 
 ### Logging Conventions
-Follow logging conventions in `.claude/rules/go-style.md`.
 
 ### Multi-Component Architecture
 1. **CLI (`thv`)**: Local execution, minimal telemetry

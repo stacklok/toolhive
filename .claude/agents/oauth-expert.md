@@ -79,4 +79,4 @@ Before providing guidance on OAuth/OIDC details, use WebFetch to verify RFC or s
 2. **Security first** — always consider security implications
 3. **Test both paths** — success and error flows
 4. **Follow RFCs** — adhere to MUST/SHOULD requirements
-5. **Follow logging rules** in `.claude/rules/go-style.md` (especially: never log credentials)
+5. **Never log credentials, tokens, or keys**

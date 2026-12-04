@@ -328,11 +328,6 @@ spec:
                                   in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
                                   || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
                                   == 0'
-                              - message: a subject binding must not select on the
-                                  tenantClaim name; the tenant claim is checked for
-                                  every WAG before any binding, so remove that binding
-                                rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
-                                  has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -1065,11 +1060,6 @@ spec:
                               in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
                               || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
                               == 0'
-                          - message: a subject binding must not select on the tenantClaim
-                              name; the tenant claim is checked for every WAG before
-                              any binding, so remove that binding
-                            rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
-                              has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                         name:
                           maxLength: 253
                           minLength: 1
@@ -3868,7 +3858,8 @@ spec:
                                     that belongs to one customer only: a value that several customers of the
                                     platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
                                     acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
-                                    with singleTenantIssuer. No subject binding may select on this claim name.
+                                    with singleTenantIssuer. No subject binding may select on this claim name;
+                                    the auth server refuses that when it validates the policy.
                                   properties:
                                     name:
                                       description: Name is the claim name.
@@ -3943,11 +3934,6 @@ spec:
                                   in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
                                   || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
                                   == 0'
-                              - message: a subject binding must not select on the
-                                  tenantClaim name; the tenant claim is checked for
-                                  every WAG before any binding, so remove that binding
-                                rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
-                                  has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -5176,7 +5162,8 @@ spec:
                                 that belongs to one customer only: a value that several customers of the
                                 platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
                                 acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
-                                with singleTenantIssuer. No subject binding may select on this claim name.
+                                with singleTenantIssuer. No subject binding may select on this claim name;
+                                the auth server refuses that when it validates the policy.
                               properties:
                                 name:
                                   description: Name is the claim name.
@@ -5247,11 +5234,6 @@ spec:
                               in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
                               || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
                               == 0'
-                          - message: a subject binding must not select on the tenantClaim
-                              name; the tenant claim is checked for every WAG before
-                              any binding, so remove that binding
-                            rule: '!has(self.tenantClaim) || !self.subjectBindings.exists(binding,
-                              has(binding.claim) && binding.claim.name == self.tenantClaim.name)'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.

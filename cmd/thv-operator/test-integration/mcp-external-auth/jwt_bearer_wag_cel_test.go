@@ -136,8 +136,6 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 	// Tenancy rules: one accepted and one refused row per rule, on both paths.
 	reservedTenant := withTenant(grant(wagTypes, subjectBinding("workload")))
 	reservedTenant.TenantClaim.Name = "sub"
-	tenantBinding := withTenant(grant(wagTypes, claimBinding("tenant", "acme")))
-	otherTenantBinding := withTenant(grant(wagTypes, claimBinding("tenant", "other")))
 	paddedTenant := withTenant(grant(wagTypes, subjectBinding("workload")))
 	paddedTenant.TenantClaim.Name = " tenant"
 	emptyTenantValue := withTenant(grant(wagTypes, subjectBinding("workload")))
@@ -177,10 +175,6 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 		bothPaths("[jwt_bearer, wag] with acceptedAudiences is refused", mixedWithAudiences, false,
 			"acceptedAudiences must be omitted or empty when acceptedAssertionTypes lists both jwt_bearer and wag"),
 		bothPaths("[wag] alone with acceptedAudiences is admitted", wagOnlyWithAudiences, true, ""),
-		bothPaths("a binding on the tenantClaim name is refused", tenantBinding, false,
-			"a subject binding must not select on the tenantClaim name"),
-		bothPaths("a binding on the tenantClaim name with another value is refused", otherTenantBinding, false,
-			"a subject binding must not select on the tenantClaim name"),
 		bothPaths("a reserved tenantClaim name is refused", reservedTenant, false, "claim name is reserved"),
 		bothPaths("a tenantClaim name with leading white space is refused", paddedTenant, false,
 			"claim name must not have leading or trailing white space"),

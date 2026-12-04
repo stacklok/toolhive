@@ -583,7 +583,6 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.tenantClaim) || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t, t == 'wag'))",message="tenantClaim requires acceptedAssertionTypes to be exactly [\"wag\"]"
 // +kubebuilder:validation:XValidation:rule="!(has(self.singleTenantIssuer) && self.singleTenantIssuer) || (has(self.acceptedAssertionTypes) && 'wag' in self.acceptedAssertionTypes)",message="singleTenantIssuer requires wag in acceptedAssertionTypes"
 // +kubebuilder:validation:XValidation:rule="!(has(self.acceptedAssertionTypes) && 'jwt_bearer' in self.acceptedAssertionTypes && 'wag' in self.acceptedAssertionTypes) || !has(self.acceptedAudiences) || size(self.acceptedAudiences) == 0",message="acceptedAudiences must be omitted or empty when acceptedAssertionTypes lists both jwt_bearer and wag; a configured list would also let plain assertions name the issuer"
-// +kubebuilder:validation:XValidation:rule="!has(self.tenantClaim) || !self.subjectBindings.exists(binding, has(binding.claim) && binding.claim.name == self.tenantClaim.name)",message="a subject binding must not select on the tenantClaim name; the tenant claim is checked for every WAG before any binding, so remove that binding"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type JWTBearerGrantConfig struct {
@@ -663,7 +662,8 @@ type JWTBearerGrantConfig struct {
 	// that belongs to one customer only: a value that several customers of the
 	// platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
 	// acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
-	// with singleTenantIssuer. No subject binding may select on this claim name.
+	// with singleTenantIssuer. No subject binding may select on this claim name;
+	// the auth server refuses that when it validates the policy.
 	// +optional
 	TenantClaim *JWTBearerClaimMatch `json:"tenantClaim,omitempty"`
 

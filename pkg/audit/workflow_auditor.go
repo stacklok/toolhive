@@ -15,11 +15,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
-// WorkflowAuditor provides audit logging for workflow execution. Each event
-// carries the request id of the context it is logged with, set with
-// toolhive-core's audit.ContextWithRequestID, as metadata.extra.request_id.
+// WorkflowAuditor provides audit logging for workflow execution.
 // This struct abstracts workflow-specific audit operations from the
 // HTTP middleware-based Auditor.
+//
+// Each event carries the request id of the context it is logged with, set
+// with toolhive-core's audit.ContextWithRequestID, as metadata.extra.request_id.
 type WorkflowAuditor struct {
 	auditLogger *slog.Logger
 	config      *Config

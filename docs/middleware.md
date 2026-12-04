@@ -681,12 +681,19 @@ ToolHive installs no signal handler for this; the embedding program calls `Reope
 #### Log Output Format
 
 Audit events are logged as structured JSON objects, one per line. Each line
-also carries `"level": "AUDIT"`, `"logger": "audit"`, `"msg": "audit_event"`
-and a `time` key, which the example below leaves out; select audit records in
-a log pipeline with `logger=audit`. The lines are written by toolhive-core's
-audit handler middleware (`audit.HandlerMiddleware`), unless an embedder routes
-the events through its own logger (see
+the audit middleware and the composite-tool workflow auditor write also
+carries `"level": "AUDIT"`, `"logger": "audit"`, `"msg": "audit_event"` and a
+`time` key, which the example below leaves out; select those records in a log
+pipeline with `logger=audit`. The lines are written by toolhive-core's audit
+handler middleware (`audit.HandlerMiddleware`), unless an embedder routes the
+events through its own logger (see
 [Embedder-supplied logger](#embedder-supplied-logger) below).
+
+The `obo_token_exchange` events of the On-Behalf-Of middleware and the vMCP
+OBO auth strategy are written by a separate logger: they go to stdout with
+`"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
+logger, and carry no `metadata.extra.request_id`. Select them with
+`level=AUDIT`.
 
 ```json
 {
@@ -759,8 +766,10 @@ the events through its own logger (see
   - `value`: Address of the connection the request arrived on (from the
     connection's remote address). Behind a proxy or load balancer this is the
     proxy's address. `X-Forwarded-For` and `X-Real-IP` are never read, because
-    a client can set them; to find the original client, join the event's
-    `metadata.extra.request_id` to the proxy's access log
+    a client can set them. An embedder that sets a request id (see
+    `metadata.extra.request_id` below) can find the original client by joining
+    it to the proxy's access log. `thv`, the proxy runner and the vMCP set no
+    request id, so their events carry no such join key
   - `extra`: Additional source metadata (user agent). The client's
     `X-Request-ID` header is never recorded
 - `subjects`: Information about the authenticated user/client
@@ -789,7 +798,11 @@ the events through its own logger (see
     default) and inner hops were dropped; the outermost hops — including
     `chain[0]`, the current actor — are always kept. Always present. The
     default is above ToolHive's own minting cap of 10 hops, so a recorded
-    chain longer than 10 hops was not minted by ToolHive
+    chain longer than 10 hops was not minted by ToolHive. The CRD default was
+    10 before; the API server writes a CRD default into the object when it is
+    created or updated, so an existing `VirtualMCPServer` with an `audit`
+    block keeps a stored `maxDelegationDepth` of 10 until the field is edited
+    or removed
   - `omitted`: Number of well-formed hops dropped due to the depth cap.
     Always present; `0` when nothing was dropped
   - `malformed`: `true` when the token's `act` claim violated RFC 8693
@@ -868,8 +881,9 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
 
 #### Embedder-supplied logger
 
-A program that embeds ToolHive can route every audit event through its own
-`*slog.Logger`, for example one whose handler is built with toolhive-core's
+A program that embeds ToolHive can route the events of the audit middleware
+and the composite-tool workflow auditor through its own `*slog.Logger`, for
+example one whose handler is built with toolhive-core's
 `audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
 the same audit handler. Pass `audit.WithLogger(logger)` to
 `audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
@@ -877,9 +891,10 @@ vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
 and `core.Config` when it calls `core.New` and `server.Serve` directly.
 
 - It is set from Go only. It has no key in the audit configuration file.
-- Every event, including the `sse_connection` event of a stream and every
-  composite-tool workflow and step event, is logged to it at
-  `audit.LevelAudit`. The logger's handler decides where the event is written
+- Every event of those auditors, including the `sse_connection` event of a
+  stream and every composite-tool workflow and step event, is logged to it at
+  `audit.LevelAudit`. The `obo_token_exchange` events are not (see
+  [Log Output Format](#log-output-format)). The logger's handler decides where the event is written
   and how it is marked: ToolHive adds no `logger=audit` key of its own.
 - The auditor then opens no log writer, so closing it releases nothing.
 - An audit configuration that sets `logFile` is rejected when a logger is

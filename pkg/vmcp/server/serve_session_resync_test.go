@@ -27,7 +27,7 @@ func registerResyncSession(srv *Server, id string, identity *auth.Identity) *fak
 func newResyncTestServer(fc *fakeCore) *Server {
 	return &Server{
 		core:           fc,
-		vmcpSessionMgr: &stubSessionManager{alive: true},
+		vmcpSessionMgr: &stubSessionManager{},
 		resyncBaseCtx:  context.Background(),
 	}
 }
@@ -127,4 +127,93 @@ func TestResyncTools_OptimizerModeDoesNothing(t *testing.T) {
 	assert.Equal(t, 0, triggered)
 	assert.Equal(t, 0, alice.setToolsCalls())
 	assert.Equal(t, int32(0), fc.invalidateCacheCalls.Load())
+}
+
+// claimsIdentity returns an identity carrying the iss and sub claims session ownership
+// binds to.
+func claimsIdentity(iss, sub string) *auth.Identity {
+	id := &auth.Identity{}
+	id.Subject = sub
+	id.Claims = map[string]any{"iss": iss, "sub": sub}
+	return id
+}
+
+// TestResyncToolsForIdentity_MatchesIssuerAndSubject verifies a session is selected by
+// the full issuer and subject pair, whatever its admission route: the same subject under
+// another issuer, another subject under the same issuer, and an anonymous session are
+// left alone.
+func TestResyncToolsForIdentity_MatchesIssuerAndSubject(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeCore{tools: []vmcp.Tool{{Name: "recovered"}}}
+	srv := newResyncTestServer(fc)
+	delegated := claimsIdentity("https://idp-a", "alice")
+	delegated.AdmissionRoute = auth.AdmissionRouteDelegated
+	selected := []*fakeToolsSession{
+		registerResyncSession(srv, "alice", claimsIdentity("https://idp-a", "alice")),
+		registerResyncSession(srv, "alice-delegated", delegated),
+	}
+	untouched := []*fakeToolsSession{
+		registerResyncSession(srv, "alice-other-issuer", claimsIdentity("https://idp-b", "alice")),
+		registerResyncSession(srv, "bob", claimsIdentity("https://idp-a", "bob")),
+		registerResyncSession(srv, "anonymous", nil),
+	}
+
+	triggered := srv.ResyncToolsForIdentity("https://idp-a", "alice")
+
+	assert.Equal(t, len(selected), triggered)
+	for _, sess := range selected {
+		require.Eventually(t, func() bool { return sess.setToolsCalls() > 0 },
+			2*time.Second, 10*time.Millisecond, "a session of the principal must be resynced")
+	}
+	for _, sess := range untouched {
+		assert.Equal(t, 0, sess.setToolsCalls(), "a session of another principal must not be resynced")
+	}
+	assert.Equal(t, int32(1), fc.invalidateCacheCalls.Load())
+}
+
+// TestResyncToolsForIdentity_IncompleteKeySelectsNothing verifies an empty issuer or
+// subject never widens into every session and does not purge the cache.
+func TestResyncToolsForIdentity_IncompleteKeySelectsNothing(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct{ name, issuer, subject string }{
+		{"empty issuer", "", "alice"},
+		{"empty subject", "https://idp-a", ""},
+		{"both empty", "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fc := &fakeCore{tools: []vmcp.Tool{{Name: "t"}}}
+			srv := newResyncTestServer(fc)
+			alice := registerResyncSession(srv, "alice", claimsIdentity("https://idp-a", "alice"))
+			anonymous := registerResyncSession(srv, "anonymous", nil)
+
+			assert.Equal(t, 0, srv.ResyncToolsForIdentity(tc.issuer, tc.subject))
+			assert.Equal(t, 0, alice.setToolsCalls())
+			assert.Equal(t, 0, anonymous.setToolsCalls())
+			assert.Equal(t, int32(0), fc.invalidateCacheCalls.Load())
+		})
+	}
+}
+
+// TestResyncTools_UnchangedSetStillReplacesToolStore pins that a resync does not compare
+// the new tool set with the old one: it replaces the session's store every time, so
+// list_changed is not suppressed for an unchanged set at this layer. If suppression is
+// added, update this test and the ResyncToolsForIdentity doc comment together.
+func TestResyncTools_UnchangedSetStillReplacesToolStore(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeCore{tools: []vmcp.Tool{{Name: "stable"}}}
+	srv := newResyncTestServer(fc)
+	alice := registerResyncSession(srv, "alice", claimsIdentity("https://idp-a", "alice"))
+
+	for want := 1; want <= 2; want++ {
+		require.Equal(t, 1, srv.ResyncTools(nil))
+		require.Eventually(t, func() bool { return alice.setToolsCalls() == want },
+			2*time.Second, 10*time.Millisecond, "resync %d must write the tool set to the session", want)
+	}
+	assert.Contains(t, alice.GetSessionTools(), "stable")
 }

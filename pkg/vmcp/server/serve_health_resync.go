@@ -197,3 +197,33 @@ func (s *Server) ResyncTools(match func(*auth.Identity) bool) int {
 	}
 	return len(selected)
 }
+
+// ResyncToolsForIdentity is ResyncTools for the sessions bound to one principal,
+// keyed on the issuer and subject that session ownership binds to. A session matches
+// when the "iss" and "sub" claims of its registration-time identity equal issuer and
+// subject, whatever its admission route: a delegated session for the same principal
+// sees the same change. A session registered without an identity never matches, and
+// an empty issuer or subject selects nothing, so a malformed key cannot widen into
+// every session. Use ResyncTools(nil) for a change that affects all identities.
+//
+// Like ResyncTools, it reaches only sessions on this replica, and only in passthrough
+// mode with backend health monitoring enabled. An embedder running several replicas
+// must call it on each of them; vMCP does not fan the call out.
+//
+// A resync does not compare the new tool set with the old one. The session's tool
+// store is replaced and the SDK is told about every tool, so a client can receive
+// notifications/tools/list_changed even when its set did not change. Call it only
+// when the identity's view may have changed.
+func (s *Server) ResyncToolsForIdentity(issuer, subject string) int {
+	if issuer == "" || subject == "" {
+		return 0
+	}
+	return s.ResyncTools(func(id *auth.Identity) bool {
+		if id == nil {
+			return false
+		}
+		iss, _ := id.Claims["iss"].(string)
+		sub, _ := id.Claims["sub"].(string)
+		return iss == issuer && sub == subject
+	})
+}

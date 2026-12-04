@@ -7,9 +7,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -109,4 +113,31 @@ func TestServer_AuditLoggerReachesBothAuditors(t *testing.T) {
 	assert.Contains(t, types, audit.EventTypeMCPToolCall, "the request auditor writes to Config.AuditLogger")
 	assert.Contains(t, types, audit.EventTypeWorkflowStarted, "the workflow auditor writes to Config.AuditLogger")
 	assert.Contains(t, types, audit.EventTypeWorkflowCompleted, "the workflow auditor writes to Config.AuditLogger")
+}
+
+// TestServer_AuditLoggerWithLogFileRejected pins that a server given both
+// Config.AuditLogger and an AuditConfig.LogFile fails to build and opens no
+// file.
+func TestServer_AuditLoggerWithLogFileRejected(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	path := filepath.Join(t.TempDir(), "audit.log")
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	_, err := New(t.Context(), &Config{
+		Host:           "127.0.0.1",
+		Port:           0,
+		Aggregator:     aggmocks.NewMockAggregator(ctrl),
+		SessionFactory: sessionmocks.NewMockMultiSessionFactory(ctrl),
+		AuditConfig:    &audit.Config{Component: "test", LogFile: path},
+		AuditLogger:    logger,
+	}, routermocks.NewMockRouter(ctrl), vmcpmocks.NewMockBackendClient(ctrl),
+		vmcp.NewImmutableRegistry(nil), nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "logFile")
+	assert.Contains(t, err.Error(), "WithLogger")
+
+	_, statErr := os.Stat(path)
+	assert.ErrorIs(t, statErr, fs.ErrNotExist, "no log file is opened")
 }

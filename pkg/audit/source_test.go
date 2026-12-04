@@ -5,11 +5,9 @@ package audit
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -67,23 +65,27 @@ func metadataRequestID(event map[string]any) (any, bool) {
 func TestAuditor_SourceIgnoresForwardedHeaders(t *testing.T) {
 	t.Parallel()
 
-	auditor, logBuf := newBufferAuditor(t)
-	auditor.Middleware(statusHandler(http.StatusOK)).
-		ServeHTTP(httptest.NewRecorder(), withForwardedHeaders(newToolsCallRequest()))
+	tests := []struct {
+		name     string
+		req      func() *http.Request
+		wantType string
+	}{
+		{name: "request", req: newToolsCallRequest, wantType: EventTypeHTTPRequest},
+		{name: "stream open", req: newStreamOpenRequest, wantType: EventTypeSSEConnection},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	assert.Equal(t, "192.0.2.7", sourceValue(t, requireOneEvent(t, decodeAuditEvents(t, logBuf))))
-}
+			auditor, logBuf := newBufferAuditor(t)
+			auditor.Middleware(statusHandler(http.StatusOK)).
+				ServeHTTP(httptest.NewRecorder(), withForwardedHeaders(tt.req()))
 
-func TestAuditor_StreamOpenSourceIgnoresForwardedHeaders(t *testing.T) {
-	t.Parallel()
-
-	auditor, logBuf := newBufferAuditor(t)
-	auditor.Middleware(statusHandler(http.StatusOK)).
-		ServeHTTP(httptest.NewRecorder(), withForwardedHeaders(newStreamOpenRequest()))
-
-	event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
-	assert.Equal(t, EventTypeSSEConnection, event["type"])
-	assert.Equal(t, "192.0.2.7", sourceValue(t, event))
+			event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+			assert.Equal(t, tt.wantType, event["type"])
+			assert.Equal(t, "192.0.2.7", sourceValue(t, event))
+		})
+	}
 }
 
 func TestAuditor_RequestIDFromOuterMiddleware(t *testing.T) {
@@ -157,14 +159,7 @@ func TestWorkflowAuditor_RequestIDFromContext(t *testing.T) {
 
 	// Every Log* method, including those that set their own metadata.
 	ctx := coreaudit.ContextWithRequestID(context.Background(), "r-1")
-	auditor.LogWorkflowStarted(ctx, "wf-1", "workflow", nil, time.Minute)
-	auditor.LogStepStarted(ctx, "wf-1", "step-1", "tool", "tool-a")
-	auditor.LogStepCompleted(ctx, "wf-1", "step-1", time.Second, 0)
-	auditor.LogStepFailed(ctx, "wf-1", "step-2", time.Second, 1, errors.New("boom"))
-	auditor.LogStepSkipped(ctx, "wf-1", "step-3", "false")
-	auditor.LogWorkflowCompleted(ctx, "wf-1", "workflow", time.Second, 3, nil)
-	auditor.LogWorkflowFailed(ctx, "wf-1", "workflow", time.Second, 3, errors.New("boom"))
-	auditor.LogWorkflowTimedOut(ctx, "wf-1", "workflow", time.Second, 3)
+	logEveryWorkflowEvent(ctx, auditor)
 
 	// An event logged with a context that carries no id has none.
 	auditor.LogStepStarted(context.Background(), "wf-2", "step-1", "tool", "tool-a")

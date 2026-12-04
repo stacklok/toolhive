@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/secrets"
+)
+
+const (
+	// offlineAccessScope is the standard OAuth 2.0 / OIDC scope required by
+	// authorization servers (such as Fosite) to issue a refresh_token.
+	offlineAccessScope = "offline_access"
 )
 
 // Handler handles authentication for remote MCP servers.
@@ -637,8 +644,21 @@ func (h *Handler) discoverIssuerAndScopes(
 		return h.config.Issuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
 	}
 
-	// Priority 2: Try to derive from realm (RFC 8414). Fetch discovery for the
-	// same reason as Priority 1 — the realm path skips resource metadata discovery.
+	// Priority 2: Fetch from resource metadata (RFC 9728).
+	// Per MCP authorization and RFC 9728, resource_metadata takes precedence over
+	// WWW-Authenticate realm because it provides authoritative authorization_servers
+	// and scopes_supported.
+	if authInfo.ResourceMetadata != "" {
+		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(ctx, authInfo.ResourceMetadata, blockPrivateIPs)
+		if err == nil {
+			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
+		}
+		slog.Debug("Resource metadata discovery failed, falling back to realm or well-known discovery", "error", err)
+	}
+
+	// Priority 3: Fall back to deriving issuer from realm (RFC 8414) when
+	// resource_metadata is absent or discovery failed. Fetch discovery for the
+	// same reason as Priority 1.
 	if authInfo.Realm != "" {
 		derivedIssuer := discovery.DeriveIssuerFromRealm(authInfo.Realm)
 		if derivedIssuer != "" {
@@ -646,15 +666,6 @@ func (h *Handler) discoverIssuerAndScopes(
 			authServerInfo, _ := discovery.ValidateAndDiscoverAuthServer(ctx, derivedIssuer, blockPrivateIPs)
 			return derivedIssuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
 		}
-	}
-
-	// Priority 3: Fetch from resource metadata (RFC 9728)
-	if authInfo.ResourceMetadata != "" {
-		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(ctx, authInfo.ResourceMetadata, blockPrivateIPs)
-		if err == nil {
-			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
-		}
-		slog.Debug("Resource metadata discovery failed, falling through to well-known discovery", "error", err)
 	}
 
 	// Priority 4: Try to discover actual issuer from the server's well-known endpoint
@@ -707,12 +718,9 @@ func (h *Handler) tryDiscoverFromResourceMetadata(
 		return "", nil, nil, fmt.Errorf("could not determine OAuth issuer")
 	}
 
-	// Determine scopes - use configured or fall back to metadata
-	scopes := h.config.Scopes
-	if len(scopes) == 0 && len(metadata.ScopesSupported) > 0 {
-		scopes = metadata.ScopesSupported
-		slog.Debug("Using scopes from resource metadata", "scopes", scopes)
-	}
+	// Determine scopes: configured > PRM scopes_supported, adding offline_access
+	// when not explicitly configured and advertised by the AS.
+	scopes := h.resolveScopes(metadata.ScopesSupported, authServerInfo)
 
 	return issuer, scopes, authServerInfo, nil
 }
@@ -768,15 +776,73 @@ func (h *Handler) tryDiscoverFromWellKnown(
 			"issuer", authServerInfo.Issuer, "server_url", derivedURL)
 	}
 
-	// Determine scopes - use configured or fall back to defaults
-	scopes := h.config.Scopes
-	if len(scopes) == 0 {
-		// Use some reasonable defaults if no scopes configured
-		scopes = []string{"openid", "profile"}
-		slog.Debug("No scopes configured, using defaults", "scopes", scopes)
-	}
+	// Determine scopes: configured > well-known defaults (plus offline_access when advertised).
+	scopes := h.resolveScopes([]string{"openid", "profile"}, authServerInfo)
 
 	return authServerInfo.Issuer, scopes, authServerInfo, nil
+}
+
+// resolveScopes determines the OAuth scopes to request for a remote server:
+//  1. Explicit operator-configured scopes (h.config.Scopes) are returned untouched.
+//  2. Base scopes (RFC 9728 Protected Resource Metadata scopes_supported, or
+//     well-known fallback defaults), when non-empty.
+//  3. Otherwise nil (omitting the scope parameter, per MCP scope selection rules).
+//     It deliberately does not fall back to the authorization server's full
+//     scopes_supported list, nor does it send offline_access as the sole scope
+//     (which on many servers overrides default scopes or fails without openid).
+//
+// When scopes were not explicitly configured by the operator, no pre-registered
+// client credentials are configured (so ToolHive uses DCR or its own CIMD
+// identity rather than an operator-managed client whose allowed scope list may
+// exclude offline_access), baseScopes is non-empty, and the authorization server
+// advertises offline_access in scopes_supported with refresh_token support (see
+// supportsOfflineAccess), offline_access is appended so long-lived proxies
+// obtain refresh tokens.
+func (h *Handler) resolveScopes(baseScopes []string, authServerInfo *discovery.AuthServerInfo) []string {
+	if len(h.config.Scopes) > 0 {
+		return slices.Clone(h.config.Scopes)
+	}
+
+	if len(baseScopes) == 0 {
+		return nil
+	}
+
+	scopes := slices.Clone(baseScopes)
+	if !h.hasPreConfiguredClient() &&
+		supportsOfflineAccess(authServerInfo) &&
+		!slices.Contains(scopes, offlineAccessScope) {
+		scopes = append(scopes, offlineAccessScope)
+	}
+
+	slog.Debug("Resolved OAuth scopes", "scopes", scopes)
+	return scopes
+}
+
+// hasPreConfiguredClient reports whether the operator supplied static OAuth
+// client credentials rather than relying on ToolHive-managed registration
+// (DCR or CIMD).
+func (h *Handler) hasPreConfiguredClient() bool {
+	return h.config.ClientID != "" || h.config.clientSecret() != "" || h.config.ClientSecretFile != ""
+}
+
+// supportsOfflineAccess reports whether the authorization server advertises
+// offline_access in scopes_supported and supports the refresh_token grant.
+// When grant_types_supported is omitted, this returns true as a deliberate
+// lenient heuristic: RFC 8414 §2 defaults an omitted list to
+// ["authorization_code", "implicit"], but many servers omit
+// grant_types_supported while explicitly advertising offline_access in
+// scopes_supported to signal refresh token support.
+func supportsOfflineAccess(authServerInfo *discovery.AuthServerInfo) bool {
+	if authServerInfo == nil {
+		return false
+	}
+	if !slices.Contains(authServerInfo.ScopesSupported, offlineAccessScope) {
+		return false
+	}
+	if len(authServerInfo.GrantTypesSupported) == 0 {
+		return true
+	}
+	return slices.Contains(authServerInfo.GrantTypesSupported, oauthproto.GrantTypeRefreshToken)
 }
 
 // shouldUseCIMD reports whether the CIMD client_id should be presented to the AS.

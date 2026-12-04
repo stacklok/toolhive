@@ -1606,3 +1606,83 @@ func TestNewOIDCDiscoveryTransport_BoundsIdleConnectionPool(t *testing.T) {
 			"blockPrivateIPs must disable keep-alive so pooling cannot skip the per-dial SSRF check")
 	}
 }
+
+func TestDiscoverOIDCEndpoints_OAuthFallbackMergesCapabilities(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name               string
+		oidcScopes         []string
+		oidcGrantTypes     []string
+		oauthScopes        []string
+		oauthGrantTypes    []string
+		wantScopes         []string
+		wantGrantTypes     []string
+		wantCIMD           bool
+		oauthCIMDSupported bool
+	}{
+		{
+			name:               "merges scopes_supported and grant_types_supported when OIDC omits them",
+			oauthScopes:        []string{"openid", "profile", "offline_access"},
+			oauthGrantTypes:    []string{"authorization_code", "refresh_token"},
+			oauthCIMDSupported: true,
+			wantScopes:         []string{"openid", "profile", "offline_access"},
+			wantGrantTypes:     []string{"authorization_code", "refresh_token"},
+			wantCIMD:           true,
+		},
+		{
+			name:            "preserves OIDC scopes_supported and grant_types_supported when already present",
+			oidcScopes:      []string{"openid"},
+			oidcGrantTypes:  []string{"authorization_code"},
+			oauthScopes:     []string{"openid", "offline_access"},
+			oauthGrantTypes: []string{"authorization_code", "refresh_token"},
+			wantScopes:      []string{"openid"},
+			wantGrantTypes:  []string{"authorization_code"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case oauthproto.WellKnownOIDCPath:
+					_ = json.NewEncoder(w).Encode(oauthproto.OIDCDiscoveryDocument{
+						AuthorizationServerMetadata: oauthproto.AuthorizationServerMetadata{
+							Issuer:                server.URL,
+							AuthorizationEndpoint: server.URL + "/authorize",
+							TokenEndpoint:         server.URL + "/token",
+							JWKSURI:               server.URL + "/jwks",
+							ScopesSupported:       tc.oidcScopes,
+							GrantTypesSupported:   tc.oidcGrantTypes,
+							// RegistrationEndpoint intentionally omitted to trigger OAuth AS metadata fallback.
+						},
+					})
+				case oauthproto.WellKnownOAuthServerPath:
+					_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+						Issuer:                            server.URL,
+						AuthorizationEndpoint:             server.URL + "/authorize",
+						TokenEndpoint:                     server.URL + "/token",
+						RegistrationEndpoint:              server.URL + "/register",
+						ScopesSupported:                   tc.oauthScopes,
+						GrantTypesSupported:               tc.oauthGrantTypes,
+						ClientIDMetadataDocumentSupported: tc.oauthCIMDSupported,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			doc, err := DiscoverOIDCEndpoints(t.Context(), server.URL, false)
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+"/register", doc.RegistrationEndpoint)
+			assert.Equal(t, tc.wantScopes, doc.ScopesSupported)
+			assert.Equal(t, tc.wantGrantTypes, doc.GrantTypesSupported)
+			assert.Equal(t, tc.wantCIMD, doc.ClientIDMetadataDocumentSupported)
+		})
+	}
+}

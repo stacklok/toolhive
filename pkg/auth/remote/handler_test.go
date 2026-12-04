@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -446,7 +447,7 @@ func TestDiscoverIssuerAndScopes_Security(t *testing.T) {
 
 		issuer, _, _, _, err := handler.discoverIssuerAndScopes(ctx, authInfo, "https://server.example.com")
 
-		// Should not hang or crash; Priority 3 fails gracefully and falls through to URL-derived issuer
+		// Should not hang or crash; Priority 2 fails gracefully and falls through to URL-derived issuer
 		require.NoError(t, err)
 		assert.Equal(t, "https://server.example.com", issuer)
 	})
@@ -1054,4 +1055,279 @@ func TestBuildOAuthFlowConfig_ThreadsAllowPrivateIPs(t *testing.T) {
 	flowConfig = h.buildOAuthFlowConfig([]string{"openid"}, nil, false)
 	assert.False(t, flowConfig.AllowPrivateIPs,
 		"allowPrivateIPs=false must reach OAuthFlowConfig.AllowPrivateIPs")
+}
+
+// createMockAuthServerWithMetadata creates a mock OAuth/OIDC authorization server
+// advertising the specified scopes_supported and grant_types_supported.
+func createMockAuthServerWithMetadata(
+	t *testing.T,
+	scopesSupported []string,
+	grantTypesSupported []string,
+) *httptest.Server {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/.well-known/oauth-authorization-server") ||
+			strings.Contains(r.URL.Path, "/.well-known/openid-configuration") {
+			actualIssuer := "http://" + r.Host
+			doc := map[string]any{
+				"issuer":                 actualIssuer,
+				"authorization_endpoint": actualIssuer + "/oauth/authorize",
+				"token_endpoint":         actualIssuer + "/oauth/token",
+				"registration_endpoint":  actualIssuer + "/oauth/register",
+				"jwks_uri":               actualIssuer + "/.well-known/jwks.json",
+			}
+			if scopesSupported != nil {
+				doc["scopes_supported"] = scopesSupported
+			}
+			if grantTypesSupported != nil {
+				doc["grant_types_supported"] = grantTypesSupported
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(doc)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess covers
+// RFC 9728 resource_metadata precedence over realm, AS metadata scope fallback,
+// automatic offline_access inclusion when supported, and explicit scope preservation.
+func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name              string
+		configScopes      []string
+		useConfiguredIss  bool
+		includeRealm      bool
+		includePRM        bool
+		prmFails          bool
+		prmScopes         []string
+		asScopes          []string
+		asGrantTypes      []string
+		wantScopes        []string
+		wantIssuerFromPRM bool
+		wantIssuerTrusted bool
+	}{
+		{
+			name:              "HTTPS realm and resource_metadata present - prefers resource_metadata and adds offline_access",
+			includeRealm:      true,
+			includePRM:        true,
+			prmScopes:         []string{"openid"},
+			asScopes:          []string{"openid", "profile", "email", "offline_access"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid", "offline_access"},
+			wantIssuerFromPRM: true,
+			wantIssuerTrusted: false,
+		},
+		{
+			name:              "PRM minimal scopes + AS offline_access with omitted grant_types_supported adds offline_access",
+			includeRealm:      true,
+			includePRM:        true,
+			prmScopes:         []string{"openid"},
+			asScopes:          []string{"openid", "profile", "offline_access"},
+			asGrantTypes:      nil, // omitted per RFC 8414
+			wantScopes:        []string{"openid", "offline_access"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "PRM minimal scopes + AS without refresh_token grant does not inject offline_access",
+			includePRM:        true,
+			prmScopes:         []string{"openid"},
+			asScopes:          []string{"openid", "offline_access"},
+			asGrantTypes:      []string{"authorization_code"},
+			wantScopes:        []string{"openid"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "AS without offline_access does not inject offline_access",
+			includePRM:        true,
+			prmScopes:         []string{"openid"},
+			asScopes:          []string{"openid", "profile", "email"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "PRM already includes offline_access - no duplicate",
+			includePRM:        true,
+			prmScopes:         []string{"openid", "offline_access"},
+			asScopes:          []string{"openid", "profile", "offline_access"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid", "offline_access"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "PRM omits scopes_supported - omits scope parameter instead of sending offline_access alone or full AS list",
+			includePRM:        true,
+			prmScopes:         nil,
+			asScopes:          []string{"openid", "profile", "email", "offline_access", "okta.users.manage"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        nil,
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "explicit config scopes preserved verbatim even when AS advertises offline_access",
+			configScopes:      []string{"openid", "custom:read"},
+			includeRealm:      true,
+			includePRM:        true,
+			prmScopes:         []string{"openid", "mcp"},
+			asScopes:          []string{"openid", "profile", "email", "offline_access"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid", "custom:read"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "failed resource_metadata falls back to realm with empty scopes instead of offline_access alone or full AS list",
+			includeRealm:      true,
+			includePRM:        true,
+			prmFails:          true,
+			asScopes:          []string{"openid", "profile", "offline_access", "okta.users.manage"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        nil,
+			wantIssuerFromPRM: false,
+		},
+		{
+			name:              "no resource_metadata with many AS scopes and no offline_access omits scopes on realm path",
+			includeRealm:      true,
+			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        nil,
+			wantIssuerFromPRM: false,
+		},
+		{
+			name:              "configured issuer with empty scopes omits scope parameter instead of offline_access alone or full AS list",
+			useConfiguredIss:  true,
+			asScopes:          []string{"openid", "profile", "offline_access", "okta.users.manage"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        nil,
+			wantIssuerTrusted: true,
+		},
+		{
+			name:              "configured issuer with many AS scopes and no offline_access keeps scopes empty",
+			useConfiguredIss:  true,
+			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        nil,
+			wantIssuerTrusted: true,
+		},
+		{
+			name:              "well-known fallback keeps defaults plus offline_access, not full AS scope list",
+			asScopes:          []string{"openid", "profile", "email", "offline_access", "okta.users.manage"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid", "profile", "offline_access"},
+			wantIssuerFromPRM: false,
+		},
+		{
+			name:              "well-known fallback with many AS scopes and no offline_access keeps defaults only",
+			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantScopes:        []string{"openid", "profile"},
+			wantIssuerFromPRM: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			asServer := createMockAuthServerWithMetadata(t, tc.asScopes, tc.asGrantTypes)
+
+			var (
+				prmServer *httptest.Server
+				authInfo  = &discovery.AuthInfo{Type: "Bearer"}
+				remoteURL = asServer.URL
+			)
+
+			if tc.includePRM {
+				if tc.prmFails {
+					prmServer = createMock404Server(t)
+					t.Cleanup(prmServer.Close)
+				} else {
+					prmServer = createMockResourceMetadataServerWithScopes(t, []string{asServer.URL}, tc.prmScopes)
+					t.Cleanup(prmServer.Close)
+				}
+				authInfo.ResourceMetadata = prmServer.URL + resourceMetadataPath
+				remoteURL = prmServer.URL
+			}
+
+			if tc.includeRealm {
+				if tc.prmFails || !tc.includePRM {
+					// Realm points to our working AS so realm path succeeds.
+					authInfo.Realm = asServer.URL
+				} else {
+					// Valid HTTPS realm URL that must NOT shadow resource_metadata.
+					authInfo.Realm = "https://realm-should-not-win.example.com"
+				}
+			}
+
+			cfg := &Config{Scopes: tc.configScopes}
+			if tc.useConfiguredIss {
+				cfg.Issuer = asServer.URL
+			}
+
+			handler := NewHandler(cfg)
+			issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+				t.Context(), authInfo, remoteURL,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, asServer.URL, issuer, "expected issuer from authorization server")
+			assert.Equal(t, tc.wantScopes, scopes, "resolved scopes mismatch")
+			require.NotNil(t, authServerInfo)
+			assert.Equal(t, tc.asScopes, authServerInfo.ScopesSupported)
+			assert.Equal(t, tc.asGrantTypes, authServerInfo.GrantTypesSupported)
+
+			// Verify buildOAuthFlowConfig forwards scopes and trust posture accurately.
+			flowConfig := handler.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
+			assert.Equal(t, tc.wantScopes, flowConfig.Scopes)
+			assert.Equal(t, tc.wantIssuerTrusted, flowConfig.IssuerTrusted)
+			assert.Equal(t, asServer.URL+"/oauth/authorize", flowConfig.AuthorizeURL)
+			assert.Equal(t, asServer.URL+"/oauth/token", flowConfig.TokenURL)
+			assert.Equal(t, asServer.URL+"/oauth/register", flowConfig.RegistrationEndpoint)
+		})
+	}
+}
+
+// TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved verifies that prioritizing
+// resource_metadata over realm does not weaken CWE-918 SSRF protections: when
+// remoteURL is public, a server-supplied loopback resource_metadata URL is
+// blocked before any HTTP request reaches it, AllowPrivateIPs stays false, and
+// IssuerTrusted remains false.
+func TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved(t *testing.T) {
+	t.Parallel()
+
+	var prmHits int32
+	internalPRM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&prmHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(internalPRM.Close)
+
+	authInfo := &discovery.AuthInfo{
+		Type:             "Bearer",
+		Realm:            "https://public-realm.example.com",
+		ResourceMetadata: internalPRM.URL + resourceMetadataPath,
+	}
+
+	handler := NewHandler(&Config{})
+	issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+		t.Context(), authInfo, "https://public-mcp.example.com/gw/mcp",
+	)
+	require.NoError(t, err)
+	assert.EqualValues(t, 0, atomic.LoadInt32(&prmHits),
+		"loopback resource_metadata must be blocked by blockPrivateIPs when remoteURL is public")
+	assert.False(t, allowPrivateIPs, "public remoteURL must keep allowPrivateIPs=false")
+	assert.Equal(t, "https://public-realm.example.com", issuer,
+		"blocked resource_metadata should fall back to realm")
+	assert.Nil(t, scopes)
+	assert.Nil(t, authServerInfo)
+
+	flowConfig := handler.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
+	assert.False(t, flowConfig.AllowPrivateIPs)
+	assert.False(t, flowConfig.IssuerTrusted)
+	assert.False(t, flowConfig.TokenEndpointTrusted)
 }

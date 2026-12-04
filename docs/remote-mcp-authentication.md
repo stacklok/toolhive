@@ -75,9 +75,16 @@ ToolHive follows this priority order for discovering the OAuth issuer ([`pkg/aut
 
 **Phase 1: WWW-Authenticate Header Detection**
 1. **Configured Issuer**: Uses `--remote-auth-issuer` flag if provided (highest priority)
-2. **WWW-Authenticate Header**: Checks for `Bearer` scheme with:
-   - **Realm-Derived**: Derives from `realm` parameter (RFC 8414)
-   - **Resource Metadata**: Fetches from `resource_metadata` URL (RFC 9728)
+2. **WWW-Authenticate Header**: Checks for `Bearer` scheme in RFC 9728 / MCP order:
+   - **Resource Metadata (Preferred)**: Fetches from `resource_metadata` URL (RFC 9728)
+   - **Realm-Derived (Fallback)**: Derives from `realm` parameter (RFC 8414) only when `resource_metadata` is absent or discovery fails
+
+**Scope Discovery**
+When `--remote-auth-scopes` is not explicitly configured:
+1. Uses `scopes_supported` from RFC 9728 Protected Resource Metadata when present.
+2. Otherwise leaves scopes empty (or uses `openid profile` on the well-known fallback path), never requesting the authorization server's full `scopes_supported` list.
+3. When non-empty scopes were resolved above and the authorization server advertises `offline_access` in `scopes_supported` with `refresh_token` grant support (or omits `grant_types_supported` per RFC 8414), ToolHive ensures `offline_access` is included in the requested scopes so long-lived proxies obtain refresh tokens. When no base scopes are available, ToolHive leaves the `scope` parameter omitted rather than sending `offline_access` alone.
+4. Explicitly configured `--remote-auth-scopes` are preserved verbatim without modification.
 
 **Phase 2: Well-Known URI Fallback (MCP Specification Requirement)**
 When no WWW-Authenticate header is present, tries RFC 9728 well-known URIs:
@@ -107,17 +114,16 @@ graph TD
     WK3 -->|404| E[No Authentication Required]
     WK4 --> K[Fetch Resource Metadata]
 
-    F --> G{Has Realm URL?}
-    G -->|Yes| H[Derive Issuer from Realm]
-    H --> I[OIDC Discovery]
-
     F --> J{Has resource_metadata?}
     J -->|Yes| K
     K --> L[Validate Auth Servers]
     L --> M[Use First Valid Server]
 
-    F --> S{No Realm/Metadata?}
-    S -->|Yes| T[Probe Well-Known Endpoints]
+    J -->|No / Failed| G{Has Realm URL?}
+    G -->|Yes| H[Derive Issuer from Realm]
+    H --> I[OIDC Discovery]
+
+    G -->|No| T[Probe Well-Known Endpoints]
     T --> U{Found Valid Issuer?}
     U -->|Yes| V[Use Discovered Issuer]
     U -->|No| W[Derive from URL]

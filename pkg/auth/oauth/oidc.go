@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -170,6 +171,12 @@ func discoverOIDCEndpointsWithClientAndValidation(
 					// in the OIDC discovery document.
 					if oauthDoc.ClientIDMetadataDocumentSupported {
 						doc.ClientIDMetadataDocumentSupported = true
+					}
+					if len(doc.ScopesSupported) == 0 && len(oauthDoc.ScopesSupported) > 0 {
+						doc.ScopesSupported = slices.Clone(oauthDoc.ScopesSupported)
+					}
+					if len(doc.GrantTypesSupported) == 0 && len(oauthDoc.GrantTypesSupported) > 0 {
+						doc.GrantTypesSupported = slices.Clone(oauthDoc.GrantTypesSupported)
 					}
 				} else {
 					slog.Warn("Issuer mismatch between OIDC and OAuth discovery documents, not merging registration_endpoint",

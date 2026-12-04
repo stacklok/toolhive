@@ -117,15 +117,12 @@ func TestMiddlewareExpiredTokenAdmission(t *testing.T) {
 	require.Contains(t, strict.rr.Body.String(), "token is expired")
 
 	// requireStrict asserts the response is exactly the strict validator's,
-	// apart from the "expired by" duration jwt adds to the message, which grows
-	// by a second whenever a second passes between the two requests.
+	// apart from the "expired by" duration (see requireSameRefusal).
 	requireStrict := func(t *testing.T, got result) {
 		t.Helper()
 		require.Nil(t, got.identity, "the handler must not run")
 		require.Equal(t, strict.rr.Code, got.rr.Code)
-		require.Equal(t, withoutExpiredBy(strict.rr.Header().Get("WWW-Authenticate")),
-			withoutExpiredBy(got.rr.Header().Get("WWW-Authenticate")))
-		require.Equal(t, withoutExpiredBy(strict.rr.Body.String()), withoutExpiredBy(got.rr.Body.String()))
+		requireSameRefusal(t, strict.rr, got.rr)
 	}
 
 	t.Run("WithStrictExpiry undoes an earlier admission", func(t *testing.T) {
@@ -186,8 +183,7 @@ func TestMiddlewareExpiredTokenAdmission(t *testing.T) {
 			without := serve(t, makeValidator(t), token)
 			require.Nil(t, withOption.identity)
 			require.Equal(t, http.StatusUnauthorized, withOption.rr.Code)
-			require.Equal(t, without.rr.Header().Get("WWW-Authenticate"), withOption.rr.Header().Get("WWW-Authenticate"))
-			require.Equal(t, without.rr.Body.String(), withOption.rr.Body.String())
+			requireSameRefusal(t, without.rr, withOption.rr)
 			require.Zero(t, calls.Load(), "the admitter must not be asked")
 		})
 	}
@@ -224,6 +220,17 @@ func TestNewTokenValidatorRefusesInvalidExpiredTokenAdmission(t *testing.T) {
 // expiredByDuration matches the elapsed time jwt appends to its expired-token
 // error ("token is expired by 1m3s").
 var expiredByDuration = regexp.MustCompile(`expired by [0-9hmsµn.]+`)
+
+// requireSameRefusal asserts got carries the same WWW-Authenticate header and
+// body as want, apart from the "expired by" duration jwt adds to an
+// expired-token message, which grows by a second whenever a second passes
+// between the two requests.
+func requireSameRefusal(t *testing.T, want, got *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, withoutExpiredBy(want.Header().Get("WWW-Authenticate")),
+		withoutExpiredBy(got.Header().Get("WWW-Authenticate")))
+	require.Equal(t, withoutExpiredBy(want.Body.String()), withoutExpiredBy(got.Body.String()))
+}
 
 // withoutExpiredBy replaces the elapsed time in an expired-token message with
 // a fixed placeholder.

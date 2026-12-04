@@ -127,7 +127,10 @@ func TestAuditor_RequestIDFromOuterMiddleware(t *testing.T) {
 	}
 }
 
-func TestAuditor_IgnoresClientRequestIDHeader(t *testing.T) {
+// TestAuditor_ClientRequestIDHeaderStaysInSource pins that a client-sent
+// X-Request-ID is recorded only as the client's claim in source.extra, and
+// never as the server-side metadata.extra.request_id.
+func TestAuditor_ClientRequestIDHeaderStaysInSource(t *testing.T) {
 	t.Parallel()
 
 	for name, newReq := range map[string]func() *http.Request{
@@ -142,10 +145,12 @@ func TestAuditor_IgnoresClientRequestIDHeader(t *testing.T) {
 			req.Header.Set("X-Request-ID", "client-chosen")
 			auditor.Middleware(statusHandler(http.StatusOK)).ServeHTTP(httptest.NewRecorder(), req)
 
-			requireOneEvent(t, decodeAuditEvents(t, logBuf))
-			line := logBuf.String()
-			assert.NotContains(t, line, "request_id", "no request_id key anywhere in the event")
-			assert.NotContains(t, line, "client-chosen")
+			event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+			source, _ := event["source"].(map[string]any)
+			sourceExtra, _ := source["extra"].(map[string]any)
+			assert.Equal(t, "client-chosen", sourceExtra[SourceExtraKeyRequestID])
+			_, ok := metadataRequestID(event)
+			assert.False(t, ok, "a client-sent id is never metadata.extra.request_id")
 		})
 	}
 }

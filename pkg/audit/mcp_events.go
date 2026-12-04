@@ -120,9 +120,9 @@ const (
 const (
 	// SourceExtraKeyUserAgent is the key for the user agent in the source extra map
 	SourceExtraKeyUserAgent = coreaudit.SourceExtraKeyUserAgent
-	// SourceExtraKeyRequestID is the key for a client-sent request ID in the
-	// source extra map. The auditors in this package never write it; they record
-	// the server-generated request id under MetadataExtraKeyRequestID.
+	// SourceExtraKeyRequestID is the key for the client's X-Request-ID header in
+	// the source extra map. It is the client's claim, kept apart from the
+	// server-side request id under MetadataExtraKeyRequestID.
 	SourceExtraKeyRequestID = coreaudit.SourceExtraKeyRequestID
 	// SourceExtraKeySessionID is the key for the session ID in the source extra map
 	SourceExtraKeySessionID = coreaudit.SourceExtraKeySessionID

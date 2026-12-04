@@ -237,8 +237,9 @@ func ensureAuditContext(r *http.Request) *http.Request {
 // middleware that wraps this one and store it with toolhive-core's
 // audit.ContextWithRequestID; it is then written to metadata.extra.request_id,
 // on the events of requests an inner middleware refused too. An id set inside
-// this middleware is never seen, and the client's X-Request-ID header is never
-// read.
+// this middleware is never seen. The client's X-Request-ID header is never used
+// as that id; it is recorded separately, as the client's claim, in
+// source.extra.request_id.
 func (a *Auditor) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = ensureAuditContext(r)
@@ -502,6 +503,13 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 		source.Extra[SourceExtraKeyUserAgent] = userAgent
 	}
 
+	// The client's X-Request-ID is recorded as its claim, like the user agent.
+	// Behind a proxy that forwards its own id in this header, it is the value
+	// that joins the event to the proxy's access log.
+	if requestID := r.Header.Get("X-Request-ID"); requestID != "" {
+		source.Extra[SourceExtraKeyRequestID] = requestID
+	}
+
 	return source
 }
 
@@ -510,8 +518,8 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 //
 // X-Forwarded-For and X-Real-IP are never read: a client can set both, so they
 // cannot be trusted as the source of an audit event. To find the original
-// client, join the event's request id (metadata.extra.request_id) to the
-// proxy's access log.
+// client behind a proxy that sets X-Request-ID, join the event's
+// source.extra.request_id to the proxy's access log.
 func (*Auditor) getClientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -771,7 +779,8 @@ func stampTraceContext(ctx context.Context, event *AuditEvent) {
 // stampRequestID records the request id ctx carries, set with toolhive-core's
 // audit.ContextWithRequestID, as metadata.extra.request_id. It adds nothing
 // when ctx carries none. The id is never taken from the request: the program
-// that embeds the auditor generates it.
+// that embeds the auditor generates it. A client-sent X-Request-ID goes to
+// source.extra.request_id instead (see extractSource).
 func stampRequestID(ctx context.Context, event *AuditEvent) {
 	requestID, ok := coreaudit.RequestIDFromContext(ctx)
 	if !ok {

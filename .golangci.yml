@@ -66,6 +66,16 @@ linters:
         # mapper also builds an engine for its constant claim-binding
         # expression, and the token exchange validator names
         # cel.CompiledExpression; both compile matchers through pkg/celmatcher.
+        # Reconcilers log through controller-runtime's log.FromContext(ctx),
+        # which carries the reconcile request's key/values.
+        operator_reconcile_logging:
+          list-mode: lax
+          files:
+            - '**/cmd/thv-operator/controllers/*.go'
+            - '!$test'
+          deny:
+            - pkg: log/slog
+              desc: reconcilers log with log.FromContext(ctx) from controller-runtime
         restrict_cel:
           list-mode: lax
           files:
@@ -96,6 +106,23 @@ linters:
         - pattern: ^yaml\.Node\.Decode$
           pkg: ^go\.yaml\.in/yaml/v3$
           msg: decode untrusted YAML with yamlutil.Unmarshal, or read the node from yamlutil.Parse without decoding it
+        # Operator write discipline (see the operator exclusion rules below for
+        # scope). Status writes go through controllerutil.MutateAndPatchStatus,
+        # which refetches nothing and patches only the fields the closure
+        # changed; spec/metadata writes use MutateAndPatchSpec (#4633, #4767).
+        - pattern: ^client\.SubResourceWriter\.(Update|Patch)$
+          pkg: ^sigs\.k8s\.io/controller-runtime/pkg/client$
+          msg: "[operator] write status through controllerutil.MutateAndPatchStatus (#4633)"
+        - pattern: ^client\.(FieldOwner|Apply|ForceOwnership)$
+          pkg: ^sigs\.k8s\.io/controller-runtime/pkg/client$
+          msg: "[operator] no server-side apply; use controllerutil.MutateAndPatchSpec/MutateAndPatchStatus"
+        - pattern: ^client\.(Client|Writer)\.Apply$
+          pkg: ^sigs\.k8s\.io/controller-runtime/pkg/client$
+          msg: "[operator] no server-side apply; use controllerutil.MutateAndPatchSpec/MutateAndPatchStatus"
+        - pattern: \.SetResourceVersion$
+          msg: "[operator] never drop the resourceVersion precondition; return the 409 and let controller-runtime requeue"
+        - pattern: ^time\.Sleep$
+          msg: "[operator] reconcilers never sleep; return an error (backoff) or ctrl.Result{RequeueAfter: d}"
     ginkgolinter:
       # Suppress the wrong length assertion warning
       suppress-len-assertion: false
@@ -191,7 +218,24 @@ linters:
       # and skill content.
       - linters:
           - forbidigo
+        text: yamlutil
         path-except: ^pkg/(registry|skills)/
+      # The [operator] forbidigo rules cover operator code; time.Sleep only
+      # matters inside reconcilers.
+      - linters:
+          - forbidigo
+        text: \[operator\]
+        path-except: ^cmd/thv-operator/
+      - linters:
+          - forbidigo
+        text: reconcilers never sleep
+        path-except: ^cmd/thv-operator/controllers/
+      # Status-write ratchet: these files predate MutateAndPatchStatus and are
+      # being migrated. Remove a file once it is migrated; never add one.
+      - linters:
+          - forbidigo
+        text: MutateAndPatchStatus \(#4633\)
+        path: ^cmd/thv-operator/(pkg/controllerutil/status|controllers/(embeddingserver_controller|mcpgroup_controller|mcpregistry_controller|mcpremoteproxy_controller|mcpserver_controller|mcpserver_telemetryconfig|mcpserverentry_controller|mcptelemetryconfig_controller|storageversionmigrator_controller|toolconfig_controller))\.go$
       - linters:
           - forbidigo
         path: (.+)_test\.go

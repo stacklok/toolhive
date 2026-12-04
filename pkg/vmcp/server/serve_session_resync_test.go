@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,24 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
+
+// waitForResyncIdle blocks until every registered worker has finished its runs. A
+// negative assertion ("this session was not resynced") is only meaningful once a
+// wrongly triggered worker would have had the chance to run.
+func waitForResyncIdle(t *testing.T, srv *Server) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		for _, w := range srv.healthResync.snapshot() {
+			w.mu.Lock()
+			running := w.running
+			w.mu.Unlock()
+			if running {
+				return false
+			}
+		}
+		return true
+	}, 2*time.Second, 5*time.Millisecond, "resync workers must go idle")
+}
 
 // registerResyncSession registers a live session for identity with srv's resync registry,
 // the way session registration does, and returns its fake SDK session.
@@ -32,7 +51,7 @@ func newResyncTestServer(fc *fakeCore) *Server {
 	}
 }
 
-// TestResyncSessionTools_ResyncsOnlyMatchingSessions verifies an embedder can resync the
+// TestResyncTools_ResyncsOnlyMatchingSessions verifies an embedder can resync the
 // sessions of one identity after a change only that identity sees: the matching session's
 // tool store is replaced with the core's current view, the other session is untouched, and
 // the shared capability cache is purged once for the call.
@@ -52,12 +71,13 @@ func TestResyncTools_ResyncsOnlyMatchingSessions(t *testing.T) {
 	require.Eventually(t, func() bool { return alice.setToolsCalls() > 0 },
 		2*time.Second, 10*time.Millisecond, "the matching session must be resynced")
 	assert.Contains(t, alice.GetSessionTools(), "recovered")
+	waitForResyncIdle(t, srv)
 	assert.Equal(t, 0, bob.setToolsCalls(), "a session whose identity did not match must not be resynced")
 	assert.Equal(t, int32(1), fc.invalidateCacheCalls.Load(),
 		"the call must purge the capability cache once, so the re-derivation re-sweeps backends")
 }
 
-// TestResyncSessionTools_NilMatchResyncsEverySession verifies a nil match selects every
+// TestResyncTools_NilMatchResyncsEverySession verifies a nil match selects every
 // registered session, including one with no captured identity.
 func TestResyncTools_NilMatchResyncsEverySession(t *testing.T) {
 	t.Parallel()
@@ -78,7 +98,7 @@ func TestResyncTools_NilMatchResyncsEverySession(t *testing.T) {
 	}
 }
 
-// TestResyncSessionTools_MatchReceivesNilForAnAnonymousSession verifies the match function is
+// TestResyncTools_MatchReceivesNilForAnAnonymousSession verifies the match function is
 // called with nil, not skipped, for a session registered without an identity, so the embedder
 // decides whether such a session is in scope.
 func TestResyncTools_MatchReceivesNilForAnAnonymousSession(t *testing.T) {
@@ -95,7 +115,7 @@ func TestResyncTools_MatchReceivesNilForAnAnonymousSession(t *testing.T) {
 		2*time.Second, 10*time.Millisecond, "an anonymous session the match function accepts must be resynced")
 }
 
-// TestResyncSessionTools_NoMatchDoesNothing verifies a call that selects no session neither
+// TestResyncTools_NoMatchDoesNothing verifies a call that selects no session neither
 // triggers a resync nor purges the capability cache.
 func TestResyncTools_NoMatchDoesNothing(t *testing.T) {
 	t.Parallel()
@@ -107,11 +127,12 @@ func TestResyncTools_NoMatchDoesNothing(t *testing.T) {
 	triggered := srv.ResyncTools(func(*auth.Identity) bool { return false })
 
 	assert.Equal(t, 0, triggered)
+	waitForResyncIdle(t, srv)
 	assert.Equal(t, 0, alice.setToolsCalls())
 	assert.Equal(t, int32(0), fc.invalidateCacheCalls.Load(), "a call that selects nothing must not purge the cache")
 }
 
-// TestResyncSessionTools_OptimizerModeDoesNothing verifies optimizer mode is a no-op: the
+// TestResyncTools_OptimizerModeDoesNothing verifies optimizer mode is a no-op: the
 // advertised set is the find_tool/call_tool meta-tools, which a per-identity change does not
 // alter.
 func TestResyncTools_OptimizerModeDoesNothing(t *testing.T) {
@@ -125,6 +146,7 @@ func TestResyncTools_OptimizerModeDoesNothing(t *testing.T) {
 	triggered := srv.ResyncTools(nil)
 
 	assert.Equal(t, 0, triggered)
+	waitForResyncIdle(t, srv)
 	assert.Equal(t, 0, alice.setToolsCalls())
 	assert.Equal(t, int32(0), fc.invalidateCacheCalls.Load())
 }
@@ -166,6 +188,7 @@ func TestResyncToolsForIdentity_MatchesIssuerAndSubject(t *testing.T) {
 		require.Eventually(t, func() bool { return sess.setToolsCalls() > 0 },
 			2*time.Second, 10*time.Millisecond, "a session of the principal must be resynced")
 	}
+	waitForResyncIdle(t, srv)
 	for _, sess := range untouched {
 		assert.Equal(t, 0, sess.setToolsCalls(), "a session of another principal must not be resynced")
 	}
@@ -192,6 +215,7 @@ func TestResyncToolsForIdentity_IncompleteKeySelectsNothing(t *testing.T) {
 			anonymous := registerResyncSession(srv, "anonymous", nil)
 
 			assert.Equal(t, 0, srv.ResyncToolsForIdentity(tc.issuer, tc.subject))
+			waitForResyncIdle(t, srv)
 			assert.Equal(t, 0, alice.setToolsCalls())
 			assert.Equal(t, 0, anonymous.setToolsCalls())
 			assert.Equal(t, int32(0), fc.invalidateCacheCalls.Load())
@@ -216,4 +240,70 @@ func TestResyncTools_UnchangedSetStillReplacesToolStore(t *testing.T) {
 			2*time.Second, 10*time.Millisecond, "resync %d must write the tool set to the session", want)
 	}
 	assert.Contains(t, alice.GetSessionTools(), "stable")
+}
+
+// TestTriggerAfterPurge_PurgesFollowUpOfInFlightRun pins the race ResyncTools must not
+// have: the caller purges the shared cache once, but a run already in flight began before
+// that purge and can repopulate the cache with a pre-change aggregation under the same
+// key. An idle worker needs no purge of its own (the caller's covers it, and siblings
+// share the repopulated entry); a running worker's queued follow-up must purge.
+func TestTriggerAfterPurge_PurgesFollowUpOfInFlightRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		inFlight   bool
+		wantPurges []bool
+	}{
+		{name: "idle worker runs once without its own purge", wantPurges: []bool{false}},
+		{name: "running worker's follow-up purges", inFlight: true, wantPurges: []bool{false, true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			started := make(chan struct{}, 2)
+			release := make(chan struct{})
+			var mu sync.Mutex
+			var purges []bool
+			w := &listChangedResyncWorker{
+				baseCtx: context.Background(),
+				run: func(_ context.Context, purge bool) {
+					mu.Lock()
+					purges = append(purges, purge)
+					first := len(purges) == 1
+					mu.Unlock()
+					started <- struct{}{}
+					if first && tc.inFlight {
+						<-release
+					}
+				},
+			}
+
+			if tc.inFlight {
+				w.trigger(false)
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timeout waiting for the in-flight run to start")
+				}
+			}
+			w.triggerAfterPurge()
+			if tc.inFlight {
+				close(release)
+			}
+
+			require.Eventually(t, func() bool {
+				w.mu.Lock()
+				running := w.running
+				w.mu.Unlock()
+				mu.Lock()
+				defer mu.Unlock()
+				return !running && len(purges) == len(tc.wantPurges)
+			}, 2*time.Second, 5*time.Millisecond, "worker must finish the expected runs")
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.wantPurges, purges)
+		})
+	}
 }

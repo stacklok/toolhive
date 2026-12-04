@@ -14,7 +14,7 @@ import (
 // It is highly recommended to use the NewAuditEvent function to create
 // audit events and set the required fields.
 //
-//nolint:revive // AuditEvent name is intentional for compatibility with auditevent library
+//nolint:revive // name kept for existing audit.AuditEvent callers
 type AuditEvent = coreaudit.AuditEvent
 
 // EventMetadata contains metadata about the audit event. It is the

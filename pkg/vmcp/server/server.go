@@ -238,12 +238,14 @@ type Config struct {
 	// AuditConfig is nil. See audit.SubjectEnricher.
 	AuditSubjectEnricher audit.SubjectEnricher
 
-	// AuditLogger optionally receives every audit event, both the per-request
-	// MCP events and the composite-tool workflow events, instead of the
-	// auditors' own stdout or log file logger. It lets an embedder route them
-	// through its own audit handler. It is set from Go only, has no effect when
-	// AuditConfig is nil, and is rejected together with AuditConfig.LogFile.
-	// See audit.WithLogger.
+	// AuditLogger optionally receives the events of both auditors, the
+	// per-request MCP events and the composite-tool workflow events, instead
+	// of the auditors' own stdout or log file logger. It lets an embedder route
+	// them through its own audit handler. It is set from Go only, has no effect
+	// when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
+	// strategy are written by their own logger and do not reach it. See
+	// audit.WithLogger.
 	AuditLogger *slog.Logger
 
 	// HealthMonitorConfig is the optional health monitoring configuration.

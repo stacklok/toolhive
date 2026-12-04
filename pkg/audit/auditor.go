@@ -54,7 +54,11 @@ func BackendInfoFromContext(ctx context.Context) (*BackendInfo, bool) {
 	return info, ok
 }
 
-// NewAuditLogger creates a new structured audit logger that writes to the specified writer.
+// NewAuditLogger creates a new structured audit logger that writes to the
+// specified writer, or to stdout when w is nil. It is toolhive-core's
+// audit.NewAuditLogger: its lines carry level AUDIT but no logger=audit key,
+// unlike the default logger of the Auditor and the WorkflowAuditor, and a
+// logger given with WithLogger does not replace it.
 func NewAuditLogger(w io.Writer) *slog.Logger {
 	return coreaudit.NewAuditLogger(w)
 }
@@ -529,10 +533,6 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 	if userAgent := r.Header.Get("User-Agent"); userAgent != "" {
 		source.Extra[SourceExtraKeyUserAgent] = userAgent
 	}
-
-	// The client's X-Request-ID header is deliberately not recorded: a client
-	// can set it to any value. The request id comes from the context only (see
-	// stampRequestID).
 
 	return source
 }

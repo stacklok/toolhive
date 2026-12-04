@@ -231,6 +231,8 @@ type OBOConfig struct {
 	// on the CRD's CacheSkew.
 	// The operator CRD stores this as CacheSkew *metav1.Duration and converts it
 	// to an integer-seconds value for the vMCP runtime contract.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	CacheSkewSeconds *int32 `json:"cacheSkewSeconds,omitempty" yaml:"cacheSkewSeconds,omitempty"`
 }
 
@@ -256,6 +258,8 @@ type AwsStsConfig struct {
 	RoleClaim string `json:"roleClaim,omitempty" yaml:"roleClaim,omitempty"`
 
 	// SessionDuration is the duration in seconds for the STS session.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	SessionDuration *int32 `json:"sessionDuration,omitempty" yaml:"sessionDuration,omitempty"`
 
 	// SessionNameClaim is the JWT claim to use for the role session name.

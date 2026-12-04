@@ -125,6 +125,7 @@ spec:
                             When omitted, this mapping has the lowest possible priority and
                             configuration order acts as tie-breaker via stable sort
                           format: int32
+                          maximum: 2147483647
                           minimum: 0
                           type: integer
                         roleArn:
@@ -289,6 +290,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -518,6 +522,7 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
                                 subjectBindings:
                                   description: |-
@@ -943,6 +948,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -950,7 +956,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -1146,6 +1156,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -1211,6 +1222,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -1218,6 +1232,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -1227,6 +1244,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -1256,6 +1275,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -1332,6 +1353,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -1407,6 +1431,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -1414,6 +1441,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -1421,6 +1451,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -1642,6 +1675,7 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
                             subjectBindings:
                               description: |-
@@ -2895,11 +2929,14 @@ spec:
                       by which a cached token is treated as expired before its real expiry),
                       e.g. "30s". The operator converts it to the runtime contract's
                       integer-seconds cacheSkewSeconds (truncated toward zero). Must be between
-                      zero and 2147483647 seconds (math.MaxInt32); metav1.Duration carries no
-                      numeric bounds, so the operator rejects a negative or larger value at
-                      reconcile (Valid=False, Reason: InvalidConfig) rather than at admission.
-                      When omitted, the cache default applies.
+                      zero and 2147483647 seconds (math.MaxInt32); admission enforces both
+                      bounds, and the operator re-checks them at reconcile (Valid=False,
+                      Reason: InvalidConfig). When omitted, the cache default applies.
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: cacheSkew must be at most 2147483647s
+                      rule: duration(self) <= duration('2147483647s')
                   clientId:
                     description: |-
                       ClientID is the confidential client's application (client) ID registered
@@ -3418,6 +3455,7 @@ spec:
                             When omitted, this mapping has the lowest possible priority and
                             configuration order acts as tie-breaker via stable sort
                           format: int32
+                          maximum: 2147483647
                           minimum: 0
                           type: integer
                         roleArn:
@@ -3582,6 +3620,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -3811,6 +3852,7 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
                                 subjectBindings:
                                   description: |-
@@ -4236,6 +4278,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -4243,7 +4286,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -4439,6 +4486,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -4504,6 +4552,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -4511,6 +4562,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -4520,6 +4574,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -4549,6 +4605,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -4625,6 +4683,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -4700,6 +4761,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -4707,6 +4771,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -4714,6 +4781,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -4935,6 +5005,7 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
                             subjectBindings:
                               description: |-
@@ -6188,11 +6259,14 @@ spec:
                       by which a cached token is treated as expired before its real expiry),
                       e.g. "30s". The operator converts it to the runtime contract's
                       integer-seconds cacheSkewSeconds (truncated toward zero). Must be between
-                      zero and 2147483647 seconds (math.MaxInt32); metav1.Duration carries no
-                      numeric bounds, so the operator rejects a negative or larger value at
-                      reconcile (Valid=False, Reason: InvalidConfig) rather than at admission.
-                      When omitted, the cache default applies.
+                      zero and 2147483647 seconds (math.MaxInt32); admission enforces both
+                      bounds, and the operator re-checks them at reconcile (Valid=False,
+                      Reason: InvalidConfig). When omitted, the cache default applies.
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
+                    x-kubernetes-validations:
+                    - message: cacheSkew must be at most 2147483647s
+                      rule: duration(self) <= duration('2147483647s')
                   clientId:
                     description: |-
                       ClientID is the confidential client's application (client) ID registered

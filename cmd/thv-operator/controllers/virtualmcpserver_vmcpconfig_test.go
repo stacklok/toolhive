@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
@@ -1436,6 +1438,63 @@ func TestVirtualMCPServerReconciler_CompositeToolRefs_NotFound(t *testing.T) {
 	err = reconciler.ensureVmcpConfigConfigMap(ctx, vmcpServer, workloadNames, nil, statusCollector)
 	require.Error(t, err, "should fail when referenced tool doesn't exist")
 	assert.Contains(t, err.Error(), "not found", "error should mention not found")
+}
+
+// TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput checks
+// that a referenced definition whose nested output properties did not decode
+// fails ref validation. Nothing else validates a referenced definition, and the
+// decode error is lost once its spec is copied into the vMCP config.
+func TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	testScheme := testutil.NewScheme(t)
+
+	// The apiserver stores nested output properties without a schema, so it
+	// can return JSON that no typed object can hold; serve it from Get.
+	stored := []byte(`{
+		"apiVersion": "toolhive.stacklok.dev/v1beta1",
+		"kind": "VirtualMCPCompositeToolDefinition",
+		"metadata": {"name": "nested-tool", "namespace": "default"},
+		"spec": {
+			"name": "nested-tool",
+			"description": "d",
+			"steps": [{"id": "s", "tool": "backend.echo"}],
+			"output": {"properties": {"a": {"type": "object", "description": "a", "properties": {"b": "banana"}}}}
+		}
+	}`)
+
+	vmcpServer := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+		v1beta1test.WithVMCPGroupRef("test-group"),
+		v1beta1test.WithVMCPConfig(vmcpconfig.Config{
+			CompositeToolRefs: []vmcpconfig.CompositeToolRef{{Name: "nested-tool"}},
+		}),
+	)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(vmcpServer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if def, ok := obj.(*mcpv1beta1.VirtualMCPCompositeToolDefinition); ok && key.Name == "nested-tool" {
+					return json.Unmarshal(stored, def)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: testScheme}
+
+	statusManager := virtualmcpserverstatus.NewStatusManager(vmcpServer)
+	err := reconciler.validateCompositeToolRefs(ctx, vmcpServer, statusManager)
+	require.Error(t, err)
+
+	statusManager.UpdateStatus(ctx, &vmcpServer.Status)
+	cond := meta.FindStatusCondition(vmcpServer.Status.Conditions, mcpv1beta1.ConditionTypeCompositeToolRefsValidated)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, mcpv1beta1.ConditionReasonCompositeToolRefInvalid, cond.Reason)
+	assert.Equal(t, "Referenced VirtualMCPCompositeToolDefinition nested-tool is invalid: "+
+		`spec.output.properties.a.properties is invalid: property "b" must be a JSON object, not a string`, cond.Message)
 }
 
 // TestConfigMapContent_DynamicMode tests that in dynamic mode (discovered),

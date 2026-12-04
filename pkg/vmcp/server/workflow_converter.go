@@ -159,7 +159,7 @@ func convertSingleStep(index int, cs *config.WorkflowStepConfig) (composer.Workf
 		ws.MaxIterations = cs.MaxIterations
 
 		if cs.InnerStep != nil {
-			innerStep, err := convertSingleStep(0, cs.InnerStep)
+			innerStep, err := convertSingleStep(0, cs.InnerStep.WorkflowStep())
 			if err != nil {
 				return composer.WorkflowStep{}, fmt.Errorf("step %s: failed to convert inner step: %w", cs.ID, err)
 			}

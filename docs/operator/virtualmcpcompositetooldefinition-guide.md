@@ -920,7 +920,7 @@ The CRD includes comprehensive validation:
 - Required type field
 
 ### Duration Validation
-- Pattern: `^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$`
+- Pattern: `^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`, plus a CEL `duration()` check that rejects values beyond Go's range
 - Examples: `30s`, `5m`, `1h30m`
 
 ## Best Practices

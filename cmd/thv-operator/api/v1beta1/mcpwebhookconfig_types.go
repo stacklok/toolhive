@@ -53,7 +53,8 @@ type WebhookSpec struct {
 	// Timeout configures the maximum time to wait for the webhook to respond.
 	// Defaults to 10s if not specified. Maximum is 30s.
 	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:Format=duration
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
 

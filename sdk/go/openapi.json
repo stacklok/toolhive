@@ -3102,7 +3102,7 @@
         "description": "PerUser token bucket configuration for this tool.\n+optional",
         "properties": {
           "maxTokens": {
-            "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1",
+            "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2147483647",
             "type": "integer"
           },
           "refillPeriod": {
@@ -6059,7 +6059,7 @@
         }
       },
       "V1Duration": {
-        "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required",
+        "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required\n+kubebuilder:validation:Type=string\n+kubebuilder:validation:Pattern=`^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`\n+kubebuilder:validation:XValidation:rule=\"duration(self) \u003e duration('0s')\",message=\"refillPeriod must be a positive duration\"",
         "type": "object"
       },
       "V1beta1RateLimitConfig": {

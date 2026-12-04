@@ -10,8 +10,11 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -48,6 +51,7 @@ var StaticModeAllowedTransports = []string{TransportSSE, TransportStreamableHTTP
 // +gendoc
 // +kubebuilder:validation:Type=string
 // +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 type Duration time.Duration
 
 // MarshalJSON implements json.Marshaler.
@@ -1050,7 +1054,7 @@ type WorkflowStepConfig struct {
 	// Required if the step may be skipped AND downstream steps reference this step's output.
 	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
-	// +kubebuilder:validation:Schemaless
+	// +kubebuilder:validation:Type=object
 	DefaultResults thvjson.Map `json:"defaultResults,omitempty" yaml:"defaultResults,omitempty"`
 
 	// Collection is a Go template expression that resolves to a JSON array or a slice.
@@ -1076,12 +1080,123 @@ type WorkflowStepConfig struct {
 	// +optional
 	MaxIterations int `json:"maxIterations,omitempty" yaml:"maxIterations,omitempty"`
 
-	// InnerStep defines the step to execute for each item in the collection.
-	// Only used when Type is "forEach". Only tool-type inner steps are supported.
+	// InnerStep defines the tool step to execute for each item in the collection.
+	// Only used when Type is "forEach".
 	// +optional
-	// +kubebuilder:validation:Type=object
+	InnerStep *ForEachInnerStepConfig `json:"step,omitempty" yaml:"step,omitempty"`
+}
+
+// ForEachInnerStepConfig defines the step a forEach step runs for each item.
+// It has every WorkflowStepConfig field except the nested step, with the same
+// names, types and schema, so an inner step written as a WorkflowStepConfig
+// still decodes. It is a separate type because the CRD schema cannot describe
+// a recursive type, and an inner step left without a schema is stored
+// unvalidated. Only tool inner steps are supported, and only ID, Type, Tool,
+// Arguments and OnError take effect; the other fields are accepted and ignored.
+// +kubebuilder:object:generate=true
+// +gendoc
+type ForEachInnerStepConfig struct {
+	// ID identifies the inner step in logs and errors.
+	// +optional
+	ID string `json:"id" yaml:"id"`
+
+	// Type is the step type. Only "tool" is supported.
+	// +kubebuilder:validation:Enum=tool;elicitation;forEach
+	// +kubebuilder:default=tool
+	// +optional
+	Type string `json:"type,omitempty" yaml:"type,omitempty"`
+
+	// Tool is the tool to call (format: "workload.tool_name")
+	// +optional
+	Tool string `json:"tool,omitempty" yaml:"tool,omitempty"`
+
+	// Arguments is a map of argument values with template expansion support.
+	// String values may also use .forEach.<itemVar> and .forEach.index.
+	// +optional
 	// +kubebuilder:pruning:PreserveUnknownFields
-	InnerStep *WorkflowStepConfig `json:"step,omitempty" yaml:"step,omitempty"`
+	// +kubebuilder:validation:Type=object
+	Arguments thvjson.Map `json:"arguments,omitempty" yaml:"arguments,omitempty"`
+
+	// Condition is ignored for an inner step.
+	// +optional
+	Condition string `json:"condition,omitempty" yaml:"condition,omitempty"`
+
+	// DependsOn is ignored for an inner step.
+	// +optional
+	DependsOn []string `json:"dependsOn,omitempty" yaml:"dependsOn,omitempty"`
+
+	// OnError defines retry behavior for each item's tool call
+	// +optional
+	OnError *StepErrorHandling `json:"onError,omitempty" yaml:"onError,omitempty"`
+
+	// Message is ignored for an inner step.
+	// +optional
+	Message string `json:"message,omitempty" yaml:"message,omitempty"`
+
+	// Schema is ignored for an inner step.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	Schema thvjson.Map `json:"schema,omitempty" yaml:"schema,omitempty"`
+
+	// Timeout is ignored for an inner step; the forEach step's own timeout
+	// bounds all iterations.
+	// +optional
+	Timeout Duration `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+
+	// OnDecline is ignored for an inner step.
+	// +optional
+	OnDecline *ElicitationResponseConfig `json:"onDecline,omitempty" yaml:"onDecline,omitempty"`
+
+	// OnCancel is ignored for an inner step.
+	// +optional
+	OnCancel *ElicitationResponseConfig `json:"onCancel,omitempty" yaml:"onCancel,omitempty"`
+
+	// DefaultResults is ignored for an inner step.
+	// +optional
+	// +kubebuilder:pruning:PreserveUnknownFields
+	// +kubebuilder:validation:Type=object
+	DefaultResults thvjson.Map `json:"defaultResults,omitempty" yaml:"defaultResults,omitempty"`
+
+	// Collection is ignored for an inner step.
+	// +optional
+	Collection string `json:"collection,omitempty" yaml:"collection,omitempty"`
+
+	// ItemVar is ignored for an inner step.
+	// +optional
+	ItemVar string `json:"itemVar,omitempty" yaml:"itemVar,omitempty"`
+
+	// MaxParallel is ignored for an inner step.
+	// +optional
+	MaxParallel int `json:"maxParallel,omitempty" yaml:"maxParallel,omitempty"`
+
+	// MaxIterations is ignored for an inner step.
+	// +optional
+	MaxIterations int `json:"maxIterations,omitempty" yaml:"maxIterations,omitempty"`
+}
+
+// WorkflowStep returns the inner step as a WorkflowStepConfig, for code that
+// handles every kind of step.
+func (s *ForEachInnerStepConfig) WorkflowStep() *WorkflowStepConfig {
+	return &WorkflowStepConfig{
+		ID:             s.ID,
+		Type:           s.Type,
+		Tool:           s.Tool,
+		Arguments:      s.Arguments,
+		Condition:      s.Condition,
+		DependsOn:      s.DependsOn,
+		OnError:        s.OnError,
+		Message:        s.Message,
+		Schema:         s.Schema,
+		Timeout:        s.Timeout,
+		OnDecline:      s.OnDecline,
+		OnCancel:       s.OnCancel,
+		DefaultResults: s.DefaultResults,
+		Collection:     s.Collection,
+		ItemVar:        s.ItemVar,
+		MaxParallel:    s.MaxParallel,
+		MaxIterations:  s.MaxIterations,
+	}
 }
 
 // StepErrorHandling defines error handling behavior for workflow steps.
@@ -1169,6 +1284,82 @@ type OutputProperty struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Schemaless
 	Default thvjson.Any `json:"default,omitempty" yaml:"default,omitempty"`
+
+	// propertiesErr records why Properties did not decode; see UnmarshalJSON.
+	propertiesErr string `json:"-"` //nolint:revive // controller-gen requires a json tag on every field
+}
+
+// MaxOutputPropertyDepth is the deepest nesting level an output property may
+// have, counting a top-level property as level 0. The composer rejects deeper
+// properties, and OutputProperty.UnmarshalJSON stops decoding below it.
+const MaxOutputPropertyDepth = 10
+
+// UnmarshalJSON decodes an OutputProperty without failing on its nested
+// properties. The CRD schema cannot describe Properties, because the type is
+// recursive, so the apiserver stores any JSON there. A value that failed to
+// decode would fail the operator's typed list of the whole kind and stall
+// reconciliation of every object of that kind. Instead Properties is left
+// empty and ValidateOutputDecoded reports the error. Decoding stops at
+// MaxOutputPropertyDepth, so deep nesting costs at most that many passes over
+// the data rather than one per level.
+func (p *OutputProperty) UnmarshalJSON(data []byte) error {
+	return p.decode(data, 0)
+}
+
+// decode decodes a property that sits depth levels below a top-level one.
+func (p *OutputProperty) decode(data []byte, depth int) error {
+	type plain OutputProperty
+	var v struct {
+		plain
+		Properties json.RawMessage `json:"properties,omitempty"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*p = OutputProperty(v.plain)
+	if len(v.Properties) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(v.Properties, &raw); err != nil {
+		p.propertiesErr = describeDecodeError(err)
+		return nil
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	if depth >= MaxOutputPropertyDepth {
+		p.propertiesErr = fmt.Sprintf("properties are nested more than %d levels deep", MaxOutputPropertyDepth)
+		return nil
+	}
+	props := make(map[string]OutputProperty, len(raw))
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		var prop OutputProperty
+		if err := prop.decode(raw[name], depth+1); err != nil {
+			p.propertiesErr = fmt.Sprintf("property %q %s", name, describeDecodeError(err))
+			return nil
+		}
+		props[name] = prop
+	}
+	p.Properties = props
+	return nil
+}
+
+// describeDecodeError says what was wrong with a value that did not decode,
+// without the Go types that encoding/json names.
+func describeDecodeError(err error) string {
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) {
+		return "is not valid JSON"
+	}
+	got := "a " + typeErr.Value
+	if typeErr.Value == "array" || typeErr.Value == "object" {
+		got = "an " + typeErr.Value
+	}
+	if typeErr.Field == "" {
+		return "must be a JSON object, not " + got
+	}
+	return fmt.Sprintf("field %q must be a %s, not %s", typeErr.Field, typeErr.Type, got)
 }
 
 // OptimizerConfig configures the MCP optimizer.
@@ -1344,6 +1535,7 @@ type SessionStorageConfig struct {
 	// DB is the Redis database number.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty" yaml:"db,omitempty"`
 

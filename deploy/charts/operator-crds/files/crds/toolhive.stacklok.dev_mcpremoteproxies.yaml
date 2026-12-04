@@ -451,6 +451,7 @@ spec:
                   sessionAffinity: "None" so sessions resolve across replicas; otherwise a
                   SessionStorageWarning condition is surfaced on the resource status.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               resourceOverrides:
@@ -466,6 +467,7 @@ spec:
                           Affinity sets node/pod affinity and anti-affinity for the proxy pod.
                           On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
                           are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+                          The schema does not enforce int32 on the embedded weights, so these rules do.
                         properties:
                           nodeAffinity:
                             description: Describes node affinity scheduling rules
@@ -1388,6 +1390,22 @@ spec:
                                 x-kubernetes-list-type: atomic
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: nodeAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAntiAffinity preferred term weights must fit
+                            in int32
+                          rule: '!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
                       annotations:
                         additionalProperties:
                           type: string
@@ -1620,6 +1638,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -2305,6 +2324,7 @@ spec:
                   sessionAffinity: "None" so sessions resolve across replicas; otherwise a
                   SessionStorageWarning condition is surfaced on the resource status.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               resourceOverrides:
@@ -2320,6 +2340,7 @@ spec:
                           Affinity sets node/pod affinity and anti-affinity for the proxy pod.
                           On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
                           are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+                          The schema does not enforce int32 on the embedded weights, so these rules do.
                         properties:
                           nodeAffinity:
                             description: Describes node affinity scheduling rules
@@ -3242,6 +3263,22 @@ spec:
                                 x-kubernetes-list-type: atomic
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: nodeAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAntiAffinity preferred term weights must fit
+                            in int32
+                          rule: '!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
                       annotations:
                         additionalProperties:
                           type: string
@@ -3474,6 +3511,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:

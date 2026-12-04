@@ -175,7 +175,7 @@ type MCPExternalAuthConfigSpec struct {
 // reports a violation as Valid=False / Reason=InvalidConfig.
 // The per-field patterns below still apply, but only to a value that is present.
 //
-//nolint:lll // the tenantId GUID/domain pattern exceeds the line length limit
+//nolint:lll // the tenantId GUID/domain pattern and cacheSkew rule exceed the line length limit
 type OBOConfig struct {
 	// TenantID is the Microsoft Entra (Azure AD) directory (tenant) identifier.
 	// Optional at the CRD level (see the type doc); the operator enforces its
@@ -282,10 +282,12 @@ type OBOConfig struct {
 	// by which a cached token is treated as expired before its real expiry),
 	// e.g. "30s". The operator converts it to the runtime contract's
 	// integer-seconds cacheSkewSeconds (truncated toward zero). Must be between
-	// zero and 2147483647 seconds (math.MaxInt32); metav1.Duration carries no
-	// numeric bounds, so the operator rejects a negative or larger value at
-	// reconcile (Valid=False, Reason: InvalidConfig) rather than at admission.
-	// When omitted, the cache default applies.
+	// zero and 2147483647 seconds (math.MaxInt32); admission enforces both
+	// bounds, and the operator re-checks them at reconcile (Valid=False,
+	// Reason: InvalidConfig). When omitted, the cache default applies.
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) <= duration('2147483647s')",message="cacheSkew must be at most 2147483647s"
 	// +optional
 	CacheSkew *metav1.Duration `json:"cacheSkew,omitempty"`
 }
@@ -572,6 +574,8 @@ const (
 type JWTBearerGrantConfig struct {
 	// MaxAssertionAge caps the exp-iat interval independently of exp.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	MaxAssertionAge *metav1.Duration `json:"maxAssertionAge"`
 
 	// SubjectBindings maps an exact external subject to allowed RFC 8707
@@ -1616,6 +1620,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "1h", "30m", "24h").
 	// If empty, defaults to 1 hour.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	AccessTokenLifespan string `json:"accessTokenLifespan,omitempty"`
 
@@ -1623,6 +1628,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "168h", "7d" as "168h").
 	// If empty, defaults to 7 days (168h).
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	RefreshTokenLifespan string `json:"refreshTokenLifespan,omitempty"`
 
@@ -1630,6 +1636,7 @@ type TokenLifespanConfig struct {
 	// Format: Go duration string (e.g., "10m", "5m").
 	// If empty, defaults to 10 minutes.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	AuthCodeLifespan string `json:"authCodeLifespan,omitempty"`
 }
@@ -1655,6 +1662,7 @@ type EmbeddedAuthServerCIMDConfig struct {
 	// Format: Go duration string (e.g. "5m", "10m", "1h").
 	// Defaults to 5 minutes when Enabled is true and this field is omitted.
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +optional
 	CacheFallbackTTL string `json:"cacheFallbackTtl,omitempty"`
 }
@@ -2357,6 +2365,7 @@ type AuthServerStorageConfig struct {
 	// a large finite value, such as two to three times the observed live
 	// client count, keeps some protection.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	MaxDCRClients *int32 `json:"maxDCRClients,omitempty"`
 }
@@ -2396,6 +2405,7 @@ type RedisStorageConfig struct {
 	// DialTimeout is the timeout for establishing connections.
 	// Format: Go duration string (e.g., "5s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="5s"
 	// +optional
 	DialTimeout string `json:"dialTimeout,omitempty"`
@@ -2403,6 +2413,7 @@ type RedisStorageConfig struct {
 	// ReadTimeout is the timeout for socket reads.
 	// Format: Go duration string (e.g., "3s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="3s"
 	// +optional
 	ReadTimeout string `json:"readTimeout,omitempty"`
@@ -2410,6 +2421,7 @@ type RedisStorageConfig struct {
 	// WriteTimeout is the timeout for socket writes.
 	// Format: Go duration string (e.g., "3s", "1m").
 	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="must be a valid duration"
 	// +kubebuilder:default="3s"
 	// +optional
 	WriteTimeout string `json:"writeTimeout,omitempty"`
@@ -2444,6 +2456,8 @@ type RedisSentinelConfig struct {
 
 	// DB is the Redis database number.
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
 }
@@ -2460,6 +2474,8 @@ type SentinelServiceRef struct {
 
 	// Port of the Sentinel service.
 	// +kubebuilder:default=26379
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Port int32 `json:"port,omitempty"`
 }
@@ -2621,6 +2637,7 @@ type RoleMapping struct {
 	// When omitted, this mapping has the lowest possible priority and
 	// configuration order acts as tie-breaker via stable sort
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Priority *int32 `json:"priority,omitempty"`
 }

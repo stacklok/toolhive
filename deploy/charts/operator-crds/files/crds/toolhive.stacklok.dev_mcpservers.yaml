@@ -252,6 +252,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               endpointPrefix:
@@ -468,7 +469,7 @@ spec:
                   ProxyReadTimeout bounds how long the proxy spends reading a full request
                   (headers + body), mitigating slow-upload connection exhaustion. Applies to
                   all transports. Defaults to 30s if not specified. Example: "1m".
-                format: duration
+                pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                 type: string
                 x-kubernetes-validations:
                 - message: proxyReadTimeout must be non-negative
@@ -491,6 +492,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -498,7 +500,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -513,6 +519,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -520,7 +527,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -550,6 +561,7 @@ spec:
                                 This is also the burst size: the maximum number of requests that can be served
                                 instantaneously before the bucket is depleted.
                               format: int32
+                              maximum: 2147483647
                               minimum: 1
                               type: integer
                             refillPeriod:
@@ -557,7 +569,11 @@ spec:
                                 RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                 The effective refill rate is maxTokens / refillPeriod tokens per second.
                                 Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: refillPeriod must be a positive duration
+                                rule: duration(self) > duration('0s')
                           required:
                           - maxTokens
                           - refillPeriod
@@ -571,6 +587,7 @@ spec:
                                 This is also the burst size: the maximum number of requests that can be served
                                 instantaneously before the bucket is depleted.
                               format: int32
+                              maximum: 2147483647
                               minimum: 1
                               type: integer
                             refillPeriod:
@@ -578,7 +595,11 @@ spec:
                                 RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                 The effective refill rate is maxTokens / refillPeriod tokens per second.
                                 Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: refillPeriod must be a positive duration
+                                rule: duration(self) > duration('0s')
                           required:
                           - maxTokens
                           - refillPeriod
@@ -606,6 +627,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               resourceOverrides:
@@ -621,6 +643,7 @@ spec:
                           Affinity sets node/pod affinity and anti-affinity for the proxy pod.
                           On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
                           are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+                          The schema does not enforce int32 on the embedded weights, so these rules do.
                         properties:
                           nodeAffinity:
                             description: Describes node affinity scheduling rules
@@ -1543,6 +1566,22 @@ spec:
                                 x-kubernetes-list-type: atomic
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: nodeAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAntiAffinity preferred term weights must fit
+                            in int32
+                          rule: '!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
                       annotations:
                         additionalProperties:
                           type: string
@@ -1775,6 +1814,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -2064,6 +2104,8 @@ spec:
               readyReplicas:
                 description: ReadyReplicas is the number of ready proxy replicas
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               telemetryConfigHash:
                 description: TelemetryConfigHash is the hash of the referenced MCPTelemetryConfig
@@ -2317,6 +2359,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               endpointPrefix:
@@ -2533,7 +2576,7 @@ spec:
                   ProxyReadTimeout bounds how long the proxy spends reading a full request
                   (headers + body), mitigating slow-upload connection exhaustion. Applies to
                   all transports. Defaults to 30s if not specified. Example: "1m".
-                format: duration
+                pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                 type: string
                 x-kubernetes-validations:
                 - message: proxyReadTimeout must be non-negative
@@ -2556,6 +2599,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -2563,7 +2607,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -2578,6 +2626,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -2585,7 +2634,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -2615,6 +2668,7 @@ spec:
                                 This is also the burst size: the maximum number of requests that can be served
                                 instantaneously before the bucket is depleted.
                               format: int32
+                              maximum: 2147483647
                               minimum: 1
                               type: integer
                             refillPeriod:
@@ -2622,7 +2676,11 @@ spec:
                                 RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                 The effective refill rate is maxTokens / refillPeriod tokens per second.
                                 Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: refillPeriod must be a positive duration
+                                rule: duration(self) > duration('0s')
                           required:
                           - maxTokens
                           - refillPeriod
@@ -2636,6 +2694,7 @@ spec:
                                 This is also the burst size: the maximum number of requests that can be served
                                 instantaneously before the bucket is depleted.
                               format: int32
+                              maximum: 2147483647
                               minimum: 1
                               type: integer
                             refillPeriod:
@@ -2643,7 +2702,11 @@ spec:
                                 RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                 The effective refill rate is maxTokens / refillPeriod tokens per second.
                                 Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: refillPeriod must be a positive duration
+                                rule: duration(self) > duration('0s')
                           required:
                           - maxTokens
                           - refillPeriod
@@ -2671,6 +2734,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               resourceOverrides:
@@ -2686,6 +2750,7 @@ spec:
                           Affinity sets node/pod affinity and anti-affinity for the proxy pod.
                           On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
                           are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+                          The schema does not enforce int32 on the embedded weights, so these rules do.
                         properties:
                           nodeAffinity:
                             description: Describes node affinity scheduling rules
@@ -3608,6 +3673,22 @@ spec:
                                 x-kubernetes-list-type: atomic
                             type: object
                         type: object
+                        x-kubernetes-validations:
+                        - message: nodeAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAffinity preferred term weights must fit in
+                            int32
+                          rule: '!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
+                        - message: podAntiAffinity preferred term weights must fit
+                            in int32
+                          rule: '!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution)
+                            || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t,
+                            t.weight >= -2147483648 && t.weight <= 2147483647)'
                       annotations:
                         additionalProperties:
                           type: string
@@ -3840,6 +3921,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -4129,6 +4211,8 @@ spec:
               readyReplicas:
                 description: ReadyReplicas is the number of ready proxy replicas
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               telemetryConfigHash:
                 description: TelemetryConfigHash is the hash of the referenced MCPTelemetryConfig

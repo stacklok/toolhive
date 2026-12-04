@@ -216,6 +216,7 @@ type MCPRemoteProxySpec struct {
 	// sessionAffinity: "None" so sessions resolve across replicas; otherwise a
 	// SessionStorageWarning condition is surfaced on the resource status.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 

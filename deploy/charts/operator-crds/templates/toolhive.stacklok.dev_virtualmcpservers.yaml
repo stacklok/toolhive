@@ -178,6 +178,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -407,6 +410,7 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
                                 subjectBindings:
                                   description: |-
@@ -832,6 +836,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -839,7 +844,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -1035,6 +1044,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -1100,6 +1110,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -1107,6 +1120,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -1116,6 +1132,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -1145,6 +1163,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -1221,6 +1241,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -1296,6 +1319,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -1303,6 +1329,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -1310,6 +1339,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -1531,6 +1563,7 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
                             subjectBindings:
                               description: |-
@@ -3180,6 +3213,9 @@ spec:
                           Defaults to 30s if unset.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   compositeToolRefs:
                     description: |-
@@ -3377,6 +3413,7 @@ spec:
                                   (due to condition evaluating to false) or fails (when onError.action is "continue").
                                   Each key corresponds to an output field name referenced by downstream steps.
                                   Required if the step may be skipped AND downstream steps reference this step's output.
+                                type: object
                                 x-kubernetes-preserve-unknown-fields: true
                               dependsOn:
                                 description: DependsOn lists step IDs that must complete
@@ -3470,6 +3507,9 @@ spec:
                                       Only used when Action is "retry"
                                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                     type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
                                 type: object
                               schema:
                                 description: Schema defines the expected response
@@ -3478,15 +3518,149 @@ spec:
                                 x-kubernetes-preserve-unknown-fields: true
                               step:
                                 description: |-
-                                  InnerStep defines the step to execute for each item in the collection.
-                                  Only used when Type is "forEach". Only tool-type inner steps are supported.
+                                  InnerStep defines the tool step to execute for each item in the collection.
+                                  Only used when Type is "forEach".
+                                properties:
+                                  arguments:
+                                    description: |-
+                                      Arguments is a map of argument values with template expansion support.
+                                      String values may also use .forEach.<itemVar> and .forEach.index.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  collection:
+                                    description: Collection is ignored for an inner
+                                      step.
+                                    type: string
+                                  condition:
+                                    description: Condition is ignored for an inner
+                                      step.
+                                    type: string
+                                  defaultResults:
+                                    description: DefaultResults is ignored for an
+                                      inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  dependsOn:
+                                    description: DependsOn is ignored for an inner
+                                      step.
+                                    items:
+                                      type: string
+                                    type: array
+                                  id:
+                                    description: ID identifies the inner step in logs
+                                      and errors.
+                                    type: string
+                                  itemVar:
+                                    description: ItemVar is ignored for an inner step.
+                                    type: string
+                                  maxIterations:
+                                    description: MaxIterations is ignored for an inner
+                                      step.
+                                    type: integer
+                                  maxParallel:
+                                    description: MaxParallel is ignored for an inner
+                                      step.
+                                    type: integer
+                                  message:
+                                    description: Message is ignored for an inner step.
+                                    type: string
+                                  onCancel:
+                                    description: OnCancel is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onDecline:
+                                    description: OnDecline is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onError:
+                                    description: OnError defines retry behavior for
+                                      each item's tool call
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: Action defines the action to
+                                          take on error
+                                        enum:
+                                        - abort
+                                        - continue
+                                        - retry
+                                        type: string
+                                      retryCount:
+                                        description: |-
+                                          RetryCount is the maximum number of retries
+                                          Only used when Action is "retry"
+                                        type: integer
+                                      retryDelay:
+                                        description: |-
+                                          RetryDelay is the delay between retry attempts
+                                          Only used when Action is "retry"
+                                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                        type: string
+                                        x-kubernetes-validations:
+                                        - message: must be a valid duration
+                                          rule: duration(self) >= duration('0s')
+                                    type: object
+                                  schema:
+                                    description: Schema is ignored for an inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  timeout:
+                                    description: |-
+                                      Timeout is ignored for an inner step; the forEach step's own timeout
+                                      bounds all iterations.
+                                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
+                                  tool:
+                                    description: 'Tool is the tool to call (format:
+                                      "workload.tool_name")'
+                                    type: string
+                                  type:
+                                    default: tool
+                                    description: Type is the step type. Only "tool"
+                                      is supported.
+                                    enum:
+                                    - tool
+                                    - elicitation
+                                    - forEach
+                                    type: string
                                 type: object
-                                x-kubernetes-preserve-unknown-fields: true
                               timeout:
                                 description: Timeout is the maximum execution time
                                   for this step
                                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                 type: string
+                                x-kubernetes-validations:
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                               tool:
                                 description: |-
                                   Tool is the tool to call (format: "workload.tool_name")
@@ -3509,6 +3683,9 @@ spec:
                           description: Timeout is the maximum workflow execution time.
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       required:
                       - name
                       - steps
@@ -3771,6 +3948,8 @@ spec:
                                 x-kubernetes-validations:
                                 - message: timeout must be >= 1s
                                   rule: self == '' || duration(self) >= duration('1s')
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                             type: object
                           healthCheckInterval:
                             default: 30s
@@ -3778,6 +3957,9 @@ spec:
                               health checks.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           healthCheckTimeout:
                             default: 10s
                             description: |-
@@ -3785,6 +3967,9 @@ spec:
                               Should be less than HealthCheckInterval to prevent checks from queuing up.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           partialFailureMode:
                             default: fail
                             description: |-
@@ -3803,6 +3988,9 @@ spec:
                               Lower values provide faster status updates but increase API server load.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           unhealthyThreshold:
                             default: 3
                             description: UnhealthyThreshold is the number of consecutive
@@ -3855,16 +4043,25 @@ spec:
                               fast, which partialFailureMode: best_effort turns into a usable session.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           default:
                             default: 30s
                             description: Default is the default timeout for backend
                               requests.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           perWorkload:
                             additionalProperties:
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
@@ -3887,6 +4084,9 @@ spec:
                               than BackendInit.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         type: object
                         x-kubernetes-validations:
                         - message: sessionInit must not be shorter than backendInit
@@ -3972,6 +4172,9 @@ spec:
                           Defaults to 30s if not specified.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       hybridSearchSemanticRatio:
                         description: |-
                           HybridSearchSemanticRatio controls the balance between semantic (meaning-based)
@@ -4079,6 +4282,8 @@ spec:
                                   description: SessionDuration is the duration in
                                     seconds for the STS session.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 sessionNameClaim:
                                   description: SessionNameClaim is the JWT claim to
@@ -4138,6 +4343,8 @@ spec:
                                     The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                     to an integer-seconds value for the vMCP runtime contract.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 clientId:
                                   description: ClientID is the OAuth client ID for
@@ -4389,6 +4596,8 @@ spec:
                                 description: SessionDuration is the duration in seconds
                                   for the STS session.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               sessionNameClaim:
                                 description: SessionNameClaim is the JWT claim to
@@ -4448,6 +4657,8 @@ spec:
                                   The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                   to an integer-seconds value for the vMCP runtime contract.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               clientId:
                                 description: ClientID is the OAuth client ID for the
@@ -4680,6 +4891,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -4687,7 +4899,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -4702,6 +4918,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -4709,7 +4926,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -4739,6 +4960,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -4746,7 +4968,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -4760,6 +4986,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -4767,7 +4994,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -4802,6 +5033,7 @@ spec:
                         default: 0
                         description: DB is the Redis database number.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       keyPrefix:
@@ -5395,6 +5627,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               serviceAccount:
@@ -5435,6 +5668,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -5578,6 +5812,8 @@ spec:
                   BackendCount is the number of routable backends (ready + unauthenticated).
                   Excludes unavailable, degraded, and unknown backends.
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               conditions:
                 description: Conditions represent the latest available observations
@@ -5739,6 +5975,8 @@ spec:
                     description: BackendCount is the number of routable backends observed
                       by the runtime.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   conditions:
                     description: Conditions contains runtime health observations.
@@ -6048,6 +6286,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -6277,6 +6518,7 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
                                 subjectBindings:
                                   description: |-
@@ -6702,6 +6944,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -6709,7 +6952,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -6905,6 +7152,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -6970,6 +7218,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -6977,6 +7228,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -6986,6 +7240,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -7015,6 +7271,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -7091,6 +7349,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -7166,6 +7427,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -7173,6 +7437,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -7180,6 +7447,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -7401,6 +7671,7 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
                             subjectBindings:
                               description: |-
@@ -9050,6 +9321,9 @@ spec:
                           Defaults to 30s if unset.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   compositeToolRefs:
                     description: |-
@@ -9247,6 +9521,7 @@ spec:
                                   (due to condition evaluating to false) or fails (when onError.action is "continue").
                                   Each key corresponds to an output field name referenced by downstream steps.
                                   Required if the step may be skipped AND downstream steps reference this step's output.
+                                type: object
                                 x-kubernetes-preserve-unknown-fields: true
                               dependsOn:
                                 description: DependsOn lists step IDs that must complete
@@ -9340,6 +9615,9 @@ spec:
                                       Only used when Action is "retry"
                                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                     type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
                                 type: object
                               schema:
                                 description: Schema defines the expected response
@@ -9348,15 +9626,149 @@ spec:
                                 x-kubernetes-preserve-unknown-fields: true
                               step:
                                 description: |-
-                                  InnerStep defines the step to execute for each item in the collection.
-                                  Only used when Type is "forEach". Only tool-type inner steps are supported.
+                                  InnerStep defines the tool step to execute for each item in the collection.
+                                  Only used when Type is "forEach".
+                                properties:
+                                  arguments:
+                                    description: |-
+                                      Arguments is a map of argument values with template expansion support.
+                                      String values may also use .forEach.<itemVar> and .forEach.index.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  collection:
+                                    description: Collection is ignored for an inner
+                                      step.
+                                    type: string
+                                  condition:
+                                    description: Condition is ignored for an inner
+                                      step.
+                                    type: string
+                                  defaultResults:
+                                    description: DefaultResults is ignored for an
+                                      inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  dependsOn:
+                                    description: DependsOn is ignored for an inner
+                                      step.
+                                    items:
+                                      type: string
+                                    type: array
+                                  id:
+                                    description: ID identifies the inner step in logs
+                                      and errors.
+                                    type: string
+                                  itemVar:
+                                    description: ItemVar is ignored for an inner step.
+                                    type: string
+                                  maxIterations:
+                                    description: MaxIterations is ignored for an inner
+                                      step.
+                                    type: integer
+                                  maxParallel:
+                                    description: MaxParallel is ignored for an inner
+                                      step.
+                                    type: integer
+                                  message:
+                                    description: Message is ignored for an inner step.
+                                    type: string
+                                  onCancel:
+                                    description: OnCancel is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onDecline:
+                                    description: OnDecline is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onError:
+                                    description: OnError defines retry behavior for
+                                      each item's tool call
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: Action defines the action to
+                                          take on error
+                                        enum:
+                                        - abort
+                                        - continue
+                                        - retry
+                                        type: string
+                                      retryCount:
+                                        description: |-
+                                          RetryCount is the maximum number of retries
+                                          Only used when Action is "retry"
+                                        type: integer
+                                      retryDelay:
+                                        description: |-
+                                          RetryDelay is the delay between retry attempts
+                                          Only used when Action is "retry"
+                                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                        type: string
+                                        x-kubernetes-validations:
+                                        - message: must be a valid duration
+                                          rule: duration(self) >= duration('0s')
+                                    type: object
+                                  schema:
+                                    description: Schema is ignored for an inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  timeout:
+                                    description: |-
+                                      Timeout is ignored for an inner step; the forEach step's own timeout
+                                      bounds all iterations.
+                                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
+                                  tool:
+                                    description: 'Tool is the tool to call (format:
+                                      "workload.tool_name")'
+                                    type: string
+                                  type:
+                                    default: tool
+                                    description: Type is the step type. Only "tool"
+                                      is supported.
+                                    enum:
+                                    - tool
+                                    - elicitation
+                                    - forEach
+                                    type: string
                                 type: object
-                                x-kubernetes-preserve-unknown-fields: true
                               timeout:
                                 description: Timeout is the maximum execution time
                                   for this step
                                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                 type: string
+                                x-kubernetes-validations:
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                               tool:
                                 description: |-
                                   Tool is the tool to call (format: "workload.tool_name")
@@ -9379,6 +9791,9 @@ spec:
                           description: Timeout is the maximum workflow execution time.
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       required:
                       - name
                       - steps
@@ -9641,6 +10056,8 @@ spec:
                                 x-kubernetes-validations:
                                 - message: timeout must be >= 1s
                                   rule: self == '' || duration(self) >= duration('1s')
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                             type: object
                           healthCheckInterval:
                             default: 30s
@@ -9648,6 +10065,9 @@ spec:
                               health checks.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           healthCheckTimeout:
                             default: 10s
                             description: |-
@@ -9655,6 +10075,9 @@ spec:
                               Should be less than HealthCheckInterval to prevent checks from queuing up.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           partialFailureMode:
                             default: fail
                             description: |-
@@ -9673,6 +10096,9 @@ spec:
                               Lower values provide faster status updates but increase API server load.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           unhealthyThreshold:
                             default: 3
                             description: UnhealthyThreshold is the number of consecutive
@@ -9725,16 +10151,25 @@ spec:
                               fast, which partialFailureMode: best_effort turns into a usable session.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           default:
                             default: 30s
                             description: Default is the default timeout for backend
                               requests.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           perWorkload:
                             additionalProperties:
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
@@ -9757,6 +10192,9 @@ spec:
                               than BackendInit.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         type: object
                         x-kubernetes-validations:
                         - message: sessionInit must not be shorter than backendInit
@@ -9842,6 +10280,9 @@ spec:
                           Defaults to 30s if not specified.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       hybridSearchSemanticRatio:
                         description: |-
                           HybridSearchSemanticRatio controls the balance between semantic (meaning-based)
@@ -9949,6 +10390,8 @@ spec:
                                   description: SessionDuration is the duration in
                                     seconds for the STS session.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 sessionNameClaim:
                                   description: SessionNameClaim is the JWT claim to
@@ -10008,6 +10451,8 @@ spec:
                                     The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                     to an integer-seconds value for the vMCP runtime contract.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 clientId:
                                   description: ClientID is the OAuth client ID for
@@ -10259,6 +10704,8 @@ spec:
                                 description: SessionDuration is the duration in seconds
                                   for the STS session.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               sessionNameClaim:
                                 description: SessionNameClaim is the JWT claim to
@@ -10318,6 +10765,8 @@ spec:
                                   The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                   to an integer-seconds value for the vMCP runtime contract.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               clientId:
                                 description: ClientID is the OAuth client ID for the
@@ -10550,6 +10999,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -10557,7 +11007,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -10572,6 +11026,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -10579,7 +11034,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -10609,6 +11068,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -10616,7 +11076,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -10630,6 +11094,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -10637,7 +11102,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -10672,6 +11141,7 @@ spec:
                         default: 0
                         description: DB is the Redis database number.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       keyPrefix:
@@ -11265,6 +11735,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               serviceAccount:
@@ -11305,6 +11776,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -11448,6 +11920,8 @@ spec:
                   BackendCount is the number of routable backends (ready + unauthenticated).
                   Excludes unavailable, degraded, and unknown backends.
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               conditions:
                 description: Conditions represent the latest available observations
@@ -11609,6 +12083,8 @@ spec:
                     description: BackendCount is the number of routable backends observed
                       by the runtime.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   conditions:
                     description: Conditions contains runtime health observations.

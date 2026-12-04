@@ -977,7 +977,7 @@
                 "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it falls back to the top-level access_token.",
                         "type": "string"
                     },
                     "expires_in_path": {

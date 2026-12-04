@@ -2251,6 +2251,8 @@ type IdentityFromTokenConfig struct {
 type TokenResponseMapping struct {
 	// AccessTokenPath is the dot-notation path to the access token in the response.
 	// Example: "authed_user.access_token"
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it falls back to the top-level access_token.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	AccessTokenPath string `json:"accessTokenPath"`

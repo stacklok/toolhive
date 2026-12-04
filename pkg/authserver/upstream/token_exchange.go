@@ -6,6 +6,7 @@ package upstream
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,6 +31,11 @@ import (
 // operator-actionable diagnostics (path names, type descriptions) without
 // re-reading the response body.
 //
+// When requireMappedAccessToken is set, a response that has nothing at
+// mapping.AccessTokenPath fails the round trip instead of falling back to
+// whatever access_token the response carries at the top level. The
+// authorization code exchange sets it; refresh leaves it unset.
+//
 // Single-use contract: each instance handles exactly one token exchange and
 // must not be shared across goroutines or reused for multiple exchanges. The
 // caller reads extractedIdentity and extractionErr after Exchange returns —
@@ -42,6 +48,8 @@ type tokenResponseRewriter struct {
 	tokenURL          string
 	extractedIdentity *partialIdentity
 	extractionErr     error
+
+	requireMappedAccessToken bool
 }
 
 // RoundTrip intercepts HTTP responses from the token endpoint and rewrites
@@ -92,11 +100,12 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 
 	// Only run the field-rewrite step when a mapping is configured.
 	// When mapping is nil (e.g. only identityCfg is set), pass the body through unchanged.
-	var rewritten []byte
+	rewritten := body
 	if t.mapping != nil {
-		rewritten = rewriteTokenResponse(body, t.mapping)
-	} else {
-		rewritten = body
+		rewritten, err = rewriteTokenResponse(body, t.mapping, t.requireMappedAccessToken)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
@@ -109,17 +118,24 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 // and produces a new JSON object with standard OAuth 2.0 top-level field names.
 // Fields that already exist at the top level and aren't overridden by the
 // mapping are preserved.
-func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping) []byte {
+//
+// When requireAccessToken is true and nothing exists at
+// mapping.AccessTokenPath, it returns an error rather than keeping a top-level
+// access_token: a provider such as Slack can put a different credential there
+// (the app's bot token) when the mapped one (the user's token) is not issued.
+func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping, requireAccessToken bool) ([]byte, error) {
 	// Start with the original response to preserve any extra fields
 	var original map[string]any
 	if err := json.Unmarshal(body, &original); err != nil {
 		// If we can't parse, return as-is and let oauth2 library handle the error
-		return body
+		return body, nil
 	}
 
 	// Extract and set mapped fields at the top level
 	if v := gjson.GetBytes(body, mapping.AccessTokenPath); v.Exists() {
 		original["access_token"] = v.String()
+	} else if requireAccessToken {
+		return nil, fmt.Errorf("token response has no access token at the configured path %q", mapping.AccessTokenPath)
 	}
 
 	// Always set token_type to "Bearer" for the oauth2 library.
@@ -148,9 +164,9 @@ func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping) []byte {
 
 	rewritten, err := json.Marshal(original)
 	if err != nil {
-		return body
+		return body, nil
 	}
-	return rewritten
+	return rewritten, nil
 }
 
 // wrapHTTPClientForTokenExchange wraps an HTTP client's transport with a

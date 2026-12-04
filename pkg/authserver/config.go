@@ -1758,6 +1758,8 @@ type DCRUpstreamConfig struct {
 // Paths support dot-notation for nested JSON fields (e.g., "authed_user.access_token").
 type TokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it falls back to the top-level access_token.
 	AccessTokenPath string `json:"access_token_path" yaml:"access_token_path"`
 
 	// ScopePath is the dot-notation path to the scope. Defaults to "scope".

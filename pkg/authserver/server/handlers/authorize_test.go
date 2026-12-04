@@ -27,6 +27,7 @@ import (
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -379,7 +380,7 @@ func TestAuthorizeHandler_RedisLoadedDelegateClientMatchesMissingClient(t *testi
 	handler, _, _ := handlerTestSetup(t)
 	mr := miniredis.RunT(t)
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	stor := storage.NewRedisStorageWithClient(redisClient, "test:authorize:")
+	stor := storageredis.NewRedisStorageWithClient(redisClient, "test:authorize:")
 	t.Cleanup(func() { _ = stor.Close() })
 
 	client, err := registration.NewStaticDelegateClient(registration.Config{

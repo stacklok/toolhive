@@ -5,6 +5,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -85,3 +86,8 @@ func NewLocalSessionDataStorage(ttl time.Duration) (*LocalSessionDataStorage, er
 	go s.cleanupRoutine()
 	return s, nil
 }
+
+// ErrUndecodableSessionData reports a value under the session key prefix that
+// is not session metadata. Other features keep keys under the same prefix, so
+// an ID naming one of them reads a value of another kind.
+var ErrUndecodableSessionData = errors.New("failed to deserialize session metadata")

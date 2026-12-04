@@ -20,8 +20,8 @@ type sessionData struct {
 	Metadata  map[string]string `json:"metadata,omitempty"`
 }
 
-// serializeSession converts a Session to its JSON representation.
-func serializeSession(s Session) ([]byte, error) {
+// SerializeSession converts a Session to its JSON representation.
+func SerializeSession(s Session) ([]byte, error) {
 	if s == nil {
 		return nil, fmt.Errorf("cannot serialize nil session")
 	}
@@ -46,9 +46,18 @@ func serializeSession(s Session) ([]byte, error) {
 	return json.Marshal(data)
 }
 
-// deserializeSession reconstructs a Session from its JSON representation.
+// SerializedMetadata returns the metadata of a session serialized by SerializeSession.
+func SerializedMetadata(data []byte) (map[string]string, error) {
+	var sd sessionData
+	if err := json.Unmarshal(data, &sd); err != nil {
+		return nil, err
+	}
+	return sd.Metadata, nil
+}
+
+// DeserializeSession reconstructs a Session from its JSON representation.
 // It creates the appropriate session type based on the Type field.
-func deserializeSession(data []byte) (Session, error) {
+func DeserializeSession(data []byte) (Session, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("cannot deserialize empty data")
 	}

@@ -24,7 +24,6 @@ import (
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 // ServerConfig holds the transport-only runtime configuration for Serve.
@@ -101,7 +100,7 @@ type ServerConfig struct {
 
 	// StatusReporter enables the vMCP runtime to report operational status.
 	// If nil, status reporting is disabled.
-	StatusReporter vmcpstatus.Reporter
+	StatusReporter vmcp.StatusReporter
 
 	// Watcher is the optional Kubernetes backend watcher for dynamic mode, used by
 	// the /readyz endpoint to gate readiness on cache sync.

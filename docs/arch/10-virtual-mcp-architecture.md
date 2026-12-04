@@ -2400,7 +2400,7 @@ Status reporting enables vMCP runtime to report operational status directly inst
 
 ### Key Concepts
 
-- `Reporter` interface (`pkg/vmcp/status/reporter.go`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
+- `vmcp.StatusReporter` interface (`pkg/vmcp/status_reporter.go`, aliased as `status.Reporter`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
 - Status model (`pkg/vmcp/types.go`):
   - Phase: Pending, Ready, Degraded, Failed
   - Conditions: `metav1.Condition` (ready, backends discovered, auth configured) using shared constants

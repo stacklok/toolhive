@@ -24,7 +24,7 @@ func TestSerialization(t *testing.T) {
 		original.SetData(map[string]interface{}{"custom": "data"})
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 		assert.NotEmpty(t, data)
 
@@ -36,7 +36,7 @@ func TestSerialization(t *testing.T) {
 		assert.Equal(t, string(SessionTypeMCP), jsonData["type"])
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 		assert.NotNil(t, restored)
 
@@ -58,12 +58,12 @@ func TestSerialization(t *testing.T) {
 		original.SetMetadata("version", "1.0")
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 		assert.NotEmpty(t, data)
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 		assert.NotNil(t, restored)
 
@@ -89,12 +89,12 @@ func TestSerialization(t *testing.T) {
 		original.SetMetadata("protocol", "http")
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 		assert.NotEmpty(t, data)
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 		assert.NotNil(t, restored)
 
@@ -109,7 +109,7 @@ func TestSerialization(t *testing.T) {
 
 	t.Run("Serialize nil session", func(t *testing.T) {
 		t.Parallel()
-		data, err := serializeSession(nil)
+		data, err := SerializeSession(nil)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "nil session")
 		assert.Nil(t, data)
@@ -117,7 +117,7 @@ func TestSerialization(t *testing.T) {
 
 	t.Run("Deserialize empty data", func(t *testing.T) {
 		t.Parallel()
-		session, err := deserializeSession([]byte{})
+		session, err := DeserializeSession([]byte{})
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "empty data")
 		assert.Nil(t, session)
@@ -125,7 +125,7 @@ func TestSerialization(t *testing.T) {
 
 	t.Run("Deserialize invalid JSON", func(t *testing.T) {
 		t.Parallel()
-		session, err := deserializeSession([]byte("not json"))
+		session, err := DeserializeSession([]byte("not json"))
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "unmarshal")
 		assert.Nil(t, session)
@@ -143,11 +143,11 @@ func TestSerialization(t *testing.T) {
 		updatedAt := original.UpdatedAt()
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 
 		// Timestamps should be preserved
@@ -161,11 +161,11 @@ func TestSerialization(t *testing.T) {
 		original := NewProxySession("test-no-meta")
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 
 		// Metadata should be empty but not nil
@@ -189,11 +189,11 @@ func TestSerialization(t *testing.T) {
 		original.SetData(complexData)
 
 		// Serialize
-		data, err := serializeSession(original)
+		data, err := SerializeSession(original)
 		require.NoError(t, err)
 
 		// Deserialize
-		restored, err := deserializeSession(data)
+		restored, err := DeserializeSession(data)
 		require.NoError(t, err)
 
 		// Data should be preserved as JSON
@@ -222,7 +222,7 @@ func TestSerialization(t *testing.T) {
 		}`
 
 		// Deserialize
-		restored, err := deserializeSession([]byte(jsonData))
+		restored, err := DeserializeSession([]byte(jsonData))
 		require.NoError(t, err)
 		assert.NotNil(t, restored)
 

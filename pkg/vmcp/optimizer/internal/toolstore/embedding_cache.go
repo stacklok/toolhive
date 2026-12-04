@@ -13,21 +13,11 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/stacklok/toolhive-core/redisconn"
+	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/types"
 )
 
-// EmbeddingCache holds encoded tool embeddings outside the process, keyed by
-// embedding cache key (see embeddingCacheKey). A key names the embedded text
-// and the backend identity, so its vector is valid wherever it was computed.
-type EmbeddingCache interface {
-	// GetEmbeddings returns the stored vectors among keys; absent keys are
-	// omitted. A value longer than maxSharedEmbeddingBytes may be returned
-	// truncated, one byte past the cap.
-	GetEmbeddings(ctx context.Context, keys []string) (map[string][]byte, error)
-	// PutEmbeddings stores each vector under its key.
-	PutEmbeddings(ctx context.Context, entries map[string][]byte) error
-	// Close releases the cache's connections. It may be called more than once.
-	Close() error
-}
+// EmbeddingCache is an alias of types.EmbeddingCache.
+type EmbeddingCache = types.EmbeddingCache
 
 // sharedEmbeddingTTL only reclaims space from tools and models no replica
 // serves any more: a vector never goes stale under its key.

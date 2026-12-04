@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/lockfile"
 	"github.com/stacklok/toolhive/pkg/migration"
 	"github.com/stacklok/toolhive/pkg/registry"
+	_ "github.com/stacklok/toolhive/pkg/secrets/clients" // registers 1Password
 	"github.com/stacklok/toolhive/pkg/usagemetrics"
 )
 

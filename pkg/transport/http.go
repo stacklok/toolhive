@@ -32,7 +32,7 @@ const (
 	// LocalhostName is the standard hostname for localhost
 	LocalhostName = "localhost"
 	// LocalhostIPv4 is the standard IPv4 address for localhost
-	LocalhostIPv4 = "127.0.0.1"
+	LocalhostIPv4 = types.LocalhostIPv4
 )
 
 // HTTPTransport implements the Transport interface using Server-Sent/Streamable Events.

@@ -375,7 +375,7 @@ A **session** tracks state for MCP client connections, particularly for transpor
 **Implementation:**
 - Session manager: `pkg/transport/session/manager.go`
 - Session implementations: `pkg/transport/session/sse_session.go`, `streamable_session.go`, `proxy_session.go`
-- Storage abstraction: `pkg/transport/session/storage.go`
+- Storage abstraction: `pkg/transport/session/types/types.go`
 
 **Related concepts:** Transport, Proxy
 

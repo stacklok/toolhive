@@ -14,6 +14,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/logging"
 	"github.com/stacklok/toolhive/cmd/vmcp/app"
+	_ "github.com/stacklok/toolhive/pkg/secrets/clients" // registers 1Password
 )
 
 func main() {

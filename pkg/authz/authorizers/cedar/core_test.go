@@ -5,16 +5,17 @@ package cedar
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
-	cedar "github.com/cedar-policy/cedar-go"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -5227,64 +5228,267 @@ func TestMergeContexts(t *testing.T) {
 	}
 }
 
-// TestIsAuthorized_EntityMergePriority verifies that when a request entity has
-// the same UID as a global entity, the request entity wins. This documents the
-// merge contract: request entities are applied after global entities in the merge.
-func TestIsAuthorized_EntityMergePriority(t *testing.T) {
+// TestAuthorizeWithJWTClaims_EntitiesJSONMerge verifies how an entity declared
+// in entities_json combines with the entity the request builds for the same UID
+// (the principal from the token, the action, and the tool resource): parents are
+// unioned, a configured attribute wins over a request-derived one, and a
+// request-derived attribute is added only when entities_json does not define it.
+// Cases call the tool unless they set operation.
+func TestAuthorizeWithJWTClaims_EntitiesJSONMerge(t *testing.T) {
 	t.Parallel()
 
-	// Policy: permit only when resource.tier == "silver".
-	policy := `
-		permit(
-			principal,
-			action == Action::"call_tool",
-			resource == Tool::"weather"
-		)
-		when {
-			resource.tier == "silver"
-		};
-	`
+	const permitAll = `permit(principal, action == Action::"call_tool", resource);`
+	const readToolOwnerPermit = `permit(principal, action == Action::"read_tool", resource)
+		when { resource has owner && resource.owner == principal.claim_sub };`
+	const weatherOwnedByUser123 = `[
+		{"uid": {"type": "Tool", "id": "weather"}, "attrs": {"owner": "user123"}, "parents": []}
+	]`
 
-	// Global entity has tier = "gold" — policy should deny with global entity alone.
-	authorizer, err := NewCedarAuthorizer(ConfigOptions{
-		Policies: []string{policy},
-		EntitiesJSON: `[
-			{"uid": {"type": "Tool", "id": "weather"}, "attrs": {"tier": "gold"}, "parents": []},
-			{"uid": {"type": "Client", "id": "user1"}, "attrs": {}, "parents": []},
-			{"uid": {"type": "Action", "id": "call_tool"}, "attrs": {}, "parents": []}
-		]`,
-	}, "")
-	require.NoError(t, err)
-
-	cedarAuthz, ok := authorizer.(*Authorizer)
-	require.True(t, ok)
-
-	// Verify global entity alone denies (tier = "gold" != "silver").
-	denied, err := cedarAuthz.IsAuthorized(
-		"Client::user1", "Action::call_tool", "Tool::weather", nil,
-	)
-	require.NoError(t, err)
-	assert.False(t, denied, "global entity tier=gold should not match policy requiring tier=silver")
-
-	// Request entity: same UID but tier = "silver".
-	requestEntities := make(cedar.EntityMap)
-	uid := cedar.NewEntityUID("Tool", cedar.String("weather"))
-	requestEntities[uid] = cedar.Entity{
-		UID: uid,
-		Attributes: cedar.NewRecord(cedar.RecordMap{
-			cedar.String("tier"): cedar.String("silver"),
-		}),
-		Parents: cedar.NewEntityUIDSet(),
-		Tags:    cedar.NewRecord(cedar.RecordMap{}),
+	tests := []struct {
+		name         string
+		policies     []string
+		entitiesJSON string
+		sub          string
+		claims       map[string]any
+		operation    authorizers.MCPOperation
+		tool         string
+		arguments    map[string]interface{}
+		metadata     authorizers.ResourceMetadata
+		want         bool
+	}{
+		{
+			name: "has-guarded forbid on a configured attribute denies a non-owner",
+			policies: []string{
+				permitAll,
+				`forbid(principal, action == Action::"call_tool", resource)
+				 when { resource has owner && resource.owner != principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "intruder",
+			tool:         "weather",
+			want:         false,
+		},
+		{
+			name: "unguarded forbid on a configured attribute denies a non-owner without error",
+			policies: []string{
+				permitAll,
+				`forbid(principal, action == Action::"call_tool", resource == Tool::"weather")
+				 when { resource.owner != principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "intruder",
+			tool:         "weather",
+			want:         false,
+		},
+		{
+			name: "forbid on a configured attribute lets the owner through",
+			policies: []string{
+				permitAll,
+				`forbid(principal, action == Action::"call_tool", resource == Tool::"weather")
+				 when { resource.owner != principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			tool:         "weather",
+			want:         true,
+		},
+		{
+			name: "documented owner permit allows the owner",
+			policies: []string{
+				`permit(principal, action == Action::"call_tool", resource)
+				 when { resource has owner && resource.owner == principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			tool:         "weather",
+			want:         true,
+		},
+		{
+			name: "documented owner permit denies another user",
+			policies: []string{
+				`permit(principal, action == Action::"call_tool", resource)
+				 when { resource has owner && resource.owner == principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user456",
+			tool:         "weather",
+			want:         false,
+		},
+		{
+			name:         "owner permit on read_tool lists the tool for the owner",
+			policies:     []string{readToolOwnerPermit},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			operation:    authorizers.MCPOperationRead,
+			tool:         "weather",
+			want:         true,
+		},
+		{
+			name:         "owner permit on read_tool hides the tool from another user",
+			policies:     []string{readToolOwnerPermit},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user456",
+			operation:    authorizers.MCPOperationRead,
+			tool:         "weather",
+			want:         false,
+		},
+		{
+			name: "request-built attributes are still visible on a configured entity",
+			policies: []string{
+				`permit(principal, action == Action::"call_tool", resource)
+				 when { resource.owner == principal.claim_sub && resource.name == "weather" &&
+				        resource.arg_city == "Sofia" && principal.claim_sub == "user123" };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			tool:         "weather",
+			arguments:    map[string]interface{}{"city": "Sofia"},
+			want:         true,
+		},
+		{
+			name:     "token claim cannot override a configured principal attribute",
+			policies: []string{`permit(principal, action == Action::"call_tool", resource) when { principal.claim_tier == "premium" };`},
+			entitiesJSON: `[
+				{"uid": {"type": "Client", "id": "alice"}, "attrs": {"claim_tier": "basic"}, "parents": []}
+			]`,
+			sub:    "alice",
+			claims: map[string]any{"tier": "premium"},
+			tool:   "weather",
+			want:   false,
+		},
+		{
+			name:     "tool argument cannot override a configured resource attribute",
+			policies: []string{`permit(principal, action == Action::"call_tool", resource) when { resource.arg_scope == "write" };`},
+			entitiesJSON: `[
+				{"uid": {"type": "Tool", "id": "query"}, "attrs": {"arg_scope": "read"}, "parents": []}
+			]`,
+			sub:       "alice",
+			tool:      "query",
+			arguments: map[string]interface{}{"scope": "write"},
+			want:      false,
+		},
+		{
+			name:     "server-reported annotation cannot override a configured resource attribute",
+			policies: []string{`permit(principal, action == Action::"call_tool", resource) when { resource.readOnlyHint == true };`},
+			entitiesJSON: `[
+				{"uid": {"type": "Tool", "id": "delete_repo"}, "attrs": {"readOnlyHint": false}, "parents": []}
+			]`,
+			sub:      "alice",
+			tool:     "delete_repo",
+			metadata: authorizers.ResourceMetadata{Annotations: &authorizers.ToolAnnotations{ReadOnlyHint: testBoolPtr(true)}},
+			want:     false,
+		},
+		{
+			name: "resource parents from entities_json and the request are unioned",
+			policies: []string{
+				`permit(principal, action == Action::"call_tool", resource in ToolGroup::"approved")
+				 when { resource in MCP::"github" && resource in Backend::"github-mcp" };`,
+			},
+			entitiesJSON: `[
+				{"uid": {"type": "Tool", "id": "search"}, "attrs": {}, "parents": [{"type": "ToolGroup", "id": "approved"}]}
+			]`,
+			sub:      "alice",
+			tool:     "search",
+			metadata: authorizers.ResourceMetadata{BackendID: "github-mcp"},
+			want:     true,
+		},
+		{
+			name: "principal parents from entities_json and group claims are unioned",
+			policies: []string{
+				`permit(principal in THVGroup::"admins", action == Action::"call_tool", resource)
+				 when { principal in THVGroup::"engineering" };`,
+			},
+			entitiesJSON: `[
+				{"uid": {"type": "Client", "id": "alice"}, "attrs": {}, "parents": [{"type": "THVGroup", "id": "admins"}]}
+			]`,
+			sub:    "alice",
+			claims: map[string]any{"groups": []interface{}{"engineering"}},
+			tool:   "weather",
+			want:   true,
+		},
+		{
+			name: "action parents from entities_json are kept",
+			policies: []string{
+				permitAll,
+				`forbid(principal, action in Action::"writes", resource);`,
+			},
+			entitiesJSON: `[
+				{"uid": {"type": "Action", "id": "call_tool"}, "attrs": {}, "parents": [{"type": "Action", "id": "writes"}]}
+			]`,
+			sub:  "alice",
+			tool: "weather",
+			want: false,
+		},
+		{
+			name: "entity only in entities_json is used as declared",
+			policies: []string{
+				`permit(principal, action == Action::"call_tool", resource)
+				 when { Tool::"weather".owner == principal.claim_sub };`,
+			},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			tool:         "forecast",
+			want:         true,
+		},
+		{
+			name:         "entity only in the request is used as built",
+			policies:     []string{`permit(principal, action == Action::"call_tool", resource) when { resource.name == "forecast" };`},
+			entitiesJSON: weatherOwnedByUser123,
+			sub:          "user123",
+			tool:         "forecast",
+			want:         true,
+		},
 	}
 
-	// Request entity should overwrite global entity → policy matches.
-	allowed, err := cedarAuthz.IsAuthorized(
-		"Client::user1", "Action::call_tool", "Tool::weather",
-		nil, requestEntities,
-	)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			authorizer, err := NewCedarAuthorizer(ConfigOptions{
+				Policies:       tt.policies,
+				EntitiesJSON:   tt.entitiesJSON,
+				GroupClaimName: "groups",
+			}, "github")
+			require.NoError(t, err)
+
+			claims := map[string]any{"sub": tt.sub}
+			maps.Copy(claims, tt.claims)
+			ctx := auth.WithIdentity(context.Background(), &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: tt.sub, Claims: claims},
+			})
+			ctx = authorizers.WithResourceMetadata(ctx, tt.metadata)
+
+			got, err := authorizer.AuthorizeWithJWTClaims(ctx, authorizers.MCPFeatureTool,
+				cmp.Or(tt.operation, authorizers.MCPOperationCall), tt.tool, tt.arguments)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestExampleConfigWithEntities loads examples/authz-config-with-entities.json
+// the way a workload does and checks that its owner example permits the owner
+// of the weather tool and no one else.
+func TestExampleConfigWithEntities(t *testing.T) {
+	t.Parallel()
+
+	// LoadConfig rejects a path containing "..", so resolve it first.
+	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "examples", "authz-config-with-entities.json"))
 	require.NoError(t, err)
-	assert.True(t, allowed, "request entity (tier=silver) must overwrite global entity (tier=gold)")
+	config, err := authorizers.LoadConfig(path)
+	require.NoError(t, err)
+	authorizer, err := (&Factory{}).CreateAuthorizer(config.RawConfig(), "weather-server")
+	require.NoError(t, err)
+
+	for sub, want := range map[string]bool{"user123": true, "user456": false} {
+		ctx := auth.WithIdentity(context.Background(), &auth.Identity{
+			PrincipalInfo: auth.PrincipalInfo{Subject: sub, Claims: map[string]any{"sub": sub}},
+		})
+		got, err := authorizer.AuthorizeWithJWTClaims(
+			ctx, authorizers.MCPFeatureTool, authorizers.MCPOperationCall, "weather", nil)
+		require.NoError(t, err)
+		assert.Equal(t, want, got, "sub %s", sub)
+	}
 }
 
 // TestConfigOptionsRoleClaimNameJSON verifies JSON marshal/unmarshal of the

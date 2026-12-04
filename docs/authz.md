@@ -1098,7 +1098,11 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
 
 The attribute is written after claim prefixing and its name does not start with
 `claim_`, so a token carrying a claim named `thv_claim_source` becomes
-`claim_thv_claim_source` and cannot spoof its own provenance.
+`claim_thv_claim_source` and cannot spoof its own provenance. Only an
+administrator can set it otherwise: a `Client` entity in `entities_json` that
+declares `thv_claim_source` pins `principal.thv_claim_source` for that client
+(see [Entity attributes](#entity-attributes)). `context.thv_claim_source` always
+reflects the request.
 
 ##### The calling client and its scopes
 
@@ -1130,7 +1134,9 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
 
 Like `thv_claim_source`, they are written after claim prefixing, so a claim
 named `thv_client_id` in either the presented or an upstream token becomes
-`claim_thv_client_id` and cannot set them.
+`claim_thv_client_id` and cannot set them. As with `thv_claim_source`, a
+`Client` entity in `entities_json` that declares either attribute pins the
+principal's value, while the `context` values always reflect the request.
 
 The values are whatever the validated presented token asserts. With the
 embedded authorization server that is ToolHive's own token, and `client_id` is
@@ -1662,36 +1668,78 @@ apply to it.
 
 #### Entity attributes
 
-Cedar entities can have attributes that can be used in policy conditions. The
-authorization middleware automatically adds JWT claims and tool arguments as
-attributes to the principal entity.
+Cedar entities can have attributes that can be used in policy conditions. For
+each request, the authorization middleware builds the principal, action and
+resource entities itself. JWT claims become `claim_*` attributes of the
+principal. Tool arguments become `arg_*` attributes of the resource, and tool
+annotations become attributes of the resource too. The middleware also adds
+parents: group claims on the principal, and the MCP server and vMCP backend on
+the resource.
 
-You can also define custom entities with attributes in the `entities_json` field
-of the configuration file:
+You can also define entities with attributes and parents in the `entities_json`
+field of the configuration file. Each entity needs `uid`, `attrs` and `parents`:
 
-```json
-{
-  "version": "1.0",
-  "type": "cedarv1",
-  "cedar": {
-    "policies": [
-      "permit(principal, action == Action::\"call_tool\", resource) when { resource.owner == principal.claim_sub };"
-    ],
-    "entities_json": "[
+```yaml
+version: "1.0"
+type: cedarv1
+cedar:
+  policies:
+    - 'permit(principal, action == Action::"call_tool", resource) when { resource has owner && resource.owner == principal.claim_sub };'
+  entities_json: |
+    [
       {
-        \"uid\": \"Tool::weather\",
-        \"attrs\": {
-          \"owner\": \"user123\"
-        }
+        "uid": {"type": "Tool", "id": "weather"},
+        "attrs": {"owner": "user123"},
+        "parents": []
       }
-    ]"
-  }
-}
+    ]
 ```
 
-This configuration defines a custom entity for the weather tool with an `owner`
-attribute set to `user123`. The policy allows clients to call tools only if they
-own them.
+This configuration defines an entity for the weather tool with an `owner`
+attribute set to `user123`. The policy allows a client to call a tool only if
+the tool has an owner and the client's `sub` claim matches it, so `user123` can
+call `weather`, and no one can call a tool without an `owner`.
+
+An entity in `entities_json` can have the same UID as an entity the middleware
+builds for the request, as `Tool::"weather"` does above. The two are then
+merged:
+
+- Parents are combined. The parents from `entities_json` and the parents the
+  middleware adds both apply, so `resource in ToolGroup::"approved"` (from
+  `entities_json`) and `resource in MCP::"github"` (from the request) can both
+  hold for one tool.
+- Attributes from `entities_json` win. The middleware's attributes are added
+  only for names that `entities_json` does not define for that entity. A token
+  claim, a tool argument or an annotation reported by the MCP server can
+  therefore never change an attribute you declared. For example, declaring
+  `"readOnlyHint": false` on a tool pins that value whatever the server
+  reports. The rule applies to top-level attribute names, so a record-valued
+  attribute is taken whole from `entities_json`. Tags follow the same rule.
+
+Because your values win, an attribute you declare replaces the one the
+middleware would set on that entity for every request. Do not declare any of
+these unless you mean to pin them:
+
+- On the principal (`Client::"<sub>"`): the token claims `claim_*` and
+  `claimset_*`, and `thv_claim_source`, `thv_client_id` and `thv_scopes`.
+- On the action: `operation`.
+- On the resource: `name`, `operation` and `feature`; `uri` on resources and
+  skills; `type` on the `FeatureType` resource of list requests; the tool
+  annotation hints `readOnlyHint`, `destructiveHint`, `idempotentHint` and
+  `openWorldHint`; and the request arguments `arg_*` and `arg_*_present`.
+
+A tool entity that declares `operation`, for example, shows the same value to
+`call_tool` and `read_tool` checks, and a client entity that declares
+`thv_claim_source` shows that value whatever token the client presents.
+
+`entities_json` never affects `context`. The context is built from the request
+alone, so `context.claim_*`, `context.arg_*`, `context.thv_claim_source` and
+the other `context` values always describe the current request. A rule that
+must see the request's value even when an entity pins the attribute should read
+it from `context`.
+
+An entity that appears only in `entities_json`, or only in the request, is used
+as it is.
 
 #### Policy evaluation
 

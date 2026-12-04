@@ -27,6 +27,19 @@ func newCallerLogger() (*slog.Logger, *bytes.Buffer) {
 	return slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: LevelAudit})), &buf
 }
 
+// logEveryWorkflowEvent logs one event through each Log* method of auditor,
+// in the order of the workflow event types.
+func logEveryWorkflowEvent(ctx context.Context, auditor *WorkflowAuditor) {
+	auditor.LogWorkflowStarted(ctx, "wf-1", "workflow", nil, time.Minute)
+	auditor.LogStepStarted(ctx, "wf-1", "step-1", "tool", "tool-a")
+	auditor.LogStepCompleted(ctx, "wf-1", "step-1", time.Second, 0)
+	auditor.LogStepFailed(ctx, "wf-1", "step-2", time.Second, 1, errors.New("boom"))
+	auditor.LogStepSkipped(ctx, "wf-1", "step-3", "false")
+	auditor.LogWorkflowCompleted(ctx, "wf-1", "workflow", time.Second, 3, nil)
+	auditor.LogWorkflowFailed(ctx, "wf-1", "workflow", time.Second, 3, errors.New("boom"))
+	auditor.LogWorkflowTimedOut(ctx, "wf-1", "workflow", time.Second, 3)
+}
+
 // eventTypes returns the type of each decoded audit event, in order.
 func eventTypes(events []map[string]any) []any {
 	types := make([]any, 0, len(events))
@@ -48,13 +61,9 @@ func TestAuditor_WithLoggerWritesThroughCallerLogger(t *testing.T) {
 	assert.Same(t, logger, auditor.auditLogger)
 	assert.Nil(t, auditor.logWriter)
 
-	handler := auditor.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	handler := auditor.Middleware(statusHandler(http.StatusOK))
 	handler.ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
-	streamReq := httptest.NewRequest(http.MethodGet, "/mcp", nil)
-	streamReq.Header.Set("Accept", "text/event-stream")
-	handler.ServeHTTP(httptest.NewRecorder(), streamReq)
+	handler.ServeHTTP(httptest.NewRecorder(), newStreamOpenRequest())
 
 	events := decodeAuditEvents(t, buf)
 	assert.Equal(t, []any{EventTypeHTTPRequest, EventTypeSSEConnection}, eventTypes(events))
@@ -73,15 +82,7 @@ func TestWorkflowAuditor_WithLoggerWritesThroughCallerLogger(t *testing.T) {
 	assert.Same(t, logger, auditor.auditLogger)
 	assert.Nil(t, auditor.logWriter)
 
-	ctx := context.Background()
-	auditor.LogWorkflowStarted(ctx, "wf-1", "workflow", nil, time.Minute)
-	auditor.LogStepStarted(ctx, "wf-1", "step-1", "tool", "tool-a")
-	auditor.LogStepCompleted(ctx, "wf-1", "step-1", time.Second, 0)
-	auditor.LogStepFailed(ctx, "wf-1", "step-2", time.Second, 1, errors.New("boom"))
-	auditor.LogStepSkipped(ctx, "wf-1", "step-3", "false")
-	auditor.LogWorkflowCompleted(ctx, "wf-1", "workflow", time.Second, 3, nil)
-	auditor.LogWorkflowFailed(ctx, "wf-1", "workflow", time.Second, 3, errors.New("boom"))
-	auditor.LogWorkflowTimedOut(ctx, "wf-1", "workflow", time.Second, 3)
+	logEveryWorkflowEvent(context.Background(), auditor)
 
 	assert.Equal(t, []any{
 		EventTypeWorkflowStarted,
@@ -115,9 +116,7 @@ func TestAuditor_DefaultLoggerStampsAuditMarker(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = auditor.Close() })
 
-		auditor.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		})).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+		auditor.Middleware(statusHandler(http.StatusOK)).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
 
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -138,7 +137,7 @@ func TestAuditor_DefaultLoggerStampsAuditMarker(t *testing.T) {
 		assertMarked(t, decodeAuditEvents(t, bytes.NewBuffer(data)))
 	})
 
-	t.Run("stdout: both auditors write marked lines to stdout", func(t *testing.T) {
+	t.Run("stdout: both auditors use stdout and the default logger marks lines", func(t *testing.T) {
 		t.Parallel()
 		auditor, err := NewAuditorWithTransport(&Config{Component: "test"}, "streamable-http")
 		require.NoError(t, err)
@@ -191,6 +190,47 @@ func TestAuditor_WithLoggerAndLogFileRejected(t *testing.T) {
 
 			_, statErr := os.Stat(path)
 			assert.ErrorIs(t, statErr, fs.ErrNotExist, "no log file is opened")
+		})
+	}
+}
+
+func TestWithLogger_NilInputs(t *testing.T) {
+	t.Parallel()
+
+	logger, _ := newCallerLogger()
+	tests := []struct {
+		name       string
+		config     *Config
+		logger     *slog.Logger
+		wantLogger *slog.Logger // nil: the default logger on stdout
+	}{
+		{name: "nil logger falls back to the default logger", config: &Config{Component: "test"}, logger: nil},
+		{name: "nil config with a logger uses the logger", config: nil, logger: logger, wantLogger: logger},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			auditor, err := NewAuditorWithTransport(tt.config, "streamable-http", WithLogger(tt.logger))
+			require.NoError(t, err)
+			workflowAuditor, err := NewWorkflowAuditor(tt.config, WithLogger(tt.logger))
+			require.NoError(t, err)
+
+			for _, got := range []struct {
+				logger *slog.Logger
+				writer any
+			}{
+				{auditor.auditLogger, auditor.logWriter},
+				{workflowAuditor.auditLogger, workflowAuditor.logWriter},
+			} {
+				if tt.wantLogger != nil {
+					assert.Same(t, tt.wantLogger, got.logger)
+					assert.Nil(t, got.writer)
+				} else {
+					assert.NotNil(t, got.logger)
+					assert.Same(t, os.Stdout, got.writer)
+				}
+			}
 		})
 	}
 }

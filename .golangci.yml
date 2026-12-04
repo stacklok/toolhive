@@ -123,6 +123,12 @@ linters:
           msg: "[operator] never drop the resourceVersion precondition; return the 409 and let controller-runtime requeue"
         - pattern: ^time\.Sleep$
           msg: "[operator] reconcilers never sleep; return an error (backoff) or ctrl.Result{RequeueAfter: d}"
+        # The authz middleware scopes tool hints by the header and every session
+        # query spelling, so a proxy that reads one carrier serves the others as
+        # sessionless (#7490).
+        - pattern: ^sessionbinding\.RequestID$
+          pkg: ^github\.com/stacklok/toolhive/pkg/auth/sessionbinding$
+          msg: "[proxy-session] resolve the session with sessionbinding.ResolveRequestID, which reads every carrier pkg/authz scopes by (#7490)"
     ginkgolinter:
       # Suppress the wrong length assertion warning
       suppress-len-assertion: false
@@ -230,6 +236,15 @@ linters:
           - forbidigo
         text: reconcilers never sleep
         path-except: ^cmd/thv-operator/controllers/
+      # The legacy SSE proxy reads its own session_id carrier deliberately.
+      - linters:
+          - forbidigo
+        text: \[proxy-session\]
+        path-except: ^pkg/transport/proxy/
+      - linters:
+          - forbidigo
+        text: \[proxy-session\]
+        path: ^pkg/transport/proxy/httpsse/http_proxy\.go$
       # Status-write ratchet: these files predate MutateAndPatchStatus and are
       # being migrated. Remove a file once it is migrated; never add one.
       - linters:

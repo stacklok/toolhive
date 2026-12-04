@@ -693,6 +693,16 @@ func TestValidateEndpointURL(t *testing.T) {
 
 		// Invalid URLs (should error)
 		{
+			name:        "HTTPS without a host",
+			endpoint:    "https:///authorize",
+			expectError: true,
+		},
+		{
+			name:        "HTTPS with a port but no hostname",
+			endpoint:    "https://:443/authorize",
+			expectError: true,
+		},
+		{
 			name:        "invalid URL format",
 			endpoint:    "not-a-url",
 			expectError: true,
@@ -708,8 +718,8 @@ func TestValidateEndpointURL(t *testing.T) {
 			expectError: true,
 		},
 		{
-			name:        "javascript URL",
-			endpoint:    "javascript:alert(1)",
+			name:        "javascript URL on loopback",
+			endpoint:    "javascript://localhost/",
 			expectError: true,
 		},
 		{
@@ -718,8 +728,8 @@ func TestValidateEndpointURL(t *testing.T) {
 			expectError: true,
 		},
 		{
-			name:        "file URL",
-			endpoint:    "file:///etc/passwd",
+			name:        "file URL on loopback",
+			endpoint:    "file://localhost/unused",
 			expectError: true,
 		},
 		{

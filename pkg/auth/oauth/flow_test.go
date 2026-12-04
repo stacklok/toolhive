@@ -9,6 +9,7 @@
 package oauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -1532,6 +1533,39 @@ func TestAuthStyleInParams_StrictPublicClientServer(t *testing.T) {
 			"multiple requests indicate AuthStyleAutoDetect is trying Basic Auth first")
 }
 
+func TestStartRejectsInvalidAuthorizationURL(t *testing.T) {
+	t.Parallel()
+
+	for _, skipBrowser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skipBrowser=%t", skipBrowser), func(t *testing.T) {
+			t.Parallel()
+
+			flow, err := NewFlow(&Config{
+				ClientID: "test-client",
+				AuthURL:  "ftp://localhost/authorize",
+				TokenURL: "https://example.com/token",
+			})
+			require.NoError(t, err)
+
+			var output bytes.Buffer
+			var opened []string
+			flow.output = &output
+			flow.openBrowser = func(rawURL string) error {
+				opened = append(opened, rawURL)
+				return nil
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel() // Return promptly even if a regression lets the flow reach the callback wait.
+			result, err := flow.Start(ctx, skipBrowser)
+			assert.ErrorContains(t, err, "invalid authorization URL")
+			assert.Nil(t, result)
+			assert.Empty(t, opened)
+			assert.Empty(t, output.String())
+		})
+	}
+}
+
 func TestValidateBrowserURL(t *testing.T) {
 	t.Parallel()
 
@@ -1544,20 +1578,23 @@ func TestValidateBrowserURL(t *testing.T) {
 		{name: "http localhost", rawURL: "http://localhost:8080/auth", expectError: false},
 		{name: "http IPv4 loopback", rawURL: "http://127.0.0.1:8080/auth", expectError: false},
 		{name: "http IPv6 loopback", rawURL: "http://[::1]:8080/auth", expectError: false},
-		{name: "http remote host", rawURL: "http://idp.example.com/auth", expectError: true},
-		{name: "javascript URL", rawURL: "javascript:alert(1)", expectError: true},
-		{name: "data URL", rawURL: "data:text/html,<script>alert(1)</script>", expectError: true},
-		{name: "file URL", rawURL: "file:///etc/passwd", expectError: true},
-		{name: "malformed URL", rawURL: "://missing-scheme", expectError: true},
+		{name: "http remote host", rawURL: "http://idp.example.com/auth", expectError: false},
+		{name: "HTTPS without a host", rawURL: "https:///authorize", expectError: true},
+		{name: "HTTPS with a port but no hostname", rawURL: "https://:443/authorize", expectError: true},
+		{name: "unsupported scheme on loopback", rawURL: "ftp://localhost/authorize", expectError: true},
+		{name: "javascript URL on loopback", rawURL: "javascript://localhost/", expectError: true},
+		{name: "file URL", rawURL: "file://localhost/unused", expectError: true},
+		{name: "malformed URL", rawURL: "https://[invalid/authorize", expectError: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := validateBrowserURL(tt.rawURL)
+			err := validateBrowserURL(tt.rawURL + "?state=example-state")
 			if tt.expectError {
-				assert.Error(t, err)
+				require.Error(t, err)
+				assert.NotContains(t, err.Error(), "example-state")
 			} else {
 				assert.NoError(t, err)
 			}

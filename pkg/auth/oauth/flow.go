@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -90,6 +91,8 @@ type Flow struct {
 	oauth2Config *oauth2.Config
 	server       *http.Server
 	port         int
+	openBrowser  func(string) error
+	output       io.Writer
 
 	// PKCE parameters
 	codeVerifier  string
@@ -180,6 +183,8 @@ func NewFlow(config *Config) (*Flow, error) {
 		config:       config,
 		oauth2Config: oauth2Config,
 		port:         port,
+		openBrowser:  browser.OpenURL,
+		output:       os.Stderr,
 		httpClient:   httpClient,
 	}
 
@@ -259,6 +264,11 @@ func (f *Flow) listenAddr() string {
 
 // Start starts the OAuth authentication flow
 func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error) {
+	authURL := f.buildAuthURL()
+	if err := validateBrowserURL(authURL); err != nil {
+		return nil, err
+	}
+
 	// Create channels for communication
 	tokenChan := make(chan *oauth2.Token, 1)
 	errorChan := make(chan error, 1)
@@ -295,24 +305,18 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 		}
 	}()
 
-	// Build authorization URL
-	authURL := f.buildAuthURL()
-	if err := validateBrowserURL(authURL); err != nil {
-		return nil, err
-	}
-
-	// Open browser or display URL
+	// Open browser or display URL. Output is best effort, as with stderr.
 	if !skipBrowser {
-		fmt.Fprintf(os.Stderr, "Opening browser: %s\n", authURL)
-		if err := browser.OpenURL(authURL); err != nil {
+		_, _ = fmt.Fprintf(f.output, "Opening browser: %s\n", authURL)
+		if err := f.openBrowser(authURL); err != nil {
 			slog.Warn("Failed to open browser", "error", err)
-			fmt.Fprintf(os.Stderr, "Please manually open this URL in your browser: %s\n", authURL)
+			_, _ = fmt.Fprintf(f.output, "Please manually open this URL in your browser: %s\n", authURL)
 		}
 	} else {
-		fmt.Fprintf(os.Stderr, "Please open this URL in your browser: %s\n", authURL)
+		_, _ = fmt.Fprintf(f.output, "Please open this URL in your browser: %s\n", authURL)
 	}
 
-	fmt.Fprintln(os.Stderr, "Waiting for OAuth callback")
+	_, _ = fmt.Fprintln(f.output, "Waiting for OAuth callback")
 
 	// Set up signal handling for graceful shutdown
 	sigChan := make(chan os.Signal, 1)
@@ -332,21 +336,13 @@ func (f *Flow) Start(ctx context.Context, skipBrowser bool) (*TokenResult, error
 	}
 }
 
-// validateBrowserURL rejects URLs that the OS browser must not open, even if a
-// caller skipped the earlier endpoint validation.
+// validateBrowserURL checks the authorization link before opening or printing
+// it. The HTTPS policy belongs to endpoint validation, which honors opt-outs.
 func validateBrowserURL(rawURL string) error {
-	u, err := url.Parse(rawURL)
-	if err != nil {
+	if _, err := networking.ParseHTTPURL(rawURL); err != nil {
 		return fmt.Errorf("invalid authorization URL: %w", err)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme == networking.HttpsScheme {
-		return nil
-	}
-	if scheme == networking.HttpScheme && networking.IsLocalhost(u.Host) {
-		return nil
-	}
-	return fmt.Errorf("refusing to open non-HTTP authorization URL: %s", rawURL)
+	return nil
 }
 
 // buildAuthURL builds the authorization URL with appropriate parameters

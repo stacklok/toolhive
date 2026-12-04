@@ -854,7 +854,7 @@ The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and th
 - A result that is not a clean JSON-RPC response, carries more than one list, or is ambiguous fails closed with a JSON-RPC error that carries the request id.
 - Other results pass through unchanged.
 
-On the stream, only a `tools/list` answer updates the tool annotations (such as `readOnlyHint`) that `tools/call` policies read. A `find_tool` answer is filtered there but does not update them, because any tool's output can take its shape. On the POST path, the answer to a call to `find_tool` does update them.
+On the stream, only a `tools/list` answer updates the tool annotations (such as `readOnlyHint`) that `tools/call` policies read, and only for the stream's own session. A `find_tool` answer is filtered there but does not update them, because any tool's output can take its shape. On the POST path, the answer to a call to `find_tool` does update them.
 
 Permissions are taken from the request that opens the stream, and each event is checked against the authorizer as it arrives. A change to the caller's role or token takes effect when the client reconnects, not mid-stream.
 
@@ -1582,15 +1582,49 @@ For `call_tool`, the Cedar resource has the MCP tool hints as attributes:
 authorizer receives the same values as `context.mcp.annotations`, whatever the
 `include_args` and `include_operation` settings are. A `tools/call` request
 does not carry them, so the proxy records them from `tools/list` responses and looks them
-up by tool name when a call arrives. The record is kept per proxy instance and is shared
-by all users of that instance. Each `tools/list` response, including each page, is merged
-into it, and nothing is removed.
+up by tool name when a call arrives.
+
+The proxy keeps a separate record for each MCP session, and a call uses only the hints
+listed in its own session. A backend may annotate tools differently per session or per
+user, for example marking every tool read-only in a session started in read-only mode, so
+a hint listed in one session says nothing about another session. Each `tools/list`
+response in a session, including each page, is merged into that session's record.
+
+- A session is identified by the caller's identity (issuer and subject, plus the client
+  and actor of a delegated identity) together with the `Mcp-Session-Id` header or, on the
+  legacy SSE transport, the session query parameter (`session_id`, `sessionId` or
+  `sessionid`). On the SSE stream, the session is taken from the request, or else from
+  the stream's `endpoint` event. The same session id presented by another caller is a
+  different session.
+- A request that carries no session id, carries conflicting ones, or spells a session
+  query parameter in another letter case (such as `SessionId`) neither records nor uses
+  hints: every call it makes gets the MCP defaults described below. The proxy does
+  not fall back to scoping by user, because nothing ties a sessionless list to the
+  backend state a later sessionless call runs against: the backend may annotate per
+  request, and with authentication off every client is the same user.
+- A request in the stateless MCP 2026-07-28 revision always gets the defaults, whether
+  it signals the revision with the `MCP-Protocol-Version` header or with reserved `_meta`
+  keys. That revision has no sessions, and not every proxy validates an `Mcp-Session-Id`
+  it carries, so such a request is treated as sessionless: its `tools/list` records
+  nothing and its `tools/call` reads nothing.
+- The record is in memory, per proxy instance, and keeps at most 4096 sessions. A session
+  is added only when a `tools/list` answer in it is recorded, so a request the proxy
+  refuses, such as one naming an unknown session, adds nothing. Beyond the limit the least
+  recently used session's hints are dropped, and that session gets the defaults until it
+  lists tools again.
+- Hints belong to the client's session, not the backend's. When the transparent proxy
+  re-initializes a backend session for the same client session (for example after the
+  backend pod restarts), the hints listed before stay in effect until the client lists
+  tools again.
+- Within one session, the last `tools/list` wins. A backend that annotates the same tool
+  differently from one request to the next within one session is not supported: every
+  call is authorized with the hints from the session's most recent list of that tool.
 
 Every `tools/call` is authorized with all four attributes. A hint the tool declared in a
 `tools/list` response keeps its value. Every other hint takes the MCP default:
 `readOnlyHint` false, `destructiveHint` true, `idempotentHint` false and `openWorldHint`
 true. That covers hints a listed tool leaves out, a listed tool that declares no hints,
-and every hint of a tool this proxy instance has not listed yet. The MCP specification
+and every hint of a tool the caller's session has not listed on this proxy instance. The MCP specification
 defines the same defaults in every version that has tool annotations. Tool names are
 matched exactly, so a call that spells the name differently from the list (for example, a
 different letter case) is treated as unlisted.
@@ -1606,9 +1640,9 @@ This applies to `thv run` and to the proxies the operator deploys, through the
 authorization middleware, and to Virtual MCP, whose admission takes the hints from the
 tool it advertises and gives a name it does not advertise all four defaults.
 
-When a tool has not been listed, the proxy writes a debug log line, "tool not seen in a
-tools/list on this proxy; applying MCP default annotations", with the tool name. Look for
-it when a call is denied unexpectedly.
+When a tool has not been listed in the caller's session, the proxy writes a debug log
+line, "tool not seen in a tools/list in this MCP session; applying MCP default
+annotations", with the tool name. Look for it when a call is denied unexpectedly.
 
 Prompts and resources have no annotation attributes. The `tools/list` filter, which
 decides which tools a user sees, evaluates each tool with only the hints it declares and
@@ -1649,9 +1683,9 @@ Guidance:
   untrusted servers as untrusted.
 
 Under a hint-based `forbid`, a tool whose declared hints would let it through is still
-denied for a client until a `tools/list` response reaches that proxy instance, because
-until then it has only the default hints. A tool that declares no hints is denied either
-way. This affects:
+denied for a client until a `tools/list` response in the client's session reaches that
+proxy instance, because until then it has only the default hints. A tool that declares no
+hints is denied either way. This affects:
 
 - clients that call tools within the cache lifetime of a list obtained before a proxy
   restart, rollout or scale-up, and clients that keep tool lists across sessions or
@@ -1659,10 +1693,33 @@ way. This affects:
 - requests spread across replicas with no session affinity, when the list went to a
   different replica. `sessionAffinity: ClientIP` does not help behind an ingress or load
   balancer, because the Service then sees the ingress address, not the client's;
-- scripted or agent clients that call fixed tool names and never list tools.
+- scripted or agent clients that call fixed tool names and never list tools, or that list
+  tools in one session and call them from another;
+- clients that send no session id, and every request in the stateless MCP 2026-07-28
+  revision, whose calls always get the defaults;
+- sessions pushed out by more than 4096 more recently active sessions, until they list
+  tools again.
 
-Virtual MCP takes hints from its own aggregated tool list on every call, so none of these
-apply to it.
+Any client that calls a tool in a session where it never listed tools gets the MCP
+defaults on that call: a hint-based `permit` does not admit it, and a hint-based `forbid`
+treats the tool as destructive and not read-only. Three common cases:
+
+- Virtual MCP in front of an MCPServer. Virtual MCP opens a new backend session for each
+  tool call (initialize, call, close) and lists tools in other sessions, so the MCPServer's
+  own policy sees every call through Virtual MCP with the defaults.
+- `thv mcp call`, which opens a session, calls the tool and closes the session without
+  listing tools.
+- Servers in stateless streamable HTTP mode, such as one run with `thv run --stateless`.
+  Such a server issues no `Mcp-Session-Id`, so its clients send none and no call has a
+  session.
+
+For these clients, do not base the policy on hints. Write the rules by tool name,
+principal or claims instead, or, behind Virtual MCP, apply the hint-based policy in
+[Virtual MCP's own authorization](#virtual-mcp-parity), which has the hints.
+
+Virtual MCP's own admission takes hints from its aggregated tool list on every call, built
+for the caller's identity rather than learned from client lists, so none of these apply to
+it.
 
 ### Advanced Cedar topics
 

@@ -860,16 +860,19 @@ func TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST(t *testing.T) {
 	testCases := []struct {
 		name string
 		// serve runs body through one channel and returns what the client receives.
-		serve func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string
+		// The request carries session testSessionA, whose annotations are in annotations.
+		serve func(t *testing.T, authorizer *mockAuthorizer, annotations *sessionAnnotations) string
 		// expectCacheWritten reports whether the answer replaces the cached annotations.
 		expectCacheWritten bool
 	}{
 		{
 			name: "GET stream",
-			serve: func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string {
+			serve: func(t *testing.T, authorizer *mockAuthorizer, annotations *sessionAnnotations) string {
 				t.Helper()
 				rr := httptest.NewRecorder()
-				w := newSSEStreamFilterWriter(rr, authorizers.WithToolCallImpliesRead(authorizer), sseRequest(), cache, nil)
+				req := sseRequest()
+				req.Header.Set("Mcp-Session-Id", testSessionA)
+				w := newSSEStreamFilterWriter(rr, authorizers.WithToolCallImpliesRead(authorizer), req, annotations, nil)
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
 				_, err := io.WriteString(w, sseStreamEvent(body))
@@ -881,8 +884,9 @@ func TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST(t *testing.T) {
 		},
 		{
 			name: "POST find_tool",
-			serve: func(t *testing.T, authorizer *mockAuthorizer, cache *AnnotationCache) string {
+			serve: func(t *testing.T, authorizer *mockAuthorizer, annotations *sessionAnnotations) string {
 				t.Helper()
+				cache := sessionCache(t, annotations, sessionRequest(t, testSessionA, nil))
 				return runFindToolResponseFilter(t, []byte(body), authorizer, cache).Body.String()
 			},
 			expectCacheWritten: true,
@@ -897,10 +901,11 @@ func TestFindToolAnswerWritesAnnotationCacheOnlyOnPOST(t *testing.T) {
 				"weather":         {authorized: true},
 				"delete_database": {authorized: false},
 			}}
-			cache := NewAnnotationCache()
+			annotations := newTestSessionAnnotations()
+			cache := sessionCache(t, annotations, sessionRequest(t, testSessionA, nil))
 			cache.SetFromToolsList([]mcp.Tool{{Name: "previously-cached-tool"}})
 
-			got := tc.serve(t, authorizer, cache)
+			got := tc.serve(t, authorizer, annotations)
 
 			assert.Contains(t, got, "weather")
 			assert.NotContains(t, got, "delete_database", "an unauthorized find_tool entry must be removed")

@@ -342,7 +342,8 @@ Ownership is checked after authentication, before forwarding, stream replacement
 delete, or backend recovery. SSE-to-stdio uses the `session_id` query parameter;
 direct Streamable HTTP uses `Mcp-Session-Id`; transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
-carriers. Transparent requests that forward a backend SID are checked even for
+carriers, including a query key that differs from a known spelling only in case
+(such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for
 Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
@@ -752,7 +753,10 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
   middleware sees a client's stream and its posts through the same instance:
   the authorization middleware applies tool annotations learned from a
   `tools/list` answer on the stream to `tools/call` requests posted to
-  `/messages`. `/health`, `/metrics` and `/.well-known/` stay outside the chain
+  `/messages` in the same session. It learns the stream's session from the
+  `endpoint` event, so hints never cross sessions (see
+  [Tool annotation attributes](../authz.md#tool-annotation-attributes)).
+  `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)

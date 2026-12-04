@@ -15,47 +15,23 @@ import (
 )
 
 // sessionQueryKeys are the query parameter names an MCP SSE server may use to carry
-// the session id in its endpoint event. The proxy does not get to choose the name,
-// and the spellings in the wild genuinely differ:
-//
-//   - "sessionId"  the TypeScript SDK and mcp-go
-//   - "sessionid"  mark3labs/mcp-go servers such as the yardstick test server,
-//     whose endpoint event reads `data: /sse?sessionid=...`
-//   - "session_id" ToolHive's own SSE proxy (pkg/transport/proxy/httpsse)
+// the session id in its endpoint event. The list is owned by sessionbinding, so this
+// proxy and every other site that reads a session carrier use the same spellings.
 //
 // Recognising only one spelling does not fail safe. extractSessionID treats an
 // unrecognised carrier as an absent one and closes the stream, so the client never
 // receives the endpoint event at all -- a total outage for that backend rather than
 // a tightened check.
-//
-// Every site that reads, enforces or rewrites a session carrier must use this same
-// list. A carrier bound under one spelling and checked under another is how a
-// request gets authorized as one session and executed as another.
-var sessionQueryKeys = []string{"sessionId", "sessionid", "session_id"}
+var sessionQueryKeys = sessionbinding.QueryKeys()
 
 // requestSessionID resolves a request's session id from the Mcp-Session-Id header or
-// any recognised query spelling.
+// any recognised query spelling (see sessionbinding.ResolveRequestID).
 //
-// Two spellings carrying different values are refused rather than resolved to one of
-// them: this proxy and the backend could pick differently, and a disagreement there
-// is a session-confusion bug. Returning an empty id is not an error -- it means the
+// Conflicting carriers, and case variants of a spelling, are refused rather than
+// resolved to one of them. Returning an empty id is not an error -- it means the
 // request names no session, which callers handle separately.
 func requestSessionID(r *http.Request) (string, error) {
-	var found string
-	for _, key := range sessionQueryKeys {
-		id, err := sessionbinding.RequestID(r, key)
-		if err != nil {
-			return "", err
-		}
-		if id == "" {
-			continue
-		}
-		if found != "" && found != id {
-			return "", sessionbinding.ErrNotFound
-		}
-		found = id
-	}
-	return found, nil
+	return sessionbinding.ResolveRequestID(r)
 }
 
 // rewriteSessionQuery modifies only existing session query fields, preserving the

@@ -1854,7 +1854,7 @@ func TestAuthorizeListAndServe_UnregisteredMethodGuard(t *testing.T) {
 				nil,
 				parsedRequest,
 				tc.featureOp,
-				NewAnnotationCache(),
+				newTestSessionAnnotations(),
 				nil,
 				next,
 			)
@@ -1949,19 +1949,25 @@ func TestWithToolCallAnnotations(t *testing.T) {
 
 	tests := []struct {
 		name string
-		// seed records "weather" in the cache before the lookup; nil leaves it unlisted.
-		seed     func(c *AnnotationCache)
-		nilCache bool
-		want     *authorizers.ToolAnnotations
+		// seed records "weather" in the session's cache before the lookup; nil
+		// leaves it unlisted.
+		seed func(c *AnnotationCache)
+		// noSession makes the call without a session id, after the seed was
+		// recorded for the session.
+		noSession bool
+		want      *authorizers.ToolAnnotations
 	}{
 		{
 			name: "never-listed tool gets all four defaults",
 			want: authorizers.WithMCPDefaults(nil),
 		},
 		{
-			name:     "nil cache gets all four defaults",
-			nilCache: true,
-			want:     authorizers.WithMCPDefaults(nil),
+			name: "call without a session gets all four defaults",
+			seed: func(c *AnnotationCache) {
+				seedCache(c, "weather", &authorizers.ToolAnnotations{ReadOnlyHint: boolPtr(true)})
+			},
+			noSession: true,
+			want:      authorizers.WithMCPDefaults(nil),
 		},
 		{
 			name: "listed tool without hints gets all four defaults",
@@ -2022,19 +2028,20 @@ func TestWithToolCallAnnotations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cache := NewAnnotationCache()
+			annotations := newTestSessionAnnotations()
+			listReq := sessionRequest(t, testSessionA, nil)
+			cache := sessionCache(t, annotations, listReq)
 			if tc.seed != nil {
 				tc.seed(cache)
-			}
-			if tc.nilCache {
-				cache = nil
 			}
 			cachedBefore, _ := cache.Lookup("weather")
 			cachedSnapshot := authorizers.AnnotationsToMap(cachedBefore)
 
-			req, err := http.NewRequest(http.MethodPost, "/messages", nil)
-			require.NoError(t, err)
-			got := authorizers.ToolAnnotationsFromContext(withToolCallAnnotations(req, cache, "weather").Context())
+			req := listReq
+			if tc.noSession {
+				req = sessionRequest(t, "", nil)
+			}
+			got := authorizers.ToolAnnotationsFromContext(withToolCallAnnotations(req, annotations, "weather").Context())
 
 			assert.Equal(t, tc.want, got)
 			assert.Nil(t, authorizers.ToolAnnotationsFromContext(req.Context()), "the original request is unchanged")
@@ -2161,12 +2168,7 @@ func TestHandleToolsCall(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			cache := NewAnnotationCache()
-			// For call_tool tests that expect annotations, cache them under the inner tool name.
-			if tc.cacheAnnotation != nil {
-				innerName, _ := tc.arguments["tool_name"].(string)
-				seedCache(cache, innerName, tc.cacheAnnotation)
-			}
+			annotations := newTestSessionAnnotations()
 
 			stub := &stubAuthorizer{allowed: tc.allowed}
 
@@ -2190,9 +2192,14 @@ func TestHandleToolsCall(t *testing.T) {
 			require.NoError(t, err)
 			body, err := jsonrpc2.EncodeMessage(call)
 			require.NoError(t, err)
-			req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBuffer(body))
-			require.NoError(t, err)
+			req := sessionRequest(t, testSessionA, body)
 			req.Header.Set("Content-Type", "application/json")
+			// For call_tool tests that expect annotations, record them for this
+			// session under the inner tool name.
+			if tc.cacheAnnotation != nil {
+				innerName, _ := tc.arguments["tool_name"].(string)
+				seedCache(sessionCache(t, annotations, req), innerName, tc.cacheAnnotation)
+			}
 
 			parsedReq := &mcpparser.ParsedMCPRequest{
 				Method:     "tools/call",
@@ -2202,7 +2209,7 @@ func TestHandleToolsCall(t *testing.T) {
 			}
 
 			rr := httptest.NewRecorder()
-			handleToolsCall(rr, req, stub, parsedReq, featureOp, cache, passThroughTools, next)
+			handleToolsCall(rr, req, stub, parsedReq, featureOp, annotations, passThroughTools, next)
 
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
 			assert.Equal(t, tc.expectStatus, rr.Code)

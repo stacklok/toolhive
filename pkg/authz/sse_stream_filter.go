@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/exp/jsonrpc2"
 
+	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/session/optimizerdec"
@@ -79,8 +80,14 @@ type sseStreamFilterWriter struct {
 	http.ResponseWriter
 	authorizer       authorizers.Authorizer
 	request          *http.Request
-	annotationCache  *AnnotationCache
+	annotations      *sessionAnnotations
 	passThroughTools map[string]struct{}
+	// sessionID is the session a tools list answer on this stream is recorded for:
+	// the GET request's, or else the one in the legacy SSE endpoint event.
+	// sessionAmbiguous stops recording when the request is Modern or its carriers
+	// conflict, or an endpoint event names no session or a different one.
+	sessionID        string
+	sessionAmbiguous bool
 
 	buffer      []byte
 	decided     bool
@@ -103,14 +110,17 @@ type sseStreamFilterWriter struct {
 // newSSEStreamFilterWriter wraps w for a GET stream served on behalf of r.
 func newSSEStreamFilterWriter(
 	w http.ResponseWriter, a authorizers.Authorizer, r *http.Request,
-	annotationCache *AnnotationCache, passThroughTools map[string]struct{},
+	annotations *sessionAnnotations, passThroughTools map[string]struct{},
 ) *sseStreamFilterWriter {
+	sessionID, err := sessionbinding.ResolveRequestID(r)
 	return &sseStreamFilterWriter{
 		ResponseWriter:   w,
 		authorizer:       a,
 		request:          r,
-		annotationCache:  annotationCache,
+		annotations:      annotations,
 		passThroughTools: passThroughTools,
+		sessionID:        sessionID,
+		sessionAmbiguous: err != nil || isModernRequest(r),
 	}
 }
 
@@ -463,6 +473,9 @@ func (w *sseStreamFilterWriter) filterEvent(event []sseLine) []sseLine {
 		slog.Warn("rejected an SSE event with a bare CR line break", "error", errSSEBareCR)
 		return errorEventLines(encodeErrorBody(id))
 	}
+	if sseEventType(event) == "endpoint" {
+		w.learnEndpointSession(string(payload))
+	}
 	if len(payload) == 0 {
 		return event
 	}
@@ -509,13 +522,56 @@ func (w *sseStreamFilterWriter) filterEvent(event []sseLine) []sseLine {
 // and any tool can return output of that shape, so it is filtered but does not
 // write the cache (see findToolByShape).
 func (w *sseStreamFilterWriter) newFilter(method string) *ResponseFilteringWriter {
-	f := NewResponseFilteringWriter(nil, w.authorizer, w.request, method, w.annotationCache, w.passThroughTools)
+	f := NewResponseFilteringWriter(nil, w.authorizer, w.request, method, w.listingRecorder(method), w.passThroughTools)
 	f.streamWarn = true
 	f.findToolByShape = true
 	if method == "" {
 		f.selectMethod = resultMethod
 	}
 	return f
+}
+
+// learnEndpointSession takes the stream's session from a legacy SSE endpoint
+// event. The first session named sticks; an endpoint naming no session or another
+// one stops recording for the rest of the stream.
+func (w *sseStreamFilterWriter) learnEndpointSession(endpoint string) {
+	sessionID, ok := endpointSessionID(endpoint)
+	switch {
+	case !ok:
+		w.sessionAmbiguous = true
+	case w.sessionID == "":
+		w.sessionID = sessionID
+	case w.sessionID != sessionID:
+		w.sessionAmbiguous = true
+	}
+}
+
+// listingRecorder returns the recorder an answer to method on this stream writes
+// with: the stream session's for a tools list, or a nil interface otherwise or
+// when the session is unknown or ambiguous. Like sessionAnnotations.listingRecorder,
+// it creates no session entry until a list is recorded.
+func (w *sseStreamFilterWriter) listingRecorder(method string) toolsListRecorder {
+	if responseFilterForMethod(method) != responseFilterTools || w.sessionID == "" || w.sessionAmbiguous {
+		return nil
+	}
+	scope, ok := newAnnotationScope(w.request, w.sessionID)
+	if !ok {
+		return nil
+	}
+	return &sessionRecorder{sessions: w.annotations, scope: scope}
+}
+
+// sseEventType returns the value of an event's last event field, which names the
+// event's type, or "" when it has none.
+func sseEventType(event []sseLine) string {
+	var name []byte
+	for _, l := range event {
+		value, ok := bytes.CutPrefix(bytes.TrimRight(l.text, "\r"), []byte("event:"))
+		if ok {
+			name, _ = bytes.CutPrefix(value, []byte(" "))
+		}
+	}
+	return string(name)
 }
 
 // failClosed replaces an event with a JSON-RPC error envelope. The reason is logged

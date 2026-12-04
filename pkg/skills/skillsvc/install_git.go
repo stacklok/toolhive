@@ -27,12 +27,16 @@ import (
 // When alreadyLocked is true (project transaction), no per-skill lock is
 // taken — the project tx is the serialization boundary.
 //
+// catalogName is the skill name a registry catalog entry declares when the
+// git reference came from the registry, and empty for a direct git reference.
+//
 //nolint:gocyclo // resolve/hydrate/lock/persist form one transactional path
 func (s *service) installFromGit(
 	ctx context.Context,
 	opts *skills.InstallOptions,
 	scope skills.Scope,
 	originalName string,
+	catalogName string,
 	deps *depState,
 	alreadyLocked bool,
 	constraints *installConstraints,
@@ -76,6 +80,9 @@ func (s *service) installFromGit(
 			fmt.Errorf("skill contains invalid name: %w", err),
 			http.StatusUnprocessableEntity,
 		)
+	}
+	if err := validateGitSkillName(resolved.SkillConfig.Name, gitRef, catalogName, *opts); err != nil {
+		return nil, err
 	}
 
 	// Hydrate install options from the git result.
@@ -178,15 +185,7 @@ func (s *service) applyGitInstallExisting(
 	// digest changing, so the "same digest means content is already
 	// correct" no-op/skip branches below must not apply.
 	if existing.Digest != opts.Digest || opts.SyncRestore {
-		allClients, allDirs, err := s.expandToExistingClients(
-			existing.Clients, clientTypes, clientDirs, opts.Name, scope, opts.ProjectRoot)
-		if err != nil {
-			return nil, err
-		}
-		// Deduplicate so clients sharing the same directory don't conflict.
-		dirsToWrite := uniqueDirClients(allClients, allDirs, nil)
-		return s.gitWriteMultiAndPersist(ctx, opts, scope, allClients, allDirs, files,
-			dirsToWrite, nil, true, true)
+		return s.applyGitInstallUpgrade(ctx, opts, scope, existing, clientTypes, clientDirs, files)
 	}
 	clientsExplicit := len(opts.Clients) > 0
 	if clientsContainAll(existing.Clients, clientTypes) ||
@@ -222,6 +221,32 @@ func (s *service) applyGitInstallExisting(
 	}
 	return s.gitWriteMultiAndPersist(ctx, opts, scope, clientTypes, clientDirs, files,
 		dirsToWrite, existing.Clients, true, false)
+}
+
+// applyGitInstallUpgrade rewrites an existing git skill in every client
+// directory it is installed in plus the requested ones, after checking that
+// the new content comes from the source the skill was installed from.
+func (s *service) applyGitInstallUpgrade(
+	ctx context.Context,
+	opts skills.InstallOptions,
+	scope skills.Scope,
+	existing skills.InstalledSkill,
+	clientTypes []string,
+	clientDirs map[string]string,
+	files []gitresolver.FileEntry,
+) (*skills.InstallResult, error) {
+	if err := checkReplaceSource(existing, opts); err != nil {
+		return nil, err
+	}
+	allClients, allDirs, err := s.expandToExistingClients(
+		existing.Clients, clientTypes, clientDirs, opts.Name, scope, opts.ProjectRoot)
+	if err != nil {
+		return nil, err
+	}
+	// Deduplicate so clients sharing the same directory don't conflict.
+	dirsToWrite := uniqueDirClients(allClients, allDirs, nil)
+	return s.gitWriteMultiAndPersist(ctx, opts, scope, allClients, allDirs, files,
+		dirsToWrite, nil, true, true)
 }
 
 func (s *service) applyGitInstallFresh(
@@ -294,4 +319,33 @@ func (s *service) gitWriteMultiAndPersist(
 		return nil, errors.Join(persistErr, restore())
 	}
 	return &skills.InstallResult{Skill: sk, RestoreFiles: restore}, nil
+}
+
+// validateGitSkillName requires the SKILL.md name to match the name the git
+// install was requested under, mirroring the OCI check that an artifact's
+// name matches its repository: the catalog entry's name for a
+// registry-resolved install (its repository may be named differently), else
+// the name implied by the git reference — the last segment of #path when
+// present, otherwise the repository name. Without this check a repository
+// could install under, and replace, any other skill's name. A lock-driven
+// install (sync, upgrade) is checked against its lock entry's name by
+// validateExpectedCanonicalName instead, because its pinned reference may
+// come from a catalog entry. Returns a 422 httperr on mismatch.
+func validateGitSkillName(
+	skillName string, gitRef *gitresolver.GitReference, catalogName string, opts skills.InstallOptions,
+) error {
+	if opts.ExpectedCanonicalName != "" {
+		return nil
+	}
+	expected, source := catalogName, "registry entry"
+	if expected == "" {
+		expected, source = gitRef.SkillName(), "git reference"
+	}
+	if skillName == expected {
+		return nil
+	}
+	return httperr.WithCode(
+		fmt.Errorf("skill name %q in SKILL.md does not match %s name %q", skillName, source, expected),
+		http.StatusUnprocessableEntity,
+	)
 }

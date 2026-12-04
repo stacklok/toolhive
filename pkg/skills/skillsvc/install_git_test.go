@@ -4,6 +4,7 @@
 package skillsvc
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
@@ -169,8 +170,8 @@ func TestInstallFromGit(t *testing.T) {
 			wantErr:  "not managed by ToolHive",
 		},
 		{
-			name: "different commit hash triggers upgrade",
-			opts: skills.InstallOptions{Name: "git://github.com/test/my-skill"},
+			name: "different commit hash from the same repository upgrades",
+			opts: skills.InstallOptions{Name: "git://github.com/test/my-skill@v2.0.0"},
 			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
 				t.Helper()
 				newCommit := "1111111111111111111111111111111111111111"
@@ -189,9 +190,10 @@ func TestInstallFromGit(t *testing.T) {
 
 				store := storemocks.NewMockSkillStore(ctrl)
 				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{
-					Metadata: skills.SkillMetadata{Name: "my-skill", Version: "1.0.0"},
-					Digest:   commitHash,
-					Clients:  []string{"claude-code"},
+					Metadata:  skills.SkillMetadata{Name: "my-skill", Version: "1.0.0"},
+					Reference: "git://github.com/test/my-skill@v1.0.0",
+					Digest:    commitHash,
+					Clients:   []string{"claude-code"},
 				}, nil)
 				store.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -204,6 +206,84 @@ func TestInstallFromGit(t *testing.T) {
 			wantName:    "my-skill",
 			wantDigest:  "1111111111111111111111111111111111111111",
 			wantVersion: "2.0.0",
+		},
+		{
+			name: "SKILL.md name differing from the repository name is rejected",
+			opts: skills.InstallOptions{Name: "git://github.com/test/other-repo"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", commitHash), nil)
+				// No store or path lookups: the name check runs before either.
+				return gr, storemocks.NewMockSkillStore(ctrl), skillsmocks.NewMockPathResolver(ctrl)
+			},
+			wantCode: http.StatusUnprocessableEntity,
+			wantErr:  `skill name "my-skill" in SKILL.md does not match git reference name "other-repo"`,
+		},
+		{
+			name: "SKILL.md name matching the path segment installs",
+			opts: skills.InstallOptions{Name: "git://github.com/test/skills-repo#skills/my-skill"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", commitHash), nil)
+				store := storemocks.NewMockSkillStore(ctrl)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+				return gr, store, singleClientPathResolver(t, ctrl)
+			},
+			wantName:   "my-skill",
+			wantDigest: commitHash,
+		},
+		{
+			name: "different commit hash from another repository conflicts without force",
+			opts: skills.InstallOptions{Name: "git://github.com/other/my-skill"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", newCommitHash), nil)
+				store := storemocks.NewMockSkillStore(ctrl)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(installedGitSkill(commitHash), nil)
+				// No Update: the installed skill must be left untouched.
+				return gr, store, singleClientPathResolver(t, ctrl)
+			},
+			wantCode: http.StatusConflict,
+			wantErr:  `skill "my-skill" is already installed from "git://github.com/test/my-skill"`,
+		},
+		{
+			name: "different commit hash for a skill installed from OCI conflicts without force",
+			opts: skills.InstallOptions{Name: "git://github.com/test/my-skill"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", newCommitHash), nil)
+				existing := installedGitSkill(commitHash)
+				existing.Reference = "ghcr.io/test/my-skill:v1.0.0"
+				store := storemocks.NewMockSkillStore(ctrl)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+				return gr, store, singleClientPathResolver(t, ctrl)
+			},
+			wantCode: http.StatusConflict,
+			wantErr:  `already installed from "ghcr.io/test/my-skill:v1.0.0"`,
+		},
+		{
+			name: "different commit hash from another repository replaces with force",
+			opts: skills.InstallOptions{Name: "git://github.com/other/my-skill", Force: true},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", newCommitHash), nil)
+				store := storemocks.NewMockSkillStore(ctrl)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(installedGitSkill(commitHash), nil)
+				store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, "git://github.com/other/my-skill", sk.Reference)
+						return nil
+					})
+				return gr, store, singleClientPathResolver(t, ctrl)
+			},
+			wantName:   "my-skill",
+			wantDigest: newCommitHash,
 		},
 	}
 
@@ -255,6 +335,43 @@ func TestInstallFromGit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newCommitHash is a second commit, for cases where the resolved commit
+// differs from the installed one.
+const newCommitHash = "1111111111111111111111111111111111111111"
+
+// gitResolveResult is a resolver result for a SKILL.md named name at commit.
+func gitResolveResult(name, commit string) *gitresolver.ResolveResult {
+	return &gitresolver.ResolveResult{
+		SkillConfig: &skills.ParseResult{Name: name},
+		Files:       []gitresolver.FileEntry{{Path: "SKILL.md", Content: []byte("---\nname: " + name + "\n---\n"), Mode: 0644}},
+		CommitHash:  commit,
+	}
+}
+
+// installedGitSkill is a my-skill record installed for claude-code from
+// git://github.com/test/my-skill at commit.
+func installedGitSkill(commit string) skills.InstalledSkill {
+	return skills.InstalledSkill{
+		Metadata:  skills.SkillMetadata{Name: "my-skill"},
+		Reference: "git://github.com/test/my-skill",
+		Digest:    commit,
+		Status:    skills.InstallStatusInstalled,
+		Clients:   []string{"claude-code"},
+	}
+}
+
+// singleClientPathResolver resolves my-skill for claude-code to a directory
+// under a fresh temp dir whose parent exists.
+func singleClientPathResolver(t *testing.T, ctrl *gomock.Controller) *skillsmocks.MockPathResolver {
+	t.Helper()
+	installBase := filepath.Join(tempDir(t), "installed")
+	require.NoError(t, os.MkdirAll(installBase, 0o755))
+	pr := skillsmocks.NewMockPathResolver(ctrl)
+	pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(installBase, "my-skill"), nil).AnyTimes()
+	pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"}).AnyTimes()
+	return pr
 }
 
 func TestApplyGitInstallExistingRefreshMetadataPreservesManaged(t *testing.T) {
@@ -387,6 +504,36 @@ func TestInstallFromRegistryGitFallback(t *testing.T) {
 			wantName: "my-skill",
 		},
 		{
+			name: "registry git package whose repository name differs from the skill name installs",
+			opts: skills.InstallOptions{Name: "my-skill"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*regmocks.MockProvider, *gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				lookup := regmocks.NewMockProvider(ctrl)
+				lookup.EXPECT().SearchSkills("my-skill").Return([]regtypes.Skill{registryGitSkill("my-skill", "https://github.com/test/skills-repo")}, nil)
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("my-skill", commitHash), nil)
+				store := storemocks.NewMockSkillStore(ctrl)
+				store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(skills.InstalledSkill{}, storage.ErrNotFound)
+				store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+				return lookup, gr, store, singleClientPathResolver(t, ctrl)
+			},
+			wantName: "my-skill",
+		},
+		{
+			name: "registry git package whose SKILL.md name differs from the registry entry is rejected",
+			opts: skills.InstallOptions{Name: "my-skill"},
+			setup: func(t *testing.T, ctrl *gomock.Controller) (*regmocks.MockProvider, *gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
+				t.Helper()
+				lookup := regmocks.NewMockProvider(ctrl)
+				lookup.EXPECT().SearchSkills("my-skill").Return([]regtypes.Skill{registryGitSkill("my-skill", "https://github.com/test/my-skill")}, nil)
+				gr := gitmocks.NewMockResolver(ctrl)
+				gr.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(gitResolveResult("other-skill", commitHash), nil)
+				return lookup, gr, storemocks.NewMockSkillStore(ctrl), skillsmocks.NewMockPathResolver(ctrl)
+			},
+			wantCode: http.StatusUnprocessableEntity,
+			wantErr:  `skill name "other-skill" in SKILL.md does not match registry entry name "my-skill"`,
+		},
+		{
 			name: "registry git package with invalid URL returns unprocessable",
 			opts: skills.InstallOptions{Name: "my-skill"},
 			setup: func(t *testing.T, ctrl *gomock.Controller) (*regmocks.MockProvider, *gitmocks.MockResolver, *storemocks.MockSkillStore, *skillsmocks.MockPathResolver) {
@@ -443,6 +590,15 @@ func TestInstallFromRegistryGitFallback(t *testing.T) {
 				assert.Equal(t, tt.wantName, result.Skill.Metadata.Name)
 			}
 		})
+	}
+}
+
+// registryGitSkill is a registry entry for name with a single git package.
+func registryGitSkill(name, url string) regtypes.Skill {
+	return regtypes.Skill{
+		Namespace: "io.github.test",
+		Name:      name,
+		Packages:  []regtypes.SkillPackage{{RegistryType: "git", URL: url}},
 	}
 }
 

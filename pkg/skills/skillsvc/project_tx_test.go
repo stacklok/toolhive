@@ -509,8 +509,10 @@ func TestInstallProjectScope_AliasCycleRejected(t *testing.T) {
 		history: make(map[string]map[string]gitFixture),
 	}
 
-	aliasA := "git://github.com/test/alias-a"
-	aliasB := "git://github.com/test/alias-b"
+	// Each alias names a different repository, with a #path whose last
+	// segment carries the skill name the git reference must match.
+	aliasA := "git://github.com/test/alias-a#skill-a"
+	aliasB := "git://github.com/test/alias-b#skill-b"
 	_, urlA := gitRef("skill-a")
 	_, urlB := gitRef("skill-b")
 

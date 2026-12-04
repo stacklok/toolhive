@@ -71,6 +71,9 @@ func (s *service) dispatchExtraction(
 	}
 
 	if storeErr == nil {
+		if err := checkReplaceSource(existing, opts); err != nil {
+			return nil, err
+		}
 		return s.installExtractionUpgradeDigest(ctx, opts, scope, existing, clientTypes, clientDirs)
 	}
 

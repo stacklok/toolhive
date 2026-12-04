@@ -573,6 +573,37 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	}
 }
 
+// newTestRSAJWKSServer generates an RSA key, publishes its public half under
+// testKeyID on a TLS JWKS server, and returns the private key, the server and
+// the server's CA certificate path. The server is closed when the test ends.
+func newTestRSAJWKSServer(t *testing.T) (*rsa.PrivateKey, *httptest.Server, string) {
+	t.Helper()
+
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
+	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
+	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
+	keySet := jwk.NewSet()
+	require.NoError(t, keySet.AddKey(key))
+
+	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
+	t.Cleanup(jwksServer.Close)
+	return privateKey, jwksServer, caCertPath
+}
+
+// signTestRS256 signs claims with signer as an RS256 JWT whose kid is testKeyID.
+func signTestRS256(t *testing.T, signer *rsa.PrivateKey, claims jwt.MapClaims) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok.Header["kid"] = testKeyID
+	s, err := tok.SignedString(signer)
+	require.NoError(t, err)
+	return s
+}
+
 // createTestJWKSServer creates a test JWKS server with TLS and returns the server and CA cert path
 func createTestJWKSServer(t *testing.T, keySet jwk.Set) (*httptest.Server, string) {
 	t.Helper()

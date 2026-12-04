@@ -1568,6 +1568,8 @@ graph LR
 
 Validates clients connecting to vMCP using OIDC token validation or anonymous access.
 
+Behind an identity-aware proxy (Cloudflare Access, Google IAP, Pomerium), `incomingAuth.oidc.tokenHeader` (on a VirtualMCPServer, `oidcConfigRef.tokenHeader`) names the header the proxy forwards its signed JWT in, and vMCP validates that JWT instead of asking the client for a second OAuth sign-in. With it set, `Authorization` is ignored, a missing header gets 401 `invalid_request`, `/.well-known/oauth-protected-resource` is not served (404), and the 401 challenge carries neither `realm` nor `resource_metadata`. vMCP refuses at startup to list that header in `passthroughHeaders`, since it carries the caller's credential, to combine it with token introspection, and to combine it with the embedded auth server, whose clients send tokens in `Authorization`; the operator applies the same checks when it reconciles a VirtualMCPServer and reports a failure as `AuthConfigured=False`. A request that sends the header more than once gets 401 `invalid_request`. MCPServer and MCPRemoteProxy reject `oidcConfigRef.tokenHeader` for now. Cloudflare Access service-token JWTs, which have an empty `sub`, get 401. See [Reading tokens from a proxy header](../middleware.md#1-authentication-middleware).
+
 ### Outgoing Authentication
 
 Authenticates vMCP to backend MCP servers using:

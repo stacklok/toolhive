@@ -326,6 +326,7 @@ func oidcTokenValidatorConfig(oidcCfg *config.OIDCConfig, envReader env.Reader) 
 		CACertPath:            oidcCfg.CABundlePath,
 		AuthTokenFile:         oidcCfg.JWKSAuthTokenPath,
 		ClientSecret:          clientSecret,
+		TokenHeader:           oidcCfg.TokenHeader,
 	}, nil
 }
 
@@ -333,7 +334,9 @@ func oidcTokenValidatorConfig(oidcCfg *config.OIDCConfig, envReader env.Reader) 
 // challenges the incoming token validator sends: its issuer as realm, its
 // resource URL for the RFC 9728 metadata, and its scopes. Another vMCP
 // component that refuses a token with 401, such as call binding, sends them
-// too. It returns the zero value for incoming auth without OIDC.
+// too. With a proxy token header the realm and resource URL are dropped (see
+// auth.BearerChallenge.ForTokenHeader). It returns the zero value for incoming
+// auth without OIDC.
 func IncomingBearerChallenge(cfg *config.IncomingAuthConfig) auth.BearerChallenge {
 	if cfg == nil || cfg.Type != config.IncomingAuthTypeOIDC || cfg.OIDC == nil {
 		return auth.BearerChallenge{}
@@ -342,7 +345,7 @@ func IncomingBearerChallenge(cfg *config.IncomingAuthConfig) auth.BearerChalleng
 		Realm:       cfg.OIDC.Issuer,
 		ResourceURL: cfg.OIDC.Resource,
 		Scopes:      slices.Clone(cfg.OIDC.Scopes),
-	}
+	}.ForTokenHeader(cfg.OIDC.TokenHeader)
 }
 
 // checkJWKSAuthTokenFile fails when jwksAuthTokenPath is set but does not name

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -29,20 +28,9 @@ import (
 func TestMiddlewareExpiredTokenAdmission(t *testing.T) {
 	t.Parallel()
 
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
+	privateKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
 	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-
-	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
-	require.NoError(t, err)
-	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
-	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
-	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
-	keySet := jwk.NewSet()
-	require.NoError(t, keySet.AddKey(key))
-	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
-	t.Cleanup(jwksServer.Close)
 
 	const maxAge = 10 * time.Minute
 
@@ -60,14 +48,7 @@ func TestMiddlewareExpiredTokenAdmission(t *testing.T) {
 		require.NoError(t, lErr)
 		return v
 	}
-	sign := func(t *testing.T, signer *rsa.PrivateKey, claims jwt.MapClaims) string {
-		t.Helper()
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["kid"] = testKeyID
-		s, sErr := tok.SignedString(signer)
-		require.NoError(t, sErr)
-		return s
-	}
+	sign := signTestRS256
 	expiredAt := time.Now().Add(-time.Minute).Truncate(time.Second)
 	claims := func(overrides jwt.MapClaims) jwt.MapClaims {
 		c := jwt.MapClaims{

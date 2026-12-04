@@ -291,6 +291,12 @@ type OIDCConfig struct {
 	// Scopes are the required OAuth scopes.
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
+	// TokenHeader is the request header to read the token from when behind an
+	// identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+	// "Authorization: Bearer". Requires audience.
+	// +optional
+	TokenHeader string `json:"tokenHeader,omitempty" yaml:"tokenHeader,omitempty"`
+
 	// ProtectedResourceAllowPrivateIP allows protected resource endpoint on private IP addresses
 	// Use with caution - only enable for trusted internal IDPs or testing
 	ProtectedResourceAllowPrivateIP bool `json:"protectedResourceAllowPrivateIp,omitempty" yaml:"protectedResourceAllowPrivateIp,omitempty"` //nolint:lll

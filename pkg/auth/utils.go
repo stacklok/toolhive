@@ -9,6 +9,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/textproto"
 	"os/user"
 	"strings"
 )
@@ -21,7 +22,36 @@ var (
 	ErrAuthHeaderMissing       = errors.New("authorization header required")
 	ErrInvalidAuthHeaderFormat = errors.New("invalid authorization header format, expected 'Bearer <token>'")
 	ErrEmptyBearerToken        = errors.New("empty token in authorization header")
+	ErrTokenHeaderMissing      = errors.New("token header required")
+	ErrTokenHeaderRepeated     = errors.New("token header must appear only once")
 )
+
+// IsAuthorizationHeader reports whether name is empty or "Authorization" (any case).
+func IsAuthorizationHeader(name string) bool {
+	return name == "" || textproto.CanonicalMIMEHeaderKey(name) == "Authorization"
+}
+
+// ExtractTokenFromHeader returns the token from the named header. An empty name or
+// "Authorization" behaves like ExtractBearerToken; any other header holds a raw
+// token with no "Bearer " prefix and must appear once, so a value a client adds
+// beside the proxy's cannot be picked instead. Callers must validate the token.
+func ExtractTokenFromHeader(r *http.Request, name string) (string, error) {
+	if IsAuthorizationHeader(name) {
+		return ExtractBearerToken(r)
+	}
+	values := r.Header.Values(name)
+	if len(values) > 1 {
+		return "", ErrTokenHeaderRepeated
+	}
+	token := ""
+	if len(values) == 1 {
+		token = strings.TrimSpace(values[0])
+	}
+	if token == "" {
+		return "", ErrTokenHeaderMissing
+	}
+	return token, nil
+}
 
 // ExtractBearerToken extracts and validates a Bearer token from the Authorization header.
 // It performs the following validations:
@@ -73,6 +103,13 @@ func GetAuthenticationMiddleware(ctx context.Context, oidcConfig *TokenValidator
 		jwtValidator, err := NewTokenValidator(ctx, *oidcConfig, opts...)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		// The proxy owns sign-in, so serve no protected resource metadata.
+		if oidcConfig.usesProxyTokenHeader() {
+			slog.Debug("reading tokens from a proxy header; protected resource metadata is disabled",
+				"header", oidcConfig.TokenHeader)
+			return jwtValidator.Middleware, nil, nil
 		}
 
 		authInfoHandler := NewAuthInfoHandler(oidcConfig.Issuer, oidcConfig.ResourceURL, oidcConfig.Scopes)

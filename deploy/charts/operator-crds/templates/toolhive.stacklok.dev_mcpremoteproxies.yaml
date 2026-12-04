@@ -410,6 +410,15 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  tokenHeader:
+                    description: |-
+                      TokenHeader is the request header to read the token from when behind an
+                      identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                      "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                      only: MCPServer and MCPRemoteProxy reject it.
+                    maxLength: 256
+                    pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
+                    type: string
                 required:
                 - audience
                 - name
@@ -1747,6 +1756,9 @@ spec:
             - message: authzConfig and authzConfigRef are mutually exclusive; use
                 authzConfigRef to reference a shared MCPAuthzConfig
               rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
+            - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPRemoteProxyStatus defines the observed state of MCPRemoteProxy
             properties:
@@ -2252,6 +2264,15 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  tokenHeader:
+                    description: |-
+                      TokenHeader is the request header to read the token from when behind an
+                      identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                      "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                      only: MCPServer and MCPRemoteProxy reject it.
+                    maxLength: 256
+                    pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
+                    type: string
                 required:
                 - audience
                 - name
@@ -3589,6 +3610,9 @@ spec:
             - message: authzConfig and authzConfigRef are mutually exclusive; use
                 authzConfigRef to reference a shared MCPAuthzConfig
               rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
+            - message: oidcConfigRef.tokenHeader is only supported on VirtualMCPServer
+              rule: '!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader)
+                || size(self.oidcConfigRef.tokenHeader) == 0'
           status:
             description: MCPRemoteProxyStatus defines the observed state of MCPRemoteProxy
             properties:

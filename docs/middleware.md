@@ -181,6 +181,20 @@ sequenceDiagram
 
   The embedded auth server remembers a refresh token its IdP rejected with `invalid_grant` for up to 5 minutes. After an administrator clears an IdP-side block (a disabled account or a Conditional Access block, for example), bearer requests on the same replica can keep getting 401 for up to 5 minutes. A refresh grant asks the IdP again instead of using that memory, so a client that answers the 401 with a refresh grant recovers as soon as the IdP accepts. Only if the IdP still rejects does the server answer 400 `invalid_grant`, and only then is a new sign-in needed. With session-keyed storage that rejection drops the session's upstream data. With user-keyed storage the server revokes the refresh token and clears the rejected upstream refresh token from the user's shared row, but keeps the row, because it belongs to all of the user's clients.
 
+**Reading tokens from a proxy header**: behind an identity-aware proxy such as Cloudflare Access, Google IAP or Pomerium, `tokenHeader` (`TokenValidatorConfig.TokenHeader`) names the request header the proxy forwards its signed JWT in, for example `Cf-Access-Jwt-Assertion`. The header holds the raw JWT with no `Bearer ` prefix, and the token gets the same signature, issuer, audience and expiry checks as a bearer token. An audience is required, and introspection cannot be combined with it. Only vMCP supports it for now: `thv run` refuses a config that sets it. Clients see different behaviour from the default:
+
+| | Default (`Authorization`) | With `tokenHeader` set |
+|---|---|---|
+| Where the token is read | `Authorization: Bearer <token>` | The named header only. `Authorization` is ignored, so a valid bearer token there does not authenticate the request |
+| Header missing | 401 `invalid_request` | 401 `invalid_request` |
+| Header sent more than once | Not applicable | 401 `invalid_request` |
+| `/.well-known/oauth-protected-resource` | Served | 404 (not served) |
+| 401 `WWW-Authenticate` challenge | Carries `realm` and `resource_metadata` | Carries neither, so clients do not start their own OAuth flow; the proxy owns sign-in |
+
+Cloudflare Access service-token JWTs (for non-interactive clients) have an empty `sub` and carry the identity in `common_name`. The validator requires a non-empty `sub`, so these get 401 for now.
+
+Outgoing token exchange, OBO and AWS STS strategies use the incoming token as their subject token, so with `tokenHeader` set they send the proxy's JWT to the configured token service.
+
 **Context Data Added**:
 - JWT claims with `claim_` prefix (e.g., `claim_sub`, `claim_name`)
 

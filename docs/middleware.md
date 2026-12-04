@@ -714,7 +714,8 @@ logger, and carry no `metadata.extra.request_id`. Select them with
     "type": "network",
     "value": "192.168.1.100",
     "extra": {
-      "user_agent": "mcp-client/1.0"
+      "user_agent": "mcp-client/1.0",
+      "request_id": "5d2c1a9e3b7f4e8a"
     }
   },
   "subjects": {
@@ -779,12 +780,14 @@ logger, and carry no `metadata.extra.request_id`. Select them with
   - `value`: Address of the connection the request arrived on (from the
     connection's remote address). Behind a proxy or load balancer this is the
     proxy's address. `X-Forwarded-For` and `X-Real-IP` are never read, because
-    a client can set them. An embedder that sets a request id (see
-    `metadata.extra.request_id` below) can find the original client by joining
-    it to the proxy's access log. `thv`, the proxy runner and the vMCP set no
-    request id, so their events carry no such join key
-  - `extra`: Additional source metadata (user agent). The client's
-    `X-Request-ID` header is never recorded
+    a client can set them. Behind a proxy that sets `X-Request-ID` (such as
+    nginx `$request_id` or Envoy), find the original client by joining the
+    event's `source.extra.request_id` to the proxy's access log
+  - `extra`: Additional source metadata, as the client sent it:
+    - `user_agent`: The `User-Agent` header
+    - `request_id`: The `X-Request-ID` header. It is the client's claim: a
+      client can set it to any value, unless a proxy in front of ToolHive
+      replaces it. It is never used as `metadata.extra.request_id`
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
   - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
@@ -841,8 +844,9 @@ logger, and carry no `metadata.extra.request_id`. Select them with
     and stores it with toolhive-core's `audit.ContextWithRequestID` in a
     middleware that wraps the audit middleware; an id set inside the audit
     middleware is never seen. Composite-tool workflow and step events carry
-    the request id of the context they are logged with. ToolHive's own proxy
-    sets none, and a client-sent id is never used
+    the request id of the context they are logged with. `thv`, the proxy
+    runner and the vMCP set none, and a client-sent `X-Request-ID` is never
+    used as this id (it is in `source.extra.request_id`)
   - `trace_id`, `span_id`: W3C trace and span IDs of the request (present only when the request carries a valid span context, such as an inbound `traceparent` with tracing enabled)
   - `denial_reason`: Why an inner check refused the request, when it names a reason (for example a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403). A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET

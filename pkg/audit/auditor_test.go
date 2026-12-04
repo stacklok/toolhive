@@ -1115,8 +1115,8 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	assert.Equal(t, SourceTypeNetwork, source.Type)
 	assert.Equal(t, "192.168.1.100", source.Value)
 	assert.Equal(t, "TestAgent/1.0", source.Extra[SourceExtraKeyUserAgent])
-	assert.NotContains(t, source.Extra, SourceExtraKeyRequestID,
-		"the client's X-Request-ID header is never recorded")
+	assert.Equal(t, "req-12345", source.Extra[SourceExtraKeyRequestID],
+		"the client's X-Request-ID header is recorded as its claim")
 }
 
 func TestErrorDetectionBodyCapture(t *testing.T) {

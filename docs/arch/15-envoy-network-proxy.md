@@ -60,9 +60,9 @@ Note that RBAC `destination_ip` is **not** usable for target filtering in a
 forward proxy: `destination_ip` resolves to Envoy's own listener socket (the
 address the client connected to), not the proxied target, so a CIDR match on it
 is inert. All target enforcement therefore happens through `:authority` regexes,
-which mirror Squid's `dstdomain`/`dst` denies. The `Internal: true` Docker
+which mirror Squid's `dstdomain`/`dst` denies. The workload's internal Docker
 network remains the fail-closed backstop for non-cooperative traffic that ignores
-the proxy entirely.
+the proxy entirely (see [Host isolation of the internal network](05-runconfig-and-permissions.md#host-isolation-of-the-internal-network)).
 
 ### Proper dynamic forward proxy
 
@@ -98,8 +98,9 @@ listener and iptables rules that Envoy handles cleanly.
   and then relays the encrypted stream as-is. No certificate inspection, no
   man-in-the-middle.
 - **Block non-cooperative traffic.** A workload that opens a raw TCP connection
-  ignoring `HTTP_PROXY` is contained by the `Internal: true` Docker network
-  blackhole, not by Envoy. Envoy only sees traffic that goes through the proxy.
+  ignoring `HTTP_PROXY` is contained by the internal Docker network, which has
+  no route out and no host address on its bridge, not by Envoy. Envoy only sees
+  traffic that goes through the proxy.
 - **Replace dnsmasq.** DNS for the workload's internal network is still served by
   the dnsmasq container.
 - **Run in Kubernetes.** Network isolation is a local-Docker feature only; the
@@ -125,16 +126,19 @@ set before they can be selected. Together they cover aliases, CNAMEs, and DNS
 refreshes that resolve to any snapshotted IPv4 gateway. Authority matching also
 blocks direct IPv4 and IPv6 gateway literals, including IPv4-mapped IPv6 forms:
 - Every gateway in a deployment-time snapshot of all daemon bridge networks,
-  plus every Podman host-alias address discovered from the running DNS sidecar.
-  Podman aliases can resolve to non-bridge addresses; no fixed IP is assumed.
+  plus every host-alias address discovered from the running DNS sidecar on
+  Docker and Podman. Aliases can resolve to non-bridge addresses, such as
+  Docker Desktop's VM host address; no fixed IP is assumed.
 - The hostnames `host.docker.internal`, `gateway.docker.internal`, and
   `host.containers.internal`, with an optional port.
 
-Podman discovery reads the running DNS sidecar's runtime-generated `/etc/hosts`
-archive before proxy or MCP setup. DNS and Envoy use bridge mode with the same
-endpoint map; workload mounts do not propagate to these sidecars. Discovery
-fails closed if `host.containers.internal` is missing, including when host
-access is opted in. The protected IP set feeds both authority RBAC and the
+Host discovery reads the running DNS sidecar's runtime-generated `/etc/hosts`
+archive before proxy or MCP setup; on Docker the sidecar carries a
+`host.docker.internal:host-gateway` entry so the daemon writes its host address
+there. DNS and Envoy use bridge mode with the same endpoint map; workload mounts
+do not propagate to these sidecars. Discovery fails closed if the runtime's own
+alias (`host.containers.internal` on Podman, `host.docker.internal` on Docker)
+is missing, including when host access is opted in. The protected IP set feeds both authority RBAC and the
 DFP resolved-address filter unchanged. See
 [host gateway protection](05-runconfig-and-permissions.md#host-gateway-protection-docker-and-podman)
 for the runtime-managed hosts prerequisite and deployment-time snapshot limitations.
@@ -256,7 +260,7 @@ come later once the backend is stable.
   authorities are denied since port 80 is not listed. This is fail-closed (over-
   blocks rather than a bypass).
 - **No transparent L3/L4.** Non-cooperative traffic (workloads that ignore
-  `HTTP_PROXY`) is contained by the `Internal: true` network, not Envoy. True
+  `HTTP_PROXY`) is contained by the internal network, not Envoy. True
   non-bypassable enforcement requires iptables TPROXY + an init container with
   `CAP_NET_ADMIN` — this is Phase 2 and requires its own architecture doc.
 - **IPv4-only DFP DNS.** The `dynamic_forward_proxy` cluster's DNS lookup is

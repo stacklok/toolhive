@@ -35,10 +35,10 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 const (
@@ -208,8 +208,9 @@ type OAuth2Config struct {
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
-	// InsecureAllowHTTP permits http:// authorization_endpoint and token_endpoint
-	// URLs for non-localhost hosts. Set only for trusted in-cluster deployments.
+	// InsecureAllowHTTP permits http:// authorization_endpoint, token_endpoint
+	// and userinfo endpoint_url URLs for non-localhost hosts. Set only for
+	// trusted in-cluster deployments.
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
@@ -258,7 +259,7 @@ func (c *OAuth2Config) ValidateWithInsecure(insecureAllowHTTP bool) error {
 		return fmt.Errorf("invalid token_endpoint: %w", err)
 	}
 	if c.UserInfo != nil {
-		if err := c.UserInfo.Validate(); err != nil {
+		if err := c.UserInfo.ValidateWithInsecure(insecureAllowHTTP); err != nil {
 			return fmt.Errorf("invalid userinfo config: %w", err)
 		}
 	}
@@ -292,7 +293,7 @@ func convertOAuth2Token(token *oauth2.Token) (*Tokens, error) {
 	// Validate token_type per RFC 6749 Section 5.1
 	// The comparison is case-insensitive per the spec
 	if !strings.EqualFold(token.TokenType, "bearer") {
-		return nil, fmt.Errorf("unexpected token_type: expected \"Bearer\", got %q", token.TokenType)
+		return nil, errors.New(`unexpected token_type: expected "Bearer"`)
 	}
 
 	// Extract ID token from extras (OIDC providers include it here)
@@ -1157,7 +1158,7 @@ func formatOAuth2Error(err error) error {
 // tokenRequestError is a token endpoint failure whose message is the sanitized
 // text built by formatOAuth2Error, while errors.As can still reach the
 // *oauth2.RetrieveError so callers can classify the failure with the
-// pkg/auth/oautherr predicates.
+// pkg/oauthproto/oautherr predicates.
 //
 // The RetrieveError in the chain is a scrubbed copy, unlike tokenexchange and
 // jwtbearer, which clear Body on the caller's error in place. Body is cleared

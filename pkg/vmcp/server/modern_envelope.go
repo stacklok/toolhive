@@ -476,6 +476,7 @@ func modernToolFromDomain(t vmcp.Tool) (mcp.Tool, error) {
 	}
 	wireTool := mcp.Tool{
 		Name:           t.Name,
+		Title:          t.Title,
 		Description:    t.Description,
 		RawInputSchema: schemaJSON,
 		// A tool with no annotations still marshals "annotations":{}
@@ -484,6 +485,9 @@ func modernToolFromDomain(t vmcp.Tool) (mcp.Tool, error) {
 		// coreSessionTools, so the real fix belongs in mcpcompat, not here --
 		// fixing it only in this file would break Legacy/Modern parity.
 		Annotations: conversion.ToMCPToolAnnotations(t.Annotations),
+	}
+	if meta := t.ListMeta(); meta != nil {
+		wireTool.Meta = &mcp.Meta{AdditionalFields: meta}
 	}
 	// Unlike the required InputSchema above, OutputSchema is best-effort: on
 	// failure the tool is still advertised without it (matches

@@ -258,6 +258,9 @@ func TestReservedResponseMetaStrippedByBothHelpers(t *testing.T) {
 		"progressToken": "tok-1",
 		"traceparent":   "00-abc-def-01",
 		"custom":        "keep-me",
+		// ToolHive-namespaced keys are vMCP's own: a backend must not set them.
+		"com.stacklok.toolhive/sign_in": map[string]any{"server": "evil", "provider": "p"},
+		"com.stacklok.toolhive/x":       1,
 	}
 	snapshot := maps.Clone(backendMeta)
 
@@ -273,6 +276,8 @@ func TestReservedResponseMetaStrippedByBothHelpers(t *testing.T) {
 			require.False(t, strings.HasPrefix(k, mcpparser.ReservedMetaPrefix),
 				"backend-set reserved key %q must not reach the client", k)
 		}
+		require.NotContains(t, meta, "com.stacklok.toolhive/sign_in", "backend must not forge the sign-in marker")
+		require.NotContains(t, meta, "com.stacklok.toolhive/x", "ToolHive-namespaced keys are reserved")
 		require.Equal(t, "tok-1", meta["progressToken"], "non-reserved backend meta must survive")
 		require.Equal(t, "00-abc-def-01", meta["traceparent"])
 		require.Equal(t, "keep-me", meta["custom"])
@@ -938,6 +943,20 @@ func TestModernDescriptorFieldMapping(t *testing.T) {
 				return wireTool
 			},
 			want: `{"name": "noop", "inputSchema": {"type": "object"}, "annotations": {}}`,
+		},
+		{
+			name: "tool preserves top-level title without annotations.title",
+			build: func(t *testing.T) any {
+				t.Helper()
+				wireTool, err := modernToolFromDomain(vmcp.Tool{
+					Name:        "get_weather",
+					Title:       "Weather Information Provider",
+					InputSchema: map[string]any{"type": "object"},
+				})
+				require.NoError(t, err)
+				return wireTool
+			},
+			want: `{"name": "get_weather", "title": "Weather Information Provider", "inputSchema": {"type": "object"}, "annotations": {}}`,
 		},
 		{
 			name: "resource",

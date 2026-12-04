@@ -6,12 +6,16 @@ package script
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/script/internal/conversions"
 )
 
 func TestExecutor(t *testing.T) {
@@ -184,6 +188,38 @@ return "done"
 			data:   map[string]interface{}{"bad": struct{}{}},
 			errMsg: `data argument "bad"`,
 		},
+		// The cases below run in this process, without a sandbox.
+		{
+			name:   "self-referencing list result",
+			script: "a = []\na.append(a)\nreturn a",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			name:   "self-referencing dict result",
+			script: "d = {}\nd[\"a\"] = d\nd[\"b\"] = [d]\nreturn d",
+			errMsg: "script result: value contains itself",
+		},
+		{
+			name:   "result nested past the depth limit",
+			script: nestScript(conversions.MaxNestingDepth+1) + "return x",
+			errMsg: "script result: " + conversions.ErrValueTooDeep.Error(),
+		},
+		{
+			name:   "shared value that expands past the element limit",
+			script: "a = [1]\nfor _ in range(40):\n    a = [a, a]\nreturn a",
+			errMsg: "script result: " + conversions.ErrTooManyElements.Error(),
+		},
+		{
+			name:   "repeated long string past the byte limit",
+			script: "s = \"x\" * (1 << 20)\nreturn [s] * 4000",
+			errMsg: "script result: " + conversions.ErrValueTooLarge.Error(),
+		},
+		{
+			name:   "self-referencing tool argument",
+			tools:  []Tool{echoTool},
+			script: "a = [1]\na.append(a)\nreturn echo(items=a)",
+			errMsg: "argument items: value contains itself",
+		},
 	}
 
 	for _, tt := range tests {
@@ -229,4 +265,140 @@ func extractText(t *testing.T, result *mcp.CallToolResult) string {
 	tc, ok := mcp.AsTextContent(result.Content[0])
 	require.True(t, ok, "expected text content")
 	return tc.Text
+}
+
+func TestExecute_StepLimitErrorIsDetectable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		script        string
+		wantStepLimit bool
+	}{
+		{
+			name: "top-level loop",
+			script: `
+x = 0
+for i in range(10000):
+    x = x + 1
+return x
+`,
+			wantStepLimit: true,
+		},
+		{
+			name: "loop inside parallel()",
+			script: `
+def spin():
+    x = 0
+    for i in range(10000):
+        x = x + 1
+    return x
+return parallel([spin, spin])
+`,
+			wantStepLimit: true,
+		},
+		{
+			name:          "runtime error is not a step limit",
+			script:        `return 1 // 0`,
+			wantStepLimit: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			exec := New(nil, &Config{StepLimit: 200})
+			_, err := exec.Execute(context.Background(), tt.script, nil)
+			require.Error(t, err)
+			assert.Equal(t, tt.wantStepLimit, errors.Is(err, ErrStepLimitExceeded), "error: %v", err)
+			if tt.wantStepLimit {
+				assert.Contains(t, err.Error(), "too many steps", "message is unchanged")
+			}
+		})
+	}
+}
+
+func TestExecute_OnStats(t *testing.T) {
+	t.Parallel()
+
+	tool := Tool{Name: "ping", Call: func(context.Context, map[string]interface{}) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText(`"pong"`), nil
+	}}
+
+	tests := []struct {
+		name              string
+		script            string
+		data              map[string]interface{}
+		wantErr           bool
+		wantSteps         bool
+		wantParallelCalls int
+		wantParallelTasks int
+	}{
+		{name: "no parallel", script: `return ping()`, wantSteps: true},
+		{
+			name: "every parallel() call is counted",
+			script: `
+first = parallel([ping, ping])
+return first + parallel([ping, ping, ping])`,
+			wantSteps:         true,
+			wantParallelCalls: 2,
+			wantParallelTasks: 5,
+		},
+		{
+			// Nothing runs concurrently, so nothing is counted or frozen.
+			name: "empty parallel() is not counted and leaves data writable",
+			script: `
+parallel([])
+items.append(1)
+return items`,
+			data:      map[string]interface{}{"items": []interface{}{}},
+			wantSteps: true,
+		},
+		{name: "runtime error still reports", script: `return 1 // 0`, wantErr: true, wantSteps: true},
+		{
+			name:    "data conflict reports zero",
+			script:  `return 1`,
+			data:    map[string]interface{}{"ping": 1},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got []Stats
+			exec := New([]Tool{tool}, &Config{OnStats: func(s Stats) { got = append(got, s) }})
+			_, err := exec.Execute(context.Background(), tt.script, tt.data)
+			assert.Equal(t, tt.wantErr, err != nil, "error: %v", err)
+
+			require.Len(t, got, 1, "OnStats runs exactly once per Execute")
+			assert.Equal(t, tt.wantSteps, got[0].Steps > 0, "steps: %d", got[0].Steps)
+			assert.Equal(t, tt.wantParallelCalls, got[0].ParallelCalls)
+			assert.Equal(t, tt.wantParallelTasks, got[0].ParallelTasks)
+		})
+	}
+}
+
+func TestExecute_OnStatsCountsChildSteps(t *testing.T) {
+	t.Parallel()
+
+	steps := func(src string) uint64 {
+		var s Stats
+		_, err := New(nil, &Config{OnStats: func(got Stats) { s = got }}).Execute(context.Background(), src, nil)
+		require.NoError(t, err)
+		return s.Steps
+	}
+	body := "def work():\n    x = 0\n    for i in range(50):\n        x = x + i\n    return x\n"
+	once := steps(body + "return work()")
+	viaParallel := steps(body + "return parallel([work, work, work])")
+	assert.Greater(t, viaParallel, 2*once, "steps run in parallel() children are added to the total")
+}
+
+// nestScript returns Starlark code that leaves x nested in depth lists. It
+// wraps 32 levels per loop step, so the default step limit is enough.
+func nestScript(depth int) string {
+	return fmt.Sprintf("x = None\nfor _ in range(%d):\n    x = %sx%s\nfor _ in range(%d):\n    x = [x]\n",
+		depth/32, strings.Repeat("[", 32), strings.Repeat("]", 32), depth%32)
 }

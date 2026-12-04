@@ -173,6 +173,43 @@ const (
 // same reason.
 const claimSourceAttr = "thv_claim_source"
 
+// presentedClientIDAttr and presentedScopesAttr are principal attributes and
+// context keys holding the client identity and granted scopes of the token the
+// client PRESENTED — the one TokenValidator validated, Identity.Claims — on
+// every path, whatever claimSourceAttr says. presentedClientIDAttr is that
+// token's `client_id` as a Cedar String; presentedScopesAttr is its granted
+// scopes as a Cedar Set of Strings (see presentedScopes for how `scope` and
+// `scp` are read). Each is absent when the token does not carry it in a usable
+// form, so a `principal has thv_client_id` guard fails as authored.
+//
+// They exist because the claim_* attributes cannot answer "which MCP client is
+// calling" once a provider is pinned. Under primaryUpstreamProvider the claim_*
+// attributes come from the pinned upstream's tokens, which never carry the
+// ToolHive-issued token's `client_id` (session.New in
+// pkg/authserver/server/session) or its fosite `scp`, so a
+// `forbid ... when { principal has claim_client_id && ... }` silently stops
+// firing and lifts the restriction. Worse, on the JWT branch claim_client_id
+// can be present with a different meaning: the upstream access token's own
+// `client_id` is the auth server's registration at that upstream, not the MCP
+// client. These attributes give policies one name that means the same thing on
+// every path.
+//
+// Like claimSourceAttr, the names do not start with claimPrefix or
+// claimSetPrefix and are written after preprocessClaims, so no claim in either
+// the presented or an upstream token can produce or overwrite them; arguments
+// are namespaced under "arg_", so they cannot collide in the context either.
+//
+// Trust caveat: the values are whatever the validated presented token asserts.
+// Under the embedded auth server that is ToolHive's own token and `client_id`
+// is the registered MCP client. On the default (unpinned) path the presented
+// token may be a third-party IdP's, so `client_id` is that IdP's notion of the
+// client, under that IdP's naming — some IdPs put it in `azp` or `cid`, in which
+// case thv_client_id is absent.
+const (
+	presentedClientIDAttr = "thv_client_id"
+	presentedScopesAttr   = "thv_scopes"
+)
+
 // Claim-source values. Each names the trust root behind the claims Cedar saw, so
 // a policy can tell an upstream assertion from the request token's own word for
 // it. The upstream case carries the provider name, since which upstream asserted
@@ -182,8 +219,10 @@ const claimSourceAttr = "thv_claim_source"
 // different questions. claimSourceRequest means no provenance was ever demanded.
 // claimSourceNoUpstreamSession means one was demanded and the token affirmatively
 // said it has none. claimSourceUpstreamOpaque means one was demanded, a
-// credential exists, and it simply cannot be read — a degradation that until now
-// no policy could see.
+// credential exists, but it cannot be read and the provider has no stored
+// id_token to read instead — a degradation that until now no policy could see.
+// An opaque access token whose provider does have one is labelled
+// claimSourceUpstreamPrefix + provider, since the upstream is then the trust root.
 const (
 	claimSourceRequest           = "request"
 	claimSourceNoUpstreamSession = "request:no-upstream-session"
@@ -195,6 +234,12 @@ const (
 type Authorizer struct {
 	// Cedar policy set
 	policySet *cedar.PolicySet
+	// readSet holds only the policies that name Action::"read_tool" in their action
+	// scope. It decides tool:read visibility (see authorizeToolRead).
+	readSet *cedar.PolicySet
+	// permitErrWarned holds the policy IDs whose call_tool permit error was already logged
+	// at Warn. It is cleared by UpdatePolicies, so each error is logged once per policy set.
+	permitErrWarned sync.Map
 	// Cedar entities
 	entities cedar.EntityMap
 	// Entity factory for creating entities
@@ -202,8 +247,9 @@ type Authorizer struct {
 	// Mutex for thread safety
 	mu sync.RWMutex
 	// primaryUpstreamProvider names the upstream IDP provider whose access token
-	// is the source of JWT claims for Cedar evaluation, aside from the narrow
-	// user-profile supplement described in resolveClaims.
+	// is the primary source of JWT claims for Cedar evaluation, supplemented from
+	// the same provider's id_token — or, when that access token is opaque, replaced
+	// by it — as described in resolveClaims.
 	// When empty, claims from the token on the original client request are used,
 	// which may be a ToolHive-issued token or any other bearer token.
 	primaryUpstreamProvider string
@@ -222,13 +268,15 @@ type Authorizer struct {
 	// claimKeyLog rate-limits the diagnostic log of resolved JWT claim keys
 	// so it emits at most once per 30 seconds instead of once per authorization check.
 	claimKeyLog *syncutil.AtMost
-	// supplementLog rate-limits the warning that the upstream access token lacked
-	// profile claims. It is deliberately separate from claimKeyLog: a shared
+	// supplementLog rate-limits the debug line that the upstream access token omitted
+	// claims its id_token asserts. It is deliberately separate from claimKeyLog: a shared
 	// timer would let whichever fires first suppress the other for the rest of
 	// the window, hiding the claim-key dump on exactly the deployments that need it.
 	supplementLog *syncutil.AtMost
 	// missingIDTokenLog rate-limits the warning that the primary provider has no
-	// usable stored id_token, so profile claims cannot be supplemented at all.
+	// usable stored id_token — meaning either that no claim can be supplemented
+	// (JWT access token) or, when none is stored at all, that there is no upstream
+	// claim source (opaque access token, where an unparsable id_token denies).
 	// Separate from supplementLog because the two are mutually exclusive per
 	// request and describe opposite conditions.
 	missingIDTokenLog *syncutil.AtMost
@@ -260,21 +308,31 @@ type ConfigOptions struct {
 	// after validation for the configured embedded authorization server; then
 	// request-token claims are used.
 	//
-	// The profile claims in profileClaimsFromIDToken fall back to the SAME
-	// provider's id_token when its access token omits them (many OIDC providers
-	// assert `email` only in the id_token), so `principal has claim_email` keeps
-	// meaning "this upstream asserted an email". Every other claim, including all
-	// group/role/scope claims, comes from the upstream access token or not at all.
+	// Any claim that access token omits falls back to the SAME provider's id_token,
+	// apart from those named in idTokenClaimsNeverSupplemented (token-describing
+	// claims, the delegated grant such as `scope`/`scp`, and `sub`). Providers
+	// routinely split what they assert across the two tokens, so this is what makes
+	// `principal has claim_email` and `principal in THVGroup::"..."` mean "this
+	// upstream asserted it" rather than "this upstream asserted it in one particular
+	// token". Precedence is fill-only: a claim the access token asserts is never
+	// overwritten or extended. See resolveClaims for the rationale and its limits.
+	//
 	// The sole nil-map exception uses only request-token claims because no upstream
 	// provider credential exists, never as a substitute for another provider's
 	// credentials.
 	//
 	// Separately from that exception: when the provider's access token is present
-	// but opaque rather than JWT-shaped (Google's ya29.*, GitHub's gho_*), its
-	// claims cannot be read at all and evaluation degrades to the request token's
-	// claims, labelled claimSourceUpstreamOpaque. That is a fallback, not an
-	// exception to the fail-closed rule above — the credential is there, it just
-	// cannot be parsed. See resolveClaims for the full contract.
+	// but opaque rather than JWT-shaped (Google's ya29.*, GitHub's gho_*), it has no
+	// claims to read, so the same provider's id_token is the whole claim source —
+	// its `sub` is the principal and its other claims pass the same deny-list, and
+	// a stored id_token that does not parse fails closed. Only a provider with no
+	// stored id_token at all (a pure OAuth 2.0 upstream) degrades to the request
+	// token's claims, labelled claimSourceUpstreamOpaque.
+	// That is a fallback, not an exception to the fail-closed rule above — the
+	// credential is there, it just cannot be read. Outside those two labelled paths
+	// the ToolHive-issued token the client presented is never a claim source, so a
+	// group, role or scope claim on it grants nothing. See resolveClaims for the
+	// full contract.
 	PrimaryUpstreamProvider string `json:"primary_upstream_provider,omitempty" yaml:"primary_upstream_provider,omitempty"`
 
 	// GroupClaimName is the JWT claim key that contains group membership for the
@@ -394,20 +452,12 @@ func NewCedarAuthorizer(options ConfigOptions, serverName string) (authorizers.A
 		multiValuedClaims:       options.MultiValuedClaims,
 	}
 
-	// Load policies
-	if len(options.Policies) == 0 {
-		return nil, ErrNoPolicies
+	policySet, err := parsePolicySet(options.Policies)
+	if err != nil {
+		return nil, err
 	}
-
-	for i, policyStr := range options.Policies {
-		var policy cedar.Policy
-		if err := policy.UnmarshalCedar([]byte(policyStr)); err != nil {
-			return nil, fmt.Errorf("failed to parse policy %d: %w", i, err)
-		}
-
-		policyID := cedar.PolicyID(fmt.Sprintf("policy%d", i))
-		authorizer.policySet.Add(policyID, &policy)
-	}
+	authorizer.policySet = policySet
+	authorizer.readSet = readToolPolicySet(policySet)
 
 	// Load entities if provided
 	if options.EntitiesJSON != "" {
@@ -436,28 +486,62 @@ func NewCedarAuthorizer(options ConfigOptions, serverName string) (authorizers.A
 	return authorizer, nil
 }
 
+// parsePolicySet parses and compiles a slice of single-statement Cedar policy
+// entries into a PolicySet. Each entry is parsed via PolicyList.UnmarshalCedar
+// rather than Policy.UnmarshalCedar because Policy.UnmarshalCedar stops at the
+// first semicolon and ignores any trailing statements or tokens.
+func parsePolicySet(policies []string) (*cedar.PolicySet, error) {
+	if len(policies) == 0 {
+		return nil, ErrNoPolicies
+	}
+
+	policySet := cedar.NewPolicySet()
+	for i, policyStr := range policies {
+		policy, err := parseSinglePolicy(policyStr)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse policy %d: %w", i, err)
+		}
+
+		policyID := cedar.PolicyID(fmt.Sprintf("policy%d", i))
+		policySet.Add(policyID, policy)
+	}
+	return policySet, nil
+}
+
+func parseSinglePolicy(policyStr string) (*cedar.Policy, error) {
+	var list cedar.PolicyList
+	if err := list.UnmarshalCedar([]byte(policyStr)); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidPolicy, err)
+	}
+	switch len(list) {
+	case 0:
+		return nil, fmt.Errorf("%w: policy entry contains no statements", ErrInvalidPolicy)
+	case 1:
+		return list[0], nil
+	default:
+		return nil, fmt.Errorf(
+			"%w: policy entry contains %d statements, expected 1",
+			ErrInvalidPolicy, len(list),
+		)
+	}
+}
+
 // UpdatePolicies updates the Cedar policies.
 func (a *Authorizer) UpdatePolicies(policies []string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if len(policies) == 0 {
-		return ErrNoPolicies
-	}
-
-	newPolicySet := cedar.NewPolicySet()
-
-	for i, policyStr := range policies {
-		var policy cedar.Policy
-		if err := policy.UnmarshalCedar([]byte(policyStr)); err != nil {
-			return fmt.Errorf("failed to parse policy %d: %w", i, err)
-		}
-
-		policyID := cedar.PolicyID(fmt.Sprintf("policy%d", i))
-		newPolicySet.Add(policyID, &policy)
+	newPolicySet, err := parsePolicySet(policies)
+	if err != nil {
+		return err
 	}
 
 	a.policySet = newPolicySet
+	a.readSet = readToolPolicySet(newPolicySet)
+	a.permitErrWarned.Range(func(k, _ any) bool {
+		a.permitErrWarned.Delete(k)
+		return true
+	})
 	return nil
 }
 
@@ -517,7 +601,9 @@ func (a *Authorizer) GetEntityFactory() *EntityFactory {
 // default group entity type — see ConfigOptions.GroupEntityType) require that
 // group parent entities are included in the entity map. See #4768 for the group
 // parent wiring that will set these up via CreatePrincipalEntity.
-// - entities: Optional Cedar entity map with attributes
+// - entities: Optional Cedar entity map with attributes. It is merged with the
+// configured entities: for a UID present in both, the parents are unioned and
+// a configured attribute or tag wins over a request one with the same key.
 func (a *Authorizer) IsAuthorized(
 	principal, action, resource string,
 	contextMap map[string]interface{},
@@ -526,32 +612,53 @@ func (a *Authorizer) IsAuthorized(
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
+	decision, diagnostic, err := a.evaluate(a.policySet, principal, action, resource, contextMap, entities...)
+	if err != nil {
+		return false, err
+	}
+
+	// Check if the Diagnostic contains any errors
+	if len(diagnostic.Errors) > 0 {
+		return false, fmt.Errorf("authorization error: %v", diagnostic.Errors)
+	}
+	return decision == cedar.Allow, nil
+}
+
+// evaluate runs one Cedar request against ps and returns the raw decision and
+// diagnostic. The caller must hold a.mu (read or write). Errors reported by Cedar
+// are returned in the diagnostic, not as an error, so callers decide how to treat them.
+func (a *Authorizer) evaluate(
+	ps *cedar.PolicySet,
+	principal, action, resource string,
+	contextMap map[string]interface{},
+	entities ...cedar.EntityMap,
+) (cedar.Decision, cedar.Diagnostic, error) {
 	if principal == "" {
-		return false, ErrMissingPrincipal
+		return cedar.Deny, cedar.Diagnostic{}, ErrMissingPrincipal
 	}
 
 	if action == "" {
-		return false, ErrMissingAction
+		return cedar.Deny, cedar.Diagnostic{}, ErrMissingAction
 	}
 
 	if resource == "" {
-		return false, ErrMissingResource
+		return cedar.Deny, cedar.Diagnostic{}, ErrMissingResource
 	}
 
 	// Parse principal, action, and resource
 	principalType, principalID, err := parseCedarEntityID(principal)
 	if err != nil {
-		return false, err
+		return cedar.Deny, cedar.Diagnostic{}, err
 	}
 
 	actionType, actionID, err := parseCedarEntityID(action)
 	if err != nil {
-		return false, err
+		return cedar.Deny, cedar.Diagnostic{}, err
 	}
 
 	resourceType, resourceID, err := parseCedarEntityID(resource)
 	if err != nil {
-		return false, err
+		return cedar.Deny, cedar.Diagnostic{}, err
 	}
 
 	// Create context record
@@ -565,21 +672,13 @@ func (a *Authorizer) IsAuthorized(
 		Context:   contextRecord,
 	}
 
-	// Use the provided entities if available, otherwise use the default entities
+	// Use the provided entities if available, otherwise use the default entities.
+	// Request entities are merged into the configured ones (see mergeEntities), so
+	// an entity defined in entities_json keeps its attributes and parents when the
+	// request builds an entity with the same UID.
 	entityMap := a.entities
 	if len(entities) > 0 && entities[0] != nil {
-		// Merge the request entities with the default entities
-		// This allows policies to reference both the request-specific entities
-		// and any global entities defined in the authorizer
-		mergedEntities := make(cedar.EntityMap)
-		for k, v := range a.entities {
-			mergedEntities[k] = v
-		}
-		for k, v := range entities[0] {
-			mergedEntities[k] = v
-		}
-
-		entityMap = mergedEntities
+		entityMap = mergeEntities(a.entities, entities[0])
 	}
 
 	// Debug logging for authorization
@@ -587,18 +686,11 @@ func (a *Authorizer) IsAuthorized(
 		"principal", req.Principal, "action", req.Action, "resource", req.Resource)
 	slog.Debug("cedar context", "context", req.Context)
 
-	// Check authorization
-	decision, diagnostic := cedar.Authorize(a.policySet, entityMap, req)
+	decision, diagnostic := cedar.Authorize(ps, entityMap, req)
 
 	// Log the decision
 	slog.Debug("cedar decision", "decision", decision, "diagnostic", diagnostic)
-
-	// Cedar's Authorize returns a Decision and a Diagnostic
-	// Check if the Diagnostic contains any errors
-	if len(diagnostic.Errors) > 0 {
-		return false, fmt.Errorf("authorization error: %v", diagnostic.Errors)
-	}
-	return decision == cedar.Allow, nil
+	return decision, diagnostic, nil
 }
 
 // resolveClaims determines which JWT claims to use for Cedar policy evaluation,
@@ -613,10 +705,13 @@ func (a *Authorizer) IsAuthorized(
 //
 // When primaryUpstreamProvider is set (the embedded auth server path), the claim
 // source is that provider's upstream credentials — and only that provider's. Its
-// access token is primary; the profile claims listed in profileClaimsFromIDToken
-// fall back to the same provider's id_token when the access token does not carry
-// them, because many OIDC providers assert `email` only in the id_token and the
-// access token alone was therefore a deny-all trap (#5916).
+// access token is primary; every claim the access token does not carry falls back
+// to the same provider's id_token, apart from the narrow set named in
+// idTokenClaimsNeverSupplemented. Providers routinely split what they assert
+// across the two tokens, and reading only the access token was a deny-all trap
+// twice over: for `email`, asserted in the id_token only by many OIDC providers
+// (#5916), and for group membership, likewise asserted in the id_token only where
+// groups are a profile-scope claim (#6049).
 //
 // Both tokens belong to the same upstream provider and session: the auth
 // middleware splits a single credential bundle into Identity.UpstreamTokens and
@@ -638,32 +733,175 @@ func (a *Authorizer) IsAuthorized(
 // The ToolHive-issued token the client presented is otherwise deliberately NOT a
 // claim source here, even though it mirrors a name/email — in a multi-upstream chain
 // those belong to the first configured upstream, which need not be the pinned
-// provider, so using them could attribute one IdP's email to another.
+// provider, so using them could attribute one IdP's email to another. The one
+// other exception is the last-resort opaque case below. (AuthorizeWithJWTClaims
+// does read that token's `client_id` and scopes, but only into the separately
+// named presentedClientIDAttr and presentedScopesAttr, never as claim_*.)
 //
-// The supplement is restricted to profileClaimsFromIDToken rather than merging
-// the two token bodies. Read this before widening it:
+// # Opaque access tokens
 //
-//   - An id_token's registered claims (`iss`, `aud`, `exp`, `nonce`, `at_hash`,
-//     `azp`) describe that token, not the user. Merging them would overwrite the
-//     access token's own `aud`/`exp` with values that mean something different.
-//   - Authorization-bearing claims (`groups`, `roles`, `scope`) are left alone for
-//     now. Taking them from this provider's id_token would be provenance-correct —
-//     unlike taking them from the ToolHive-issued token, which must never happen —
-//     but it would newly grant requests that deny today, so it belongs in its own
-//     change rather than riding along with a deny-all fix.
-//   - `sub` is excluded because it becomes the Cedar principal entity ID rather
-//     than an attribute, and Cedar has no `has`-style guard in the principal
-//     position. An access token without `sub` violates RFC 9068; failing closed
-//     with ErrMissingPrincipal beats silently choosing a principal.
+// When the pinned provider's access token is opaque rather than JWT-shaped
+// (Google's ya29.*, GitHub's gho_*) it carries no claims to read, so the same
+// provider's id_token is the whole claim source (claimsForOpaqueUpstreamToken):
+// its `sub` is the Cedar principal and its other claims pass the same deny-list
+// as the supplement below, labelled claimSourceUpstreamPrefix + provider. This
+// keeps the principal on the upstream subject and every claim attributed to the
+// pinned provider, which the two branches used to disagree about (#6048).
 //
-// An access-token value always wins, so a claim the access token does assert can
-// never be shadowed. A claim absent from both tokens stays absent, so `has`-guarded
-// policies still fail closed.
+// A deliberate trade-off: the claims only the ToolHive-issued token carries are no
+// longer visible to policies on this path. Those are `client_id` (session.New in
+// pkg/authserver/server/session), fosite's `scp` (the granted scopes) and its
+// `iss`/`aud`/`exp`/`iat`/`jti`, and — when the subject-identifier audience
+// opt-in applies (applySubjectIdentifier in pkg/authserver/server/handlers) —
+// `sub_id` and `https://toolhive.dev/upstream_subject`. (`tsid` never reached
+// Cedar: claimsToIdentity strips it. `authorization_details` appears only on
+// token-exchange and ID-JAG grants, which carry no token session and so never take
+// this path.) That matches the JWT branch, which never had those either: neither
+// upstream token carries this auth server's client_id, and any `client_id` an
+// upstream access token asserts is the auth server's own registration at that
+// upstream, not the calling MCP client.
 //
-// The id_token is used without checking `exp`, deliberately: it is read as a record
-// of what the upstream asserted at login, not presented as a credential, and
-// rejecting it once expired would flip a policy from permit to deny mid-session.
-// See Identity.UpstreamIDTokens for that contract and its two consumers.
+// The loss does NOT uniformly fail toward deny. A permit gated on one of those
+// claims stops matching, which denies. But a forbid gated on one — `forbid ...
+// when { principal has claim_client_id && principal.claim_client_id == "x" }` —
+// or a `forbid(principal == Client::"<internal-user-id>", ...)` stops firing, so
+// a request that used to be denied can now be permitted. Pinned by
+// TestAuthorizeWithJWTClaims_OpaqueIDTokenPathDropsRequestOnlyClaims. The
+// migration path is presentedClientIDAttr and presentedScopesAttr
+// (thv_client_id, thv_scopes), which carry the presented token's client and
+// scopes on every path, this one included; rewrite such a forbid against them.
+//
+// A stored id_token that does not parse denies, just as a JWT-shaped access token
+// that does not parse does, since falling back would change the principal.
+//
+// A pinned provider whose access token is opaque AND that has no stored id_token
+// has no upstream claim source at all. That is a pure OAuth 2.0 upstream
+// (pkg/authserver/upstream/oauth2.go) never asked for `openid`, whose identity is
+// resolved from a userinfo endpoint and never lands in an id_token; an OIDC
+// upstream always has one. For that configuration ALONE the request token's
+// claims are used, labelled claimSourceUpstreamOpaque, exactly as before #6048 —
+// so the Cedar principal is ToolHive's internal user ID and the profile claims
+// are the auth server's mirror of the FIRST configured upstream. Failing closed
+// instead would deny every request on those deployments with nothing an operator
+// could configure to recover, which is the deny-all trap #5916 was; the weaker
+// attribution is the lesser harm, and a rate-limited WARN names the provider.
+// This leaves #6048's own multi-upstream example unresolved: with
+// upstreamProviders [okta, github] and github pinned as a `type: oauth2`
+// upstream, the mirrored name/email are okta's and the principal is the internal
+// user ID. Fixing that needs the upstream subject projected onto Identity (#6053).
+//
+// # Why the supplement is a deny-list, and why group and role claims are admitted
+//
+// The id_token may supply any claim except those in idTokenClaimsNeverSupplemented,
+// so `groups` and `roles` are admitted and `scope` is not.
+//
+// For facts about the user (email, name, tenant, object ID) the two tokens agree,
+// but group and role claims are not facts about the user alone: every major IdP
+// computes them per client or per audience. Entra builds the access token from the
+// resource API's registration and the id_token from the client's
+// (groupMembershipClaims, app roles and optional claims are all per registration);
+// Okta configures group claims per token type, authorization server and app; Auth0
+// Actions set each token's claims separately; Keycloak resolves
+// realm_access/resource_access through the requesting client's role scope
+// mappings. So a group or role claim filled from the id_token is the answer for
+// ToolHive's own client registration, not the resource API's. That is the model:
+// when the access token carries no group or role claim, ToolHive's client
+// registration at the IdP is authoritative for them, and group filters, app roles
+// and client scopes are configured there. groupClaimsToWithhold keeps the two
+// registrations' answers from being combined in one decision.
+//
+// Three further points:
+//
+//   - Provenance does not distinguish the two tokens. They are projections of one
+//     credential bundle from one authentication event at one provider (see above),
+//     so `groups` read from the id_token is asserted by exactly the same IdP as
+//     `groups` read from the access token. The objection that ruled this out in
+//     #5916 was that claims must not come from the ToolHive-ISSUED token; that
+//     still holds and is still enforced — the issued token is not read here at all.
+//   - An allow-list cannot express the requirement, so it is not merely narrower,
+//     it is wrong. The claim carrying group membership is named by the deployment,
+//     not by ToolHive: GroupClaimName and RoleClaimName are user-configured, and
+//     Auth0/Okta put it under URI-style names such as
+//     "https://example.com/groups". No fixed list can enumerate names ToolHive
+//     does not choose, and every name missing from one denies silently — the
+//     defect shape of both #5916 and #6049. The rule instead names the claims
+//     that must NEVER be read (idTokenClaimsNeverSupplemented) and
+//     admits the rest.
+//   - The deny-list is not empty because some claims describe a token or the
+//     authority it carries rather than the user; idTokenClaimsNeverSupplemented
+//     explains each entry, including why a scope is not symmetric between the
+//     tokens.
+//
+// # Precedence is fill-only, deliberately not union
+//
+// A claim the access token asserts is used verbatim and is never overwritten or
+// extended, set-valued claims included. So a provider asserting a PARTIAL `groups`
+// list in its access token and the full list in its id_token keeps the partial
+// one. That is intentional: per-application claim filtering (Okta group filters,
+// Entra group-claim configuration) is applied when the token is minted for a
+// given audience, so the access token's list is the provider's answer to "which
+// of this user's groups are relevant to this resource server". Unioning in the
+// id_token's list — minted for ToolHive's own auth-server client — would restore
+// groups the provider chose to withhold from this audience. A deployment wanting
+// the fuller list should have the upstream assert it in the access token.
+//
+// Fill-only does not contradict or extend a claim the access token asserts,
+// but it does supply one the access token leaves out, and that has three
+// consequences:
+//
+//   - Group and role claims are filled as a unit (groupClaimsToWithhold): if
+//     the access token asserts any claim group extraction reads, the id_token
+//     fills none of them. Per-claim filling would let one decision combine the
+//     access token's `groups` with the id_token's `roles`, and a filled default
+//     name could win the first-match default loop over the one the access
+//     token asserted.
+//   - When a per-audience filter matches none of the user's groups, providers
+//     typically omit the claim rather than emit an empty list, and the client
+//     registration's list is then filled in. A deployment relying on such a
+//     filter to withhold group membership from this resource server should apply
+//     the same filter to ToolHive's client registration, have the upstream emit
+//     an empty claim, or keep groups out of the id_token.
+//   - App roles follow the same rule. In Entra ID, `roles` lists the user's
+//     assignments on the app the token was minted for: the resource API in the
+//     access token, ToolHive's auth-server client in the id_token. Entra omits
+//     `roles` when the user has none on the resource, so with no group or role
+//     claim in the access token the client app's roles are filled in. Assign app
+//     roles on the client registration with that in mind, or use one
+//     registration for both.
+//
+// A claim absent from both tokens stays absent, so `has`-guarded policies still
+// fail closed.
+//
+// # Freshness
+//
+// The id_token is used without checking `exp`, deliberately: it is read as a
+// record of what the upstream asserted at login, not presented as a
+// credential, and rejecting it once expired would flip a policy from permit to
+// deny mid-session. See Identity.UpstreamIDTokens for that contract and its two
+// consumers.
+//
+// Group claims filled from the id_token are therefore only as fresh as the stored
+// id_token. An expired one triggers an upstream refresh even while the access
+// token is valid (upstreamtoken.InProcessService), and Entra, Okta, Auth0 and
+// Keycloak return a new id_token on refresh when `openid` was requested, so for
+// them the filled groups track the provider at about the id_token's lifetime.
+// A provider that does not rotate the id_token on refresh, or a refresh that
+// fails, leaves the old one in place, and its groups keep granting for as long
+// as the session is kept alive: RefreshTokenLifespan is renewed on every
+// refresh, so it bounds only idle sessions. Enforcing `exp` is not the remedy —
+// it would flip permit to deny mid-session for every user rather than only the
+// revoked one.
+//
+// Revoking a user's last group interacts with this. Keycloak (and apparently
+// Entra) omit `groups` when the user has none instead of sending an empty list,
+// so the refreshed access token then carries no group claim and the id_token is
+// consulted. Both providers return a new id_token on that same refresh, and it
+// omits `groups` too, so nothing stale is filled. A stale list survives only
+// where such a provider does not rotate the id_token or the refresh fails;
+// keeping groups out of the id_token closes that case. Microsoft also advises
+// against relying on an id_token returned by a refresh for authorization, so on
+// Entra prefer group and role claims in the access token, configured on the
+// resource API's registration.
 func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, string, error) {
 	requestClaims := jwt.MapClaims(identity.Claims)
 
@@ -706,21 +944,11 @@ func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, stri
 		// Distinguish "not JWT-shaped" (opaque OAuth 2.0 access token —
 		// Google's ya29.*, GitHub's gho_*, etc.) from "JWT-shaped but
 		// malformed/tampered" (a JWT with three segments that fails to
-		// parse). Only fall back for the former; preserve the deny for
-		// the latter so a tampered upstream JWT cannot bypass policy.
-		//
-		// Policies that reference upstream-only claims (groups, hd, custom
-		// namespaced claims) see those attributes as absent on this branch and
-		// must be authored defensively (`principal has claim_groups && ...`).
+		// parse). Only the former reads another claim source (the
+		// provider's id_token, else the request token); preserve the deny
+		// for the latter so a tampered upstream JWT cannot bypass policy.
 		if !looksLikeJWT(upstreamToken) {
-			// The Warn shares claimKeyLog with logClaimKeys below so a busy
-			// Google/GitHub deployment does not emit one line per tool call.
-			a.claimKeyLog.Do(func() {
-				slog.Warn("upstream token is not a JWT; falling back to request-token claims for Cedar evaluation",
-					"provider", a.primaryUpstreamProvider)
-			})
-			a.logClaimKeys(claimSourceUpstreamOpaque, requestClaims)
-			return requestClaims, claimSourceUpstreamOpaque, nil
+			return a.claimsForOpaqueUpstreamToken(identity, requestClaims)
 		}
 		return nil, "", fmt.Errorf("failed to parse upstream token for provider %q: %w",
 			a.primaryUpstreamProvider, err)
@@ -732,9 +960,78 @@ func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, stri
 	return merged, source, nil
 }
 
-// supplementFromIDToken returns upstreamClaims with the profileClaimsFromIDToken
-// it lacks filled in from the primary provider's stored id_token, logging what it
-// did. upstreamClaims is not mutated.
+// claimsForOpaqueUpstreamToken returns the claim set to evaluate, and its
+// claim-source label, when the pinned provider's access token is opaque and so
+// carries no claims of its own.
+//
+// The same provider's id_token is then the whole claim source. Its claims pass
+// through mergeIDTokenClaims over an empty access-token claim set — the same
+// deny-list the JWT branch's supplement applies, so both branches admit the same
+// claim names, and with no access-token claims groupClaimsToWithhold has nothing
+// to withhold. `sub` is then copied in explicitly: idTokenClaimsNeverSupplemented
+// names it because it must never supplement an access token's `sub`, and here
+// there is none to override — the id_token is the only claim source, for the
+// same provider and session.
+//
+// `exp` is not checked, as elsewhere in this file — see Identity.UpstreamIDTokens.
+//
+// A stored id_token that does not parse is an error, so the request is denied.
+// Falling back would silently switch the principal to ToolHive's internal user
+// ID, so a `forbid(principal == Client::"<upstream-subject>", ...)` would stop
+// matching and a broad permit would apply — the same reason resolveClaims denies
+// a JWT-shaped access token that does not parse. Only a provider with no stored
+// id_token at all falls back to requestClaims; resolveClaims explains why.
+//
+// What the id_token is trusted for: an OIDC upstream verified it at login
+// (upstream/oidc.go). A pure OAuth 2.0 upstream stores whatever id_token the token
+// response carried (convertOAuth2Token in pkg/authserver/upstream/oauth2.go)
+// without checking its signature, `iss`, `aud` or nonce, and its `sub` is never
+// compared with the subject resolved from userinfo. It arrived on the same TLS
+// token-endpoint response as the access token, so it is trusted exactly as far as
+// the unverified claims of a JWT access token already are on the JWT branch
+// (parseUpstreamJWTClaims); an operator who wants a verified id_token configures
+// the provider as an OIDC upstream. Cross-checking `sub` against the session's
+// recorded upstream subject needs that subject on Identity (#6053).
+func (a *Authorizer) claimsForOpaqueUpstreamToken(
+	identity *auth.Identity, requestClaims jwt.MapClaims,
+) (jwt.MapClaims, string, error) {
+	idToken := identity.UpstreamIDTokens[a.primaryUpstreamProvider] // nil map safe in Go
+	if idToken == "" {
+		// Shares missingIDTokenLog with supplementFromIDToken: both report that the
+		// provider has no stored id_token, and a request takes only one of the two
+		// paths, so neither starves the other.
+		a.missingIDTokenLog.Do(func() {
+			slog.Warn("no upstream ID token stored for provider with an opaque access token; "+
+				"falling back to the claims of the ToolHive-issued token, so the Cedar principal is "+
+				"ToolHive's internal user ID rather than the upstream subject",
+				"provider", a.primaryUpstreamProvider)
+		})
+		a.logClaimKeys(claimSourceUpstreamOpaque, requestClaims)
+		return requestClaims, claimSourceUpstreamOpaque, nil
+	}
+
+	idTokenClaims, err := parseUpstreamJWTClaims(idToken)
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to parse upstream ID token for provider %q: %w",
+			a.primaryUpstreamProvider, err)
+	}
+
+	claims, _ := mergeIDTokenClaims(jwt.MapClaims{}, idTokenClaims, nil)
+	// An id_token without `sub` violates OIDC Core 1.0 §2, and leaving the key
+	// absent makes AuthorizeWithJWTClaims fail closed with ErrMissingPrincipal
+	// rather than pick a principal from the ToolHive-issued token.
+	if sub, ok := idTokenClaims["sub"]; ok {
+		claims["sub"] = sub
+	}
+
+	source := claimSourceUpstreamPrefix + a.primaryUpstreamProvider
+	a.logClaimKeys(source, claims)
+	return claims, source, nil
+}
+
+// supplementFromIDToken returns upstreamClaims with the claims it lacks filled in
+// from the primary provider's stored id_token, logging what it did.
+// idTokenClaimsNeverSupplemented is withheld. upstreamClaims is not mutated.
 //
 // A provider with no stored id_token (an OAuth 2.0 upstream that was never asked
 // for `openid`, so nothing was captured at login) yields no supplement: the claims
@@ -746,10 +1043,9 @@ func (a *Authorizer) supplementFromIDToken(identity *auth.Identity, upstreamClai
 	idToken := identity.UpstreamIDTokens[a.primaryUpstreamProvider] // nil map safe in Go
 	if idToken == "" {
 		a.missingIDTokenLog.Do(func() {
-			slog.Warn("no upstream ID token stored for provider; policies referencing profile claims "+
+			slog.Warn("no upstream ID token stored for provider; policies referencing claims "+
 				"the access token omits will deny",
-				"provider", a.primaryUpstreamProvider,
-				"profile_claims", profileClaimsFromIDToken)
+				"provider", a.primaryUpstreamProvider)
 		})
 		return upstreamClaims
 	}
@@ -760,23 +1056,27 @@ func (a *Authorizer) supplementFromIDToken(identity *auth.Identity, upstreamClai
 		// reference its claims must keep working. An unparsable id_token means no
 		// supplement, which denies exactly the policies that needed it.
 		a.missingIDTokenLog.Do(func() {
-			slog.Warn("upstream ID token for provider is not a parsable JWT; not supplementing profile claims",
+			slog.Warn("upstream ID token for provider is not a parsable JWT; not supplementing claims from it",
 				"provider", a.primaryUpstreamProvider,
 				"error", err)
 		})
 		return upstreamClaims
 	}
 
-	merged, filled := supplementProfileClaims(upstreamClaims, idTokenClaims)
+	merged, filled := mergeIDTokenClaims(upstreamClaims, idTokenClaims,
+		a.groupClaimsToWithhold(upstreamClaims))
 	if len(filled) > 0 {
+		// DEBUG because filling from the id_token is the designed path, and
+		// nearly every OIDC id_token carries profile claims the access token omits.
 		// Rate-limited on its own timer, not claimKeyLog: sharing one would let
-		// this Warn consume the window and permanently starve the claim-key dump
+		// this line consume the window and permanently starve the claim-key dump
 		// in resolveClaims, which is what you want when debugging a denying policy.
 		//
-		// Claim keys only — never claim values, which hold user PII.
+		// Claim keys only — never claim values, which hold user PII (and, for a
+		// group claim, the user's organizational placement).
 		a.supplementLog.Do(func() {
-			slog.Warn("upstream access token lacks profile claims; using the upstream ID token's values "+
-				"for Cedar evaluation",
+			slog.Debug("upstream access token omits claims the upstream ID token asserts; using the "+
+				"ID token's values for Cedar evaluation",
 				"provider", a.primaryUpstreamProvider,
 				"claims", filled)
 		})
@@ -784,60 +1084,178 @@ func (a *Authorizer) supplementFromIDToken(identity *auth.Identity, upstreamClai
 	return merged
 }
 
-// OIDC Core 1.0 §5.1 standard claim names, declared here rather than borrowed
-// from another package. What this code reads is an upstream provider's id_token,
-// so these are wire names fixed by the OIDC spec — not names ToolHive chooses.
-// Anchoring them to a ToolHive constant would invert the dependency: renaming that
-// constant would silently change which claim Cedar reads out of a third party's
-// token. Two literals also do not justify pulling an authorization-server
-// dependency tree into the authorizer.
-const (
-	oidcNameClaim  = "name"
-	oidcEmailClaim = "email"
-)
-
-// profileClaimsFromIDToken are the OIDC Core §5.1 profile claims that may be read
-// from the primary provider's id_token when its access token omits them. They
-// coincide with the two claims the embedded auth server extracts from that same
-// id_token: pkg/authserver/upstream/oidc.go reads them by their OIDC names, and the
-// callback handler then passes them to session.New
-// (pkg/authserver/server/handlers/callback.go). Both sides key off the wire names
-// independently — a shared reliance on the spec, not a coupling. If the auth server
-// ever mirrors more, adding it here is a separate, deliberate decision.
+// groupClaimsToWithhold returns the claim names the id_token must not fill for
+// this access token: every claim group extraction reads, or none of them.
 //
-// Widening this list widens what can satisfy a policy — see resolveClaims first.
-var profileClaimsFromIDToken = []string{oidcNameClaim, oidcEmailClaim}
+// Group and role claims come from one token as a unit. When the access token
+// asserts any claim group extraction would use (GroupClaimName, RoleClaimName or
+// one of defaultGroupClaimNames, holding a recognized array — the same test
+// extractGroups applies), none of them is filled from the id_token. Filling
+// them per claim would let one decision combine the resource API's answer with
+// ToolHive's client registration's: the access token's `groups` with the
+// id_token's `roles`, or, with GroupClaimName set, the id_token's list replacing
+// the access token's `roles` as the group set. It would also let a filled default
+// name win the first-match default loop and hide the claim the access token
+// asserted. When the access token asserts none of them, the id_token supplies
+// them all, which is the #6049 case.
+//
+// A null or scalar value is skipped by extraction, so it does not count as an
+// assertion. For a dot-separated name such as "realm_access.roles", the
+// top-level container is withheld too, since that is the key a fill would
+// supply. A withheld name is also absent as a claim_<name> attribute.
+func (a *Authorizer) groupClaimsToWithhold(accessTokenClaims jwt.MapClaims) []string {
+	names := a.groupClaimNames()
+	asserted := slices.ContainsFunc(names, func(name string) bool {
+		v := resolveNestedClaim(accessTokenClaims, name)
+		if v == nil {
+			return false
+		}
+		groups, recognized := authclaims.DecodeStringArrayLenient(v)
+		return recognized && groups != nil
+	})
+	if !asserted {
+		return nil
+	}
+	withheld := slices.Clone(names)
+	for _, name := range names {
+		if head, _, nested := strings.Cut(name, "."); nested {
+			withheld = append(withheld, head)
+		}
+	}
+	return withheld
+}
 
-// supplementProfileClaims returns a fresh claim set holding every access-token
-// claim plus, for each name in profileClaimsFromIDToken that the access token does
-// not carry, the id_token's value for that name. It also returns the sorted list of
-// names actually supplied by the id_token, for logging.
+// groupClaimNames returns every claim name group extraction reads: the
+// configured GroupClaimName and RoleClaimName, then defaultGroupClaimNames.
+func (a *Authorizer) groupClaimNames() []string {
+	names := make([]string, 0, len(defaultGroupClaimNames)+2)
+	for _, name := range []string{a.groupClaimName, a.roleClaimName} {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return append(names, defaultGroupClaimNames...)
+}
+
+// idTokenClaimsNeverSupplemented names the claims that are never read out of the
+// primary provider's id_token, whatever the access token does or does not carry.
+// Everything else that id_token asserts is admitted — resolveClaims explains why
+// the rule is a deny-list rather than an allow-list, and why that admits
+// group/role claims. These are wire names fixed by the RFCs, OIDC Core 1.0 and
+// the providers that emit them, not names ToolHive chooses, so they are spelled
+// literally here rather than borrowed from an authorization-server constant:
+// anchoring them to a ToolHive constant would let renaming it silently change
+// which claim Cedar reads out of a third party's token. Because the list is a
+// deny-list, a token-describing claim missing from it is filled silently, so it
+// covers the provider-specific ones Entra ID, Okta, Auth0 and Keycloak emit, not
+// only the standardized names.
+//
+// Exactly three categories belong here, and the list is meant to stay closed:
+//
+//   - Claims describing the id_token itself, or the request that minted it, rather
+//     than the user or their login. Their subject is a token whose audience is
+//     ToolHive's own auth-server client, so filling one would answer a policy's
+//     question about the presented access token with a fact about a different
+//     token. `aud` and `exp` are the sharp cases — a gate on the resource-server
+//     audience, or on token lifetime, would silently read the id_token's — and
+//     `client_id`/`azp` the subtle ones, since they would report ToolHive's own
+//     client rather than the one that made the request. Token-type and
+//     token-binding claims belong here for the same reason.
+//   - The delegated grant. `scope` and `scp` are the one place where the
+//     deny-list is doing real work rather than avoiding confusion, so the
+//     distinction from a group claim matters. A group claim is the provider's
+//     answer about the USER for one client registration, and resolveClaims
+//     explains when ToolHive's registration is the one that answers. A scope is
+//     the AUTHORITY THIS TOKEN CARRIES, and the only token whose authority is at
+//     issue is the access token that was presented. Providers do not emit
+//     `scope` in an id_token per spec, but where one appears it can reflect what
+//     was REQUESTED rather than what was granted — and requested-minus-granted
+//     is routine, not theoretical, since granular/incremental consent lets a
+//     user approve a subset of the scopes the client asked for. Supplementing it
+//     would then match a `claimset_scp.containsAny(...)` gate on authority the
+//     access token does not actually carry. Never infer authority from a token
+//     that is not the one bearing it. Unlike a group claim name, these two are
+//     standardized names (RFC 8693/9068 `scope`, Entra `scp`), so excluding them
+//     by name is an effective control rather than a cosmetic one — the reason an
+//     allow-list had to go for groups does not transfer here. RFC 8693's
+//     `act`/`may_act` and RFC 9396's `authorization_details` are excluded on the
+//     same grounds: they describe delegation or authority a token carries.
+//   - `sub`, because it becomes the Cedar principal entity ID rather than an
+//     attribute, and Cedar has no `has`-style guard in the principal position. An
+//     access token without `sub` violates RFC 9068; failing closed with
+//     ErrMissingPrincipal beats silently choosing a principal. Pinned by
+//     TestAuthorizeWithJWTClaims_PrincipalStaysUpstreamSourced. An opaque access
+//     token is a different case, not an exception: it asserts nothing, so there
+//     is no access-token `sub` to override, and claimsForOpaqueUpstreamToken
+//     takes `sub` from the id_token as the subject of the only claim source.
+//
+// Claims describing the LOGIN rather than the token — `auth_time`, `acr`, `amr` —
+// are deliberately absent: both tokens come out of one authentication event, so
+// the id_token's values describe the same login the access token's would, and none
+// of them asserts an authority the way a scope does.
+var idTokenClaimsNeverSupplemented = map[string]struct{}{
+	// RFC 7519 §4.1 registered claims.
+	"iss": {}, "aud": {}, "exp": {}, "nbf": {}, "iat": {}, "jti": {},
+	// OIDC Core 1.0 §2 and §3.3.2.11 id_token claims, plus RFC 9068 §2.2's
+	// `client_id` and OIDC front/back-channel logout's `sid`.
+	"nonce": {}, "at_hash": {}, "c_hash": {}, "s_hash": {}, "azp": {},
+	"sid": {}, "client_id": {},
+	// Token-type, token-version and token-binding claims: JWT `typ`, Cognito
+	// `token_use`, Entra `uti`/`rh`/`idtyp`, Entra and Okta `ver`, and RFC 7800
+	// `cnf`.
+	"typ": {}, "token_use": {}, "uti": {}, "rh": {}, "idtyp": {}, "ver": {}, "cnf": {},
+	// The requesting client and how it authenticated, relatives of `azp` and
+	// `client_id`: Entra v1 `appid`/`appidacr` and v2 `azpacr`, Okta `cid`, Auth0
+	// `gty`, and Keycloak `allowed-origins` (client configuration).
+	"appid": {}, "appidacr": {}, "azpacr": {}, "cid": {}, "gty": {}, "allowed-origins": {},
+	// Session and capability claims about the token: Keycloak `session_state` (the
+	// same value as `sid`), and Entra `xms_cc`/`acrs`, whose presence the
+	// resource server controls.
+	"session_state": {}, "xms_cc": {}, "acrs": {},
+	// The delegated grant: RFC 8693/9068 `scope`, Entra `scp`, RFC 8693
+	// `act`/`may_act`, and RFC 9396 `authorization_details`, which has the same
+	// requested-versus-granted problem as `scope`.
+	"scope": {}, "scp": {}, "act": {}, "may_act": {}, "authorization_details": {},
+	// The Cedar principal, not an attribute.
+	"sub": {},
+}
+
+// mergeIDTokenClaims returns a fresh claim set holding every access-token
+// claim plus, for each id_token claim that the access token does not carry and that
+// is in neither idTokenClaimsNeverSupplemented nor withheld, the id_token's value.
+// It also returns the sorted list of names actually supplied by the id_token, for
+// logging. withheld carries per-request exclusions (groupClaimsToWithhold).
+//
+// Precedence is fill-only: an access-token claim is never overwritten or extended,
+// so a claim the access token does assert can neither be shadowed nor unioned with
+// the id_token's value. Absent claims are never fabricated either: a name missing
+// from both tokens is missing from the result, which keeps `has`-guarded policies
+// failing closed. See resolveClaims for the rationale and its limits.
 //
 // Neither input is mutated and the result aliases neither, so the caller may hand
-// it to code that adds synthetic keys. Absent claims are never fabricated: a name
-// missing from both tokens is missing from the result, which keeps `has`-guarded
-// policies failing closed.
-func supplementProfileClaims(accessTokenClaims, idTokenClaims jwt.MapClaims) (merged jwt.MapClaims, filled []string) {
-	merged = make(jwt.MapClaims, len(accessTokenClaims)+len(profileClaimsFromIDToken))
+// it to code that adds synthetic keys.
+func mergeIDTokenClaims(
+	accessTokenClaims, idTokenClaims jwt.MapClaims, withheld []string,
+) (merged jwt.MapClaims, filled []string) {
+	merged = make(jwt.MapClaims, len(accessTokenClaims)+len(idTokenClaims))
 	for k, v := range accessTokenClaims {
 		merged[k] = v
 	}
 
-	for _, name := range profileClaimsFromIDToken {
-		if _, ok := merged[name]; ok {
-			// The access token asserted this claim; it always wins.
+	for name, v := range idTokenClaims {
+		if _, never := idTokenClaimsNeverSupplemented[name]; never || slices.Contains(withheld, name) {
 			continue
 		}
-		v, ok := idTokenClaims[name]
-		if !ok {
+		if _, ok := merged[name]; ok {
+			// The access token asserted this claim; it always wins.
 			continue
 		}
 		merged[name] = v
 		filled = append(filled, name)
 	}
 
-	// Sorted for a canonical, easily-greppable log line — profileClaimsFromIDToken
-	// is ordered for readability (name, email), not alphabetically.
+	// Sorted for a canonical, easily-greppable log line and a deterministic
+	// return value: the loop above walks a map, so iteration order is random.
 	slices.Sort(filled)
 	return merged, filled
 }
@@ -863,9 +1281,12 @@ func (a *Authorizer) logClaimKeys(source string, claims jwt.MapClaims) {
 	})
 }
 
-// parseUpstreamJWTClaims parses JWT claims from an upstream access token without
-// verifying the signature. The token was already validated by the upstream IDP
-// during the OAuth 2.0 code exchange; we only need its claims for Cedar evaluation.
+// parseUpstreamJWTClaims parses the claims of an upstream access token or id_token
+// without verifying the signature. Neither is re-validated here: both were
+// received from the upstream's token endpoint during the code exchange or a
+// refresh. An OIDC upstream verified the id_token at that point; a pure OAuth 2.0
+// upstream verified neither token (see claimsForOpaqueUpstreamToken), so the
+// claims are trusted only as far as that TLS response is.
 // Returns an error if the token is not a parseable JWT (e.g. opaque token).
 func parseUpstreamJWTClaims(tokenStr string) (jwt.MapClaims, error) {
 	parser := jwt.NewParser()
@@ -950,7 +1371,7 @@ func normalizeMultiValuedClaims(claims jwt.MapClaims, names []string) jwt.MapCla
 			// of claims), so this is intentionally a no-op. The explicit branch
 			// documents the string contract and, importantly, keeps a string
 			// value out of the default "unrecognized type" log below. This is the
-			// one place the string handling diverges from addMultiValuedClaimSets,
+			// one place the string handling diverges from multiValuedClaimElements,
 			// which collapses whitespace via strings.Fields for the Set form.
 			out[name] = val
 		case []interface{}:
@@ -984,28 +1405,90 @@ func addMultiValuedClaimSets(processed map[string]interface{}, raw jwt.MapClaims
 			continue
 		}
 
-		// The array path shares multiValuedTokens with normalizeMultiValuedClaims
-		// (string-only elements) so the Set and the joined string stay in sync.
-		// The string path deliberately differs: normalize passes the string
-		// through verbatim, whereas here strings.Fields splits it into exact
-		// elements (collapsing irregular whitespace) — the two cannot share one
-		// coercion for that reason.
-		switch val := v.(type) {
-		case string:
-			processed[claimSetPrefix+name] = strings.Fields(val)
-		case []interface{}:
-			processed[claimSetPrefix+name] = multiValuedTokens(name, val)
-		case []string:
-			processed[claimSetPrefix+name] = slices.Clone(val)
-		default:
+		elems, recognized := multiValuedClaimElements(name, v)
+		if !recognized {
 			slog.Debug("multi-valued claim has unrecognized type, omitting claimset set",
 				"claim", name, "type", fmt.Sprintf("%T", v))
+			continue
 		}
+		processed[claimSetPrefix+name] = elems
 	}
 }
 
+// multiValuedClaimElements returns the exact elements of a multi-valued claim
+// value, for the Set forms (addMultiValuedClaimSets, presentedScopes): a string
+// is split with strings.Fields, an array keeps its string elements. recognized
+// is false for any other type. The result never aliases v.
+//
+// The array path shares multiValuedTokens with normalizeMultiValuedClaims
+// (string-only elements) so the Set and the joined string stay in sync. The
+// string path deliberately differs: normalize passes the string through
+// verbatim, whereas here strings.Fields splits it into exact elements
+// (collapsing irregular whitespace) — the two cannot share one coercion for
+// that reason.
+func multiValuedClaimElements(name string, v interface{}) (elems []string, recognized bool) {
+	switch val := v.(type) {
+	case string:
+		return strings.Fields(val), true
+	case []interface{}:
+		return multiValuedTokens(name, val), true
+	case []string:
+		return slices.Clone(val), true
+	default:
+		return nil, false
+	}
+}
+
+// addPresentedTokenAttrs adds presentedClientIDAttr and presentedScopesAttr to
+// processed from presented, the claims of the token the client presented
+// (Identity.Claims). Each key is added only when presented carries a usable
+// value, so an absent value stays absent for `has` guards. processed must
+// already have the "claim_" prefix applied, as for claimSourceAttr. presented
+// is not mutated.
+func addPresentedTokenAttrs(processed map[string]interface{}, presented map[string]any) {
+	if clientID, ok := presented["client_id"].(string); ok && clientID != "" {
+		processed[presentedClientIDAttr] = clientID
+	}
+	if scopes, ok := presentedScopes(presented); ok {
+		processed[presentedScopesAttr] = scopes
+	}
+}
+
+// presentedScopes returns the granted scopes of the presented token's claims,
+// read from RFC 8693/9068 `scope` (a space-delimited string) or fosite's `scp`
+// (a JSON array — what ToolHive's embedded auth server emits, since it leaves
+// fosite's JWTScopeClaimKey at its list default). Either name is accepted in
+// either shape, through the same decoder as the claimset_ Sets. ok is false when
+// neither claim is present in a recognized shape. A recognized but empty claim
+// yields an empty Set and does not fall through to the other name: the token
+// asserted an empty grant. (The token-exchange validator does fall through on an
+// empty `scope`; not doing so here can only narrow the Set.)
+//
+// When both are present `scope` wins and `scp` is ignored, rather than taking
+// their union. A union is a set that neither claim asserted, so a permit on
+// thv_scopes.contains(...) could match authority the token never stated in one
+// place; preferring one claim keeps the Set to a single assertion, and a token
+// that emits both from one grant (fosite's JWTScopeFieldBoth) carries the same
+// scopes in each, so nothing is lost. `scope` is the one preferred because it
+// is the RFC 9068 name and because the token-exchange validator
+// (buildValidatedClaims in pkg/authserver/server/tokenexchange) already prefers
+// it over `scp`, so the scopes a policy sees match the scopes token exchange
+// treats the same token as holding.
+func presentedScopes(presented map[string]any) (scopes []string, ok bool) {
+	for _, name := range []string{"scope", "scp"} {
+		v, present := presented[name]
+		if !present {
+			continue
+		}
+		if elems, recognized := multiValuedClaimElements(name, v); recognized {
+			return elems, true
+		}
+	}
+	return nil, false
+}
+
 // multiValuedTokens extracts the string elements of a []interface{} claim value
-// for normalizeMultiValuedClaims and addMultiValuedClaimSets. Only string
+// for normalizeMultiValuedClaims and multiValuedClaimElements. Only string
 // elements are kept: OAuth scope tokens are strings (RFC 6749 §3.3), so a
 // non-string element (number, bool, null, or a nested array/object) is
 // malformed and is skipped with a slog.Debug rather than stringified. Skipping
@@ -1075,26 +1558,44 @@ func (a *Authorizer) authorizeToolCall(
 	attrsMap map[string]interface{},
 	groups []string,
 ) (bool, error) {
+	principal, resource, contextMap, entities, err := a.toolRequest(
+		ctx, clientID, toolName, callToolActionEntity, "call", claimsMap, attrsMap, groups)
+	if err != nil {
+		return false, err
+	}
+	return a.IsAuthorized(principal, callToolActionEntity, resource, contextMap, entities)
+}
+
+// toolRequest builds the principal, resource, context and entities for a tool
+// request with the given action and operation ("call" or "read"). Annotations and
+// the backend parent come from the context, so every tool request uses the same
+// resource entity whichever action it asks.
+func (a *Authorizer) toolRequest(
+	ctx context.Context,
+	clientID, toolName, action, operation string,
+	claimsMap map[string]interface{},
+	attrsMap map[string]interface{},
+	groups []string,
+) (principal, resource string, contextMap map[string]interface{}, entities cedar.EntityMap, err error) {
 	// Extract principal from client ID
-	principal := fmt.Sprintf("Client::%s", clientID)
+	principal = fmt.Sprintf("Client::%s", clientID)
 
-	// Action is to call a tool
-	action := "Action::call_tool"
-
-	// Resource is the tool being called
-	resource := fmt.Sprintf("Tool::%s", toolName)
+	// Resource is the tool being called or read
+	resource = fmt.Sprintf("Tool::%s", toolName)
 
 	// Read tool annotations from context and include in resource attributes.
 	// Annotations are merged first so that the standard attributes ("name",
 	// "operation", "feature") always take precedence and cannot be overwritten
-	// by annotation keys — intentionally or accidentally.
+	// by annotation keys — intentionally or accidentally. An attribute declared
+	// for this Tool in entities_json still wins over all of them (see
+	// mergeEntities).
 	resourceMetadata, _ := authorizers.ResourceMetadataFromContext(ctx)
 	annotationAttrs := authorizers.AnnotationsToMap(resourceMetadata.Annotations)
 
 	// Create attributes for the entities
 	attributes := mergeContexts(annotationAttrs, attrsMap, map[string]interface{}{
 		"name":      toolName,
-		"operation": "call",
+		"operation": operation,
 		"feature":   "tool",
 	})
 	resourceParents := func() []cedar.EntityUID {
@@ -1107,17 +1608,15 @@ func (a *Authorizer) authorizeToolCall(
 	}()
 
 	// Create Cedar entities
-	entities, err := a.entityFactory.CreateEntitiesForRequest(
+	entities, err = a.entityFactory.CreateEntitiesForRequest(
 		principal, action, resource, claimsMap, attributes, groups, a.serverName, resourceParents...,
 	)
 	if err != nil {
-		return false, fmt.Errorf("failed to create Cedar entities: %w", err)
+		return "", "", nil, nil, fmt.Errorf("failed to create Cedar entities: %w", err)
 	}
 
-	contextMap := mergeContexts(claimsMap, attrsMap)
-
-	// Check authorization with entities
-	return a.IsAuthorized(principal, action, resource, contextMap, entities)
+	contextMap = mergeContexts(claimsMap, attrsMap)
+	return principal, resource, contextMap, entities, nil
 }
 
 // authorizePromptGet authorizes a prompt get operation.
@@ -1352,6 +1851,9 @@ func (a *Authorizer) AuthorizeWithJWTClaims(
 	// becomes both the principal's attributes and the Cedar context, so the value
 	// is readable as principal.thv_claim_source and context.thv_claim_source.
 	processedClaims[claimSourceAttr] = claimSource
+	// The presented token's client and scopes, on every path and from
+	// identity.Claims rather than resolvedClaims; see presentedClientIDAttr.
+	addPresentedTokenAttrs(processedClaims, identity.Claims)
 	processedArgs := preprocessArguments(arguments)
 
 	// Authorize based on the feature and operation.
@@ -1365,6 +1867,9 @@ func (a *Authorizer) AuthorizeWithJWTClaims(
 	case authorizers.MCPOperationRead:
 		if feature == authorizers.MCPFeatureResource {
 			return a.authorizeResourceRead(clientID, resourceID, processedClaims, processedArgs, groups)
+		}
+		if feature == authorizers.MCPFeatureTool {
+			return a.authorizeToolRead(ctx, clientID, resourceID, processedClaims, processedArgs, groups)
 		}
 	case authorizers.MCPOperationList:
 		return a.authorizeFeatureList(clientID, feature, processedClaims, processedArgs, groups)

@@ -1178,3 +1178,57 @@ func TestRegisterClientHandler_ForceConfidentialOverride(t *testing.T) {
 		assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretBasic, oidc.GetTokenEndpointAuthMethod())
 	})
 }
+
+// TestRegisterClientHandler_InlineJWKSRejectedBeforeParse checks the responses
+// for inline key sets the request decoder refuses before go-jose parses them.
+func TestRegisterClientHandler_InlineJWKSRejectedBeforeParse(t *testing.T) {
+	t.Parallel()
+
+	n := base64.RawURLEncoding.EncodeToString(testRSAPublicKey(t).N.Bytes())
+	bodyWithJWKS := func(jwks string) string {
+		return fmt.Sprintf(`{"grant_types":[%q],"token_endpoint_auth_method":"private_key_jwt",`+
+			`"token_endpoint_auth_signing_alg":"RS256","jwks":%s}`, oauthproto.GrantTypeTokenExchange, jwks)
+	}
+	tests := []struct {
+		name     string
+		jwks     string
+		wantDesc string
+	}{
+		{
+			name:     "private key member",
+			jwks:     fmt.Sprintf(`{"keys":[{"kty":"RSA","use":"sig","n":%q,"e":"AQAB","d":"AQAB"}]}`, n),
+			wantDesc: "jwks must contain valid public signing keys",
+		},
+		{
+			name:     "oversized key set",
+			jwks:     `{"keys":[{"kty":"RSA","kid":"` + strings.Repeat("k", oauthproto.MaxInlineJWKSSize) + `"}]}`,
+			wantDesc: oauthproto.ErrInlineJWKSTooLarge.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// No storage expectations: a rejected request must not register.
+			handler := &Handler{
+				storage: mocks.NewMockStorage(gomock.NewController(t)),
+				config: &server.AuthorizationServerConfig{
+					Config:                         &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+					ScopesSupported:                registration.DefaultScopes,
+					AllowPrivateKeyJWTRegistration: true,
+					TokenExchangeEnabled:           true,
+				},
+			}
+			req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(bodyWithJWKS(tt.jwks)))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+
+			handler.RegisterClientHandler(w, req)
+
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var dcrErr registration.DCRError
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &dcrErr))
+			assert.Equal(t, registration.DCRErrorInvalidClientMetadata, dcrErr.Error)
+			assert.Equal(t, tt.wantDesc, dcrErr.ErrorDescription)
+		})
+	}
+}

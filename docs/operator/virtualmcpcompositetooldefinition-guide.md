@@ -920,7 +920,7 @@ The CRD includes comprehensive validation:
 - Required type field
 
 ### Duration Validation
-- Pattern: `^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$`
+- Pattern: `^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`, plus a CEL `duration()` check that rejects values beyond Go's range
 - Examples: `30s`, `5m`, `1h30m`
 
 ## Best Practices
@@ -998,5 +998,5 @@ For complete API reference including all fields and validation rules, see the [C
 ## Related Resources
 
 - [VirtualMCPServer Kubernetes Guide](./virtualmcpserver-kubernetes-guide.md)
-- [Composite Tools Proposal](https://github.com/stacklok/toolhive-rfcs/blob/main/rfcs/THV-0008-virtual-mcp-server.md)
+- [Composite Tools Proposal](https://github.com/stacklok/toolhive-rfcs/blob/main/toolhive/THV-0008-virtual-mcp-server.md)
 - [Operator Upgrade Guide](./upgrade-guide/README.md)

@@ -16,9 +16,12 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/mcp/toolcalldetails"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -60,10 +63,15 @@ type Auditor struct {
 	auditLogger   *slog.Logger
 	transportType string // e.g., "sse", "streamable-http"
 	logWriter     io.Writer
+	// subjectEnricher adds embedder-supplied subjects to each event; nil
+	// leaves events unchanged.
+	subjectEnricher SubjectEnricher
 }
 
 // NewAuditorWithTransport creates a new Auditor with the given configuration and transport information.
-func NewAuditorWithTransport(config *Config, transportType string) (*Auditor, error) {
+// opts set behavior that is configured from Go rather than the serialized Config,
+// such as WithSubjectEnricher.
+func NewAuditorWithTransport(config *Config, transportType string, opts ...Option) (*Auditor, error) {
 	var logWriter io.Writer = os.Stdout // default to stdout
 
 	if config != nil {
@@ -77,15 +85,20 @@ func NewAuditorWithTransport(config *Config, transportType string) (*Auditor, er
 		logWriter = w
 	}
 
+	o := buildOptions(opts)
+
 	return &Auditor{
-		config:        config,
-		auditLogger:   NewAuditLogger(logWriter),
-		transportType: transportType,
-		logWriter:     logWriter,
+		config:          config,
+		auditLogger:     NewAuditLogger(logWriter),
+		transportType:   transportType,
+		logWriter:       logWriter,
+		subjectEnricher: o.subjectEnricher,
 	}, nil
 }
 
-// Close closes the underlying log writer if it implements io.Closer.
+// Close releases the auditor's log writer if it implements io.Closer. For a
+// log file this releases the auditor's handle; the file itself closes when the
+// last auditor writing to that path is closed.
 // This should be called when the auditor is no longer needed to properly release resources.
 func (a *Auditor) Close() error {
 	return closeLogWriter(a.logWriter)
@@ -109,8 +122,9 @@ func (a *Auditor) isSSETransport() bool {
 
 // errorDetectionBufferSize is the maximum number of bytes buffered from the
 // response body for JSON-RPC error detection. JSON-RPC error responses have
-// the "error" field near the top of the object, so a small prefix is
-// sufficient. This buffer is allocated independently of IncludeResponseData.
+// the "error" field near the top of the object, and mcp.ParseMCPResponse
+// reads the prefix token by token, so the rest of the body may be cut off.
+// This buffer is allocated independently of IncludeResponseData.
 const errorDetectionBufferSize = 512
 
 // maxAuditErrorMessageLength caps the JSON-RPC error message length stored
@@ -186,9 +200,9 @@ func (*Auditor) isMCPStreamOpenRequest(r *http.Request) bool {
 // inner chain returns: BackendInfo (backend routing), an auth.IdentityHolder
 // (identity attached by an auth middleware running INSIDE audit), an
 // mcp.ParsedRequestHolder (parsed MCP data from a parser running INSIDE
-// audit), and an mcp.AuthzDenialMarker (pre-parse refusals flagged by the
-// authz middleware running INSIDE audit). Each is only injected when absent
-// so nested auditors share carriers.
+// audit), and an mcp.AuthzDenialMarker (refusals flagged by a check running
+// INSIDE audit: the authz middleware, or the vMCP's call binding). Each is
+// only injected when absent so nested auditors share carriers.
 func ensureAuditContext(r *http.Request) *http.Request {
 	ctx := r.Context()
 	changed := false
@@ -264,9 +278,10 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		}
 
 		// Allocate a small prefix buffer for JSON-RPC error detection,
-		// independent of IncludeResponseData. When IncludeResponseData
-		// is already true, we reuse rw.body instead of double-buffering.
-		if a.config.ShouldDetectApplicationErrors() && !a.config.IncludeResponseData {
+		// independent of IncludeResponseData. rw.body cannot stand in for
+		// it: rw.body drops any write that would take it past MaxDataSize,
+		// so a large response leaves it empty or with a gap.
+		if a.config.ShouldDetectApplicationErrors() {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
@@ -289,13 +304,11 @@ func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData
 	// Determine outcome based on status code
 	outcome := a.determineOutcome(rw.statusCode)
 
-	// A refusal by the authz middleware before message-level authorization
-	// could run (e.g. a client response or missing parsing middleware)
-	// writes a 400, which determineOutcome maps to a generic failure. The
-	// marker reclassifies it as a denial so blocked sweeps are alertable.
-	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok && marker.Denied {
-		outcome = OutcomeDenied
-	}
+	// A refusal flagged on the marker is a denial whatever its status: the
+	// authz middleware's 400 for a request it refuses before message-level
+	// authorization could run, which determineOutcome would map to a generic
+	// failure, or a vMCP call-binding refusal, which also names its reason.
+	outcome, denialReason := markedDenial(r, outcome)
 
 	// When HTTP status indicates success, check for JSON-RPC errors
 	// hidden inside HTTP 200 responses.
@@ -316,7 +329,7 @@ func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData
 	source := a.extractSource(r)
 
 	// Extract subject information
-	subjects := a.extractSubjects(r)
+	subjects := a.extractSubjects(r, eventType)
 
 	// Determine component name
 	component := a.determineComponent(r)
@@ -335,6 +348,9 @@ func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData
 
 	// Add metadata
 	a.addMetadata(event, r, duration, rw)
+	if denialReason != "" {
+		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
+	}
 
 	// Attach JSON-RPC error details so operators can see the error code
 	// and message without enabling full response data capture.
@@ -451,22 +467,13 @@ func (*Auditor) determineOutcome(statusCode int) string {
 }
 
 // detectApplicationError inspects the captured response body prefix for a
-// JSON-RPC error field. It reuses rw.body when IncludeResponseData is
-// enabled to avoid double-buffering.
+// top-level JSON-RPC error. The prefix may end mid-body; ParseMCPResponse
+// still finds an error whose "error" member starts within it.
 func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
-	var prefix []byte
-	if rw.body != nil && rw.body.Len() > 0 {
-		prefix = rw.body.Bytes()
-		if len(prefix) > errorDetectionBufferSize {
-			prefix = prefix[:errorDetectionBufferSize]
-		}
-	} else if rw.errorDetectionBody != nil && rw.errorDetectionBody.Len() > 0 {
-		prefix = rw.errorDetectionBody.Bytes()
+	if rw.errorDetectionBody == nil {
+		return nil
 	}
-	if len(prefix) > 0 && prefix[0] == '{' {
-		return mcp.ParseMCPResponse(prefix)
-	}
-	return nil
+	return mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
 }
 
 // extractSource extracts source information from the HTTP request.
@@ -610,14 +617,19 @@ func identityFromRequest(r *http.Request) (*auth.Identity, bool) {
 	return nil, false
 }
 
-// extractSubjects extracts subject information from the HTTP request.
-func (*Auditor) extractSubjects(r *http.Request) map[string]string {
+// extractSubjects extracts subject information from the HTTP request,
+// including any subjects the configured SubjectEnricher adds. eventType is
+// the event being built, used only to label an enricher panic.
+func (a *Auditor) extractSubjects(r *http.Request, eventType string) map[string]string {
 	subjects := make(map[string]string)
 
 	// Extract user information from Identity.
-	if identity, ok := identityFromRequest(r); ok {
+	identity, ok := identityFromRequest(r)
+	if ok {
 		subjects = extractSubjectsFromIdentity(identity)
 	}
+
+	applySubjectEnricher(r.Context(), a.subjectEnricher, identity, eventType, subjects)
 
 	// If no user found in claims, set anonymous
 	if subjects[SubjectKeyUser] == "" {
@@ -708,6 +720,54 @@ func (a *Auditor) addMetadata(event *AuditEvent, r *http.Request, duration time.
 	if backendInfo, ok := BackendInfoFromContext(r.Context()); ok && backendInfo != nil && backendInfo.BackendName != "" {
 		event.Metadata.Extra["backend_name"] = backendInfo.BackendName
 	}
+
+	stampAdmittedAfterExpiry(r, event)
+	stampTraceContext(r.Context(), event)
+}
+
+// stampAdmittedAfterExpiry marks the event of a request whose access token the
+// validator accepted after it expired, and records the operation ID of the call
+// the request belongs to when the token's mcp_tool_call entry names one. It
+// adds nothing for any other request.
+func stampAdmittedAfterExpiry(r *http.Request, event *AuditEvent) {
+	identity, ok := identityFromRequest(r)
+	if !ok || identity == nil || identity.AdmittedAfterExpiry.IsZero() {
+		return
+	}
+	event.Metadata.Extra[MetadataExtraKeyAdmittedAfterExpiry] = true
+	if operationID := callOperationID(identity.Claims); operationID != "" {
+		event.Metadata.Extra[MetadataExtraKeyOperationID] = operationID
+	}
+}
+
+// callOperationID returns the operation_id of the first mcp_tool_call entry in
+// the claims' authorization_details, or "" when there is none.
+func callOperationID(claims map[string]any) string {
+	details, _ := claims["authorization_details"].([]any)
+	for _, detail := range details {
+		entry, _ := detail.(map[string]any)
+		if typ, _ := entry["type"].(string); typ == toolcalldetails.Type {
+			operationID, _ := entry["operation_id"].(string)
+			return operationID
+		}
+	}
+	return ""
+}
+
+// stampTraceContext records the trace and span IDs carried by ctx on the event,
+// so an audit record can be joined to the distributed trace of the request that
+// produced it. It adds nothing when ctx carries no valid span context, which is
+// the case when the request arrived without a traceparent and tracing is off.
+func stampTraceContext(ctx context.Context, event *AuditEvent) {
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return
+	}
+	if event.Metadata.Extra == nil {
+		event.Metadata.Extra = make(map[string]any)
+	}
+	event.Metadata.Extra[MetadataExtraKeyTraceID] = sc.TraceID().String()
+	event.Metadata.Extra[MetadataExtraKeySpanID] = sc.SpanID().String()
 }
 
 // addEventData adds request/response data to the audit event if configured.
@@ -813,13 +873,15 @@ func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
 	source := a.extractSource(r)
 
 	// Extract subject information
-	subjects := a.extractSubjects(r)
+	subjects := a.extractSubjects(r, EventTypeSSEConnection)
 
 	// Determine component name
 	component := a.determineComponent(r)
 
-	// Create the audit event for SSE connection
-	event := NewAuditEvent(EventTypeSSEConnection, source, a.determineOutcome(statusCode), subjects, component)
+	// Create the audit event for SSE connection. A stream open refused by a
+	// check that marks its refusals is a denial with its reason.
+	outcome, denialReason := markedDenial(r, a.determineOutcome(statusCode))
+	event := NewAuditEvent(EventTypeSSEConnection, source, outcome, subjects, component)
 
 	// Attach the RFC 8693 delegation chain, if the caller used a delegated token
 	event.WithDelegationChain(a.extractDelegationChain(r))
@@ -837,7 +899,22 @@ func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
 		"transport":  a.transportType,
 		"user_agent": r.Header.Get("User-Agent"),
 	}
+	if denialReason != "" {
+		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
+	}
+	stampAdmittedAfterExpiry(r, event)
+	stampTraceContext(r.Context(), event)
 
 	// Log the event
 	event.LogTo(r.Context(), a.auditLogger, LevelAudit)
+}
+
+// markedDenial returns OutcomeDenied and the marked reason when a check inside
+// the audit middleware flagged the request as refused on its
+// mcp.AuthzDenialMarker, and outcome with no reason otherwise.
+func markedDenial(r *http.Request, outcome string) (string, string) {
+	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok && marker.Denied {
+		return OutcomeDenied, marker.Reason
+	}
+	return outcome, ""
 }

@@ -36,9 +36,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/oautherr"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/oautherr"
 )
 
 // testTokenResponse is a test helper to produce token responses.
@@ -1247,6 +1247,15 @@ func TestBaseOAuth2Provider_WithOAuth2HTTPClient(t *testing.T) {
 	result, err := provider.exchangeCodeForTokens(ctx, "test-code", "")
 	require.NoError(t, err)
 	assert.NotEmpty(t, result.tokens.AccessToken)
+}
+
+func TestConvertOAuth2Token_OmitsUnexpectedTokenType(t *testing.T) {
+	t.Parallel()
+
+	tokens, err := convertOAuth2Token(&oauth2.Token{AccessToken: "test-token", TokenType: "provider-controlled-value"})
+
+	require.EqualError(t, err, `unexpected token_type: expected "Bearer"`)
+	assert.Nil(t, tokens)
 }
 
 func TestBaseOAuth2Provider_TokenTypeValidation(t *testing.T) {
@@ -2959,6 +2968,56 @@ func TestOAuth2Config_AllowPrivateIPs(t *testing.T) {
 		require.NotNil(t, provider)
 		assert.False(t, provider.config.AllowPrivateIPs)
 	})
+}
+
+// TestOAuth2Config_InsecureAllowHTTPCoversUserInfo verifies that the provider's
+// InsecureAllowHTTP admits a plain-HTTP userinfo endpoint on a non-loopback
+// host, through both OAuth2Config.Validate and NewOAuth2Provider. The mock
+// server is loopback, so only the userinfo endpoint depends on the flag.
+func TestOAuth2Config_InsecureAllowHTTPCoversUserInfo(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+
+	newConfig := func(insecureAllowHTTP bool) *OAuth2Config {
+		return &OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			UserInfo:              &UserInfoConfig{EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo"},
+			InsecureAllowHTTP:     insecureAllowHTTP,
+		}
+	}
+
+	tests := []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "allowed with InsecureAllowHTTP", insecureAllowHTTP: true},
+		{name: "rejected without InsecureAllowHTTP", wantErr: "invalid userinfo config: endpoint_url with http scheme requires loopback address"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			validateErr := newConfig(tt.insecureAllowHTTP).Validate()
+			provider, providerErr := NewOAuth2Provider(newConfig(tt.insecureAllowHTTP))
+			if tt.wantErr == "" {
+				require.NoError(t, validateErr)
+				require.NoError(t, providerErr)
+				t.Cleanup(provider.CloseIdleConnections)
+				return
+			}
+			require.ErrorContains(t, validateErr, tt.wantErr)
+			require.ErrorContains(t, providerErr, tt.wantErr)
+		})
+	}
 }
 
 func TestValidateAdditionalTokenParams(t *testing.T) {

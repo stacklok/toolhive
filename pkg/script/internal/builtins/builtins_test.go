@@ -24,6 +24,7 @@ func TestBuild_ToolCallable(t *testing.T) {
 		name       string
 		script     string
 		expectArgs map[string]interface{}
+		wantErr    string
 	}{
 		{
 			name:       "kwargs",
@@ -40,6 +41,16 @@ func TestBuild_ToolCallable(t *testing.T) {
 			script:     `return my_tool("positional", key="named")`,
 			expectArgs: map[string]interface{}{"arg0": "positional", "key": "named"},
 		},
+		{
+			name:    "self-referencing keyword argument",
+			script:  "a = []\na.append(a)\nreturn my_tool(key=a)",
+			wantErr: "argument key: value contains itself",
+		},
+		{
+			name:    "self-referencing positional argument",
+			script:  "d = {}\nd[\"d\"] = d\nreturn my_tool(\"x\", d)",
+			wantErr: "argument arg1: value contains itself",
+		},
 	}
 
 	for _, tt := range tests {
@@ -55,8 +66,13 @@ func TestBuild_ToolCallable(t *testing.T) {
 				},
 			}}
 
-			globals := Build(context.Background(), tools, 100_000, 0)
-			_, err := core.Execute(tt.script, globals, 100_000)
+			globals := Build(context.Background(), tools, 0)
+			_, err := core.ExecuteWithStats(context.Background(), tt.script, globals, 100_000, nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, captured, "tool must not be called")
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tt.expectArgs, captured)
 		})
@@ -92,6 +108,11 @@ func TestBuild_CallTool(t *testing.T) {
 			script:  `return call_tool("nonexistent")`,
 			wantErr: `unknown tool "nonexistent"`,
 		},
+		{
+			name:    "self-referencing argument",
+			script:  "a = []\na.append(a)\nreturn call_tool(\"my-tool\", \"x\", a)",
+			wantErr: "argument arg1: value contains itself",
+		},
 	}
 
 	for _, tt := range tests {
@@ -107,12 +128,13 @@ func TestBuild_CallTool(t *testing.T) {
 				},
 			}}
 
-			globals := Build(context.Background(), tools, 100_000, 0)
-			_, err := core.Execute(tt.script, globals, 100_000)
+			globals := Build(context.Background(), tools, 0)
+			_, err := core.ExecuteWithStats(context.Background(), tt.script, globals, 100_000, nil)
 
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tt.wantErr)
+				require.Nil(t, captured, "tool must not be called")
 				return
 			}
 
@@ -125,16 +147,16 @@ func TestBuild_CallTool(t *testing.T) {
 func TestBuild_Parallel_OrderedResults(t *testing.T) {
 	t.Parallel()
 
-	globals := Build(context.Background(), nil, 100_000, 0)
+	globals := Build(context.Background(), nil, 0)
 
-	result, err := core.Execute(`
+	result, err := core.ExecuteWithStats(context.Background(), `
 results = parallel([
     lambda: "first",
     lambda: "second",
     lambda: "third",
 ])
 return results
-`, globals, 100_000)
+`, globals, 100_000, nil)
 	require.NoError(t, err)
 
 	list, ok := result.Value.(*starlark.List)
@@ -154,10 +176,10 @@ func TestBuild_Parallel_ErrorPropagation(t *testing.T) {
 		return nil, fmt.Errorf("intentional failure")
 	})
 
-	globals := Build(context.Background(), nil, 100_000, 0)
+	globals := Build(context.Background(), nil, 0)
 	globals["failing"] = failing
 
-	_, err := core.Execute(`return parallel([lambda: failing()])`, globals, 100_000)
+	_, err := core.ExecuteWithStats(context.Background(), `return parallel([lambda: failing()])`, globals, 100_000, nil)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "intentional failure")
 }
@@ -194,10 +216,10 @@ func TestBuild_Parallel_NonCallableElement(t *testing.T) {
 				return starlark.None, nil
 			})
 
-			globals := Build(context.Background(), nil, 100_000, 0)
+			globals := Build(context.Background(), nil, 0)
 			globals["count"] = counter
 
-			_, err := core.Execute(tt.script, globals, 100_000)
+			_, err := core.ExecuteWithStats(context.Background(), tt.script, globals, 100_000, nil)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tt.expectErr)
 			require.Zero(t, calls.Load(), "no callable may run when any element is invalid")
@@ -229,19 +251,19 @@ func TestBuild_Parallel_ConcurrencyLimit(t *testing.T) {
 		return starlark.String("done"), nil
 	})
 
-	globals := Build(context.Background(), nil, 1_000_000, 2) // limit to 2
+	globals := Build(context.Background(), nil, 2) // limit to 2
 	globals["slow"] = slow
 
 	done := make(chan struct{})
 	go func() {
-		result, err := core.Execute(`
+		result, err := core.ExecuteWithStats(context.Background(), `
 return parallel([
     lambda: slow(),
     lambda: slow(),
     lambda: slow(),
     lambda: slow(),
 ])
-`, globals, 1_000_000)
+`, globals, 1_000_000, nil)
 		require.NoError(t, err)
 
 		list, ok := result.Value.(*starlark.List)
@@ -269,7 +291,7 @@ func TestBuild_GlobalsContainBuiltins(t *testing.T) {
 		}},
 	}
 
-	globals := Build(context.Background(), tools, 100_000, 0)
+	globals := Build(context.Background(), tools, 0)
 
 	require.Contains(t, globals, "my_tool", "sanitized tool name should be in globals")
 	require.Contains(t, globals, "call_tool", "call_tool should be in globals")
@@ -288,14 +310,14 @@ func TestBuild_NameCollision(t *testing.T) {
 		}},
 	}
 
-	globals := Build(context.Background(), tools, 100_000, 0)
+	globals := Build(context.Background(), tools, 0)
 
 	// Only the first tool should survive sanitization collision
 	_, hasMyTool := globals["my_tool"]
 	require.True(t, hasMyTool)
 
 	// But both should be callable via call_tool by original name
-	result, err := core.Execute(`return call_tool("my.tool")`, globals, 100_000)
+	result, err := core.ExecuteWithStats(context.Background(), `return call_tool("my.tool")`, globals, 100_000, nil)
 	require.NoError(t, err)
 	require.Equal(t, starlark.String("second"), result.Value, "should dispatch to my.tool, not my-tool")
 }

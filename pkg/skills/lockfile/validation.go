@@ -34,14 +34,23 @@ const (
 // and a plugin may share a name, and a requiredBy parent must live in the
 // same key as the entry that names it.
 func validateLockfile(lf *Lockfile) error {
-	if lf.Version != CurrentVersion {
+	if lf.Version != CurrentVersion && lf.Version != EmbeddedVersion {
 		return fmt.Errorf("%w: version %d (upgrade thv to read this lock file)", ErrUnsupportedVersion, lf.Version)
+	}
+	if lf.Version < versionFor(lf) {
+		return fmt.Errorf("%w: embedded dependencies need lock file version %d, got %d",
+			ErrUnsupportedVersion, EmbeddedVersion, lf.Version)
 	}
 	if err := validateEntryGraph(lf.Skills); err != nil {
 		return err
 	}
 	if err := validateEntryGraph(lf.Plugins); err != nil {
 		return fmt.Errorf("plugins: %w", err)
+	}
+	for _, entry := range lf.Plugins {
+		if len(entry.Embedded) > 0 {
+			return fmt.Errorf("plugins: entry %q: embedded dependencies are only valid on skills", entry.Name)
+		}
 	}
 	return nil
 }
@@ -170,6 +179,57 @@ func validateEntry(entry Entry) error {
 	}
 	if err := validateEntryTrust(entry); err != nil {
 		return fmt.Errorf("entry %q: %w", entry.Name, err)
+	}
+	if err := validateEmbedded(entry); err != nil {
+		return fmt.Errorf("entry %q: %w", entry.Name, err)
+	}
+	return nil
+}
+
+// validateEmbedded checks an entry's embedded dependencies with the same
+// field rules as a top-level entry. Path must equal Name: it names a
+// subdirectory of the requiring skill, so anything else could point outside
+// it or collide with the requiring skill's own files.
+func validateEmbedded(entry Entry) error {
+	names := make(map[string]struct{}, len(entry.Embedded))
+	for _, emb := range entry.Embedded {
+		if err := validateEntry(Entry{
+			Name:              emb.Name,
+			Source:            emb.Source,
+			ResolvedReference: emb.ResolvedReference,
+			Digest:            emb.Digest,
+			ContentDigest:     emb.ContentDigest,
+			Provenance:        emb.Provenance,
+			Unsigned:          emb.Unsigned,
+		}); err != nil {
+			return fmt.Errorf("embedded: %w", err)
+		}
+		// An embedded dependency is always fetched from an OCI reference or
+		// a git:// URL, never built locally, so sync and reinstall need the
+		// pinned reference to restore it.
+		if emb.ResolvedReference == "" {
+			return fmt.Errorf("embedded %q: resolvedReference is required", emb.Name)
+		}
+		if emb.Path != emb.Name {
+			return fmt.Errorf("embedded %q: path must equal name, got %q", emb.Name, emb.Path)
+		}
+		if emb.Name == entry.Name {
+			return fmt.Errorf("embedded %q: a skill cannot embed itself", emb.Name)
+		}
+		// Every embedded entry is written by a release that records trust, so
+		// one without it was edited by hand.
+		if emb.Provenance == nil && !emb.Unsigned {
+			return fmt.Errorf("embedded %q: provenance or unsigned is required", emb.Name)
+		}
+		// Only keyless signatures can be embedded; VerifyOCI would fail
+		// closed on a key-pair anchor, but a lock file must not record one.
+		if emb.Provenance != nil && emb.Provenance.PublicKey != "" {
+			return fmt.Errorf("embedded %q: key-pair-signed dependencies cannot be embedded", emb.Name)
+		}
+		if _, dup := names[emb.Name]; dup {
+			return fmt.Errorf("duplicate embedded entry %q", emb.Name)
+		}
+		names[emb.Name] = struct{}{}
 	}
 	return nil
 }

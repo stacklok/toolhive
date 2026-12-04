@@ -363,19 +363,14 @@ func TestBackendRecoveryHappyPath(t *testing.T) {
 func TestBackendRecoveryReinitForwardError(t *testing.T) {
 	t.Parallel()
 
-	// Server that is immediately closed — all connections will be refused.
-	dead := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-	deadURL := dead.URL
-	dead.Close()
-
 	clientSID := uuid.New().String()
 	sess := session.NewProxySession(clientSID)
 	sess.SetMetadata(sessionMetadataInitBody, `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
 	store := newRecoveryStore(t, sess)
 
-	r := newRecovery(deadURL, store, http.DefaultTransport.RoundTrip)
+	r := newRecovery(unreachableURL, store, http.DefaultTransport.RoundTrip)
 
-	req, err := http.NewRequest(http.MethodPost, deadURL+"/mcp",
+	req, err := http.NewRequest(http.MethodPost, unreachableURL+"/mcp",
 		strings.NewReader(`{"method":"tools/list"}`))
 	require.NoError(t, err)
 	req.Header.Set("Mcp-Session-Id", clientSID)

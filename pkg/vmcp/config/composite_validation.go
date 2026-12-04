@@ -7,7 +7,9 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 
@@ -72,6 +74,10 @@ func ValidateCompositeToolConfig(pathPrefix string, tool *CompositeToolConfig) e
 		errors = append(errors, err.Error())
 	}
 
+	if err := ValidateOutputDecoded(pathPrefix, tool.Output); err != nil {
+		errors = append(errors, err.Error())
+	}
+
 	// Validate steps
 	if len(tool.Steps) > 0 {
 		if err := ValidateWorkflowSteps(pathPrefix+".steps", tool.Steps); err != nil {
@@ -88,6 +94,33 @@ func ValidateCompositeToolConfig(pathPrefix string, tool *CompositeToolConfig) e
 		return fmt.Errorf("validation failed: %s", strings.Join(errors, "; "))
 	}
 
+	return nil
+}
+
+// ValidateOutputDecoded reports the first output property, in name order,
+// whose nested properties did not decode (see OutputProperty.UnmarshalJSON).
+// The error is lost once the config is marshalled, so it must be checked on
+// the decoded object.
+func ValidateOutputDecoded(pathPrefix string, output *OutputConfig) error {
+	if output == nil {
+		return nil
+	}
+	return validateOutputPropertiesDecoded(pathPrefix+".output", output.Properties)
+}
+
+// validateOutputPropertiesDecoded reports the first output property, in name
+// order, whose nested properties did not decode (see OutputProperty.UnmarshalJSON).
+func validateOutputPropertiesDecoded(path string, props map[string]OutputProperty) error {
+	for _, name := range slices.Sorted(maps.Keys(props)) {
+		prop := props[name]
+		propPath := path + ".properties." + name
+		if prop.propertiesErr != "" {
+			return fmt.Errorf("%s.properties is invalid: %s", propPath, prop.propertiesErr)
+		}
+		if err := validateOutputPropertiesDecoded(propPath, prop.Properties); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -281,7 +314,7 @@ func ValidateForEachStep(pathPrefix string, index int, step *WorkflowStepConfig)
 }
 
 // validateForEachInnerStep validates the inner step of a forEach.
-func validateForEachInnerStep(pathPrefix string, index int, inner *WorkflowStepConfig) error {
+func validateForEachInnerStep(pathPrefix string, index int, inner *ForEachInnerStepConfig) error {
 	innerType := inner.Type
 	if innerType == "" {
 		innerType = WorkflowStepTypeToolCall

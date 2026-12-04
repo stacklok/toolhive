@@ -15,6 +15,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/configmaps"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/oidc"
 	runconfig "github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig"
@@ -110,6 +111,9 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 		options = append(options, runner.WithToolsOverride(toolsOverride))
 	}
 
+	// Add instructions if present
+	options = append(options, runner.WithInstructions(proxy.Spec.Instructions.DeepCopy()))
+
 	// Add telemetry configuration from TelemetryConfigRef
 	if err := r.addTelemetryOptions(ctx, proxy, &options); err != nil {
 		return nil, err
@@ -146,8 +150,8 @@ func (r *MCPRemoteProxyReconciler) createRunConfigFromMCPRemoteProxy(
 	// Add external auth configuration if specified (updated call)
 	// Will fail if embedded auth server is used without OIDC config or resourceUrl
 	if err := ctrlutil.AddExternalAuthConfigOptions(
-		apiCtx, r.Client, proxy.Namespace, proxy.Name, proxy.Spec.ExternalAuthConfigRef,
-		resolvedOIDCConfig, &options,
+		apiCtx, r.Client, proxy.Namespace, proxy.Name, externalauthsupport.ConsumerMCPRemoteProxy,
+		proxy.Spec.ExternalAuthConfigRef, resolvedOIDCConfig, &options,
 	); err != nil {
 		return nil, fmt.Errorf("failed to process ExternalAuthConfig: %w", err)
 	}
@@ -273,7 +277,7 @@ func (r *MCPRemoteProxyReconciler) resolveAndAddOIDCConfig(
 		resolved.JWKSAllowPrivateIP,
 		resolved.InsecureAllowHTTP,
 		resolved.Scopes,
-	))
+	), runner.WithOIDCRequiredSubject(resolved.RequiredSubject, resolved.RequiredSubjectPrefix))
 	return resolved, nil
 }
 

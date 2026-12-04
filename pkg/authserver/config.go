@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -24,10 +26,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -87,8 +91,10 @@ type RunConfig struct {
 	DelegationTokenLifespan string `json:"delegation_token_lifespan,omitempty" yaml:"delegation_token_lifespan,omitempty"`
 
 	// Upstreams configures connections to upstream Identity Providers for
-	// interactive authorization. It may be empty only when DelegateClients or a
-	// TrustedIssuer with JWTBearerGrant enables token-only operation.
+	// interactive authorization. It may be empty only when token-only operation
+	// is enabled by DelegateClients (also under InboundGrants.TokenExchange),
+	// InboundGrants.SPIFFEClientAuth, or a TrustedIssuer with JWTBearerGrant
+	// (also under InboundGrants.JWTBearer).
 	// Multiple upstreams are supported for sequential authorization chains.
 	Upstreams []UpstreamRunConfig `json:"upstreams" yaml:"upstreams"`
 
@@ -133,8 +139,8 @@ type RunConfig struct {
 	// When true, the embedded auth server handles OAuth flows for clients, but instead of
 	// injecting upstream IdP tokens the proxy strips the client's credential headers
 	// (Authorization, Cookie, Proxy-Authorization) after the JWT is validated — the
-	// backend receives an unauthenticated request. Incompatible with token exchange
-	// and AWS STS, which would re-add credentials after the strip.
+	// backend receives an unauthenticated request. Incompatible with token exchange,
+	// AWS STS and OBO, which would re-add credentials after the strip.
 	//nolint:lll // field tags require full JSON+YAML names
 	DisableUpstreamTokenInjection bool `json:"disable_upstream_token_injection,omitempty" yaml:"disable_upstream_token_injection,omitempty"`
 
@@ -400,6 +406,64 @@ type DelegateClientRunConfig struct {
 	// and may exchange any self-issued token. A client that sets GrantTypes or
 	// uses private_key_jwt must declare the block.
 	TokenExchange *DelegateClientTokenExchange `json:"token_exchange,omitempty" yaml:"token_exchange,omitempty"`
+
+	// AccessTokenLifespan is the lifetime of the access tokens this client
+	// obtains by redeeming an ID-JAG, as a Go duration string. If omitted, the
+	// server's access_token_lifespan applies. When set it must be at least 2s
+	// and at most 24h. It is an upper bound: a token never outlives the
+	// assertion it was redeemed from, and a token that carries the
+	// delegated-access marker is capped further. Other grants ignore it.
+	AccessTokenLifespan string `json:"access_token_lifespan,omitempty" yaml:"access_token_lifespan,omitempty"`
+}
+
+// AccessTokenLifespanDuration parses AccessTokenLifespan. An omitted value
+// gives zero, which means the server lifespan applies; any set value must be in
+// [oauthserver.MinClientAccessTokenLifespan, oauthserver.MaxAccessTokenLifespan].
+func (c DelegateClientRunConfig) AccessTokenLifespanDuration() (time.Duration, error) {
+	if c.AccessTokenLifespan == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(c.AccessTokenLifespan)
+	if err != nil {
+		return 0, fmt.Errorf("delegate_clients: client_id %q: access_token_lifespan %q: %w",
+			c.ClientID, c.AccessTokenLifespan, err)
+	}
+	if err := checkDelegateAccessTokenLifespan(c.ClientID, d); err != nil {
+		return 0, err
+	}
+	return d, nil
+}
+
+// validateDelegateAccessTokenLifespanGrant refuses an access_token_lifespan
+// that could never apply: the lifespan is used only by ID-JAG redemption, so
+// a trusted issuer must accept ID-JAG assertions (an enabled JWT-bearer grant
+// whose issuers all accept plain assertions only is not enough), and a client
+// that sets grant_types must list the JWT-bearer grant. It runs on the
+// resolved Config because both are decided from the resolved trusted issuers.
+func validateDelegateAccessTokenLifespanGrant(clients []DelegateClient, idJAGRedeemable bool) error {
+	for _, client := range clients {
+		if client.AccessTokenLifespan == 0 {
+			continue
+		}
+		if !idJAGRedeemable {
+			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, errAccessTokenLifespanNeedsIDJAGIssuer)
+		}
+		if len(client.GrantTypes) > 0 && !slices.Contains(client.GrantTypes, oauthproto.GrantTypeJWTBearer) {
+			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, errAccessTokenLifespanNeedsClientGrant)
+		}
+	}
+	return nil
+}
+
+// checkDelegateAccessTokenLifespan enforces
+// [MinClientAccessTokenLifespan, MaxAccessTokenLifespan] on a
+// set lifespan.
+func checkDelegateAccessTokenLifespan(clientID string, d time.Duration) error {
+	if d < oauthserver.MinClientAccessTokenLifespan || d > oauthserver.MaxAccessTokenLifespan {
+		return fmt.Errorf("delegate_clients: client_id %q: access_token_lifespan must be at least %v and at most %v, got %v",
+			clientID, oauthserver.MinClientAccessTokenLifespan, oauthserver.MaxAccessTokenLifespan, d)
+	}
+	return nil
 }
 
 // SelfIssuedSubjectTokens selects which self-issued subject tokens a delegate
@@ -457,6 +521,79 @@ type DelegateClientTokenExchange struct {
 	// SubjectTokenAudiences and offline_access or offline in scopes_supported.
 	//nolint:lll // field tags require full JSON+YAML names
 	ExchangeRefreshTokens *DelegateClientExchangeRefreshTokens `json:"exchange_refresh_tokens,omitempty" yaml:"exchange_refresh_tokens,omitempty"`
+
+	// IDJAG lists the authorization servers this client may ask for an
+	// Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
+	// restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
+	// token exchange enabled.
+	IDJAG *DelegateClientIDJAG `json:"id_jag,omitempty" yaml:"id_jag,omitempty"`
+
+	// ActorProfile makes this client's ID-JAG issuance from an exchange grant
+	// require an actor token, which the named in-process validator checks. The
+	// embedder registers the validator in Config.ActorTokenValidators. Valid
+	// only with id_jag. It does not change plain token exchange. It is set only
+	// from Go (embedders), like RequiredSubjectClaims, so config files cannot
+	// set it.
+	ActorProfile *DelegateClientActorProfile `json:"-" yaml:"-"`
+}
+
+// DelegateClientIDJAG configures the ID-JAGs a delegate client may ask for.
+type DelegateClientIDJAG struct {
+	// Targets are the authorization servers the client may ask for an ID-JAG
+	// for. At least one is required.
+	Targets []DelegateClientIDJAGTarget `json:"targets" yaml:"targets"`
+}
+
+// DelegateClientIDJAGTarget is one authorization server a delegate client may
+// ask for an ID-JAG for.
+type DelegateClientIDJAGTarget struct {
+	// Issuer is the issuer of the other authorization server. The client sends
+	// it as the request's audience, and it becomes the ID-JAG's aud exactly as
+	// written here. It must be an absolute https URL, or http on a loopback
+	// host, with no query, fragment or userinfo. It must be well-formed: lower-case
+	// scheme and host, no default port (":443" for https, ":80" for http), no dot
+	// segments, empty path segments, unneeded percent-encoding or leading zeros
+	// in the port. One trailing slash is allowed and is kept as written. It must
+	// be unique within the client, and the (issuer, client_id) pair must be
+	// unique across delegate clients; both comparisons ignore one trailing
+	// slash. It must not be this server's issuer, token endpoint or one of its
+	// allowed_audiences; that comparison ignores case in the scheme and host, a
+	// default port and one trailing slash.
+	Issuer string `json:"issuer" yaml:"issuer"`
+
+	// ClientID is this client's client_id at the other authorization server.
+	ClientID string `json:"client_id" yaml:"client_id"`
+
+	// Resources are the resources behind the other authorization server, such
+	// as an MCP endpoint, that the client may name as the request's resource.
+	// At least one is required. Each must be a valid RFC 8707 resource URI,
+	// listed once.
+	Resources []string `json:"resources" yaml:"resources"`
+
+	// Lifetime is how long each ID-JAG lives, as a Go duration string in whole
+	// seconds (e.g. "60s"). Defaults to 60s; at most 300s.
+	Lifetime string `json:"lifetime,omitempty" yaml:"lifetime,omitempty"`
+
+	// RequiredSubjectClaims are subject claims every ID-JAG for this target
+	// must carry. It is set only from Go, like SubjectIdentifierAudiences,
+	// which only the runner's WithSubjectIdentifierAudiences option sets, so
+	// config files cannot set it. Allowed values are upstream_subject (the
+	// user's identity at the upstream identity provider) and sub_id (the
+	// RFC 9493 subject identifier). ID-JAGs for this target will carry only the
+	// listed subject claims. Each entry needs every subject_token_audiences
+	// entry in SubjectIdentifierAudiences.
+	RequiredSubjectClaims []string `json:"-" yaml:"-"`
+}
+
+// DelegateClientActorProfile names the actor-token check that ID-JAG issuance
+// from an exchange grant requires for a delegate client.
+type DelegateClientActorProfile struct {
+	// Validator is the name of a validator in Config.ActorTokenValidators.
+	Validator string `json:"validator" yaml:"validator" binding:"required"`
+
+	// ActorTokenType is the actor_token_type the client must send, an absolute
+	// URI such as urn:ietf:params:oauth:token-type:jwt.
+	ActorTokenType string `json:"actor_token_type" yaml:"actor_token_type" binding:"required"`
 }
 
 // DelegateClientExchangeRefreshTokens holds the lifetime caps for refresh
@@ -490,6 +627,22 @@ func (t *DelegateClientTokenExchange) Clone() *DelegateClientTokenExchange {
 		refreshTokens := *t.ExchangeRefreshTokens
 		cloned.ExchangeRefreshTokens = &refreshTokens
 	}
+	if t.IDJAG != nil {
+		targets := make([]DelegateClientIDJAGTarget, len(t.IDJAG.Targets))
+		for i, target := range t.IDJAG.Targets {
+			target.Resources = slices.Clone(target.Resources)
+			target.RequiredSubjectClaims = slices.Clone(target.RequiredSubjectClaims)
+			targets[i] = target
+		}
+		if t.IDJAG.Targets == nil {
+			targets = nil
+		}
+		cloned.IDJAG = &DelegateClientIDJAG{Targets: targets}
+	}
+	if t.ActorProfile != nil {
+		profile := *t.ActorProfile
+		cloned.ActorProfile = &profile
+	}
 	return &cloned
 }
 
@@ -507,8 +660,8 @@ func (c *RunConfig) Validate() error {
 	if err := c.TLSListener.validate(); err != nil {
 		return err
 	}
-	if c.HasSPIFFEX509ClientAuth() && c.TLSListener == nil {
-		return fmt.Errorf("tls_listener is required when a SPIFFE client association enables spiffe_x509")
+	if err := c.validateSPIFFEX509Listener(); err != nil {
+		return err
 	}
 	if err := c.validateClientAdmission(); err != nil {
 		return err
@@ -527,21 +680,34 @@ func (c *RunConfig) Validate() error {
 	if err != nil {
 		return err
 	}
-	if err := validateDelegateClients(normalized.DelegateClients, c.ScopesSupported, c.AllowedAudiences); err != nil {
+	if err := validateDelegateClients(
+		normalized.DelegateClients, c.ScopesSupported, c.AllowedAudiences, c.Issuer, normalized.Capabilities.TokenExchange,
+	); err != nil {
 		return err
 	}
 	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+		return err
+	}
+	if err := c.validateResolveIssuers(normalized.TrustedIssuers); err != nil {
+		return err
+	}
+	if err := c.validateSPIFFEClientIDsNotDelegates(normalized.DelegateClients); err != nil {
 		return err
 	}
 	// Every delegate client counts as confidential here, private_key_jwt ones
 	// included. They send no secret, but unlike token-exchange-only DCR
 	// private_key_jwt clients they can hold authorization_code and refresh_token
 	// grants, so codes and long-lived tokens would cross plain HTTP. jti replay
-	// checks and the 5-minute assertion cap already limit a captured assertion;
-	// this is a conservative choice, matches the CRD CEL rules, and can be
-	// relaxed later (for example for an in-cluster HTTP issuer).
+	// checks and the 5-minute assertion cap already limit a captured assertion
+	// (neither applies to JWT-SVIDs: there is no jti check, and the cap is six
+	// minutes of remaining validity). This is a conservative choice, matches the
+	// CRD CEL rules, and can be relaxed later (for example for an in-cluster
+	// HTTP issuer). A SPIFFE association that allows the JWT-SVID method and
+	// grants client_credentials counts too: one captured JWT-SVID, a bearer
+	// credential, then mints access tokens directly. Token-exchange-only
+	// JWT-SVID associations do not count.
 	if err := ValidateConfidentialClientTransport(
-		c.AllowConfidentialClientRegistration || len(normalized.DelegateClients) > 0, c.InsecureAllowHTTP,
+		c.hasConfidentialClients(normalized), c.InsecureAllowHTTP,
 		c.Issuer, c.InsecureAllowConfidentialOverLoopbackHTTP); err != nil {
 		return err
 	}
@@ -554,13 +720,94 @@ func (c *RunConfig) Validate() error {
 	); err != nil {
 		return err
 	}
-	if err := validateSPIFFENotYetEnforced(c.SPIFFETrustDomains); err != nil {
+	if err := c.validateRuntimeSPIFFEBundleSources(); err != nil {
 		return err
 	}
 	if err := c.validateUpstreamFilter(); err != nil {
 		return err
 	}
 	return c.validateBaselineClientScopes()
+}
+
+// hasConfidentialClients reports whether any confidential client can exist:
+// DCR of confidential clients, at least one delegate client in the normalized
+// grants, or a SPIFFE association that allows the JWT-SVID method and grants
+// client_credentials.
+func (c *RunConfig) hasConfidentialClients(normalized *NormalizedInboundGrants) bool {
+	return c.AllowConfidentialClientRegistration || len(normalized.DelegateClients) > 0 ||
+		c.hasJWTClientCredentialsAssociation()
+}
+
+// validateSPIFFEX509Listener requires the TLS listener and an https issuer when
+// an association enables spiffe_x509, since only that listener requests a
+// client certificate.
+func (c *RunConfig) validateSPIFFEX509Listener() error {
+	if !c.HasSPIFFEX509ClientAuth() {
+		return nil
+	}
+	if c.TLSListener == nil {
+		return fmt.Errorf("tls_listener is required when a SPIFFE client association enables spiffe_x509")
+	}
+	_, err := ValidateSPIFFEX509Issuer(c.Issuer)
+	return err
+}
+
+func (c *RunConfig) validateSPIFFEClientIDsNotDelegates(delegates []DelegateClientRunConfig) error {
+	if c.InboundGrants == nil {
+		return nil
+	}
+	spiffeIDs := make([]string, 0, len(c.InboundGrants.SPIFFEClientAuth))
+	for _, association := range c.InboundGrants.SPIFFEClientAuth {
+		spiffeIDs = append(spiffeIDs, association.ClientID)
+	}
+	delegateIDs := make([]string, 0, len(delegates))
+	for _, delegate := range delegates {
+		delegateIDs = append(delegateIDs, delegate.ClientID)
+	}
+	return ValidateSPIFFEClientIDsNotDelegates(spiffeIDs, delegateIDs)
+}
+
+// validateRuntimeSPIFFEBundleSources rejects trust domains whose bundle source
+// this build cannot load. It applies the same predicate as the Config check.
+func (c *RunConfig) validateRuntimeSPIFFEBundleSources() error {
+	for i, domain := range c.SPIFFETrustDomains {
+		if err := ValidateRuntimeSPIFFEBundleSourceType(
+			fmt.Sprintf("spiffe_trust_domains[%d] %q bundle_source", i, domain.Name), domain.BundleSource.Type,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateActorProfilesForRunConfig checks validators the way Config.Validate
+// does (no empty name, no nil validator, no reserved "toolhive." name, a valid
+// ActIssuer that is not cfg.Issuer) and refuses a delegate client in cfg whose
+// actor_profile names a validator that is not in validators. It does not check
+// a profile's shape; RunConfig.Validate does, so call that first. An embedder or
+// the runner uses it to fail before storage and upstream work. It does not
+// replace Config.Validate.
+func ValidateActorProfilesForRunConfig(
+	cfg *RunConfig,
+	validators map[string]tokenexchange.ActorValidatorRegistration,
+) error {
+	var serverIssuer string
+	if cfg != nil {
+		serverIssuer = cfg.Issuer
+	}
+	if err := validateActorTokenValidatorMap(validators, serverIssuer); err != nil {
+		return err
+	}
+	normalized, err := NormalizeInboundGrants(cfg)
+	if err != nil {
+		return fmt.Errorf("normalize inbound grants: %w", err)
+	}
+	for _, client := range normalized.DelegateClients {
+		if err := actorProfileNotRegistered(client.ClientID, client.TokenExchange, validators); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // validateClientAdmission checks the bounds on how unauthenticated callers
@@ -622,54 +869,33 @@ func (c *RunConfig) validateUpstreamFilter() error {
 // HasSPIFFEX509ClientAuth reports whether any SPIFFE client association
 // enables spiffe_x509. A nil *RunConfig returns false.
 func (c *RunConfig) HasSPIFFEX509ClientAuth() bool {
+	return c.hasSPIFFEMethod(SPIFFEAuthenticationMethodX509)
+}
+
+// hasSPIFFEMethod reports whether any SPIFFE client association in the
+// unvalidated run-config form allows method. A nil *RunConfig or nil
+// InboundGrants returns false.
+func (c *RunConfig) hasSPIFFEMethod(method SPIFFEAuthenticationMethod) bool {
 	if c == nil || c.InboundGrants == nil {
 		return false
 	}
-	for _, association := range c.InboundGrants.SPIFFEClientAuth {
-		for _, method := range association.Methods {
-			if method == SPIFFEAuthenticationMethodX509 {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(c.InboundGrants.SPIFFEClientAuth, func(a SPIFFEClientAuthRunConfig) bool {
+		return containsSPIFFEAuthenticationMethod(a.Methods, method)
+	})
 }
 
-// validateSPIFFENotYetEnforced hard-rejects a non-empty SPIFFE trust
-// configuration. ValidateSPIFFETrust above confirms the configuration is
-// well-formed, but well-formed is not the same as enforced: nothing in this
-// build ever verifies an X.509-SVID or JWT-SVID against the configured trust
-// bundle, so a valid, non-empty SPIFFE trust configuration currently has no
-// runtime authentication effect. Accepting it silently would let an operator
-// believe SPIFFE client authentication is active when no credential is ever
-// checked. This rejection must be removed by the future PR that adds real
-// SVID verification against the configured trust bundle.
-func validateSPIFFENotYetEnforced(trustDomains []SPIFFETrustDomainRunConfig) error {
-	if len(trustDomains) == 0 {
-		return nil
+// hasJWTClientCredentialsAssociation reports whether any SPIFFE client
+// association in the unvalidated run-config form allows the JWT-SVID method and
+// lists the client_credentials grant. A nil *RunConfig or nil InboundGrants
+// returns false.
+func (c *RunConfig) hasJWTClientCredentialsAssociation() bool {
+	if c == nil || c.InboundGrants == nil {
+		return false
 	}
-	return fmt.Errorf(
-		"spiffe_trust_domains: SPIFFE client authentication is not yet enforced by this build " +
-			"(no X.509-SVID or JWT-SVID is verified against the configured trust bundle); " +
-			"remove this configuration until a verification consumer lands")
-}
-
-// validateConfigSPIFFENotYetEnforced is validateSPIFFENotYetEnforced's
-// Config-level counterpart: a caller that constructs Config directly (e.g.
-// authserver.New) bypasses RunConfig.Validate() entirely, so the same
-// fail-loud rejection must also apply to Config.SPIFFETrust -- otherwise a
-// non-empty, well-formed SPIFFE trust policy could start a server through
-// this path with no authentication consumer ever wired to it. Associations
-// is nil-safe and empty for both a nil SPIFFETrust and one with no
-// configured associations.
-func validateConfigSPIFFENotYetEnforced(trust *SPIFFETrustConfig) error {
-	if len(trust.Associations()) == 0 {
-		return nil
-	}
-	return fmt.Errorf(
-		"spiffe_trust: SPIFFE client authentication is not yet enforced by this build " +
-			"(no X.509-SVID or JWT-SVID is verified against the configured trust bundle); " +
-			"remove this configuration until a verification consumer lands")
+	return slices.ContainsFunc(c.InboundGrants.SPIFFEClientAuth, func(a SPIFFEClientAuthRunConfig) bool {
+		return containsSPIFFEAuthenticationMethod(a.Methods, SPIFFEAuthenticationMethodJWT) &&
+			slices.Contains(a.GrantTypes, oauthproto.GrantTypeClientCredentials)
+	})
 }
 
 // validateBaselineClientScopes ensures every entry in BaselineClientScopes is
@@ -707,10 +933,13 @@ func validateAllowedAudiences(audiences []string) error {
 // subsets of the server-supported values so a declared client never defaults
 // to every supported scope or audience.
 func validateDelegateClients(
-	clients []DelegateClientRunConfig, scopesSupported, allowedAudiences []string,
+	clients []DelegateClientRunConfig, scopesSupported, allowedAudiences []string, issuer string, exchangeEnabled bool,
 ) error {
 	views := make([]delegateClientView, len(clients))
 	for i, client := range clients {
+		if _, err := client.AccessTokenLifespanDuration(); err != nil {
+			return err
+		}
 		views[i] = delegateClientView{
 			ClientID:      client.ClientID,
 			Scopes:        client.Scopes,
@@ -726,7 +955,7 @@ func validateDelegateClients(
 			},
 		}
 	}
-	return validateDelegateClientViews(views, scopesSupported, allowedAudiences)
+	return validateDelegateClientViews(views, scopesSupported, allowedAudiences, issuer, exchangeEnabled)
 }
 
 // delegateClientView is the part of a delegate client that both the RunConfig
@@ -743,8 +972,9 @@ type delegateClientView struct {
 }
 
 func validateDelegateClientViews(
-	clients []delegateClientView, scopesSupported, allowedAudiences []string,
+	clients []delegateClientView, scopesSupported, allowedAudiences []string, issuer string, exchangeEnabled bool,
 ) error {
+	tokenEndpoint := issuer + oauthserver.TokenEndpointPath
 	effectiveScopes := scopesSupported
 	if len(effectiveScopes) == 0 {
 		effectiveScopes = registration.DefaultScopes
@@ -756,6 +986,7 @@ func validateDelegateClientViews(
 	}
 
 	seen := make(map[string]struct{}, len(clients))
+	idJAGTargetOwners := make(map[idJAGTargetKey]string)
 	for _, client := range clients {
 		if client.ClientID == "" {
 			return fmt.Errorf("delegate_clients: client_id is required")
@@ -797,19 +1028,72 @@ func validateDelegateClientViews(
 		if err := requireDeclaredTrustMode(client); err != nil {
 			return err
 		}
-		if len(client.Scopes) == 0 {
-			return fmt.Errorf("delegate_clients: client_id %q: scopes is required", client.ClientID)
-		}
-		if err := registration.ValidateScopeSubset(
-			client.Scopes, effectiveScopes, fmt.Sprintf("delegate_clients[%s].scopes", client.ClientID)); err != nil {
+		if err := validateDelegateClientNarrowing(client, effectiveScopes, allowedAudiences); err != nil {
 			return err
 		}
-		if err := validateDelegateClientAudiences(client, allowedAudiences); err != nil {
-			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, err)
+		if err := validateIDJAG(
+			client.ClientID, client.TokenExchange, issuer, tokenEndpoint, allowedAudiences, exchangeEnabled,
+		); err != nil {
+			return err
 		}
-		if err := validateExchangeRefreshTokenScopes(client, effectiveScopes); err != nil {
-			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, err)
+		if err := claimIDJAGTargets(idJAGTargetOwners, client.ClientID, client.TokenExchange); err != nil {
+			return err
 		}
+		if err := validateActorProfile(client); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateDelegateClientNarrowing requires a client's scopes and checks that
+// they are a subset of the server's, then applies the audience rules and the
+// refresh-token scope rule.
+func validateDelegateClientNarrowing(client delegateClientView, effectiveScopes, allowedAudiences []string) error {
+	if len(client.Scopes) == 0 {
+		return fmt.Errorf("delegate_clients: client_id %q: scopes is required", client.ClientID)
+	}
+	if err := registration.ValidateScopeSubset(
+		client.Scopes, effectiveScopes, fmt.Sprintf("delegate_clients[%s].scopes", client.ClientID)); err != nil {
+		return err
+	}
+	if err := validateDelegateClientAudiences(client, allowedAudiences); err != nil {
+		return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, err)
+	}
+	if err := validateExchangeRefreshTokenScopes(client, effectiveScopes); err != nil {
+		return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, err)
+	}
+	return nil
+}
+
+// validateActorProfile checks the actor_profile block: it needs an id_jag block,
+// a validator name and an absolute actor_token_type. A profile only affects
+// ID-JAG issuance, so a client without id_jag can never use it. validateIDJAG
+// runs first and requires token exchange to be enabled, the restricted mode and
+// exchange_refresh_tokens.id_jag_max_lifetime for any client with an id_jag
+// block, so they are not checked again here.
+func validateActorProfile(client delegateClientView) error {
+	if client.TokenExchange == nil || client.TokenExchange.ActorProfile == nil {
+		return nil
+	}
+	if client.TokenExchange.IDJAG == nil {
+		return fmt.Errorf("delegate_clients: client_id %q: actor_profile requires id_jag.targets", client.ClientID)
+	}
+	profile := client.TokenExchange.ActorProfile
+	if profile.Validator == "" {
+		return fmt.Errorf("delegate_clients: client_id %q: actor_profile.validator is required", client.ClientID)
+	}
+	return validateActorTokenType(client.ClientID, profile.ActorTokenType)
+}
+
+// validateActorTokenType requires actor_token_type to be an absolute URI.
+func validateActorTokenType(clientID, actorTokenType string) error {
+	if actorTokenType == "" {
+		return fmt.Errorf("delegate_clients: client_id %q: actor_profile.actor_token_type is required", clientID)
+	}
+	if u, err := url.Parse(actorTokenType); err != nil || !u.IsAbs() {
+		return fmt.Errorf("delegate_clients: client_id %q: actor_profile.actor_token_type %q is not an absolute URI",
+			clientID, actorTokenType)
 	}
 	return nil
 }
@@ -941,10 +1225,15 @@ const minDelegateClientSecretLength = 32
 // unlike DCR-minted secrets, a delegate-client secret's entropy is never
 // otherwise checked. private_key_jwt clients carry keys instead of a secret.
 func validateResolvedDelegateClients(
-	clients []DelegateClient, scopesSupported, allowedAudiences []string,
+	clients []DelegateClient, scopesSupported, allowedAudiences []string, issuer string, exchangeEnabled bool,
 ) error {
 	views := make([]delegateClientView, len(clients))
 	for i, client := range clients {
+		if client.AccessTokenLifespan != 0 {
+			if err := checkDelegateAccessTokenLifespan(client.ClientID, client.AccessTokenLifespan); err != nil {
+				return err
+			}
+		}
 		if client.TokenEndpointAuthMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 			if client.ClientSecret == "" {
 				return fmt.Errorf("delegate_clients: client_id %q: resolved client secret is required", client.ClientID)
@@ -970,7 +1259,7 @@ func validateResolvedDelegateClients(
 			},
 		}
 	}
-	return validateDelegateClientViews(views, scopesSupported, allowedAudiences)
+	return validateDelegateClientViews(views, scopesSupported, allowedAudiences, issuer, exchangeEnabled)
 }
 
 // CIMDRunConfig controls client_id metadata document (CIMD) support.
@@ -1299,10 +1588,10 @@ type OAuth2UpstreamRunConfig struct {
 	// to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
 
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	//nolint:lll // field tags require full JSON+YAML names
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 }
@@ -1313,23 +1602,50 @@ type OAuth2UpstreamRunConfig struct {
 // a ClientID.
 //
 // OAuth2 upstreams must set exactly one of DiscoveryURL or
-// RegistrationEndpoint. OIDC upstreams may omit both and derive DiscoveryURL
-// from IssuerURL.
+// RegistrationEndpoint; OIDC upstreams may set at most one. DiscoveryURL
 // points at RFC 8414 / OIDC Discovery metadata from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// endpoint is resolved. On an OAuth2 upstream, RegistrationEndpoint is used
+// directly when the upstream does not publish discovery metadata. On an OIDC
+// upstream, DiscoveryURL is derived from IssuerURL whenever it is omitted, and
+// RegistrationEndpoint, when set, replaces the registration endpoint the
+// discovery document names.
 //
-// Trust assumption: DiscoveryURL and RegistrationEndpoint are operator-supplied
-// URLs validated only for HTTPS-or-loopback. The DCR resolver will issue
-// outbound HTTP requests — possibly carrying the RFC 7591 initial access token
-// as a bearer header — to whatever address those URLs resolve to. There is
-// currently no allowlist or RFC1918 / link-local / cloud-metadata-service
-// guard, because the operator role is fully trusted today. If the trust
-// boundary ever changes (e.g. a multi-tenant operator deployment, or a less-
-// privileged role gains write access to this struct via a CRD or YAML
-// surface), this field becomes a confused-deputy SSRF vector. Hardening is
-// tracked in https://github.com/stacklok/toolhive/issues/5135.
+// SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
+// validated only for HTTPS-or-loopback, but the resolver dials both of its
+// outbound calls (the discovery fetch and the registration POST, which may
+// carry the RFC 7591 initial access token as a bearer header) through a
+// private-IP-guarded client. Connections to private (RFC 1918), loopback and
+// link-local addresses, which include cloud metadata services such as
+// 169.254.169.254, are refused at connect time, so a hostname that rebinds to
+// one after validation is also refused. A localhost host stays reachable for
+// local development. The upstream's AllowPrivateIPs setting (allow_private_ips
+// on the OAuth2 or OIDC upstream config) opts in to private ranges for an
+// in-cluster IdP. The registration client also refuses redirects, and the
+// discovery fetch follows same-host redirects only.
+//
+// There is still no allowlist of permitted DCR hosts: the operator role is
+// trusted to choose which public host receives the request and the initial
+// access token. If the trust boundary ever changes (e.g. a multi-tenant
+// operator deployment, or a less-privileged role gains write access to this
+// struct via a CRD or YAML surface), a host allowlist or egress policy would
+// be needed on top of the address guard.
 type DCRUpstreamConfig struct {
+	// ClientName is the optional RFC 7591 "client_name" registration metadata
+	// sent when ToolHive registers with the upstream. When empty, ToolHive
+	// registers as "ToolHive MCP Client". It is display-only metadata: the
+	// upstream shows it on its authorization screen, and it is never used as
+	// a key. It is capped at 256 characters, matching the client_name bound
+	// the authserver enforces on inbound registrations. Names with leading
+	// or trailing whitespace, or containing control or format characters,
+	// are rejected.
+	//
+	// Changing it does not rename an already-registered client: the cached
+	// registration is keyed without the client name, so the new value applies
+	// only the next time ToolHive registers a fresh client — for example
+	// after rotating via RotationKey, or when the upstream rejects the cached
+	// registration.
+	ClientName string `json:"client_name,omitempty" yaml:"client_name,omitempty"`
+
 	// DiscoveryURL is the exact RFC 8414 / OIDC Discovery document URL to
 	// fetch at runtime. The resolver issues a single GET against this URL
 	// (no well-known-path fallback) and reads registration_endpoint,
@@ -1337,7 +1653,10 @@ type DCRUpstreamConfig struct {
 	// token_endpoint_auth_methods_supported, and scopes_supported from the
 	// response. Per RFC 8414 §3.3, the document's "issuer" field must
 	// exactly match the upstream issuer configured on the parent
-	// run-config.
+	// run-config, except that an origin-only issuer may differ by a
+	// trailing "/" (for example https://idp.example.com and
+	// https://idp.example.com/ are treated as equal). Scheme, host, port
+	// and any path must still match exactly.
 	//
 	// Use this field when the upstream publishes discovery metadata at a
 	// path that differs from the issuer-derived well-known paths — for
@@ -1347,13 +1666,21 @@ type DCRUpstreamConfig struct {
 	// Mutually exclusive with RegistrationEndpoint.
 	DiscoveryURL string `json:"discovery_url,omitempty" yaml:"discovery_url,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. Because no discovery is performed,
-	// server-capability fields (token_endpoint_auth_methods_supported,
-	// scopes_supported) are unavailable on this code path; the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-	// method falls back to the resolver's default (client_secret_basic).
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	//
+	// For an OAuth2 upstream it is used directly, bypassing discovery.
+	// Because no discovery is performed, server-capability fields
+	// (token_endpoint_auth_methods_supported, scopes_supported) are
+	// unavailable on this code path; the caller is expected to also supply
+	// AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+	// the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+	// resolver's default (client_secret_basic).
+	//
+	// For an OIDC upstream the client registers here, while the
+	// authorization and token endpoints and the advertised auth methods come
+	// from the issuer's discovery document
+	// ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+	// any registration_endpoint that document names.
 	//
 	// Mutually exclusive with DiscoveryURL.
 	RegistrationEndpoint string `json:"registration_endpoint,omitempty" yaml:"registration_endpoint,omitempty"`
@@ -1540,7 +1867,7 @@ type Config struct {
 	// Supports key rotation by returning multiple public keys for JWKS.
 	// If nil, an ephemeral key will be auto-generated (development only).
 	//
-	// Production: Use keys.NewFileProvider() or keys.NewProviderFromConfig()
+	// Production: Use keys.NewFileProvider()
 	// Testing: Use a mock or keys.NewGeneratingProvider()
 	KeyProvider keys.KeyProvider
 
@@ -1643,6 +1970,9 @@ type Config struct {
 	// credential is dead; use the seam for checks of your own. When deciding
 	// from upstream.ErrGrantRejected, note its doc: under a cross-replica
 	// refresh race it can occasionally be reported for a live credential.
+	// The shared refresher remembers a rejection for up to 5 minutes, so a
+	// handler that decides on ErrGrantRejected may see a remembered one
+	// without an IdP call. Only the built-in guard skips that memory.
 	//
 	// The seam only validates. PopulateTokenEndpointResponse and
 	// CanSkipClientAuth are never called, so client authentication still
@@ -1660,6 +1990,26 @@ type Config struct {
 	// These handlers run after the built-in upstream refresh guard (see
 	// DisableUpstreamRefreshGuard), so they see only grants it accepted.
 	RefreshGrantHandlers []fosite.TokenEndpointHandler
+
+	// ActorTokenValidators are the validators an embedder registers for ID-JAG
+	// issuance, keyed by name. Each entry also carries the issuer ToolHive
+	// writes as act.iss (see tokenexchange.ActorValidatorRegistration). Set them
+	// in process. There is no global registry and no YAML or JSON form. A client
+	// selects one by name in its actor profile.
+	//
+	// Issuance calls a validator from many requests at once, so each validator
+	// must be safe for concurrent use. The server reads the map only at startup,
+	// so changing it afterwards has no effect.
+	//
+	// Validate refuses an empty name, a nil Validator (including a nil pointer of
+	// a concrete type) and a name that starts with "toolhive.", which is reserved
+	// for built-in validators. It also refuses an ActIssuer that is empty, is not
+	// an absolute URI without query, userinfo or fragment, is not in canonical
+	// spelling, is an http(s) URL that is neither https nor on a loopback host,
+	// or is this server's own issuer. Registrations may share an ActIssuer. It
+	// also refuses a delegate client whose actor_profile names a validator that
+	// is not in this map.
+	ActorTokenValidators map[string]tokenexchange.ActorValidatorRegistration
 
 	// DisableUpstreamRefreshGuard turns off the built-in refresh-grant guard.
 	// When on (the default, with at least one upstream configured), a
@@ -1689,6 +2039,8 @@ type Config struct {
 	// not a nil-valued concrete pointer implementing UpstreamFilter — a typed-nil
 	// interface value is non-nil and will still be wired in. Has no effect with
 	// fewer than 2 configured upstreams; Validate rejects that combination.
+	// Validate also rejects it together with UserKeyedUpstreamStorage, because
+	// the read side does not apply the filter per user yet.
 	UpstreamFilter upstreamfilter.UpstreamFilter
 
 	// ScopesSupported lists the OAuth 2.0 scope values advertised in discovery documents.
@@ -1784,7 +2136,10 @@ type Config struct {
 	TrustedIssuers []tokenexchange.TrustedIssuer
 
 	// AuthorizationDetailsRegistry validates RFC 9396 authorization_details on
-	// RFC 8693 token-exchange requests. It is Go-only and is not part of RunConfig.
+	// RFC 8693 token-exchange requests, decides which requested entries a
+	// token exchange for an ID-JAG signs into the ID-JAG, and decides which
+	// entries of an ID-JAG's signed authorization_details claim a redemption
+	// grants into the issued token. It is Go-only and is not part of RunConfig.
 	AuthorizationDetailsRegistry *authorizationdetails.Registry
 
 	// AllowConfidentialClientRegistration permits DCR of confidential clients
@@ -1799,6 +2154,40 @@ type Config struct {
 	// DeviceFlowEnabled enables the RFC 8628 device authorization grant. See
 	// RunConfig.DeviceFlowEnabled for the full semantics.
 	DeviceFlowEnabled bool
+
+	// NonFatalSecondaryLegs makes a failed non-first leg of a multi-upstream
+	// authorization chain non-fatal. When false (the default), any failed leg ends
+	// the authorization with an error to the client, as before.
+	//
+	// When true, these failures on a leg after the first record that leg as
+	// skipped, continue the walk to the next missing leg, and issue the
+	// authorization code without it: an error the upstream IdP returns in place of
+	// a code (for example the user cancelling consent with access_denied), a failed
+	// code exchange or identity resolution (ID token, userinfo, or token-derived
+	// subject) on the leg's callback, and a failure to build the leg's
+	// authorization URL. This walk stores nothing for the skipped leg, and a
+	// credential stored by an earlier authorization is left in place. The skipped
+	// leg is not prompted again in the same walk; tokens stored by earlier legs are
+	// kept. ToolHive's token validator and the upstream refresh guard treat an
+	// unusable stored credential as fatal for the whole session, so with storage
+	// that keeps credentials across authorizations, a kept credential that cannot
+	// be refreshed makes the issued token unusable until it is replaced. Each
+	// skipped leg is logged once at WARN ("skipping failed upstream chain
+	// leg") with the provider name and failure class; an IdP error is also logged
+	// by the existing "upstream IDP returned error" WARN.
+	//
+	// These stay fatal whatever this says: every failure on the first (identity)
+	// leg; a missing, unknown, expired or replayed state; a failed browser-binding
+	// check; the consent-stage check; a pending whose stored redirect URI cannot be
+	// parsed; an upstream provider that is not configured; and a storage failure
+	// loading or storing the pending authorization.
+	// Skipping past those would let a forwarded callback URL complete an
+	// authorization in the wrong browser.
+	//
+	// Enable it only when the embedder can present a missing upstream to the user
+	// later (for example by answering a tool call with a connect link). SingleLeg
+	// authorizations are unaffected. Not exposed through RunConfig.
+	NonFatalSecondaryLegs bool
 
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint. If zero, defaults to
@@ -1842,6 +2231,54 @@ type Config struct {
 	// 1 registration per second with a burst of 5. See the identically named
 	// field on RunConfig.
 	RegistrationRateLimit *RegistrationRateLimitRunConfig
+
+	// UserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
+	// user ID instead of per login session, so a user's second client reuses
+	// their connections. The zero value keeps the session-keyed layout. It is
+	// an embedder-only option and is not part of RunConfig. Validate refuses it
+	// together with UpstreamFilter, because the read side does not apply the
+	// filter per user yet.
+	//
+	// It does not open the connect route: that is separate and off unless
+	// ConnectEntryPoint is set.
+	//
+	// The bearer validator loads upstream tokens for a user only when it is
+	// bound to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to
+	// its issuer), verifies tokens with the in-process key provider
+	// (auth.WithKeyProvider), and has an audience configured.
+	// auth.NewTokenValidator refuses to start without all three when its
+	// upstream token reader reports user-keyed storage
+	// (upstreamtoken.UserKeyedReader): an InProcessService over
+	// IDPTokenStorage() does, and a reader that wraps another must forward it.
+	// Behind a reader that does not report it, a validator bound to the
+	// embedded issuer that lacks the key provider or an audience loads no
+	// upstream tokens and serves the request without them, and a validator not
+	// bound to the embedded issuer fails the load with a 503.
+	//
+	// The server wraps the storage it is given and refuses storage that
+	// already contains the in-tree user-keyed layer. Do not enable it over
+	// another decorator that keys rows by user: the server cannot detect it,
+	// rows would be keyed twice, and deletes would find nothing. Read upstream
+	// tokens through the server's IDPTokenStorage(); a token service built
+	// over the raw storage handle bypasses the user keying. Before enabling
+	// it, go through "Adopting user-keyed storage in an embedder" in
+	// docs/arch/11-auth-server-storage.md.
+	UserKeyedUpstreamStorage bool
+
+	// ConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+	// provider for whoever signs in at the identity provider. It requires
+	// UserKeyedUpstreamStorage; Validate refuses it without. The route is
+	// unauthenticated, rate limited on its own, and off by default. See
+	// "Connecting one provider" in docs/arch/11-auth-server-storage.md.
+	ConnectEntryPoint bool
+
+	// ConnectReturnURL, when set, is where the connect entry point sends the
+	// browser when a connect ends: a 303 to this URL with only result=connected
+	// or result=not_connected added. Empty shows a fixed auth-server page
+	// instead. It must be absolute https (http only on a loopback host), with a
+	// host, no userinfo, no fragment and a query that parses. Validate refuses
+	// a bad URL, and refuses any URL without ConnectEntryPoint.
+	ConnectReturnURL string
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -1871,6 +2308,12 @@ type DelegateClient struct {
 
 	// TokenExchange carries the matching DelegateClientRunConfig field.
 	TokenExchange *DelegateClientTokenExchange
+
+	// AccessTokenLifespan is the parsed DelegateClientRunConfig field. Zero
+	// means unset: the server's access-token lifespan applies. A value below
+	// server.MinClientAccessTokenLifespan, or above
+	// server.MaxAccessTokenLifespan, is refused.
+	AccessTokenLifespan time.Duration
 }
 
 // Validate checks that the Config is valid.
@@ -1898,11 +2341,18 @@ func (c *Config) Validate() error {
 	if err := c.validateUpstreamFilter(); err != nil {
 		return err
 	}
+	if err := c.validateConnectEntryPoint(); err != nil {
+		return err
+	}
 
 	for i, h := range c.RefreshGrantHandlers {
-		if isNilHandler(h) {
+		if isNilValue(h) {
 			return fmt.Errorf("refresh grant handler %d is nil", i)
 		}
+	}
+
+	if err := c.validateActorTokenValidators(); err != nil {
+		return err
 	}
 
 	if err := c.validateAudienceConfiguration(); err != nil {
@@ -1934,6 +2384,112 @@ func (c *Config) Validate() error {
 	return c.validateDelegationAndTrustConfig()
 }
 
+// validateActorTokenValidators checks the registered validators with
+// validateActorTokenValidatorMap.
+func (c *Config) validateActorTokenValidators() error {
+	return validateActorTokenValidatorMap(c.ActorTokenValidators, c.Issuer)
+}
+
+// validateActorTokenValidatorMap checks each registration in sorted name order,
+// so the first error is the same on every run. For each name, the checks run in
+// this order: the name is not empty, the name is not in the reserved "toolhive."
+// namespace, the validator is not nil, and the ActIssuer passes
+// validateActIssuer against serverIssuer.
+func validateActorTokenValidatorMap(
+	validators map[string]tokenexchange.ActorValidatorRegistration, serverIssuer string,
+) error {
+	for _, name := range slices.Sorted(maps.Keys(validators)) {
+		if name == "" {
+			return errors.New("actor token validator name must not be empty")
+		}
+		if strings.HasPrefix(name, "toolhive.") {
+			return fmt.Errorf("actor token validator name %q is reserved for built-in validators", name)
+		}
+		entry := validators[name]
+		if isNilValue(entry.Validator) {
+			return fmt.Errorf("actor token validator %q is nil", name)
+		}
+		if err := validateActIssuer(entry.ActIssuer, serverIssuer); err != nil {
+			return fmt.Errorf("actor token validator %q: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// validateActIssuer checks the issuer ToolHive writes as act.iss. It must be an
+// absolute URI (tokenexchange.ActIssuerProblem), spelled in canonical form, name
+// a host and use https or http on a loopback host when it is an http(s) URL, and differ from
+// the server's own issuer. Other schemes, such as spiffe and urn, are allowed.
+// The value is only an identifier, so it is not compared with the token
+// endpoint, the allowed audiences or the target issuers.
+//
+// The canonical-form rule is idJAGIssuerWellFormed, which also fits URIs with no
+// host: it lower-cases the scheme, and it looks at host, port and path only
+// where they exist. The comparison with the server's issuer folds case and a
+// trailing slash, but a non-canonical spelling is refused first.
+func validateActIssuer(actIssuer, serverIssuer string) error {
+	if actIssuer == "" {
+		return errors.New("ActIssuer is required")
+	}
+	if err := tokenexchange.ActIssuerProblem(actIssuer); err != nil {
+		return fmt.Errorf("ActIssuer %q is not an absolute URI: %w", actIssuer, err)
+	}
+	parsed, err := url.Parse(actIssuer)
+	if err != nil {
+		return fmt.Errorf("ActIssuer %q is not an absolute URI", actIssuer)
+	}
+	if !idJAGIssuerWellFormed(actIssuer, parsed) {
+		return fmt.Errorf("ActIssuer %q is not in canonical form: lower-case scheme and host, "+
+			"no default port, dot segments, empty path segments, unneeded percent-encoding, "+
+			"or an empty or zero-padded port", actIssuer)
+	}
+	if parsed.Scheme == "http" || parsed.Scheme == "https" {
+		if parsed.Opaque != "" || parsed.Hostname() == "" {
+			return fmt.Errorf("ActIssuer %q must name a host", actIssuer)
+		}
+		if validateIssuerScheme(parsed, false) != nil {
+			return fmt.Errorf("ActIssuer %q must use https, or http on a loopback host", actIssuer)
+		}
+	}
+	if foldIssuerForComparison(actIssuer) == foldIssuerForComparison(serverIssuer) {
+		return errors.New("ActIssuer must not be this server's issuer")
+	}
+	return nil
+}
+
+// validateActorProfilesRegistered refuses a delegate client whose actor_profile
+// names a validator that is not in ActorTokenValidators, in configured order. It
+// runs after validateResolvedDelegateClients, so each profile's shape is already
+// valid and the empty-name skip is only defensive.
+func (c *Config) validateActorProfilesRegistered() error {
+	for _, client := range c.DelegateClients {
+		if err := actorProfileNotRegistered(client.ClientID, client.TokenExchange, c.ActorTokenValidators); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// actorProfileNotRegistered returns an error when the client's actor_profile
+// names a validator missing from validators. It returns nil when there is no
+// token-exchange policy, no profile or an empty name.
+func actorProfileNotRegistered(
+	clientID string,
+	te *DelegateClientTokenExchange,
+	validators map[string]tokenexchange.ActorValidatorRegistration,
+) error {
+	if te == nil || te.ActorProfile == nil {
+		return nil
+	}
+	name := te.ActorProfile.Validator
+	if _, ok := validators[name]; !ok && name != "" {
+		return fmt.Errorf(
+			"delegate_clients: client_id %q: actor_profile.validator %q is not registered in ActorTokenValidators",
+			clientID, name)
+	}
+	return nil
+}
+
 // validateClientAdmission checks the bounds on how unauthenticated callers
 // can create clients: CIMD resolution and the /oauth/register rate.
 func (c *Config) validateClientAdmission() error {
@@ -1955,7 +2511,10 @@ func (c *Config) validateIssuerAndConsentConfig() error {
 	if err := c.validatePrivateKeyJWTRequiresTokenExchange(); err != nil {
 		return err
 	}
-	if err := c.validateAuthorizationDetailsRequiresTokenExchange(); err != nil {
+	if err := c.validateAuthorizationDetailsRegistryReachable(); err != nil {
+		return err
+	}
+	if err := c.validateSPIFFEAssociationsRequireTokenExchange(); err != nil {
 		return err
 	}
 	if c.AuthorizationEndpointBaseURL != "" {
@@ -1963,8 +2522,14 @@ func (c *Config) validateIssuerAndConsentConfig() error {
 			return fmt.Errorf("authorization_endpoint_base_url: %w", err)
 		}
 	}
-	return consentpolicy.Validate(
+	return ValidateConsentPolicy(
 		c.ConsentExemptClientIDs, c.AuthorizationEndpointBaseURL, c.Issuer, len(c.Upstreams))
+}
+
+// ValidateConsentPolicy checks consent-exempt client IDs and their deployment
+// prerequisites without resolving client registrations. An empty list is valid.
+func ValidateConsentPolicy(clientIDs []string, authorizationBase, issuer string, upstreamCount int) error {
+	return consentpolicy.Validate(clientIDs, authorizationBase, issuer, upstreamCount)
 }
 
 // validateDelegationAndTrustConfig groups the delegate-client and SPIFFE
@@ -1975,7 +2540,7 @@ func (c *Config) validateDelegationAndTrustConfig() error {
 	if err := c.validateDelegationConfig(); err != nil {
 		return err
 	}
-	if err := validateConfigSPIFFENotYetEnforced(c.SPIFFETrust); err != nil {
+	if err := c.validateRuntimeSPIFFEBundleSources(); err != nil {
 		return err
 	}
 	c.warnTrustedIssuerAudiences()
@@ -1999,6 +2564,38 @@ func (c *Config) validateAudienceConfiguration() error {
 	return oauthserver.ValidateSubjectIdentifierAudiences(c.SubjectIdentifierAudiences, c.AllowedAudiences)
 }
 
+// validateRuntimeSPIFFEBundleSources rejects SPIFFE trust domains whose bundle
+// source this build cannot load. It applies the same predicate as the
+// RunConfig check so the two validation paths cannot drift.
+func (c *Config) validateRuntimeSPIFFEBundleSources() error {
+	if c.SPIFFETrust == nil {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.SPIFFETrust.trustDomains)) {
+		domain := c.SPIFFETrust.trustDomains[name]
+		if err := ValidateRuntimeSPIFFEBundleSourceType(
+			fmt.Sprintf("spiffe_trust: trust domain %q bundle_source", domain.TrustDomain()), domain.BundleSource().Type(),
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateRuntimeSPIFFEBundleSourceType is the single rule for which SPIFFE
+// bundle source types this build can load. Only the file source has a
+// runtime loader; bundle_endpoint and workload_api pass structural validation
+// but would fail at auth-server startup, so they are rejected here. The
+// operator calls it too, so the config CR and RunConfig.Validate agree.
+// fieldPath is the full field path of the bundle_source, used as the error prefix.
+func ValidateRuntimeSPIFFEBundleSourceType(fieldPath string, sourceType SPIFFEBundleSourceType) error {
+	if sourceType == SPIFFEBundleSourceTypeFile {
+		return nil
+	}
+	return fmt.Errorf("%s: type %q is not supported by this build; only %q is supported",
+		fieldPath, sourceType, SPIFFEBundleSourceTypeFile)
+}
+
 // validateBaselineClientScopes ensures every baseline scope is advertised by
 // ScopesSupported. When it is empty, applyDefaults supplies DefaultScopes.
 func (c *Config) validateBaselineClientScopes() error {
@@ -2009,13 +2606,105 @@ func (c *Config) validateBaselineClientScopes() error {
 	return registration.ValidateScopeSubset(c.BaselineClientScopes, effective, "baseline_client_scopes")
 }
 
-// validateDelegationConfig validates delegate clients and trusted issuers for
-// callers that construct a runtime Config directly.
+// validateDelegationConfig validates delegate clients, their separation from
+// SPIFFE client associations, and trusted issuers for callers that construct a runtime Config directly.
 func (c *Config) validateDelegationConfig() error {
-	if err := validateResolvedDelegateClients(c.DelegateClients, c.ScopesSupported, c.AllowedAudiences); err != nil {
+	if err := validateResolvedDelegateClients(
+		c.DelegateClients, c.ScopesSupported, c.AllowedAudiences, c.Issuer, !c.DisableTokenExchange,
+	); err != nil {
 		return err
 	}
-	return validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences)
+	if err := ValidateIDJAGSubjectClaimAudiences(c.DelegateClients, c.SubjectIdentifierAudiences); err != nil {
+		return err
+	}
+	if err := validateDelegateAccessTokenLifespanGrant(c.DelegateClients, idJAGRedeemable(c.TrustedIssuers)); err != nil {
+		return err
+	}
+	spiffeIDs := make([]string, 0, len(c.SPIFFETrust.Associations()))
+	for _, association := range c.SPIFFETrust.Associations() {
+		spiffeIDs = append(spiffeIDs, association.ClientID())
+	}
+	delegateIDs := make([]string, 0, len(c.DelegateClients))
+	for _, delegate := range c.DelegateClients {
+		delegateIDs = append(delegateIDs, delegate.ClientID)
+	}
+	if err := ValidateSPIFFEClientIDsNotDelegates(spiffeIDs, delegateIDs); err != nil {
+		return err
+	}
+	if err := c.validateActorProfilesRegistered(); err != nil {
+		return err
+	}
+	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+		return err
+	}
+	return validateResolveIssuerUpstream(c.TrustedIssuers, c.signInUpstream())
+}
+
+// signInUpstream returns the first upstream's issuer and subject claim, or nil
+// when it is not an OIDC upstream.
+func (c *Config) signInUpstream() *signInUpstream {
+	if len(c.Upstreams) == 0 || c.Upstreams[0].Type != UpstreamProviderTypeOIDC || c.Upstreams[0].OIDCConfig == nil {
+		return nil
+	}
+	oidc := c.Upstreams[0].OIDCConfig
+	issuer, claim := oidcIdentityBinding(oidc.Issuer, oidc.SubjectClaim)
+	return &signInUpstream{issuer: issuer, subjectClaim: claim}
+}
+
+// validateResolveIssuers runs the resolve-issuer upstream check for the
+// run-config. Config.Validate also runs it, but this one fires first: it must
+// refuse before upstream registration, for the same reason as the delegate
+// clients in Validate. It runs before the upstream configs are validated, so a
+// missing oidc_config is refused here as not an OIDC identity provider.
+func (c *RunConfig) validateResolveIssuers(issuers []tokenexchange.TrustedIssuer) error {
+	if len(c.Upstreams) == 0 || c.Upstreams[0].Type != UpstreamProviderTypeOIDC || c.Upstreams[0].OIDCConfig == nil {
+		return validateResolveIssuerUpstream(issuers, nil)
+	}
+	oidc := c.Upstreams[0].OIDCConfig
+	issuer, claim := oidcIdentityBinding(oidc.IssuerURL, oidc.SubjectClaim)
+	return validateResolveIssuerUpstream(issuers, &signInUpstream{issuer: issuer, subjectClaim: claim})
+}
+
+// signInUpstream is the first upstream's issuer and subject claim, which a
+// resolve issuer's subject is matched against. The claim has its default
+// applied.
+type signInUpstream struct {
+	issuer, subjectClaim string
+}
+
+// validateResolveIssuerUpstream refuses a resolve issuer unless the first
+// upstream is an OIDC identity provider (signIn is nil otherwise) whose
+// subject claim is stable. Only the first upstream writes
+// provider-identity rows, and only an OIDC upstream has the issuer URL and
+// subject claim the resolution matches against. A mutable claim such as email
+// would let a user rename themselves into another user's identity. The Okta
+// warning ValidateBindingClaim can return is logged once at startup, where the
+// resolver is built.
+func validateResolveIssuerUpstream(issuers []tokenexchange.TrustedIssuer, signIn *signInUpstream) error {
+	for _, issuer := range issuers {
+		if issuer.JWTBearerGrant == nil || issuer.JWTBearerGrant.SubjectMode != tokenexchange.SubjectModeResolve {
+			continue
+		}
+		if signIn == nil {
+			return fmt.Errorf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant.subject_mode resolve needs an OIDC identity provider as the first upstream",
+				issuer.IssuerURL)
+		}
+		if _, err := subject.ValidateBindingClaim(signIn.issuer, signIn.subjectClaim); err != nil {
+			return fmt.Errorf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant.subject_mode resolve "+
+					"needs a stable subject_claim on the first upstream: %w",
+				issuer.IssuerURL, err)
+		}
+	}
+	return nil
+}
+
+// hasStaticConfidentialClients reports whether any delegate client is
+// configured or a SPIFFE association allows the JWT-SVID method and grants
+// client_credentials.
+func (c *Config) hasStaticConfidentialClients() bool {
+	return len(c.DelegateClients) > 0 || c.SPIFFETrust.permitsJWTClientCredentials()
 }
 
 // validateConfidentialClientConfig groups cleartext-transport validation for
@@ -2024,7 +2713,7 @@ func (c *Config) validateDelegationConfig() error {
 // complexity down.
 func (c *Config) validateConfidentialClientConfig() error {
 	if err := ValidateConfidentialClientTransport(
-		c.AllowConfidentialClientRegistration || len(c.DelegateClients) > 0, c.InsecureAllowHTTP,
+		c.AllowConfidentialClientRegistration || c.hasStaticConfidentialClients(), c.InsecureAllowHTTP,
 		c.Issuer, c.InsecureAllowConfidentialOverLoopbackHTTP); err != nil {
 		return err
 	}
@@ -2049,12 +2738,46 @@ func (c *Config) validatePrivateKeyJWTRequiresTokenExchange() error {
 	return nil
 }
 
-// validateAuthorizationDetailsRequiresTokenExchange rejects a registry combined
-// with a disabled token-exchange grant: authorization_details is only handled
-// on token exchange, so the registry could never be reached.
-func (c *Config) validateAuthorizationDetailsRequiresTokenExchange() error {
-	if c.AuthorizationDetailsRegistry != nil && c.DisableTokenExchange {
-		return fmt.Errorf("authorization details registry requires token exchange to be enabled")
+// ErrAuthorizationDetailsRegistryUnreachable is returned when an authorization
+// details registry is configured but no grant that handles it is enabled.
+var ErrAuthorizationDetailsRegistryUnreachable = errors.New(
+	"authorization details registry requires token exchange or ID-JAG redemption to be enabled")
+
+// AuthorizationDetailsRegistryReachable reports whether an authorization
+// details registry can be reached: token exchange reads the
+// authorization_details parameter, and ID-JAG redemption reads the claim of
+// the same name. The registry is reachable when token exchange is enabled or
+// a trusted issuer accepts ID-JAG assertions. A plain RFC 7523 assertion never
+// reaches it: that grant refuses an assertion that carries the claim.
+func AuthorizationDetailsRegistryReachable(
+	tokenExchangeEnabled bool, trustedIssuers []tokenexchange.TrustedIssuer,
+) bool {
+	return tokenExchangeEnabled || idJAGRedeemable(trustedIssuers)
+}
+
+// validateAuthorizationDetailsRegistryReachable rejects a registry that no
+// enabled grant could ever reach.
+func (c *Config) validateAuthorizationDetailsRegistryReachable() error {
+	if c.AuthorizationDetailsRegistry != nil &&
+		!AuthorizationDetailsRegistryReachable(!c.DisableTokenExchange, c.TrustedIssuers) {
+		return ErrAuthorizationDetailsRegistryUnreachable
+	}
+	return nil
+}
+
+// validateSPIFFEAssociationsRequireTokenExchange rejects a SPIFFE client
+// association that grants token exchange while the token-exchange grant is
+// disabled, because that association could never be used. Associations that
+// grant only client_credentials do not depend on the token-exchange grant.
+func (c *Config) validateSPIFFEAssociationsRequireTokenExchange() error {
+	if !c.DisableTokenExchange {
+		return nil
+	}
+	for _, association := range c.SPIFFETrust.Associations() {
+		if slices.Contains(association.AuthorizationPolicy().GrantTypes(), oauthproto.GrantTypeTokenExchange) {
+			return fmt.Errorf("SPIFFE client association %q grants token exchange, "+
+				"but token exchange is disabled", association.ClientID())
+		}
 	}
 	return nil
 }
@@ -2115,8 +2838,8 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 			for _, resource := range binding.AllowedResources {
 				if !slices.Contains(allowedAudiences, resource) {
 					return fmt.Errorf(
-						"trusted_issuers: issuer_url %q: jwt_bearer_grant subject %q resource %q is not in allowed_audiences",
-						issuer.IssuerURL, binding.Subject, resource)
+						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
+						issuer.IssuerURL, binding.Label(), resource)
 				}
 			}
 		}
@@ -2146,7 +2869,9 @@ func (c *Config) warnTrustedIssuerAudiences() {
 
 // Validate checks that the OIDCUpstreamRunConfig has either a pre-provisioned
 // client ID or a DCR configuration, but not both. OIDC DCR may omit both endpoint
-// selectors because discovery is derived from IssuerURL.
+// selectors because discovery is derived from IssuerURL; IssuerURL is therefore
+// required whenever the DCR configuration omits DiscoveryURL, including when it
+// sets RegistrationEndpoint.
 func (c *OIDCUpstreamRunConfig) Validate() error {
 	hasClientID := c.ClientID != ""
 	hasDCR := c.DCRConfig != nil
@@ -2159,13 +2884,16 @@ func (c *OIDCUpstreamRunConfig) Validate() error {
 	if c.DCRConfig.DiscoveryURL != "" && c.DCRConfig.RegistrationEndpoint != "" {
 		return fmt.Errorf("oidc upstream: dcr_config discovery_url and registration_endpoint are mutually exclusive")
 	}
+	// Without discovery_url the runner derives the discovery document from
+	// issuer_url, also when registration_endpoint is set, so issuer_url is
+	// required on both of those paths.
+	if c.DCRConfig.DiscoveryURL == "" && c.IssuerURL == "" {
+		return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url")
+	}
 	if c.DCRConfig.DiscoveryURL == "" && c.DCRConfig.RegistrationEndpoint == "" {
 		if c.DCRConfig.InitialAccessTokenFile != "" && c.DCRConfig.InitialAccessTokenEnvVar != "" {
 			return fmt.Errorf(
 				"oidc upstream: dcr_config initial_access_token_file and initial_access_token_env_var are mutually exclusive")
-		}
-		if c.IssuerURL == "" {
-			return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url and registration_endpoint")
 		}
 		return nil
 	}
@@ -2266,9 +2994,11 @@ func (c *OAuth2UpstreamRunConfig) validateTokenEndpointAuthMethod() error {
 // InitialAccessTokenEnvVar) are not both set.
 //
 // DiscoveryURL triggers runtime resolution of the registration endpoint via
-// RFC 8414 / OIDC Discovery; RegistrationEndpoint bypasses discovery for
-// providers that do not publish metadata. Requiring exactly one prevents
-// ambiguity about which URL the authserver should contact for registration.
+// RFC 8414 / OIDC Discovery; RegistrationEndpoint names the registration
+// endpoint directly, bypassing discovery on an OAuth2 upstream (an OIDC
+// upstream still reads its other endpoints from the issuer's discovery
+// document). Requiring exactly one prevents ambiguity about which URL the
+// authserver should contact for registration.
 //
 // URL well-formedness and HTTPS are enforced here at the schema-validation
 // boundary so misconfiguration fails fast at startup rather than at first DCR
@@ -2304,10 +3034,8 @@ func (c *DCRUpstreamConfig) Validate() error {
 			"dcr_config: initial_access_token_file and initial_access_token_env_var are mutually exclusive")
 	}
 
-	// Mirrors the CRD's Pattern/MaxLength markers on rotationKey for the
-	// YAML and CLI run-config paths, which have no admission-time schema.
-	if c.RotationKey != "" && !dcrRotationKeyPattern.MatchString(c.RotationKey) {
-		return fmt.Errorf("dcr_config: rotation_key must be 1-64 characters from [A-Za-z0-9._-]")
+	if err := c.validateRegistrationMetadata(); err != nil {
+		return err
 	}
 
 	// Mirrors the CRD's Enum marker on registrationProbe; the resolver owns
@@ -2320,6 +3048,27 @@ func (c *DCRUpstreamConfig) Validate() error {
 		return fmt.Errorf("dcr_config: %w", err)
 	}
 
+	return nil
+}
+
+// validateRegistrationMetadata checks the DCR registration metadata fields:
+// the rotation key shape and the client name length and character class.
+// Split out of Validate to keep that method's cyclomatic complexity down
+// instead of suppressing the linter.
+func (c *DCRUpstreamConfig) validateRegistrationMetadata() error {
+	// Mirrors the CRD's Pattern/MaxLength markers on rotationKey for the
+	// YAML and CLI run-config paths, which have no admission-time schema.
+	if c.RotationKey != "" && !dcrRotationKeyPattern.MatchString(c.RotationKey) {
+		return fmt.Errorf("dcr_config: rotation_key must be 1-64 characters from [A-Za-z0-9._-]")
+	}
+
+	// Length and character class are enforced by registration.ValidateClientName,
+	// which mirrors the CRD's MaxLength marker on clientName and the inbound
+	// registration bound (registration.MaxClientNameLength). The length is
+	// counted in characters, matching the CRD's maxLength semantics.
+	if err := registration.ValidateClientName(c.ClientName); err != nil {
+		return fmt.Errorf("dcr_config: client_name: %w", err)
+	}
 	return nil
 }
 
@@ -2346,12 +3095,14 @@ func (c *DCRUpstreamConfig) ProbeInterval() (time.Duration, error) {
 // log- and key-safe alphabet; the CRD enforces the same shape at admission.
 var dcrRotationKeyPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
-func validateZeroUpstreamMode(upstreamCount, delegateClientCount int, issuers []tokenexchange.TrustedIssuer) error {
-	if upstreamCount > 0 || delegateClientCount > 0 || JWTBearerGrantEnabled(issuers) {
+func validateZeroUpstreamMode(
+	upstreamCount, delegateClientCount, spiffeAssociationCount int, issuers []tokenexchange.TrustedIssuer,
+) error {
+	if upstreamCount > 0 || delegateClientCount > 0 || spiffeAssociationCount > 0 || JWTBearerGrantEnabled(issuers) {
 		return nil
 	}
-	return fmt.Errorf("at least one upstream is required unless delegate clients or a " +
-		"trusted issuer with JWT bearer grant is configured")
+	return fmt.Errorf("at least one upstream is required unless delegate clients, SPIFFE client associations " +
+		"or a trusted issuer with JWT bearer grant is configured")
 }
 
 // validateUpstreams validates the upstream configurations.
@@ -2377,7 +3128,8 @@ func (c *Config) validateUpstreams() error {
 		}
 	}
 
-	return validateZeroUpstreamMode(len(c.Upstreams), len(c.DelegateClients), c.TrustedIssuers)
+	return validateZeroUpstreamMode(
+		len(c.Upstreams), len(c.DelegateClients), len(c.SPIFFETrust.Associations()), c.TrustedIssuers)
 }
 
 // warnOnAuthorizeCallbackHostMismatch logs a WARN for every upstream whose
@@ -2452,10 +3204,36 @@ func (u *UpstreamConfig) redirectURI() string {
 // 2 upstreams. handlers.computeChain consults the filter only when there is a
 // non-first upstream to narrow, so with a single upstream the filter would
 // silently never be invoked; this fails loudly instead of letting it no-op
-// without any indication to the caller.
+// without any indication to the caller. It also rejects an UpstreamFilter
+// together with UserKeyedUpstreamStorage: the read side does not apply the
+// filter per user yet. The connect entry point relies on that refusal, because
+// handlers.Handler.Connectable does not apply the filter.
 func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && len(c.Upstreams) < 2 {
 		return fmt.Errorf("upstream_filter is configured but has no effect with fewer than 2 upstreams")
+	}
+	if c.UpstreamFilter != nil && c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("UpstreamFilter cannot be combined with UserKeyedUpstreamStorage: " +
+			"the read side does not apply the filter per user yet")
+	}
+	return nil
+}
+
+// validateConnectEntryPoint checks the connect entry point's settings: it needs
+// user-keyed upstream storage, and a return URL needs the entry point and must
+// be acceptable to the handler.
+func (c *Config) validateConnectEntryPoint() error {
+	if c.ConnectEntryPoint && !c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("ConnectEntryPoint requires UserKeyedUpstreamStorage")
+	}
+	if c.ConnectReturnURL == "" {
+		return nil
+	}
+	if !c.ConnectEntryPoint {
+		return fmt.Errorf("ConnectReturnURL requires ConnectEntryPoint")
+	}
+	if err := handlers.ValidateConnectReturnURL(c.ConnectReturnURL); err != nil {
+		return fmt.Errorf("connect return URL: %w", err)
 	}
 	return nil
 }
@@ -2683,15 +3461,8 @@ func validateIssuerURLCore(issuer string, insecureAllowHTTP bool) error {
 		return fmt.Errorf("must not contain userinfo (credentials in the URL)")
 	}
 
-	// HTTPS is required unless it's a loopback address (for development, and
-	// only when localhostExempt) or insecureAllowHTTP is explicitly set.
-	if parsed.Scheme != "https" {
-		if parsed.Scheme != "http" {
-			return fmt.Errorf("scheme must be https (or http for localhost)")
-		}
-		if !insecureAllowHTTP && !networking.IsLocalhost(parsed.Host) {
-			return fmt.Errorf("http scheme is only allowed for localhost, use https")
-		}
+	if err := validateIssuerScheme(parsed, insecureAllowHTTP); err != nil {
+		return err
 	}
 
 	// ToolHive's own issuer is held to this stricter, self-imposed rule
@@ -2701,4 +3472,369 @@ func validateIssuerURLCore(issuer string, insecureAllowHTTP bool) error {
 	}
 
 	return nil
+}
+
+// validateIssuerScheme requires https, or http on a loopback host. With
+// insecureAllowHTTP, http is allowed on any host.
+func validateIssuerScheme(parsed *url.URL, insecureAllowHTTP bool) error {
+	if parsed.Scheme == "https" {
+		return nil
+	}
+	if parsed.Scheme != "http" {
+		return fmt.Errorf("scheme must be https (or http for localhost)")
+	}
+	if !insecureAllowHTTP && !networking.IsLocalhost(parsed.Host) {
+		return fmt.Errorf("http scheme is only allowed for localhost, use https")
+	}
+	return nil
+}
+
+const (
+	// defaultIDJAGLifetime is the ID-JAG lifetime of a target that sets none.
+	defaultIDJAGLifetime = 60 * time.Second
+	// maxIDJAGLifetime is the longest ID-JAG lifetime a target may set.
+	maxIDJAGLifetime = 300 * time.Second
+)
+
+var (
+	errIDJAGRequiresTokenExchange = errors.New("token_exchange.id_jag requires token exchange to be enabled")
+	// errAccessTokenLifespanNeedsIDJAGIssuer and
+	// errAccessTokenLifespanNeedsClientGrant refuse a per-client lifespan that
+	// ID-JAG redemption could never apply.
+	errAccessTokenLifespanNeedsIDJAGIssuer = errors.New(
+		"access_token_lifespan applies to ID-JAG redemption, which requires a trusted issuer that accepts ID-JAG assertions")
+	errAccessTokenLifespanNeedsClientGrant = errors.New(
+		"access_token_lifespan applies to ID-JAG redemption, so grant_types must include the JWT-bearer grant")
+	errIDJAGRequiresRestricted    = errors.New(`token_exchange.id_jag requires self_issued_subject_tokens "restricted"`)
+	errIDJAGRequiresSubjectSource = errors.New("token_exchange.id_jag requires a subject source: " +
+		"set token_exchange.exchange_refresh_tokens.id_jag_max_lifetime")
+	errIDJAGNoTargets           = errors.New("token_exchange.id_jag.targets must list at least one target")
+	errIDJAGIssuerForm          = errors.New("issuer must be an absolute URL with no query, fragment or userinfo")
+	errIDJAGIssuerScheme        = errors.New("issuer must use https, or http on a loopback host")
+	errIDJAGIssuerNotWellFormed = errors.New("issuer must be well-formed: lower-case scheme and host, " +
+		"no default port, dot segments, empty path segments, unneeded percent-encoding or leading zeros in the port")
+	errIDJAGIssuerDuplicate           = errors.New("issuer is already listed by another target of this client")
+	errIDJAGIssuerIsServerIssuer      = errors.New("issuer must not be this server's own issuer")
+	errIDJAGIssuerIsTokenEndpoint     = errors.New("issuer must not be this server's token endpoint")
+	errIDJAGIssuerIsAudience          = errors.New("issuer must not be one of this server's allowed_audiences")
+	errIDJAGClientIDRequired          = errors.New("client_id is required")
+	errIDJAGTargetReused              = errors.New("issuer and client_id are already used by another delegate client")
+	errIDJAGResourcesRequired         = errors.New("resources must list at least one resource")
+	errIDJAGResourceInvalid           = errors.New("resource is not a valid resource URI")
+	errIDJAGResourceDuplicate         = errors.New("resource is listed more than once")
+	errIDJAGLifetime                  = errors.New("lifetime must be a positive whole number of seconds, at most 300s")
+	errIDJAGSubjectClaimUnknown       = errors.New(`required_subject_claims entry must be "upstream_subject" or "sub_id"`)
+	errIDJAGSubjectClaimDuplicate     = errors.New("required_subject_claims entry is listed more than once")
+	errIDJAGSubjectClaimsNeedAudience = errors.New(
+		"required_subject_claims needs every token_exchange.subject_token_audiences entry in SubjectIdentifierAudiences")
+)
+
+// validateIDJAG checks a delegate client's token_exchange.id_jag block. A nil
+// policy or a policy without the block is valid.
+//
+// It lives here and not in registration.ValidateConfiguredClient because it
+// compares every target against the values this server accepts as aud on its
+// own tokens: its issuer, its token endpoint and its allowed_audiences, which
+// registration does not know. A target equal to any of them would make an
+// ID-JAG look like one of this server's own tokens. Trusted issuers'
+// jwt_bearer_grant.accepted_audiences are not reserved, because they are only
+// checked on assertions from external issuers. The reserved comparison folds
+// both sides with foldIssuerForComparison; the configured spelling is kept for
+// use as the ID-JAG's aud.
+func validateIDJAG(
+	clientID string, te *DelegateClientTokenExchange,
+	issuer, tokenEndpoint string, allowedAudiences []string, exchangeEnabled bool,
+) error {
+	if te == nil || te.IDJAG == nil {
+		return nil
+	}
+	prefix := fmt.Sprintf("delegate_clients: client_id %q", clientID)
+	if !exchangeEnabled {
+		return fmt.Errorf("%s: %w", prefix, errIDJAGRequiresTokenExchange)
+	}
+	if !te.Restricted() {
+		return fmt.Errorf("%s: %w", prefix, errIDJAGRequiresRestricted)
+	}
+	if te.ExchangeRefreshTokens == nil || te.ExchangeRefreshTokens.IDJAGMaxLifetime == "" {
+		return fmt.Errorf("%s: %w", prefix, errIDJAGRequiresSubjectSource)
+	}
+	if len(te.IDJAG.Targets) == 0 {
+		return fmt.Errorf("%s: %w", prefix, errIDJAGNoTargets)
+	}
+
+	reserved := map[string]error{
+		foldIssuerForComparison(issuer):        errIDJAGIssuerIsServerIssuer,
+		foldIssuerForComparison(tokenEndpoint): errIDJAGIssuerIsTokenEndpoint,
+	}
+	for _, audience := range allowedAudiences {
+		normalized := foldIssuerForComparison(audience)
+		if _, ok := reserved[normalized]; !ok {
+			reserved[normalized] = errIDJAGIssuerIsAudience
+		}
+	}
+
+	issuers := make(map[string]struct{}, len(te.IDJAG.Targets))
+	for i, target := range te.IDJAG.Targets {
+		if err := validateIDJAGTarget(target, reserved, issuers); err != nil {
+			return fmt.Errorf("%s: token_exchange.id_jag.targets[%d]: %w", prefix, i, err)
+		}
+	}
+	return nil
+}
+
+// validateIDJAGTarget checks one target. reserved maps folded URLs the issuer
+// must not equal to the error to return; issuers collects the issuers of the
+// client's earlier targets with one trailing slash trimmed.
+func validateIDJAGTarget(
+	target DelegateClientIDJAGTarget, reserved map[string]error, issuers map[string]struct{},
+) error {
+	if err := validateIDJAGTargetIssuer(target.Issuer); err != nil {
+		return err
+	}
+	if err, ok := reserved[foldIssuerForComparison(target.Issuer)]; ok {
+		return fmt.Errorf("%w: %q", err, target.Issuer)
+	}
+	trimmed := strings.TrimSuffix(target.Issuer, "/")
+	if _, ok := issuers[trimmed]; ok {
+		return fmt.Errorf("%w: %q", errIDJAGIssuerDuplicate, target.Issuer)
+	}
+	issuers[trimmed] = struct{}{}
+
+	if target.ClientID == "" {
+		return errIDJAGClientIDRequired
+	}
+
+	if err := validateIDJAGTargetResources(target.Resources); err != nil {
+		return err
+	}
+
+	if _, err := idJAGTargetLifetime(target.Lifetime); err != nil {
+		return err
+	}
+
+	claims := make(map[string]struct{}, len(target.RequiredSubjectClaims))
+	for _, claim := range target.RequiredSubjectClaims {
+		if !tokenexchange.IsIDJAGSubjectClaimToken(claim) {
+			return fmt.Errorf("%w: %q", errIDJAGSubjectClaimUnknown, claim)
+		}
+		if _, ok := claims[claim]; ok {
+			return fmt.Errorf("%w: %q", errIDJAGSubjectClaimDuplicate, claim)
+		}
+		claims[claim] = struct{}{}
+	}
+	return nil
+}
+
+// validateIDJAGTargetResources requires at least one resource, each a valid
+// RFC 8707 resource URI and listed once.
+func validateIDJAGTargetResources(resources []string) error {
+	if len(resources) == 0 {
+		return errIDJAGResourcesRequired
+	}
+	seen := make(map[string]struct{}, len(resources))
+	for _, resource := range resources {
+		if resource == "" {
+			return fmt.Errorf("%w: empty resource", errIDJAGResourceInvalid)
+		}
+		if err := oauthserver.ValidateAudienceURI(resource); err != nil {
+			// The RFC 6749 error's Error() is only the error code; the hint
+			// says what is wrong with the URI.
+			reason := err.Error()
+			var rfcErr *fosite.RFC6749Error
+			if errors.As(err, &rfcErr) && rfcErr.HintField != "" {
+				reason = rfcErr.HintField
+			}
+			return fmt.Errorf("%w: %q: %s", errIDJAGResourceInvalid, resource, reason)
+		}
+		if _, ok := seen[resource]; ok {
+			return fmt.Errorf("%w: %q", errIDJAGResourceDuplicate, resource)
+		}
+		seen[resource] = struct{}{}
+	}
+	return nil
+}
+
+// validateIDJAGTargetIssuer checks the form and scheme of a target issuer. The
+// scheme rule is this server's own: https, or http on a loopback host. Unlike
+// this server's issuer, one trailing slash is allowed. The issuer is emitted
+// verbatim as the ID-JAG's aud and the other authorization server compares it
+// to its own issuer as an exact string, so the spellings it would not produce
+// itself are refused: see idJAGIssuerWellFormed.
+func validateIDJAGTargetIssuer(issuer string) error {
+	parsed, err := url.Parse(issuer)
+	if err != nil || !parsed.IsAbs() || parsed.Hostname() == "" ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.User != nil {
+		return fmt.Errorf("%w: %q", errIDJAGIssuerForm, issuer)
+	}
+	if err := validateIssuerScheme(parsed, false); err != nil {
+		return fmt.Errorf("%w: %q", errIDJAGIssuerScheme, issuer)
+	}
+	if !idJAGIssuerWellFormed(issuer, parsed) {
+		return fmt.Errorf("%w: %q", errIDJAGIssuerNotWellFormed, issuer)
+	}
+	return nil
+}
+
+// idJAGIssuerWellFormed reports whether an issuer, given as written and
+// parsed, has a lower-case scheme and host, no default port, no dot segments,
+// no empty path segments, no percent-encoding that differs from Go's default
+// encoding, and no empty or zero-padded port. One trailing slash is allowed.
+// url.Parse lower-cases the scheme, so the scheme is checked on the raw string.
+func idJAGIssuerWellFormed(raw string, parsed *url.URL) bool {
+	if scheme, _, _ := strings.Cut(raw, ":"); scheme != strings.ToLower(scheme) {
+		return false
+	}
+	if parsed.Host != strings.ToLower(parsed.Host) {
+		return false
+	}
+	if isDefaultPort(parsed.Scheme, parsed.Port()) {
+		return false
+	}
+	if parsed.RawPath != "" {
+		return false
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	if port := parsed.Port(); len(port) > 1 && port[0] == '0' {
+		return false
+	}
+	path := strings.TrimSuffix(parsed.Path, "/")
+	if path == "" {
+		return true
+	}
+	for _, segment := range strings.Split(path[1:], "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// idJAGTargetLifetime parses a target's lifetime. Empty means
+// defaultIDJAGLifetime.
+func idJAGTargetLifetime(lifetime string) (time.Duration, error) {
+	if lifetime == "" {
+		return defaultIDJAGLifetime, nil
+	}
+	d, err := time.ParseDuration(lifetime)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %q: %w", errIDJAGLifetime, lifetime, err)
+	}
+	if d <= 0 || d%time.Second != 0 || d > maxIDJAGLifetime {
+		return 0, fmt.Errorf("%w: %q", errIDJAGLifetime, lifetime)
+	}
+	return d, nil
+}
+
+// idJAGTargetKey identifies an ID-JAG target across delegate clients.
+type idJAGTargetKey struct {
+	issuer   string
+	clientID string
+}
+
+// claimIDJAGTargets records the (issuer, client_id) pairs of a delegate
+// client's targets in owners, keyed by the issuer with one trailing slash
+// trimmed, and refuses a pair
+// another delegate client already uses: the other authorization server could
+// not tell their ID-JAGs apart.
+func claimIDJAGTargets(owners map[idJAGTargetKey]string, clientID string, te *DelegateClientTokenExchange) error {
+	if te == nil || te.IDJAG == nil {
+		return nil
+	}
+	for i, target := range te.IDJAG.Targets {
+		key := idJAGTargetKey{issuer: strings.TrimSuffix(target.Issuer, "/"), clientID: target.ClientID}
+		if owner, ok := owners[key]; ok && owner != clientID {
+			return fmt.Errorf(
+				"delegate_clients: client_id %q: token_exchange.id_jag.targets[%d]: %w: issuer %q, client_id %q, used by %q",
+				clientID, i, errIDJAGTargetReused, target.Issuer, target.ClientID, owner)
+		}
+		owners[key] = clientID
+	}
+	return nil
+}
+
+// ValidateIDJAGSubjectClaimAudiences runs validateIDJAGSubjectClaims for every
+// client. The runner calls it before upstream registration, so a bad
+// configuration fails before any side effect; Config.Validate calls it for Go
+// callers that build a Config directly.
+func ValidateIDJAGSubjectClaimAudiences(clients []DelegateClient, subjectIdentifierAudiences []string) error {
+	for _, client := range clients {
+		if err := validateIDJAGSubjectClaims(client.ClientID, client.TokenExchange, subjectIdentifierAudiences); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateIDJAGSubjectClaims refuses a target that lists required_subject_claims
+// when one of the client's subject_token_audiences is not in
+// subjectIdentifierAudiences. A subject token is accepted when it carries any
+// one of those audiences, and an access token for an audience that is not in
+// subjectIdentifierAudiences never carries the subject claims, so grants built
+// from it could never supply the claim. Every entry must therefore be listed.
+// SubjectIdentifierAudiences is not a RunConfig field: the runner takes it from
+// its WithSubjectIdentifierAudiences option, and Go callers that build a Config
+// set it directly.
+func validateIDJAGSubjectClaims(
+	clientID string, te *DelegateClientTokenExchange, subjectIdentifierAudiences []string,
+) error {
+	if te == nil || te.IDJAG == nil {
+		return nil
+	}
+	missing := slices.IndexFunc(te.SubjectTokenAudiences, func(audience string) bool {
+		return !slices.Contains(subjectIdentifierAudiences, audience)
+	})
+	if missing < 0 {
+		return nil
+	}
+	for i, target := range te.IDJAG.Targets {
+		if len(target.RequiredSubjectClaims) == 0 {
+			continue
+		}
+		return fmt.Errorf(
+			"delegate_clients: client_id %q: token_exchange.id_jag.targets[%d] (issuer %q) requires subject claim %q: "+
+				"%w; add %q to SubjectIdentifierAudiences, which is set through the WithSubjectIdentifierAudiences option",
+			clientID, i, target.Issuer, target.RequiredSubjectClaims[0], errIDJAGSubjectClaimsNeedAudience,
+			te.SubjectTokenAudiences[missing])
+	}
+	return nil
+}
+
+// foldIssuerForComparison returns an issuer URL with a lower-case scheme and
+// host, no default port for the scheme (443 for https, 80 for http) and one
+// trailing slash dropped. A value that does not parse is returned unchanged.
+//
+// It is applied to both sides of the reserved check, because this server's own
+// issuer, token endpoint and allowed_audiences are not held to the
+// well-formed rules that target issuers are, and a target must not equal any
+// spelling of them. The result is only compared, never emitted.
+func foldIssuerForComparison(issuer string) string {
+	parsed, err := url.Parse(issuer)
+	if err != nil {
+		return issuer
+	}
+	folded := *parsed
+	folded.Scheme = strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if isDefaultPort(folded.Scheme, port) {
+		port = ""
+	}
+	switch {
+	case port != "":
+		folded.Host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		folded.Host = "[" + host + "]"
+	default:
+		folded.Host = host
+	}
+	folded.Path = strings.TrimSuffix(parsed.Path, "/")
+	folded.RawPath = strings.TrimSuffix(parsed.RawPath, "/")
+	return folded.String()
+}
+
+// isDefaultPort reports whether port is the default for scheme.
+func isDefaultPort(scheme, port string) bool {
+	return (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
 }

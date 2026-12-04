@@ -171,6 +171,8 @@ type MCPRegistryStatus struct {
 	URL string `json:"url,omitempty"`
 
 	// ReadyReplicas is the number of ready registry API replicas
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 }

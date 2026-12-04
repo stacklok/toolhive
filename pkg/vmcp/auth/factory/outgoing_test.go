@@ -5,14 +5,13 @@ package factory
 
 import (
 	"context"
-	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/env"
-	"github.com/stacklok/toolhive/pkg/auth/obo"
+	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
 
@@ -149,31 +148,40 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 		assert.NoError(t, err, "unauthenticated strategy should accept empty strategy")
 	})
 
-	t.Run("obo strategy default stub returns ErrEnterpriseRequired", func(t *testing.T) {
+	t.Run("obo strategy is the Entra OBO strategy", func(t *testing.T) {
 		t.Parallel()
 
-		ctx := context.Background()
-		envReader := &env.OSReader{}
-		registry, err := NewOutgoingAuthRegistry(ctx, envReader)
+		registry, err := NewOutgoingAuthRegistry(context.Background(), &env.OSReader{})
 		require.NoError(t, err)
 
 		strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
 		require.NoError(t, err, "obo strategy should be registered")
-		require.NotNil(t, strategy)
+		assert.IsType(t, &strategies.OBOStrategy{}, strategy)
+	})
 
-		assert.Equal(t, authtypes.StrategyTypeOBO, strategy.Name())
+	t.Run("obo strategy resolves secrets through the injected env reader", func(t *testing.T) {
+		t.Parallel()
 
-		cfg := &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeOBO}
+		oboStrategy := &authtypes.BackendAuthStrategy{
+			Type: authtypes.StrategyTypeOBO,
+			OBO: &authtypes.OBOConfig{
+				TokenURL:        "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token",
+				ClientID:        "client-id",
+				ClientSecretEnv: "OBO_TEST_CLIENT_SECRET",
+				Scopes:          []string{"api://backend/.default"},
+			},
+		}
+		validate := func(reader env.Reader) error {
+			registry, err := NewOutgoingAuthRegistry(context.Background(), reader)
+			require.NoError(t, err)
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+			return strategy.Validate(oboStrategy)
+		}
 
-		err = strategy.Validate(cfg)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, obo.ErrEnterpriseRequired, "Validate: default obo stub must return ErrEnterpriseRequired")
-
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-		require.NoError(t, reqErr)
-		err = strategy.Authenticate(req.Context(), req, cfg)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, obo.ErrEnterpriseRequired, "Authenticate: default obo stub must return ErrEnterpriseRequired")
+		assert.NoError(t, validate(stubEnvReader{"OBO_TEST_CLIENT_SECRET": "from-the-injected-reader"}),
+			"the secret is only resolvable through the reader passed to NewOutgoingAuthRegistry")
+		assert.ErrorContains(t, validate(stubEnvReader{}), "OBO_TEST_CLIENT_SECRET")
 	})
 
 	t.Run("all strategies have correct names", func(t *testing.T) {

@@ -4,6 +4,7 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,6 +56,14 @@ type OIDCConfig struct {
 	// The claim must also be present on refreshed ID tokens — RefreshTokens
 	// resolves through the same path and fails closed if the IdP drops it.
 	SubjectClaim string `json:"subject_claim,omitempty" yaml:"subject_claim,omitempty"`
+
+	// TokenEndpointAuthMethod is the RFC 7591 client authentication method used
+	// at the token endpoint; see authStyleFromMethod for the mapping to
+	// oauth2.AuthStyle. When empty, credentials are sent in the POST body, as
+	// for a pre-provisioned client. DCR clients receive the negotiated method
+	// via applyResolutionToOIDCConfig.
+	//nolint:lll // field tags require full JSON+YAML names
+	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty" yaml:"token_endpoint_auth_method,omitempty"`
 
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
@@ -128,7 +137,6 @@ type OIDCProviderImpl struct {
 	*BaseOAuth2Provider                                   // Embed for shared OAuth 2.0 logic
 	oidcConfig          *OIDCConfig                       // Store original OIDC config (Issuer + common OAuth fields)
 	endpoints           *oauthproto.OIDCDiscoveryDocument // Discovered endpoints for security validation
-	forceConsentScreen  bool                              // Force consent screen on auth requests
 	// idp builds the ID token verifier for a replacement client_id; the
 	// verifier itself lives in the embedded client state, paired with the
 	// client whose aud it checks.
@@ -160,22 +168,6 @@ func WithHTTPClient(client *http.Client) OIDCProviderOption {
 // prevent replay attacks. See OIDC Core Section 3.1.2.1.
 func WithNonce(nonce string) AuthorizationOption {
 	return WithAdditionalParams(map[string]string{"nonce": nonce})
-}
-
-// WithForceConsentScreen configures the provider to always request the consent screen
-// from the identity provider. When enabled, the "prompt=consent" parameter is added
-// to authorization requests, forcing the user to re-consent even if they have
-// previously authorized the application.
-//
-// This is useful for:
-//   - Testing OAuth flows to verify consent screen behavior
-//   - Obtaining a new refresh token when the original has been lost or revoked
-//   - Ensuring the user explicitly confirms permissions after scope changes
-//   - Applications that require explicit user consent on every authentication
-func WithForceConsentScreen(force bool) OIDCProviderOption {
-	return func(p *OIDCProviderImpl) {
-		p.forceConsentScreen = force
-	}
 }
 
 // NewOIDCProvider creates a new OIDC provider.
@@ -288,10 +280,16 @@ func NewOIDCProvider(
 	}
 	p.config = oauth2Config
 
-	// Create the oauth2.Config for use with golang.org/x/oauth2 library
-	// Use go-oidc's endpoint which handles discovery, but explicitly set AuthStyle
-	// to ensure client credentials are sent in the request body (not Basic auth header)
-	// for consistent behavior across different IDP implementations.
+	// AuthStyle is derived from the negotiated token_endpoint_auth_method rather
+	// than auto-detected; an empty method keeps credentials in the request body.
+	// See authStyleFromMethod.
+	authStyle, err := authStyleFromMethod(config.TokenEndpointAuthMethod)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create the oauth2.Config for use with golang.org/x/oauth2 library, using
+	// go-oidc's discovered endpoints.
 	providerEndpoint := oidcProvider.Endpoint()
 	clientCfg := &oauth2.Config{
 		ClientID:     config.ClientID,
@@ -301,7 +299,7 @@ func NewOIDCProvider(
 		Endpoint: oauth2.Endpoint{
 			AuthURL:   providerEndpoint.AuthURL,
 			TokenURL:  providerEndpoint.TokenURL,
-			AuthStyle: oauth2.AuthStyleInParams,
+			AuthStyle: authStyle,
 		},
 	}
 
@@ -324,16 +322,22 @@ func NewOIDCProvider(
 // UpdateClientCredentials replaces the client and the ID token verifier,
 // whose audience check is bound to the client_id, as one state, so a request
 // that loaded the previous client checks its ID token with the previous
-// verifier. Credentials stay in the request body whatever the negotiated
-// method, as in NewOIDCProvider, and the endpoints stay the discovered ones.
+// verifier. Credentials are presented according to
+// creds.TokenEndpointAuthMethod, using the same mapping as NewOIDCProvider;
+// an unsupported method returns an error and leaves the current client in
+// place. The endpoints stay the discovered ones.
 func (p *OIDCProviderImpl) UpdateClientCredentials(creds ClientCredentials) error {
+	authStyle, err := authStyleFromMethod(creds.TokenEndpointAuthMethod)
+	if err != nil {
+		return err
+	}
 	var newVerifier func(string) *oidc.IDTokenVerifier
 	if p.idp != nil {
 		newVerifier = func(clientID string) *oidc.IDTokenVerifier {
 			return p.idp.Verifier(&oidc.Config{ClientID: clientID})
 		}
 	}
-	return p.swapClient(creds, oauth2.AuthStyleInParams, false, newVerifier)
+	return p.swapClient(creds, authStyle, false, newVerifier)
 }
 
 // Type returns the provider type.
@@ -425,12 +429,13 @@ func (p *OIDCProviderImpl) ExchangeCodeForIdentity(
 	}, nil
 }
 
+// DefaultSubjectClaim is the ID-token claim an OIDC upstream keys users on when
+// no subject claim is configured.
+const DefaultSubjectClaim = "sub"
+
 // subjectClaimName returns the ID-token claim this upstream keys users on.
 func (p *OIDCProviderImpl) subjectClaimName() string {
-	if p.oidcConfig.SubjectClaim == "" {
-		return "sub"
-	}
-	return p.oidcConfig.SubjectClaim
+	return cmp.Or(p.oidcConfig.SubjectClaim, DefaultSubjectClaim)
 }
 
 // resolveSubject returns the upstream subject for the validated ID token.
@@ -440,7 +445,7 @@ func (p *OIDCProviderImpl) subjectClaimName() string {
 // "sub" — a silent fallback would key the user under the wrong identifier.
 func (p *OIDCProviderImpl) resolveSubject(token *oidc.IDToken) (string, error) {
 	claim := p.subjectClaimName()
-	if claim == "sub" {
+	if claim == DefaultSubjectClaim {
 		return token.Subject, nil
 	}
 
@@ -563,8 +568,8 @@ func (p *OIDCProviderImpl) supportsPKCE() bool {
 }
 
 // AuthorizationURL builds the URL to redirect the user to the upstream IDP.
-// This overrides the base implementation to add OIDC-specific parameters (nonce, prompt)
-// and use discovered endpoints.
+// This overrides the base implementation to require discovered endpoints and
+// log OIDC-specific parameters (nonce).
 func (p *OIDCProviderImpl) AuthorizationURL(state, codeChallenge string, opts ...AuthorizationOption) (string, error) {
 	if p.endpoints == nil {
 		return "", errors.New("OIDC endpoints not discovered")
@@ -595,23 +600,8 @@ func (p *OIDCProviderImpl) AuthorizationURL(state, codeChallenge string, opts ..
 		slog.Debug("sending PKCE to provider that does not advertise S256 support (per RFC 7636 Section 5)")
 	}
 
-	// Merge caller's opts with OIDC-specific params
-	allOpts := append(opts, WithAdditionalParams(p.buildOIDCParams())) //nolint:gocritic // intentionally appending single element
-
 	// Use the base implementation which uses oauth2Config (scopes already configured)
-	return p.buildAuthorizationURL(state, codeChallenge, allOpts...)
-}
-
-// buildOIDCParams builds the OIDC-specific authorization parameters.
-func (p *OIDCProviderImpl) buildOIDCParams() map[string]string {
-	params := make(map[string]string)
-
-	// Add prompt=consent if configured to force the consent screen
-	if p.forceConsentScreen {
-		params["prompt"] = "consent"
-	}
-
-	return params
+	return p.buildAuthorizationURL(state, codeChallenge, opts...)
 }
 
 // RefreshTokens refreshes the upstream IDP tokens.

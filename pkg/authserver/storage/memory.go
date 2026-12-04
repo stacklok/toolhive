@@ -28,6 +28,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
 
 // defaultMaxMemoryCIMDClients caps the live CIMD rows MemoryStorage keeps.
@@ -40,6 +41,14 @@ type timedEntry[T any] struct {
 	value     T
 	createdAt time.Time
 	expiresAt time.Time
+}
+
+// rotatedRefreshToken is the tombstone MemoryStorage keeps for a rotated
+// refresh token. It carries only what refresh token reuse handling needs.
+type rotatedRefreshToken struct {
+	requestID string
+	clientID  string
+	rotatedAt time.Time
 }
 
 // upstreamKey is the composite key for the flat upstream token map.
@@ -126,8 +135,11 @@ type MemoryStorage struct {
 	// row costs at most a document refetch. RedisStorage has no such cap.
 	maxCIMDClients int
 
-	// now returns the current time. It governs client expiry and exchange
-	// grant expiry; the other maps use time.Now.
+	// now returns the current time. It governs client expiry, exchange grant
+	// expiry, and the rotated-refresh-token window and tombstone expiry
+	// checks. A tombstone's expiresAt is copied from the live row, which is
+	// computed with the wall clock, and cleanupExpired and the other maps use
+	// time.Now.
 	now func() time.Time
 
 	// authCodes maps authorization code -> Requester. Codes are one-time-use;
@@ -141,6 +153,16 @@ type MemoryStorage struct {
 	// refreshTokens maps token signature -> Requester. Linked to access tokens
 	// via request ID for token rotation per RFC 6749.
 	refreshTokens map[string]*timedEntry[fosite.Requester]
+
+	// rotatedRefreshTokens maps the signature of a rotated refresh token ->
+	// tombstone. A presented token found here is reuse, unless it was rotated
+	// less than recentRotationWindow ago. Entries expire with the rotated row.
+	rotatedRefreshTokens map[string]*timedEntry[rotatedRefreshToken]
+
+	// revokedGrants maps the request ID of a grant on which refresh token reuse
+	// was detected -> marker expiry. A live refresh token of such a grant is
+	// refused on first use. See revokedGrantTTL.
+	revokedGrants map[string]time.Time
 
 	// pkceRequests maps code signature -> Requester containing the PKCE challenge.
 	// Validated during token exchange per RFC 7636.
@@ -204,10 +226,10 @@ type MemoryStorage struct {
 	// This enables O(1) lookup during authentication callbacks.
 	providerIdentities map[string]*ProviderIdentity
 
-	// dcrCredentials maps DCRKey -> DCRCredentials for RFC 7591 Dynamic Client
+	// dcrCredentials maps dcrkey.Key -> DCRCredentials for RFC 7591 Dynamic Client
 	// Registration credentials. These entries come from OUTBOUND DCR: ToolHive
 	// acting as a DCR client to register itself against a configured upstream
-	// IdP (see pkg/auth/dcr/store.go, the only caller of StoreDCRCredentialsIfAbsent).
+	// IdP (see pkg/auth/dcr/storage_store.go, the resolver persistence adapter).
 	// This is not reachable from the inbound, unauthenticated /oauth/register
 	// handler, so unlike clients (bounded by maxDCRClients and the client expiry maps because
 	// every inbound registration call mints an entry), growth here is bounded
@@ -225,7 +247,7 @@ type MemoryStorage struct {
 	// re-derived by the resolver) accumulate stale entries that survive until
 	// process restart. The Redis backend's SetEX TTL mitigates this in
 	// production deployments.
-	dcrCredentials map[DCRKey]*DCRCredentials
+	dcrCredentials map[dcrkey.Key]*DCRCredentials
 
 	// cleanupInterval is how often the background cleanup runs
 	cleanupInterval time.Duration
@@ -261,22 +283,6 @@ func WithMaxDCRClients(n int) MemoryStorageOption {
 	}
 }
 
-// withMaxCIMDClients overrides defaultMaxMemoryCIMDClients, so tests can
-// reach the CIMD cap.
-func withMaxCIMDClients(n int) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.maxCIMDClients = n
-	}
-}
-
-// withClientClock sets the clock used for client expiry and exchange grants,
-// so tests can move past a TTL without sleeping.
-func withClientClock(now func() time.Time) MemoryStorageOption {
-	return func(s *MemoryStorage) {
-		s.now = now
-	}
-}
-
 // NewMemoryStorage creates a new MemoryStorage instance with initialized maps
 // and starts the background cleanup goroutine.
 func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
@@ -285,6 +291,8 @@ func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 		authCodes:                  make(map[string]*timedEntry[fosite.Requester]),
 		accessTokens:               make(map[string]*timedEntry[fosite.Requester]),
 		refreshTokens:              make(map[string]*timedEntry[fosite.Requester]),
+		rotatedRefreshTokens:       make(map[string]*timedEntry[rotatedRefreshToken]),
+		revokedGrants:              make(map[string]time.Time),
 		pkceRequests:               make(map[string]*timedEntry[fosite.Requester]),
 		upstreamTokens:             make(map[upstreamKey]*timedEntry[*UpstreamTokens]),
 		pendingAuthorizations:      make(map[string]*timedEntry[*PendingAuthorization]),
@@ -301,7 +309,7 @@ func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 		exchangeGrantJTIs:          make(map[assertionJWTKey]exchangeGrantMarker),
 		users:                      make(map[string]*User),
 		providerIdentities:         make(map[string]*ProviderIdentity),
-		dcrCredentials:             make(map[DCRKey]*DCRCredentials),
+		dcrCredentials:             make(map[dcrkey.Key]*DCRCredentials),
 		cleanupInterval:            DefaultCleanupInterval,
 		dcrClientExpiry:            make(map[string]time.Time),
 		cimdClientExpiry:           make(map[string]time.Time),
@@ -389,6 +397,20 @@ func (s *MemoryStorage) cleanupExpired() {
 	for k, v := range s.refreshTokens {
 		if now.After(v.expiresAt) {
 			expiredRefreshTokens = append(expiredRefreshTokens, k)
+		}
+	}
+
+	var expiredRotatedRefreshTokens []string
+	for k, v := range s.rotatedRefreshTokens {
+		if now.After(v.expiresAt) {
+			expiredRotatedRefreshTokens = append(expiredRotatedRefreshTokens, k)
+		}
+	}
+
+	var expiredRevokedGrants []string
+	for k, expiresAt := range s.revokedGrants {
+		if now.After(expiresAt) {
+			expiredRevokedGrants = append(expiredRevokedGrants, k)
 		}
 	}
 
@@ -498,6 +520,7 @@ func (s *MemoryStorage) cleanupExpired() {
 		len(expiredInvalidatedCodes) == 0 &&
 		len(expiredAccessTokens) == 0 &&
 		len(expiredRefreshTokens) == 0 &&
+		len(expiredRotatedRefreshTokens) == 0 &&
 		len(expiredPKCERequests) == 0 &&
 		len(expiredUpstreamTokens) == 0 &&
 		len(expiredPendingAuthorizations) == 0 &&
@@ -542,6 +565,14 @@ func (s *MemoryStorage) cleanupExpired() {
 
 	for _, k := range expiredRefreshTokens {
 		delete(s.refreshTokens, k)
+	}
+
+	for _, k := range expiredRotatedRefreshTokens {
+		delete(s.rotatedRefreshTokens, k)
+	}
+
+	for _, k := range expiredRevokedGrants {
+		delete(s.revokedGrants, k)
 	}
 
 	for _, k := range expiredPKCERequests {
@@ -968,23 +999,25 @@ func (s *MemoryStorage) ClientAssertionJWTValid(_ context.Context, jti string) e
 	return nil
 }
 
-// SetClientAssertionJWT extends jti's replay marker to its real expiry,
-// rejecting an exp further than MaxAssertionLifespan in the future. This
-// bounds how long a replay-tracking entry survives regardless of what the
-// client's own assertion claims — otherwise a registered caller could set
-// exp decades out and grow this map indefinitely. Unconditional overwrite,
-// not a fresh atomic check: only the caller that already won
+// SetClientAssertionJWT extends jti's replay marker to deadline, which is stored
+// as given. The authorization server hands it the marker deadline
+// (server.ClientAssertionRetainUntil of the assertion's exp), so the marker
+// outlives the clock skew in which the assertion is still accepted. A deadline
+// that server.ValidateClientAssertionMarkerDeadline refuses, because it is not
+// in the future or too far ahead, is rejected with invalid_client and leaves the
+// reservation as it was. The ahead bound keeps a registered caller from setting
+// a deadline decades out and growing this map indefinitely. Unconditional
+// overwrite, not a fresh atomic check: only the caller that already won
 // ClientAssertionJWTValid's reservation reaches this call.
-func (s *MemoryStorage) SetClientAssertionJWT(_ context.Context, jti string, exp time.Time) error {
-	if time.Until(exp) > server.MaxAssertionLifespan {
-		return fosite.ErrInvalidClient.WithHintf(
-			"The 'client_assertion' lifetime exceeds the maximum of %s.", server.MaxAssertionLifespan)
+func (s *MemoryStorage) SetClientAssertionJWT(_ context.Context, jti string, deadline time.Time) error {
+	if err := server.ValidateClientAssertionMarkerDeadline(deadline, time.Now()); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.clientAssertionJWTs[jti] = exp
+	s.clientAssertionJWTs[jti] = deadline
 	return nil
 }
 
@@ -1272,37 +1305,112 @@ func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature s
 }
 
 // GetRefreshTokenSession retrieves the refresh token session by its signature.
+//
+// A live token whose grant is marked revoked is reported as inactive, so fosite
+// deletes it and revokes the grant again. A rotated token is answered in one of
+// two ways. Within recentRotationWindow of its rotation it is reported as not
+// found, as before rotation tombstones existed. After that it is reported as
+// reuse: a requester carrying only the request ID is returned together with
+// fosite.ErrInactiveToken, so fosite revokes the grant.
 func (s *MemoryStorage) GetRefreshTokenSession(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
 	s.mu.RLock()
+
+	if entry, ok := s.refreshTokens[signature]; ok {
+		if id := entry.value.GetID(); id != "" {
+			if expiresAt, revoked := s.revokedGrants[id]; revoked && !s.now().After(expiresAt) {
+				attrs := []any{"request_id", id}
+				if c := entry.value.GetClient(); c != nil {
+					attrs = append(attrs, "client_id", c.GetID())
+				}
+				s.mu.RUnlock()
+				slog.Warn("refresh token of a revoked grant refused", attrs...)
+				return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+			}
+		}
+		defer s.mu.RUnlock()
+		return snapshotRequester(entry.value), nil
+	}
 	defer s.mu.RUnlock()
 
-	entry, ok := s.refreshTokens[signature]
-	if !ok {
-		slog.Debug("refresh token not found")
-		return nil, notFoundRFC6749Error("Refresh token not found")
+	if tomb, ok := s.rotatedRefreshTokens[signature]; ok {
+		now := s.now()
+		if !now.After(tomb.expiresAt) && now.Sub(tomb.value.rotatedAt) >= recentRotationWindow {
+			if tomb.value.requestID == "" {
+				return nil, errors.New("rotated refresh token record has no request ID")
+			}
+			return &fosite.Request{ID: tomb.value.requestID}, fosite.ErrInactiveToken
+		}
 	}
-	return snapshotRequester(entry.value), nil
+
+	slog.Debug("refresh token not found")
+	return nil, notFoundRFC6749Error("Refresh token not found")
 }
 
-// DeleteRefreshTokenSession removes the refresh token session.
+// DeleteRefreshTokenSession removes the refresh token session. Deleting the
+// signature of a rotated token is how fosite revokes the grant after reuse: it
+// returns nil and keeps the tombstone, so every later replay revokes again.
+// The delete marks the grant revoked, and the reuse warning is logged only when
+// that mark is new, so a client replaying rotated tokens cannot control the
+// warning volume.
 func (s *MemoryStorage) DeleteRefreshTokenSession(_ context.Context, signature string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	if _, ok := s.refreshTokens[signature]; !ok {
+	if _, ok := s.refreshTokens[signature]; ok {
+		delete(s.refreshTokens, signature)
+		s.mu.Unlock()
+		return nil
+	}
+
+	tomb, ok := s.rotatedRefreshTokens[signature]
+	if !ok || s.now().After(tomb.expiresAt) {
+		s.mu.Unlock()
 		return notFoundRFC6749Error("Refresh token not found")
 	}
-	delete(s.refreshTokens, signature)
+	requestID, clientID := tomb.value.requestID, tomb.value.clientID
+	if requestID == "" {
+		s.mu.Unlock()
+		return errors.New("rotated refresh token record has no request ID")
+	}
+	now := s.now()
+	expiresAt, marked := s.revokedGrants[requestID]
+	first := !marked || now.After(expiresAt)
+	if first {
+		s.revokedGrants[requestID] = now.Add(revokedGrantTTL)
+	}
+	s.mu.Unlock()
+
+	if first {
+		slog.Warn("refresh token reuse detected", "client_id", clientID, "request_id", requestID)
+	} else {
+		slog.Debug("refresh token reuse replayed", "client_id", clientID, "request_id", requestID)
+	}
 	return nil
 }
 
-// RotateRefreshToken invalidates a refresh token and all its related token data.
-// This is called during token refresh to implement refresh token rotation.
+// RotateRefreshToken moves a refresh token to a tombstone and deletes the
+// access tokens issued under the same request ID. Only the first rotation of a
+// token wins: when the token's row is already gone, it returns
+// fosite.ErrSerializationFailure and changes nothing, because the access
+// tokens of that request ID may belong to the winner.
 func (s *MemoryStorage) RotateRefreshToken(_ context.Context, requestID string, refreshTokenSignature string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Delete the specific refresh token
+	entry, ok := s.refreshTokens[refreshTokenSignature]
+	if !ok {
+		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+	}
+
+	var clientID string
+	if c := entry.value.GetClient(); c != nil {
+		clientID = c.GetID()
+	}
+	now := s.now()
+	s.rotatedRefreshTokens[refreshTokenSignature] = &timedEntry[rotatedRefreshToken]{
+		value:     rotatedRefreshToken{requestID: requestID, clientID: clientID, rotatedAt: now},
+		createdAt: now,
+		expiresAt: entry.expiresAt,
+	}
 	delete(s.refreshTokens, refreshTokenSignature)
 
 	// TODO: Use the refreshToAccess map (once implemented) for direct access token lookup
@@ -1549,7 +1657,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 
 	entry, ok := s.upstreamTokens[upstreamKey{sessionID, providerName}]
 	if !ok {
-		slog.Debug("upstream tokens not found", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens not found", "provider_name", providerName)
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
 	}
 
@@ -1563,7 +1671,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 	// (storage TTL which includes DefaultRefreshTokenTTL buffer for refresh token survival).
 	// Return tokens along with ErrExpired so callers can use the refresh token.
 	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
-		slog.Debug("upstream tokens expired", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens expired", "provider_name", providerName)
 		return result, ErrExpired
 	}
 
@@ -1725,7 +1833,9 @@ func (s *MemoryStorage) StorePendingAuthorization(_ context.Context, state strin
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 cloneConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,
 	}
 
@@ -1785,7 +1895,9 @@ func (s *MemoryStorage) LoadPendingAuthorization(_ context.Context, state string
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 cloneConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,
 	}, nil
 }
@@ -2221,20 +2333,28 @@ func (s *MemoryStorage) DeleteUser(_ context.Context, id string) error {
 	return nil
 }
 
+// cloneProviderIdentity returns a field-by-field copy of p, or nil if p is nil.
+// All fields are values, so a shallow copy is sufficient.
+func cloneProviderIdentity(p *ProviderIdentity) *ProviderIdentity {
+	if p == nil {
+		return nil
+	}
+	return &ProviderIdentity{
+		UserID:          p.UserID,
+		ProviderID:      p.ProviderID,
+		ProviderSubject: p.ProviderSubject,
+		Issuer:          p.Issuer,
+		SubjectClaim:    p.SubjectClaim,
+		LinkedAt:        p.LinkedAt,
+		LastUsedAt:      p.LastUsedAt,
+	}
+}
+
 // CreateProviderIdentity links a provider identity to a user.
 // Returns ErrAlreadyExists if this provider identity is already linked.
 func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *ProviderIdentity) error {
-	if identity == nil {
-		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
-	}
-	if identity.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
-	}
-	if identity.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
-	}
-	if identity.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+	if err := validateProviderIdentity(identity); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -2250,14 +2370,44 @@ func (s *MemoryStorage) CreateProviderIdentity(_ context.Context, identity *Prov
 		return fmt.Errorf("%w: provider identity already linked", ErrAlreadyExists)
 	}
 
-	// Make a defensive copy
-	s.providerIdentities[key] = &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
+	s.providerIdentities[key] = cloneProviderIdentity(identity)
+	return nil
+}
+
+// CompareAndSwapProviderIdentity atomically updates a provider identity row iff
+// its stored (UserID, Issuer, SubjectClaim) matches expected.
+func (s *MemoryStorage) CompareAndSwapProviderIdentity(
+	_ context.Context, expected, replacement *ProviderIdentity,
+) error {
+	if err := validateProviderIdentityCAS(expected, replacement); err != nil {
+		return err
 	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if _, exists := s.users[replacement.UserID]; !exists {
+		return fmt.Errorf("%w: user not found", ErrNotFound)
+	}
+
+	key := providerIdentityKey(replacement.ProviderID, replacement.ProviderSubject)
+	cur, ok := s.providerIdentities[key]
+	if !ok {
+		return fmt.Errorf("%w: provider identity not found", ErrNotFound)
+	}
+
+	if cur.UserID != expected.UserID || cur.Issuer != expected.Issuer || cur.SubjectClaim != expected.SubjectClaim {
+		return ErrProviderIdentityChanged
+	}
+
+	if expected.UserID == replacement.UserID {
+		// Stamping an existing row for the same user preserves LinkedAt and LastUsedAt.
+		cur.Issuer = replacement.Issuer
+		cur.SubjectClaim = replacement.SubjectClaim
+		return nil
+	}
+
+	s.providerIdentities[key] = cloneProviderIdentity(replacement)
 	return nil
 }
 
@@ -2274,14 +2424,7 @@ func (s *MemoryStorage) GetProviderIdentity(_ context.Context, providerID, provi
 		return nil, fmt.Errorf("%w: provider identity not found", ErrNotFound)
 	}
 
-	// Return a defensive copy
-	return &ProviderIdentity{
-		UserID:          identity.UserID,
-		ProviderID:      identity.ProviderID,
-		ProviderSubject: identity.ProviderSubject,
-		LinkedAt:        identity.LinkedAt,
-		LastUsedAt:      identity.LastUsedAt,
-	}, nil
+	return cloneProviderIdentity(identity), nil
 }
 
 // UpdateProviderIdentityLastUsed updates the LastUsedAt timestamp for a provider identity.
@@ -2319,14 +2462,7 @@ func (s *MemoryStorage) GetUserProviderIdentities(_ context.Context, userID stri
 	var identities []*ProviderIdentity
 	for _, identity := range s.providerIdentities {
 		if identity.UserID == userID {
-			// Return defensive copies
-			identities = append(identities, &ProviderIdentity{
-				UserID:          identity.UserID,
-				ProviderID:      identity.ProviderID,
-				ProviderSubject: identity.ProviderSubject,
-				LinkedAt:        identity.LinkedAt,
-				LastUsedAt:      identity.LastUsedAt,
-			})
+			identities = append(identities, cloneProviderIdentity(identity))
 		}
 	}
 
@@ -2354,12 +2490,10 @@ func cloneDCRCredentials(c *DCRCredentials) *DCRCredentials {
 // calling. A defensive copy is made so subsequent caller mutations do not
 // affect persisted state.
 //
-// Create-if-absent, not overwrite: a single process's dcrFlight singleflight
-// (see pkg/auth/dcr) already prevents concurrent same-key writers within
-// this process, so the check below is not closing a live race here — it is
-// contract symmetry with RedisStorage.StoreDCRCredentialsIfAbsent, which
-// DOES need it to prevent two replicas from independently registering RFC
-// 7591 clients for the same Key and racing on which write wins.
+// Create-if-absent, not overwrite: the resolver's process-wide singleflight
+// coalesces normal same-key resolutions, but direct store callers can race.
+// This check also preserves symmetry with RedisStorage, where concurrent
+// replicas can independently register distinct RFC 7591 clients.
 //
 // The in-memory backend has no native TTL, so "absent" cannot be a plain
 // map-presence check: the Redis backend's rows self-evict via TTL derived
@@ -2472,7 +2606,7 @@ func dcrCredentialsEqual(a, b *DCRCredentials) bool {
 
 // GetDCRCredentials retrieves DCR credentials by key.
 // Returns a defensive copy; returns ErrNotFound (wrapped) on miss.
-func (s *MemoryStorage) GetDCRCredentials(_ context.Context, key DCRKey) (*DCRCredentials, error) {
+func (s *MemoryStorage) GetDCRCredentials(_ context.Context, key dcrkey.Key) (*DCRCredentials, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2541,6 +2675,7 @@ var (
 	_ ClientRegistry                   = (*MemoryStorage)(nil)
 	_ UpstreamTokenStorage             = (*MemoryStorage)(nil)
 	_ UserStorage                      = (*MemoryStorage)(nil)
+	_ ProviderIdentitySwapper          = (*MemoryStorage)(nil)
 	_ DCRCredentialStore               = (*MemoryStorage)(nil)
 	_ AssertionJWTConsumer             = (*MemoryStorage)(nil)
 	_ ExchangeGrantStorage             = (*MemoryStorage)(nil)

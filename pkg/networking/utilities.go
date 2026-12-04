@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -253,15 +254,24 @@ func IsPrivateIP(ip net.IP) bool {
 	return false
 }
 
-// AddressReferencesPrivateIp returns an error if the address references a private IP address
+// AddressReferencesPrivateIp returns an error if the "host:port" address does
+// not name a public IP. It is meant for a dialer's Control hook, which receives
+// the resolved IP literal, so a host that is not an IP literal is rejected
+// rather than treated as public. A zone suffix (fe80::1%eth0) is dropped before
+// classifying the address, so it cannot hide a private address. The dialer
+// also passes zoned IPv4 forms such as 127.0.0.1%lo0 (from a zoned
+// IPv4-mapped literal), which netip would otherwise refuse to parse.
 func AddressReferencesPrivateIp(address string) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
-	// Check for a private IP address or loopback
-	ip := net.ParseIP(host)
-	if IsPrivateIP(ip) {
+	host, _, _ = strings.Cut(host, "%")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("refusing to dial %q: not an IP address", host)
+	}
+	if IsPrivateIP(net.IP(addr.AsSlice())) {
 		return errors.New(ErrPrivateIpAddress)
 	}
 
@@ -356,6 +366,33 @@ func ValidateLoopbackAddress(addr string) error {
 // all callers in this package and beyond.
 func IsLocalhost(host string) bool {
 	return oauthproto.IsLoopbackHost(host)
+}
+
+// IsNumericHost reports whether host (without port or brackets) is not an
+// IP address net.ParseIP accepts, but its last dot-separated label is a
+// decimal number or starts with "0x". System resolvers such as macOS's read
+// these names as IPv4 addresses in inet_aton form, so "2130706433",
+// "0x7f.1" and "127.1" all reach 127.0.0.1 even though net.ParseIP rejects
+// them. No DNS top-level domain looks like this, so SSRF host checks refuse
+// such names rather than parse every inet_aton variant.
+func IsNumericHost(host string) bool {
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	last := strings.ToLower(labels[len(labels)-1])
+	if strings.HasPrefix(last, "0x") {
+		return true
+	}
+	if last == "" {
+		return false
+	}
+	for _, c := range last {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // IsLoopbackHost reports whether the Host header value refers to a loopback

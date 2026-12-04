@@ -125,12 +125,6 @@ func (sl *skillLock) lock(name string, scope skills.Scope, projectRoot string) f
 // dependency materialization, cascades, and compensation.
 type projectTx struct{}
 
-// lock acquires the project transaction mutex for projectRoot's stripe and
-// returns a release function.
-func (*projectTx) lock(ctx context.Context, projectRoot string) (func(), error) {
-	return projecttxn.Lock(ctx, projectRoot)
-}
-
 // run executes fn while holding both the process-wide project transaction
 // mutex and an OS-backed file lock shared by ToolHive processes that use the
 // same state directory. The lock file is intentionally retained after
@@ -147,6 +141,29 @@ func (*projectTx) run(ctx context.Context, projectRoot string, fn func() error) 
 type depState struct {
 	active    map[string]struct{} // currently installing (call stack)
 	completed map[string]struct{} // finished in this traversal
+	embedded  int                 // embedded dependencies fetched in this traversal
+}
+
+// countEmbedded charges n embedded dependencies of skillName against the
+// same skills.MaxDependencies budget the sibling tree uses, so embedding
+// cannot multiply the work one install does.
+func (d *depState) countEmbedded(skillName string, n int) error {
+	if d == nil {
+		return nil
+	}
+	d.embedded += n
+	if d.size() > skills.MaxDependencies {
+		return httperr.WithCode(
+			fmt.Errorf("dependency tree for %q exceeds maximum of %d skills", skillName, skills.MaxDependencies),
+			http.StatusUnprocessableEntity)
+	}
+	return nil
+}
+
+// size is the number of dependencies charged against skills.MaxDependencies
+// so far: sibling skills installed or installing, plus embedded copies.
+func (d *depState) size() int {
+	return len(d.completed) + len(d.active) + d.embedded
 }
 
 func newDepState() *depState {

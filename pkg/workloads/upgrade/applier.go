@@ -306,6 +306,7 @@ func (a *Applier) buildUpgradedConfig(
 		// on upgrade, not hard-fail. See #5775.
 		runner.WithNetworkIsolation(old.IsolateNetwork),
 		runner.WithAllowDockerGateway(old.AllowDockerGateway),
+		runner.WithReadOnlyRootfs(old.ReadOnlyRootfs),
 		runner.WithTrustProxyHeaders(old.TrustProxyHeaders),
 		runner.WithStrictProtocolValidation(old.StrictProtocolValidation),
 		runner.WithProxyMode(old.ProxyMode),
@@ -383,6 +384,9 @@ func preserveUserConfigFields(dst, old *runner.RunConfig) {
 	// strictly even if a future caller mutates the map in place.
 	dst.ToolsFilter = old.ToolsFilter
 	dst.ToolsOverride = maps.Clone(old.ToolsOverride)
+
+	// Instructions the operator adds to the server's own.
+	dst.Instructions = old.Instructions
 
 	// The pre-built middleware chain. It is derived from the fields above; carry
 	// it over verbatim so the upgraded workload keeps the exact same chain rather

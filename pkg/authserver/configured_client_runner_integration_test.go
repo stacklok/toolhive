@@ -130,6 +130,16 @@ type tokenResult struct {
 	status int
 	header http.Header
 	body   map[string]any
+	raw    []byte // the response body as received
+}
+
+// details returns the raw bytes of the response body's authorization_details
+// member, nil when the member is absent.
+func (r tokenResult) details(t *testing.T) json.RawMessage {
+	t.Helper()
+	var members map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(r.raw, &members), string(r.raw))
+	return members["authorization_details"]
 }
 
 func (r tokenResult) str(t *testing.T, key string) string {
@@ -140,6 +150,12 @@ func (r tokenResult) str(t *testing.T, key string) string {
 }
 
 func postToken(t *testing.T, serverURL string, auth clientAuth, values url.Values) tokenResult {
+	t.Helper()
+	return postTokenWithHeader(t, serverURL, auth, values, nil)
+}
+
+// postTokenWithHeader is postToken with extra request headers.
+func postTokenWithHeader(t *testing.T, serverURL string, auth clientAuth, values url.Values, header http.Header) tokenResult {
 	t.Helper()
 	form := url.Values{}
 	for k, v := range values {
@@ -163,6 +179,11 @@ func postToken(t *testing.T, serverURL string, auth clientAuth, values url.Value
 	request, err := http.NewRequest(http.MethodPost, serverURL+"/oauth/token", strings.NewReader(form.Encode()))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for name, values := range header {
+		for _, value := range values {
+			request.Header.Add(name, value)
+		}
+	}
 	if auth.secret != "" || auth.emptyBasic {
 		request.SetBasicAuth(auth.clientID, auth.secret)
 	}
@@ -172,9 +193,11 @@ func postToken(t *testing.T, serverURL string, auth clientAuth, values url.Value
 		_, _ = io.Copy(io.Discard, response.Body)
 		require.NoError(t, response.Body.Close())
 	}()
+	raw, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
 	var body map[string]any
-	require.NoError(t, json.NewDecoder(response.Body).Decode(&body))
-	return tokenResult{status: response.StatusCode, header: response.Header, body: body}
+	require.NoError(t, json.Unmarshal(raw, &body), string(raw))
+	return tokenResult{status: response.StatusCode, header: response.Header, body: body, raw: raw}
 }
 
 // authorizeProbe sends an authorization request without following redirects and
@@ -209,16 +232,21 @@ func authorizeProbe(t *testing.T, serverURL, clientID string) (int, string) {
 	return response.StatusCode, ""
 }
 
-func newRedisStorage(mr *miniredis.Miniredis) storage.Storage {
-	return storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "cfgclient:{test}:")
+func newRedisStorage(t *testing.T, mr *miniredis.Miniredis) storage.Storage {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	return storage.NewRedisStorageWithClient(client, "cfgclient:{test}:")
 }
 
 func newStorageForBackend(t *testing.T, backend string) storage.Storage {
 	t.Helper()
 	if backend == "redis" {
-		return newRedisStorage(miniredis.RunT(t))
+		return newRedisStorage(t, miniredis.RunT(t))
 	}
-	return storage.NewMemoryStorage()
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+	return stor
 }
 
 // configuredClients configures the scopes, the one allowed audience and the
@@ -524,7 +552,7 @@ func TestConfiguredPrivateKeyJWTClientKeepsIDAcrossKeyRotation(t *testing.T) {
 		srv, issuer, embedded, stop := startEmbeddedAuthServer(t, func(cfg *authserver.RunConfig, _ string) {
 			clients(cfg)
 			pin(cfg)
-		}, newRedisStorage(mr))
+		}, newRedisStorage(t, mr))
 		return running{url: srv.URL, issuer: issuer, embedded: embedded, stop: stop}
 	}
 	exchange := func(srv running, key assertionKey) tokenResult {
@@ -601,7 +629,7 @@ func TestConfiguredLoginClientRefreshTokenSurvivesRemovalAndReAdd(t *testing.T) 
 		srv, _, _, stop := startEmbeddedAuthServer(t, func(cfg *authserver.RunConfig, _ string) {
 			configure(cfg)
 			pin(cfg)
-		}, newRedisStorage(mr))
+		}, newRedisStorage(t, mr))
 		return srv.URL, stop
 	}
 	refresh := func(serverURL, token string) tokenResult {
@@ -651,14 +679,28 @@ func signIDJAGAssertion(t *testing.T, key *rsa.PrivateKey, issuer, clientID, jti
 // oauth-id-jag+jwt for an ID-JAG, JWT for a plain RFC 7523 assertion.
 func signAssertionOfType(t *testing.T, key *rsa.PrivateKey, typ, issuer, clientID, jti string) string {
 	t.Helper()
+	return signAssertionClaims(t, key, typ, jwt.Claims{
+		Issuer: cfgIDJAGIssuer, Audience: jwt.Audience{issuer + "/oauth/token"}, ID: jti,
+	}, map[string]any{"client_id": clientID})
+}
+
+// signAssertionClaims signs an assertion with the given JOSE typ, registered
+// claims and extra claims. It fills in sub (cfgSubject) when empty, and iat
+// and a two-minute exp.
+func signAssertionClaims(
+	t *testing.T, key *rsa.PrivateKey, typ string, claims jwt.Claims, extra map[string]any,
+) string {
+	t.Helper()
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key},
 		(&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", "idp-key"))
 	require.NoError(t, err)
 	now := time.Now()
-	assertion, err := jwt.Signed(signer).Claims(jwt.Claims{
-		Issuer: cfgIDJAGIssuer, Subject: cfgSubject, Audience: jwt.Audience{issuer + "/oauth/token"},
-		ID: jti, IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(2 * time.Minute)),
-	}).Claims(map[string]any{"client_id": clientID}).Serialize()
+	if claims.Subject == "" {
+		claims.Subject = cfgSubject
+	}
+	claims.IssuedAt = jwt.NewNumericDate(now)
+	claims.Expiry = jwt.NewNumericDate(now.Add(2 * time.Minute))
+	assertion, err := jwt.Signed(signer).Claims(claims).Claims(extra).Serialize()
 	require.NoError(t, err)
 	return assertion
 }

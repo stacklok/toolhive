@@ -18,6 +18,11 @@ Start the LLM gateway localhost proxy
 Start a localhost reverse proxy that injects fresh OIDC tokens for AI tools
 that only accept static API keys (e.g. Cursor).
 
+The proxy serves local programs only. It answers HTTP 403, without fetching a
+token, to requests a web browser sends (any Origin header, or a Sec-Fetch-Site
+header of cross-site or same-site) and to requests whose Host header is not a
+loopback name.
+
 The proxy runs in the foreground and blocks until interrupted (Ctrl+C).
 To run it in the background, use your shell or a process manager:
 
@@ -30,15 +35,15 @@ thv llm proxy start [flags]
 ### Options
 
 ```
-  -h, --help              help for start
-      --skip-browser      Print the OIDC authorization URL instead of opening a browser, then wait for the callback. Use in headless/SSH/CI environments where no system browser is available.
-      --tls-skip-verify   Skip TLS certificate verification for the upstream gateway (overrides stored config; local dev only)
+  -h, --help[=true|false]              help for start
+      --skip-browser[=true|false]      Print the OIDC authorization URL instead of opening a browser, then wait for the callback. Use in headless/SSH/CI environments where no system browser is available.
+      --tls-skip-verify[=true|false]   Skip TLS certificate verification for the upstream gateway (overrides stored config; local dev only)
 ```
 
 ### Options inherited from parent commands
 
 ```
-      --debug   Enable debug mode
+      --debug[=true|false]   Enable debug mode
 ```
 
 ### SEE ALSO

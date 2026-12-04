@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamswap"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -27,8 +28,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/environment"
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
-	"github.com/stacklok/toolhive/pkg/oauthproto/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
@@ -206,6 +207,12 @@ type RunConfig struct {
 	// allowed ports, so once enabled the gateway is reachable on any port.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty" yaml:"allow_docker_gateway,omitempty"`
 
+	// ReadOnlyRootfs mounts the MCP server container's root filesystem as read-only.
+	// /tmp, /var/tmp and /run get a small noexec tmpfs unless a volume targets them.
+	// Opt-in: servers that write anywhere else outside their mounted volumes will fail.
+	// Only applicable to Docker/Podman deployments.
+	ReadOnlyRootfs bool `json:"read_only_rootfs,omitempty" yaml:"read_only_rootfs,omitempty"`
+
 	// TrustProxyHeaders indicates whether to trust X-Forwarded-* headers from reverse proxies
 	TrustProxyHeaders bool `json:"trust_proxy_headers,omitempty" yaml:"trust_proxy_headers,omitempty"`
 
@@ -266,6 +273,10 @@ type RunConfig struct {
 	// ToolsOverride is a map from an actual tool to its overridden name and/or description
 	ToolsOverride map[string]ToolOverride `json:"tools_override,omitempty" yaml:"tools_override,omitempty"`
 
+	// Instructions sets the instructions clients receive in the server's
+	// initialize and server/discover results.
+	Instructions *instructions.Config `json:"instructions,omitempty" yaml:"instructions,omitempty"`
+
 	// IgnoreConfig contains configuration for ignore processing
 	IgnoreConfig *ignore.Config `json:"ignore_config,omitempty" yaml:"ignore_config,omitempty"`
 
@@ -277,9 +288,9 @@ type RunConfig struct {
 	// external-auth handlers (reached via *[]RunConfigBuilderOption) rather than
 	// derived from typed RunConfig fields. PopulateMiddlewareConfigs splices these
 	// into the chain in the backend-egress group — after auth and before recovery —
-	// instead of discarding them. Upstream carries these configs verbatim and never
-	// inspects their parameters; the middleware type identity (e.g. an enterprise
-	// auth type) is supplied by the caller via types.MiddlewareConfig.Type.
+	// instead of discarding them. The RunConfig carries these configs verbatim and
+	// never inspects their parameters; the middleware type identity (e.g. "obo")
+	// is supplied by the caller via types.MiddlewareConfig.Type.
 	//
 	// Each entry's Type is expected to be a NEW egress middleware type (e.g. OBO),
 	// not one already produced from a typed RunConfig field (auth, authz, audit,

@@ -19,9 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -85,39 +85,6 @@ func TestFetchJSON_SuccessfulPOST(t *testing.T) {
 
 	assert.Equal(t, "created", result.Data.Message)
 	assert.Equal(t, 1, result.Data.Value)
-}
-
-func TestFetchJSONWithForm_Success(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "application/x-www-form-urlencoded", r.Header.Get("Content-Type"))
-		assert.Equal(t, "application/json", r.Header.Get("Accept"))
-
-		err := r.ParseForm()
-		require.NoError(t, err)
-		assert.Equal(t, "authorization_code", r.Form.Get("grant_type"))
-		assert.Equal(t, "test-code", r.Form.Get("code"))
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(testResponse{Message: "token", Value: 3600})
-	}))
-	defer server.Close()
-
-	ctx := context.Background()
-	client := server.Client()
-
-	formData := url.Values{
-		"grant_type": {"authorization_code"},
-		"code":       {"test-code"},
-	}
-
-	result, err := FetchJSONWithForm[testResponse](ctx, client, server.URL, formData)
-	require.NoError(t, err)
-
-	assert.Equal(t, "token", result.Data.Message)
-	assert.Equal(t, 3600, result.Data.Value)
 }
 
 func TestFetchJSON_HTTPError4xx(t *testing.T) {
@@ -193,7 +160,7 @@ func TestFetchJSON_HTTPError5xx(t *testing.T) {
 			assert.Nil(t, result)
 			require.Error(t, err)
 
-			assert.True(t, IsHTTPError(err, tt.statusCode))
+			assert.True(t, isHTTPError(err, tt.statusCode))
 		})
 	}
 }
@@ -387,7 +354,7 @@ func TestFetchJSON_CustomErrorHandler(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid_grant")
 		assert.Contains(t, err.Error(), "The authorization code has expired")
 		// Should NOT be an HTTPError since custom handler returned an error
-		assert.False(t, IsHTTPError(err, 0))
+		assert.False(t, isHTTPError(err, 0))
 	})
 
 	t.Run("error handler returns nil falls back to HTTPError", func(t *testing.T) {
@@ -410,7 +377,7 @@ func TestFetchJSON_CustomErrorHandler(t *testing.T) {
 		)
 
 		require.Error(t, err)
-		assert.True(t, IsHTTPError(err, http.StatusInternalServerError))
+		assert.True(t, isHTTPError(err, http.StatusInternalServerError))
 	})
 }
 
@@ -516,26 +483,87 @@ func TestFetchJSON_NetworkError(t *testing.T) {
 	assert.Contains(t, err.Error(), "request failed")
 }
 
-func TestFetchJSONWithForm_AdditionalOptions(t *testing.T) {
+// truncatedBody declares a longer body than it writes; net/http then closes
+// the connection after the handler returns, and the client's read ends with
+// io.ErrUnexpectedEOF.
+func truncatedBody(status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"x"`))
+	}
+}
+
+// stalledBody sends the status and part of the body, then holds the
+// connection open until the client gives up.
+func stalledBody(status int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"x"`))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}
+}
+
+// TestFetchJSON_StatusDecidesBeforeBodyRead pins that a non-200 status is
+// reported as an HTTPError whether or not the body could be read in full, and
+// that a body-read failure is reported only for a 200.
+func TestFetchJSON_StatusDecidesBeforeBodyRead(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, http.MethodPost, r.Method)
-		assert.Equal(t, "application/x-www-form-urlencoded", r.Header.Get("Content-Type"))
-		assert.Equal(t, "Bearer token", r.Header.Get("Authorization"))
+	tests := []struct {
+		name          string
+		handler       http.HandlerFunc
+		clientTimeout time.Duration
+		wantStatus    int   // the HTTPError status expected; 0 means no HTTPError
+		wantReadErr   error // the body-read error expected when wantStatus is 0
+	}{
+		{name: "404 with Content-Length longer than written", handler: truncatedBody(http.StatusNotFound), wantStatus: http.StatusNotFound},
+		{name: "404 whose body stalls past the client timeout", handler: stalledBody(http.StatusNotFound), clientTimeout: time.Second, wantStatus: http.StatusNotFound},
+		{name: "503 with Content-Length longer than written", handler: truncatedBody(http.StatusServiceUnavailable), wantStatus: http.StatusServiceUnavailable},
+		{name: "200 with Content-Length longer than written", handler: truncatedBody(http.StatusOK), wantReadErr: io.ErrUnexpectedEOF},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(tt.handler)
+			t.Cleanup(server.Close)
+			client := server.Client()
+			if tt.clientTimeout > 0 {
+				client = &http.Client{Timeout: tt.clientTimeout, Transport: client.Transport}
+			}
 
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(testResponse{Message: "with auth"})
-	}))
-	defer server.Close()
+			result, err := FetchJSON[testResponse](context.Background(), client, server.URL)
+			assert.Nil(t, result)
+			require.Error(t, err)
+			if tt.wantStatus != 0 {
+				var httpErr *HTTPError
+				require.True(t, errors.As(err, &httpErr), "expected an HTTPError, got %v", err)
+				assert.Equal(t, tt.wantStatus, httpErr.StatusCode)
+				assert.Equal(t, fmt.Sprintf("%d %s", tt.wantStatus, http.StatusText(tt.wantStatus)), httpErr.Message)
+				return
+			}
+			assert.False(t, isHTTPError(err, 0))
+			assert.ErrorIs(t, err, tt.wantReadErr)
+			assert.Contains(t, err.Error(), "failed to read response body")
+		})
+	}
 
-	ctx := context.Background()
-	formData := url.Values{"key": {"value"}}
+	t.Run("error handler receives the bytes that arrived on a truncated 400", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(truncatedBody(http.StatusBadRequest))
+		t.Cleanup(server.Close)
 
-	result, err := FetchJSONWithForm[testResponse](ctx, server.Client(), server.URL, formData,
-		WithHeader("Authorization", "Bearer token"),
-	)
-
-	require.NoError(t, err)
-	assert.Equal(t, "with auth", result.Data.Message)
+		errSeen := errors.New("handler saw the partial body")
+		handler := func(resp *http.Response, body []byte) error {
+			if resp.StatusCode == http.StatusBadRequest && string(body) == `{"error":"x"` {
+				return errSeen
+			}
+			return nil
+		}
+		_, err := FetchJSON[testResponse](context.Background(), server.Client(), server.URL, WithErrorHandler(handler))
+		require.ErrorIs(t, err, errSeen)
+	})
 }

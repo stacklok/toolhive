@@ -44,7 +44,7 @@ func TestHasAmbiguousJSONMembers(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.ambiguous, hasAmbiguousJSONMembers([]byte(tt.body)))
+			assert.Equal(t, tt.ambiguous, HasAmbiguousJSONMembers([]byte(tt.body)))
 		})
 	}
 }
@@ -92,7 +92,7 @@ func BenchmarkHasAmbiguousJSONMembers(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(body)))
 			for range b.N {
-				hasAmbiguousJSONMembers(body)
+				HasAmbiguousJSONMembers(body)
 			}
 		})
 	}

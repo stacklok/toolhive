@@ -393,15 +393,8 @@ func TestIntegration_ClientAssertionJWT(t *testing.T) {
 
 	t.Run("known JTI is invalid", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "int-jti", time.Now().Add(time.Hour)))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "int-jti", time.Now().Add(time.Minute)))
 			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "int-jti"), fosite.ErrJTIKnown)
-		})
-	})
-
-	t.Run("expired JTI not stored", func(t *testing.T) {
-		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "exp-jti", time.Now().Add(-time.Hour)))
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "exp-jti"))
 		})
 	})
 }
@@ -504,7 +497,7 @@ func TestIntegration_RefreshTokenLifecycle(t *testing.T) {
 		})
 	})
 
-	t.Run("rotation deletes refresh and access tokens", func(t *testing.T) {
+	t.Run("rotation deletes access tokens and tombstones the refresh token", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
 			client := testClient()
 			require.NoError(t, s.RegisterClient(ctx, client))
@@ -517,14 +510,76 @@ func TestIntegration_RefreshTokenLifecycle(t *testing.T) {
 
 			_, err := s.GetRefreshTokenSession(ctx, "rt-rotate", nil)
 			requireRedisNotFoundError(t, err)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
 			_, err = s.GetAccessTokenSession(ctx, "at-rotate", nil)
 			requireRedisNotFoundError(t, err)
+
+			time.Sleep(recentRotationWindow + 500*time.Millisecond)
+			got, err := s.GetRefreshTokenSession(ctx, "rt-rotate", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NotNil(t, got)
+			assert.Equal(t, "req-rotate", got.GetID())
 		})
 	})
 
-	t.Run("rotate non-existent is no-op", func(t *testing.T) {
+	t.Run("rotate non-existent fails with a serialization failure", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.RotateRefreshToken(ctx, "no-req", "no-sig"))
+			err := s.RotateRefreshToken(ctx, "no-req", "no-sig")
+			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+		})
+	})
+}
+
+// --- Storage Interface: Refresh Token Reuse ---
+
+func TestIntegration_RefreshTokenReuse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delete of an unknown signature is not found", func(t *testing.T) {
+		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
+			requireRedisNotFoundError(t, s.DeleteRefreshTokenSession(ctx, "unknown-sig"))
+		})
+	})
+
+	t.Run("reuse after the window revokes the grant and refuses a later live token", func(t *testing.T) {
+		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
+			client := testClient()
+			require.NoError(t, s.RegisterClient(ctx, client))
+
+			request := newRedisTestRequester("req-reuse", client)
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "rt-old", "", request))
+			require.NoError(t, s.RotateRefreshToken(ctx, "req-reuse", "rt-old"))
+
+			time.Sleep(recentRotationWindow + 500*time.Millisecond)
+
+			got, err := s.GetRefreshTokenSession(ctx, "rt-old", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NotNil(t, got)
+			assert.Equal(t, "req-reuse", got.GetID())
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "rt-old"))
+			require.NoError(t, s.RevokeRefreshToken(ctx, "req-reuse"))
+			ttl, err := s.client.PTTL(ctx, redisKey(s.keyPrefix, KeyTypeRevokedGrant, "req-reuse")).Result()
+			require.NoError(t, err)
+			assert.Positive(t, ttl)
+			assert.LessOrEqual(t, ttl, revokedGrantTTL)
+
+			// A successor stored after the revocation ran.
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "rt-late", "", request))
+			got, err = s.GetRefreshTokenSession(ctx, "rt-late", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NotNil(t, got)
+			assert.Equal(t, "req-reuse", got.GetID())
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "rt-late"))
+			_, err = s.GetRefreshTokenSession(ctx, "rt-late", nil)
+			requireRedisNotFoundError(t, err)
+
+			// Another grant is unaffected.
+			other := newRedisTestRequester("req-other", client)
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "rt-other", "", other))
+			_, err = s.GetRefreshTokenSession(ctx, "rt-other", nil)
+			require.NoError(t, err)
 		})
 	})
 }
@@ -1109,6 +1164,19 @@ func TestIntegration_RealTTLExpiration(t *testing.T) {
 			time.Sleep(3 * time.Second)
 
 			require.NoError(t, s.ClientAssertionJWTValid(ctx, "ttl-jti"))
+		})
+	})
+
+	t.Run("deadline in the past is refused and stays reserved", func(t *testing.T) {
+		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "refused-jti"))
+
+			err := s.SetClientAssertionJWT(ctx, "refused-jti", time.Now().Add(-time.Hour))
+
+			var rfcErr *fosite.RFC6749Error
+			require.ErrorAs(t, err, &rfcErr)
+			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "refused-jti"), fosite.ErrJTIKnown)
 		})
 	})
 

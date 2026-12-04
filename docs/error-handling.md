@@ -69,6 +69,138 @@ Error types with HTTP status codes are defined in:
 
 In general, define errors near the code that produces the error.
 
+## vMCP delegated credential failures
+
+An outgoing authentication strategy can fail to read a user's delegated
+credential for an upstream provider in two ways, and vMCP answers each one
+differently:
+
+- **The user must authorize the provider.** `tools/call` returns an `isError`
+  tool result that names the provider, for example
+  `provider "github" requires upstream authorization`, or
+  `upstream authorization required` if no provider is named. When a connect
+  answerer returns an answer (an embedder's, or the default when the embedded
+  auth server is configured), a call to a listed sign-in tool or to a real tool
+  returns a URL elicitation with a connect link instead: `input_required` for
+  a Modern client that declared `elicitation.url`, `-32042` for a Legacy one
+  that did, and for any other client the fallbacks in the
+  [render table](arch/10-virtual-mcp-architecture.md#answering-a-call-with-a-url-elicitation)
+  (a readable `isError` result with no link for a client without URL mode,
+  from the default answerer; `-32021` for a Modern client when the embedder's
+  answer sets no fallback). Composite tools, `resources/read` and
+  `prompts/get` keep the `isError` or error described here. If the answerer
+  gives no link, the `isError` stays. The default needs user-keyed upstream
+  storage and the connect entry point (`runner.WithUserKeyedUpstreamStorage`
+  and `runner.WithConnectEntryPoint`), embedder options that the CLI and
+  operator do not enable, so a stock deployment keeps the `isError`. See
+  [the connect link](arch/10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
+- **The credential is unavailable.** `tools/call` returns JSON-RPC `-32603`
+  with the fixed message `upstream credential unavailable`. Causes include a
+  missing reader, a reader that does not read user-keyed storage, and storage
+  or refresh failures.
+
+Without a connect answer, both revisions (Legacy 2025-11-25 and Modern
+2026-07-28) answer the same way, for a direct call, through the Legacy
+optimizer's `call_tool`, and for a composite tool whose step fails on the
+credential. The response never carries the backend address, transport errors,
+or the workflow and step names.
+
+`resources/read` and `prompts/get` have no `isError` result. For them, an
+unavailable credential returns `-32603` with the same fixed message on both
+revisions. When the user must authorize the provider, they return a JSON-RPC
+error whose message is the same text that names the provider: `-32603` on
+Modern, and the SDK's generic error code on Legacy.
+
+### Precedence
+
+When one `tools/call` failure carries several causes, vMCP answers with the
+first one that applies:
+
+1. An authorization denial by vMCP's own policy, which keeps its existing
+   response.
+2. A URL elicitation answer, which keeps its existing rendering (see
+   [Answering a call with a URL elicitation](arch/10-virtual-mcp-architecture.md#answering-a-call-with-a-url-elicitation)).
+3. The user must authorize the provider.
+4. The credential is unavailable.
+
+A URL elicitation answer outranks the authorization requirement because it can
+carry a link the user follows to connect the provider. The plain `isError`
+text is the answer when no such link exists, and it must not hide one.
+
+`resources/read` and `prompts/get` do not follow this list. They have no
+URL elicitation answer, so an unavailable credential there renders the fixed
+`-32603` message even when a URL elicitation answer is also on the error chain.
+
+If a `forEach` iteration in a composite tool times out, the call reports the
+workflow timeout, because `forEach` keeps the iteration's error as the cause
+instead of flattening it to text.
+
+### Retries and fallbacks
+
+Composite workflow steps do not retry these failures. If a revision probe
+fails on the credential, vMCP does not fall back to Legacy and read the
+credential again; the call returns the failure. The same holds when vMCP
+re-probes a backend whose cached revision turned out to be wrong.
+
+### Limitations
+
+A backend whose user has not connected the provider is not an error at
+discovery. If the credential read says the user must authorize the provider
+while vMCP lists the backend's capabilities, vMCP keeps the backend in the view
+with no tools, resources, or prompts, and the session continues. A call to one
+of its tools gets an unknown-tool error (JSON-RPC `-32602`: `unknown tool` on
+Modern, `tool "<name>" not found` on Legacy), not a result naming the provider.
+When that backend is the only one, `initialize` (Legacy) and `server/discover`
+(Modern) succeed, the tool list is empty, and Modern `server/discover` does not
+advertise `tools`. A call-bound per-server list call for it gets 403
+`server_not_found`, because a pending backend offers the caller nothing; it used
+to get 503 when no backend answered. These hold without sign-in tools. With
+sign-in tools, the list holds the sign-in tool and the per-server list call
+returns it.
+
+Any other credential failure while listing, such as an unavailable credential
+or a refresh that failed for a temporary reason, still leaves the backend out
+of the view. If no backend returns capabilities, discovery itself fails instead
+of producing a tool list. On a Modern backend, when the read fails on an
+optional list (resources, resource templates, or prompts) after the tool list
+succeeded, that list is empty and vMCP logs a warning that names the credential
+failure. A Modern backend with no tools capability whose optional lists fail the
+delegated credential read is reported with unavailable lists, not as pending.
+
+Without sign-in tools, the view is cached for 30 seconds like any other. On Modern, the next request
+after that window shows the newly connected backend. On Legacy, a session whose
+tool store is empty (for example, every backend was pending) picks up the tools
+on its next `tools/list` or `tools/call` after the window, with no
+`list_changed` notification. A Legacy session that already has tools keeps them
+until a new session starts. Resources, resource templates, and prompts are not
+refreshed in either case. A `list_changed` resync triggered by a notification
+from an eligible backend can also update a live session, but connecting a
+provider does not trigger one.
+
+An embedder can turn on sign-in tools (`aggregator.WithSignInTools`). Then the
+backend lists a sign-in tool, and a call to it gets the delegated authorization
+error that names the provider, or the connect link when a connect answerer
+returns one. A call to one of the backend's other tools is
+still an unknown tool, and for a call-bound token it is a 403 `tool_not_found`
+(`error.data.reason`), after which the client should list tools again. A view
+with a pending backend is not cached, so the next request sees a new connection.
+On Legacy, a call to the sign-in name after the user connected answers "No
+sign-in is pending" for a caller without a call-bound token, and resyncs that
+session's tools, so the next list shows the real tools. See
+[Sign-in tools for pending backends](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
+
+In code mode, a script's tool call (`execute_tool_script`) does not go through
+these renderers. The script receives the error text and carries no backend or
+transport detail, and the outer call answers with an ordinary tool result. A
+URL elicitation answer cannot reach the client through a script. When a
+connect answerer returns an answer, the script receives the answer's text,
+`URL elicitation required: <messages>` (with the default answerer, "URL
+elicitation required: Connect your X account to use the Y server."), never the
+URL. Otherwise the text names the provider.
+
+These rules do not change how a missing token on the non-delegated path is
+classified, and do not enable delegated credential reads by themselves.
+
 ## Error Wrapping Guidelines
 
 ### Use `%w` for Preserving Error Chains with fmt.Errorf
@@ -239,7 +371,7 @@ For distributed tracing, `thv serve` uses **OTEL `otelhttp` middleware** (not `s
 
 ### When Sentry Is Disabled
 
-When no DSN is configured, all Sentry operations are no-ops. `sentrypkg.Enabled()`, `sentrypkg.CaptureException()`, `sentrypkg.RecoverPanic()`, and `sentrypkg.SpanProcessor()` all check an atomic boolean and return immediately, adding no overhead.
+When no DSN is configured, all Sentry operations are no-ops. `sentrypkg.CaptureException()`, `sentrypkg.RecoverPanic()`, and `sentrypkg.SpanProcessor()` all check an atomic boolean and return immediately, adding no overhead.
 
 ### Configuration
 

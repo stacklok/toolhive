@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -24,7 +25,8 @@ import (
 // Result values retain all accepted JSON shapes; no result-object schema is imposed.
 // Only requests and notifications should be published as ParsedMCPRequest.
 //
-// Invalid JSON returns jsonrpc2.ErrParse; valid batches return *BatchUnsupportedError;
+// Invalid JSON, including text that is not well-formed UTF-8, returns
+// jsonrpc2.ErrParse; valid batches return *BatchUnsupportedError;
 // invalid envelopes, ambiguous members and unsupported IDs return a CodedError
 // with CodeInvalidRequest. A leading UTF-8 BOM and JSON whitespace are accepted.
 // A rejected message is logged as a warning; decodeMessage reads one without.
@@ -42,7 +44,11 @@ func DecodeMessage(body []byte) (jsonrpc2.Message, error) {
 // result holds (see requestID and withheldEventID).
 func decodeMessage(body []byte) (jsonrpc2.Message, error) {
 	body = bytes.Trim(bytes.TrimPrefix(body, UTF8BOM), " \t\r\n")
-	if !json.Valid(body) {
+	// json.Valid accepts ill-formed UTF-8, which every decode below reads as
+	// U+FFFD while the original bytes are forwarded. A backend whose parser
+	// decodes an overlong form reads "n\xC1\xA1me" as a second "name" that
+	// the duplicate-member check and authorization never saw.
+	if !utf8.Valid(body) || !json.Valid(body) {
 		return nil, jsonrpc2.ErrParse
 	}
 	if IsBatchRequest(body) {
@@ -50,7 +56,7 @@ func decodeMessage(body []byte) (jsonrpc2.Message, error) {
 	}
 	var envelope map[string]json.RawMessage
 	if body[0] != '{' || json.Unmarshal(body, &envelope) != nil ||
-		hasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
+		HasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
 		return nil, ambiguousRequest
 	}
 	if !validMessageEnvelope(envelope) {

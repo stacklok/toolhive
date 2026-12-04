@@ -7,26 +7,9 @@ package upstreamtoken
 
 //go:generate go run go.uber.org/mock/mockgen -destination=mocks/mock_token_reader.go -package=mocks github.com/stacklok/toolhive/pkg/auth/upstreamtoken TokenReader
 
-import "context"
-
-// TokenSessionIDClaimKey is the JWT claim key for the token session ID.
-// This links JWT access tokens to stored upstream IDP tokens.
-// We use "tsid" instead of "sid" to avoid confusion with OIDC session management
-// which defines "sid" for different purposes (RFC 7519, OIDC Session Management).
-const TokenSessionIDClaimKey = "tsid"
-
-// NoUpstreamSessionClaimKey is the JWT claim key by which the embedded
-// authorization server marks a token it minted with no link to an upstream IdP
-// login. Resource-server mirror of the constant in
-// pkg/authserver/server/session, duplicated for the same reason
-// TokenSessionIDClaimKey is: the token-issuing and token-consuming sides must
-// not import each other. The two spellings must stay identical.
-//
-// Its purpose is to separate "minted without an upstream session" from "never
-// enriched with upstream credentials" — both leave Identity.UpstreamTokens nil,
-// but only the former is a statement by an authorization server this deployment
-// trusts. See the issuing constant for the full contract.
-const NoUpstreamSessionClaimKey = "https://toolhive.dev/no_upstream_session"
+import (
+	"context"
+)
 
 // UpstreamCredential bundles the access token and the ID token for a single
 // upstream provider. Access tokens are refreshed when expired.
@@ -62,6 +45,19 @@ const NoUpstreamSessionClaimKey = "https://toolhive.dev/no_upstream_session"
 type UpstreamCredential struct {
 	AccessToken string
 	IDToken     string
+}
+
+// UserKeyedReader is implemented by a TokenReader that reads upstream tokens
+// from storage keyed by user (the user-keyed layer of the embedded
+// authorization server). auth.NewTokenValidator uses it to refuse, at startup, a
+// validator that could not load such tokens for an interactive session.
+//
+// A TokenReader that wraps another must implement it and forward the wrapped
+// reader's answer; otherwise the validator cannot see the user-keyed storage
+// behind it, and a misconfiguration only shows up at request time.
+type UserKeyedReader interface {
+	// UserKeyed reports whether the reader's storage is keyed by user.
+	UserKeyed() bool
 }
 
 // TokenReader retrieves upstream provider credentials for a session.
@@ -125,4 +121,41 @@ type Service interface {
 	// callers that only READ ITS CLAIMS are unaffected by expiry. See
 	// UpstreamCredential for details.
 	GetValidTokens(ctx context.Context, sessionID, providerName string) (*UpstreamCredential, error)
+}
+
+// UserCredentialReader retrieves one user's upstream credential for one
+// provider, independent of any login session.
+type UserCredentialReader interface {
+	// GetValidTokensForUser returns a valid upstream credential for userID and
+	// providerName, refreshing an expired access token. It returns
+	// ErrNeedsAuthorization when the user must connect the provider again,
+	// ErrInvalidBinding for a row owned by another user, ErrSessionNotFound for
+	// an empty userID, ErrNoCanonicalUser (passed through from storage, not a
+	// missing connection) when the storage cannot resolve a user, and any other
+	// error for an infrastructure failure.
+	//
+	// The read returns promptly when ctx ends; an in-flight detached refresh
+	// can finish and persist the updated row in the background. Error text can
+	// include detail the provider supplied: never return it to a client.
+	// Wrapped causes stay reachable with errors.Is and errors.As. If ctx ends
+	// while an expired access token is being refreshed, the error matches both
+	// ErrRefreshFailed and ctx.Err().
+	//
+	// When only the ID token needed refreshing and the access token is still
+	// live, a failed refresh, including invalid_grant, returns the stored
+	// credential and is logged at WARN; needs-authorization follows once the
+	// access token expires. If the stored access token has expired by the time
+	// the refresh fails, the read returns the refresh error instead. The
+	// exception is ctx ending during that refresh: the read then returns the
+	// stored credential with no error, or, if the access token has expired in
+	// the meantime, an error matching both ErrRefreshFailed and ctx.Err(). A
+	// later failure of that refresh is logged once at WARN and backs off the
+	// ID-token refresh while the access token is live, unless it reports the
+	// row missing or owned by another user. A refresh after which the refresher
+	// removed or cleared the row, because it could not save a rotated refresh
+	// token, needs authorization at once, unless ctx ends during the refresh:
+	// that read still returns the stored credential and the next read reports
+	// needs-authorization. See InProcessService.GetValidTokensForUser for the
+	// full contract.
+	GetValidTokensForUser(ctx context.Context, userID, providerName string) (*UpstreamCredential, error)
 }

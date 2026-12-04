@@ -19,7 +19,7 @@ Register a client for MCP server configuration.
 
 Valid clients:
   - amp-cli: Sourcegraph Amp CLI
-  - antigravity: Google Antigravity IDE
+  - antigravity: Google Antigravity (App, IDE, CLI)
   - claude-code: Claude Code CLI
   - cline: VS Code Cline extension
   - codex: OpenAI Codex CLI
@@ -52,14 +52,14 @@ thv client register [client] [flags]
 ### Options
 
 ```
-      --group strings   Only register workloads from specified groups (default [default])
-  -h, --help            help for register
+      --group strings       Only register workloads from specified groups (default [default])
+  -h, --help[=true|false]   help for register
 ```
 
 ### Options inherited from parent commands
 
 ```
-      --debug   Enable debug mode
+      --debug[=true|false]   Enable debug mode
 ```
 
 ### SEE ALSO

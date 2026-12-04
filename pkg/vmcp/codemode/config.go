@@ -31,6 +31,19 @@ const (
 	defaultToolCallTimeout = 30 * time.Second
 )
 
+// By default every script runs in a sandbox process (see [script.Sandbox]) with at
+// most scriptMemoryLimit bytes of memory for the script, and at most
+// defaultMaxConcurrentScripts scripts run at once per vMCP server; a script waits
+// for a free slot until its deadline. The sandbox processes can therefore use at
+// most 256 MiB for scripts, plus their own startup memory, next to vMCP itself,
+// which also holds the arguments of the scripts' tool calls in flight (at most
+// 8 MiB encoded per script); that is sized for the operator's default 512Mi vMCP
+// pod limit. The slots are shared by every caller. The memory limit is fixed.
+const (
+	scriptMemoryLimit           = script.DefaultSandboxMemoryLimit
+	defaultMaxConcurrentScripts = script.DefaultSandboxMaxConcurrent
+)
+
 // FromConfig translates the serialized vMCP code mode config into the runtime decorator
 // [Config]. It returns nil when c is nil or disabled, so the caller can hand the result
 // straight to the server config (a nil value leaves the core undecorated). It performs no
@@ -42,8 +55,10 @@ func FromConfig(c *config.CodeModeConfig) *Config {
 		return nil
 	}
 	out := &Config{
-		ParallelMax:     c.ParallelMaxConcurrency,
-		ToolCallTimeout: time.Duration(c.ToolCallTimeout),
+		ParallelMax:          c.ParallelMaxConcurrency,
+		ToolCallTimeout:      time.Duration(c.ToolCallTimeout),
+		DisableSandbox:       c.Sandbox != nil && !*c.Sandbox,
+		MaxConcurrentScripts: c.MaxConcurrentScripts,
 	}
 	if c.StepLimit > 0 {
 		out.StepLimit = uint64(c.StepLimit)
@@ -69,6 +84,31 @@ type Config struct {
 	// ToolCallTimeout bounds each individual inner tool call made from a script.
 	// Zero (or negative) resolves to defaultToolCallTimeout.
 	ToolCallTimeout time.Duration
+
+	// DisableSandbox runs scripts inside the vMCP process instead of a sandbox
+	// process. False (the default) sandboxes them. With the sandbox off, nothing
+	// bounds a script's memory: one script can exhaust vMCP's memory and take the
+	// server down for every caller, so disable it only when every client that can
+	// call execute_tool_script is fully trusted.
+	DisableSandbox bool
+
+	// MaxConcurrentScripts caps how many sandboxed scripts run at once, across all
+	// callers. Nil resolves to defaultMaxConcurrentScripts; zero removes the cap,
+	// which leaves the total memory of concurrent scripts unbounded. It must not be
+	// negative. It has no effect when DisableSandbox is set.
+	MaxConcurrentScripts *int
+
+	// OnScript, when non-nil, is called once per execute_tool_script call with
+	// the script's outcome, duration and the number of tool calls it started,
+	// including failed and denied ones (zero when the call fails before the
+	// script runs). Nil (the default) leaves behavior unchanged. See
+	// [ScriptObserver] for the contract.
+	OnScript ScriptObserver
+
+	// Telemetry, when non-nil, records OTel metrics and spans for every
+	// execute_tool_script call. Nil (the default) records none. Build it with
+	// [NewTelemetry].
+	Telemetry *Telemetry
 }
 
 // scriptConfig projects the (already resolved) decorator config onto the engine's
@@ -98,6 +138,10 @@ func resolve(cfg *Config) Config {
 	}
 	if c.ToolCallTimeout <= 0 {
 		c.ToolCallTimeout = defaultToolCallTimeout
+	}
+	if c.MaxConcurrentScripts == nil {
+		n := defaultMaxConcurrentScripts
+		c.MaxConcurrentScripts = &n
 	}
 	return c
 }

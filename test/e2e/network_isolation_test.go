@@ -272,22 +272,12 @@ var _ = Describe("NetworkIsolation", Label("proxy", "network", "isolation", "e2e
 				"an allowed port must not grant access to a host gateway")
 		})
 
-		It("enforces gateway policy for the workload internal bridge", func() {
+		It("keeps the host off the workload internal bridge", func() {
 			port := startPublishedHTTPService(fmt.Sprintf("ni-host-internal-%d", GinkgoRandomSeed()))
-			denyServer := startFetchServer("internal-deny", internalGatewayDenyProfile)
-			networkName, target, output, err := probeInternalGateway(denyServer, port)
-			if err != nil {
-				Skip(fmt.Sprintf("Docker runtime cannot route from %s to its gateway target %s: %s", networkName, target, output))
-			}
-			Expect(fetchThrough(denyServer, target).IsError).To(BeTrue(), "default gateway policy must block the internal gateway")
-			retireServer(denyServer)
-
-			allowServer := startFetchServer("internal-allow", internalGatewayAllowProfile, "--allow-docker-gateway")
-			networkName, target, output, err = probeInternalGateway(allowServer, port)
-			if err != nil {
-				Skip(fmt.Sprintf("Docker runtime cannot route from %s to its gateway target %s: %s", networkName, target, output))
-			}
-			Expect(fetchThrough(allowServer, target).IsError).To(BeFalse(), "gateway opt-in must allow the internal gateway")
+			server := startFetchServer("internal-isolated", internalGatewayDenyProfile)
+			output, err := requestHostFromInternalNetwork(server, port)
+			Expect(err).To(HaveOccurred(),
+				"a request that bypasses the proxy must not reach the host from the internal network: %s", output)
 		})
 
 		It("mitigates direct gateway access under an unrelated hostname allowlist", func() {
@@ -384,7 +374,7 @@ var _ = Describe("NetworkIsolation", Label("proxy", "network", "isolation", "e2e
 				"--allow-docker-gateway must remove the gateway IP deny rule")
 			Expect(allowConf).To(ContainSubstring("http_access allow docker_gateway_hosts"),
 				"--allow-docker-gateway must grant access to the gateway hostnames")
-			Expect(allowConf).To(ContainSubstring("dstdomain host.docker.internal gateway.docker.internal"))
+			Expect(allowConf).To(ContainSubstring("dstdomain -n host.docker.internal gateway.docker.internal"))
 			Expect(allowConf).To(ContainSubstring("http_access allow docker_gateway_ip"),
 				"--allow-docker-gateway must grant access to the gateway IP")
 		})

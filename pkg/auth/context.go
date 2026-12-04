@@ -11,6 +11,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	serveridentity "github.com/stacklok/toolhive/pkg/authserver/identity"
 )
 
@@ -143,7 +144,9 @@ type PlatformUserContextKey = serveridentity.CanonicalUserContextKey
 // Request-serving paths that already carry the host Identity, typically attached
 // after authentication, do NOT need to call this — CanonicalUserFromContext falls
 // back to that Identity's PlatformUserID, so the canonical user is read from one
-// accessor without storing it twice.
+// accessor without storing it twice. The exception is the token validator bound
+// to the embedded issuer: it sets the key on its upstream-token load so that
+// only an interactive session names a user to storage.
 func WithPlatformUser(ctx context.Context, userID string) context.Context {
 	return serveridentity.WithCanonicalUser(ctx, userID)
 }
@@ -170,7 +173,9 @@ func PlatformUserFromContext(ctx context.Context) (string, bool) {
 // attached on authenticated request paths). Context lookup alone does not prove that
 // authentication succeeded. Returns "" and false if neither is present. A string
 // directly stored under the canonical-user key wins even if empty, so an explicit
-// value overrides the identity-derived value.
+// value overrides the identity-derived value. The key is also set, including to
+// an explicit "", by a validator bound to the embedded issuer on its
+// upstream-token load.
 func CanonicalUserFromContext(ctx context.Context) (string, bool) {
 	if userID, ok := PlatformUserFromContext(ctx); ok {
 		return userID, true
@@ -198,7 +203,10 @@ func claimsToIdentity(claims jwt.MapClaims, token string) (*Identity, error) {
 	// Filter internal claims that should not be externalized (e.g., in
 	// webhook payloads or audit logs). The tsid is a session identifier
 	// used to look up upstream tokens in storage; exposing it widens the
-	// attack surface if a webhook receiver is compromised.
+	// attack surface if a webhook receiver is compromised. The delegated-access
+	// marker is stripped the same way. A check that needs the marker (or the
+	// tsid) must read the raw validated jwt.MapClaims before this point, not
+	// Identity.Claims, which never contains them.
 	filteredClaims := filterInternalClaims(claims)
 
 	identity := &Identity{
@@ -237,8 +245,10 @@ func claimsToIdentity(claims jwt.MapClaims, token string) (*Identity, error) {
 
 // internalClaims are JWT claim keys used internally by the auth server
 // that must not be externalized in webhook payloads, audit logs, etc.
-// "tsid" is the token session ID used to look up upstream tokens in storage.
-var internalClaims = []string{"tsid"}
+// The token session ID is used to look up upstream tokens in storage. The
+// delegated-access marker gates credential lookup in the gateway, which reads
+// it from the validated raw claims.
+var internalClaims = []string{claimnames.TokenSessionIDKey, claimnames.DelegatedAccessKey}
 
 // filterInternalClaims returns a copy of claims with internal keys removed.
 func filterInternalClaims(claims jwt.MapClaims) jwt.MapClaims {

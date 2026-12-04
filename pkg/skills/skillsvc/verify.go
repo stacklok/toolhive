@@ -107,6 +107,11 @@ func (s *service) verifyOCIInstall(
 	if err != nil {
 		return nil, err
 	}
+	if former := formerEmbeddedTrust(opts, skillName); !lockEntryExists && former != nil {
+		expected = provenanceInfoToLock(former.Provenance)
+		expectUnsigned = former.Unsigned
+		lockEntryExists = true
+	}
 	var catalogExpected *regtypes.Provenance
 	verifierExpected := verifier.NewLockExpectation(expected)
 	if !lockEntryExists {
@@ -328,6 +333,17 @@ func classifyKeyVerifyError(verifyErr error, skillName string) error {
 	}
 }
 
+// formerEmbeddedTrust returns the trust state the requiring skill recorded
+// for skillName while it embedded it, if any.
+func formerEmbeddedTrust(opts skills.InstallOptions, skillName string) *skills.EmbeddedTrust {
+	for i := range opts.FormerEmbedded {
+		if opts.FormerEmbedded[i].Name == skillName {
+			return &opts.FormerEmbedded[i]
+		}
+	}
+	return nil
+}
+
 // verifyGitInstall verifies the gitsign signature on the resolved commit
 // before anything is written or recorded. See verifyOCIInstall for the
 // catalog-provenance fallback on true first use.
@@ -341,6 +357,11 @@ func (s *service) verifyGitInstall(
 	expected, expectUnsigned, lockEntryExists, err := expectedLockTrust(opts.ProjectRoot, skillName)
 	if err != nil {
 		return nil, err
+	}
+	if former := formerEmbeddedTrust(opts, skillName); !lockEntryExists && former != nil {
+		expected = provenanceInfoToLock(former.Provenance)
+		expectUnsigned = former.Unsigned
+		lockEntryExists = true
 	}
 	// Refused rather than ignored, for the same reason the lock file refuses
 	// to store a key on a git entry: a commit signature is made with a Fulcio
@@ -496,10 +517,15 @@ func isAllowedUnsigned(verifyErr error, opts skills.InstallOptions, expected *lo
 
 // lockDrivenInstall reports whether this install materializes an existing
 // lock entry rather than making a new trust decision: sync restores and
-// upgrade re-pins (both set internal-only options). Such operations honor
-// the trust state the entry already records.
+// upgrade re-pins (all set internal-only options no HTTP caller can reach).
+// Such operations honor the trust state the entry already records.
+//
+// ExpectedCanonicalName is included because a local-store upgrade
+// deliberately clears LockResolvedReference so sync restores by digest;
+// without it, unsignedLockedDecision would misread the upgrade as a fresh
+// user install and demand --allow-unsigned, which upgrade cannot pass.
 func lockDrivenInstall(opts skills.InstallOptions) bool {
-	return opts.SyncRestore || opts.LockResolvedReference != ""
+	return opts.SyncRestore || opts.LockResolvedReference != "" || opts.ExpectedCanonicalName != ""
 }
 
 // classifyInstallVerifyError maps a verifier failure to the HTTP-coded

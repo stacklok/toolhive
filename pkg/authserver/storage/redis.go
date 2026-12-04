@@ -18,6 +18,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
@@ -25,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
 
 // nullMarker is used to store nil upstream tokens in Redis.
@@ -90,11 +92,13 @@ func filterIndexMembersByPrefix(prefix string, members []string) (kept, dropped 
 
 // warnDroppedIndexMembers emits a warning for each foreign member returned by
 // filterIndexMembersByPrefix so operators can identify the source of cluster-
-// incompatible entries.
-func warnDroppedIndexMembers(operation, indexKey, expectedPrefix string, dropped []string) {
+// incompatible entries. The index key itself is not logged because it embeds
+// the session or user ID the index belongs to; the operation name identifies
+// which index was read.
+func warnDroppedIndexMembers(operation, expectedPrefix string, dropped []string) {
 	for _, m := range dropped {
 		slog.Warn("dropping foreign index member to prevent CROSSSLOT",
-			"operation", operation, "indexKey", indexKey,
+			"operation", operation,
 			"expectedPrefix", expectedPrefix, "member", m)
 	}
 }
@@ -113,7 +117,8 @@ type RedisStorage struct {
 	maxDCRClients int
 
 	// now is the clock every DCR cap index score, exchange grant TTL and
-	// exchange grant expiry decision is computed from.
+	// exchange grant expiry decision is computed from. It also stamps the
+	// refresh token rotation time and measures the rotation window.
 	now func() time.Time
 }
 
@@ -130,15 +135,6 @@ func WithRedisMaxDCRClients(n int) RedisStorageOption {
 	}
 	return func(s *RedisStorage) {
 		s.maxDCRClients = n
-	}
-}
-
-// withRedisClock sets the clock that drives DCR cap index scores and every
-// exchange grant TTL and expiry decision, so tests can keep it in step with
-// miniredis's key TTLs.
-func withRedisClock(now func() time.Time) RedisStorageOption {
-	return func(s *RedisStorage) {
-		s.now = now
 	}
 }
 
@@ -1023,33 +1019,32 @@ func (s *RedisStorage) ClientAssertionJWTValid(ctx context.Context, jti string) 
 	return nil
 }
 
-// SetClientAssertionJWT extends jti's replay marker to its real expiry,
-// rejecting an exp further than MaxAssertionLifespan in the future. This
-// bounds how long a replay-tracking entry survives regardless of what the
-// client's own assertion claims — otherwise a registered caller could set
-// exp decades out and give Redis a key with a correspondingly enormous TTL.
-// Unconditional overwrite, not a fresh atomic check: only the caller that
-// already won ClientAssertionJWTValid's reservation reaches this call. If
-// the JWT has already expired (exp is in the past), this deletes the
-// reservation instead: there is no need to keep it for replay detection
-// since the assertion will be rejected on expiry checks before reaching the
-// JTI lookup.
-func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error {
-	if time.Until(exp) > server.MaxAssertionLifespan {
-		return fosite.ErrInvalidClient.WithHintf(
-			"The 'client_assertion' lifetime exceeds the maximum of %s.", server.MaxAssertionLifespan)
+// SetClientAssertionJWT extends jti's replay marker to deadline, which becomes
+// the key's TTL as given. The authorization server hands it the marker deadline
+// (server.ClientAssertionRetainUntil of the assertion's exp), so the marker
+// outlives the clock skew in which the assertion is still accepted. A deadline
+// that server.ValidateClientAssertionMarkerDeadline refuses, because it is not
+// in the future or too far ahead, is rejected with invalid_client and the key is
+// left as ClientAssertionJWTValid reserved it. The ahead bound keeps a
+// registered caller from setting a deadline decades out and giving Redis a key
+// with a correspondingly enormous TTL. Unconditional overwrite, not a fresh
+// atomic check: only the caller that already won ClientAssertionJWTValid's
+// reservation reaches this call. The check must precede Set: go-redis sends no
+// expiry for a non-positive duration other than -1ns, which it sends as KEEPTTL.
+func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, jti string, deadline time.Time) error {
+	now := time.Now()
+	if err := server.ValidateClientAssertionMarkerDeadline(deadline, now); err != nil {
+		return err
 	}
 
 	key := redisKey(s.keyPrefix, KeyTypeJWT, jti)
 
-	ttl := time.Until(exp)
-	if ttl <= 0 {
-		slog.Debug("removing reservation for already-expired client assertion JWT",
-			"jti", jti, "exp", exp)
-		return s.client.Del(ctx, key).Err()
+	if err := s.client.Set(ctx, key, "1", deadline.Sub(now)).Err(); err != nil {
+		err = fmt.Errorf("failed to record client assertion JWT: %w", err)
+		server.RecordClientAssertionStoreFailure(ctx, err)
+		return err
 	}
-
-	return s.client.Set(ctx, key, "1", ttl).Err()
+	return nil
 }
 
 // ConsumeAssertionJWT atomically records an assertion JWT as consumed until its
@@ -1266,22 +1261,138 @@ func (s *RedisStorage) CreateRefreshTokenSession(
 	return err
 }
 
-// GetRefreshTokenSession retrieves the refresh token session by its signature.
-func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
-	key := redisKey(s.keyPrefix, KeyTypeRefresh, signature)
-
-	data, err := s.client.Get(ctx, key).Bytes()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, notFoundRFC6749Error("Refresh token not found")
-		}
-		return nil, fmt.Errorf("failed to get refresh token: %w", err)
-	}
-
-	return unmarshalRequester(ctx, data, s)
+// rotatedRefreshTombstone is the value stored under KeyTypeRotatedRefresh.
+type rotatedRefreshTombstone struct {
+	RequestID   string `json:"request_id"`
+	ClientID    string `json:"client_id"`
+	RotatedAtMs int64  `json:"rotated_at_ms"`
 }
 
-// DeleteRefreshTokenSession removes the refresh token session.
+// decodeRotatedRefreshTombstone decodes a tombstone and requires a request ID.
+// Its errors name the failed check and carry no token or signature data.
+func decodeRotatedRefreshTombstone(data []byte) (rotatedRefreshTombstone, error) {
+	var tomb rotatedRefreshTombstone
+	if err := json.Unmarshal(data, &tomb); err != nil {
+		return rotatedRefreshTombstone{}, fmt.Errorf("rotated refresh token record is not valid JSON: %w", err)
+	}
+	if tomb.RequestID == "" {
+		return rotatedRefreshTombstone{}, errors.New("rotated refresh token record has no request ID")
+	}
+	return tomb, nil
+}
+
+// rotateRefreshTokenScript moves a live refresh token row to a tombstone, in
+// one atomic step, only if the row exists.
+// KEYS: live row, tombstone, request ID refresh index.
+// ARGV: request ID, default TTL in ms, signature, rotation time in Unix ms.
+//
+// The tombstone records the rotation time and expires with the live row. A key
+// on its last millisecond still passes GET but reports a PTTL below 1, which
+// SET PX rejects, so the TTL is floored at 1. Returns 1 when the row was moved
+// and 0 when it was absent, in which case nothing is written.
+var rotateRefreshTokenScript = redis.NewScript(`
+local data = redis.call('GET', KEYS[1])
+if not data then return 0 end
+-- PTTL can be below 1 on a key's last millisecond; SET PX rejects that.
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl == -1 then pttl = tonumber(ARGV[2]) elseif pttl < 1 then pttl = 1 end
+local ok, d = pcall(cjson.decode, data)
+local cid = (ok and type(d) == 'table' and type(d.client_id) == 'string') and d.client_id or ''
+redis.call('SET', KEYS[2], cjson.encode({request_id = ARGV[1], client_id = cid, rotated_at_ms = tonumber(ARGV[4])}), 'PX', pttl)
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[3], ARGV[3])
+return 1
+`)
+
+// GetRefreshTokenSession retrieves the refresh token session by its signature.
+//
+// A live token whose grant is marked revoked is reported as inactive. A rotated
+// token is answered in one of two ways. Less than
+// recentRotationWindow after the rotation time stored in its tombstone it is
+// reported as not found, which includes a rotation time ahead of this
+// replica's clock. After that it is reported as reuse: a requester carrying
+// only the request ID is returned together with fosite.ErrInactiveToken, so
+// fosite revokes the grant. Both keys are read in one MGET so a concurrent
+// rotation cannot make the token look absent.
+func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+	vals, err := s.client.MGet(ctx,
+		redisKey(s.keyPrefix, KeyTypeRefresh, signature),
+		redisKey(s.keyPrefix, KeyTypeRotatedRefresh, signature),
+	).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get refresh token: %w", err)
+	}
+	if len(vals) != 2 {
+		return nil, fmt.Errorf("failed to get refresh token: unexpected MGET reply length %d", len(vals))
+	}
+
+	if vals[0] != nil {
+		data, err := mgetBytes(vals[0])
+		if err != nil {
+			return nil, fmt.Errorf("failed to get refresh token: %w", err)
+		}
+		requester, err := unmarshalRequester(ctx, data, s)
+		if err != nil {
+			return nil, err
+		}
+		return s.refuseIfGrantRevoked(ctx, requester)
+	}
+	if vals[1] == nil {
+		return nil, notFoundRFC6749Error("Refresh token not found")
+	}
+
+	data, err := mgetBytes(vals[1])
+	if err != nil {
+		return nil, fmt.Errorf("failed to get rotated refresh token: %w", err)
+	}
+	tomb, err := decodeRotatedRefreshTombstone(data)
+	if err != nil {
+		return nil, err
+	}
+	if tomb.RotatedAtMs <= 0 {
+		return nil, errors.New("rotated refresh token record has a missing or invalid rotated_at_ms")
+	}
+	if s.now().Sub(time.UnixMilli(tomb.RotatedAtMs)) < recentRotationWindow {
+		return nil, notFoundRFC6749Error("Refresh token not found")
+	}
+	return &fosite.Request{ID: tomb.RequestID}, fosite.ErrInactiveToken
+}
+
+// refuseIfGrantRevoked reports a live refresh token whose grant is marked
+// revoked as inactive, so fosite deletes the row and revokes the grant again.
+// A failed marker read is returned as a plain error, so no tokens are issued.
+func (s *RedisStorage) refuseIfGrantRevoked(ctx context.Context, requester fosite.Requester) (fosite.Requester, error) {
+	id := requester.GetID()
+	if id == "" {
+		return requester, nil
+	}
+	n, err := s.client.Exists(ctx, redisKey(s.keyPrefix, KeyTypeRevokedGrant, id)).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to check revoked grant: %w", err)
+	}
+	if n > 0 {
+		attrs := []any{"request_id", id}
+		if c := requester.GetClient(); c != nil {
+			attrs = append(attrs, "client_id", c.GetID())
+		}
+		slog.Warn("refresh token of a revoked grant refused", attrs...)
+		return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+	}
+	return requester, nil
+}
+
+// mgetBytes returns an MGET element, which go-redis delivers as a string.
+func mgetBytes(v any) ([]byte, error) {
+	str, ok := v.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected value type %T", v)
+	}
+	return []byte(str), nil
+}
+
+// DeleteRefreshTokenSession removes the refresh token session. Deleting the
+// signature of a rotated token is how fosite revokes the grant after reuse: it
+// returns nil and keeps the tombstone, so every later replay revokes again.
 func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature string) error {
 	key := redisKey(s.keyPrefix, KeyTypeRefresh, signature)
 
@@ -1289,7 +1400,7 @@ func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature 
 	data, err := s.client.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
-			return notFoundRFC6749Error("Refresh token not found")
+			return s.deleteRotatedRefreshTokenSession(ctx, signature)
 		}
 		return fmt.Errorf("failed to get refresh token: %w", err)
 	}
@@ -1309,27 +1420,89 @@ func (s *RedisStorage) DeleteRefreshTokenSession(ctx context.Context, signature 
 	return nil
 }
 
-// RotateRefreshToken invalidates a refresh token and all its related token data.
-// This is a no-op if the token does not exist (returns nil), matching the behavior
-// of the in-memory implementation. All cleanup operations are best-effort
-// (see warnOnCleanupErr); the new refresh token has already been issued by fosite,
-// so partial cleanup is acceptable.
-func (s *RedisStorage) RotateRefreshToken(ctx context.Context, requestID string, refreshTokenSignature string) error {
-	// Delete the specific refresh token. Del returns the number of keys removed;
-	// 0 means the token did not exist (already rotated or never created).
-	refreshKey := redisKey(s.keyPrefix, KeyTypeRefresh, refreshTokenSignature)
-	deleted, err := s.client.Del(ctx, refreshKey).Result()
+// deleteRotatedRefreshTokenSession handles DeleteRefreshTokenSession for a
+// signature with no live row. A tombstone means reuse was detected: the grant is
+// marked revoked, the reuse warning is logged when the mark is new, and the
+// tombstone stays in place. Without a tombstone the token is not found. A
+// failed marker write is logged and ignored, because the revocation that follows
+// must never be blocked by it.
+func (s *RedisStorage) deleteRotatedRefreshTokenSession(ctx context.Context, signature string) error {
+	data, err := s.client.Get(ctx, redisKey(s.keyPrefix, KeyTypeRotatedRefresh, signature)).Bytes()
 	if err != nil {
-		warnOnCleanupErr(err, "Del", refreshKey)
-	}
-	if deleted == 0 {
-		slog.Debug("refresh token not found during rotation, treating as no-op",
-			"request_id", requestID, "signature", refreshTokenSignature)
+		if errors.Is(err, redis.Nil) {
+			return notFoundRFC6749Error("Refresh token not found")
+		}
+		return fmt.Errorf("failed to get rotated refresh token: %w", err)
 	}
 
-	// Remove from the request ID index
-	reqIDRefreshKey := redisSetKey(s.keyPrefix, KeyTypeReqIDRefresh, requestID)
-	warnOnCleanupErr(s.client.SRem(ctx, reqIDRefreshKey, refreshTokenSignature).Err(), "SRem", reqIDRefreshKey)
+	tomb, err := decodeRotatedRefreshTombstone(data)
+	if err != nil {
+		return err
+	}
+
+	markerKey := redisKey(s.keyPrefix, KeyTypeRevokedGrant, tomb.RequestID)
+	created, err := s.client.SetNX(ctx, markerKey, 1, revokedGrantTTL).Result()
+	switch {
+	case err != nil:
+		s.logMarkerWriteFailure(ctx, markerKey, tomb, err)
+	case created:
+		slog.Warn("refresh token reuse detected", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+	default:
+		slog.Debug("refresh token reuse replayed", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+	}
+	return nil
+}
+
+// revokedGrantWriteWarn bounds the warning for a failed marker write to one per
+// minute per process, so replaying a dead token cannot drive the log volume.
+var revokedGrantWriteWarn = &rate.Sometimes{Interval: time.Minute}
+
+// logMarkerWriteFailure logs a failed revoked-grant marker write. Under an
+// out-of-memory error Redis rejects SET NX even when the key exists, so the
+// marker is checked first: a marker that exists means this is a replay. The
+// check is a read, which still works at maxmemory. A failed check counts as
+// "marker not known to exist".
+func (s *RedisStorage) logMarkerWriteFailure(
+	ctx context.Context, markerKey string, tomb rotatedRefreshTombstone, writeErr error,
+) {
+	if n, err := s.client.Exists(ctx, markerKey).Result(); err == nil && n > 0 {
+		slog.Debug("refresh token reuse replayed", "client_id", tomb.ClientID, "request_id", tomb.RequestID)
+		return
+	}
+	logged := false
+	revokedGrantWriteWarn.Do(func() {
+		logged = true
+		slog.Warn("refresh token reuse detected; failed to record revoked grant",
+			"client_id", tomb.ClientID, "request_id", tomb.RequestID, "error", writeErr)
+	})
+	if !logged {
+		slog.Debug("refresh token reuse detected; failed to record revoked grant",
+			"client_id", tomb.ClientID, "request_id", tomb.RequestID, "error", writeErr)
+	}
+}
+
+// RotateRefreshToken moves a refresh token to a tombstone and deletes the
+// access tokens issued under the same request ID. Only the first rotation of a
+// token wins: when the token's row is already gone, it returns
+// fosite.ErrSerializationFailure and changes nothing, because the access
+// tokens of that request ID may belong to the winner. A failure of the atomic
+// move is returned, so no token pair is issued. The access token cleanup that
+// follows is best-effort (see warnOnCleanupErr).
+func (s *RedisStorage) RotateRefreshToken(ctx context.Context, requestID string, refreshTokenSignature string) error {
+	moved, err := rotateRefreshTokenScript.Run(ctx, s.client,
+		[]string{
+			redisKey(s.keyPrefix, KeyTypeRefresh, refreshTokenSignature),
+			redisKey(s.keyPrefix, KeyTypeRotatedRefresh, refreshTokenSignature),
+			redisSetKey(s.keyPrefix, KeyTypeReqIDRefresh, requestID),
+		},
+		requestID, DefaultRefreshTokenTTL.Milliseconds(), refreshTokenSignature, s.now().UnixMilli(),
+	).Int()
+	if err != nil {
+		return fmt.Errorf("failed to rotate refresh token: %w", err)
+	}
+	if moved == 0 {
+		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+	}
 
 	// Delete all access tokens associated with this request ID
 	reqIDAccessKey := redisSetKey(s.keyPrefix, KeyTypeReqIDAccess, requestID)
@@ -1845,7 +2018,7 @@ func (s *RedisStorage) GetAllUpstreamTokens(ctx context.Context, sessionID strin
 	}
 
 	providerKeys, dropped := filterIndexMembersByPrefix(s.keyPrefix, providerKeys)
-	warnDroppedIndexMembers("GetAllUpstreamTokens", idxKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("GetAllUpstreamTokens", s.keyPrefix, dropped)
 
 	if len(providerKeys) == 0 {
 		return result, nil
@@ -1910,7 +2083,7 @@ func (s *RedisStorage) DeleteUpstreamTokens(ctx context.Context, sessionID strin
 	}
 
 	providerKeys, dropped := filterIndexMembersByPrefix(s.keyPrefix, providerKeys)
-	warnDroppedIndexMembers("DeleteUpstreamTokens", idxKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("DeleteUpstreamTokens", s.keyPrefix, dropped)
 
 	if len(providerKeys) == 0 {
 		return notFoundRFC6749Error("Upstream tokens not found")
@@ -1948,8 +2121,66 @@ func (s *RedisStorage) DeleteUpstreamTokens(ctx context.Context, sessionID strin
 	return nil
 }
 
+// deleteUpstreamTokensForProviderScript atomically removes one provider's row
+// and its members in the session index and user reverse-index sets, so a
+// concurrent write to the same row cannot leave a live row missing from them.
+//
+// KEYS[1] = per-provider token key
+// KEYS[2] = session index set key
+// ARGV[1] = user upstream set key prefix (e.g. "thv:auth:{ns:name}:user:upstream:")
+//
+// The user-set key is built as `ARGV[1] .. userID` from the stored row, with
+// the same cluster slot invariant as storeUpstreamTokensScript (see the
+// comment there): ARGV[1] must come from s.keyPrefix so it carries the
+// `{ns:name}` hash tag.
+//
+// Placeholder, undecodable, or user-less rows are still deleted and removed
+// from KEYS[2]; only the user-set removal is skipped.
+//
+// KEYS[2] and the user set are type-checked before anything is changed. If
+// either holds a non-set value the script returns a WRONGTYPE error with the
+// row and both sets untouched. Checking first matters because Redis does not
+// roll back a script that fails partway: a failed SREM after the DEL would
+// lose the row, the only record of which user set to clean up.
+//
+// The return value is unused but must be non-nil, since go-redis maps a nil
+// reply to redis.Nil.
+var deleteUpstreamTokensForProviderScript = redis.NewScript(`
+local userID = ""
+local existing = redis.call('GET', KEYS[1])
+if existing and existing ~= "null" then
+    local ok, decoded = pcall(cjson.decode, existing)
+    if ok and type(decoded) == "table" and type(decoded.user_id) == "string" and decoded.user_id ~= "" then
+        userID = decoded.user_id
+    end
+end
+local function isSetOrNone(k)
+    -- TYPE returns a status reply, which Lua sees as a table with an ok field.
+    local t = redis.call('TYPE', k).ok
+    return t == 'set' or t == 'none'
+end
+if not isSetOrNone(KEYS[2]) then
+    return redis.error_reply('WRONGTYPE upstream session index key is not a set')
+end
+if userID ~= "" and not isSetOrNone(ARGV[1] .. userID) then
+    return redis.error_reply('WRONGTYPE upstream user set key is not a set')
+end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[2], KEYS[1])
+if userID ~= "" then
+    redis.call('SREM', ARGV[1] .. userID, KEYS[1])
+end
+return 1
+`)
+
 // DeleteUpstreamTokensForProvider removes tokens for a single (sessionID, providerName),
 // leaving sibling providers' rows intact. Absent row returns nil.
+//
+// The row and its index members are removed by one Lua script, and any Redis
+// error is returned. A session index key or user set holding a non-set value
+// fails the call with WRONGTYPE before anything is changed: the row, the
+// session index and the user set are all left untouched. The session index
+// key itself is not deleted; Redis drops a set when its last member is removed.
 func (s *RedisStorage) DeleteUpstreamTokensForProvider(ctx context.Context, sessionID, providerName string) error {
 	if sessionID == "" {
 		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
@@ -1960,33 +2191,13 @@ func (s *RedisStorage) DeleteUpstreamTokensForProvider(ctx context.Context, sess
 
 	key := redisUpstreamKey(s.keyPrefix, sessionID, providerName)
 	idxKey := redisSetKey(s.keyPrefix, KeyTypeUpstreamIdx, sessionID)
+	userSetKeyPrefix := s.keyPrefix + KeyTypeUserUpstream + ":"
 
-	// Best-effort: read UserID for reverse-index cleanup before deleting.
-	var userID string
-	data, err := s.client.Get(ctx, key).Bytes()
-	if err == nil && string(data) != nullMarker {
-		var stored storedUpstreamTokens
-		if unmarshalErr := json.Unmarshal(data, &stored); unmarshalErr == nil {
-			userID = stored.UserID
-		}
+	if err := deleteUpstreamTokensForProviderScript.Run(ctx, s.client,
+		[]string{key, idxKey}, userSetKeyPrefix,
+	).Err(); err != nil {
+		return fmt.Errorf("failed to delete upstream tokens for provider: %w", err)
 	}
-	// redis.Nil (key absent) or any error on GET: skip user-index cleanup gracefully.
-
-	// Del returns count 0 on absent key — treat as nil (not ErrNotFound).
-	if delErr := s.client.Del(ctx, key).Err(); delErr != nil {
-		return fmt.Errorf("failed to delete upstream tokens for provider: %w", delErr)
-	}
-
-	// Best-effort secondary index cleanup — leave sibling members in idxKey intact.
-	// If this was the last provider for the session, the set becomes empty and
-	// expires by its own TTL; we do not delete the set key itself (intentional,
-	// matching the best-effort cleanup posture of DeleteUpstreamTokens).
-	warnOnCleanupErr(s.client.SRem(ctx, idxKey, key).Err(), "SRem", idxKey)
-	if userID != "" {
-		userUpstreamSetKey := redisSetKey(s.keyPrefix, KeyTypeUserUpstream, userID)
-		warnOnCleanupErr(s.client.SRem(ctx, userUpstreamSetKey, key).Err(), "SRem", userUpstreamSetKey)
-	}
-
 	return nil
 }
 
@@ -2012,7 +2223,7 @@ func (s *RedisStorage) GetLatestUpstreamTokensForUser(ctx context.Context, userI
 	}
 
 	members, dropped := filterIndexMembersByPrefix(s.keyPrefix, members)
-	warnDroppedIndexMembers("GetLatestUpstreamTokensForUser", setKey, s.keyPrefix, dropped)
+	warnDroppedIndexMembers("GetLatestUpstreamTokensForUser", s.keyPrefix, dropped)
 
 	if len(members) == 0 {
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
@@ -2225,7 +2436,7 @@ func (s *storedDCRCredentials) toDCRCredentials() *DCRCredentials {
 		clientSecretExpiresAt = time.Unix(s.ClientSecretExpiresAt, 0)
 	}
 	return &DCRCredentials{
-		Key: DCRKey{
+		Key: dcrkey.Key{
 			Issuer:      s.KeyIssuer,
 			UpstreamID:  s.KeyUpstreamID,
 			RedirectURI: s.KeyRedirectURI,
@@ -2590,7 +2801,7 @@ func (s *RedisStorage) UpdateDCRCredentialsIfUnchanged(
 // any stored row because StoreDCRCredentialsIfAbsent rejects such keys, so a Get
 // against one is a normal miss — ErrNotFound — matching
 // MemoryStorage.GetDCRCredentials and the DCRCredentialStore interface contract.
-func (s *RedisStorage) GetDCRCredentials(ctx context.Context, key DCRKey) (*DCRCredentials, error) {
+func (s *RedisStorage) GetDCRCredentials(ctx context.Context, key dcrkey.Key) (*DCRCredentials, error) {
 	redisKey := redisDCRKey(s.keyPrefix, key)
 	data, err := s.client.Get(ctx, redisKey).Bytes()
 	if err != nil {
@@ -2611,6 +2822,26 @@ func (s *RedisStorage) GetDCRCredentials(ctx context.Context, key DCRKey) (*DCRC
 // -----------------------
 // Pending Authorization Storage
 // -----------------------
+
+// storedConnectTarget is the serialized form of ConnectTarget, which is public
+// API and carries no JSON tags.
+type storedConnectTarget struct {
+	Provider string `json:"provider"`
+}
+
+func newStoredConnectTarget(c *ConnectTarget) *storedConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &storedConnectTarget{Provider: c.Provider}
+}
+
+func (c *storedConnectTarget) target() *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	return &ConnectTarget{Provider: c.Provider}
+}
 
 // storedPendingAuthorization is a serializable wrapper for PendingAuthorization.
 type storedPendingAuthorization struct {
@@ -2638,7 +2869,9 @@ type storedPendingAuthorization struct {
 	ResolvedUserEmail       string                  `json:"resolved_user_email,omitempty"`
 	VerifiedUpstream        session.UpstreamSubject `json:"verified_upstream,omitzero"`
 	SingleLeg               bool                    `json:"single_leg,omitempty"`
+	Connect                 *storedConnectTarget    `json:"connect,omitempty"`
 	ChainUpstreams          []string                `json:"chain_upstreams,omitempty"`
+	SkippedUpstreams        []string                `json:"skipped_upstreams,omitempty"`
 	CreatedAt               int64                   `json:"created_at"`
 	CreatedAtNano           int64                   `json:"created_at_nano,omitempty"`
 }
@@ -2679,7 +2912,9 @@ func (s *RedisStorage) StorePendingAuthorization(ctx context.Context, state stri
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 newStoredConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt.Unix(),
 		CreatedAtNano:           pending.CreatedAt.UnixNano(),
 	}
@@ -2748,7 +2983,9 @@ func (s *RedisStorage) LoadPendingAuthorization(ctx context.Context, state strin
 		ResolvedUserEmail:       stored.ResolvedUserEmail,
 		VerifiedUpstream:        stored.VerifiedUpstream,
 		SingleLeg:               stored.SingleLeg,
+		Connect:                 stored.Connect.target(),
 		ChainUpstreams:          slices.Clone(stored.ChainUpstreams),
+		SkippedUpstreams:        slices.Clone(stored.SkippedUpstreams),
 		CreatedAt:               createdAt,
 	}, nil
 }
@@ -3407,11 +3644,17 @@ func (s *RedisStorage) DeleteUser(ctx context.Context, id string) error {
 
 	// Best-effort cascade deletion of associated data (see warnOnCleanupErr).
 	// The user record is already deleted; orphaned keys will expire via TTL.
+	// Provider identity rows are deleted only when they still belong to this
+	// user, so a stale reverse-index entry left after a binding replacement
+	// cannot delete another user's live identity link.
 	userProviderSetKey := redisSetKey(s.keyPrefix, KeyTypeUserProviders, id)
 	providerKeys, err := s.client.SMembers(ctx, userProviderSetKey).Result()
 	if err == nil {
 		for _, providerKey := range providerKeys {
-			warnOnCleanupErr(s.client.Del(ctx, providerKey).Err(), "Del", providerKey)
+			warnOnCleanupErr(
+				deleteProviderIdentityIfOwnedScript.Run(ctx, s.client, []string{providerKey}, id).Err(),
+				"DeleteProviderIdentityIfOwned", providerKey,
+			)
 		}
 		warnOnCleanupErr(s.client.Del(ctx, userProviderSetKey).Err(), "Del", userProviderSetKey)
 	}
@@ -3438,41 +3681,165 @@ type storedProviderIdentity struct {
 	UserID          string `json:"user_id"`
 	ProviderID      string `json:"provider_id"`
 	ProviderSubject string `json:"provider_subject"`
+	Issuer          string `json:"issuer,omitempty"`
+	SubjectClaim    string `json:"subject_claim,omitempty"`
 	LinkedAt        int64  `json:"linked_at"`
 	LastUsedAt      int64  `json:"last_used_at"`
 }
 
+// deleteProviderIdentityIfOwnedScript deletes a provider identity key only when
+// its stored user_id still matches ARGV[1]. This protects a newly replaced row
+// from being deleted if an older user's reverse-index set still references it.
+// A row that cannot be decoded, or has no string user_id, is deleted: the keys
+// come from the deleting user's own reverse-index set, and before bindings
+// existed DeleteUser removed every such key unconditionally.
+var deleteProviderIdentityIfOwnedScript = redis.NewScript(`
+local data = redis.call('GET', KEYS[1])
+if not data then
+    return 0
+end
+local ok, decoded = pcall(cjson.decode, data)
+if not ok or type(decoded) ~= 'table' or type(decoded.user_id) ~= 'string' then
+    return redis.call('DEL', KEYS[1])
+end
+if decoded.user_id ~= ARGV[1] then
+    return 0
+end
+return redis.call('DEL', KEYS[1])
+`)
+
+// compareAndSwapProviderIdentityScript atomically updates a provider identity
+// row iff the replacement user exists, the row exists, and the stored
+// (user_id, issuer, subject_claim) matches the caller's expectation.
+//
+// When expected user_id == replacement user_id (stamping an unstamped row), the
+// script patches only issuer and subject_claim in the stored JSON so linked_at
+// and last_used_at are preserved across concurrent UpdateProviderIdentityLastUsed
+// calls.
+//
+// When expected user_id ~= replacement user_id (replacing a mismatched row), the
+// script verifies the new user's reverse-lookup set type before writing, swaps
+// the row, adds it to the new user's set (restoring the prior raw JSON on error),
+// and removes it from the old user's set.
+//
+// Returns 1 on success, 0 on mismatch (ErrProviderIdentityChanged), -1 when the
+// replacement user does not exist, and -2 when the identity row does not exist.
+//
+// Cluster slot invariant: KEYS[1]..KEYS[4] all derive from s.keyPrefix, whose
+// `{ns:name}` hash tag puts them on the same slot.
+var compareAndSwapProviderIdentityScript = redis.NewScript(`
+local function strField(tbl, k)
+    local v = tbl[k]
+    if v == nil or (cjson.null ~= nil and v == cjson.null) then
+        return '', true
+    end
+    if type(v) == 'string' then
+        return v, true
+    end
+    return '', false
+end
+
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    return -1
+end
+
+local existing = redis.call('GET', KEYS[1])
+if not existing then
+    return -2
+end
+
+local ok, decoded = pcall(cjson.decode, existing)
+if not ok or type(decoded) ~= 'table' then
+    return redis.error_reply('ERR corrupt provider identity JSON')
+end
+
+local curUser, okUser = strField(decoded, 'user_id')
+local curIssuer, okIssuer = strField(decoded, 'issuer')
+local curClaim, okClaim = strField(decoded, 'subject_claim')
+if not okUser or not okIssuer or not okClaim then
+    return redis.error_reply('ERR corrupt provider identity field type')
+end
+
+if curUser ~= ARGV[1] or curIssuer ~= ARGV[2] or curClaim ~= ARGV[3] then
+    return 0
+end
+
+if ARGV[1] == ARGV[4] then
+    decoded.issuer = ARGV[5]
+    decoded.subject_claim = ARGV[6]
+    local encOk, encoded = pcall(cjson.encode, decoded)
+    if not encOk or type(encoded) ~= 'string' then
+        return redis.error_reply('ERR failed to encode provider identity JSON')
+    end
+    redis.call('SET', KEYS[1], encoded)
+    return 1
+end
+
+local setType = redis.call('TYPE', KEYS[2]).ok
+if setType ~= 'set' and setType ~= 'none' then
+    return redis.error_reply('WRONGTYPE user provider set key is not a set')
+end
+
+redis.call('SET', KEYS[1], ARGV[7])
+local added = redis.pcall('SADD', KEYS[2], KEYS[1])
+if type(added) == 'table' and added.err then
+    redis.call('SET', KEYS[1], existing)
+    return redis.error_reply(added.err)
+end
+
+if KEYS[4] ~= KEYS[2] and redis.call('TYPE', KEYS[4]).ok == 'set' then
+    redis.call('SREM', KEYS[4], KEYS[1])
+end
+return 1
+`)
+
+// createProviderIdentityScript writes the provider identity link and adds it
+// to the user's reverse-lookup set as one atomic step, so a failed set write
+// cannot leave a link behind that points at a user the caller then rolls back.
+// A script is not transactional, so if the set write fails the script deletes
+// the link it just wrote and returns the error.
+// The script first checks that the user exists, so a concurrent DeleteUser
+// cannot leave a link to a missing user. The link is written only if absent
+// (set-if-absent), which is what keeps one (provider, subject) pair linked to
+// one user. It returns 1 when the link was created, 0 when it already existed
+// and -1 when the user does not exist.
+//
+// Provider identities don't expire (no TTL). The reverse-lookup set may contain
+// stale references if identities are deleted independently; stale entries are
+// cleaned up lazily during GetUserProviderIdentities reads.
+//
+// Cluster slot invariant: KEYS[1] to KEYS[3] are all built from s.keyPrefix,
+// whose `{ns:name}` hash tag puts them on the same slot.
+var createProviderIdentityScript = redis.NewScript(`
+if redis.call('EXISTS', KEYS[3]) == 0 then
+    return -1
+end
+if redis.call('SET', KEYS[1], ARGV[1], 'NX') == false then
+    return 0
+end
+local added = redis.pcall('SADD', KEYS[2], KEYS[1])
+if type(added) == 'table' and added.err then
+    redis.call('DEL', KEYS[1])
+    return redis.error_reply(added.err)
+end
+return 1
+`)
+
 // CreateProviderIdentity links a provider identity to a user.
 func (s *RedisStorage) CreateProviderIdentity(ctx context.Context, identity *ProviderIdentity) error {
-	if identity == nil {
-		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
-	}
-	if identity.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
-	}
-	if identity.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
-	}
-	if identity.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+	if err := validateProviderIdentity(identity); err != nil {
+		return err
 	}
 
-	// Verify user exists
 	userKey := redisKey(s.keyPrefix, KeyTypeUser, identity.UserID)
-	exists, err := s.client.Exists(ctx, userKey).Result()
-	if err != nil {
-		return fmt.Errorf("failed to check user existence: %w", err)
-	}
-	if exists == 0 {
-		return fmt.Errorf("%w: user not found", ErrNotFound)
-	}
-
 	key := redisProviderKey(s.keyPrefix, identity.ProviderID, identity.ProviderSubject)
 
 	stored := storedProviderIdentity{
 		UserID:          identity.UserID,
 		ProviderID:      identity.ProviderID,
 		ProviderSubject: identity.ProviderSubject,
+		Issuer:          identity.Issuer,
+		SubjectClaim:    identity.SubjectClaim,
 		LinkedAt:        identity.LinkedAt.Unix(),
 		LastUsedAt:      identity.LastUsedAt.Unix(),
 	}
@@ -3482,22 +3849,70 @@ func (s *RedisStorage) CreateProviderIdentity(ctx context.Context, identity *Pro
 		return fmt.Errorf("failed to marshal identity: %w", err)
 	}
 
-	// Use SetNX for atomic check-and-set to prevent race conditions.
-	// Provider identities don't expire (TTL=0).
-	result, err := s.client.SetNX(ctx, key, data, 0).Result()
+	userProviderSetKey := redisSetKey(s.keyPrefix, KeyTypeUserProviders, identity.UserID)
+	created, err := createProviderIdentityScript.Run(ctx, s.client,
+		[]string{key, userProviderSetKey, userKey}, data).Int()
 	if err != nil {
 		return fmt.Errorf("failed to store identity: %w", err)
 	}
-	if !result {
+	if created < 0 {
+		return fmt.Errorf("%w: user not found", ErrNotFound)
+	}
+	if created == 0 {
 		return fmt.Errorf("%w: provider identity already linked", ErrAlreadyExists)
 	}
+	return nil
+}
 
-	// Add to user's provider identity set for reverse lookup.
-	// Note: This set may contain stale references if identities are deleted independently.
-	// Stale entries are cleaned up lazily during GetUserProviderIdentities reads.
-	// A future DeleteProviderIdentity method should also clean up this set.
-	userProviderSetKey := redisSetKey(s.keyPrefix, KeyTypeUserProviders, identity.UserID)
-	return s.client.SAdd(ctx, userProviderSetKey, key).Err()
+// CompareAndSwapProviderIdentity atomically updates a provider identity row iff
+// its stored (UserID, Issuer, SubjectClaim) matches expected.
+func (s *RedisStorage) CompareAndSwapProviderIdentity(
+	ctx context.Context, expected, replacement *ProviderIdentity,
+) error {
+	if err := validateProviderIdentityCAS(expected, replacement); err != nil {
+		return err
+	}
+
+	key := redisProviderKey(s.keyPrefix, replacement.ProviderID, replacement.ProviderSubject)
+	newUserKey := redisKey(s.keyPrefix, KeyTypeUser, replacement.UserID)
+	newUserProviderSetKey := redisSetKey(s.keyPrefix, KeyTypeUserProviders, replacement.UserID)
+	oldUserProviderSetKey := redisSetKey(s.keyPrefix, KeyTypeUserProviders, expected.UserID)
+
+	stored := storedProviderIdentity{
+		UserID:          replacement.UserID,
+		ProviderID:      replacement.ProviderID,
+		ProviderSubject: replacement.ProviderSubject,
+		Issuer:          replacement.Issuer,
+		SubjectClaim:    replacement.SubjectClaim,
+		LinkedAt:        replacement.LinkedAt.Unix(),
+		LastUsedAt:      replacement.LastUsedAt.Unix(),
+	}
+	data, err := json.Marshal(stored) //nolint:gosec // G117 - internal Redis storage serialization, not exposed to users
+	if err != nil {
+		return fmt.Errorf("failed to marshal identity: %w", err)
+	}
+
+	result, err := compareAndSwapProviderIdentityScript.Run(ctx, s.client,
+		[]string{key, newUserProviderSetKey, newUserKey, oldUserProviderSetKey},
+		expected.UserID, expected.Issuer, expected.SubjectClaim,
+		replacement.UserID, replacement.Issuer, replacement.SubjectClaim,
+		data,
+	).Int()
+	if err != nil {
+		return fmt.Errorf("failed to swap identity: %w", err)
+	}
+	switch result {
+	case 1:
+		return nil
+	case 0:
+		return ErrProviderIdentityChanged
+	case -1:
+		return fmt.Errorf("%w: user not found", ErrNotFound)
+	case -2:
+		return fmt.Errorf("%w: provider identity not found", ErrNotFound)
+	default:
+		return fmt.Errorf("unexpected swap identity script result: %d", result)
+	}
 }
 
 // GetProviderIdentity retrieves a provider identity by provider ID and subject.
@@ -3521,6 +3936,8 @@ func (s *RedisStorage) GetProviderIdentity(ctx context.Context, providerID, prov
 		UserID:          stored.UserID,
 		ProviderID:      stored.ProviderID,
 		ProviderSubject: stored.ProviderSubject,
+		Issuer:          stored.Issuer,
+		SubjectClaim:    stored.SubjectClaim,
 		LinkedAt:        time.Unix(stored.LinkedAt, 0),
 		LastUsedAt:      time.Unix(stored.LastUsedAt, 0),
 	}, nil
@@ -3598,11 +4015,17 @@ func (s *RedisStorage) GetUserProviderIdentities(ctx context.Context, userID str
 		if err := json.Unmarshal(data, &stored); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal identity: %w", err)
 		}
+		if stored.UserID != userID {
+			// Stale reverse-index entry after the identity moved to another user.
+			continue
+		}
 
 		identities = append(identities, &ProviderIdentity{
 			UserID:          stored.UserID,
 			ProviderID:      stored.ProviderID,
 			ProviderSubject: stored.ProviderSubject,
+			Issuer:          stored.Issuer,
+			SubjectClaim:    stored.SubjectClaim,
 			LinkedAt:        time.Unix(stored.LinkedAt, 0),
 			LastUsedAt:      time.Unix(stored.LastUsedAt, 0),
 		})
@@ -3746,6 +4169,7 @@ var (
 	_ ClientRegistry                   = (*RedisStorage)(nil)
 	_ UpstreamTokenStorage             = (*RedisStorage)(nil)
 	_ UserStorage                      = (*RedisStorage)(nil)
+	_ ProviderIdentitySwapper          = (*RedisStorage)(nil)
 	_ DCRCredentialStore               = (*RedisStorage)(nil)
 	_ AssertionJWTConsumer             = (*RedisStorage)(nil)
 )

@@ -196,3 +196,97 @@ func TestDynamicClientRegistrationRequest_UnmarshalJSON_JWKS(t *testing.T) {
 		})
 	}
 }
+
+// TestUnmarshalJWKS_RejectsPrivateMembers pins that a key carrying private or
+// symmetric key material is refused before go-jose parses it: go-jose
+// validates and precomputes a private RSA key while decoding, which costs far
+// more than the public-key checks callers run afterwards.
+func TestUnmarshalJWKS_RejectsPrivateMembers(t *testing.T) {
+	t.Parallel()
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	privateJWK, err := json.Marshal(jose.JSONWebKey{Key: rsaKey, Use: "sig"})
+	require.NoError(t, err)
+	publicJWK, err := json.Marshal(jose.JSONWebKey{Key: &rsaKey.PublicKey, Use: "sig"})
+	require.NoError(t, err)
+	n := base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes())
+
+	tests := []struct {
+		name string
+		key  string
+	}{
+		{name: "valid private RSA key", key: string(privateJWK)},
+		// go-jose would fail on the malformed value with its own error, so
+		// getting ErrPrivateJWKMember shows the check runs first.
+		{name: "malformed d", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","d":"!!!"}`, n)},
+		{name: "p", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","p":"AQAB"}`, n)},
+		{name: "q", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","q":"AQAB"}`, n)},
+		{name: "dp", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","dp":"AQAB"}`, n)},
+		{name: "dq", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","dq":"AQAB"}`, n)},
+		{name: "qi", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","qi":"AQAB"}`, n)},
+		{name: "oth", key: fmt.Sprintf(`{"kty":"RSA","n":%q,"e":"AQAB","oth":[]}`, n)},
+		{name: "symmetric k", key: `{"kty":"oct","k":"c2VjcmV0"}`},
+		{name: "AKP priv", key: `{"kty":"AKP","alg":"ML-DSA-44","pub":"AQAB","priv":"AQAB"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			jwks, err := UnmarshalJWKS([]byte(`{"keys":[` + string(publicJWK) + `,` + tt.key + `]}`))
+			require.ErrorIs(t, err, ErrPrivateJWKMember)
+			assert.Nil(t, jwks)
+		})
+	}
+
+	jwks, err := UnmarshalJWKS([]byte(`{"keys":[` + string(publicJWK) + `]}`))
+	require.NoError(t, err)
+	require.Len(t, jwks.Keys, 1)
+	assert.True(t, jwks.Keys[0].IsPublic())
+}
+
+func TestDynamicClientRegistrationRequest_UnmarshalJSON_JWKSSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	// jwksOfSize returns a JWKS document of exactly size bytes whose only
+	// key is a syntactically valid EC public key padded with a kid.
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	jwksOfSize := func(size int) string {
+		key, err := json.Marshal(jose.JSONWebKey{Key: &ecKey.PublicKey, Use: "sig"})
+		require.NoError(t, err)
+		empty := `{"keys":[` + strings.TrimSuffix(string(key), "}") + `,"kid":""}]}`
+		return `{"keys":[` + strings.TrimSuffix(string(key), "}") +
+			`,"kid":"` + strings.Repeat("k", size-len(empty)) + `"}]}`
+	}
+
+	tests := []struct {
+		name    string
+		size    int
+		wantErr bool
+	}{
+		{name: "at the limit", size: MaxInlineJWKSSize},
+		{name: "one byte over the limit", size: MaxInlineJWKSSize + 1, wantErr: true},
+	}
+	// The limit must fit the largest key set a private_key_jwt registration
+	// accepts: ten 8192-bit RSA public keys with kid, use and alg.
+	bigKey := fmt.Sprintf(`{"kty":"RSA","kid":%q,"use":"sig","alg":"RS256","n":%q,"e":"AQAB"}`,
+		strings.Repeat("k", 64), base64.RawURLEncoding.EncodeToString(make([]byte, 8192/8)))
+	assert.LessOrEqual(t, len(`{"keys":[`+strings.Repeat(bigKey+",", 9)+bigKey+`]}`), MaxInlineJWKSSize)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			jwks := jwksOfSize(tt.size)
+			require.Len(t, jwks, tt.size)
+			var req DynamicClientRegistrationRequest
+			err := json.Unmarshal([]byte(`{"client_name":"c","jwks":`+jwks+`}`), &req)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrInlineJWKSTooLarge)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, req.JWKS)
+			assert.Len(t, req.JWKS.Keys, 1)
+		})
+	}
+}

@@ -212,7 +212,9 @@ func buildDiscoveryHTTPClient(client *http.Client) *http.Client {
 // discovery document URL (for example a multi-tenant IdP that does not
 // advertise the tenant-aware path at {issuer}/.well-known/...). The same
 // RFC 8414 §3.3 issuer-equality check is enforced: the returned metadata's
-// issuer field must exactly match the caller-supplied expectedIssuer.
+// issuer field must match the caller-supplied expectedIssuer byte for byte,
+// except that an origin-only issuer may differ by a trailing "/" (see
+// IssuersEqual).
 //
 // If client is nil, the same bounded default client used by
 // FetchAuthorizationServerMetadata is constructed. A 10 s per-call timeout
@@ -313,12 +315,39 @@ func fetchDiscoveryDocument(
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 
-	// RFC 8414 §3.3: the issuer in the metadata MUST exactly match the caller's expected issuer.
-	if metadata.Issuer != expectedIssuer {
+	// RFC 8414 §3.3: the issuer in the metadata MUST match the caller's expected issuer.
+	if !IssuersEqual(expectedIssuer, metadata.Issuer) {
 		return nil, fmt.Errorf("issuer mismatch (RFC 8414 §3.3): expected %q, got %q", expectedIssuer, metadata.Issuer)
 	}
 
 	return &metadata, nil
+}
+
+// IssuersEqual reports whether expected and got identify the same OAuth 2.0
+// authorization server issuer under RFC 8414 §3.3.
+//
+// Comparison is byte-exact, except that an origin-only issuer (no path, query,
+// fragment, userinfo, or opaque component) may be written with either an empty
+// path or "/" per RFC 3986 §6.2.3 (for example, "https://example.com" and
+// "https://example.com/" are considered equal, as servers such as FastMCP's
+// OAuth proxy publish a trailing slash for root deployments). Scheme, host,
+// and port must still match exactly, and any issuer with a non-root path
+// requires byte-exact equality including any trailing slash so mix-up
+// protection is not weakened.
+func IssuersEqual(expected, got string) bool {
+	if expected == got {
+		return true
+	}
+	e, errE := url.Parse(expected)
+	g, errG := url.Parse(got)
+	if errE != nil || errG != nil {
+		return false
+	}
+	originOnly := func(u *url.URL) bool {
+		return u.Host != "" && (u.Path == "" || u.Path == "/") &&
+			u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.User == nil && u.Opaque == ""
+	}
+	return originOnly(e) && originOnly(g) && e.Scheme == g.Scheme && e.Host == g.Host
 }
 
 // AuthorizationServerMetadata represents the OAuth 2.0 Authorization Server Metadata
@@ -357,6 +386,10 @@ type AuthorizationServerMetadata struct {
 
 	// GrantTypesSupported lists the grant types supported (OPTIONAL).
 	GrantTypesSupported []string `json:"grant_types_supported,omitempty"`
+
+	// AuthorizationGrantProfilesSupported lists the JWT authorization grant
+	// profiles the token endpoint redeems (OPTIONAL).
+	AuthorizationGrantProfilesSupported []string `json:"authorization_grant_profiles_supported,omitempty"`
 
 	// CodeChallengeMethodsSupported lists the PKCE code challenge methods supported (OPTIONAL).
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`

@@ -34,6 +34,7 @@ import (
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/runtime"
 	"github.com/stacklok/toolhive/pkg/secrets"
@@ -1297,9 +1298,13 @@ func waitForInitializeSuccess(
 
 	slog.Info("Waiting for MCP server to be ready", "endpoint", endpoint, "timeout", maxWaitTime)
 
-	// Create HTTP client with a reasonable timeout for requests
+	// Create HTTP client with a reasonable timeout for requests.
+	// Restrict redirects to the same host so a 3xx returned by a transparent
+	// proxy (which does not follow cross-host redirects itself) cannot steer
+	// the readiness probe onto another host.
 	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:       10 * time.Second,
+		CheckRedirect: networking.SameHostRedirectPolicy(),
 	}
 
 	for {

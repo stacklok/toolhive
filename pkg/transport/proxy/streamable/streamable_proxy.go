@@ -420,8 +420,8 @@ func (p *HTTPProxy) handleStreamableRequest(w http.ResponseWriter, r *http.Reque
 // handleGet serves a standalone GET SSE stream for unsolicited server->client
 // notifications (progress, resources/updated, */list_changed, logging/message).
 // It is enabled by default; WithStandaloneSSE(false) restores the prior 405
-// behavior. The caller MUST provide a known Mcp-Session-Id header: an empty
-// header is rejected with 400, and an unknown one with 404 (mirroring
+// behavior. The caller MUST name a known session (sessionbinding.ResolveRequestID):
+// a request naming none is rejected with 400, and an unknown one with 404 (mirroring
 // handleDelete). A session's stream is one-per-session: a second GET for the
 // same session evicts the first (see serverStreamRegistry.register). Per the
 // locked product decision, a notification dispatched while no GET stream is
@@ -439,7 +439,7 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, nil, carrierErr)
 		return
@@ -537,7 +537,7 @@ func (p *HTTPProxy) keepStreamSessionAlive(sessID string) bool {
 }
 
 func (p *HTTPProxy) handleDelete(w http.ResponseWriter, r *http.Request) {
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, nil, carrierErr)
 		return
@@ -628,7 +628,7 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 	// Notifications and client responses are Legacy session-bearing traffic.
 	// Id-bearing Modern requests are classified below and intentionally ignore SID.
 	if req, ok := msg.(*jsonrpc2.Request); !ok || !req.ID.IsValid() {
-		sid, err := sessionbinding.RequestID(r, "")
+		sid, err := sessionbinding.ResolveRequestID(r)
 		if err != nil {
 			sessionbinding.WriteOwnershipError(w, nil, err)
 			return
@@ -1219,7 +1219,10 @@ func (p *HTTPProxy) resolveSessionForRequest(
 		return token.String(), false, nil
 	}
 
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	// Read every carrier the authz middleware scopes tool hints by, not just the
+	// header: a query session id answered here as sessionless would let a caller
+	// record hints under any number of made-up sessions and evict real ones.
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, req.ID.Raw(), carrierErr)
 		return "", false, carrierErr

@@ -1609,9 +1609,11 @@ response in a session, including each page, is merged into that session's record
   nothing and its `tools/call` reads nothing.
 - The record is in memory, per proxy instance, and keeps at most 4096 sessions. A session
   is added only when a `tools/list` answer in it is recorded, so a request the proxy
-  refuses, such as one naming an unknown session, adds nothing. Beyond the limit the least
-  recently used session's hints are dropped, and that session gets the defaults until it
-  lists tools again.
+  refuses, such as one naming an unknown session, adds nothing. This covers the session
+  query parameters too: the streamable HTTP proxy checks them like the header, so a
+  request naming an unknown session in the query gets 404 rather than being served as
+  sessionless. Beyond the limit the least recently used session's hints are dropped, and
+  that session gets the defaults until it lists tools again.
 - Hints belong to the client's session, not the backend's. When the transparent proxy
   re-initializes a backend session for the same client session (for example after the
   backend pod restarts), the hints listed before stay in effect until the client lists

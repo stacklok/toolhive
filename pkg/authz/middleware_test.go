@@ -1340,8 +1340,11 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 		name             string
 		toolName         string
 		arguments        map[string]interface{}
+		response         string // backend answer; empty writes only the status
 		expectStatus     int
 		expectHandlerHit bool
+		expectBody       []string
+		expectNotInBody  []string
 	}{
 		{
 			name:     "call_tool with authorized inner tool passes through",
@@ -1437,6 +1440,21 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 			expectStatus:     http.StatusOK,
 			expectHandlerHit: true,
 		},
+		{
+			// The request names no MCP session, so the answer has no session to
+			// record hints in. It is still filtered.
+			name:     "sessionless find_tool answer is filtered without recording hints",
+			toolName: "find_tool",
+			arguments: map[string]interface{}{
+				"tool_description": "search for web tools",
+			},
+			response: `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":` +
+				`"{\"tools\":[{\"name\":\"allowed_backend\"},{\"name\":\"forbidden_backend\"}]}"}]}}`,
+			expectStatus:     http.StatusOK,
+			expectHandlerHit: true,
+			expectBody:       []string{"allowed_backend"},
+			expectNotInBody:  []string{"forbidden_backend"},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1446,7 +1464,11 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 			var handlerCalled bool
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				handlerCalled = true
+				if tc.response != "" {
+					w.Header().Set("Content-Type", "application/json")
+				}
 				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.response))
 			})
 
 			mw := mcpparser.ParsingMiddleware(Middleware(authorizer, handler, passThroughTools))
@@ -1455,6 +1477,12 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 
 			assert.Equal(t, tc.expectStatus, rr.Code)
 			assert.Equal(t, tc.expectHandlerHit, handlerCalled)
+			for _, want := range tc.expectBody {
+				assert.Contains(t, rr.Body.String(), want)
+			}
+			for _, unwanted := range tc.expectNotInBody {
+				assert.NotContains(t, rr.Body.String(), unwanted)
+			}
 		})
 	}
 }

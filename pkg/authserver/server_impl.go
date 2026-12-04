@@ -809,11 +809,25 @@ func decorateStorageForCIMD(cfg Config, stor storage.Storage) (storage.Storage, 
 		ScopesSupported:      cfg.ScopesSupported,
 		BaselineClientScopes: cfg.BaselineClientScopes,
 		AllowedAudiences:     cfg.AllowedAudiences,
+		AllowHTTPLoopback:    isHTTPLoopbackIssuer(cfg.Issuer),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize CIMD storage decorator: %w", err)
 	}
 	return decorated, nil
+}
+
+// isHTTPLoopbackIssuer reports whether issuer is a plain-http URL on a loopback
+// host, i.e. this server is a local development or test instance. Only then
+// may CIMD fetch plain-http loopback client_id URLs: the exception exists so
+// local setups can serve metadata documents from httptest servers without TLS.
+// An https issuer, or an http issuer on any other host (insecure_allow_http),
+// keeps the exception off, because on such a server the loopback interface is
+// shared with other services (for example sidecars in the same pod) that a
+// client-chosen URL must not reach.
+func isHTTPLoopbackIssuer(issuer string) bool {
+	parsed, err := url.Parse(issuer)
+	return err == nil && parsed.Scheme == "http" && oauthproto.IsLoopbackHost(parsed.Hostname())
 }
 
 // JWTBearerGrantEnabled reports whether any trusted issuer has the RFC 7523

@@ -221,8 +221,9 @@ func (c *Converter) convertIncomingAuth(
 	}
 
 	incoming := &vmcpconfig.IncomingAuthConfig{
-		Type: vmcp.Spec.IncomingAuth.Type,
-		OIDC: oidcConfig,
+		Type:               vmcp.Spec.IncomingAuth.Type,
+		OIDC:               oidcConfig,
+		ScopeAuthorization: vmcp.Spec.IncomingAuth.ScopeAuthorization.DeepCopy(),
 	}
 
 	// Convert authorization configuration. The inline/configMap authzConfig and

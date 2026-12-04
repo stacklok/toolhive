@@ -599,6 +599,7 @@ _Appears in:_
 | `type` _string_ | Type is the auth type: "oidc", "local", "anonymous" |  |  |
 | `oidc` _[vmcp.config.OIDCConfig](#vmcpconfigoidcconfig)_ | OIDC contains OIDC configuration (when Type = "oidc"). |  |  |
 | `authz` _[vmcp.config.AuthzConfig](#vmcpconfigauthzconfig)_ | Authz contains authorization configuration (optional). |  |  |
+| `scopeAuthorization` _[vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)_ | ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.<br />Omitted leaves scope authorization disabled. Requires OIDC authentication. |  | Optional: \{\} <br /> |
 
 
 #### vmcp.config.ListChangedConfig
@@ -647,7 +648,7 @@ _Appears in:_
 | `audience` _string_ | Audience is the required token audience. |  |  |
 | `requiredSubject` _string_ | RequiredSubject, when set, requires the token's "sub" claim to equal this value exactly.<br />Tokens with a missing or empty "sub" claim are rejected.<br />If RequiredSubjectPrefix is also set, both checks must pass. |  | Optional: \{\} <br /> |
 | `requiredSubjectPrefix` _string_ | RequiredSubjectPrefix, when set, requires the token's "sub" claim to start with this value.<br />Tokens with a missing or empty "sub" claim are rejected.<br />If RequiredSubject is also set, both checks must pass. |  | Optional: \{\} <br /> |
-| `resource` _string_ | Resource is the OAuth 2.0 resource indicator (RFC 8707).<br />Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).<br />If not specified, defaults to Audience. |  |  |
+| `resource` _string_ | Resource is the OAuth 2.0 resource indicator (RFC 8707).<br />Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).<br />ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here. |  |  |
 | `jwksUrl` _string_ | JWKSURL is the explicit JWKS endpoint URL.<br />When set, skips OIDC discovery and fetches the JWKS directly from this URL.<br />This is useful when the OIDC issuer does not serve a /.well-known/openid-configuration. |  | Optional: \{\} <br /> |
 | `introspectionUrl` _string_ | IntrospectionURL is the token introspection endpoint URL (RFC 7662).<br />When set, enables token introspection for opaque (non-JWT) tokens. |  | Optional: \{\} <br /> |
 | `scopes` _string array_ | Scopes are the required OAuth scopes. |  |  |
@@ -771,6 +772,42 @@ _Appears in:_
 | `value` _string_ | Value is a template string for constructing the runtime value.<br />For object types, this can be a JSON string that will be deserialized.<br />Supports template syntax: \{\{.steps.step_id.output.field\}\}, \{\{.params.param_name\}\} |  | Optional: \{\} <br /> |
 | `properties` _object (keys:string, values:[vmcp.config.OutputProperty](#vmcpconfigoutputproperty))_ | Properties defines nested properties for object types.<br />Each nested property has full metadata (type, description, value/properties). |  | Schemaless: \{\} <br />Type: object <br />Optional: \{\} <br /> |
 | `default` _[pkg.json.Any](#pkgjsonany)_ | Default is the fallback value if template expansion fails.<br />Type coercion is applied to match the declared Type. |  | Schemaless: \{\} <br />Type: object <br />Optional: \{\} <br /> |
+
+
+#### vmcp.config.ScopeAuthorizationConfig
+
+
+
+ScopeAuthorizationConfig combines the incoming scope policy and refusal encoding.
+
+
+
+_Appears in:_
+- [api.v1beta1.IncomingAuthConfig](#apiv1beta1incomingauthconfig)
+- [vmcp.config.IncomingAuthConfig](#vmcpconfigincomingauthconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `ScopeAuthorizationConfig` _[pkg.vmcp.ScopeAuthorizationConfig](#pkgvmcpscopeauthorizationconfig)_ |  |  |  |
+| `responseMode` _string_ | ResponseMode is http (default HTTP 403), tool-result, or auto.<br />Auto uses tool results only for exact configured client name/version pairs. |  | Enum: [http tool-result auto] <br />Optional: \{\} <br /> |
+| `toolResultClients` _[vmcp.config.ScopeClientProfile](#vmcpconfigscopeclientprofile) array_ | ToolResultClients lists client releases verified to support tool-result challenges.<br />Unknown or missing client information falls back to HTTP 403 in auto mode. |  | MaxItems: 64 <br />Optional: \{\} <br /> |
+
+
+#### vmcp.config.ScopeClientProfile
+
+
+
+ScopeClientProfile selects refusal encoding only; it never grants authorization.
+
+
+
+_Appears in:_
+- [vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the exact clientInfo.name value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
+| `version` _string_ | Version is the exact clientInfo.version value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
 
 
 #### vmcp.config.SessionStorageConfig
@@ -2516,6 +2553,7 @@ _Appears in:_
 | `oidcConfigRef` _[api.v1beta1.MCPOIDCConfigReference](#apiv1beta1mcpoidcconfigreference)_ | OIDCConfigRef references a shared MCPOIDCConfig resource for OIDC authentication.<br />The referenced MCPOIDCConfig must exist in the same namespace as this VirtualMCPServer.<br />Per-server overrides (audience, scopes) are specified here; shared provider config<br />lives in the MCPOIDCConfig resource. |  | Optional: \{\} <br /> |
 | `authzConfig` _[api.v1beta1.AuthzConfigRef](#apiv1beta1authzconfigref)_ | AuthzConfig defines authorization policy configuration.<br />Reuses MCPServer authz patterns.<br />AuthzConfig and AuthzConfigRef are mutually exclusive. |  | Optional: \{\} <br /> |
 | `authzConfigRef` _[api.v1beta1.MCPAuthzConfigReference](#apiv1beta1mcpauthzconfigreference)_ | AuthzConfigRef references a shared MCPAuthzConfig resource for authorization.<br />The referenced MCPAuthzConfig must exist in the same namespace as this VirtualMCPServer.<br />Mutually exclusive with authzConfig.<br />Only cedarv1 MCPAuthzConfig resources are supported for VirtualMCPServer<br />today; referencing a non-Cedar config fails reconciliation with a clear<br />error because the vMCP runtime authz middleware is Cedar-only. |  | Optional: \{\} <br /> |
+| `scopeAuthorization` _[vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)_ | ScopeAuthorization optionally requires incoming-token scopes for direct tools.<br />Omitted configuration preserves existing authorization behavior. The gateway<br />resource URL comes from the resolved OIDC configuration, and must be HTTP(S). |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.InlineAuthzConfig
@@ -5488,6 +5526,19 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 
 
 
+#### pkg.vmcp.OAuthScopeSet
+
+_Underlying type:_ _string_
+
+OAuthScopeSet contains distinct RFC 6749 scope tokens.
+
+_Validation:_
+- MaxItems: 256
+- MinItems: 1
+- items:Pattern: `^[\x21\x23-\x5B\x5D-\x7E]+$`
+
+_Appears in:_
+- [pkg.vmcp.ScopeAuthorizationConfig](#pkgvmcpscopeauthorizationconfig)
 
 
 
@@ -5522,6 +5573,25 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 
 
 
+
+#### pkg.vmcp.ScopeAuthorizationConfig
+
+
+
+ScopeAuthorizationConfig adds incoming-token scope requirements to direct tool
+calls. Names are the final advertised names. Cedar authorization still applies;
+missing scopes do not remove otherwise permitted tools from discovery.
+
+
+
+_Appears in:_
+- [vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `claimName` _string_ | ClaimName selects the validated incoming claim, defaulting to scope. |  | Optional: \{\} <br /> |
+| `tools` _object (keys:string, values:[pkg.vmcp.OAuthScopeSet](#pkgvmcpoauthscopeset))_ | Tools maps exact advertised tool names to all required OAuth scopes. |  | MaxProperties: 256 <br />MinProperties: 1 <br />Required: \{\} <br /> |
+| `scopeImplications` _object (keys:string, values:[pkg.vmcp.OAuthScopeSet](#pkgvmcpoauthscopeset))_ | ScopeImplications declares issuer-defined scope hierarchy, without prefix inference. |  | MaxProperties: 256 <br />Optional: \{\} <br /> |
 
 
 

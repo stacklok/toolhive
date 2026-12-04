@@ -90,6 +90,19 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 		return err
 	}
 
+	// Validate the assembled policy after resolving OIDC references and optimizer
+	// configuration. Admission cannot validate the referenced gateway resource URL.
+	if err := vmcpconfig.ValidateScopeAuthorization(config); err != nil {
+		message := fmt.Sprintf("invalid scope authorization configuration: %v", err)
+		statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
+		statusManager.SetMessage(message)
+		statusManager.SetAuthConfiguredCondition(
+			mcpv1beta1.ConditionReasonAuthInvalid, message, metav1.ConditionFalse,
+		)
+		statusManager.SetObservedGeneration(vmcp.Generation)
+		return &SpecValidationError{Message: message}
+	}
+
 	// Validate the vmcp Config before creating the ConfigMap
 	validator := operatorvmcpconfig.NewValidator()
 	if err := validator.Validate(ctx, config); err != nil {

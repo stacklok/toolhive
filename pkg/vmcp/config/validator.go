@@ -142,7 +142,10 @@ func (*DefaultValidator) validateBasicFields(cfg *Config) error {
 		}
 	}
 
-	return validateCodeMode(cfg.CodeMode)
+	if err := validateCodeMode(cfg.CodeMode); err != nil {
+		return err
+	}
+	return ValidateScopeAuthorization(cfg)
 }
 
 func (*DefaultValidator) validateStaticBackends(backends []StaticBackendConfig) error {

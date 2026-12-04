@@ -239,13 +239,107 @@ for the binding rules and upgrade requirements.
 See the [Virtual MCP architecture](arch/10-virtual-mcp-architecture.md#authorization-enforcement-core-admission-seam--pre-dispatch-gate)
 for details.
 
+### Incoming scope authorization for vMCP
+
+Configure `incomingAuth.scopeAuthorization` to require incoming-token scopes for
+individual direct tools. Omitting the field preserves existing authorization
+behavior. The feature requires OIDC incoming authentication; it cannot be combined
+with optimizer, embedding optimization, enabled code mode, composite tools, or
+composite tool references.
+
+Add the following to an existing standalone vMCP YAML configuration, then validate
+and serve it with `thv vmcp validate --config vmcp.yaml` and
+`thv vmcp serve --config vmcp.yaml` (or the corresponding `vmcp` commands):
+
+```yaml
+incomingAuth:
+  type: oidc
+  oidc:
+    issuer: https://auth.example.com
+    audience: vmcp-api
+    resource: https://gateway.example/mcp
+    scopes: [issues.read, issues.write, issues.admin]
+  scopeAuthorization:
+    claimName: scope
+    tools:
+      github_create_issue: [issues.write]
+    scopeImplications:
+      issues.admin: [issues.read, issues.write]
+    responseMode: auto
+    toolResultClients:
+      - name: example-client
+        version: "1.2.3"
+```
+
+Use exact final advertised tool names, including any aggregation prefix or rename.
+Every scope listed for a tool is required. `claimName` defaults to `scope` and
+selects a validated incoming-token claim containing an OAuth scope string or an
+array of scope tokens. `scopeImplications` explicitly defines the issuer's scope
+hierarchy: in this example `issues.admin` satisfies `issues.write`. Implications
+are transitive, must be acyclic, and never follow naming prefixes automatically.
+Configure only implications guaranteed by your issuer.
+
+`oidc.scopes` advertises scopes in discovery and authentication challenges; it
+does not replace the per-tool requirements in `scopeAuthorization.tools`. Configure
+the issuer to grant those scopes and advertise the supported scopes. These are
+scopes on the token presented to the gateway; they do not change outgoing backend
+credentials or forward backend authentication challenges.
+
+Set `oidc.resource` explicitly to the canonical public HTTP(S) gateway resource
+URL, without credentials, query, or fragment. It has no audience fallback for
+this feature. Authentication metadata and both the HTTP 401 and scope-refusal
+challenges use this same resource, so clients can discover the gateway's
+authorization server.
+
+`responseMode` defaults to `http`, returning HTTP 403 for insufficient scope.
+`tool-result` always uses an HTTP 200 error tool result with authentication
+metadata. In `auto`, only exact, case-sensitive configured client name/version
+pairs receive tool-result challenges; missing, malformed, or unknown client
+information falls back to HTTP 403. This supports clients with different response
+requirements on one gateway URL. There are no built-in client profiles. The
+example pair is illustrative; configure releases whose sign-in, scope upgrade,
+and retry behavior you have tested. See the [response contracts below](#incoming-scope-challenges-for-vmcp-embedders)
+for wire formats, profile limits, and session behavior.
+
+For Kubernetes, place the policy at `spec.incomingAuth.scopeAuthorization` and
+set the gateway's public resource on `oidcConfigRef.resourceUrl`:
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: VirtualMCPServer
+metadata:
+  name: scoped-gateway
+spec:
+  groupRef:
+    name: my-services
+  incomingAuth:
+    type: oidc
+    oidcConfigRef:
+      name: corporate-idp
+      audience: vmcp-api
+      resourceUrl: https://gateway.example/mcp
+      scopes: [issues.read, issues.write]
+    scopeAuthorization:
+      tools:
+        github_create_issue: [issues.write]
+      responseMode: http
+  outgoingAuth:
+    source: discovered
+```
+
+This example references an existing `MCPOIDCConfig` and `MCPGroup`. All policy and
+response fields are shared with standalone YAML. The operator resolves the OIDC
+reference, validates the assembled policy, and writes the runtime configuration
+consumed by vMCP. Setting `spec.config.incomingAuth.scopeAuthorization` is rejected:
+the authoritative operator field is `spec.incomingAuth.scopeAuthorization`.
+
 ### Incoming scope challenges for vMCP embedders
 
 Go applications embedding vMCP can require incoming-token scopes for individual
 direct tools through `server.Config.ScopeAuthorization` and configure refusal
-encoding through the separate `ScopeChallenge` field. Existing deployments leave
-these fields unset. Standalone YAML, CLI, and operator configuration do not expose
-this feature yet.
+encoding through the separate `ScopeChallenge` field. Standalone and operator
+configuration expose the same behavior through
+[`incomingAuth.scopeAuthorization`](#incoming-scope-authorization-for-vmcp).
 
 Rules use exact final advertised tool names. All configured scopes are required;
 unmapped tools retain their existing behavior. Scopes come from the current

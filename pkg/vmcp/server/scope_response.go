@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 	sessiontypes "github.com/stacklok/toolhive/pkg/vmcp/session/types"
@@ -22,7 +22,7 @@ import (
 
 // ScopeClientProfile identifies one explicitly verified client implementation.
 // It selects response encoding only and never grants authorization.
-type ScopeClientProfile struct{ Name, Version string }
+type ScopeClientProfile = config.ScopeClientProfile
 
 // ScopeChallengeConfig controls incoming scope-refusal encoding independently
 // of the core's authorization policy. Auto recognizes exact configured profiles;
@@ -57,8 +57,7 @@ func (c *ScopeChallengeConfig) toolResult(client ScopeClientProfile) bool {
 }
 
 func validScopeClient(client ScopeClientProfile) bool {
-	return strings.TrimSpace(client.Name) != "" && len(client.Name) <= 128 &&
-		strings.TrimSpace(client.Version) != "" && len(client.Version) <= 128
+	return client.Valid()
 }
 
 func scopeClientInfo(info map[string]interface{}) ScopeClientProfile {
@@ -101,22 +100,7 @@ func validateScopeServing(cfg *ServerConfig) error {
 }
 
 func (c *ScopeChallengeConfig) validate() error {
-	switch c.ResponseMode {
-	case "", "http", "tool-result", "auto":
-	default:
-		return fmt.Errorf("%w: response mode must be http, tool-result, or auto", vmcp.ErrInvalidConfig)
-	}
-	if len(c.ToolResultClients) > 64 {
-		return fmt.Errorf("%w: at most 64 scope client profiles are allowed", vmcp.ErrInvalidConfig)
-	}
-	seen := map[ScopeClientProfile]bool{}
-	for _, client := range c.ToolResultClients {
-		if !validScopeClient(client) || seen[client] {
-			return fmt.Errorf("%w: scope client profiles require distinct names and versions of 1–128 bytes", vmcp.ErrInvalidConfig)
-		}
-		seen[client] = true
-	}
-	return nil
+	return config.ValidateScopeResponse(c.ResponseMode, c.ToolResultClients)
 }
 
 // captureScopeClient runs on the new, unshared session before the manager

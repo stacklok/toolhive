@@ -3862,7 +3862,7 @@ spec:
                             description: |-
                               Resource is the OAuth 2.0 resource indicator (RFC 8707).
                               Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).
-                              If not specified, defaults to Audience.
+                              ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here.
                             type: string
                           scopes:
                             description: Scopes are the required OAuth scopes.
@@ -3879,6 +3879,90 @@ spec:
                         - audience
                         - clientId
                         - issuer
+                        type: object
+                      scopeAuthorization:
+                        description: |-
+                          ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.
+                          Omitted leaves scope authorization disabled. Requires OIDC authentication.
+                        properties:
+                          claimName:
+                            description: ClaimName selects the validated incoming
+                              claim, defaulting to scope.
+                            type: string
+                          responseMode:
+                            description: |-
+                              ResponseMode is http (default HTTP 403), tool-result, or auto.
+                              Auto uses tool results only for exact configured client name/version pairs.
+                            enum:
+                            - http
+                            - tool-result
+                            - auto
+                            type: string
+                          scopeImplications:
+                            additionalProperties:
+                              description: OAuthScopeSet contains distinct RFC 6749
+                                scope tokens.
+                              items:
+                                pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                                type: string
+                              maxItems: 256
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            description: ScopeImplications declares issuer-defined
+                              scope hierarchy, without prefix inference.
+                            maxProperties: 256
+                            type: object
+                          toolResultClients:
+                            description: |-
+                              ToolResultClients lists client releases verified to support tool-result challenges.
+                              Unknown or missing client information falls back to HTTP 403 in auto mode.
+                            items:
+                              description: ScopeClientProfile selects refusal encoding
+                                only; it never grants authorization.
+                              properties:
+                                name:
+                                  description: Name is the exact clientInfo.name value
+                                    of a verified client release.
+                                  maxLength: 128
+                                  minLength: 1
+                                  pattern: \S
+                                  type: string
+                                version:
+                                  description: Version is the exact clientInfo.version
+                                    value of a verified client release.
+                                  maxLength: 128
+                                  minLength: 1
+                                  pattern: \S
+                                  type: string
+                              required:
+                              - name
+                              - version
+                              type: object
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            - version
+                            x-kubernetes-list-type: map
+                          tools:
+                            additionalProperties:
+                              description: OAuthScopeSet contains distinct RFC 6749
+                                scope tokens.
+                              items:
+                                pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                                type: string
+                              maxItems: 256
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            description: Tools maps exact advertised tool names to
+                              all required OAuth scopes.
+                            maxProperties: 256
+                            minProperties: 1
+                            type: object
+                        required:
+                        - tools
                         type: object
                       type:
                         description: 'Type is the auth type: "oidc", "local", "anonymous"'
@@ -5481,6 +5565,91 @@ spec:
                     - audience
                     - name
                     type: object
+                  scopeAuthorization:
+                    description: |-
+                      ScopeAuthorization optionally requires incoming-token scopes for direct tools.
+                      Omitted configuration preserves existing authorization behavior. The gateway
+                      resource URL comes from the resolved OIDC configuration, and must be HTTP(S).
+                    properties:
+                      claimName:
+                        description: ClaimName selects the validated incoming claim,
+                          defaulting to scope.
+                        type: string
+                      responseMode:
+                        description: |-
+                          ResponseMode is http (default HTTP 403), tool-result, or auto.
+                          Auto uses tool results only for exact configured client name/version pairs.
+                        enum:
+                        - http
+                        - tool-result
+                        - auto
+                        type: string
+                      scopeImplications:
+                        additionalProperties:
+                          description: OAuthScopeSet contains distinct RFC 6749 scope
+                            tokens.
+                          items:
+                            pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                            type: string
+                          maxItems: 256
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        description: ScopeImplications declares issuer-defined scope
+                          hierarchy, without prefix inference.
+                        maxProperties: 256
+                        type: object
+                      toolResultClients:
+                        description: |-
+                          ToolResultClients lists client releases verified to support tool-result challenges.
+                          Unknown or missing client information falls back to HTTP 403 in auto mode.
+                        items:
+                          description: ScopeClientProfile selects refusal encoding
+                            only; it never grants authorization.
+                          properties:
+                            name:
+                              description: Name is the exact clientInfo.name value
+                                of a verified client release.
+                              maxLength: 128
+                              minLength: 1
+                              pattern: \S
+                              type: string
+                            version:
+                              description: Version is the exact clientInfo.version
+                                value of a verified client release.
+                              maxLength: 128
+                              minLength: 1
+                              pattern: \S
+                              type: string
+                          required:
+                          - name
+                          - version
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        - version
+                        x-kubernetes-list-type: map
+                      tools:
+                        additionalProperties:
+                          description: OAuthScopeSet contains distinct RFC 6749 scope
+                            tokens.
+                          items:
+                            pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                            type: string
+                          maxItems: 256
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        description: Tools maps exact advertised tool names to all
+                          required OAuth scopes.
+                        maxProperties: 256
+                        minProperties: 1
+                        type: object
+                    required:
+                    - tools
+                    type: object
                   type:
                     description: |-
                       Type defines the authentication type: anonymous or oidc
@@ -5499,6 +5668,8 @@ spec:
                 - message: authzConfig and authzConfigRef are mutually exclusive;
                     use authzConfigRef to reference a shared MCPAuthzConfig
                   rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
+                - message: scope authorization requires incomingAuth.type oidc
+                  rule: '!has(self.scopeAuthorization) || self.type == ''oidc'''
               instructions:
                 description: |-
                   Instructions sets the instructions clients receive in the result of a successful
@@ -5810,6 +5981,20 @@ spec:
                 == ''openai'')'
             - message: set instructions or config.instructions, not both
               rule: '!(has(self.instructions) && has(self.config) && has(self.config.instructions))'
+            - message: set incomingAuth.scopeAuthorization instead of config.incomingAuth.scopeAuthorization
+              rule: '!has(self.config) || !has(self.config.incomingAuth) || !has(self.config.incomingAuth.scopeAuthorization)'
+            - message: scope authorization does not support optimizer or embeddingServerRef
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || ((!has(self.config) || !has(self.config.optimizer)) && !has(self.embeddingServerRef))'
+            - message: scope authorization does not support enabled code mode
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || !has(self.config) || !has(self.config.codeMode) || !has(self.config.codeMode.enabled)
+                || !self.config.codeMode.enabled'
+            - message: scope authorization does not support composite tools or compositeToolRefs
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || !has(self.config) || ((!has(self.config.compositeTools) || size(self.config.compositeTools)
+                == 0) && (!has(self.config.compositeToolRefs) || size(self.config.compositeToolRefs)
+                == 0))'
             - message: authServerUpstreamFilter requires authServerConfig to be set
               rule: '!has(self.authServerUpstreamFilter) || has(self.authServerConfig)'
             - message: authServerUpstreamFilter requires at least two configured upstream
@@ -9991,7 +10176,7 @@ spec:
                             description: |-
                               Resource is the OAuth 2.0 resource indicator (RFC 8707).
                               Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).
-                              If not specified, defaults to Audience.
+                              ScopeAuthorization requires an explicit canonical HTTP(S) gateway URL here.
                             type: string
                           scopes:
                             description: Scopes are the required OAuth scopes.
@@ -10008,6 +10193,90 @@ spec:
                         - audience
                         - clientId
                         - issuer
+                        type: object
+                      scopeAuthorization:
+                        description: |-
+                          ScopeAuthorization requires incoming OAuth scopes for selected advertised tools.
+                          Omitted leaves scope authorization disabled. Requires OIDC authentication.
+                        properties:
+                          claimName:
+                            description: ClaimName selects the validated incoming
+                              claim, defaulting to scope.
+                            type: string
+                          responseMode:
+                            description: |-
+                              ResponseMode is http (default HTTP 403), tool-result, or auto.
+                              Auto uses tool results only for exact configured client name/version pairs.
+                            enum:
+                            - http
+                            - tool-result
+                            - auto
+                            type: string
+                          scopeImplications:
+                            additionalProperties:
+                              description: OAuthScopeSet contains distinct RFC 6749
+                                scope tokens.
+                              items:
+                                pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                                type: string
+                              maxItems: 256
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            description: ScopeImplications declares issuer-defined
+                              scope hierarchy, without prefix inference.
+                            maxProperties: 256
+                            type: object
+                          toolResultClients:
+                            description: |-
+                              ToolResultClients lists client releases verified to support tool-result challenges.
+                              Unknown or missing client information falls back to HTTP 403 in auto mode.
+                            items:
+                              description: ScopeClientProfile selects refusal encoding
+                                only; it never grants authorization.
+                              properties:
+                                name:
+                                  description: Name is the exact clientInfo.name value
+                                    of a verified client release.
+                                  maxLength: 128
+                                  minLength: 1
+                                  pattern: \S
+                                  type: string
+                                version:
+                                  description: Version is the exact clientInfo.version
+                                    value of a verified client release.
+                                  maxLength: 128
+                                  minLength: 1
+                                  pattern: \S
+                                  type: string
+                              required:
+                              - name
+                              - version
+                              type: object
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            - version
+                            x-kubernetes-list-type: map
+                          tools:
+                            additionalProperties:
+                              description: OAuthScopeSet contains distinct RFC 6749
+                                scope tokens.
+                              items:
+                                pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                                type: string
+                              maxItems: 256
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-type: set
+                            description: Tools maps exact advertised tool names to
+                              all required OAuth scopes.
+                            maxProperties: 256
+                            minProperties: 1
+                            type: object
+                        required:
+                        - tools
                         type: object
                       type:
                         description: 'Type is the auth type: "oidc", "local", "anonymous"'
@@ -11610,6 +11879,91 @@ spec:
                     - audience
                     - name
                     type: object
+                  scopeAuthorization:
+                    description: |-
+                      ScopeAuthorization optionally requires incoming-token scopes for direct tools.
+                      Omitted configuration preserves existing authorization behavior. The gateway
+                      resource URL comes from the resolved OIDC configuration, and must be HTTP(S).
+                    properties:
+                      claimName:
+                        description: ClaimName selects the validated incoming claim,
+                          defaulting to scope.
+                        type: string
+                      responseMode:
+                        description: |-
+                          ResponseMode is http (default HTTP 403), tool-result, or auto.
+                          Auto uses tool results only for exact configured client name/version pairs.
+                        enum:
+                        - http
+                        - tool-result
+                        - auto
+                        type: string
+                      scopeImplications:
+                        additionalProperties:
+                          description: OAuthScopeSet contains distinct RFC 6749 scope
+                            tokens.
+                          items:
+                            pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                            type: string
+                          maxItems: 256
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        description: ScopeImplications declares issuer-defined scope
+                          hierarchy, without prefix inference.
+                        maxProperties: 256
+                        type: object
+                      toolResultClients:
+                        description: |-
+                          ToolResultClients lists client releases verified to support tool-result challenges.
+                          Unknown or missing client information falls back to HTTP 403 in auto mode.
+                        items:
+                          description: ScopeClientProfile selects refusal encoding
+                            only; it never grants authorization.
+                          properties:
+                            name:
+                              description: Name is the exact clientInfo.name value
+                                of a verified client release.
+                              maxLength: 128
+                              minLength: 1
+                              pattern: \S
+                              type: string
+                            version:
+                              description: Version is the exact clientInfo.version
+                                value of a verified client release.
+                              maxLength: 128
+                              minLength: 1
+                              pattern: \S
+                              type: string
+                          required:
+                          - name
+                          - version
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        - version
+                        x-kubernetes-list-type: map
+                      tools:
+                        additionalProperties:
+                          description: OAuthScopeSet contains distinct RFC 6749 scope
+                            tokens.
+                          items:
+                            pattern: ^[\x21\x23-\x5B\x5D-\x7E]+$
+                            type: string
+                          maxItems: 256
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        description: Tools maps exact advertised tool names to all
+                          required OAuth scopes.
+                        maxProperties: 256
+                        minProperties: 1
+                        type: object
+                    required:
+                    - tools
+                    type: object
                   type:
                     description: |-
                       Type defines the authentication type: anonymous or oidc
@@ -11628,6 +11982,8 @@ spec:
                 - message: authzConfig and authzConfigRef are mutually exclusive;
                     use authzConfigRef to reference a shared MCPAuthzConfig
                   rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
+                - message: scope authorization requires incomingAuth.type oidc
+                  rule: '!has(self.scopeAuthorization) || self.type == ''oidc'''
               instructions:
                 description: |-
                   Instructions sets the instructions clients receive in the result of a successful
@@ -11939,6 +12295,20 @@ spec:
                 == ''openai'')'
             - message: set instructions or config.instructions, not both
               rule: '!(has(self.instructions) && has(self.config) && has(self.config.instructions))'
+            - message: set incomingAuth.scopeAuthorization instead of config.incomingAuth.scopeAuthorization
+              rule: '!has(self.config) || !has(self.config.incomingAuth) || !has(self.config.incomingAuth.scopeAuthorization)'
+            - message: scope authorization does not support optimizer or embeddingServerRef
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || ((!has(self.config) || !has(self.config.optimizer)) && !has(self.embeddingServerRef))'
+            - message: scope authorization does not support enabled code mode
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || !has(self.config) || !has(self.config.codeMode) || !has(self.config.codeMode.enabled)
+                || !self.config.codeMode.enabled'
+            - message: scope authorization does not support composite tools or compositeToolRefs
+              rule: '!has(self.incomingAuth) || !has(self.incomingAuth.scopeAuthorization)
+                || !has(self.config) || ((!has(self.config.compositeTools) || size(self.config.compositeTools)
+                == 0) && (!has(self.config.compositeToolRefs) || size(self.config.compositeToolRefs)
+                == 0))'
             - message: authServerUpstreamFilter requires authServerConfig to be set
               rule: '!has(self.authServerUpstreamFilter) || has(self.authServerConfig)'
             - message: authServerUpstreamFilter requires at least two configured upstream

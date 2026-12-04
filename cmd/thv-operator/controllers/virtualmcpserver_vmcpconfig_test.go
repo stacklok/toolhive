@@ -65,6 +65,94 @@ func newTestConverter(t *testing.T, resolver *oidcmocks.MockResolver, options ..
 	return converter
 }
 
+func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		resource    string
+		optimizer   bool
+		wantFailure bool
+	}{
+		{name: "explicit gateway resource", resource: "https://gateway.example.com/mcp"},
+		{name: "operator default gateway resource"},
+		{name: "invalid resolved gateway resource", resource: "ftp://gateway.example.com", wantFailure: true},
+		{name: "materialized optimizer", optimizer: true, wantFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			server := v1beta1test.NewVirtualMCPServer("scope-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+					Type: "oidc",
+					OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+						Name: "test-oidc", Audience: "gateway", ResourceURL: tc.resource,
+					},
+					ScopeAuthorization: &vmcpconfig.ScopeAuthorizationConfig{
+						ScopeAuthorizationConfig: vmcp.ScopeAuthorizationConfig{
+							Tools: map[string]vmcp.OAuthScopeSet{"backend_write": {"write"}},
+						},
+						ResponseMode: "http",
+					},
+				}),
+			)
+			server.Generation = 3
+			objects := []client.Object{
+				&mcpv1beta1.MCPGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"}},
+				&mcpv1beta1.MCPOIDCConfig{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+					Spec: mcpv1beta1.MCPOIDCConfigSpec{
+						Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+						Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+							Issuer: "https://issuer.example.com",
+						},
+					},
+				},
+			}
+			if tc.optimizer {
+				server.Spec.EmbeddingServerRef = &mcpv1beta1.EmbeddingServerRef{Name: "embedding"}
+				server.ApplyDefaults()
+				objects = append(objects, v1beta1test.NewEmbeddingServer("embedding", "default",
+					v1beta1test.WithEmbeddingStatus(mcpv1beta1.EmbeddingServerStatus{
+						URL: "http://embedding.default.svc.cluster.local:8080",
+					})))
+			}
+			scheme := testutil.NewScheme(t)
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+			reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+			status := virtualmcpserverstatus.NewStatusManager(server)
+			err := reconciler.ensureVmcpConfigConfigMap(ctx, server, nil, nil, status)
+			configMap := &corev1.ConfigMap{}
+			key := types.NamespacedName{Name: vmcpConfigMapName(server.Name), Namespace: server.Namespace}
+			if tc.wantFailure {
+				var specErr *SpecValidationError
+				require.ErrorAs(t, err, &specErr)
+				assert.Contains(t, specErr.Message, "invalid scope authorization configuration")
+				status.UpdateStatus(ctx, &server.Status)
+				assert.Equal(t, mcpv1beta1.VirtualMCPServerPhaseFailed, server.Status.Phase)
+				assert.Equal(t, server.Generation, server.Status.ObservedGeneration)
+				condition := meta.FindStatusCondition(server.Status.Conditions, mcpv1beta1.ConditionTypeAuthConfigured)
+				require.NotNil(t, condition)
+				assert.Equal(t, metav1.ConditionFalse, condition.Status)
+				assert.Equal(t, mcpv1beta1.ConditionReasonAuthInvalid, condition.Reason)
+				assert.True(t, apierrors.IsNotFound(fakeClient.Get(ctx, key, configMap)))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, key, configMap))
+			var config vmcpconfig.Config
+			require.NoError(t, yaml.Unmarshal([]byte(configMap.Data["config.yaml"]), &config))
+			assert.Equal(t, server.Spec.IncomingAuth.ScopeAuthorization, config.IncomingAuth.ScopeAuthorization)
+			if tc.resource != "" {
+				assert.Equal(t, tc.resource, config.IncomingAuth.OIDC.Resource)
+			} else {
+				assert.Contains(t, config.IncomingAuth.OIDC.Resource, "scope-vmcp.default.svc.cluster.local")
+			}
+			assert.NotEmpty(t, configMap.Annotations[checksum.ContentChecksumAnnotation])
+		})
+	}
+}
+
 // TestCreateVmcpConfigFromVirtualMCPServer tests vmcp config generation
 func TestCreateVmcpConfigFromVirtualMCPServer(t *testing.T) {
 	t.Parallel()

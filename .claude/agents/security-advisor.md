@@ -21,7 +21,7 @@ Defer to: code-reviewer (general review), oauth-expert (OAuth/OIDC details), kub
 - **Authentication**: `pkg/auth/` (anonymous, local, OIDC, GitHub, token exchange); `pkg/authserver/` (OAuth2 server)
 - **Authorization**: `pkg/authz/` (Cedar policy language)
 - **Secrets**: `pkg/secrets/` (1Password, encrypted storage, environment)
-- **Permissions**: `pkg/permissions/` (container permission profiles, network isolation)
+- **Permissions**: permission profiles live in toolhive-core (`github.com/stacklok/toolhive-core/permissions`); network isolation in `pkg/networking/`
 - **vMCP two-boundary auth**: Incoming client auth + outgoing backend auth
 
 ## Security Review Checklist

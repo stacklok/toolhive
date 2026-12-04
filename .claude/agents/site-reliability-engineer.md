@@ -20,7 +20,7 @@ Defer to: code-reviewer (general review), golang-code-writer (business logic), s
 
 ### Key Packages
 - **`pkg/telemetry/`**: Core infrastructure — middleware, OTEL provider setup, context propagation, exporters
-- **`pkg/vmcp/server/telemetry.go`**: vMCP telemetry — MCP request/response metrics, backend routing traces, session tracking
+- **`pkg/vmcp/core/core_telemetry.go`**, **`pkg/vmcp/internal/backendtelemetry/`**: vMCP telemetry — MCP request/response metrics, backend routing traces, session tracking
 
 ### Instrumentation Patterns
 
@@ -40,7 +40,7 @@ Follow logging conventions in `.claude/rules/go-style.md`.
 3. **vMCP (`vmcp`)**: Request metrics, backend health, session tracking, auth metrics
 
 ### Monitoring Stack
-Prometheus, Grafana, OTEL Collector, Jaeger. Deploy with `/deploy-otel` skill.
+Prometheus, Grafana, OTEL Collector, Tempo. Deploy with `/deploy-otel` skill.
 
 ## Your Approach
 

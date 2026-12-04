@@ -37,18 +37,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
     // 2. Handle deletion (check finalizers)
     // 3. Validate spec (don't requeue invalid specs)
     // 4. Create/update dependent resources
-    // 5. Update status (separate call: r.Status().Update())
+    // 5. Update status (controllerutil.MutateAndPatchStatus)
     // 6. Return result
 }
 ```
 
 ### Common Pitfalls
-- **Status is a subresource**: Use `r.Status().Update()`, not `r.Update()`
+- **Status is a subresource**: write it with `controllerutil.MutateAndPatchStatus`, spec/metadata with `MutateAndPatchSpec`
 - **Finalizers**: Check `DeletionTimestamp.IsZero()` before processing; remove only after cleanup
 - **Tight requeue loops**: Use `RequeueAfter: 30*time.Second`, not `Requeue: true` for polling
 - **Owner references**: Use `controllerutil.SetControllerReference()` — can't cross namespaces
 - **RBAC markers**: Add `+kubebuilder:rbac` for all resource accesses; use plural form
-- **Breaking API changes**: Use new API version (v1alpha2) for incompatible changes
+- **Breaking API changes**: the API is v1beta1; see CONTRIBUTING.md "API Stability" (CI `api-compat` gates breaks)
 
 ## Development Commands
 
@@ -79,4 +79,4 @@ See `.claude/rules/operator.md` for the full list of operator `task` commands.
 ## Related Skills
 
 - **`/deploying-vmcp-locally`**: Step-by-step guide for deploying and testing VirtualMCPServer in a local Kind cluster
-- **`/check-contribution`**: Validate operator chart contribution practices (helm template, linting, docs, version bump) before committing
+- **`task helm-check`**: Validate operator chart contribution practices (helm template, ct lint, helm-docs, helm-unittest) before committing

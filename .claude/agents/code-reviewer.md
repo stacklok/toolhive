@@ -43,7 +43,7 @@ Do NOT invoke for: Writing new code (golang-code-writer), docs-only changes (doc
 
 ### vMCP Code (for `pkg/vmcp/` and `cmd/vmcp/`)
 
-When reviewing changes that touch vMCP code, also run the `/vmcp-review` skill to check for vMCP-specific anti-patterns in addition to the standard review checklist above.
+When reviewing changes that touch vMCP code, also check them against `.claude/rules/vmcp-anti-patterns.md`.
 
 ### Backwards Compatibility
 - [ ] Changes won't break existing users
@@ -66,4 +66,3 @@ When reviewing changes that touch vMCP code, also run the `/vmcp-review` skill t
 
 ## Related Skills
 
-- **`/pr-review`**: Submit inline review comments or reply to/resolve review threads on GitHub PRs

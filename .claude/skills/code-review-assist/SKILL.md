@@ -95,7 +95,7 @@ Evaluate whether the change is well-tested relative to its risk:
 
 ### 6. vMCP Anti-Pattern Check
 
-If the change touches files under `pkg/vmcp/` or `cmd/vmcp/`, also run the `vmcp-review` skill against those files. Don't reproduce the full vmcp-review report — instead, summarize the most important findings (must-fix and should-fix severity) inline with your Key Concerns. Link back to the specific anti-pattern by number (e.g., "see vMCP anti-pattern #8") so the reviewer can dig deeper if needed.
+If the change touches files under `pkg/vmcp/` or `cmd/vmcp/`, also check those files against `.claude/rules/vmcp-anti-patterns.md`. Don't reproduce a full anti-pattern report — instead, summarize the most important findings (must-fix and should-fix severity) inline with your Key Concerns. Link back to the specific anti-pattern by number (e.g., "see vMCP anti-pattern #8") so the reviewer can dig deeper if needed.
 
 ### 7. Reading Order (large changes only)
 
@@ -107,7 +107,7 @@ End with one of: **Approve**, **Request Changes**, or **Skip** (e.g., the change
 
 ## Review Session Tracking
 
-When reviewing multiple PRs in a session, maintain a local file (`review-session-notes.md`) that documents what happened for each PR:
+When reviewing multiple PRs in a session, maintain a local notes file (review-session-notes.md) that documents what happened for each PR:
 
 1. **After the user leaves comments or makes a decision**, record:
    - What the skill surfaced vs. what the user actually commented on
@@ -119,7 +119,7 @@ When reviewing multiple PRs in a session, maintain a local file (`review-session
    - Recurring gaps — types of issues the skill consistently misses
    - False priorities — things the skill flags that the user consistently skips
    - Discussion-dependent insights — conclusions the user reached through back-and-forth that the skill should surface directly
-   - Propose concrete updates to this skill, the vmcp-review skill, or `.claude/rules/` files based on what was learned
+   - Propose concrete updates to this skill or `.claude/rules/` files based on what was learned
 
 The goal is continuous improvement: each review session should make the next one more efficient.
 

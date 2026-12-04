@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: add-rule
 description: Captures a team convention or best practice and adds it to the appropriate .claude/rules/ or .claude/agents/ file
 ---
@@ -42,7 +43,6 @@ Match the convention to an existing file based on scope:
 | Test files | `.claude/rules/testing.md` | Testing patterns, framework usage |
 | CLI commands | `.claude/rules/cli-commands.md` | CLI architecture, flag conventions |
 | Kubernetes operator | `.claude/rules/operator.md` | CRD, controller conventions |
-| PR creation | `.claude/rules/pr-creation.md` | PR format, review expectations |
 | Agent workflow/persona | `.claude/agents/<agent-name>.md` | Agent-specific behavior, checklists, output format |
 
 If no existing file fits, propose creating a new rule file with appropriate `paths:` frontmatter. New rule files need a glob pattern that determines when they auto-load.

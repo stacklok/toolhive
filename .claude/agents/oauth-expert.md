@@ -54,7 +54,7 @@ Before providing guidance on OAuth/OIDC details, use WebFetch to verify RFC or s
 
 ### Client Registration Priority
 1. Pre-registered credentials
-2. Client ID Metadata Documents (PREFERRED — not yet implemented in ToolHive)
+2. Client ID Metadata Documents (preferred; implemented for remote MCP auth, see `pkg/auth/remote/config.go`)
 3. Dynamic Client Registration (current ToolHive approach)
 4. User prompt (last resort)
 

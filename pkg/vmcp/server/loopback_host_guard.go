@@ -79,16 +79,16 @@ func loopbackHostGuard(next http.Handler) http.Handler {
 // isLoopbackHost reports whether addr (a host or host:port, IPv6 optionally
 // bracketed) names the loopback interface. It deliberately mirrors go-sdk's
 // internal util.IsLoopback rather than reusing networking.IsLoopbackHost, so
-// the guard accepts exactly the Host values go-sdk does ("localhost",
-// case-sensitive as go-sdk matches it, and any loopback IP literal); Legacy
-// requests that also reach go-sdk get the same decision twice.
+// the guard accepts exactly the Host values go-sdk does ("localhost" in any
+// case, as go-sdk matches it, and any loopback IP literal); Legacy requests
+// that also reach go-sdk get the same decision twice.
 func isLoopbackHost(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		// No port: the whole value is the host.
 		host = strings.Trim(addr, "[]")
 	}
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip, err := netip.ParseAddr(host)

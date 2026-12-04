@@ -32,6 +32,9 @@ func TestCallTool_NormalizesToolArguments(t *testing.T) {
 		want map[string]any
 		// wantErr is part of the script error when the call is rejected.
 		wantErr string
+		// sandboxWant, when set, replaces want and wantErr in sandbox mode,
+		// where the call succeeds with these arguments.
+		sandboxWant map[string]any
 	}{
 		{
 			name:   "integer becomes a JSON number",
@@ -61,6 +64,32 @@ func TestCallTool_NormalizesToolArguments(t *testing.T) {
 			script: `return echo(value="x", opts=opts)`,
 			data:   map[string]any{"opts": map[string]any{"n": float64(1)}},
 			want:   map[string]any{"value": "x", "opts": map[string]any{"n": float64(1)}},
+		},
+		{
+			name:   "integer above 2^53 rounds to the nearest float64",
+			script: `return echo(value="x", id=9007199254740993)`,
+			want:   map[string]any{"value": "x", "id": float64(1 << 53)},
+		},
+		{
+			name:   "integer beyond the int64 range becomes a string",
+			script: `return echo(value="x", id=9223372036854775808)`,
+			want:   map[string]any{"value": "x", "id": "9223372036854775808"},
+		},
+		{
+			// Indexing a Starlark string yields a byte, so "é"[0] is invalid UTF-8.
+			name:   "invalid UTF-8 in a string becomes U+FFFD",
+			script: `return echo(value="x", name="é"[0])`,
+			want:   map[string]any{"value": "x", "name": "\uFFFD"},
+		},
+		{
+			// Both names encode as "\uFFFD". In process the encoded object holds
+			// that name twice and is rejected; the sandbox sends that encoding
+			// to the parent, whose decoding keeps the member written last, and
+			// JSON encoding writes map keys in byte order, so "\xc3" wins.
+			name:        "invalid UTF-8 names that encode alike",
+			script:      `return echo(value="x", opts={"é"[0]: "a", "é"[1]: "b"})`,
+			wantErr:     errAmbiguousArgumentNames.Error(),
+			sandboxWant: map[string]any{"value": "x", "opts": map[string]any{"\uFFFD": "a"}},
 		},
 		{
 			name:    "case-duplicate top-level names",
@@ -125,17 +154,21 @@ func TestCallTool_NormalizesToolArguments(t *testing.T) {
 				res, err := d.CallTool(context.Background(), nil, script.ExecuteToolScriptName, args, nil)
 				require.NoError(t, err)
 
+				want, wantErr := tc.want, tc.wantErr
+				if mode.cfg == nil && tc.sandboxWant != nil {
+					want, wantErr = tc.sandboxWant, ""
+				}
 				mu.Lock()
 				defer mu.Unlock()
-				if tc.wantErr != "" {
+				if wantErr != "" {
 					require.True(t, res.IsError, "the call must fail the script")
-					assert.Contains(t, resultText(t, res), tc.wantErr)
+					assert.Contains(t, resultText(t, res), wantErr)
 					assert.Empty(t, calls, "a rejected call must not reach authorization or a backend")
 					return
 				}
 				require.False(t, res.IsError, resultText(t, res))
 				require.Len(t, calls, 1)
-				assert.Equal(t, tc.want, calls[0])
+				assert.Equal(t, want, calls[0])
 			})
 		}
 	}

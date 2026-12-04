@@ -30,9 +30,13 @@ var errAmbiguousArgumentNames = errors.New(
 // with the checker the HTTP parser uses (Cedar would read one of them, and a
 // backend that matches names case-insensitively could act on the other), and
 // values that have no JSON form, such as NaN. Encoding replaces invalid UTF-8
-// with U+FFFD, so authorization and the backend get the same replaced text, and
-// two names that become one are caught as duplicates. args is not modified; a
-// nil args stays nil.
+// with U+FFFD, so authorization and the backend get the same replaced text. Two
+// names in one object that both become the same text are rejected here as
+// duplicates only when the script runs in this process. In the sandbox the
+// child encodes the arguments the same way before sending them, the parent's
+// decoding keeps the member encoded last, and args arrives with one name, whose
+// value authorization and the backend both get. args is not modified; a nil
+// args stays nil.
 func normalizeArguments(args map[string]any) (map[string]any, error) {
 	raw, err := json.Marshal(args)
 	if err != nil {

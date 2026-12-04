@@ -289,6 +289,10 @@ type AuthAWSSTSRoleMapping struct {
 	// Examples:
 	// - "admins" in claims["groups"]
 	// - claims["sub"] == "user123" && !("act" in claims)
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the role mapper is built.
 	// Mutually exclusive with Claim.
 	Matcher OptString `json:"matcher"`
 	// Priority determines selection order (lower number = higher priority).
@@ -2894,7 +2898,14 @@ func (s *AuthenticationTokenExchangeInboundGrantRunConfig) SetIssuerPolicies(val
 
 // Ref: #/components/schemas/AuthenticationTokenExchangeIssuerPolicyRunConfig
 type AuthenticationTokenExchangeIssuerPolicyRunConfig struct {
-	ActorClaim             OptString `json:"actor_claim"`
+	ActorClaim OptString `json:"actor_claim"`
+	// ActorMatcher is a CEL expression over the subject token's verified
+	// claims map (bound as "claims") that authorizes a class of external
+	// actors alongside allowed_actors. An expression that does not compile,
+	// or falls outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep), fails validation.
 	ActorMatcher           OptString `json:"actor_matcher"`
 	AllowMayAct            OptBool   `json:"allow_may_act"`
 	AllowedActors          []string  `json:"allowed_actors"`
@@ -22482,15 +22493,18 @@ type TokenExchangeTrustedIssuer struct {
 	// instead of Extra (assignClaim routes it to that field) — it is still
 	// the external token's client_id claim, not a ToolHive one.
 	ActorClaim OptString `json:"actor_claim"`
-	// ActorMatcher is an admin-authored CEL expression evaluated against the
-	// complete signature-verified JWT claims map as "claims". A true result
-	// authorizes delegation alongside AllowedActors; a syntax or type error
-	// fails configuration validation. An expression that compiles but does
-	// not return bool is NOT caught at that point, though — it compiles
-	// successfully and is only rejected the first time it is evaluated
-	// against a real token, denying that token (and every one after it, since
-	// the expression will never return bool). Any other runtime evaluation
-	// error denies the token the same way.
+	// ActorMatcher is a CEL expression evaluated against the complete
+	// signature-verified JWT claims map as "claims". A true result
+	// authorizes delegation alongside AllowedActors. A syntax or type error
+	// fails configuration validation, as does an expression outside the
+	// shape rules described in docs/arch/17-token-exchange-delegation.md
+	// (macros range only over claims fields, no empty [] or {} literals,
+	// nesting at most 24 levels deep). An expression that
+	// compiles but does not return bool is NOT caught at that point,
+	// though — it compiles successfully and is only rejected the first time
+	// it is evaluated against a real token, denying that token (and every
+	// one after it, since the expression will never return bool). Any other
+	// runtime evaluation error denies the token the same way.
 	ActorMatcher OptString `json:"actor_matcher"`
 	// AllowMayAct permits this external issuer's may_act claim to authorize
 	// delegation. It defaults to false; external issuers must be opted in

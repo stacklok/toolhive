@@ -19,10 +19,17 @@ type TokenExchangeInboundGrantRunConfig struct {
 
 // TokenExchangeIssuerPolicyRunConfig binds RFC 8693 policy to a trusted issuer declaration.
 type TokenExchangeIssuerPolicyRunConfig struct {
-	IssuerRef              string   `json:"issuer_ref" yaml:"issuer_ref"`
-	ExpectedAudience       string   `json:"expected_audience" yaml:"expected_audience"`
-	ActorClaim             string   `json:"actor_claim,omitempty" yaml:"actor_claim,omitempty"`
-	AllowedActors          []string `json:"allowed_actors,omitempty" yaml:"allowed_actors,omitempty"`
+	IssuerRef        string   `json:"issuer_ref" yaml:"issuer_ref"`
+	ExpectedAudience string   `json:"expected_audience" yaml:"expected_audience"`
+	ActorClaim       string   `json:"actor_claim,omitempty" yaml:"actor_claim,omitempty"`
+	AllowedActors    []string `json:"allowed_actors,omitempty" yaml:"allowed_actors,omitempty"`
+	// ActorMatcher is a CEL expression over the subject token's verified
+	// claims map (bound as "claims") that authorizes a class of external
+	// actors alongside allowed_actors. An expression that does not compile,
+	// or falls outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep), fails validation.
 	ActorMatcher           string   `json:"actor_matcher,omitempty" yaml:"actor_matcher,omitempty"`
 	AllowedDelegateClients []string `json:"allowed_delegate_clients" yaml:"allowed_delegate_clients"`
 	AllowMayAct            bool     `json:"allow_may_act,omitempty" yaml:"allow_may_act,omitempty"`

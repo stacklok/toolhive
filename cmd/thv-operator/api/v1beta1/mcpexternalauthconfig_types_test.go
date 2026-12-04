@@ -940,6 +940,40 @@ func TestMCPExternalAuthConfig_validateEmbeddedAuthServer(t *testing.T) {
 			errMsg:    "actor_matcher",
 		},
 		{
+			// Each link doubles the type the checker infers. Validation must
+			// reject it from its shape, before type checking, or it costs
+			// the operator time and memory exponential in the link count.
+			name: "trusted issuer with actorMatcher ranging over another macro's result - invalid",
+			config: &MCPExternalAuthConfig{
+				Spec: MCPExternalAuthConfigSpec{
+					Type: ExternalAuthTypeEmbeddedAuthServer,
+					EmbeddedAuthServer: &EmbeddedAuthServerConfig{
+						Issuer: "https://auth.example.com",
+						UpstreamProviders: []UpstreamProviderConfig{
+							{
+								Name: "okta",
+								Type: UpstreamProviderTypeOIDC,
+								OIDCConfig: &OIDCUpstreamConfig{
+									IssuerURL: "https://okta.example.com",
+									ClientID:  "client",
+								},
+							},
+						},
+						TrustedIssuers: []TrustedIssuerConfig{
+							{
+								IssuerURL:              "https://external.example.com",
+								ExpectedAudience:       "aud",
+								ActorMatcher:           "[1]" + strings.Repeat(".map(a, {a: a})", 10) + ".size() > 0",
+								AllowedDelegateClients: []string{"*"},
+							},
+						},
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "unsupported matcher shape",
+		},
+		{
 			// validateEmbeddedAuthServer deliberately runs no Go-level
 			// permission-shaped SPIFFE pre-check (resources/scopes) at this
 			// layer — same precedent as DelegateClients: a meaningful

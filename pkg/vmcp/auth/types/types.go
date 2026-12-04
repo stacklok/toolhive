@@ -170,6 +170,10 @@ type RoleMapping struct {
 	Claim string `json:"claim,omitempty" yaml:"claim,omitempty"`
 
 	// Matcher is a CEL expression for complex matching against JWT claims.
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the role mapper is built.
 	Matcher string `json:"matcher,omitempty" yaml:"matcher,omitempty"`
 
 	// RoleArn is the IAM role ARN to assume when this mapping matches.

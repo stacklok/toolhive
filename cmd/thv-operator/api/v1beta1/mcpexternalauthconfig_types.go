@@ -500,14 +500,19 @@ type TrustedIssuerConfig struct {
 	// inboundGrants.tokenExchange.issuerPolicies.
 	AllowedActors []string `json:"allowedActors,omitempty"`
 
-	// ActorMatcher is an admin-authored CEL expression evaluated against the
-	// subject token's complete signature-verified claims map (bound as
-	// "claims") to authorize a class of external actors, in addition to (not
-	// instead of) allowedActors — either signal is sufficient. Must evaluate
-	// to a boolean; a non-boolean result denies the token at evaluation time,
-	// not at reconcile time. A syntactically invalid expression fails
-	// reconciliation (surfaced via the AuthServerConfigValidated condition),
-	// not admission — there is no validating webhook for this field.
+	// ActorMatcher is a CEL expression evaluated against the subject token's
+	// complete signature-verified claims map (bound as "claims") to authorize
+	// a class of external actors, in addition to (not instead of)
+	// allowedActors — either signal is sufficient. Must evaluate to a
+	// boolean; a non-boolean result denies the token at evaluation time, not
+	// at reconcile time. A syntactically invalid expression, or one outside
+	// the shape rules described in docs/arch/17-token-exchange-delegation.md
+	// (macros range only over claims fields, no empty [] or {} literals,
+	// nesting at most 24 levels deep), fails reconciliation, not admission —
+	// there is no validating webhook for this field. An MCPExternalAuthConfig
+	// reports it as Valid=False (reason ValidationFailed), a VirtualMCPServer
+	// as AuthServerConfigValidated=False, and an MCPServer or MCPRemoteProxy
+	// as Phase=Failed.
 	// +optional
 	// +kubebuilder:validation:MaxLength=4096
 	// This legacy field is deprecated; configure RFC 8693 policy under
@@ -957,6 +962,13 @@ type TokenExchangeIssuerPolicyConfig struct {
 	// +optional
 	AllowedActors []string `json:"allowedActors,omitempty"`
 
+	// ActorMatcher is a CEL expression over the subject token's verified
+	// claims map (bound as "claims") that authorizes a class of external
+	// actors alongside allowedActors. An expression that does not compile,
+	// or falls outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep), fails reconciliation.
 	// +kubebuilder:validation:MaxLength=4096
 	// +optional
 	ActorMatcher string `json:"actorMatcher,omitempty"`
@@ -2622,6 +2634,10 @@ type RoleMapping struct {
 	// Examples:
 	//   - "admins" in claims["groups"]
 	//   - claims["sub"] == "user123" && !("act" in claims)
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the workload starts.
 	// Mutually exclusive with Claim
 	// +kubebuilder:validation:MinLength=1
 	// +optional

@@ -1264,6 +1264,14 @@ components:
         actor_claim:
           type: string
         actor_matcher:
+          description: |-
+            ActorMatcher is a CEL expression over the subject token's verified
+            claims map (bound as "claims") that authorizes a class of external
+            actors alongside allowed_actors. An expression that does not compile,
+            or falls outside the shape rules described in
+            docs/arch/17-token-exchange-delegation.md (macros range only over
+            claims fields, no empty [] or {} literals, nesting at most 24 levels
+            deep), fails validation.
           type: string
         allow_may_act:
           type: boolean
@@ -1545,6 +1553,10 @@ components:
             Examples:
               - "admins" in claims["groups"]
               - claims["sub"] == "user123" && !("act" in claims)
+            An expression outside the shape rules described in
+            docs/arch/17-token-exchange-delegation.md (macros range only over
+            claims fields, no empty [] or {} literals, nesting at most 24 levels
+            deep) is rejected when the role mapper is built.
             Mutually exclusive with Claim.
           type: string
         priority:
@@ -5918,15 +5930,18 @@ components:
           type: string
         actor_matcher:
           description: |-
-            ActorMatcher is an admin-authored CEL expression evaluated against the
-            complete signature-verified JWT claims map as "claims". A true result
-            authorizes delegation alongside AllowedActors; a syntax or type error
-            fails configuration validation. An expression that compiles but does
-            not return bool is NOT caught at that point, though — it compiles
-            successfully and is only rejected the first time it is evaluated
-            against a real token, denying that token (and every one after it, since
-            the expression will never return bool). Any other runtime evaluation
-            error denies the token the same way.
+            ActorMatcher is a CEL expression evaluated against the complete
+            signature-verified JWT claims map as "claims". A true result
+            authorizes delegation alongside AllowedActors. A syntax or type error
+            fails configuration validation, as does an expression outside the
+            shape rules described in docs/arch/17-token-exchange-delegation.md
+            (macros range only over claims fields, no empty [] or {} literals,
+            nesting at most 24 levels deep). An expression that
+            compiles but does not return bool is NOT caught at that point,
+            though — it compiles successfully and is only rejected the first time
+            it is evaluated against a real token, denying that token (and every
+            one after it, since the expression will never return bool). Any other
+            runtime evaluation error denies the token the same way.
           type: string
         allow_may_act:
           description: |-

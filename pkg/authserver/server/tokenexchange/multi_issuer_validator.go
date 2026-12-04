@@ -18,15 +18,14 @@ import (
 	"sync"
 	"time"
 
-	celgo "cel.dev/cel-go/cel"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 
-	"github.com/stacklok/toolhive-core/cel"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
+	"github.com/stacklok/toolhive/pkg/celmatcher"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	oauthclaims "github.com/stacklok/toolhive/pkg/oauthproto/claims"
@@ -349,15 +348,18 @@ type TrustedIssuer struct {
 	// ToolHive client — see AllowedDelegateClients and
 	// docs/arch/17-token-exchange-delegation.md ("Accepted limitations" #1).
 	AllowedActors []string `json:"allowed_actors,omitempty" yaml:"allowed_actors,omitempty"`
-	// ActorMatcher is an admin-authored CEL expression evaluated against the
-	// complete signature-verified JWT claims map as "claims". A true result
-	// authorizes delegation alongside AllowedActors; a syntax or type error
-	// fails configuration validation. An expression that compiles but does
-	// not return bool is NOT caught at that point, though — it compiles
-	// successfully and is only rejected the first time it is evaluated
-	// against a real token, denying that token (and every one after it, since
-	// the expression will never return bool). Any other runtime evaluation
-	// error denies the token the same way.
+	// ActorMatcher is a CEL expression evaluated against the complete
+	// signature-verified JWT claims map as "claims". A true result
+	// authorizes delegation alongside AllowedActors. A syntax or type error
+	// fails configuration validation, as does an expression outside the
+	// shape rules described in docs/arch/17-token-exchange-delegation.md
+	// (macros range only over claims fields, no empty [] or {} literals,
+	// nesting at most 24 levels deep). An expression that
+	// compiles but does not return bool is NOT caught at that point,
+	// though — it compiles successfully and is only rejected the first time
+	// it is evaluated against a real token, denying that token (and every
+	// one after it, since the expression will never return bool). Any other
+	// runtime evaluation error denies the token the same way.
 	ActorMatcher string `json:"actor_matcher,omitempty" yaml:"actor_matcher,omitempty"`
 	// AllowedDelegateClients restricts which ToolHive client IDs may
 	// exchange a subject token from this issuer, for BOTH consent paths.
@@ -420,7 +422,7 @@ type externalIssuerConfig struct {
 
 	// actorMatcher is compiled once from TrustedIssuer.ActorMatcher during
 	// construction and is immutable thereafter.
-	actorMatcher *cel.CompiledExpression
+	actorMatcher *celmatcher.CompiledExpression
 
 	// httpClient is dedicated to this issuer, built once at construction
 	// time from its own InsecureAllowHTTP/AllowPrivateIPs. A single
@@ -478,15 +480,14 @@ type externalIssuerConfig struct {
 	keysUnusableLoggedAt time.Time
 }
 
-// newActorMatcherEngine creates a CEL engine for admin-authored actor matcher
-// expressions. The only available variable is "claims", a map[string]any.
-func newActorMatcherEngine() *cel.Engine {
-	return cel.NewEngine(
-		celgo.Variable("claims", celgo.MapType(celgo.StringType, celgo.DynType)),
-	)
-}
-
-// compileActorMatcher compiles an optional admin-authored actor matcher.
+// compileActorMatcher compiles an optional actor matcher. The only
+// available variable is "claims", a map[string]any.
+//
+// The matcher comes from the deployment's configuration, which on Kubernetes
+// is a namespaced resource that the cluster-wide operator also validates by
+// calling this. celmatcher.Compile therefore restricts the expression's shape
+// before type checking it, so a short but pathological matcher fails
+// validation instead of exhausting memory.
 //
 // It does not check the expression's output type: toolhive-core's
 // cel.Engine has no accessor for the checked AST's static type, only the
@@ -496,12 +497,12 @@ func newActorMatcherEngine() *cel.Engine {
 // time, by EvaluateBool's runtime type assertion (see
 // resolveActorAuthorization), which denies the token on any evaluation
 // error including a wrong result type.
-func compileActorMatcher(actorMatcher string) (*cel.CompiledExpression, error) {
+func compileActorMatcher(actorMatcher string) (*celmatcher.CompiledExpression, error) {
 	if actorMatcher == "" {
 		return nil, nil
 	}
 
-	expr, err := newActorMatcherEngine().Compile(actorMatcher)
+	expr, err := celmatcher.Compile(actorMatcher)
 	if err != nil {
 		return nil, fmt.Errorf("invalid actor_matcher: %w", err)
 	}

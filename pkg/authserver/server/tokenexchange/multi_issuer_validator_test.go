@@ -1448,6 +1448,20 @@ func TestNewMultiIssuerTokenValidator_Validation(t *testing.T) {
 			errContains: "actor_matcher",
 		},
 		{
+			// Each link doubles the inferred type; the shape check rejects
+			// the expression before the type checker builds it.
+			name:          "ActorMatcher ranging over another macro's result rejected",
+			selfValidator: selfValidator,
+			selfIssuer:    testIssuer,
+			trustedIssuers: []TrustedIssuer{{
+				IssuerURL:              testExternalIssuer,
+				ExpectedAudience:       testExternalAudience,
+				ActorMatcher:           "[1]" + strings.Repeat(".map(a, {a: a})", 10) + ".size() > 0",
+				AllowedDelegateClients: []string{anyDelegateClient},
+			}},
+			errContains: "invalid actor_matcher: CEL expression check failed: unsupported matcher shape",
+		},
+		{
 			name:          "AllowedDelegateClients with an empty entry rejected",
 			selfValidator: selfValidator,
 			selfIssuer:    testIssuer,

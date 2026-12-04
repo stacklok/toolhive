@@ -933,6 +933,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
+                        "description": "ActorMatcher is a CEL expression over the subject token's verified\nclaims map (bound as \"claims\") that authorizes a class of external\nactors alongside allowed_actors. An expression that does not compile,\nor falls outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep), fails validation.",
                         "type": "string"
                     },
                     "allow_may_act": {
@@ -1214,7 +1215,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "matcher": {
-                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nMutually exclusive with Claim.",
+                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nAn expression outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep) is rejected when the role mapper is built.\nMutually exclusive with Claim.",
                         "type": "string"
                     },
                     "priority": {
@@ -6053,7 +6054,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
-                        "description": "ActorMatcher is an admin-authored CEL expression evaluated against the\ncomplete signature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors; a syntax or type error\nfails configuration validation. An expression that compiles but does\nnot return bool is NOT caught at that point, though — it compiles\nsuccessfully and is only rejected the first time it is evaluated\nagainst a real token, denying that token (and every one after it, since\nthe expression will never return bool). Any other runtime evaluation\nerror denies the token the same way.",
+                        "description": "ActorMatcher is a CEL expression evaluated against the complete\nsignature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors. A syntax or type error\nfails configuration validation, as does an expression outside the\nshape rules described in docs/arch/17-token-exchange-delegation.md\n(macros range only over claims fields, no empty [] or {} literals,\nnesting at most 24 levels deep). An expression that\ncompiles but does not return bool is NOT caught at that point,\nthough — it compiles successfully and is only rejected the first time\nit is evaluated against a real token, denying that token (and every\none after it, since the expression will never return bool). Any other\nruntime evaluation error denies the token the same way.",
                         "type": "string"
                     },
                     "allow_may_act": {

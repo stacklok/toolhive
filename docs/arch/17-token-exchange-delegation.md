@@ -522,8 +522,8 @@ with a `token_exchange` block, `checkSourcePolicy` and
    `cid` for Okta) matched an entry in that issuer's `allowedActors`, **or**
    its `actorMatcher` CEL expression evaluated to `true`. `allowedActors`
    holds client IDs in the *external* IdP's namespace, not ToolHive client
-   IDs — the likeliest misconfiguration. `actorMatcher` is an admin-authored
-   CEL expression whose only variable is `claims`, a `map[string]any`
+   IDs — the likeliest misconfiguration. `actorMatcher` is a CEL expression
+   whose only variable is `claims`, a `map[string]any`
    containing the complete signature-verified JWT claims map, including
    registered claims such as `iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, and
    `jti`. It is compiled during config validation and validator construction;
@@ -549,6 +549,50 @@ with a `token_exchange` block, `checkSourcePolicy` and
    (which may be HR-synced or editable by the user themselves). A matcher
    written against the wrong kind of claim can grant delegation on a basis
    the operator never intended.
+
+   **`actorMatcher` shape rules.** Compilation goes through
+   `pkg/celmatcher`, which checks the parsed expression's shape before type
+   checking it. The expression is set on namespaced resources
+   (`MCPExternalAuthConfig`, `VirtualMCPServer`) and the cluster-wide
+   operator compiles it during reconcile, while CEL type checking can need
+   memory exponential in the expression's length. A macro's iteration
+   variable takes the element type of its range, so each link of
+   `[1].map(a, {a: a}).map(a, {a: a})...` doubles the inferred type, and
+   twenty links in under 300 characters need gigabytes. Separately, an empty
+   `[]` or `{}` takes whatever type it is compared or listed with, so a large
+   literal listed with hundreds of `[]` makes the checker copy its type once
+   per `[]`. An expression that breaks a rule fails validation with
+   `unsupported matcher shape` or `expression is too complex`, naming the
+   rule and the line and column. The operator reports it as `Valid=False`
+   with reason `ValidationFailed` on an `MCPExternalAuthConfig`, as
+   `AuthServerConfigValidated=False` on a `VirtualMCPServer` with an inline
+   auth server config, and as `Phase=Failed` on an `MCPServer` or
+   `MCPRemoteProxy` that uses the config; the auth server refuses to start
+   with it.
+
+   | Rule | Accepted | Rejected, and the accepted rewrite |
+   |------|----------|-------------------------------------|
+   | Macro range | `all`, `exists`, `exists_one`, `map` and `filter` range over `claims`, or a chain of field selections and index operations rooted at `claims` or at an enclosing macro's variable: `claims.groups`, `claims["realm_access"].roles`, `o.roles` inside `claims.orgs.exists(o, ...)`. | A literal: `["a", "b"].exists(x, x in claims.groups)` becomes `claims.groups.exists(g, g in ["a", "b"])`. Another macro's result: `claims.groups.filter(g, p(g)).exists(g, q(g))` becomes `claims.groups.exists(g, p(g) && q(g))`. A function or operator result, such as `(claims.a + claims.b).exists(...)`. |
+   | Empty literals | Non-empty list and map literals. | `[]` and `{}`: `claims.groups == []` becomes `type(claims.groups) == list && size(claims.groups) == 0`, which, like the original, is false when the claim is a string or map. |
+   | Depth | Expression trees at most 24 levels deep after macro expansion. `&&` and `\|\|` chains are balanced, so long conjunctions stay shallow; each macro adds three or four levels. | Deeper nesting. |
+
+   `claims` is a `map(string, dyn)`, so under these rules every macro
+   variable is a string key of `claims` or a `dyn`, and no literal has a
+   free element type. The macros' accumulator variable is given a name that
+   source cannot spell, so it cannot be referenced either. Measured with
+   cel-go v0.33.4 against an adversarial search of several hundred accepted
+   expressions (nested and fanned-out list and map literals, ternaries,
+   `dyn()`, `type()`, list concatenation, nested macros with large bodies,
+   long `&&`/`||` and `has()` chains, string functions), the worst
+   4096-character expression compiles in about 75ms with a peak live heap of
+   about 5MiB, and the worst at the 10000-character engine limit in about
+   250ms and 12MiB. The slowest cases nest a literal inside many `type()`
+   calls or list literals, because cel-go renders each inferred type as a
+   string at every level it substitutes, so time grows with type depth; the
+   depth rule bounds it. The same rules apply
+   to AWS STS `roleMappings[].matcher` expressions, which the workload
+   compiles when it builds its role mapper and which have no length limit
+   below the engine's 10000 characters.
 3. **`client_id` binding.** For a self-issued subject token (not part of the
    external path above), the token's `client_id` must match the authenticated
    client — **unless** the authenticated client is a configured delegate

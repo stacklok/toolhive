@@ -109,9 +109,10 @@ jobs:
         run: |
           git diff --exit-code deploy/charts/operator-crds/templates || echo "crd-changes=true" >> $GITHUB_OUTPUT
           git diff --exit-code deploy/charts/operator/templates || echo "operator-changes=true" >> $GITHUB_OUTPUT
+          git diff --exit-code deploy/charts/operator-crds/files/crds || echo "crds-files-changes=true" >> $GITHUB_OUTPUT
 
       - name: Fail if CRDs are not up to date
-        if: steps.git-check.outputs.crd-changes == 'true' || steps.git-check.outputs.operator-changes == 'true'
+        if: steps.git-check.outputs.crd-changes == 'true' || steps.git-check.outputs.operator-changes == 'true' || steps.git-check.outputs.crds-files-changes == 'true'
         run: |
           echo "CRDs are not up to date. Please run 'task operator-manifests' and commit the changes."
           exit 1

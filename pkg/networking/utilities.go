@@ -296,17 +296,30 @@ func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
 	if skipValidation {
 		return nil // Skip validation
 	}
-	u, err := url.Parse(endpoint)
+	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-
-	// Ensure HTTPS for security (except localhost for development)
-	if u.Scheme != HttpsScheme && !IsLocalhost(u.Host) {
-		return fmt.Errorf("endpoint must use HTTPS: %s", endpoint)
+	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+		return nil
 	}
+	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")
+}
 
-	return nil
+// ParseHTTPURL parses an absolute HTTP or HTTPS URL with a hostname.
+// Errors omit the input URL because it may contain sensitive parameters.
+func ParseHTTPURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("invalid URL")
+	}
+	if u.Scheme != HttpScheme && u.Scheme != HttpsScheme {
+		return nil, errors.New("URL must use HTTP or HTTPS")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("URL must include a hostname")
+	}
+	return u, nil
 }
 
 // ValidateHTTPSURL checks that rawURL is a valid URL using the https scheme.

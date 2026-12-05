@@ -1495,6 +1495,35 @@ if the relocated backend serves a different tool set, existing sessions pick
 it up via the backend's own `list_changed` or on reconnect, matching the
 agreed membership-only scope.
 
+**Embedder-triggered resync**: an embedder that wraps the core with a
+per-identity view (for example, one that hides a backend whose credential a
+user has lost) has a change that neither a backend `list_changed` nor a health
+flip reports. `Server.ResyncTools(match)` lets it trigger the same registered
+workers for the sessions whose registration-time identity satisfies `match`
+(nil selects all); `Server.ResyncToolsForIdentity(issuer, subject)` selects the
+sessions whose identity carries those `iss` and `sub` claims, whatever the
+admission route (so every delegated session of that principal matches, for any
+client or actor; an empty key or an anonymous session selects nothing).
+
+- **Cache**: it purges the capability cache once per call, like the health
+  fan-out, and the purge is global (every identity). It purges nothing when no
+  session matches. A session whose worker is already mid-run has its queued
+  follow-up purge again, so it cannot serve an entry the in-flight run cached
+  from before the change.
+- **Reach**: only registered sessions on this replica, so the same
+  health-monitoring requirement applies. With monitoring disabled, or in
+  optimizer mode, the call returns 0 and logs the reason at debug level. The
+  optimizer's per-session index is not rebuilt, a known limitation shared with
+  the health fan-out. An embedder running several replicas must call it on each;
+  vMCP does not fan it out.
+- **Notifications**: a resync replaces the session's tool store without
+  comparing sets, so the SDK can send `notifications/tools/list_changed` even
+  when the set did not change. There is no rate limit; callers bound their own
+  rate.
+- **Return value**: an upper bound on sessions resynced, not clients notified.
+  The re-derivation uses the registration-time identity, so claims that change
+  later (groups, roles) are not seen by it.
+
 **Implementation**: `pkg/vmcp/health/change_notifier.go` (`ChangeListener`,
 debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 `pkg/vmcp/health/status.go` (advertisability-transition detection),

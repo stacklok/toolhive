@@ -1997,14 +1997,8 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// RFC9728AuthInfo represents the OAuth Protected Resource metadata as defined in RFC 9728
-type RFC9728AuthInfo struct {
-	Resource               string   `json:"resource"`
-	AuthorizationServers   []string `json:"authorization_servers"`
-	BearerMethodsSupported []string `json:"bearer_methods_supported"`
-	JWKSURI                string   `json:"jwks_uri,omitempty"`
-	ScopesSupported        []string `json:"scopes_supported"`
-}
+// RFC9728AuthInfo is oauthproto.RFC9728AuthInfo.
+type RFC9728AuthInfo = oauthproto.RFC9728AuthInfo
 
 // NewAuthInfoHandler creates an HTTP handler that returns RFC-9728 compliant OAuth Protected Resource metadata
 func NewAuthInfoHandler(issuer, resourceURL string, scopes []string) http.Handler {

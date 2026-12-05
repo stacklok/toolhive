@@ -3448,7 +3448,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{"kid": "test-kid"},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.False(t, notFound)
 		require.NoError(t, err)
 		require.Nil(t, key)
 	})
@@ -3469,7 +3470,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{"kid": "target-kid"},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.False(t, notFound)
 		require.NoError(t, err)
 		require.NotNil(t, key)
 		require.Equal(t, &privateKey.PublicKey, key)
@@ -3490,7 +3492,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{"kid": "missing-kid"},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.True(t, notFound)
 		require.NoError(t, err)
 		require.Nil(t, key, "should return nil to signal HTTP fallback")
 	})
@@ -3508,7 +3511,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{"kid": "test-kid"},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.False(t, notFound)
 		require.NoError(t, err, "provider errors should trigger fallback, not hard failure")
 		require.Nil(t, key)
 	})
@@ -3525,7 +3529,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{"alg": "HS256", "kid": "test-kid"},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.False(t, notFound)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "unexpected signing method")
 		require.Nil(t, key)
@@ -3543,7 +3548,8 @@ func TestGetKeyFromLocalProvider(t *testing.T) {
 			Header: map[string]interface{}{},
 		}
 
-		key, err := v.getKeyFromLocalProvider(context.Background(), token)
+		key, notFound, err := v.getKeyFromLocalProvider(context.Background(), token)
+		require.False(t, notFound)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "token header missing kid")
 		require.Nil(t, key)
@@ -3717,6 +3723,83 @@ func TestValidateToken_DiscoveryFailsWithKeyProvider(t *testing.T) {
 		claims, err := validator.ValidateToken(ctx, tokenString)
 		require.NoError(t, err)
 		require.Equal(t, "test-user", claims["sub"])
+	})
+
+	t.Run("JWKS lookup failure names the kid only after a local miss", func(t *testing.T) {
+		t.Parallel()
+
+		longKID := "k\r\n" + strings.Repeat("k", maxDisplayedKIDLen)
+		tests := []struct {
+			name         string
+			tokenKID     string
+			providerKeys []*keys.PublicKeyData
+			providerErr  error
+			wantContains string
+			wantAbsent   string
+		}{
+			{
+				name:         "local keys read, no match",
+				tokenKID:     testKeyID,
+				providerKeys: []*keys.PublicKeyData{{KeyID: "other-kid", Algorithm: "RS256"}},
+				wantContains: "key ID " + testKeyID + " not found locally; remote JWKS lookup failed",
+			},
+			{
+				name:         "local keys read, no match, kid shown bounded and printable",
+				tokenKID:     longKID,
+				providerKeys: []*keys.PublicKeyData{{KeyID: "other-kid", Algorithm: "RS256"}},
+				wantContains: "key ID k??" + strings.Repeat("k", maxDisplayedKIDLen-3) + "... not found locally",
+				wantAbsent:   "\r",
+			},
+			{
+				name:         "local provider errored",
+				tokenKID:     testKeyID,
+				providerErr:  errors.New("key store unavailable"),
+				wantContains: "failed to lookup JWKS",
+				wantAbsent:   "not found locally",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				ctrl := gomock.NewController(t)
+				mockEnv := envmocks.NewMockReader(ctrl)
+				mockEnv.EXPECT().Getenv(gomock.Any()).Return("").AnyTimes()
+
+				privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+				require.NoError(t, err)
+
+				mockProvider := keysmocks.NewMockPublicKeyProvider(ctrl)
+				mockProvider.EXPECT().PublicKeys(gomock.Any()).Return(tt.providerKeys, tt.providerErr).AnyTimes()
+
+				validator, err := NewTokenValidator(context.Background(), TokenValidatorConfig{
+					JWKSURL:  "https://jwks.invalid/keys",
+					Audience: "test-audience",
+					ClientID: "test-client",
+				}, WithEnvReader(mockEnv), WithKeyProvider(mockProvider))
+				require.NoError(t, err)
+				// The URL is never registered with the JWKS cache, so the
+				// remote lookup fails at once without a network call.
+				validator.jwksRegistered = true
+
+				token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+					"aud": "test-audience",
+					"exp": time.Now().Add(time.Hour).Unix(),
+					"sub": "test-user",
+				})
+				token.Header["kid"] = tt.tokenKID
+				tokenString, err := token.SignedString(privateKey)
+				require.NoError(t, err)
+
+				_, err = validator.ValidateToken(context.Background(), tokenString)
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tt.wantContains)
+				if tt.wantAbsent != "" {
+					require.NotContains(t, err.Error(), tt.wantAbsent)
+				}
+			})
+		}
 	})
 
 	t.Run("keyProvider PublicKeys error falls through to JWKS miss", func(t *testing.T) {

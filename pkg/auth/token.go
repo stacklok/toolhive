@@ -403,6 +403,10 @@ type TokenValidator struct {
 	// JWT has expired (WithExpiredTokenAdmission). nil keeps exp strict.
 	expiredAdmission *expiredTokenAdmission
 
+	// requireAccessTokenType refuses a JWT whose typ is not at+jwt
+	// (WithRequiredAccessTokenType).
+	requireAccessTokenType bool
+
 	// Lazy JWKS registration
 	jwksRegistered      bool
 	jwksRegistrationMu  sync.Mutex
@@ -606,6 +610,7 @@ type tokenValidatorOptions struct {
 	keyProvider              keys.PublicKeyProvider
 	embeddedAuthServerIssuer string
 	expiredAdmission         *expiredTokenAdmission
+	requireAccessTokenType   bool
 }
 
 // ExpiredToken is a JWT that passed every check of the validator except its
@@ -658,6 +663,16 @@ func WithExpiredTokenAdmission(maxAge time.Duration, admit ExpiredTokenAdmitter)
 func WithStrictExpiry() TokenValidatorOption {
 	return func(o *tokenValidatorOptions) {
 		o.expiredAdmission = nil
+	}
+}
+
+// WithRequiredAccessTokenType makes the validator refuse a JWT whose JOSE typ
+// is not at+jwt or application/at+jwt, including one with no typ, as RFC 9068
+// Section 4 requires of a resource server. It is off by default because many
+// issuers, the embedded auth server included, sign access tokens with typ JWT.
+func WithRequiredAccessTokenType() TokenValidatorOption {
+	return func(o *tokenValidatorOptions) {
+		o.requireAccessTokenType = true
 	}
 }
 
@@ -854,6 +869,7 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 		keyProvider:              o.keyProvider,
 		embeddedAuthServerIssuer: o.embeddedAuthServerIssuer,
 		expiredAdmission:         o.expiredAdmission,
+		requireAccessTokenType:   o.requireAccessTokenType,
 	}
 
 	if config.RequiredSubject != "" || config.RequiredSubjectPrefix != "" {
@@ -1142,6 +1158,12 @@ func (v *TokenValidator) getKeyFromLocalProvider(ctx context.Context, token *jwt
 func (v *TokenValidator) getKeyFromJWKS(
 	ctx context.Context, token *jwt.Token,
 ) (key interface{}, fromLocalProvider bool, err error) {
+	if v.requireAccessTokenType {
+		if typ, _ := token.Header["typ"].(string); !oauthproto.IsJOSEType(typ, oauthproto.JWTTypeAccessToken) {
+			return nil, false, fmt.Errorf("token typ %q is not %s", typ, oauthproto.JWTTypeAccessToken)
+		}
+	}
+
 	// Try local key provider first (embedded auth server in-process keys).
 	// This avoids self-referential HTTP calls when the auth server and
 	// token validator run in the same process.

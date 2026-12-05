@@ -753,6 +753,11 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 		return err
 	}
 
+	// The upstream whose claims drive authorization must not be optional.
+	if err := validatePrimaryUpstreamRequired(cfg, rc); err != nil {
+		return err
+	}
+
 	// Issuer and audience consistency between auth server and incoming auth.
 	return validateAuthServerIncomingAuthConsistency(cfg, rc)
 }
@@ -811,6 +816,28 @@ func validateUpstreamInjectProviders(
 				"backend %q: upstream_inject providerName %q not found in auth server upstreams",
 				name, strategy.UpstreamInject.ProviderName,
 			)
+		}
+	}
+	return nil
+}
+
+// validatePrimaryUpstreamRequired rejects an authz primaryUpstreamProvider that
+// names an optional upstream (required=false). Cedar reads its claims from that
+// upstream's token, so the vMCP must not start without it.
+func validatePrimaryUpstreamRequired(cfg *Config, rc *authserver.RunConfig) error {
+	if rc == nil || cfg.IncomingAuth == nil || cfg.IncomingAuth.Authz == nil {
+		return nil
+	}
+	primary := cfg.IncomingAuth.Authz.PrimaryUpstreamProvider
+	if primary == "" {
+		return nil
+	}
+	resolved := authserver.ResolveUpstreamName(primary)
+	for i := range rc.Upstreams {
+		up := &rc.Upstreams[i]
+		if authserver.ResolveUpstreamName(up.Name) == resolved && !up.IsRequired() {
+			return fmt.Errorf("authz primaryUpstreamProvider %q names an optional upstream (required=false); "+
+				"the primary upstream must be required", primary)
 		}
 	}
 	return nil

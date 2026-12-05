@@ -180,13 +180,15 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		serverPath     string
-		serverResponse interface{}
-		serverStatus   int
-		contentType    string
-		expectedIssuer string
-		expectedError  bool
+		name               string
+		serverPath         string
+		serverResponse     interface{}
+		serverStatus       int
+		contentType        string
+		expectedIssuer     string
+		expectedScopes     []string
+		expectedGrantTypes []string
+		expectedError      bool
 	}{
 		{
 			name:       "valid authorization server with matching issuer",
@@ -195,11 +197,15 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				"issuer":                 "https://auth.example.com",
 				"authorization_endpoint": "https://auth.example.com/authorize",
 				"token_endpoint":         "https://auth.example.com/token",
+				"scopes_supported":       []string{"openid", "profile", "email", "offline_access"},
+				"grant_types_supported":  []string{"authorization_code", "refresh_token"},
 			},
-			serverStatus:   http.StatusOK,
-			contentType:    "application/json",
-			expectedIssuer: "https://auth.example.com",
-			expectedError:  false,
+			serverStatus:       http.StatusOK,
+			contentType:        "application/json",
+			expectedIssuer:     "https://auth.example.com",
+			expectedScopes:     []string{"openid", "profile", "email", "offline_access"},
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+			expectedError:      false,
 		},
 		{
 			name:       "authorization server with different issuer (Stripe case)",
@@ -272,9 +278,10 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				assert.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				if authInfo != nil {
-					assert.Equal(t, tt.expectedIssuer, authInfo.Issuer)
-				}
+				require.NotNil(t, authInfo)
+				assert.Equal(t, tt.expectedIssuer, authInfo.Issuer)
+				assert.Equal(t, tt.expectedScopes, authInfo.ScopesSupported)
+				assert.Equal(t, tt.expectedGrantTypes, authInfo.GrantTypesSupported)
 			}
 		})
 	}

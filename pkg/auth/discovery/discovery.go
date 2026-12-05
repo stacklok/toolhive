@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -59,6 +60,8 @@ type AuthServerInfo struct {
 	TokenURL                          string
 	RegistrationEndpoint              string
 	ClientIDMetadataDocumentSupported bool
+	ScopesSupported                   []string
+	GrantTypesSupported               []string
 }
 
 // Config holds configuration for authentication discovery
@@ -799,55 +802,9 @@ func resolveDCRCredentials(
 	// defence-in-depth for a future refactor that produces an empty-issuer
 	// doc and preserves the pre-existing RegistrationEndpoint-direct path.
 	if discoveredDoc.Issuer != "" {
-		// Guard this fetch the same way pkg/auth/dcr's own outbound calls are
-		// guarded (CWE-918): discoveredDoc.Issuer can be untrusted server input
-		// on some discovery branches (see discoverIssuerAndScopes in
-		// pkg/auth/remote/handler.go), so a nil client here would reopen the
-		// discovery-indirection and DNS-rebinding vectors this PR closes
-		// elsewhere. Which builder applies depends on who named the issuer: an
-		// operator-configured one gets the host-scoped policy, a server-supplied
-		// one the strict policy where localhost and
-		// INSECURE_DISABLE_URL_VALIDATION cannot widen the private-IP gate.
-		metaHost, parseErr := url.Parse(discoveredDoc.Issuer)
-		if parseErr != nil {
-			return nil, fmt.Errorf("dynamic client registration failed: parse issuer for http client: %w", parseErr)
-		}
-		metaBuilder := func() *networking.HttpClientBuilder {
-			if config.IssuerTrusted {
-				return networking.NewHostScopedClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
-			}
-			return networking.NewServerSuppliedHostClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
-		}()
-		metaClient, clientErr := metaBuilder.
-			WithDisableKeepAlives(true).
-			Build()
-		if clientErr != nil {
-			return nil, fmt.Errorf("dynamic client registration failed: build metadata http client: %w", clientErr)
-		}
-		metaClient.CheckRedirect = networking.SameHostRedirectPolicy()
-
-		fullMeta, metaErr := oauthproto.FetchAuthorizationServerMetadata(ctx, discoveredDoc.Issuer, metaClient)
-		if metaErr != nil && !errors.Is(metaErr, oauthproto.ErrRegistrationEndpointMissing) {
-			return nil, fmt.Errorf("dynamic client registration failed: discover authorization server metadata: %w", metaErr)
-		}
-		if fullMeta == nil {
-			// Contract violation guard — FetchAuthorizationServerMetadata
-			// guarantees non-nil metadata alongside ErrRegistrationEndpointMissing.
-			return nil, fmt.Errorf("dynamic client registration failed: authorization server metadata unexpectedly nil")
-		}
-		regEndpoint := fullMeta.RegistrationEndpoint
-		if regEndpoint == "" {
-			// Synthesise per nanobot/Hydra convention, mirroring the resolver's
-			// own synthesiseRegistrationEndpoint for the DiscoveryURL branch.
-			u, parseErr := url.Parse(discoveredDoc.Issuer)
-			if parseErr != nil {
-				return nil, fmt.Errorf("dynamic client registration failed: parse issuer for endpoint synthesis: %w", parseErr)
-			}
-			regEndpoint = (&url.URL{
-				Scheme: u.Scheme,
-				Host:   u.Host,
-				Path:   strings.TrimRight(u.Path, "/") + "/register",
-			}).String()
+		fullMeta, regEndpoint, metaErr := fetchDCRServerMetadata(ctx, discoveredDoc.Issuer, config)
+		if metaErr != nil {
+			return nil, metaErr
 		}
 		req.RegistrationEndpoint = regEndpoint
 		req.CodeChallengeMethodsSupported = fullMeta.CodeChallengeMethodsSupported
@@ -873,6 +830,63 @@ func resolveDCRCredentials(
 		return nil, fmt.Errorf("dynamic client registration failed: %w", err)
 	}
 	return resolution, nil
+}
+
+// fetchDCRServerMetadata fetches AS metadata for issuer using the same SSRF
+// guard posture as pkg/auth/dcr's outbound calls (CWE-918), returning the
+// metadata document and the resolved (or synthesised) registration endpoint.
+func fetchDCRServerMetadata(
+	ctx context.Context,
+	issuer string,
+	config *OAuthFlowConfig,
+) (*oauthproto.AuthorizationServerMetadata, string, error) {
+	// Guard this fetch the same way pkg/auth/dcr's own outbound calls are
+	// guarded (CWE-918): issuer can be untrusted server input on some discovery
+	// branches (see discoverIssuerAndScopes in pkg/auth/remote/handler.go), so
+	// a nil client here would reopen the discovery-indirection and DNS-rebinding
+	// vectors closed elsewhere. Which builder applies depends on who named the
+	// issuer: an operator-configured one gets the host-scoped policy, a
+	// server-supplied one the strict policy where localhost and
+	// INSECURE_DISABLE_URL_VALIDATION cannot widen the private-IP gate.
+	metaHost, parseErr := url.Parse(issuer)
+	if parseErr != nil {
+		return nil, "", fmt.Errorf("dynamic client registration failed: parse issuer for http client: %w", parseErr)
+	}
+	metaBuilder := func() *networking.HttpClientBuilder {
+		if config.IssuerTrusted {
+			return networking.NewHostScopedClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
+		}
+		return networking.NewServerSuppliedHostClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
+	}()
+	metaClient, clientErr := metaBuilder.
+		WithDisableKeepAlives(true).
+		Build()
+	if clientErr != nil {
+		return nil, "", fmt.Errorf("dynamic client registration failed: build metadata http client: %w", clientErr)
+	}
+	metaClient.CheckRedirect = networking.SameHostRedirectPolicy()
+
+	fullMeta, metaErr := oauthproto.FetchAuthorizationServerMetadata(ctx, issuer, metaClient)
+	if metaErr != nil && !errors.Is(metaErr, oauthproto.ErrRegistrationEndpointMissing) {
+		return nil, "", fmt.Errorf("dynamic client registration failed: discover authorization server metadata: %w", metaErr)
+	}
+	if fullMeta == nil {
+		// Contract violation guard — FetchAuthorizationServerMetadata
+		// guarantees non-nil metadata alongside ErrRegistrationEndpointMissing.
+		return nil, "", fmt.Errorf("dynamic client registration failed: authorization server metadata unexpectedly nil")
+	}
+
+	regEndpoint := fullMeta.RegistrationEndpoint
+	if regEndpoint == "" {
+		// Synthesise per nanobot/Hydra convention, mirroring the resolver's
+		// own synthesiseRegistrationEndpoint for the DiscoveryURL branch.
+		regEndpoint = (&url.URL{
+			Scheme: metaHost.Scheme,
+			Host:   metaHost.Host,
+			Path:   strings.TrimRight(metaHost.Path, "/") + "/register",
+		}).String()
+	}
+	return fullMeta, regEndpoint, nil
 }
 
 // getDiscoveryDocument retrieves the OIDC discovery document.
@@ -1150,6 +1164,8 @@ func ValidateAndDiscoverAuthServer(ctx context.Context, potentialIssuer string, 
 			TokenURL:                          doc.TokenEndpoint,
 			RegistrationEndpoint:              doc.RegistrationEndpoint,
 			ClientIDMetadataDocumentSupported: doc.ClientIDMetadataDocumentSupported,
+			ScopesSupported:                   slices.Clone(doc.ScopesSupported),
+			GrantTypesSupported:               slices.Clone(doc.GrantTypesSupported),
 		}, nil
 	}
 

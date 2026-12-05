@@ -403,6 +403,10 @@ type TokenValidator struct {
 	// JWT has expired (WithExpiredTokenAdmission). nil keeps exp strict.
 	expiredAdmission *expiredTokenAdmission
 
+	// requireAccessTokenType refuses a JWT whose typ is not at+jwt
+	// (WithRequiredAccessTokenType).
+	requireAccessTokenType bool
+
 	// Lazy JWKS registration
 	jwksRegistered      bool
 	jwksRegistrationMu  sync.Mutex
@@ -606,6 +610,7 @@ type tokenValidatorOptions struct {
 	keyProvider              keys.PublicKeyProvider
 	embeddedAuthServerIssuer string
 	expiredAdmission         *expiredTokenAdmission
+	requireAccessTokenType   bool
 }
 
 // ExpiredToken is a JWT that passed every check of the validator except its
@@ -658,6 +663,16 @@ func WithExpiredTokenAdmission(maxAge time.Duration, admit ExpiredTokenAdmitter)
 func WithStrictExpiry() TokenValidatorOption {
 	return func(o *tokenValidatorOptions) {
 		o.expiredAdmission = nil
+	}
+}
+
+// WithRequiredAccessTokenType makes the validator refuse a JWT whose JOSE typ
+// is not at+jwt or application/at+jwt, including one with no typ, as RFC 9068
+// Section 4 requires of a resource server. It is off by default because many
+// issuers, the embedded auth server included, sign access tokens with typ JWT.
+func WithRequiredAccessTokenType() TokenValidatorOption {
+	return func(o *tokenValidatorOptions) {
+		o.requireAccessTokenType = true
 	}
 }
 
@@ -854,6 +869,7 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 		keyProvider:              o.keyProvider,
 		embeddedAuthServerIssuer: o.embeddedAuthServerIssuer,
 		expiredAdmission:         o.expiredAdmission,
+		requireAccessTokenType:   o.requireAccessTokenType,
 	}
 
 	if config.RequiredSubject != "" || config.RequiredSubjectPrefix != "" {
@@ -1071,8 +1087,10 @@ func (v *TokenValidator) ensureOIDCDiscovered(ctx context.Context) error {
 }
 
 // validateTokenHeader checks the signing method is supported (RSA, ECDSA or
-// EdDSA), refuses an ID-JAG typ, and extracts the key ID from the token header.
-// Returns an error for unsupported methods, an ID-JAG typ or a missing kid claim.
+// EdDSA), refuses an ID-JAG typ, refuses any typ but at+jwt when
+// WithRequiredAccessTokenType is set, and extracts the key ID from the token
+// header. Returns an error for unsupported methods, a refused typ or a missing
+// kid claim.
 //
 // Only asymmetric methods are allowed, so a public key can never be used as an
 // HMAC secret. Each allowed method's Verify in golang-jwt also refuses a key of
@@ -1080,7 +1098,7 @@ func (v *TokenValidator) ensureOIDCDiscovered(ctx context.Context) error {
 // ed25519.PublicKey for EdDSA), so the key resolved for the kid must match the
 // alg in the header. golang-jwt does not check the ECDSA curve; a key on a
 // different curve than the alg names fails signature verification instead.
-func validateTokenHeader(token *jwt.Token) (string, error) {
+func (v *TokenValidator) validateTokenHeader(token *jwt.Token) (string, error) {
 	switch token.Method.(type) {
 	case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA, *jwt.SigningMethodEd25519:
 		// Supported signing methods
@@ -1095,8 +1113,12 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+	typ, _ := token.Header["typ"].(string)
+	if oauthproto.IsAuthorizationGrantJWT(typ) {
 		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
+	}
+	if v.requireAccessTokenType && !oauthproto.IsJOSEType(typ, oauthproto.JWTTypeAccessToken) {
+		return "", errors.New("token typ is not at+jwt")
 	}
 
 	kid, ok := token.Header["kid"].(string)
@@ -1114,7 +1136,7 @@ func (v *TokenValidator) getKeyFromLocalProvider(ctx context.Context, token *jwt
 		return nil, nil
 	}
 
-	kid, err := validateTokenHeader(token)
+	kid, err := v.validateTokenHeader(token)
 	if err != nil {
 		return nil, err
 	}
@@ -1169,7 +1191,7 @@ func (v *TokenValidator) getKeyFromJWKS(
 		return nil, false, fmt.Errorf("JWKS registration failed: %w", err)
 	}
 
-	kid, err := validateTokenHeader(token)
+	kid, err := v.validateTokenHeader(token)
 	if err != nil {
 		return nil, false, err
 	}

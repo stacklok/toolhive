@@ -83,8 +83,12 @@ func NewIncomingAuthMiddleware(
 
 	switch cfg.Type {
 	case "oidc":
+		var validatorOpts []auth.TokenValidatorOption
+		if options.requireAccessTokenType {
+			validatorOpts = append(validatorOpts, auth.WithRequiredAccessTokenType())
+		}
 		authMiddleware, authInfoHandler, err = newOIDCAuthMiddleware(
-			ctx, cfg.OIDC, upstreamReader, keyProvider, embeddedAuthServerIssuer, options.callBinding)
+			ctx, cfg.OIDC, upstreamReader, keyProvider, embeddedAuthServerIssuer, options.callBinding, validatorOpts...)
 	case "local":
 		authMiddleware, authInfoHandler, err = newLocalAuthMiddleware(ctx)
 	case "anonymous":
@@ -140,7 +144,8 @@ func NewIncomingAuthMiddleware(
 type IncomingAuthOption func(*incomingAuthOptions)
 
 type incomingAuthOptions struct {
-	callBinding *callbinding.Binding
+	callBinding            *callbinding.Binding
+	requireAccessTokenType bool
 }
 
 // WithCallBinding gives the OIDC token validator the call binding that the
@@ -151,6 +156,17 @@ type incomingAuthOptions struct {
 func WithCallBinding(binding *callbinding.Binding) IncomingAuthOption {
 	return func(o *incomingAuthOptions) {
 		o.callBinding = binding
+	}
+}
+
+// WithRequiredAccessTokenType makes the OIDC token validator refuse a JWT
+// whose typ is not at+jwt (auth.WithRequiredAccessTokenType). Set it when the
+// issuer signs its access tokens with typ at+jwt, for example an embedded auth
+// server run with WithAccessTokenType("at+jwt"). It has no effect on local or
+// anonymous incoming auth.
+func WithRequiredAccessTokenType() IncomingAuthOption {
+	return func(o *incomingAuthOptions) {
+		o.requireAccessTokenType = true
 	}
 }
 
@@ -247,6 +263,7 @@ func newOIDCAuthMiddleware(
 	keyProvider keys.PublicKeyProvider,
 	embeddedAuthServerIssuer string,
 	callBinding *callbinding.Binding,
+	validatorOpts ...auth.TokenValidatorOption,
 ) (func(http.Handler) http.Handler, http.Handler, error) {
 	if oidcCfg == nil {
 		return nil, nil, fmt.Errorf("OIDC configuration required when Type='oidc'")
@@ -284,6 +301,7 @@ func newOIDCAuthMiddleware(
 	if callBinding != nil {
 		opts = append(opts, callBinding.TokenValidatorOption())
 	}
+	opts = append(opts, validatorOpts...)
 
 	// pkg/auth.GetAuthenticationMiddleware now returns middleware that creates Identity
 	authMw, authInfo, err := auth.GetAuthenticationMiddleware(ctx, oidcConfig, opts...)

@@ -480,7 +480,9 @@ func writeTestServerCert(t *testing.T, server *httptest.Server) string {
 
 // TestTokenValidator_AuthorizationGrantTypeWithoutAudience pins that a validator
 // with no audience configured, which skips the audience check, still refuses a
-// token typed as an ID-JAG or WAG on both key lookup paths (RFC 8725 Section 3.12).
+// token typed as an ID-JAG or WAG on both key lookup paths (RFC 8725 Section 3.12),
+// and that WithRequiredAccessTokenType accepts only an at+jwt typ (RFC 9068
+// Section 4).
 func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	t.Parallel()
 
@@ -497,7 +499,7 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
 	t.Cleanup(jwksServer.Close)
 
-	newValidator := func(t *testing.T, withKeyProvider bool) *TokenValidator {
+	newValidator := func(t *testing.T, withKeyProvider, requireATJWT bool) *TokenValidator {
 		t.Helper()
 		ctrl := gomock.NewController(t)
 		mockEnv := envmocks.NewMockReader(ctrl)
@@ -509,6 +511,9 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 				{KeyID: testKeyID, Algorithm: "RS256", PublicKey: &privateKey.PublicKey},
 			}, nil).AnyTimes()
 			opts = append(opts, WithKeyProvider(provider))
+		}
+		if requireATJWT {
+			opts = append(opts, WithRequiredAccessTokenType())
 		}
 		validator, err := NewTokenValidator(context.Background(), TokenValidatorConfig{
 			Issuer:         "test-issuer",
@@ -529,20 +534,29 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 		{name: "local key provider", withKeyProvider: true},
 	}
 	types := []struct {
-		name    string
-		typ     string
-		omitTyp bool
-		wantErr bool
+		name         string
+		typ          any
+		omitTyp      bool
+		requireATJWT bool
+		wantErr      string
 	}{
-		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
-		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
+		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: "ID-JAG"},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: "ID-JAG"},
 		{name: "absent typ", omitTyp: true},
+		{name: "JWT typ", typ: "JWT"},
+		{name: "at+jwt required/ID-JAG typ", typ: "oauth-id-jag+jwt", requireATJWT: true, wantErr: "ID-JAG"},
+		{name: "at+jwt required/at+jwt typ", typ: "at+jwt", requireATJWT: true},
+		{name: "at+jwt required/application/at+jwt typ", typ: "application/at+jwt", requireATJWT: true},
+		{name: "at+jwt required/at+JWT typ", typ: "at+JWT", requireATJWT: true},
+		{name: "at+jwt required/JWT typ", typ: "JWT", requireATJWT: true, wantErr: "not at+jwt"},
+		{name: "at+jwt required/absent typ", omitTyp: true, requireATJWT: true, wantErr: "not at+jwt"},
+		{name: "at+jwt required/non-string typ", typ: 42, requireATJWT: true, wantErr: "not at+jwt"},
 	}
 	for _, lookup := range lookups {
 		for _, tc := range types {
 			t.Run(lookup.name+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
-				validator := newValidator(t, lookup.withKeyProvider)
+				validator := newValidator(t, lookup.withKeyProvider, tc.requireATJWT)
 
 				token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
 					"iss": "test-issuer",
@@ -559,9 +573,9 @@ func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 				require.NoError(t, err)
 
 				claims, err := validator.ValidateToken(context.Background(), tokenString)
-				if tc.wantErr {
+				if tc.wantErr != "" {
 					require.Error(t, err)
-					require.Contains(t, err.Error(), "ID-JAG")
+					require.Contains(t, err.Error(), tc.wantErr)
 					require.NotContains(t, err.Error(), tokenString)
 					require.Nil(t, claims)
 					return

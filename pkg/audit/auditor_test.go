@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -1081,8 +1082,8 @@ func TestResponseWriterCapture(t *testing.T) {
 	n, err = rw.Write([]byte("more data"))
 	assert.NoError(t, err)
 	assert.Equal(t, 9, n)
-	// Should not capture more data due to size limit
-	assert.Equal(t, "test", rw.body.String())
+	assert.Nil(t, rw.body)
+	assert.True(t, rw.bodyOversized)
 }
 
 func TestResponseWriterStatusCode(t *testing.T) {
@@ -1472,6 +1473,86 @@ func newToolsCallRequest() *http.Request {
 		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"target_tool","arguments":{}}}`))
 	req.Header.Set("Content-Type", "application/json")
 	return req
+}
+
+func TestMiddlewareReadErrorDoesNotMarkRequestOversized(t *testing.T) {
+	t.Parallel()
+	auditor, logs := newBufferAuditorWithConfig(t, &Config{IncludeRequestData: true, MaxDataSize: 10})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", iotest.ErrReader(io.ErrUnexpectedEOF))
+	auditor.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(httptest.NewRecorder(), req)
+	events := decodeAuditEvents(t, logs)
+	require.Len(t, events, 1)
+	extra := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+	assert.NotContains(t, extra, "request_body_omitted_reason")
+	assert.NotContains(t, events[0], "data")
+}
+
+func TestMiddlewareOmitsOversizedBodies(t *testing.T) {
+	t.Parallel()
+	const limit = 10
+	const errorResponse = `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"failed"}}`
+	for _, tc := range []struct {
+		name, request string
+		chunks        []string
+		capture       bool
+		outcome       string
+	}{
+		{"one write", "ok", []string{"abcdefghijklmnop"}, true, OutcomeSuccess},
+		{"split writes", "ok", []string{"abcdef", "ghijklmn", "op"}, true, OutcomeSuccess},
+		{"request one over", "abcdefghijk", []string{"ok"}, true, OutcomeSuccess},
+		{"exact limit", "abcdefghij", []string{"abcd", "efghij"}, true, OutcomeSuccess},
+		{"both one over", "abcdefghijk", []string{"abcdefghij", "k"}, true, OutcomeSuccess},
+		{"empty", "", nil, true, OutcomeSuccess},
+		{"disabled", "abcdefghijk", []string{"abcdefghijk"}, false, OutcomeSuccess},
+		{"application error", "ok", []string{errorResponse[:8], errorResponse[8:]}, true, OutcomeApplicationError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, logs := newBufferAuditorWithConfig(t, &Config{
+				IncludeRequestData: tc.capture, IncludeResponseData: tc.capture, MaxDataSize: limit,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tc.request))
+			id := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "user-123"}}
+			req = req.WithContext(auth.WithIdentity(req.Context(), id))
+			client := httptest.NewRecorder()
+			auditor.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, tc.request, string(body))
+				for _, chunk := range tc.chunks {
+					n, err := io.WriteString(w, chunk)
+					require.NoError(t, err)
+					require.Equal(t, len(chunk), n)
+				}
+			})).ServeHTTP(client, req)
+			response := strings.Join(tc.chunks, "")
+			assert.Equal(t, response, client.Body.String())
+			events := decodeAuditEvents(t, logs)
+			require.Len(t, events, 1)
+			event := events[0]
+			assert.Equal(t, tc.outcome, event["outcome"])
+			assert.Equal(t, "user-123", event["subjects"].(map[string]any)[SubjectKeyUserID])
+			extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+			data, _ := event["data"].(map[string]any)
+			for side, body := range map[string]string{"request": tc.request, "response": response} {
+				reason := side + "_body_omitted_reason"
+				if tc.capture && len(body) > limit {
+					assert.Equal(t, "max_data_size_exceeded", extra[reason])
+					assert.NotContains(t, data, side)
+				} else {
+					assert.NotContains(t, extra, reason)
+					if tc.capture && body != "" {
+						assert.Equal(t, body, data[side])
+					} else {
+						assert.NotContains(t, data, side)
+					}
+				}
+			}
+			if tc.capture && len(response) > limit {
+				assert.NotContains(t, extra, MetadataExtraKeyResponseSize)
+			}
+		})
+	}
 }
 
 // TestMiddlewareAuditsInnerChainOutcomes pins the audit-wraps-chain

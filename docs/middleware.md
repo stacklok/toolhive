@@ -746,7 +746,12 @@ Audit events are logged as structured JSON objects:
   `includeResponseData` and `maxDataSize`: an error is found whenever the
   `error` key and the opening `{` of its object fall within them, and the code
   and message are recorded when they too were read in full, otherwise they are
-  `0` and empty. Bodies on an SSE stream are not inspected.
+  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  cut short by a handler panic (including `http.ErrAbortHandler` when a client
+  disconnects mid-response), the audit middleware still records the event in a
+  `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for
+  any other panic — before re-panicking so `net/http` or an outer recovery
+  middleware handles it as usual.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)

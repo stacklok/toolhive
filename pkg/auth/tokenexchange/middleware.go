@@ -83,7 +83,7 @@ type Config struct {
 
 	// ExternalTokenHeaderName is the name of the custom header to use when HeaderStrategy is "custom"
 	ExternalTokenHeaderName string `json:"external_token_header_name,omitempty"`
-}
+} // @name tokenexchange.Config
 
 // injectionFunc is a function that injects a token into an HTTP request
 type injectionFunc func(*http.Request, string) error

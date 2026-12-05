@@ -6,7 +6,7 @@
 // This file contains:
 //   - Unified backend discoverer implementation (works with both CLI and Kubernetes)
 //   - Factory function to create BackendDiscoverer based on runtime environment
-//   - WorkloadDiscoverer interface and implementations are in pkg/vmcp/workloads
+//   - The workload Discoverer contract is in pkg/vmcp/discovery
 //
 // The BackendDiscoverer interface is defined in aggregator.go.
 package aggregator
@@ -17,19 +17,17 @@ import (
 	"log/slog"
 	"sort"
 
-	rt "github.com/stacklok/toolhive/pkg/container/runtime"
-	"github.com/stacklok/toolhive/pkg/groups"
+	groups "github.com/stacklok/toolhive/pkg/groups/types"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward/wirefmt"
-	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
-	workloadsmgr "github.com/stacklok/toolhive/pkg/workloads"
 )
 
 // backendDiscoverer discovers backend MCP servers using a WorkloadDiscoverer.
 // This is a unified discoverer that works with both CLI and Kubernetes workloads.
 type backendDiscoverer struct {
-	workloadsManager workloads.Discoverer
+	workloadsManager discovery.Discoverer
 	groupsManager    groups.Manager
 	authConfig       *config.OutgoingAuthConfig
 	staticBackends   []config.StaticBackendConfig // Pre-configured backends for static mode
@@ -51,7 +49,7 @@ type backendDiscoverer struct {
 // The authConfig parameter configures authentication for discovered backends.
 // If nil, backends will have no authentication configured.
 func NewUnifiedBackendDiscoverer(
-	workloadsManager workloads.Discoverer,
+	workloadsManager discovery.Discoverer,
 	groupsManager groups.Manager,
 	authConfig *config.OutgoingAuthConfig,
 ) BackendDiscoverer {
@@ -88,7 +86,8 @@ func NewUnifiedBackendDiscovererWithStaticBackends(
 
 // NewBackendDiscoverer creates a unified BackendDiscoverer based on the runtime environment.
 // It automatically detects whether to use CLI (Docker/Podman) or Kubernetes workloads
-// and creates the appropriate WorkloadDiscoverer implementation.
+// and creates the appropriate WorkloadDiscoverer implementation, which requires
+// pkg/vmcp/discovery/environment to be linked in.
 //
 // Parameters:
 //   - ctx: Context for creating managers
@@ -103,21 +102,9 @@ func NewBackendDiscoverer(
 	groupsManager groups.Manager,
 	authConfig *config.OutgoingAuthConfig,
 ) (BackendDiscoverer, error) {
-	var workloadDiscoverer workloads.Discoverer
-
-	if rt.IsKubernetesRuntime() {
-		k8sDiscoverer, err := workloads.NewK8SDiscoverer() // Uses detected namespace for CLI usage
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Kubernetes workload discoverer: %w", err)
-		}
-		workloadDiscoverer = k8sDiscoverer
-	} else {
-		manager, err := workloadsmgr.NewManager(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create workload manager: %w", err)
-		}
-		// Wrap CLI manager with adapter to implement Discoverer interface
-		workloadDiscoverer = workloadsmgr.NewDiscovererAdapter(manager)
+	workloadDiscoverer, err := discovery.NewRuntimeDiscoverer(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return NewUnifiedBackendDiscoverer(workloadDiscoverer, groupsManager, authConfig), nil
 }

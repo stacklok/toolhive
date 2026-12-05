@@ -26,7 +26,6 @@ import (
 
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/auth/oauth"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -1055,7 +1054,7 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 // every hop. Callers set blockPrivateIPs when the operator-configured target is
 // public; when the operator deliberately targets an internal network it is
 // false so legitimately-internal auth metadata stays reachable.
-func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivateIPs bool) (*auth.RFC9728AuthInfo, error) {
+func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivateIPs bool) (*oauthproto.RFC9728AuthInfo, error) {
 	if metadataURL == "" {
 		return nil, fmt.Errorf("metadata URL is empty")
 	}
@@ -1109,7 +1108,7 @@ func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivate
 
 	// Parse the metadata
 	const maxResponseSize = 1024 * 1024 // 1MB limit
-	var metadata auth.RFC9728AuthInfo
+	var metadata oauthproto.RFC9728AuthInfo
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseSize)).Decode(&metadata); err != nil {
 		return nil, fmt.Errorf("failed to parse metadata: %w", err)
 	}

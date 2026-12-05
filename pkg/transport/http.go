@@ -20,6 +20,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	transporterrors "github.com/stacklok/toolhive/pkg/transport/errors"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
@@ -32,7 +33,7 @@ const (
 	// LocalhostName is the standard hostname for localhost
 	LocalhostName = "localhost"
 	// LocalhostIPv4 is the standard IPv4 address for localhost
-	LocalhostIPv4 = "127.0.0.1"
+	LocalhostIPv4 = types.LocalhostIPv4
 )
 
 // HTTPTransport implements the Transport interface using Server-Sent/Streamable Events.

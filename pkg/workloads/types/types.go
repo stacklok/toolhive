@@ -16,7 +16,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/state"
-	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -95,7 +94,7 @@ func WorkloadFromContainerInfo(container *runtime.ContainerInfo, runConfigStore 
 	// Generate URL for the MCP server
 	url := ""
 	if port > 0 {
-		url = transport.GenerateMCPServerURL(tType.String(), runConfig.ProxyMode, transport.LocalhostIPv4, port, name, "")
+		url = types.GenerateMCPServerURL(tType.String(), runConfig.ProxyMode, types.LocalhostIPv4, port, name, "")
 	}
 
 	// Filter out standard ToolHive labels to show only user-defined labels

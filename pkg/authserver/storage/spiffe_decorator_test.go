@@ -247,7 +247,7 @@ func TestSPIFFEStorageDecoratorPlaceholderResourcesRoundTripThroughRedis(t *test
 
 	readBack, err := raw.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err)
-	rc, ok := readBack.(resourceScopedClient)
+	rc, ok := readBack.(ResourceScopedClient)
 	require.True(t, ok, "placeholder read back from raw Redis storage must still expose Resources()")
 	assert.Equal(t, []string{"https://mcp.example.com"}, rc.Resources())
 }
@@ -268,7 +268,7 @@ func TestSPIFFEStorageDecoratorPlaceholderIdentityRoundTripThroughRedis(t *testi
 
 	readBack, err := raw.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err)
-	identity, ok := readBack.(spiffeIdentityClient)
+	identity, ok := readBack.(SPIFFEIdentityClient)
 	require.True(t, ok, "placeholder read back from raw Redis storage must still expose IdentityFingerprint()")
 	assert.Equal(t, "identity-a", identity.IdentityFingerprint())
 }

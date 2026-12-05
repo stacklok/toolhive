@@ -347,6 +347,36 @@ func TestCallback_NonFatalSecondaryLeg_AuthorizeURLFailureSkips(t *testing.T) {
 	}
 }
 
+// An optional upstream that is still unavailable refuses its leg like any other
+// failure to build the authorization URL: skipped under NonFatalSecondaryLegs,
+// temporarily_unavailable otherwise.
+//
+//nolint:paralleltest // mutates the process-global slog default
+func TestCallback_NonFatalSecondaryLeg_UnavailableOptionalUpstream(t *testing.T) {
+	for _, nonFatal := range []bool{true, false} {
+		t.Run(fmt.Sprintf("nonFatal=%v", nonFatal), func(t *testing.T) {
+			records := captureWarnings(t)
+			handler, storState, mocks := threeLegSetup(t, nonFatal)
+			mocks["provider-3"].authURLErr = fmt.Errorf("upstream %q: %w", "provider-3", upstream.ErrUpstreamUnavailable)
+			const sessionID = "unavailable-session"
+			seedToken(storState, sessionID, "provider-2")
+
+			cookie := bindPending(t, storState, "leg1", firstLegPending(sessionID))
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newCallbackRequest("code=leg1-code&state=leg1", cookie))
+
+			if nonFatal {
+				assert.Equal(t, []map[string]any{skipRecord("provider-3", "authorization_url")}, skipRecords(records()))
+				requireCodeIssued(t, rec)
+			} else {
+				assert.Empty(t, skipRecords(records()))
+				requireClientError(t, rec, "temporarily_unavailable")
+			}
+			assert.Empty(t, storState.pendingAuths, "no pending is left behind for the unavailable leg")
+		})
+	}
+}
+
 func TestNextMissingUpstream_IgnoresSkippedLegs(t *testing.T) {
 	t.Parallel()
 

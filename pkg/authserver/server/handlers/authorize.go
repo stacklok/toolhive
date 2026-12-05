@@ -304,9 +304,9 @@ func (h *Handler) beginUpstream(ctx context.Context, w http.ResponseWriter, req 
 		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("upstream provider not configured"))
 		return
 	}
-	leg, hint, err := h.startUpstreamLeg(ctx, provider, pending)
+	leg, rfcErr, err := h.startUpstreamLeg(ctx, provider, pending)
 	if err != nil {
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint(hint))
+		h.provider.WriteAuthorizeError(ctx, w, ar, rfcErr)
 		return
 	}
 	h.setBrowserBindingCookie(w, leg.state, leg.bindingValue)
@@ -322,11 +322,11 @@ type upstreamLegStart struct {
 }
 
 // startUpstreamLeg stores a copy of pending under fresh per-leg secrets and
-// builds the upstream authorization URL. On failure it returns the hint the
+// builds the upstream authorization URL. On failure it returns the error the
 // caller shows, and nothing is left stored.
 func (h *Handler) startUpstreamLeg(
 	ctx context.Context, provider upstream.OAuth2Provider, pending *storage.PendingAuthorization,
-) (*upstreamLegStart, string, error) {
+) (*upstreamLegStart, *fosite.RFC6749Error, error) {
 	secrets := newUpstreamAuthSecrets()
 	binding := newBrowserBinding()
 	next := *pending
@@ -336,7 +336,7 @@ func (h *Handler) startUpstreamLeg(
 	next.BrowserBindingHash = binding.hash
 	if err := h.storage.StorePendingAuthorization(ctx, secrets.State, &next); err != nil {
 		slog.Error("failed to store pending authorization", "error", err)
-		return nil, "failed to store authorization request", err
+		return nil, fosite.ErrServerError.WithHint("failed to store authorization request"), err
 	}
 	var authOpts []upstream.AuthorizationOption
 	if secrets.Nonce != "" {
@@ -344,11 +344,40 @@ func (h *Handler) startUpstreamLeg(
 	}
 	upstreamURL, err := provider.AuthorizationURL(secrets.State, secrets.PKCEChallenge, authOpts...)
 	if err != nil {
-		slog.Error("failed to build upstream authorization URL", "error", err)
 		_ = h.storage.DeletePendingAuthorization(ctx, secrets.State)
-		return nil, "failed to build authorization URL", err
+		return nil, authorizationURLError(pending.UpstreamProviderName, err), err
 	}
-	return &upstreamLegStart{state: secrets.State, bindingValue: binding.value, redirectURL: upstreamURL}, "", nil
+	return &upstreamLegStart{state: secrets.State, bindingValue: binding.value, redirectURL: upstreamURL}, nil, nil
+}
+
+// authorizationURLError logs a failed AuthorizationURL for the named upstream
+// and returns the error to send to the client: unavailableUpstreamError for an
+// optional upstream that is still unavailable, server_error for anything else.
+func authorizationURLError(upstreamName string, err error) *fosite.RFC6749Error {
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		return unavailableUpstreamError(upstreamName)
+	}
+	slog.Error("failed to build upstream authorization URL", "upstream", upstreamName, "error", err)
+	return fosite.ErrServerError.WithHint("failed to build authorization URL")
+}
+
+// unavailableUpstreamError returns the error for a request that reached an
+// optional upstream whose provider is still unavailable after a failed
+// startup discovery: temporarily_unavailable naming the upstream, so the
+// client can tell a transient outage from a server fault. Every path that
+// reaches the placeholder (the authorization URL of the first or a later leg,
+// and the code exchange on the callback) answers the same way. It logs at
+// DEBUG only: the outage is already logged at WARN at startup and
+// periodically while it is retried, and a caller can trigger this line at
+// request rate.
+func unavailableUpstreamError(upstreamName string) *fosite.RFC6749Error {
+	slog.Debug("refused authorization through an unavailable optional upstream",
+		"upstream", upstreamName)
+	// The configured name, not DisplayName: names are validated DNS labels,
+	// while DisplayName is free text that is only sanitized where the
+	// consent page renders it.
+	return fosite.ErrTemporarilyUnavailable.WithHintf(
+		"The upstream identity provider %q is temporarily unavailable.", upstreamName)
 }
 
 // writeAuthorizeRequestError answers a failed NewAuthorizeRequest: 429 when the

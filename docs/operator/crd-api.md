@@ -2569,13 +2569,32 @@ _Appears in:_
 
 
 
+#### api.v1beta1.JWTBearerClaimMatch
+
+
+
+JWTBearerClaimMatch names one top-level claim of a verified assertion and a
+value. Names and values compare exactly and are case-sensitive. A subject
+binding's claim matches a string equal to Value or an array of strings
+containing it; a tenantClaim matches only a string equal to Value.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the claim name. |  | MaxLength: 256 <br />MinLength: 1 <br />Required: \{\} <br /> |
+| `value` _string_ | Value is the claim value to match. See the type description for how a<br />subject binding and a tenantClaim compare it. |  | MaxLength: 256 <br />MinLength: 1 <br />Required: \{\} <br /> |
+
+
 #### api.v1beta1.JWTBearerGrantConfig
 
 
 
 JWTBearerGrantConfig limits RFC 7523 JWT-bearer assertions for one trusted
-issuer. Each assertion subject must have an exact binding and request exactly
-one of that binding's allowed resources.
+issuer. Each assertion must match a binding, by exact subject or (WAG only) by
+an asserted claim, and request one of that binding's allowed resources.
 
 
 
@@ -2586,9 +2605,11 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Required: \{\} <br />Type: string <br /> |
-| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject to allowed RFC 8707<br />resources. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
-| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. A configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
-| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" is listed explicitly and acceptedAudiences is set, it must<br />include this AS's own issuer identifier (the ID-JAG's "aud" per<br />draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the<br />token endpoint URL. When acceptedAudiences is empty the issuer is<br />accepted by default, unless it is also listed as an allowed audience<br />(resource), which fails startup. Subject bindings are shared between both forms, so<br />each binding also authorizes a plain jwt-bearer assertion from that<br />subject whenever "jwt_bearer" is accepted. |  | MaxItems: 2 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag] <br />Optional: \{\} <br /> |
+| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject, or for WAG an asserted<br />claim value, to allowed RFC 8707 resources. Matching bindings combine. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. WAG assertions use the same defaults as ID-JAG. A<br />configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,<br />it must include this AS's own issuer identifier (the assertion's "aud",<br />per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),<br />not just the token endpoint URL. When acceptedAudiences is empty the<br />issuer is accepted by default, unless it is also listed as an allowed<br />audience (resource), which fails startup. Subject bindings are shared between the<br />listed forms, so each binding also authorizes a plain jwt-bearer assertion<br />from that subject whenever "jwt_bearer" is accepted. When both<br />"jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or<br />empty, because a configured list would also let plain assertions name the<br />issuer.<br />"wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is<br />never part of the default. Claim bindings require exactly ["wag"]. Each<br />assertion is single use by jti; with in-memory auth server storage that<br />holds per pod, so use Redis storage when the server runs more than one<br />replica. |  | MaxItems: 3 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag wag] <br />Optional: \{\} <br /> |
+| `tenantClaim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | TenantClaim names the claim that tells this server's tenant apart from<br />the other customers of a shared agent platform issuer. Every WAG from<br />this issuer is refused unless the claim, taken from the verified<br />assertion, is a JSON string exactly equal to value, before any subject<br />or claim binding is evaluated. The comparison is case-sensitive, with no<br />trimming or normalization; arrays (even with one element), numbers,<br />booleans, null, objects and a missing claim never match. Unlike claim<br />bindings, a tenant claim does not match array members.<br />Use it when the issuer is shared by several customers (the usual case for<br />an agent platform). Prefer the platform's partition claim, such as<br />"tenant", and an immutable identifier over a display name. Be careful with<br />claims the customer can set themselves, such as aud_tenant. Use a value<br />that belongs to one customer only: a value that several customers of the<br />platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires<br />acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive<br />with singleTenantIssuer. No subject binding may select on this claim name;<br />the auth server refuses that when it validates the policy. |  | Optional: \{\} <br /> |
+| `singleTenantIssuer` _boolean_ | SingleTenantIssuer declares that this issuer signs assertions for this<br />server's tenant only (for example a dedicated issuer URL per customer), so<br />no tenant claim is needed. Use it instead of tenantClaim only when the<br />issuer URL itself identifies the tenant. Requires wag in<br />acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with<br />this field) and is mutually exclusive with tenantClaim. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.JWTBearerInboundGrantConfig
@@ -2622,11 +2643,29 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `issuerRef` _string_ | IssuerRef references trustedIssuers[].name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 | `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Required: \{\} <br />Type: string <br /> |
-| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject to allowed RFC 8707<br />resources. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
-| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. A configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
-| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" is listed explicitly and acceptedAudiences is set, it must<br />include this AS's own issuer identifier (the ID-JAG's "aud" per<br />draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the<br />token endpoint URL. When acceptedAudiences is empty the issuer is<br />accepted by default, unless it is also listed as an allowed audience<br />(resource), which fails startup. Subject bindings are shared between both forms, so<br />each binding also authorizes a plain jwt-bearer assertion from that<br />subject whenever "jwt_bearer" is accepted. |  | MaxItems: 2 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag] <br />Optional: \{\} <br /> |
+| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject, or for WAG an asserted<br />claim value, to allowed RFC 8707 resources. Matching bindings combine. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. WAG assertions use the same defaults as ID-JAG. A<br />configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,<br />it must include this AS's own issuer identifier (the assertion's "aud",<br />per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),<br />not just the token endpoint URL. When acceptedAudiences is empty the<br />issuer is accepted by default, unless it is also listed as an allowed<br />audience (resource), which fails startup. Subject bindings are shared between the<br />listed forms, so each binding also authorizes a plain jwt-bearer assertion<br />from that subject whenever "jwt_bearer" is accepted. When both<br />"jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or<br />empty, because a configured list would also let plain assertions name the<br />issuer.<br />"wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is<br />never part of the default. Claim bindings require exactly ["wag"]. Each<br />assertion is single use by jti; with in-memory auth server storage that<br />holds per pod, so use Redis storage when the server runs more than one<br />replica. |  | MaxItems: 3 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag wag] <br />Optional: \{\} <br /> |
+| `tenantClaim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | TenantClaim names the claim that tells this server's tenant apart from<br />the other customers of a shared agent platform issuer. Every WAG from<br />this issuer is refused unless the claim, taken from the verified<br />assertion, is a JSON string exactly equal to value, before any subject<br />or claim binding is evaluated. The comparison is case-sensitive, with no<br />trimming or normalization; arrays (even with one element), numbers,<br />booleans, null, objects and a missing claim never match. Unlike claim<br />bindings, a tenant claim does not match array members.<br />Use it when the issuer is shared by several customers (the usual case for<br />an agent platform). Prefer the platform's partition claim, such as<br />"tenant", and an immutable identifier over a display name. Be careful with<br />claims the customer can set themselves, such as aud_tenant. Use a value<br />that belongs to one customer only: a value that several customers of the<br />platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires<br />acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive<br />with singleTenantIssuer. No subject binding may select on this claim name;<br />the auth server refuses that when it validates the policy. |  | Optional: \{\} <br /> |
+| `singleTenantIssuer` _boolean_ | SingleTenantIssuer declares that this issuer signs assertions for this<br />server's tenant only (for example a dedicated issuer URL per customer), so<br />no tenant claim is needed. Use it instead of tenantClaim only when the<br />issuer URL itself identifies the tenant. Requires wag in<br />acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with<br />this field) and is mutually exclusive with tenantClaim. |  | Optional: \{\} <br /> |
 
 
+#### api.v1beta1.JWTBearerSubjectBinding
+
+
+
+JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+resources. It matches either an exact subject or one asserted claim value.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `subject` _string_ | Subject is an exact assertion sub value. Wildcards are not supported. |  | MaxLength: 256 <br />MinLength: 1 <br />Pattern: `^[^*]+$` <br />Optional: \{\} <br /> |
+| `claim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | Claim matches a claim the agent platform asserts instead of the subject,<br />so any agent with that claim value is authorized without being listed.<br />Only allowed when acceptedAssertionTypes is exactly ["wag"]. |  | Optional: \{\} <br /> |
+| `allowedResources` _string array_ | AllowedResources is the exact set of RFC 8707 resources this binding may<br />request. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br /> |
 
 
 #### api.v1beta1.KubernetesServiceAccountOIDCConfig
@@ -5462,6 +5501,8 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `circuitLastChanged` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | CircuitLastChanged is the timestamp when the circuit breaker state last changed.<br />Empty when circuit breaker is disabled or has never changed state. |  | Optional: \{\} <br /> |
 | `consecutiveFailures` _integer_ | ConsecutiveFailures is the current count of consecutive health check failures.<br />Resets to 0 when the backend becomes healthy again. |  | Optional: \{\} <br /> |
 | `mcpRevision` _string_ | MCPRevision is the backend's negotiated MCP protocol revision<br />("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed. |  | Optional: \{\} <br /> |
+
+
 
 
 

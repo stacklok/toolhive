@@ -15,7 +15,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/exp/jsonrpc2"
 )
 
 func TestParsingMiddleware(t *testing.T) {
@@ -368,9 +367,16 @@ func TestParsingMiddlewareRejectsBodiesOnNonPOSTMethods(t *testing.T) {
 func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
 	t.Parallel()
 
-	body := `{"jsonrpc":"2.0", "id":9007199254740993, "method":"tools/call", "params":{"name":"weather","extension":{"keep":true}}}`
+	const params = `{"name": "weather", "extension":{"keep":true}}`
+	const body = `{"jsonrpc":"2.0", "id":9007199254740993, "method":"tools/call", "params":` + params + `}`
 	var forwarded []byte
 	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		parsed := GetParsedMCPRequest(r.Context())
+		require.NotNil(t, parsed)
+		assert.Equal(t, "tools/call", parsed.Method)
+		assert.Equal(t, int64(9007199254740993), parsed.ID)
+		assert.Equal(t, "weather", parsed.ResourceID)
+		assert.Equal(t, json.RawMessage(params), parsed.Params)
 		var err error
 		forwarded, err = io.ReadAll(r.Body)
 		require.NoError(t, err)
@@ -383,34 +389,37 @@ func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
 	assert.Equal(t, []byte(body), forwarded)
 }
 
-func TestParsedMCPMessage_UndecodableParamsFailsClosed(t *testing.T) {
+func TestRepublishParsedMCPRequestRejectsUndecodableParams(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name   string
-		id     jsonrpc2.ID
+		body   string
 		wantID any
-		params string
 	}{
-		{name: "exponent beyond float64", id: jsonrpc2.Int64ID(1), wantID: int64(1), params: `{"name":"echo","arguments":{"x":1e1000}}`},
-		{name: "huge integer literal", id: jsonrpc2.StringID("req-1"), wantID: "req-1", params: `{"name":"echo","arguments":{"x":` + strings.Repeat("9", 400) + `}}`},
+		{
+			name:   "exponent beyond float64",
+			body:   `{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"echo","arguments":{"x":1e1000}}}`,
+			wantID: int64(9007199254740993),
+		},
+		{
+			name:   "huge integer literal",
+			body:   `{"jsonrpc":"2.0","id":"req-1","method":"tools/call","params":{"name":"echo","arguments":{"x":` + strings.Repeat("9", 400) + `}}}`,
+			wantID: "req-1",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			msg := &jsonrpc2.Request{
-				ID:     tt.id,
-				Method: "tools/call",
-				Params: json.RawMessage(tt.params),
-			}
+			req := httptest.NewRequest(http.MethodPost, "/messages", nil)
+			republished, err := RepublishParsedMCPRequest(req, []byte(tt.body))
 
-			parsed, err := parsedMCPMessage(msg)
-
-			assert.Nil(t, parsed)
+			assert.Nil(t, republished)
 			var coded CodedError
 			require.ErrorAs(t, err, &coded)
 			assert.Equal(t, CodeInvalidRequest, coded.Code())
+			assert.EqualError(t, err, "Invalid Request")
 			var withID interface{ RequestID() any }
 			require.ErrorAs(t, err, &withID)
 			assert.Equal(t, tt.wantID, withID.RequestID())
@@ -418,19 +427,38 @@ func TestParsedMCPMessage_UndecodableParamsFailsClosed(t *testing.T) {
 	}
 }
 
-func TestParsedMCPMessage_LeadingBOM(t *testing.T) {
+func TestParsingMiddlewareInitializeParams(t *testing.T) {
 	t.Parallel()
 
-	msg, err := DecodeMessage([]byte("\xEF\xBB\xBF" +
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`))
-	require.NoError(t, err)
-	parsed, err := parsedMCPMessage(msg)
-	require.NoError(t, err)
-
-	require.NotNil(t, parsed)
-	assert.Equal(t, "tools/call", parsed.Method)
-	assert.Equal(t, int64(1), parsed.ID)
-	assert.Equal(t, "weather", parsed.ResourceID)
+	for _, tt := range []struct {
+		name      string
+		body      string
+		params    json.RawMessage
+		arguments map[string]any
+	}{
+		{name: "omitted params", body: `{"jsonrpc":"2.0","id":1,"method":"initialize"}`},
+		{
+			name:      "empty params object",
+			body:      `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			params:    json.RawMessage(`{}`),
+			arguments: map[string]any{},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler := ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				parsed := GetParsedMCPRequest(r.Context())
+				require.NotNil(t, parsed)
+				assert.Equal(t, "initialize", parsed.Method)
+				assert.Equal(t, tt.params, parsed.Params)
+				assert.Equal(t, tt.arguments, parsed.Arguments)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/messages", strings.NewReader(tt.body)))
+			assert.Equal(t, http.StatusNoContent, rec.Code)
+		})
+	}
 }
 
 func TestParsingMiddlewareRejectsBatch(t *testing.T) {
@@ -1146,13 +1174,12 @@ func TestExtractResourceAndArguments(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var params json.RawMessage
+			var params map[string]any
 			if tt.params != "" {
-				params = json.RawMessage(tt.params)
+				require.NoError(t, json.Unmarshal([]byte(tt.params), &params))
 			}
 
-			resourceID, arguments, meta, err := extractResourceAndArguments(tt.method, params)
-			require.NoError(t, err)
+			resourceID, arguments, meta := extractResourceAndArguments(tt.method, params)
 
 			assert.Equal(t, tt.expectedResourceID, resourceID)
 			if tt.expectedArguments == nil {
@@ -1681,46 +1708,37 @@ func TestShouldParseMCPRequest(t *testing.T) {
 	}
 }
 
-func TestParsedMCPMessageWithoutRequest(t *testing.T) {
+func TestParsingAndRepublishingResponses(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name         string
-		body         string
-		wantParseErr bool
-	}{
-		{
-			name:         "empty body",
-			body:         "",
-			wantParseErr: true,
-		},
-		{
-			name:         "invalid JSON",
-			body:         "not json",
-			wantParseErr: true,
-		},
-		{
-			name: "JSON-RPC response instead of request",
-			body: `{"jsonrpc":"2.0","id":1,"result":{"success":true}}`,
-		},
-		{
-			name: "JSON-RPC error instead of request",
-			body: `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error"}}`,
-		},
-	}
 
-	for _, tt := range tests {
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "result", body: `{"jsonrpc":"2.0","id":1,"result":{}}`},
+		{name: "error", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"error"}}`},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			msg, err := DecodeMessage([]byte(tt.body))
-			if tt.wantParseErr {
-				require.ErrorIs(t, err, jsonrpc2.ErrParse)
-				require.Nil(t, msg)
-				return
-			}
-			require.NoError(t, err)
-			parsed, err := parsedMCPMessage(msg)
-			require.NoError(t, err)
-			assert.Nil(t, parsed)
+			holder := &ParsedRequestHolder{}
+			req := httptest.NewRequest(http.MethodPost, "/messages", strings.NewReader(tt.body))
+			req = req.WithContext(WithParsedRequestHolder(req.Context(), holder))
+			handler := ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Nil(t, GetParsedMCPRequest(r.Context()))
+				forwarded, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, tt.body, string(forwarded))
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNoContent, rec.Code)
+			assert.Nil(t, holder.Parsed)
+
+			republished, err := RepublishParsedMCPRequest(req, []byte(tt.body))
+			require.EqualError(t, err, "republished body is not a valid JSON-RPC request")
+			assert.Nil(t, republished)
+			assert.Nil(t, holder.Parsed)
 		})
 	}
 }
@@ -1858,8 +1876,7 @@ func TestExtractResourceAndArgumentsNilParams(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			resourceID, arguments, meta, err := extractResourceAndArguments(tt.method, nil)
-			require.NoError(t, err)
+			resourceID, arguments, meta := extractResourceAndArguments(tt.method, nil)
 			assert.Equal(t, tt.expectedResourceID, resourceID)
 			assert.Nil(t, arguments)
 			assert.Nil(t, meta)
@@ -2076,8 +2093,9 @@ func TestParsingMiddlewareIntegration(t *testing.T) {
 func TestRepublishParsedMCPRequest(t *testing.T) {
 	t.Parallel()
 
-	oldBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"old-tool","arguments":{"a":1}}}`
-	newBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"new-tool","arguments":{"b":2}}}`
+	const oldBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"old-tool","arguments":{"a":1}}}`
+	const newParams = `{"name": "new-tool", "arguments":{"b":2}}`
+	const newBody = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":` + newParams + `}`
 
 	tests := []struct {
 		name          string
@@ -2098,7 +2116,7 @@ func TestRepublishParsedMCPRequest(t *testing.T) {
 				assert.Equal(t, "tools/call", parsed.Method)
 				assert.Equal(t, "new-tool", parsed.ResourceID)
 				assert.Equal(t, map[string]interface{}{"b": float64(2)}, parsed.Arguments)
-				assert.NotNil(t, parsed.Params)
+				assert.Equal(t, json.RawMessage(newParams), parsed.Params)
 				assert.Equal(t, int64(2), parsed.ID)
 				assert.False(t, parsed.IsBatch)
 			},
@@ -2116,7 +2134,7 @@ func TestRepublishParsedMCPRequest(t *testing.T) {
 			expectBatch: true,
 		},
 		{
-			name:      "valid JSON that is not a request",
+			name:      "result without ID is rejected",
 			body:      []byte(`{"jsonrpc":"2.0","result":{}}`),
 			expectErr: true,
 		},

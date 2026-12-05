@@ -28,7 +28,7 @@ import (
 )
 
 // dualEraRedisKeyPrefix is the vMCP session-storage key prefix used by this
-// spec. It must end in ':' (pkg/transport/session/session_data_storage_redis.go
+// spec. It must end in ':' (pkg/transport/session/redisstore/data_storage.go
 // requires it to avoid key collisions across tenants), and is shared as a
 // package-level constant because the concurrency and Redis-outage specs that
 // build on this one (added in later steps of this file's plan) key their own

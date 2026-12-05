@@ -199,10 +199,6 @@ type IdleConnectionCloser interface {
 // for the process lifetime; this is the leak Build fixes for its own clients
 // (see the constant block above). Setting all three fields together keeps a
 // call site from bounding two of the three by mistake.
-//
-// pkg/networking imports pkg/oauthproto, so leaf packages that oauthproto's
-// import graph reaches cannot call this without a cycle; those mirror the
-// values with a local const block instead.
 func SetIdleConnBounds(t *http.Transport) {
 	t.IdleConnTimeout = idleConnTimeout
 	t.MaxIdleConns = maxIdleConns

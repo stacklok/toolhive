@@ -2478,6 +2478,8 @@ type AuthServerStorageConfig struct {
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.addr) && self.addr.size() > 0) != has(self.sentinelConfig)",message="exactly one of addr or sentinelConfig must be set"
 // +kubebuilder:validation:XValidation:rule="!(has(self.clusterMode) && self.clusterMode) || (has(self.addr) && self.addr.size() > 0)",message="clusterMode requires addr to be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth) || !has(self.sentinelTls) || has(self.tls)",message="sentinelConfig.sentinelAuth with sentinelTls requires tls, because Sentinels discovered at runtime are dialed with the tls settings"
+// +kubebuilder:validation:XValidation:rule="!has(self.sentinelConfig) || !has(self.sentinelConfig.sentinelAuth) || !has(self.sentinelTls) || !has(self.tls) || !(has(self.tls.insecureSkipVerify) && self.tls.insecureSkipVerify) || (has(self.sentinelTls.insecureSkipVerify) && self.sentinelTls.insecureSkipVerify)",message="sentinelConfig.sentinelAuth with a verifying sentinelTls requires a verifying tls, because Sentinels discovered at runtime are dialed with the tls settings"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type RedisStorageConfig struct {
@@ -2529,6 +2531,9 @@ type RedisStorageConfig struct {
 
 	// TLS configures TLS for connections to the Redis/Valkey master or cluster nodes.
 	// Presence of this field enables TLS. Omit to use plaintext.
+	// In Sentinel mode, Sentinels discovered at runtime (not listed in
+	// sentinelConfig) are also dialed with these settings, so their certificates
+	// must validate against them for the address they announce.
 	// +optional
 	TLS *RedisTLSConfig `json:"tls,omitempty"`
 
@@ -2561,6 +2566,15 @@ type RedisSentinelConfig struct {
 	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
+
+	// SentinelAuth configures authentication to the Sentinel instances. It is
+	// independent of aclUserConfig, which applies only to the Redis data nodes.
+	// When omitted, Sentinel connections do not authenticate. Without
+	// sentinelTls, the configured Sentinels receive the password in plaintext;
+	// without tls, so do Sentinels discovered at runtime.
+	// A changed Secret takes effect after the pods restart.
+	// +optional
+	SentinelAuth *RedisACLUserConfig `json:"sentinelAuth,omitempty"`
 }
 
 // SentinelServiceRef references a Kubernetes Service for Sentinel discovery.

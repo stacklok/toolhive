@@ -118,6 +118,37 @@ storage:
     writeTimeout: "3s"
 ```
 
+#### Sentinel Authentication
+
+If your Sentinels require a password (`requirepass` or ACL users on the Sentinel instances), set `sentinelConfig.sentinelAuth`. It uses the same shape as `aclUserConfig` but applies only to Sentinel connections; `aclUserConfig` keeps authenticating the Redis data nodes.
+
+```yaml
+storage:
+  type: redis
+  redis:
+    sentinelConfig:
+      masterName: mymaster
+      sentinelAddrs:
+        - "redis-sentinel-0.redis-sentinel:26379"
+      sentinelAuth:
+        usernameSecretRef:          # optional; omit for password-only AUTH
+          name: redis-sentinel-credentials
+          key: username
+        passwordSecretRef:
+          name: redis-sentinel-credentials
+          key: password
+    aclUserConfig:
+      passwordSecretRef:
+        name: redis-credentials
+        key: password
+```
+
+- **Before:** the auth server never authenticated to Sentinels, so Sentinels had to accept unauthenticated clients. A Sentinel that requires a password rejected the connection with `NOAUTH`.
+- **After:** with `sentinelAuth`, the auth server authenticates to every Sentinel with these credentials. Without it, nothing changes.
+- The operator passes the credentials as environment variables from the Secret. A changed Secret takes effect after the pods restart.
+- Without `sentinelTls`, the configured Sentinels receive the password in plaintext; without `tls`, so do Sentinels discovered at runtime.
+- The Redis client also connects to Sentinels it discovers at runtime (from `SENTINEL SENTINELS`), under the address they announce. Those connections use the `tls` settings of the data nodes, not `sentinelTls`, so their certificates must validate against `tls` for that address, and they receive the `tls` client certificate, if any. For this reason the API server rejects `sentinelAuth` with `sentinelTls` but without `tls`, and with a verifying `sentinelTls` but `tls.insecureSkipVerify: true`.
+
 #### Sentinel Service Discovery
 
 Instead of listing Sentinel addresses directly, you can reference a Kubernetes Service. The operator resolves the Service's Endpoints to discover Sentinel instances automatically.
@@ -568,6 +599,7 @@ Provider-identity rows record the upstream `issuer` and `subject_claim` that cre
 | `sentinelAddrs` | `[]string` | One of addrs/service | — | Direct Sentinel host:port addresses |
 | `sentinelService` | `SentinelServiceRef` | One of addrs/service | — | Kubernetes Service for Sentinel discovery |
 | `db` | `int32` | No | `0` | Redis database number |
+| `sentinelAuth` | `RedisACLUserConfig` | No | — | Credentials for Sentinel connections, separate from `aclUserConfig`. See [Sentinel Authentication](#sentinel-authentication). |
 
 ### SentinelServiceRef (CRD)
 

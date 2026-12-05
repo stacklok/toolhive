@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"testing"
@@ -55,6 +56,7 @@ func populatedLegacyConfig() *Config {
 		UsageMetricsMiddleware:  passthrough,
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
+		AuditLogger:             testAuditLogger,
 		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
@@ -66,6 +68,10 @@ func populatedLegacyConfig() *Config {
 // stubSubjectEnricher is a non-nil audit.SubjectEnricher for the field-mapping
 // tests; its output is never inspected here.
 func stubSubjectEnricher(context.Context) map[string]string { return nil }
+
+// testAuditLogger is a non-nil audit logger for the field-mapping tests; it is
+// never written to here.
+var testAuditLogger = slog.New(slog.DiscardHandler)
 
 func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	t.Parallel()
@@ -103,6 +109,7 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	assert.Same(t, cfg.TelemetryProvider, got.TelemetryProvider)
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
+	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
 
 	// Collaborators passed in (not on server.Config) — threaded through, not from cfg.
 	assert.Same(t, registry, got.BackendRegistry)
@@ -123,6 +130,7 @@ func TestDeriveServerConfigPropagatesNilCrossCutting(t *testing.T) {
 	assert.Nil(t, got.TelemetryProvider)
 	assert.Nil(t, got.AuditConfig)
 	assert.Nil(t, got.AuditSubjectEnricher)
+	assert.Nil(t, got.AuditLogger)
 	assert.Nil(t, got.BackendRegistry)
 	assert.Nil(t, got.SessionManagerConfig)
 }
@@ -156,6 +164,7 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 		TelemetryProvider:    &telemetry.Provider{},
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
+		AuditLogger:          testAuditLogger,
 		HealthMonitorConfig:  &health.MonitorConfig{},
 	}
 	agg := aggmocks.NewMockAggregator(ctrl)
@@ -186,6 +195,7 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	assert.Same(t, cfg.TelemetryProvider, got.TelemetryProvider)
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
+	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
 }
 
 func TestDeriveCoreConfigCopiesConnectAnswerer(t *testing.T) {
@@ -253,6 +263,7 @@ func TestDeriveCoreConfigMapsAllFields(t *testing.T) {
 		TelemetryProvider:    &telemetry.Provider{},
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
+		AuditLogger:          testAuditLogger,
 		HealthMonitorConfig:  &health.MonitorConfig{},
 		ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
 			return nil, nil

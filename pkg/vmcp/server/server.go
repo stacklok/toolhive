@@ -240,6 +240,16 @@ type Config struct {
 	// AuditConfig is nil. See audit.SubjectEnricher.
 	AuditSubjectEnricher audit.SubjectEnricher
 
+	// AuditLogger optionally receives the events of both auditors, the
+	// per-request MCP events and the composite-tool workflow events, instead
+	// of the auditors' own stdout or log file logger. It lets an embedder route
+	// them through its own audit handler. It is set from Go only, has no effect
+	// when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
+	// strategy are written by their own logger and do not reach it. See
+	// audit.WithLogger.
+	AuditLogger *slog.Logger
+
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
 	HealthMonitorConfig *health.MonitorConfig
@@ -917,6 +927,7 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 			s.config.AuditConfig,
 			"streamable-http", // vMCP uses streamable HTTP transport
 			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
+			audit.WithLogger(s.config.AuditLogger),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)

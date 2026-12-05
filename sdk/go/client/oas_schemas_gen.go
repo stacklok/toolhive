@@ -3038,11 +3038,16 @@ type AuthenticationTokenResponseMappingRunConfig struct {
 	// Sign-in fails when the authorization code response has nothing at this path;
 	// a refresh response without it falls back to the top-level access_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. At sign-in, a refresh token,
+	// expiry or scope missing at its path is left unset rather than taken from
+	// the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
 	ScopePath OptString `json:"scope_path"`
 }
 

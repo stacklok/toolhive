@@ -1762,13 +1762,18 @@ type TokenResponseMappingRunConfig struct {
 	// a refresh response without it falls back to the top-level access_token.
 	AccessTokenPath string `json:"access_token_path" yaml:"access_token_path"`
 
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
 	ScopePath string `json:"scope_path,omitempty" yaml:"scope_path,omitempty"`
 
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. At sign-in, a refresh token,
+	// expiry or scope missing at its path is left unset rather than taken from
+	// the top level of the response.
 	RefreshTokenPath string `json:"refresh_token_path,omitempty" yaml:"refresh_token_path,omitempty"`
 
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token.
 	ExpiresInPath string `json:"expires_in_path,omitempty" yaml:"expires_in_path,omitempty"`
 }
 

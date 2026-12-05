@@ -2258,17 +2258,21 @@ type TokenResponseMapping struct {
 	AccessTokenPath string `json:"accessTokenPath"`
 
 	// ScopePath is the dot-notation path to the scope string in the response.
-	// If not specified, defaults to "scope".
+	// If not specified, defaults to "scope" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.scope").
 	// +optional
 	ScopePath string `json:"scopePath,omitempty"`
 
 	// RefreshTokenPath is the dot-notation path to the refresh token in the response.
-	// If not specified, defaults to "refresh_token".
+	// If not specified, defaults to "refresh_token" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+	// At sign-in, a refresh token, expiry or scope missing at its path is left
+	// unset rather than taken from the top level of the response.
 	// +optional
 	RefreshTokenPath string `json:"refreshTokenPath,omitempty"`
 
 	// ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-	// If not specified, defaults to "expires_in".
+	// If not specified, defaults to "expires_in" next to the access token.
 	// +optional
 	ExpiresInPath string `json:"expiresInPath,omitempty"`
 }

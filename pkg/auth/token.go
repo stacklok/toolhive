@@ -1177,6 +1177,12 @@ func (v *TokenValidator) getKeyFromJWKS(
 	// Get the key set from the JWKS.
 	keySet, err := v.jwksClient.Lookup(ctx, v.jwksURL)
 	if err != nil {
+		if v.keyProvider != nil {
+			return nil, false, fmt.Errorf(
+				"key ID %s could not be resolved by the local key provider and JWKS lookup failed: %w",
+				kid, err,
+			)
+		}
 		return nil, false, fmt.Errorf("failed to lookup JWKS: %w", err)
 	}
 

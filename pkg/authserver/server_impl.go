@@ -104,6 +104,29 @@ func DefaultUpstreamFactory(ctx context.Context, cfg *UpstreamConfig) (upstream.
 	}
 }
 
+// effectiveUpstreamConfig returns an upstream config with the server-wide
+// InsecureAllowHTTP flag ORed into the provider-specific config, matching
+// validateUpstreamType. It returns a shallow copy when the flag needs to be
+// promoted so the caller's Config.Upstreams slice and nested configs are never
+// mutated.
+func effectiveUpstreamConfig(up *UpstreamConfig, insecureAllowHTTP bool) *UpstreamConfig {
+	if !insecureAllowHTTP {
+		return up
+	}
+	upCopy := *up
+	if upCopy.OIDCConfig != nil && !upCopy.OIDCConfig.InsecureAllowHTTP {
+		c := *upCopy.OIDCConfig
+		c.InsecureAllowHTTP = true
+		upCopy.OIDCConfig = &c
+	}
+	if upCopy.OAuth2Config != nil && !upCopy.OAuth2Config.InsecureAllowHTTP {
+		c := *upCopy.OAuth2Config
+		c.InsecureAllowHTTP = true
+		upCopy.OAuth2Config = &c
+	}
+	return &upCopy
+}
+
 // buildUpstreams constructs the ordered upstream provider list using
 // cfg.UpstreamFactory, or DefaultUpstreamFactory when the caller supplied none.
 // A required upstream that fails to construct aborts the whole list — but the
@@ -117,7 +140,7 @@ func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, 
 	}
 	upstreams := make([]handlers.NamedUpstream, 0, len(cfg.Upstreams))
 	for i := range cfg.Upstreams {
-		upCfg := &cfg.Upstreams[i]
+		upCfg := effectiveUpstreamConfig(&cfg.Upstreams[i], cfg.InsecureAllowHTTP)
 		slog.Debug("creating upstream IDP provider",
 			"type", upCfg.Type, "name", upCfg.Name, "required", upCfg.IsRequired())
 		provider, err := buildOneUpstream(ctx, factory, upCfg)

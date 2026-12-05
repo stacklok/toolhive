@@ -160,9 +160,9 @@ Stop and delete terminate the proxy using its recorded PID. When PID-based termi
 
 ### List
 
-Listing combines container workloads from the runtime with remote workloads from persisted state. The manager can filter workloads by label or group, and can optionally include stopped workloads.
+Listing combines container workloads from the runtime with remote workloads from persisted state. The manager can filter workloads by label or group, and can optionally include stopped workloads. The manager delegates to `pkg/workloads/lister`, which library embedders can import on its own: it decodes only the run configuration fields it lists and does not link the runner, transports or Kubernetes. Unlike the manager, it does not migrate plaintext remote auth secrets on read.
 
-**Implementation**: `pkg/workloads/manager.go`
+**Implementation**: `pkg/workloads/lister/`
 
 ## Batch Operations
 

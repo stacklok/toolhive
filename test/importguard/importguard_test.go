@@ -53,6 +53,12 @@ var runtimeBackends = slices.Concat(heavyModules, []string{
 	thv + "pkg/k8s",
 })
 
+var listerBackends = slices.Concat(runtimeBackends, []string{
+	thv + "pkg/client/",
+	thv + "pkg/workloads",
+	thv + "pkg/vmcp/workloads/",
+})
+
 var leafExtras = []string{
 	"github.com/1password/onepassword-sdk-go/",
 	"github.com/tetratelabs/wazero/",
@@ -75,6 +81,7 @@ var guarded = map[string][]string{
 
 	"pkg/container":          runtimeBackends,
 	"pkg/workloads/statuses": runtimeBackends,
+	"pkg/workloads/lister":   listerBackends,
 
 	"pkg/vmcp":                            heavyBackends,
 	"pkg/vmcp/aggregator":                 heavyBackends,

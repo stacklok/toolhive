@@ -30,6 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/groups"

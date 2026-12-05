@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/networking/loopback"
 )
 
 // AuthorityMatchesAny reports whether endpointURL's authority (host and port)
@@ -361,11 +361,8 @@ func ValidateLoopbackAddress(addr string) error {
 }
 
 // IsLocalhost checks if a host is a loopback address (for development).
-// The canonical implementation lives in pkg/oauthproto.IsLoopbackHost;
-// this function is a thin wrapper that preserves backward compatibility for
-// all callers in this package and beyond.
 func IsLocalhost(host string) bool {
-	return oauthproto.IsLoopbackHost(host)
+	return loopback.IsHost(host)
 }
 
 // IsNumericHost reports whether host (without port or brackets) is not an

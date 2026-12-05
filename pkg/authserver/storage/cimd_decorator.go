@@ -67,6 +67,9 @@ type CIMDStorageDecorator struct {
 	// fetchLimiter refuses a fetch or the fetch fails transiently; zero
 	// disables stale serving.
 	maxStale time.Duration
+	// allowHTTPLoopback lets plain-http loopback client_id URLs be fetched;
+	// see CIMDDecoratorConfig.AllowHTTPLoopback.
+	allowHTTPLoopback bool
 	// fetchLimiter bounds outbound document fetches (and therefore persisted
 	// rows) triggered by unauthenticated callers. Per-process, so N replicas
 	// allow N times the rate, like the handlers' registerLimiter. A refusal
@@ -107,6 +110,12 @@ type CIMDDecoratorConfig struct {
 	// grant is rejected by fosite's DefaultAudienceMatchingStrategy, which
 	// matches the granted audience against the client's own audience list.
 	AllowedAudiences []string
+	// AllowHTTPLoopback lets plain-http client_id URLs on a loopback host
+	// (http://localhost, http://127.0.0.1, http://[::1]) be fetched. It is
+	// for local development and tests only and must come from the server's
+	// own configuration; when false, such a client_id is rejected before any
+	// connection is made. HTTPS client_id URLs are unaffected.
+	AllowHTTPLoopback bool
 }
 
 // NewCIMDStorageDecorator wraps base with CIMD client lookup.
@@ -137,6 +146,7 @@ func NewCIMDStorageDecorator(base Storage, cfg CIMDDecoratorConfig) (Storage, er
 		scopesSupported:      slices.Clone(cfg.ScopesSupported),
 		baselineClientScopes: slices.Clone(cfg.BaselineClientScopes),
 		allowedAudiences:     slices.Clone(cfg.AllowedAudiences),
+		allowHTTPLoopback:    cfg.AllowHTTPLoopback,
 		// Same rate as the handlers' registerLimiter: both gate the same kind
 		// of unauthenticated persisted-state minting.
 		fetchLimiter: rate.NewLimiter(rate.Limit(1), 5),
@@ -390,7 +400,7 @@ func (d *CIMDStorageDecorator) servableStale(entry *cimdCacheEntry, ok bool) boo
 }
 
 func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Client, error) {
-	doc, err := cimd.FetchClientMetadataDocument(ctx, id)
+	doc, err := cimd.FetchClientMetadataDocument(ctx, id, d.allowHTTPLoopback)
 	if err != nil {
 		// Logged by fetchFailed once the stale decision is made. Every other
 		// rejection below is logged at Warn here: the errors returned from

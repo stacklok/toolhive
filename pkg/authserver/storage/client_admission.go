@@ -67,7 +67,7 @@ func (s *ClientAdmissionStorage) GetClient(ctx context.Context, id string) (fosi
 		return client, err
 	}
 	if client == nil {
-		return nil, notFoundRFC6749Error("Client not found")
+		return nil, NotFoundRFC6749Error("Client not found")
 	}
 	class := classifyClient(client)
 	clientID := client.GetID()
@@ -78,7 +78,7 @@ func (s *ClientAdmissionStorage) GetClient(ctx context.Context, id string) (fosi
 		slog.Warn("stored client is not declared by this server's configuration; treating as unknown",
 			"client_id", clientID, "class", class.String())
 	}
-	return nil, notFoundRFC6749Error("Client not found")
+	return nil, NotFoundRFC6749Error("Client not found")
 }
 
 // ConsumeAssertionJWT forwards to the wrapped backend. Storage does not
@@ -173,7 +173,7 @@ func (c clientClass) String() string {
 // DCR-marked input, and the legacy shape needs a bare DefaultClient.
 func classifyClient(client fosite.Client) clientClass {
 	switch {
-	case isReservedPlaceholder(client):
+	case IsReservedPlaceholder(client):
 		return classPlaceholder
 	case registration.IsConfigured(client), isLegacyDelegateShape(client):
 		return classConfigured

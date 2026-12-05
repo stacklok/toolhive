@@ -23,6 +23,17 @@ import (
 
 The `pkg/vmcp/` root package (`github.com/stacklok/toolhive/pkg/vmcp`) contains only shared domain types (`types.go`, `errors.go`) and is always safe to import.
 
+### Backends linked by import
+
+Kubernetes-, Redis- and SQLite-backed implementations live in their own packages, so an embedder that keeps state in memory compiles none of them. Import the package (a blank import is enough) to use the backend; without it, the constructor returns an error naming the package.
+
+| Backend | Import |
+|---------|--------|
+| Redis session storage (`sessionStorage.provider: redis`) and Redis-shared optimizer embeddings | `pkg/vmcp/server/redisstorage` |
+| Optimizer tool store (`optimizer.NewOptimizerFactory`) | `pkg/vmcp/optimizer/sqlitestore` |
+| Runtime workload discovery (`aggregator.NewBackendDiscoverer`) | `pkg/vmcp/discovery/environment` |
+| Redis auth server storage (storage type `redis`) | `pkg/authserver/storage/redisstore` |
+
 ### Reference Implementation: brood-box
 
 [`github.com/stacklok/brood-box`](https://github.com/stacklok/brood-box) embeds `pkg/vmcp/` under `internal/infra/mcp/`. It demonstrates the recommended pattern:
@@ -245,15 +256,19 @@ The table below maps every sub-package to its stability level per RFC THV-0059. 
 | `pkg/vmcp/auth` | Stable | Incoming/outgoing auth interfaces; `IncomingAuthenticator`, `OutgoingAuthRegistry` |
 | `pkg/vmcp/client` | Stable | Backend HTTP client; used for all backend MCP calls |
 | `pkg/vmcp/health` | Stable | Health monitor; `HealthMonitor` interface and implementations |
-| `pkg/vmcp/status` | Stable | `StatusReporter` interface; CLI and K8s reporter implementations |
+| `pkg/vmcp/status` | Stable | `Reporter` (alias of `vmcp.StatusReporter`); CLI and K8s reporter implementations |
 | `pkg/vmcp/optimizer` | Experimental | Optimizer interface and TEI integration; tier API may evolve |
+| `pkg/vmcp/optimizer/sqlitestore` | Experimental | Links the SQLite tool store into `NewOptimizerFactory`; `WithSharedEmbeddings` |
 | `pkg/vmcp/cli` | Experimental | New in Phase 4; `Serve`, `Init`, `Validate` entry points may change before stabilisation |
 | `pkg/vmcp/callbinding` | Experimental | Call-bound access tokens: `Config`, `New` and `Binding` (shared by the server and the token validator through `Binding.TokenValidatorOption`), `ExpiredTokenAdmission` and `ValidateExpiredTokenAdmission` (admission after `exp`, off by default and set only in Go), the `Record` interface and `MemoryRecord`, `FromClaims` and `Token`, `ReadListResponse`, `ListResponse` and `ListParamsCarryCursor`, the refusal reasons. `ArgumentsSHA256` is a wire contract shared with the clients that request these tokens: it changes only with a new entry type |
 | `pkg/vmcp/composer` | Experimental | Composite tool DAG executor; workflow API not yet stable |
+| `pkg/vmcp/discovery` | Experimental | Workload `Discoverer` contract and the runtime discoverer registry |
+| `pkg/vmcp/discovery/environment` | Experimental | Links runtime workload discovery: Kubernetes workloads or the local workload manager |
+| `pkg/vmcp/server/redisstorage` | Experimental | Links Redis session storage and Redis-shared optimizer embeddings into the server |
 | `pkg/vmcp/conversion` | Internal | CRD-to-config conversion; K8s-specific, not for local embedding |
 | `pkg/vmcp/headerforward` | Internal | Per-backend HTTP header-forwarding round-tripper; the root `headerforward` package only; `pkg/vmcp/headerforward/wirefmt` is a separate wire-format helper used by aggregator/workloads/cli/operator |
 | `pkg/vmcp/k8s` | Internal | Kubernetes-specific discovery; not for local embedding |
-| `pkg/vmcp/workloads` | Internal | Backend workload helpers for K8s mode; not for local embedding |
+| `pkg/vmcp/workloads` | Internal | Kubernetes workload discoverer; aliases the `pkg/vmcp/discovery` contract; not for local embedding |
 | `pkg/vmcp/schema` | Internal | MCP schema parsing; subject to change |
 
 ## Stability Declaration Convention

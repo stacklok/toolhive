@@ -258,19 +258,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This ensures OIDC nonce validation cannot be accidentally skipped.
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
-		if h.canSkipCallbackLeg(pending) {
-			// The detail may echo the upstream's response, so it stays at DEBUG; the
-			// skip itself is the operator-visible WARN, and its failure class says
-			// whether the token request or the identity check failed.
-			slog.Debug("skippable chain leg failed to exchange code or resolve identity",
-				"provider", pending.UpstreamProviderName, "error", err)
-			h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
-			return
-		}
-		slog.Error("failed to exchange code or resolve identity",
-			"error", err,
-		)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
+		h.handleExchangeFailure(ctx, w, req, ar, pending, err)
 		return
 	}
 
@@ -1390,10 +1378,10 @@ func (h *Handler) redirectToNextLeg(
 				"provider", next.provider, "error", err)
 			return false
 		}
-		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
-		// not invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
+		// not invalidate the credentials collected so far, also when the next upstream is
+		// an optional one that is still unavailable. Fail authorization without deleting.
+		h.provider.WriteAuthorizeError(ctx, w, ar, authorizationURLError(next.provider, err))
 		return true
 	}
 
@@ -1427,6 +1415,39 @@ func exchangeFailureClass(err error) string {
 		return legFailureIdentityResolution
 	}
 	return legFailureCodeExchange
+}
+
+// handleExchangeFailure answers a failed ExchangeCodeForIdentity on the
+// callback for pending's leg: it skips the leg when canSkipCallbackLeg allows
+// it, answers temporarily_unavailable when the leg's upstream is an optional
+// one this replica has not resolved yet, and server_error otherwise.
+func (h *Handler) handleExchangeFailure(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	err error,
+) {
+	if h.canSkipCallbackLeg(pending) {
+		// The detail may echo the upstream's response, so it stays at DEBUG; the
+		// skip itself is the operator-visible WARN, and its failure class says
+		// whether the token request or the identity check failed.
+		slog.Debug("skippable chain leg failed to exchange code or resolve identity",
+			"provider", pending.UpstreamProviderName, "error", err)
+		h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
+		return
+	}
+	// With shared storage, another replica may have sent the user to an
+	// optional upstream that this replica has not resolved yet.
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		h.provider.WriteAuthorizeError(ctx, w, ar, unavailableUpstreamError(pending.UpstreamProviderName))
+		return
+	}
+	slog.Error("failed to exchange code or resolve identity",
+		"error", err,
+	)
+	h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
 }
 
 // canSkipLeg reports whether a failure of provider may be skipped in the walk

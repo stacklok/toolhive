@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 const (
@@ -67,7 +68,7 @@ func newRedisResolveBackend(t *testing.T) resolveBackend {
 		return n
 	}
 	return resolveBackend{
-		store:     storage.NewRedisStorageWithClient(client, redisTestPrefix),
+		store:     storageredis.NewRedisStorageWithClient(client, redisTestPrefix),
 		userCount: func(*testing.T) int { return count(redisTestPrefix+storage.KeyTypeUser+":", true) },
 		linkCount: func(*testing.T) int { return count(redisTestPrefix+storage.KeyTypeProvider+":", false) },
 	}

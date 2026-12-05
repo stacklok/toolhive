@@ -47,7 +47,7 @@ The complete `RunConfig` struct is defined in `pkg/runner/config.go`.
 
 **Name sanitization**: Special characters replaced with `-`, reserved words handled
 
-**Implementation**: `pkg/workloads/types/validate.go`
+**Implementation**: `pkg/workloads/naming/naming.go`
 
 #### What to Run
 

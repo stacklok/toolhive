@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -134,8 +135,9 @@ const maxAuditErrorMessageLength = 256
 // responseWriter wraps http.ResponseWriter to capture response data and status.
 type responseWriter struct {
 	http.ResponseWriter
-	statusCode int
-	body       *bytes.Buffer
+	statusCode    int
+	body          *bytes.Buffer
+	bodyOversized bool
 	// errorDetectionBody is a small prefix buffer used exclusively for
 	// JSON-RPC error detection. It is allocated when DetectApplicationErrors
 	// is true, independent of IncludeResponseData.
@@ -152,8 +154,11 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 	// Capture response data if configured
 	if rw.auditor.config.IncludeResponseData && rw.body != nil {
 		// Limit the size of captured data
-		if rw.body.Len()+len(data) <= rw.auditor.config.MaxDataSize {
+		if len(data) <= rw.auditor.config.MaxDataSize-rw.body.Len() {
 			rw.body.Write(data)
+		} else {
+			rw.body = nil
+			rw.bodyOversized = true
 		}
 	}
 	// Capture a small prefix for JSON-RPC error detection
@@ -254,6 +259,7 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 
 		// Capture request data if configured
 		var requestData []byte
+		var requestOversized bool
 		if a.config.IncludeRequestData && r.Body != nil {
 			body, err := io.ReadAll(r.Body)
 			if err == nil {
@@ -262,6 +268,8 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 				// Only capture for auditing if within size limit
 				if len(body) <= a.config.MaxDataSize {
 					requestData = body
+				} else {
+					requestOversized = true
 				}
 			}
 		}
@@ -277,38 +285,55 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 			rw.body = &bytes.Buffer{}
 		}
 
-		// Allocate a small prefix buffer for JSON-RPC error detection,
-		// independent of IncludeResponseData. rw.body cannot stand in for
-		// it: rw.body drops any write that would take it past MaxDataSize,
-		// so a large response leaves it empty or with a gap.
+		// Keep the JSON-RPC error detection prefix even when response data is omitted.
 		if a.config.ShouldDetectApplicationErrors() {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
+		// Log the audit event in a defer so panics (including http.ErrAbortHandler
+		// from httputil.ReverseProxy when a client disconnects mid-response) are
+		// still audited before re-panicking to net/http.
+		defer func() {
+			duration := time.Since(startTime)
+			if rec := recover(); rec != nil {
+				outcome := OutcomeError
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					outcome = OutcomeFailure
+				}
+				a.logAuditEvent(r, rw, requestData, requestOversized, duration, outcome)
+				panic(rec)
+			}
+			a.logAuditEvent(r, rw, requestData, requestOversized, duration, "")
+		}()
+
 		// Process the request
 		next.ServeHTTP(rw, r)
-
-		// Calculate duration
-		duration := time.Since(startTime)
-
-		// Create and log the audit event
-		a.logAuditEvent(r, rw, requestData, duration)
 	})
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
-func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData []byte, duration time.Duration) {
+// When outcomeOverride is non-empty (e.g. a panic or aborted response), it
+// replaces the status-derived outcome so a cut-short 200 response is not
+// recorded as a success.
+func (a *Auditor) logAuditEvent(
+	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool,
+	duration time.Duration, outcomeOverride string,
+) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 
-	// Determine outcome based on status code
-	outcome := a.determineOutcome(rw.statusCode)
+	// Determine outcome based on status code, unless overridden by a panic/abort
+	outcome := outcomeOverride
+	var denialReason string
+	if outcome == "" {
+		outcome = a.determineOutcome(rw.statusCode)
 
-	// A refusal flagged on the marker is a denial whatever its status: the
-	// authz middleware's 400 for a request it refuses before message-level
-	// authorization could run, which determineOutcome would map to a generic
-	// failure, or a vMCP call-binding refusal, which also names its reason.
-	outcome, denialReason := markedDenial(r, outcome)
+		// A refusal flagged on the marker is a denial whatever its status: the
+		// authz middleware's 400 for a request it refuses before message-level
+		// authorization could run, which determineOutcome would map to a generic
+		// failure, or a vMCP call-binding refusal, which also names its reason.
+		outcome, denialReason = markedDenial(r, outcome)
+	}
 
 	// When HTTP status indicates success, check for JSON-RPC errors
 	// hidden inside HTTP 200 responses.
@@ -348,6 +373,13 @@ func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData
 
 	// Add metadata
 	a.addMetadata(event, r, duration, rw)
+	const sizeExceeded = "max_data_size_exceeded"
+	if requestOversized {
+		event.Metadata.Extra["request_body_omitted_reason"] = sizeExceeded
+	}
+	if rw.bodyOversized {
+		event.Metadata.Extra["response_body_omitted_reason"] = sizeExceeded
+	}
 	if denialReason != "" {
 		event.Metadata.Extra[MetadataExtraKeyDenialReason] = denialReason
 	}

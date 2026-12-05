@@ -196,15 +196,23 @@ func cancelledRequestID(params json.RawMessage) (jsonrpc2.ID, bool) {
 // had none). It never mutates req: per the "copy before mutating caller
 // input" style rule, the params map is freshly decoded from req.Params before
 // the assignment, so no caller-held reference (including req itself) is
-// modified.
+// modified. Every other member is kept as raw JSON, so its values reach the
+// recipient as sent; decoding them would round integers above 2^53.
 func rewriteRequestParam(req *jsonrpc2.Request, key string, value any) (*jsonrpc2.Request, error) {
-	m := map[string]any{}
+	var m map[string]json.RawMessage
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &m); err != nil {
 			return nil, err
 		}
 	}
-	m[key] = value
+	if m == nil { // no params, or "params":null
+		m = map[string]json.RawMessage{}
+	}
+	v, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	m[key] = v
 	data, err := json.Marshal(m)
 	if err != nil {
 		return nil, err

@@ -441,3 +441,46 @@ func TestCancelledRequestID(t *testing.T) {
 		})
 	}
 }
+
+// TestRewriteRequestParam verifies only the named member changes: every other
+// member reaches the backend as the client sent it, including integers above
+// 2^53 that a float64 round trip would round.
+func TestRewriteRequestParam(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		params string
+		want   map[string]string
+	}{
+		{
+			name:   "replaces the member and keeps the others exact",
+			params: `{"requestId":1,"reason":"x","_meta":{"trace":9007199254740993}}`,
+			want: map[string]string{
+				"requestId": `"sess|tok"`, "reason": `"x"`, "_meta": `{"trace":9007199254740993}`,
+			},
+		},
+		{name: "adds the member when absent", params: `{"reason":"x"}`,
+			want: map[string]string{"requestId": `"sess|tok"`, "reason": `"x"`}},
+		{name: "creates params when there are none", params: ``,
+			want: map[string]string{"requestId": `"sess|tok"`}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := &jsonrpc2.Request{Method: methodCancelled, Params: json.RawMessage(tc.params)}
+			got, err := rewriteRequestParam(req, "requestId", "sess|tok")
+			require.NoError(t, err)
+			assert.Equal(t, methodCancelled, got.Method)
+			assert.Equal(t, tc.params, string(req.Params), "the caller's request must not be modified")
+
+			var members map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(got.Params, &members))
+			gotMembers := map[string]string{}
+			for k, v := range members {
+				gotMembers[k] = string(v)
+			}
+			assert.Equal(t, tc.want, gotMembers)
+		})
+	}
+}

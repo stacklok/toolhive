@@ -67,23 +67,29 @@ func withSharedEmbeddings(
 // the core's advertised set, or — when the optimizer is enabled — the find_tool /
 // call_tool meta-tools built over that set. Both session registration
 // (injectCoreSessionCapabilities) and cross-pod re-injection (lazyInjectSessionTools)
-// call it, so the two paths advertise an identical set for the same identity.
+// call it, so the two paths advertise an identical set for the same identity. The
+// returned backend map (tool name → backend ID) is nil in optimizer mode, where the
+// advertised set is the backend-independent meta-tools.
 func (s *Server) serveSessionTools(
 	ctx context.Context, sessionID string, identity *auth.Identity,
-) ([]server.ServerTool, error) {
-	coreTools, err := s.coreSessionTools(ctx, sessionID, identity)
+) ([]server.ServerTool, map[string]string, error) {
+	coreTools, backendByName, err := s.coreSessionTools(ctx, sessionID, identity)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if s.optimizerFactory == nil {
+		return coreTools, backendByName, nil
 	}
 	// An empty core set yields no tools even with the optimizer on, so
 	// lazyInjectSessionTools (which returns early only when the store is
 	// non-empty) retries on the next request instead of settling on find_tool and
 	// call_tool over an empty index. The side effect: an optimizer session whose
 	// identity sees no tools lists nothing, where it used to list those two.
-	if s.optimizerFactory == nil || len(coreTools) == 0 {
-		return coreTools, nil
+	if len(coreTools) == 0 {
+		return coreTools, nil, nil
 	}
-	return s.optimizerSessionTools(ctx, sessionID, coreTools)
+	metaTools, err := s.optimizerSessionTools(ctx, sessionID, coreTools)
+	return metaTools, nil, err
 }
 
 // optimizerSessionTools builds a per-session optimizer over coreTools (the core's

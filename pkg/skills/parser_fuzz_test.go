@@ -59,7 +59,7 @@ func FuzzReferenceCheck(f *testing.F) {
 		require.NoError(f, os.WriteFile(p, []byte(content), 0o600))
 	}
 	f.Fuzz(func(_ *testing.T, body []byte) {
-		_ = newRefChecker(dir, dir, true).checkReferences(body, 1)
+		_ = newRefChecker(dir, dir, true, nil).checkReferences(body, 1)
 		_ = shellCommands(string(body))
 	})
 }

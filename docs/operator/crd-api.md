@@ -4,6 +4,7 @@
 - [toolhive.stacklok.dev/audit](#toolhivestacklokdevaudit)
 - [toolhive.stacklok.dev/authtypes](#toolhivestacklokdevauthtypes)
 - [toolhive.stacklok.dev/config](#toolhivestacklokdevconfig)
+- [toolhive.stacklok.dev/instructions](#toolhivestacklokdevinstructions)
 - [toolhive.stacklok.dev/json](#toolhivestacklokdevjson)
 - [toolhive.stacklok.dev/ratelimit](#toolhivestacklokdevratelimit)
 - [toolhive.stacklok.dev/redisconfig](#toolhivestacklokdevredisconfig)
@@ -84,7 +85,7 @@ _Appears in:_
 | `fallbackRoleArn` _string_ | FallbackRoleArn is the IAM role ARN to assume when no role mappings match. |  |  |
 | `roleMappings` _[auth.types.RoleMapping](#authtypesrolemapping) array_ | RoleMappings defines claim-based role selection rules. |  |  |
 | `roleClaim` _string_ | RoleClaim is the JWT claim to use for role mapping evaluation. |  |  |
-| `sessionDuration` _integer_ | SessionDuration is the duration in seconds for the STS session. |  |  |
+| `sessionDuration` _integer_ | SessionDuration is the duration in seconds for the STS session. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br /> |
 | `sessionNameClaim` _string_ | SessionNameClaim is the JWT claim to use for the role session name. |  |  |
 | `subjectProviderName` _string_ | SubjectProviderName selects which upstream provider's token to use as the<br />web identity token for AssumeRoleWithWebIdentity. When set, the token is<br />looked up from Identity.UpstreamTokens instead of the request's<br />Authorization header. |  |  |
 
@@ -110,8 +111,10 @@ _Appears in:_
 | `tokenExchange` _[auth.types.TokenExchangeConfig](#authtypestokenexchangeconfig)_ | TokenExchange contains configuration for token exchange auth strategy.<br />Used when Type = "token_exchange". |  |  |
 | `upstreamInject` _[auth.types.UpstreamInjectConfig](#authtypesupstreaminjectconfig)_ | UpstreamInject contains configuration for upstream inject auth strategy.<br />Used when Type = "upstream_inject". |  |  |
 | `awsSts` _[auth.types.AwsStsConfig](#authtypesawsstsconfig)_ | AwsSts contains configuration for AWS STS auth strategy.<br />Used when Type = "aws_sts". |  |  |
-| `obo` _[auth.types.OBOConfig](#authtypesoboconfig)_ | OBO contains configuration for on-behalf-of (OBO) auth strategy.<br />Used when Type = "obo". The default upstream build returns ErrEnterpriseRequired;<br />an out-of-tree build registers a real strategy via auth.RegisterOBOStrategy. |  |  |
+| `obo` _[auth.types.OBOConfig](#authtypesoboconfig)_ | OBO contains configuration for on-behalf-of (OBO) auth strategy.<br />Used when Type = "obo". |  |  |
 | `xaa` _[auth.types.XAAConfig](#authtypesxaaconfig)_ | XAA contains configuration for XAA (Cross-Application Access) auth strategy.<br />Used when Type = "xaa". |  |  |
+
+
 
 
 #### auth.types.HeaderInjectionConfig
@@ -141,7 +144,7 @@ OBOConfig configures the on-behalf-of (OBO) authentication strategy.
 This strategy uses the Entra jwt-bearer / on_behalf_of grant to exchange
 the incoming user token for a backend-scoped token on behalf of the user.
 
-Field names follow the OBO runtime contract (the enterprise obo.MiddlewareParameters),
+Field names follow the OBO runtime contract (obo.MiddlewareParameters),
 not the RFC-8693 TokenExchangeConfig, because OBO uses a distinct Entra-specific grant.
 
 
@@ -155,10 +158,10 @@ _Appears in:_
 | `clientId` _string_ | ClientID is the OAuth client ID for the OBO request. |  |  |
 | `clientSecret` _string_ | ClientSecret is the OAuth client secret (use ClientSecretEnv for security). |  |  |
 | `clientSecretEnv` _string_ | ClientSecretEnv is the environment variable name containing the client secret.<br />The value will be resolved at runtime from this environment variable. |  |  |
-| `audience` _string_ | Audience is the target audience (resource URI) for the exchanged token. |  |  |
+| `audience` _string_ | Audience is the backend resource (Application ID URI or client ID) for the<br />exchanged token. Used when Scopes is empty, sent to Entra as<br /><audience>/.default (see exchange.Target). |  |  |
 | `scopes` _string array_ | Scopes are the requested scopes for the exchanged token. |  |  |
-| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects which upstream provider's token to use as the<br />subject (assertion) token for the OBO exchange. When set, the token is looked<br />up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the<br />inbound end-user token (Identity.Token) is used directly.<br />Matches the operator CRD's SubjectTokenProviderName field; the enterprise OBO<br />converter maps both to the runtime contract without renaming. |  |  |
-| `cacheSkewSeconds` _integer_ | CacheSkewSeconds is the number of seconds to subtract from a cached token's<br />expiry when deciding whether to refresh it. Defaults to zero (no skew).<br />The operator CRD stores this as CacheSkew *metav1.Duration and converts it<br />to an integer-seconds value for the vMCP runtime contract. |  |  |
+| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects which upstream provider's token to use as the<br />subject (assertion) token for the OBO exchange. When set, the token is looked<br />up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the<br />inbound end-user token (Identity.Token) is used directly. Behind an embedded<br />auth server an omitted value defaults to its upstream provider, and is an<br />error when it has more than one (see DefaultSubjectProviderName).<br />Matches the operator CRD's SubjectTokenProviderName field; the OBO<br />converter maps it to the runtime contract without renaming. |  |  |
+| `cacheSkewSeconds` _integer_ | CacheSkewSeconds is the number of seconds to subtract from a cached token's<br />expiry when deciding whether to refresh it. When nil or zero the token<br />cache's default skew (60 seconds) applies; negative values are rejected.<br />The int32 type caps it at math.MaxInt32, the bound the operator enforces<br />on the CRD's CacheSkew.<br />The operator CRD stores this as CacheSkew *metav1.Duration and converts it<br />to an integer-seconds value for the vMCP runtime contract. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br /> |
 
 
 #### auth.types.RoleMapping
@@ -176,7 +179,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `claim` _string_ | Claim is a simple claim value to match against the RoleClaim field. |  |  |
-| `matcher` _string_ | Matcher is a CEL expression for complex matching against JWT claims. |  |  |
+| `matcher` _string_ | Matcher is a CEL expression for complex matching against JWT claims.<br />An expression outside the shape rules described in<br />docs/arch/17-token-exchange-delegation.md (macros range only over<br />claims fields, no empty [] or \{\} literals, nesting at most 24 levels<br />deep) is rejected when the role mapper is built. |  |  |
 | `roleArn` _string_ | RoleArn is the IAM role ARN to assume when this mapping matches. |  |  |
 | `priority` _integer_ | Priority determines evaluation order (lower values = higher priority).<br />Mirrors awssts.RoleMapping.Priority, which is *int because the role mapper<br />uses math.MaxInt for nil-priority semantics in effectivePriority. |  |  |
 
@@ -308,6 +311,7 @@ _Appears in:_
 | `groupClaimName` _string_ | GroupClaimName is the JWT claim key that contains group membership for<br />the principal. When set, takes priority over the well-known defaults<br />("groups", "roles", "cognito:groups"). Use this for IDPs that place<br />groups under a URI-style claim (e.g. "https://example.com/groups").<br />When empty, only the well-known claim names are checked. |  | Optional: \{\} <br /> |
 | `roleClaimName` _string_ | RoleClaimName is the JWT claim key that contains role membership for the<br />principal. When set, the claim is extracted separately from GroupClaimName<br />and both are mapped to the configured group entity type. When empty, no<br />role extraction is performed. |  | Optional: \{\} <br /> |
 | `groupEntityType` _string_ | GroupEntityType is the Cedar entity type name used for principal parent<br />UIDs synthesised from JWT group/role claims. Defaults to "THVGroup" when<br />empty. Must match the entity type used in EntitiesJSON for transitive<br />`in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported. |  | Optional: \{\} <br /> |
+| `multiValuedClaims` _string array_ | MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")<br />whose value is exposed to Cedar in two normalized forms: "claim_<name>"<br />as a space-delimited string and "claimset_<name>" as a Cedar Set of the<br />claim's elements. Only list claims whose elements never contain spaces,<br />such as OAuth scopes; do not list group or role claims, because a string<br />value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims. |  | Optional: \{\} <br /> |
 
 
 #### vmcp.config.CircuitBreakerConfig
@@ -348,6 +352,8 @@ _Appears in:_
 | `stepLimit` _integer_ | StepLimit is the maximum number of Starlark execution steps per script. It bounds<br />runaway loops and computation. Defaults to 100000 if unset or zero. | 100000 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `parallelMaxConcurrency` _integer_ | ParallelMaxConcurrency caps the number of goroutines a script's parallel() builtin<br />may run concurrently. Defaults to 10 if unset or zero. | 10 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `toolCallTimeout` _[vmcp.config.Duration](#vmcpconfigduration)_ | ToolCallTimeout bounds each individual backend tool call made from within a script.<br />A call exceeding it is cancelled and surfaces a timeout error to the script.<br />Defaults to 30s if unset. | 30s | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
+| `sandbox` _boolean_ | Sandbox runs every script in a separate process with a 128 MiB memory limit<br />(enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.<br />Setting it to false runs scripts inside the vMCP process with no memory bound:<br />one script can then allocate until the pod is OOM-killed, failing every request<br />it serves. Disable it only when every client that can call execute_tool_script is<br />fully trusted. | true | Optional: \{\} <br /> |
+| `maxConcurrentScripts` _integer_ | MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP<br />server; another script waits for a free slot until its deadline. A script holds<br />its slot until it ends, including while it waits on backends. Defaults to 2 if<br />unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound<br />on the total, so size the pod's memory limit for the expected number of<br />concurrent scripts. Applies only when sandbox is enabled. | 2 | Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### vmcp.config.CompositeToolConfig
@@ -413,7 +419,7 @@ _Appears in:_
 | `groupRef` _string_ | Group references an existing MCPGroup that defines backend workloads.<br />In standalone CLI mode, this is set from the YAML config file.<br />In Kubernetes, the operator populates this from spec.groupRef during conversion. |  | Optional: \{\} <br /> |
 | `backends` _[vmcp.config.StaticBackendConfig](#vmcpconfigstaticbackendconfig) array_ | Backends defines pre-configured backend servers for static mode.<br />When OutgoingAuth.Source is "inline", this field contains the full list of backend<br />servers with their URLs and transport types, eliminating the need for K8s API access.<br />When OutgoingAuth.Source is "discovered", this field is empty and backends are<br />discovered at runtime via Kubernetes API. |  | Optional: \{\} <br /> |
 | `incomingAuth` _[vmcp.config.IncomingAuthConfig](#vmcpconfigincomingauthconfig)_ | IncomingAuth configures how clients authenticate to the virtual MCP server.<br />When using the Kubernetes operator, this is populated by the converter from<br />VirtualMCPServerSpec.IncomingAuth and any values set here will be superseded. |  | Optional: \{\} <br /> |
-| `outgoingAuth` _[vmcp.config.OutgoingAuthConfig](#vmcpconfigoutgoingauthconfig)_ | OutgoingAuth configures how the virtual MCP server authenticates to backends.<br />When using the Kubernetes operator, this is populated by the converter from<br />VirtualMCPServerSpec.OutgoingAuth and any values set here will be superseded. |  | Optional: \{\} <br /> |
+| `outgoingAuth` _[vmcp.config.OutgoingAuthConfig](#vmcpconfigoutgoingauthconfig)_ | OutgoingAuth configures how the virtual MCP server authenticates to backends.<br />When using the Kubernetes operator, this is populated by the converter from<br />VirtualMCPServerSpec.OutgoingAuth and any values set here will be superseded.<br />See VirtualMCPServerSpec.OutgoingAuth for supported MCPExternalAuthConfig types. |  | Optional: \{\} <br /> |
 | `aggregation` _[vmcp.config.AggregationConfig](#vmcpconfigaggregationconfig)_ | Aggregation defines tool aggregation and conflict resolution strategies.<br />Supports ToolConfigRef for Kubernetes-native MCPToolConfig resource references. |  | Optional: \{\} <br /> |
 | `compositeTools` _[vmcp.config.CompositeToolConfig](#vmcpconfigcompositetoolconfig) array_ | CompositeTools defines inline composite tool workflows.<br />Full workflow definitions are embedded in the configuration.<br />For Kubernetes, complex workflows can also reference VirtualMCPCompositeToolDefinition CRDs. |  | Optional: \{\} <br /> |
 | `compositeToolRefs` _[vmcp.config.CompositeToolRef](#vmcpconfigcompositetoolref) array_ | CompositeToolRefs references VirtualMCPCompositeToolDefinition resources<br />for complex, reusable workflows. Only applicable when running in Kubernetes.<br />Referenced resources must be in the same namespace as the VirtualMCPServer. |  | Optional: \{\} <br /> |
@@ -426,6 +432,7 @@ _Appears in:_
 | `sessionStorage` _[vmcp.config.SessionStorageConfig](#vmcpconfigsessionstorageconfig)_ | SessionStorage configures session storage for stateful horizontal scaling.<br />When provider is "redis", the operator injects Redis connection parameters<br />(address, db, keyPrefix) here. The Redis password is provided separately via<br />the THV_SESSION_REDIS_PASSWORD environment variable. |  | Optional: \{\} <br /> |
 | `rateLimiting` _[ratelimit.types.RateLimitConfig](#ratelimittypesratelimitconfig)_ | RateLimiting defines rate limiting configuration for the Virtual MCP server.<br />Requires Redis session storage to be configured for distributed rate limiting. |  | Optional: \{\} <br /> |
 | `passthroughHeaders` _string array_ | PassthroughHeaders is an allowlist of incoming client request header names<br />forwarded verbatim to all backends. Captured per request at the vMCP<br />incoming edge by headerforward.CaptureMiddleware: tool calls, resource<br />reads and prompt gets carry the values from the request that triggered<br />them, and a header absent on that request is not forwarded. Session-scoped<br />work (the session's backend connections, its advertised capability list,<br />and background capability resyncs) uses the values from the request that<br />created the session. Names must not be in the restricted set (Host,<br />hop-by-hop, X-Forwarded-*, etc.). |  | Optional: \{\} <br /> |
+| `instructions` _[mcp.instructions.Config](#mcpinstructionsconfig)_ | Instructions sets the instructions clients receive in the result of a<br />successful initialize or server/discover request: vMCP combines it with<br />any instructions it produces, as mode says. A VirtualMCPServer sets<br />either spec.instructions or this field, not both. |  | Type: object <br />Optional: \{\} <br /> |
 
 
 #### vmcp.config.ConflictResolutionConfig
@@ -482,6 +489,7 @@ _Appears in:_
 - [vmcp.config.CodeModeConfig](#vmcpconfigcodemodeconfig)
 - [vmcp.config.CompositeToolConfig](#vmcpconfigcompositetoolconfig)
 - [vmcp.config.FailureHandlingConfig](#vmcpconfigfailurehandlingconfig)
+- [vmcp.config.ForEachInnerStepConfig](#vmcpconfigforeachinnerstepconfig)
 - [vmcp.config.OptimizerConfig](#vmcpconfigoptimizerconfig)
 - [vmcp.config.StepErrorHandling](#vmcpconfigsteperrorhandling)
 - [vmcp.config.TimeoutConfig](#vmcpconfigtimeoutconfig)
@@ -499,6 +507,7 @@ ElicitationResponseConfig defines how to handle user responses to elicitation re
 
 
 _Appears in:_
+- [vmcp.config.ForEachInnerStepConfig](#vmcpconfigforeachinnerstepconfig)
 - [vmcp.config.WorkflowStepConfig](#vmcpconfigworkflowstepconfig)
 
 | Field | Description | Default | Validation |
@@ -527,6 +536,44 @@ _Appears in:_
 | `statusReportingInterval` _[vmcp.config.Duration](#vmcpconfigduration)_ | StatusReportingInterval is the interval for reporting status updates to Kubernetes.<br />This controls how often the vMCP runtime reports backend health and phase changes.<br />Lower values provide faster status updates but increase API server load. | 30s | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 | `partialFailureMode` _string_ | PartialFailureMode defines behavior when some backends are unavailable.<br />- fail: Fail entire request if any backend is unavailable<br />- best_effort: Continue with available backends | fail | Enum: [fail best_effort] <br />Optional: \{\} <br /> |
 | `circuitBreaker` _[vmcp.config.CircuitBreakerConfig](#vmcpconfigcircuitbreakerconfig)_ | CircuitBreaker configures circuit breaker behavior. |  | Optional: \{\} <br /> |
+
+
+#### vmcp.config.ForEachInnerStepConfig
+
+
+
+ForEachInnerStepConfig defines the step a forEach step runs for each item.
+It has every WorkflowStepConfig field except the nested step, with the same
+names, types and schema, so an inner step written as a WorkflowStepConfig
+still decodes. It is a separate type because the CRD schema cannot describe
+a recursive type, and an inner step left without a schema is stored
+unvalidated. Only tool inner steps are supported, and only ID, Type, Tool,
+Arguments and OnError take effect; the other fields are accepted and ignored.
+
+
+
+_Appears in:_
+- [vmcp.config.WorkflowStepConfig](#vmcpconfigworkflowstepconfig)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `id` _string_ | ID identifies the inner step in logs and errors. |  | Optional: \{\} <br /> |
+| `type` _string_ | Type is the step type. Only "tool" is supported. | tool | Enum: [tool elicitation forEach] <br />Optional: \{\} <br /> |
+| `tool` _string_ | Tool is the tool to call (format: "workload.tool_name") |  | Optional: \{\} <br /> |
+| `arguments` _[pkg.json.Map](#pkgjsonmap)_ | Arguments is a map of argument values with template expansion support.<br />String values may also use .forEach.<itemVar> and .forEach.index. |  | Type: object <br />Optional: \{\} <br /> |
+| `condition` _string_ | Condition is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `dependsOn` _string array_ | DependsOn is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `onError` _[vmcp.config.StepErrorHandling](#vmcpconfigsteperrorhandling)_ | OnError defines retry behavior for each item's tool call |  | Optional: \{\} <br /> |
+| `message` _string_ | Message is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `schema` _[pkg.json.Map](#pkgjsonmap)_ | Schema is ignored for an inner step. |  | Type: object <br />Optional: \{\} <br /> |
+| `timeout` _[vmcp.config.Duration](#vmcpconfigduration)_ | Timeout is ignored for an inner step; the forEach step's own timeout<br />bounds all iterations. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
+| `onDecline` _[vmcp.config.ElicitationResponseConfig](#vmcpconfigelicitationresponseconfig)_ | OnDecline is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `onCancel` _[vmcp.config.ElicitationResponseConfig](#vmcpconfigelicitationresponseconfig)_ | OnCancel is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `defaultResults` _[pkg.json.Map](#pkgjsonmap)_ | DefaultResults is ignored for an inner step. |  | Type: object <br />Optional: \{\} <br /> |
+| `collection` _string_ | Collection is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `itemVar` _string_ | ItemVar is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `maxParallel` _integer_ | MaxParallel is ignored for an inner step. |  | Optional: \{\} <br /> |
+| `maxIterations` _integer_ | MaxIterations is ignored for an inner step. |  | Optional: \{\} <br /> |
 
 
 #### vmcp.config.IncomingAuthConfig
@@ -598,14 +645,18 @@ _Appears in:_
 | `clientId` _string_ | ClientID is the OAuth client ID. |  |  |
 | `clientSecretEnv` _string_ | ClientSecretEnv is the name of the environment variable containing the client secret.<br />This is the secure way to reference secrets - the actual secret value is never stored<br />in configuration files, only the environment variable name.<br />The secret value will be resolved from this environment variable at runtime. |  |  |
 | `audience` _string_ | Audience is the required token audience. |  |  |
+| `requiredSubject` _string_ | RequiredSubject, when set, requires the token's "sub" claim to equal this value exactly.<br />Tokens with a missing or empty "sub" claim are rejected.<br />If RequiredSubjectPrefix is also set, both checks must pass. |  | Optional: \{\} <br /> |
+| `requiredSubjectPrefix` _string_ | RequiredSubjectPrefix, when set, requires the token's "sub" claim to start with this value.<br />Tokens with a missing or empty "sub" claim are rejected.<br />If RequiredSubject is also set, both checks must pass. |  | Optional: \{\} <br /> |
 | `resource` _string_ | Resource is the OAuth 2.0 resource indicator (RFC 8707).<br />Used in WWW-Authenticate header and OAuth discovery metadata (RFC 9728).<br />If not specified, defaults to Audience. |  |  |
 | `jwksUrl` _string_ | JWKSURL is the explicit JWKS endpoint URL.<br />When set, skips OIDC discovery and fetches the JWKS directly from this URL.<br />This is useful when the OIDC issuer does not serve a /.well-known/openid-configuration. |  | Optional: \{\} <br /> |
 | `introspectionUrl` _string_ | IntrospectionURL is the token introspection endpoint URL (RFC 7662).<br />When set, enables token introspection for opaque (non-JWT) tokens. |  | Optional: \{\} <br /> |
 | `scopes` _string array_ | Scopes are the required OAuth scopes. |  |  |
+| `tokenHeader` _string_ | TokenHeader is the request header to read the token from when behind an<br />identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to<br />"Authorization: Bearer". Requires audience. |  | Optional: \{\} <br /> |
 | `protectedResourceAllowPrivateIp` _boolean_ | ProtectedResourceAllowPrivateIP allows protected resource endpoint on private IP addresses<br />Use with caution - only enable for trusted internal IDPs or testing |  |  |
 | `jwksAllowPrivateIp` _boolean_ | JwksAllowPrivateIP allows OIDC discovery and JWKS fetches to private IP addresses.<br />Enable when the embedded auth server runs on a loopback address and<br />the OIDC middleware needs to fetch its JWKS from that address.<br />Use with caution - only enable for trusted internal IDPs or testing. |  |  |
 | `insecureAllowHttp` _boolean_ | InsecureAllowHTTP allows HTTP (non-HTTPS) OIDC issuers for development/testing<br />WARNING: This is insecure and should NEVER be used in production |  |  |
 | `caBundlePath` _string_ | CABundlePath is the absolute file path to a PEM-encoded CA certificate bundle<br />used when the OIDC middleware performs HTTPS requests to the issuer<br />(OIDC discovery, JWKS fetch, token introspection). When set, the CA bundle<br />at this path is added to the trust store used for verifying the issuer's<br />TLS certificate. Typically populated by the Kubernetes operator from<br />MCPOIDCConfig.spec.inline.caBundleRef (ConfigMap) or from the in-cluster<br />service-account CA when using Kubernetes service-account auth. |  | Optional: \{\} <br /> |
+| `jwksAuthTokenPath` _string_ | JWKSAuthTokenPath is the absolute file path to a bearer token that the<br />OIDC middleware sends with OIDC discovery and JWKS requests to the issuer.<br />Needed when the issuer requires authentication for those endpoints, such<br />as the Kubernetes API server. Typically populated by the Kubernetes<br />operator from MCPOIDCConfig.spec.inline.jwksAuthTokenPath or with the<br />pod's service-account token when using Kubernetes service-account auth. |  | Optional: \{\} <br /> |
 
 
 #### vmcp.config.OperationalConfig
@@ -674,7 +725,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `source` _string_ | Source defines how to discover backend auth: "inline", "discovered"<br />- inline: Explicit configuration in OutgoingAuth<br />- discovered: Auto-discover from backend MCPServer.externalAuthConfigRef (Kubernetes only) |  |  |
+| `source` _string_ | Source defines how to discover backend auth: "inline", "discovered"<br />- inline: Explicit configuration in OutgoingAuth<br />- discovered: Auto-discover from backend MCPServer, MCPRemoteProxy, and<br />  MCPServerEntry externalAuthConfigRef fields (Kubernetes only) |  |  |
 | `default` _[auth.types.BackendAuthStrategy](#authtypesbackendauthstrategy)_ | Default is the default auth strategy for backends without explicit config. |  |  |
 | `backends` _object (keys:string, values:[auth.types.BackendAuthStrategy](#authtypesbackendauthstrategy))_ | Backends contains per-backend auth configuration. |  |  |
 
@@ -739,7 +790,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `provider` _string_ | Provider is the session storage backend type. |  | Enum: [memory redis] <br />Required: \{\} <br /> |
 | `address` _string_ | Address is the Redis server address (required when provider is redis). |  | Optional: \{\} <br /> |
-| `db` _integer_ | DB is the Redis database number. | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `db` _integer_ | DB is the Redis database number. | 0 | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `keyPrefix` _string_ | KeyPrefix is an optional prefix for all Redis keys used by ToolHive. |  | Optional: \{\} <br /> |
 | `tls` _[pkg.redisconfig.TLSConfig](#pkgredisconfigtlsconfig)_ | TLS enables TLS for session storage and rate limiting. An empty<br />configuration verifies the Redis server using system roots.<br />On Kubernetes, set spec.sessionStorage.tls instead: the operator derives this<br />field from it and rejects a value set under spec.config.sessionStorage. |  | Optional: \{\} <br /> |
 
@@ -776,6 +827,7 @@ StepErrorHandling defines error handling behavior for workflow steps.
 
 
 _Appears in:_
+- [vmcp.config.ForEachInnerStepConfig](#vmcpconfigforeachinnerstepconfig)
 - [vmcp.config.WorkflowStepConfig](#vmcpconfigworkflowstepconfig)
 
 | Field | Description | Default | Validation |
@@ -801,6 +853,7 @@ _Appears in:_
 | `default` _[vmcp.config.Duration](#vmcpconfigduration)_ | Default is the default timeout for backend requests. | 30s | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 | `perWorkload` _object (keys:string, values:[vmcp.config.Duration](#vmcpconfigduration))_ | PerWorkload defines per-workload timeout overrides. |  | Optional: \{\} <br /> |
 | `backendInit` _[vmcp.config.Duration](#vmcpconfigduration)_ | BackendInit caps how long session initialization waits for a single<br />backend to connect and hand back its capabilities. Unlike Default, which<br />only ever extends that deadline, an explicit BackendInit is authoritative:<br />it bounds session init even when a workload's request timeout is longer.<br />Leave it unset unless a backend can stall the handshake. It exists for<br />backends that neither answer nor fail promptly: a stateless MCP server<br />that requires per-user auth cannot be classified by the unauthenticated<br />health probe, so vMCP opens the persistent connection its Modern skip<br />path would otherwise avoid, and that connection can hang until the<br />deadline. Clients with their own connect timeout give up first, and<br />because they never complete a call, the revision cache never warms and<br />the next session repeats it. A few seconds here lets session init fail<br />fast, which partialFailureMode: best_effort turns into a usable session. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
+| `sessionInit` _[vmcp.config.Duration](#vmcpconfigduration)_ | SessionInit caps the whole backend fan-out when a session is created or<br />restored. BackendInit bounds each backend on its own, but backends are<br />initialised a limited number at a time, so with many stalling backends<br />they queue and the total exceeds BackendInit. Unset or zero means no<br />overall cap, the default.<br />It is best-effort: backends that have not finished when it expires are<br />omitted from that session. On restore, an omitted backend is dropped from<br />the stored session's backend list and is not reconnected for that session.<br />It bounds only backend connection and initialization, not the capability<br />aggregation that runs afterwards during session registration, and it is a<br />soft bound that relies on backend connectors honouring context<br />cancellation. Restore already has its own fixed cap (15s), so a longer<br />value has no effect there. When both are set, it must not be shorter<br />than BackendInit. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 
 
 #### vmcp.config.ToolAnnotationsOverride
@@ -869,7 +922,6 @@ This matches the proposal's step configuration (lines 180-255).
 _Appears in:_
 - [vmcp.config.CompositeToolConfig](#vmcpconfigcompositetoolconfig)
 - [api.v1beta1.VirtualMCPCompositeToolDefinitionSpec](#apiv1beta1virtualmcpcompositetooldefinitionspec)
-- [vmcp.config.WorkflowStepConfig](#vmcpconfigworkflowstepconfig)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -885,12 +937,12 @@ _Appears in:_
 | `timeout` _[vmcp.config.Duration](#vmcpconfigduration)_ | Timeout is the maximum execution time for this step |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 | `onDecline` _[vmcp.config.ElicitationResponseConfig](#vmcpconfigelicitationresponseconfig)_ | OnDecline defines the action to take when the user explicitly declines the elicitation<br />Only used when Type is "elicitation" |  | Optional: \{\} <br /> |
 | `onCancel` _[vmcp.config.ElicitationResponseConfig](#vmcpconfigelicitationresponseconfig)_ | OnCancel defines the action to take when the user cancels/dismisses the elicitation<br />Only used when Type is "elicitation" |  | Optional: \{\} <br /> |
-| `defaultResults` _[pkg.json.Map](#pkgjsonmap)_ | DefaultResults provides fallback output values when this step is skipped<br />(due to condition evaluating to false) or fails (when onError.action is "continue").<br />Each key corresponds to an output field name referenced by downstream steps.<br />Required if the step may be skipped AND downstream steps reference this step's output. |  | Schemaless: \{\} <br />Type: object <br />Optional: \{\} <br /> |
+| `defaultResults` _[pkg.json.Map](#pkgjsonmap)_ | DefaultResults provides fallback output values when this step is skipped<br />(due to condition evaluating to false) or fails (when onError.action is "continue").<br />Each key corresponds to an output field name referenced by downstream steps.<br />Required if the step may be skipped AND downstream steps reference this step's output. |  | Type: object <br />Optional: \{\} <br /> |
 | `collection` _string_ | Collection is a Go template expression that resolves to a JSON array or a slice.<br />Only used when Type is "forEach". |  | Optional: \{\} <br /> |
 | `itemVar` _string_ | ItemVar is the variable name used to reference the current item in forEach templates.<br />Defaults to "item" if not specified.<br />Only used when Type is "forEach". |  | Optional: \{\} <br /> |
 | `maxParallel` _integer_ | MaxParallel limits the number of concurrent iterations in a forEach step.<br />Defaults to the DAG executor's maxParallel (10).<br />Only used when Type is "forEach". |  | Optional: \{\} <br /> |
 | `maxIterations` _integer_ | MaxIterations limits the number of items that can be iterated over.<br />Defaults to 100, hard cap at 1000.<br />Only used when Type is "forEach". |  | Optional: \{\} <br /> |
-| `step` _[vmcp.config.WorkflowStepConfig](#vmcpconfigworkflowstepconfig)_ | InnerStep defines the step to execute for each item in the collection.<br />Only used when Type is "forEach". Only tool-type inner steps are supported. |  | Type: object <br />Optional: \{\} <br /> |
+| `step` _[vmcp.config.ForEachInnerStepConfig](#vmcpconfigforeachinnerstepconfig)_ | InnerStep defines the tool step to execute for each item in the collection.<br />Only used when Type is "forEach". |  | Optional: \{\} <br /> |
 
 
 #### vmcp.config.WorkloadToolConfig
@@ -911,6 +963,35 @@ _Appears in:_
 | `filter` _string array_ | Filter is an allow-list of tool names to advertise to MCP clients.<br />Tools NOT in this list are hidden from clients (not in tools/list response)<br />but remain available in the routing table for composite tools to use.<br />This enables selective exposure of backend tools while allowing composite<br />workflows to orchestrate all backend capabilities.<br />Only used if ToolConfigRef is not specified. |  | Optional: \{\} <br /> |
 | `overrides` _object (keys:string, values:[vmcp.config.ToolOverride](#vmcpconfigtooloverride))_ | Overrides is an inline map of tool overrides for renaming and description changes.<br />Overrides are applied to tools before conflict resolution and affect both<br />advertising and routing (the overridden name is used everywhere).<br />Only used if ToolConfigRef is not specified. |  | Optional: \{\} <br /> |
 | `excludeAll` _boolean_ | ExcludeAll hides all tools from this workload from MCP clients when true.<br />Hidden tools are NOT advertised in tools/list responses, but they ARE<br />available in the routing table for composite tools to use.<br />This enables the use case where you want to hide raw backend tools from<br />direct client access while exposing curated composite tool workflows. |  | Optional: \{\} <br /> |
+
+
+
+
+
+## toolhive.stacklok.dev/instructions
+
+
+#### mcp.instructions.Config
+
+
+
+Config sets the instructions an MCP endpoint returns to clients in the
+result of a successful initialize or server/discover request. Clients
+commonly add server instructions to the model's context, so this is where
+an operator adds policy or usage guidance without changing the server.
+
+
+
+_Appears in:_
+- [vmcp.config.Config](#vmcpconfigconfig)
+- [api.v1beta1.MCPRemoteProxySpec](#apiv1beta1mcpremoteproxyspec)
+- [api.v1beta1.MCPServerSpec](#apiv1beta1mcpserverspec)
+- [api.v1beta1.VirtualMCPServerSpec](#apiv1beta1virtualmcpserverspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `mode` _[mcp.instructions.Mode](#mcpinstructionsmode)_ | Mode says how value combines with the instructions the server returns.<br />replace returns value alone. append returns the server's instructions,<br />a blank line, and value. prepend returns value, a blank line, and the<br />server's instructions. When the server returns no instructions, every<br />mode returns value alone. | append | Enum: [replace append prepend] <br />Optional: \{\} <br /> |
+| `value` _string_ | Value is the text that mode combines with the server's instructions.<br />Leading and trailing ASCII white space (tab, LF, FF, CR, space) is<br />dropped, and a value that is only such white space is rejected. |  | MaxLength: 65536 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
 
 
 
@@ -968,8 +1049,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `maxTokens` _integer_ | MaxTokens is the maximum number of tokens (bucket capacity).<br />This is also the burst size: the maximum number of requests that can be served<br />instantaneously before the bucket is depleted. |  | Minimum: 1 <br />Required: \{\} <br /> |
-| `refillPeriod` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.<br />The effective refill rate is maxTokens / refillPeriod tokens per second.<br />Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s"). |  | Required: \{\} <br /> |
+| `maxTokens` _integer_ | MaxTokens is the maximum number of tokens (bucket capacity).<br />This is also the burst size: the maximum number of requests that can be served<br />instantaneously before the bucket is depleted. |  | Maximum: 2.147483647e+09 <br />Minimum: 1 <br />Required: \{\} <br /> |
+| `refillPeriod` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.<br />The effective refill rate is maxTokens / refillPeriod tokens per second.<br />Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s"). |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Required: \{\} <br />Type: string <br /> |
 
 
 #### ratelimit.types.RateLimitConfig
@@ -1797,7 +1878,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `type` _[api.v1beta1.AuthServerStorageType](#apiv1beta1authserverstoragetype)_ | Type specifies the storage backend type.<br />Valid values: "memory" (default), "redis". | memory | Enum: [memory redis] <br /> |
 | `redis` _[api.v1beta1.RedisStorageConfig](#apiv1beta1redisstorageconfig)_ | Redis configures the Redis storage backend.<br />Required when type is "redis". |  | Optional: \{\} <br /> |
-| `maxDCRClients` _integer_ | MaxDCRClients caps the number of live clients created by Dynamic Client<br />Registration (/oauth/register). At the cap, registration fails with HTTP<br />503 until a client expires; no existing client is evicted. If omitted,<br />defaults to 10000. Operator-configured and CIMD clients are not counted.<br />On Redis the count is shared by every replica; with memory storage each<br />replica keeps its own count.<br />A client never used for a token exchange lives 24 hours, so a caller<br />registering at the full registrationRateLimit keeps up to<br />rate x replicas x 86400 unused clients alive; at the default rate one<br />replica fills the default cap in about 2.8 hours.<br />0 means unlimited. The endpoint is unauthenticated, so 0 leaves stored<br />clients bounded only by the per-replica registrationRateLimit, about<br />86400 per replica per day at the default rate. Use 0 only temporarily,<br />for example while an existing client population above the cap drains;<br />a large finite value, such as two to three times the observed live<br />client count, keeps some protection. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `maxDCRClients` _integer_ | MaxDCRClients caps the number of live clients created by Dynamic Client<br />Registration (/oauth/register). At the cap, registration fails with HTTP<br />503 until a client expires; no existing client is evicted. If omitted,<br />defaults to 10000. Operator-configured and CIMD clients are not counted.<br />On Redis the count is shared by every replica; with memory storage each<br />replica keeps its own count.<br />A client never used for a token exchange lives 24 hours, so a caller<br />registering at the full registrationRateLimit keeps up to<br />rate x replicas x 86400 unused clients alive; at the default rate one<br />replica fills the default cap in about 2.8 hours.<br />0 means unlimited. The endpoint is unauthenticated, so 0 leaves stored<br />clients bounded only by the per-replica registrationRateLimit, about<br />86400 per replica per day at the default rate. Use 0 only temporarily,<br />for example while an existing client population above the cap drains;<br />a large finite value, such as two to three times the observed live<br />client count, keeps some protection. |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.AuthServerStorageType
@@ -1862,13 +1943,14 @@ _Appears in:_
 | `groupClaimName` _string_ | GroupClaimName is the JWT claim key that contains group membership for the<br />principal. When set, takes priority over the well-known defaults<br />("groups", "roles", "cognito:groups"). Use this for IDPs that place<br />groups under a URI-style claim (e.g. "https://example.com/groups"). When<br />Type is "configMap", a group_claim_name entry in the referenced ConfigMap<br />is overridden by this field if both are set. |  | MaxLength: 253 <br />Optional: \{\} <br /> |
 | `roleClaimName` _string_ | RoleClaimName is the JWT claim key that contains role membership for the<br />principal. When set, the claim is extracted separately from GroupClaimName<br />and both are mapped to the configured GroupEntityType. When Type is<br />"configMap", a role_claim_name entry in the referenced ConfigMap is<br />overridden by this field if both are set. |  | MaxLength: 253 <br />Optional: \{\} <br /> |
 | `groupEntityType` _string_ | GroupEntityType is the Cedar entity type name used for principal parent<br />UIDs synthesised from JWT group/role claims. Defaults to "THVGroup" when<br />empty. Must match the entity type used in the static entity store for<br />transitive `in` checks (e.g. `ClaimGroup → PlatformRole`) to resolve.<br />Namespaced names (`Foo::Bar`) are not yet supported. When Type is<br />"configMap", a group_entity_type entry in the referenced ConfigMap is<br />overridden by this field if both are set. |  | MaxLength: 63 <br />Pattern: `^[A-Za-z_][A-Za-z0-9_]*$` <br />Optional: \{\} <br /> |
+| `multiValuedClaims` _string array_ | MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")<br />whose value is exposed to Cedar in two normalized forms: "claim_<name>"<br />as a space-delimited string and "claimset_<name>" as a Cedar Set of the<br />claim's elements. Only list claims whose elements never contain spaces,<br />such as OAuth scopes; do not list group or role claims, because a string<br />value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").<br />When Type is "configMap", a multi_valued_claims entry<br />in the referenced ConfigMap is overridden by this field if both are set.<br />The override applies only when this list is non-empty: leaving it unset<br />or setting it to an empty list keeps the ConfigMap-supplied list, so it<br />cannot be used to clear multi_valued_claims from the ConfigMap. |  | items:MaxLength: 253 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.BackendAuthConfig
 
 
 
-BackendAuthConfig defines authentication configuration for a backend MCPServer
+BackendAuthConfig defines authentication configuration for a backend resource.
 
 
 
@@ -1878,7 +1960,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `type` _string_ | Type defines the authentication type |  | Enum: [discovered externalAuthConfigRef] <br />Required: \{\} <br /> |
-| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references an MCPExternalAuthConfig resource<br />Only used when Type is "externalAuthConfigRef" |  | Optional: \{\} <br /> |
+| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references an MCPExternalAuthConfig resource.<br />Only used when Type is "externalAuthConfigRef". Supported referenced types are<br />tokenExchange, headerInjection, unauthenticated, awsSts, upstreamInject, xaa,<br />and obo. Unsupported types are reported for the affected backend in<br />status.conditions with Reason: UnsupportedAuthType. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.BearerTokenConfig
@@ -1942,13 +2024,15 @@ _Appears in:_
 
 
 DCRUpstreamConfig configures RFC 7591 Dynamic Client Registration for an
-OAuth2 or OIDC upstream. OAuth2 requires one of DiscoveryURL or
-RegistrationEndpoint; OIDC may omit both and derive discovery from IssuerURL.
+OAuth2 or OIDC upstream. At most one of DiscoveryURL or RegistrationEndpoint
+may be set. OAuth2 requires one of them; OIDC may omit both.
 
-Exactly one of DiscoveryURL or RegistrationEndpoint must be set. DiscoveryURL
-points at an RFC 8414 / OIDC Discovery document from which the registration
-endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-does not publish discovery metadata.
+DiscoveryURL points at an RFC 8414 / OIDC Discovery document from which the
+registration endpoint is resolved. On an OAuth2 upstream,
+RegistrationEndpoint is used directly when the upstream does not publish
+discovery metadata. On an OIDC upstream, discovery is derived from IssuerURL
+whenever DiscoveryURL is omitted, and RegistrationEndpoint, when set,
+replaces the registration endpoint the discovery document names.
 
 The XOR rule uses has() alone (not has() + size() > 0) to keep the rule's
 estimated CEL cost under the apiserver's per-rule static budget. With
@@ -1964,8 +2048,9 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `clientName` _string_ | ClientName is the optional RFC 7591 "client_name" registration metadata<br />sent when ToolHive registers with the upstream. When empty, ToolHive<br />registers as "ToolHive MCP Client". It is display-only metadata: the<br />upstream shows it on its authorization screen, and it is never used as<br />a key. Changing it does not rename an already-registered client; the<br />new value applies only the next time ToolHive registers a fresh client,<br />for example after rotating via RotationKey, or when the upstream<br />rejects the cached registration. Names with leading or trailing<br />whitespace, or containing control or format characters, are rejected. |  | MaxLength: 256 <br />Pattern: `^[^\p\{Cc\}\p\{Cf\}\p\{Z\}]([^\p\{Cc\}\p\{Cf\}]*[^\p\{Cc\}\p\{Cf\}\p\{Z\}])?$` <br />Optional: \{\} <br /> |
 | `discoveryUrl` _string_ | DiscoveryURL is the RFC 8414 / OIDC Discovery document URL. The resolver<br />issues a single GET against this URL (no well-known-path fallback) and<br />reads registration_endpoint, authorization_endpoint, token_endpoint,<br />token_endpoint_auth_methods_supported, and scopes_supported from the<br />response.<br />Mutually exclusive with RegistrationEndpoint.<br />HTTPS is required because the registration endpoint resolved from this<br />document carries the initial access token and the issued client_secret<br />(RFC 7591 §3, RFC 8414 §3). MaxLength is a defensive size cap (etcd<br />object budget, regex evaluation cost) and matches the conventional URL<br />length cap. |  | MaxLength: 2048 <br />Pattern: `^https://[^\s?#]+[^/\s?#]$` <br />Optional: \{\} <br /> |
-| `registrationEndpoint` _string_ | RegistrationEndpoint is the RFC 7591 registration endpoint URL used<br />directly, bypassing discovery. When using this field, the caller is<br />expected to also supply AuthorizationEndpoint, TokenEndpoint, and an<br />explicit Scopes list on the parent OAuth2UpstreamConfig.<br />Mutually exclusive with DiscoveryURL.<br />HTTPS is required because the registration endpoint carries the initial<br />access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).<br />MaxLength is a defensive size cap (etcd object budget, regex evaluation<br />cost) and matches the conventional URL length cap. |  | MaxLength: 2048 <br />Pattern: `^https://[^\s?#]+[^/\s?#]$` <br />Optional: \{\} <br /> |
+| `registrationEndpoint` _string_ | RegistrationEndpoint is the RFC 7591 registration endpoint URL.<br />For an OAuth2 upstream it is used directly, bypassing discovery, and the<br />caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,<br />and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an<br />OIDC upstream the client registers here, while the authorization and<br />token endpoints come from the issuer's discovery document<br />(\{issuerUrl\}/.well-known/openid-configuration); this endpoint replaces<br />any registration_endpoint that document names.<br />Mutually exclusive with DiscoveryURL.<br />HTTPS is required because the registration endpoint carries the initial<br />access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).<br />MaxLength is a defensive size cap (etcd object budget, regex evaluation<br />cost) and matches the conventional URL length cap. |  | MaxLength: 2048 <br />Pattern: `^https://[^\s?#]+[^/\s?#]$` <br />Optional: \{\} <br /> |
 | `rotationKey` _string_ | RotationKey is an optional operator-chosen label that is part of the<br />cached registration's identity but is never sent to the upstream.<br />Change it to make the proxies register a fresh client at their next<br />start instead of reusing the cached one: for example after the<br />upstream has dropped the registration, or when a rotation is required.<br />At start ToolHive checks the cached client at the upstream (see<br />RegistrationProbe) and registers a new one by itself when the upstream<br />rejects it. Where the configured probe cannot tell, the stale client_id<br />may only be rejected in the user's browser, and changing this key is<br />the remedy. The previous registration's row stays in storage, and<br />upstream refresh tokens bound to the previous client_id stop<br />refreshing, so affected users sign in again. |  | MaxLength: 64 <br />Pattern: `^[A-Za-z0-9._-]+$` <br />Optional: \{\} <br /> |
 | `registrationProbe` _string_ | RegistrationProbe selects how ToolHive checks the cached upstream client<br />at start. tokenEndpoint (the default) redeems a random authorization<br />code with the cached client and reads invalid_client as "registration<br />gone"; it decides only for upstreams that authenticate the client<br />before validating the grant. authorizationEndpoint sends an<br />authorization request for the cached client without following<br />redirects and reads a direct 400, 401 or 403 that carries an RFC 6749<br />JSON error object (error invalid_client, unauthorized_client or<br />invalid_request) as "gone" (RFC 6749 §4.1.2.1), for upstreams whose<br />token endpoint answers invalid_grant for any client_id; an HTML page or<br />a bare gateway status is not a verdict. A false rejection re-registers<br />at every start and, when registration also fails, fails startup. none<br />skips the check: the upstream is not contacted, but a registration made<br />with another method than a configured tokenEndpointAuthMethod is still<br />replaced. Otherwise the registration is retired only through<br />RotationKey. |  | Enum: [tokenEndpoint authorizationEndpoint none] <br />Optional: \{\} <br /> |
 | `registrationProbeInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | RegistrationProbeInterval, when set, repeats the start-time check while<br />the proxy runs, as a duration of at least 1m; 5m to 15m suits most<br />upstreams. ToolHive re-reads the cached registration, checks it with<br />RegistrationProbe, replaces a rejected one or registers a missing one,<br />and switches to the result in place when it differs from the client in<br />use, including when another replica replaced it. Without it, a<br />registration the upstream drops stays in use until the proxy restarts.<br />Each check sends at most one RegistrationProbe request to the upstream<br />from every replica (none with RegistrationProbe none), plus a<br />registration request when the probe rejects the client; the<br />tokenEndpoint probe appears in upstream logs as a failed code<br />redemption. A re-registration presents the initial access token the pod<br />read at start, so an upstream that issues single-use initial access<br />tokens still needs a restart to recover. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
@@ -2204,7 +2289,7 @@ _Appears in:_
 | `modelCache` _[api.v1beta1.ModelCacheConfig](#apiv1beta1modelcacheconfig)_ | ModelCache configures persistent storage for downloaded models<br />When enabled, models are cached in a PVC and reused across pod restarts |  | Optional: \{\} <br /> |
 | `podTemplateSpec` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#rawextension-runtime-pkg)_ | PodTemplateSpec allows customizing the pod (node selection, tolerations, etc.)<br />This field accepts a PodTemplateSpec object as JSON/YAML.<br />Note that to modify the specific container the embedding server runs in, you must specify<br />the 'embedding' container name in the PodTemplateSpec. |  | Type: object <br />Optional: \{\} <br /> |
 | `resourceOverrides` _[api.v1beta1.EmbeddingResourceOverrides](#apiv1beta1embeddingresourceoverrides)_ | ResourceOverrides allows overriding annotations and labels for resources created by the operator |  | Optional: \{\} <br /> |
-| `replicas` _integer_ | Replicas is the number of embedding server replicas to run | 1 | Minimum: 1 <br />Optional: \{\} <br /> |
+| `replicas` _integer_ | Replicas is the number of embedding server replicas to run | 1 | Maximum: 2.147483647e+09 <br />Minimum: 1 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.EmbeddingServerStatus
@@ -2224,7 +2309,7 @@ _Appears in:_
 | `phase` _[api.v1beta1.EmbeddingServerPhase](#apiv1beta1embeddingserverphase)_ | Phase is the current phase of the EmbeddingServer |  | Enum: [Pending Downloading Ready Failed Terminating] <br />Optional: \{\} <br /> |
 | `message` _string_ | Message provides additional information about the current phase |  | Optional: \{\} <br /> |
 | `url` _string_ | URL is the URL where the embedding service can be accessed |  | Optional: \{\} <br /> |
-| `readyReplicas` _integer_ | ReadyReplicas is the number of ready replicas |  | Optional: \{\} <br /> |
+| `readyReplicas` _integer_ | ReadyReplicas is the number of ready replicas |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 | `observedGeneration` _integer_ | ObservedGeneration reflects the generation most recently observed by the controller |  | Optional: \{\} <br /> |
 
 
@@ -2270,7 +2355,8 @@ _Appears in:_
 
 
 ExternalAuthConfigRef defines a reference to a MCPExternalAuthConfig resource.
-The referenced MCPExternalAuthConfig must be in the same namespace as the MCPServer.
+The referenced MCPExternalAuthConfig must be in the same namespace as the
+resource containing the reference.
 
 
 
@@ -2305,7 +2391,7 @@ _Appears in:_
 | `embeddedAuthServer` | ExternalAuthTypeEmbeddedAuthServer is the type for embedded OAuth2/OIDC authorization server<br />This enables running an embedded auth server that delegates to upstream IDPs<br /> |
 | `awsSts` | ExternalAuthTypeAWSSts is the type for AWS STS authentication<br /> |
 | `upstreamInject` | ExternalAuthTypeUpstreamInject is the type for upstream token injection<br />This injects an upstream IdP access token as the Authorization: Bearer header<br /> |
-| `obo` | ExternalAuthTypeOBO is the type for on-behalf-of (OBO) flows.<br />This type requires a build with an OBO handler registered via<br />controllerutil.RegisterOBOHandler; an upstream-only build surfaces<br />status.conditions[Valid] = False with Reason: EnterpriseRequired<br />when an obo-typed MCPExternalAuthConfig is applied.<br /> |
+| `obo` | ExternalAuthTypeOBO is the type for Microsoft Entra on-behalf-of (OBO)<br />flows: the proxy exchanges the authenticated user's token for a<br />backend-scoped token issued for that same user.<br /> |
 | `xaa` | ExternalAuthTypeXAA is the type for XAA (Cross-Application Access) auth.<br />XAA performs a two-step token exchange to obtain access tokens for target services:<br />  - IdP exchange (RFC 8693): Exchange the user's ID token at their IdP for an ID-JAG JWT<br />  - Target grant (RFC 7523): Exchange the ID-JAG at the target app's AS for an access token<br /> |
 
 
@@ -2481,13 +2567,34 @@ _Appears in:_
 | `insecureAllowHTTP` _boolean_ | InsecureAllowHTTP allows HTTP (non-HTTPS) OIDC issuer and JWKS URLs for development/testing.<br />WARNING: This is insecure and should NEVER be used in production. | false | Optional: \{\} <br /> |
 
 
+
+
+#### api.v1beta1.JWTBearerClaimMatch
+
+
+
+JWTBearerClaimMatch names one top-level claim of a verified assertion and a
+value. Names and values compare exactly and are case-sensitive. A subject
+binding's claim matches a string equal to Value or an array of strings
+containing it; a tenantClaim matches only a string equal to Value.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the claim name. |  | MaxLength: 256 <br />MinLength: 1 <br />Required: \{\} <br /> |
+| `value` _string_ | Value is the claim value to match. See the type description for how a<br />subject binding and a tenantClaim compare it. |  | MaxLength: 256 <br />MinLength: 1 <br />Required: \{\} <br /> |
+
+
 #### api.v1beta1.JWTBearerGrantConfig
 
 
 
 JWTBearerGrantConfig limits RFC 7523 JWT-bearer assertions for one trusted
-issuer. Each assertion subject must have an exact binding and request exactly
-one of that binding's allowed resources.
+issuer. Each assertion must match a binding, by exact subject or (WAG only) by
+an asserted claim, and request one of that binding's allowed resources.
 
 
 
@@ -2497,9 +2604,12 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Required: \{\} <br /> |
-| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject to allowed RFC 8707<br />resources. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
-| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. A configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Required: \{\} <br />Type: string <br /> |
+| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject, or for WAG an asserted<br />claim value, to allowed RFC 8707 resources. Matching bindings combine. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. WAG assertions use the same defaults as ID-JAG. A<br />configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,<br />it must include this AS's own issuer identifier (the assertion's "aud",<br />per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),<br />not just the token endpoint URL. When acceptedAudiences is empty the<br />issuer is accepted by default, unless it is also listed as an allowed<br />audience (resource), which fails startup. Subject bindings are shared between the<br />listed forms, so each binding also authorizes a plain jwt-bearer assertion<br />from that subject whenever "jwt_bearer" is accepted. When both<br />"jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or<br />empty, because a configured list would also let plain assertions name the<br />issuer.<br />"wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is<br />never part of the default. Claim bindings require exactly ["wag"]. Each<br />assertion is single use by jti; with in-memory auth server storage that<br />holds per pod, so use Redis storage when the server runs more than one<br />replica. |  | MaxItems: 3 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag wag] <br />Optional: \{\} <br /> |
+| `tenantClaim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | TenantClaim names the claim that tells this server's tenant apart from<br />the other customers of a shared agent platform issuer. Every WAG from<br />this issuer is refused unless the claim, taken from the verified<br />assertion, is a JSON string exactly equal to value, before any subject<br />or claim binding is evaluated. The comparison is case-sensitive, with no<br />trimming or normalization; arrays (even with one element), numbers,<br />booleans, null, objects and a missing claim never match. Unlike claim<br />bindings, a tenant claim does not match array members.<br />Use it when the issuer is shared by several customers (the usual case for<br />an agent platform). Prefer the platform's partition claim, such as<br />"tenant", and an immutable identifier over a display name. Be careful with<br />claims the customer can set themselves, such as aud_tenant. Use a value<br />that belongs to one customer only: a value that several customers of the<br />platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires<br />acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive<br />with singleTenantIssuer. No subject binding may select on this claim name;<br />the auth server refuses that when it validates the policy. |  | Optional: \{\} <br /> |
+| `singleTenantIssuer` _boolean_ | SingleTenantIssuer declares that this issuer signs assertions for this<br />server's tenant only (for example a dedicated issuer URL per customer), so<br />no tenant claim is needed. Use it instead of tenantClaim only when the<br />issuer URL itself identifies the tenant. Requires wag in<br />acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with<br />this field) and is mutually exclusive with tenantClaim. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.JWTBearerInboundGrantConfig
@@ -2532,11 +2642,30 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `issuerRef` _string_ | IssuerRef references trustedIssuers[].name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
-| `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Required: \{\} <br /> |
-| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject to allowed RFC 8707<br />resources. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
-| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. A configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `maxAssertionAge` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | MaxAssertionAge caps the exp-iat interval independently of exp. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Required: \{\} <br />Type: string <br /> |
+| `subjectBindings` _[api.v1beta1.JWTBearerSubjectBinding](#apiv1beta1jwtbearersubjectbinding) array_ | SubjectBindings maps an exact external subject, or for WAG an asserted<br />claim value, to allowed RFC 8707 resources. Matching bindings combine. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br /> |
+| `acceptedAudiences` _string array_ | AcceptedAudiences identifies this authorization server's accepted<br />assertion audiences. When omitted, plain JWT-bearer assertions must name<br />the token endpoint, and ID-JAG assertions may name the token endpoint or<br />this server's issuer identifier, unless the issuer is also an allowed<br />resource audience. WAG assertions use the same defaults as ID-JAG. A<br />configured list replaces these defaults. |  | MaxItems: 50 <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br />Optional: \{\} <br /> |
+| `acceptedAssertionTypes` _[api.v1beta1.JWTBearerAssertionType](#apiv1beta1jwtbearerassertiontype) array_ | AcceptedAssertionTypes selects which assertion form(s) this issuer's<br />jwt-bearer grant accepts. When omitted, both "jwt_bearer" and "id_jag"<br />are accepted, which is the behavior before this field existed. Set<br />["id_jag"] to restrict an IdP issuer (e.g. Okta acting as a<br />Cross-App-Access IdP) to ID-JAG grants, so its other signed JWTs cannot<br />be redeemed on the credential-free plain jwt-bearer path. Set<br />["jwt_bearer"] to refuse ID-JAG.<br />When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,<br />it must include this AS's own issuer identifier (the assertion's "aud",<br />per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),<br />not just the token endpoint URL. When acceptedAudiences is empty the<br />issuer is accepted by default, unless it is also listed as an allowed<br />audience (resource), which fails startup. Subject bindings are shared between the<br />listed forms, so each binding also authorizes a plain jwt-bearer assertion<br />from that subject whenever "jwt_bearer" is accepted. When both<br />"jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or<br />empty, because a configured list would also let plain assertions name the<br />issuer.<br />"wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is<br />never part of the default. Claim bindings require exactly ["wag"]. Each<br />assertion is single use by jti; with in-memory auth server storage that<br />holds per pod, so use Redis storage when the server runs more than one<br />replica. |  | MaxItems: 3 <br />MinItems: 1 <br />items:Enum: [jwt_bearer id_jag wag] <br />Optional: \{\} <br /> |
+| `tenantClaim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | TenantClaim names the claim that tells this server's tenant apart from<br />the other customers of a shared agent platform issuer. Every WAG from<br />this issuer is refused unless the claim, taken from the verified<br />assertion, is a JSON string exactly equal to value, before any subject<br />or claim binding is evaluated. The comparison is case-sensitive, with no<br />trimming or normalization; arrays (even with one element), numbers,<br />booleans, null, objects and a missing claim never match. Unlike claim<br />bindings, a tenant claim does not match array members.<br />Use it when the issuer is shared by several customers (the usual case for<br />an agent platform). Prefer the platform's partition claim, such as<br />"tenant", and an immutable identifier over a display name. Be careful with<br />claims the customer can set themselves, such as aud_tenant. Use a value<br />that belongs to one customer only: a value that several customers of the<br />platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires<br />acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive<br />with singleTenantIssuer. No subject binding may select on this claim name;<br />the auth server refuses that when it validates the policy. |  | Optional: \{\} <br /> |
+| `singleTenantIssuer` _boolean_ | SingleTenantIssuer declares that this issuer signs assertions for this<br />server's tenant only (for example a dedicated issuer URL per customer), so<br />no tenant claim is needed. Use it instead of tenantClaim only when the<br />issuer URL itself identifies the tenant. Requires wag in<br />acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with<br />this field) and is mutually exclusive with tenantClaim. |  | Optional: \{\} <br /> |
 
 
+#### api.v1beta1.JWTBearerSubjectBinding
+
+
+
+JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+resources. It matches either an exact subject or one asserted claim value.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `subject` _string_ | Subject is an exact assertion sub value. Wildcards are not supported. |  | MaxLength: 256 <br />MinLength: 1 <br />Pattern: `^[^*]+$` <br />Optional: \{\} <br /> |
+| `claim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | Claim matches a claim the agent platform asserts instead of the subject,<br />so any agent with that claim value is authorized without being listed.<br />Only allowed when acceptedAssertionTypes is exactly ["wag"]. |  | Optional: \{\} <br /> |
+| `allowedResources` _string array_ | AllowedResources is the exact set of RFC 8707 resources this binding may<br />request. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br /> |
 
 
 #### api.v1beta1.KubernetesServiceAccountOIDCConfig
@@ -2553,12 +2682,12 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `serviceAccount` _string_ | ServiceAccount is the name of the service account to validate tokens for.<br />If empty, uses the pod's service account. |  | Optional: \{\} <br /> |
-| `namespace` _string_ | Namespace is the namespace of the service account.<br />If empty, uses the MCPServer's namespace. |  | Optional: \{\} <br /> |
+| `serviceAccount` _string_ | ServiceAccount restricts accepted tokens to a single service account.<br />When set, the token's "sub" claim must equal<br />system:serviceaccount:<namespace>:<serviceAccount>, where <namespace> is<br />Namespace if set, otherwise the namespace of the workload referencing this config.<br />When empty, tokens are not restricted to a specific service account.<br />Must be a valid service account name (DNS-1123 subdomain). |  | MaxLength: 253 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br />Optional: \{\} <br /> |
+| `namespace` _string_ | Namespace is the namespace of the service account(s) whose tokens are accepted.<br />When set without ServiceAccount, any service account in this namespace is accepted<br />(the "sub" claim must start with system:serviceaccount:<namespace>:).<br />When set with ServiceAccount, it selects that service account's namespace.<br />When both ServiceAccount and Namespace are empty, no subject restriction is applied<br />and any token from the issuer with a matching audience is accepted.<br />Must be a valid namespace name (DNS-1123 label). |  | MaxLength: 63 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` <br />Optional: \{\} <br /> |
 | `issuer` _string_ | Issuer is the OIDC issuer URL. | https://kubernetes.default.svc | Optional: \{\} <br /> |
 | `jwksUrl` _string_ | JWKSURL is the URL to fetch the JWKS from.<br />If empty, OIDC discovery will be used to automatically determine the JWKS URL. |  | Optional: \{\} <br /> |
 | `introspectionUrl` _string_ | IntrospectionURL is the URL for token introspection endpoint.<br />If empty, OIDC discovery will be used to automatically determine the introspection URL. |  | Optional: \{\} <br /> |
-| `useClusterAuth` _boolean_ | UseClusterAuth enables using the Kubernetes cluster's CA bundle and service account token.<br />When true, uses /var/run/secrets/kubernetes.io/serviceaccount/ca.crt for TLS verification<br />and /var/run/secrets/kubernetes.io/serviceaccount/token for bearer token authentication.<br />Defaults to true if not specified. |  | Optional: \{\} <br /> |
+| `useClusterAuth` _boolean_ | UseClusterAuth controls use of the Kubernetes cluster's CA bundle and the<br />workload's own service account token when fetching the issuer's signing<br />keys (OIDC discovery and JWKS). The CA bundle is<br />/var/run/secrets/kubernetes.io/serviceaccount/ca.crt and the token is<br />/var/run/secrets/kubernetes.io/serviceaccount/token.<br />When unset (the default), the CA bundle is used, and the token is sent<br />only if the URL fetched is an https URL on the in-cluster API server<br />(kubernetes.default.svc or kubernetes.default.svc.cluster.local): jwksUrl<br />when it is set, otherwise the issuer. In that case it goes to the<br />in-cluster API server and the JWKS URL that server advertises.<br />When true, the token is always sent; set this for an issuer that requires<br />it but is not reachable under those names, such as a custom cluster domain.<br />When false, neither the CA bundle nor the token is used. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPAuthzConfig
@@ -2641,7 +2770,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `type` _string_ | Type identifies the authorizer backend (e.g., "cedarv1", "httpv1").<br />Must match a registered authorizer type in the factory registry. |  | MinLength: 1 <br />Required: \{\} <br /> |
-| `config` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#rawextension-runtime-pkg)_ | Config contains the backend-specific authorization configuration.<br />The structure depends on the Type field:<br />  - cedarv1: policies ([]string), entities_json (string), primary_upstream_provider (string), group_claim_name (string)<br />  - httpv1: http (\{url, timeout, insecure_skip_verify\}), context (\{include_args, include_operation\}), claim_mapping (string) |  | Type: object <br /> |
+| `config` _[RawExtension](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#rawextension-runtime-pkg)_ | Config contains the backend-specific authorization configuration.<br />The structure depends on the Type field:<br />  - cedarv1: policies ([]string), entities_json (string), primary_upstream_provider (string), group_claim_name (string)<br />  - httpv1: http (\{url, timeout, insecure_skip_verify\}), context (\{include_args, include_operation\}), claim_mapping (string)<br />  - httpv1 forward_tool_read (bool): ask mcp:tool:read for tools/list visibility |  | Type: object <br /> |
 
 
 #### api.v1beta1.MCPAuthzConfigStatus
@@ -2667,9 +2796,10 @@ _Appears in:_
 
 
 MCPExternalAuthConfig is the Schema for the mcpexternalauthconfigs API.
-MCPExternalAuthConfig resources are namespace-scoped and can only be referenced by
-MCPServer resources within the same namespace. Cross-namespace references
-are not supported for security and isolation reasons.
+MCPExternalAuthConfig resources are namespace-scoped and may be referenced by
+MCPServer, MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer resources in
+the same namespace. Cross-namespace references are not supported for security
+and isolation reasons. Each consumer supports only a subset of authentication types.
 
 
 
@@ -2712,8 +2842,9 @@ MCPExternalAuthConfigList contains a list of MCPExternalAuthConfig
 
 
 MCPExternalAuthConfigSpec defines the desired state of MCPExternalAuthConfig.
-MCPExternalAuthConfig resources are namespace-scoped and can only be referenced by
-MCPServer resources in the same namespace.
+MCPExternalAuthConfig resources are namespace-scoped and may be referenced by
+MCPServer, MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer resources in
+the same namespace. Each consumer supports only a subset of authentication types.
 
 
 
@@ -2722,14 +2853,14 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `type` _[api.v1beta1.ExternalAuthType](#apiv1beta1externalauthtype)_ | Type is the type of external authentication to configure.<br />When set to "obo", the cluster must run a build that has registered an<br />OBO handler via controllerutil.RegisterOBOHandler; upstream-only builds<br />surface status.conditions[Valid] = False with Reason: EnterpriseRequired<br />for obo-typed configs. |  | Enum: [tokenExchange headerInjection bearerToken unauthenticated embeddedAuthServer awsSts upstreamInject obo xaa] <br />Required: \{\} <br /> |
+| `type` _[api.v1beta1.ExternalAuthType](#apiv1beta1externalauthtype)_ | Type is the type of external authentication to configure.<br />Consumer support is as follows:<br />  - tokenExchange and unauthenticated: MCPServer, MCPRemoteProxy,<br />    MCPServerEntry, and VirtualMCPServer outgoing authentication.<br />  - headerInjection, upstreamInject, and xaa: MCPServerEntry and<br />    VirtualMCPServer outgoing authentication. An MCPServer or<br />    MCPRemoteProxy may reference them too, but does not apply them<br />    itself: they take effect when a VirtualMCPServer discovers that<br />    backend.<br />  - bearerToken: MCPRemoteProxy.<br />  - embeddedAuthServer: MCPServer and MCPRemoteProxy.<br />  - awsSts: MCPRemoteProxy, MCPServerEntry, and VirtualMCPServer outgoing<br />    authentication.<br />  - obo: all four consumers. An MCPServer or MCPRemoteProxy that<br />    references an obo config must also set oidcConfigRef.<br />Unsupported consumer/type combinations are reported on the consuming<br />resource with Reason: UnsupportedAuthType. |  | Enum: [tokenExchange headerInjection bearerToken unauthenticated embeddedAuthServer awsSts upstreamInject obo xaa] <br />Required: \{\} <br /> |
 | `tokenExchange` _[api.v1beta1.TokenExchangeConfig](#apiv1beta1tokenexchangeconfig)_ | TokenExchange configures RFC-8693 OAuth 2.0 Token Exchange<br />Only used when Type is "tokenExchange" |  | Optional: \{\} <br /> |
 | `headerInjection` _[api.v1beta1.HeaderInjectionConfig](#apiv1beta1headerinjectionconfig)_ | HeaderInjection configures custom HTTP header injection<br />Only used when Type is "headerInjection" |  | Optional: \{\} <br /> |
 | `bearerToken` _[api.v1beta1.BearerTokenConfig](#apiv1beta1bearertokenconfig)_ | BearerToken configures bearer token authentication<br />Only used when Type is "bearerToken" |  | Optional: \{\} <br /> |
 | `embeddedAuthServer` _[api.v1beta1.EmbeddedAuthServerConfig](#apiv1beta1embeddedauthserverconfig)_ | EmbeddedAuthServer configures an embedded OAuth2/OIDC authorization server<br />Only used when Type is "embeddedAuthServer" |  | Optional: \{\} <br /> |
 | `awsSts` _[api.v1beta1.AWSStsConfig](#apiv1beta1awsstsconfig)_ | AWSSts configures AWS STS authentication with SigV4 request signing<br />Only used when Type is "awsSts" |  | Optional: \{\} <br /> |
 | `upstreamInject` _[api.v1beta1.UpstreamInjectSpec](#apiv1beta1upstreaminjectspec)_ | UpstreamInject configures upstream token injection for backend requests.<br />Only used when Type is "upstreamInject". |  | Optional: \{\} <br /> |
-| `obo` _[api.v1beta1.OBOConfig](#apiv1beta1oboconfig)_ | OBO configures On-Behalf-Of (OBO) authentication.<br />Only used when Type is "obo". Setting this field on an upstream-only build<br />causes the MCPExternalAuthConfig to transition to<br />status.conditions[Valid] = False with Reason: EnterpriseRequired, because<br />no OBO handler is registered. See OBOConfig for the field-to-runtime<br />contract mapping. |  | Optional: \{\} <br /> |
+| `obo` _[api.v1beta1.OBOConfig](#apiv1beta1oboconfig)_ | OBO configures Microsoft Entra On-Behalf-Of (OBO) authentication.<br />Only used when Type is "obo". See OBOConfig for the field-to-runtime<br />contract mapping. |  | Optional: \{\} <br /> |
 | `xaa` _[api.v1beta1.XAASpec](#apiv1beta1xaaspec)_ | XAA configures XAA (Cross-Application Access) auth for backend requests.<br />Only used when Type is "xaa". |  | Optional: \{\} <br /> |
 
 
@@ -2864,11 +2995,11 @@ _Appears in:_
 | `observedGeneration` _integer_ | ObservedGeneration reflects the generation most recently observed by the controller |  | Optional: \{\} <br /> |
 | `phase` _[api.v1beta1.MCPGroupPhase](#apiv1beta1mcpgroupphase)_ | Phase indicates current state | Pending | Enum: [Ready Pending Failed] <br />Optional: \{\} <br /> |
 | `servers` _string array_ | Servers lists MCPServer names in this group |  | Optional: \{\} <br /> |
-| `serverCount` _integer_ | ServerCount is the number of MCPServers |  | Optional: \{\} <br /> |
+| `serverCount` _integer_ | ServerCount is the number of MCPServers |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 | `remoteProxies` _string array_ | RemoteProxies lists MCPRemoteProxy names in this group |  | Optional: \{\} <br /> |
-| `remoteProxyCount` _integer_ | RemoteProxyCount is the number of MCPRemoteProxies |  | Optional: \{\} <br /> |
+| `remoteProxyCount` _integer_ | RemoteProxyCount is the number of MCPRemoteProxies |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 | `entries` _string array_ | Entries lists MCPServerEntry names in this group |  | Optional: \{\} <br /> |
-| `entryCount` _integer_ | EntryCount is the number of MCPServerEntries |  | Optional: \{\} <br /> |
+| `entryCount` _integer_ | EntryCount is the number of MCPServerEntries |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#condition-v1-meta) array_ | Conditions represent observations |  | Optional: \{\} <br /> |
 
 
@@ -2937,6 +3068,7 @@ _Appears in:_
 | `audience` _string_ | Audience is the expected audience for token validation.<br />This MUST be unique per server to prevent token replay attacks. |  | MinLength: 1 <br />Required: \{\} <br /> |
 | `scopes` _string array_ | Scopes is the list of OAuth scopes to advertise in the well-known endpoint (RFC 9728).<br />If empty, defaults to ["openid"]. |  | Optional: \{\} <br /> |
 | `resourceUrl` _string_ | ResourceURL is the public URL for OAuth protected resource metadata (RFC 9728).<br />When the server is exposed via Ingress or gateway, set this to the external<br />URL that MCP clients connect to. If not specified, defaults to the internal<br />Kubernetes service URL. |  | Optional: \{\} <br /> |
+| `tokenHeader` _string_ | TokenHeader is the request header to read the token from when behind an<br />identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to<br />"Authorization: Bearer". Requires audience. Supported on VirtualMCPServer<br />only: MCPServer and MCPRemoteProxy reject it. |  | MaxLength: 256 <br />Pattern: `^[A-Za-z0-9!#$%&'*+.^_\|~-]*$` <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPOIDCConfigSourceType
@@ -3100,7 +3232,7 @@ _Appears in:_
 | `phase` _[api.v1beta1.MCPRegistryPhase](#apiv1beta1mcpregistryphase)_ | Phase represents the current overall phase of the MCPRegistry |  | Enum: [Pending Ready Failed Terminating] <br />Optional: \{\} <br /> |
 | `message` _string_ | Message provides additional information about the current phase |  | Optional: \{\} <br /> |
 | `url` _string_ | URL is the URL where the registry API can be accessed |  | Optional: \{\} <br /> |
-| `readyReplicas` _integer_ | ReadyReplicas is the number of ready registry API replicas |  | Optional: \{\} <br /> |
+| `readyReplicas` _integer_ | ReadyReplicas is the number of ready registry API replicas |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPRemoteProxy
@@ -3184,13 +3316,14 @@ _Appears in:_
 | `proxyPort` _integer_ | ProxyPort is the port to expose the MCP proxy on | 8080 | Maximum: 65535 <br />Minimum: 1 <br /> |
 | `transport` _string_ | Transport is the transport method for the remote proxy (sse or streamable-http) | streamable-http | Enum: [sse streamable-http] <br /> |
 | `oidcConfigRef` _[api.v1beta1.MCPOIDCConfigReference](#apiv1beta1mcpoidcconfigreference)_ | OIDCConfigRef references a shared MCPOIDCConfig resource for OIDC authentication.<br />The referenced MCPOIDCConfig must exist in the same namespace as this MCPRemoteProxy.<br />Per-server overrides (audience, scopes) are specified here; shared provider config<br />lives in the MCPOIDCConfig resource.<br />SECURITY: if this field is omitted and no other authentication source is configured,<br />the proxy runs UNAUTHENTICATED. It accepts every request that can reach its port and<br />forwards it to the remote MCP server under a synthetic local-user identity, with no<br />token or credential check. Set this field to enforce identity-based access control<br />per request. |  | Optional: \{\} <br /> |
-| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references a MCPExternalAuthConfig resource for token exchange.<br />When specified, the proxy will exchange validated incoming tokens for remote service tokens.<br />The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPRemoteProxy. |  | Optional: \{\} <br /> |
+| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.<br />Supported types are tokenExchange, bearerToken, unauthenticated,<br />embeddedAuthServer, awsSts, and obo.<br />For new embedded authorization server configurations, prefer AuthServerRef.<br />headerInjection, upstreamInject, and xaa are accepted but not applied by the<br />MCPRemoteProxy: they take effect when a VirtualMCPServer discovers this<br />proxy as a backend.<br />The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPRemoteProxy. |  | Optional: \{\} <br /> |
 | `authServerRef` _[api.v1beta1.AuthServerRef](#apiv1beta1authserverref)_ | AuthServerRef optionally references a resource that configures an embedded<br />OAuth 2.0/OIDC authorization server to authenticate MCP clients.<br />Currently the only supported kind is MCPExternalAuthConfig (type: embeddedAuthServer). |  | Optional: \{\} <br /> |
 | `headerForward` _[api.v1beta1.HeaderForwardConfig](#apiv1beta1headerforwardconfig)_ | HeaderForward configures headers to inject into requests to the remote MCP server.<br />Use this to add custom headers like X-Tenant-ID or correlation IDs. |  | Optional: \{\} <br /> |
 | `authzConfig` _[api.v1beta1.AuthzConfigRef](#apiv1beta1authzconfigref)_ | AuthzConfig defines authorization policy configuration for the proxy.<br />AuthzConfig and AuthzConfigRef are mutually exclusive. |  | Optional: \{\} <br /> |
 | `authzConfigRef` _[api.v1beta1.MCPAuthzConfigReference](#apiv1beta1mcpauthzconfigreference)_ | AuthzConfigRef references a shared MCPAuthzConfig resource for authorization.<br />The referenced MCPAuthzConfig must exist in the same namespace as this MCPRemoteProxy.<br />Mutually exclusive with authzConfig. |  | Optional: \{\} <br /> |
 | `audit` _[api.v1beta1.AuditConfig](#apiv1beta1auditconfig)_ | Audit defines audit logging configuration for the proxy |  | Optional: \{\} <br /> |
 | `toolConfigRef` _[api.v1beta1.ToolConfigRef](#apiv1beta1toolconfigref)_ | ToolConfigRef references a MCPToolConfig resource for tool filtering and renaming.<br />The referenced MCPToolConfig must exist in the same namespace as this MCPRemoteProxy.<br />Cross-namespace references are not supported for security and isolation reasons.<br />If specified, this allows filtering and overriding tools from the remote MCP server. |  | Optional: \{\} <br /> |
+| `instructions` _[mcp.instructions.Config](#mcpinstructionsconfig)_ | Instructions sets the instructions clients receive in the result of a successful<br />initialize or server/discover request: the proxy combines it with the<br />instructions the remote MCP server returns, as mode says. Clients commonly add<br />server instructions to the model's context, so this adds policy or usage<br />guidance without changing the server. |  | Type: object <br />Optional: \{\} <br /> |
 | `telemetryConfigRef` _[api.v1beta1.MCPTelemetryConfigReference](#apiv1beta1mcptelemetryconfigreference)_ | TelemetryConfigRef references an MCPTelemetryConfig resource for shared telemetry configuration.<br />The referenced MCPTelemetryConfig must exist in the same namespace as this MCPRemoteProxy.<br />Cross-namespace references are not supported for security and isolation reasons. |  | Optional: \{\} <br /> |
 | `resources` _[api.v1beta1.ResourceRequirements](#apiv1beta1resourcerequirements)_ | Resources defines the resource requirements for the proxy container.<br />Unset fields fall back to defaults: requests of 50m CPU and 64Mi memory,<br />limits of 200m CPU and 256Mi memory. Resources set on the "toolhive"<br />container through podTemplateSpec take precedence over this field.<br />A limit set without a request, here or in podTemplateSpec, drops the<br />default request so Kubernetes copies the limit into the request as usual.<br />A request set without a limit raises the default limit to match if the<br />request is above it. Requests and limits the user sets explicitly are used as given. |  | Optional: \{\} <br /> |
 | `serviceAccount` _string_ | ServiceAccount is the name of an already existing service account to use by the proxy.<br />If not specified, a ServiceAccount will be created automatically and used by the proxy. |  | Optional: \{\} <br /> |
@@ -3200,7 +3333,7 @@ _Appears in:_
 | `resourceOverrides` _[api.v1beta1.ResourceOverrides](#apiv1beta1resourceoverrides)_ | ResourceOverrides allows overriding annotations and labels for resources created by the operator |  | Optional: \{\} <br /> |
 | `groupRef` _[api.v1beta1.MCPGroupRef](#apiv1beta1mcpgroupref)_ | GroupRef references the MCPGroup this proxy belongs to.<br />The referenced MCPGroup must be in the same namespace. |  | Optional: \{\} <br /> |
 | `sessionAffinity` _string_ | SessionAffinity controls whether the Service routes repeated client connections to the same pod.<br />MCP protocols (SSE, streamable-http) are stateful, so ClientIP is the default.<br />Set to "None" for stateless servers or when using an external load balancer with its own affinity.<br />Interaction with sessionStorage: when running multiple replicas with<br />sessionStorage.provider "redis", set this to "None" so requests are<br />distributed across replicas and sessions resolve via the shared store.<br />Conversely, "None" without Redis-backed sessionStorage breaks session<br />continuity — any request landing on a different pod fails with<br />"Session not found". | ClientIP | Enum: [ClientIP None] <br />Optional: \{\} <br /> |
-| `replicas` _integer_ | Replicas is the desired number of proxy pod replicas.<br />MCPRemoteProxy creates a single Deployment for the proxy process, so there<br />is only one replicas field (mirrors VirtualMCPServer.spec.replicas).<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller.<br />When set above 1, also configure sessionStorage with the redis provider and<br />sessionAffinity: "None" so sessions resolve across replicas; otherwise a<br />SessionStorageWarning condition is surfaced on the resource status. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `replicas` _integer_ | Replicas is the desired number of proxy pod replicas.<br />MCPRemoteProxy creates a single Deployment for the proxy process, so there<br />is only one replicas field (mirrors VirtualMCPServer.spec.replicas).<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller.<br />When set above 1, also configure sessionStorage with the redis provider and<br />sessionAffinity: "None" so sessions resolve across replicas; otherwise a<br />SessionStorageWarning condition is surfaced on the resource status. |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `sessionStorage` _[api.v1beta1.SessionStorageConfig](#apiv1beta1sessionstorageconfig)_ | SessionStorage configures session storage for stateful horizontal scaling.<br />When nil, no session storage is configured and the proxy falls back to<br />pod-local in-memory session state — incompatible with multi-replica<br />deployments behind load balancers that don't preserve client-IP affinity<br />(e.g. AWS ALB across multiple AZs).<br />The transparent proxy validates `Mcp-Session-Id` against this store on<br />every non-initialize request (see pkg/transport/proxy/transparent/<br />transparent_proxy.go) and rewrites client-facing session IDs to backend<br />session IDs using session metadata. Both lookups require shared state<br />across replicas.<br />When using the Redis provider, also set sessionAffinity to "None" so the<br />Service routes requests round-robin and all replicas rely on the shared<br />session store rather than pod-local state.<br />Mirrors MCPServer.spec.sessionStorage and VirtualMCPServer.spec.sessionStorage. |  | Optional: \{\} <br /> |
 
 
@@ -3335,7 +3468,7 @@ _Appears in:_
 | `allowPrivateEndpoint` _boolean_ | AllowPrivateEndpoint permits RemoteURL to point at a private or<br />in-cluster endpoint: RFC 1918 and IPv6 unique-local addresses, and<br />hostnames ending in "cluster.local". (Bare ".svc" hostnames are never<br />blocked, since no DNS resolution is performed.) Enable this to reach a<br />co-located in-cluster backend in-mesh so the backend's workload-identity<br />authorization policy still applies. Loopback, link-local, cloud-metadata,<br />and kubernetes.default endpoints remain blocked regardless of this<br />setting. | false | Optional: \{\} <br /> |
 | `transport` _string_ | Transport is the transport method for the remote server (sse or streamable-http).<br />No default is set (unlike MCPRemoteProxy) because MCPServerEntry points at external<br />servers the user doesn't control — requiring explicit transport avoids silent mismatches. |  | Enum: [sse streamable-http] <br />Required: \{\} <br /> |
 | `groupRef` _[api.v1beta1.MCPGroupRef](#apiv1beta1mcpgroupref)_ | GroupRef references the MCPGroup this entry belongs to.<br />Required — every MCPServerEntry must be part of a group for vMCP discovery. |  | Required: \{\} <br /> |
-| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references a MCPExternalAuthConfig resource for token exchange<br />when connecting to the remote MCP server. The referenced MCPExternalAuthConfig must<br />exist in the same namespace as this MCPServerEntry. |  | Optional: \{\} <br /> |
+| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references an MCPExternalAuthConfig resource when connecting<br />to the remote MCP server. Supported types are tokenExchange, headerInjection,<br />unauthenticated, awsSts, upstreamInject, xaa, and obo.<br />Unsupported types are reported in status.conditions with Reason:<br />UnsupportedAuthType. The referenced MCPExternalAuthConfig must exist in the same<br />namespace as this MCPServerEntry. |  | Optional: \{\} <br /> |
 | `headerForward` _[api.v1beta1.HeaderForwardConfig](#apiv1beta1headerforwardconfig)_ | HeaderForward configures headers to inject into requests to the remote MCP server.<br />Use this to add custom headers like API keys or correlation IDs. |  | Optional: \{\} <br /> |
 | `caBundleRef` _[api.v1beta1.CABundleSource](#apiv1beta1cabundlesource)_ | CABundleRef references a ConfigMap containing CA certificates for TLS verification<br />when connecting to the remote MCP server. |  | Optional: \{\} <br /> |
 
@@ -3420,7 +3553,7 @@ _Appears in:_
 | `args` _string array_ | Args are additional arguments to pass to the MCP server |  | Optional: \{\} <br /> |
 | `env` _[api.v1beta1.EnvVar](#apiv1beta1envvar) array_ | Env are environment variables to set in the MCP server container |  | Optional: \{\} <br /> |
 | `volumes` _[api.v1beta1.Volume](#apiv1beta1volume) array_ | Volumes are volumes to mount in the MCP server container |  | Optional: \{\} <br /> |
-| `resources` _[api.v1beta1.ResourceRequirements](#apiv1beta1resourcerequirements)_ | Resources defines the resource requirements for the MCP server container |  | Optional: \{\} <br /> |
+| `resources` _[api.v1beta1.ResourceRequirements](#apiv1beta1resourcerequirements)_ | Resources defines the resource requirements for the proxy runner<br />("toolhive") container in the proxy Deployment. It does not apply to the<br />MCP server container. To set resources on the MCP server container, set<br />them on the "mcp" container in podTemplateSpec. |  | Optional: \{\} <br /> |
 | `secrets` _[api.v1beta1.SecretRef](#apiv1beta1secretref) array_ | Secrets are references to secrets to mount in the MCP server container |  | Optional: \{\} <br /> |
 | `serviceAccount` _string_ | ServiceAccount is the name of an already existing service account to use by the MCP server.<br />If not specified, a ServiceAccount will be created automatically and used by the MCP server. |  | Optional: \{\} <br /> |
 | `permissionProfile` _[api.v1beta1.PermissionProfileRef](#apiv1beta1permissionprofileref)_ | PermissionProfile is deprecated and retained for API compatibility. It is<br />not supported by the Kubernetes operator and has no effect. |  | Optional: \{\} <br /> |
@@ -3431,7 +3564,8 @@ _Appears in:_
 | `authzConfigRef` _[api.v1beta1.MCPAuthzConfigReference](#apiv1beta1mcpauthzconfigreference)_ | AuthzConfigRef references a shared MCPAuthzConfig resource for authorization.<br />The referenced MCPAuthzConfig must exist in the same namespace as this MCPServer.<br />Mutually exclusive with authzConfig. |  | Optional: \{\} <br /> |
 | `audit` _[api.v1beta1.AuditConfig](#apiv1beta1auditconfig)_ | Audit defines audit logging configuration for the MCP server |  | Optional: \{\} <br /> |
 | `toolConfigRef` _[api.v1beta1.ToolConfigRef](#apiv1beta1toolconfigref)_ | ToolConfigRef references a MCPToolConfig resource for tool filtering and renaming.<br />The referenced MCPToolConfig must exist in the same namespace as this MCPServer.<br />Cross-namespace references are not supported for security and isolation reasons. |  | Optional: \{\} <br /> |
-| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references a MCPExternalAuthConfig resource for external authentication.<br />The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPServer. |  | Optional: \{\} <br /> |
+| `instructions` _[mcp.instructions.Config](#mcpinstructionsconfig)_ | Instructions sets the instructions clients receive in the result of a successful<br />initialize or server/discover request: the proxy combines it with the<br />instructions the MCP server returns, as mode says. Clients commonly add server<br />instructions to the model's context, so this adds policy or usage guidance<br />without changing the server. |  | Type: object <br />Optional: \{\} <br /> |
+| `externalAuthConfigRef` _[api.v1beta1.ExternalAuthConfigRef](#apiv1beta1externalauthconfigref)_ | ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.<br />Supported types are tokenExchange, unauthenticated, embeddedAuthServer, and<br />obo. For new embedded authorization<br />server configurations, prefer AuthServerRef. headerInjection, upstreamInject,<br />and xaa are accepted but not applied by the MCPServer: they take effect when<br />a VirtualMCPServer discovers this server as a backend. Other types are<br />reported in status.conditions with Reason: UnsupportedAuthType.<br />The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPServer. |  | Optional: \{\} <br /> |
 | `webhookConfigRef` _[api.v1beta1.WebhookConfigRef](#apiv1beta1webhookconfigref)_ | WebhookConfigRef references a MCPWebhookConfig resource for webhook middleware configuration.<br />The referenced MCPWebhookConfig must exist in the same namespace as this MCPServer. |  | Optional: \{\} <br /> |
 | `authServerRef` _[api.v1beta1.AuthServerRef](#apiv1beta1authserverref)_ | AuthServerRef optionally references a resource that configures an embedded<br />OAuth 2.0/OIDC authorization server to authenticate MCP clients.<br />Currently the only supported kind is MCPExternalAuthConfig (type: embeddedAuthServer). |  | Optional: \{\} <br /> |
 | `telemetryConfigRef` _[api.v1beta1.MCPTelemetryConfigReference](#apiv1beta1mcptelemetryconfigreference)_ | TelemetryConfigRef references an MCPTelemetryConfig resource for shared telemetry configuration.<br />The referenced MCPTelemetryConfig must exist in the same namespace as this MCPServer.<br />Cross-namespace references are not supported for security and isolation reasons. |  | Optional: \{\} <br /> |
@@ -3440,11 +3574,11 @@ _Appears in:_
 | `maxRequestBodySize` _integer_ | MaxRequestBodySize is the maximum inbound MCP proxy request body size in bytes.<br />Zero uses the default limit of 8 MiB. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `groupRef` _[api.v1beta1.MCPGroupRef](#apiv1beta1mcpgroupref)_ | GroupRef references the MCPGroup this server belongs to.<br />The referenced MCPGroup must be in the same namespace. |  | Optional: \{\} <br /> |
 | `sessionAffinity` _string_ | SessionAffinity controls whether the Service routes repeated client connections to the same pod.<br />MCP protocols (SSE, streamable-http) are stateful, so ClientIP is the default.<br />Set to "None" for stateless servers or when using an external load balancer with its own affinity. | ClientIP | Enum: [ClientIP None] <br />Optional: \{\} <br /> |
-| `replicas` _integer_ | Replicas is the desired number of proxy runner (thv run) pod replicas.<br />MCPServer creates two separate Deployments: one for the proxy runner and one<br />for the MCP server backend. This field controls the proxy runner Deployment.<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Minimum: 0 <br />Optional: \{\} <br /> |
-| `backendReplicas` _integer_ | BackendReplicas is the desired number of MCP server backend pod replicas.<br />This controls the backend Deployment (the MCP server container itself),<br />independent of the proxy runner controlled by Replicas.<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `replicas` _integer_ | Replicas is the desired number of proxy runner (thv run) pod replicas.<br />MCPServer creates two separate Deployments: one for the proxy runner and one<br />for the MCP server backend. This field controls the proxy runner Deployment.<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
+| `backendReplicas` _integer_ | BackendReplicas is the desired number of MCP server backend pod replicas.<br />This controls the backend Deployment (the MCP server container itself),<br />independent of the proxy runner controlled by Replicas.<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `sessionStorage` _[api.v1beta1.SessionStorageConfig](#apiv1beta1sessionstorageconfig)_ | SessionStorage configures session storage for stateful horizontal scaling.<br />When nil, no session storage is configured. |  | Optional: \{\} <br /> |
 | `rateLimiting` _[ratelimit.types.RateLimitConfig](#ratelimittypesratelimitconfig)_ | RateLimiting defines rate limiting configuration for the MCP server.<br />Requires Redis session storage to be configured for distributed rate limiting. |  | Optional: \{\} <br /> |
-| `proxyReadTimeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | ProxyReadTimeout bounds how long the proxy spends reading a full request<br />(headers + body), mitigating slow-upload connection exhaustion. Applies to<br />all transports. Defaults to 30s if not specified. Example: "1m". |  | Format: duration <br />Type: string <br />Optional: \{\} <br /> |
+| `proxyReadTimeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | ProxyReadTimeout bounds how long the proxy spends reading a full request<br />(headers + body), mitigating slow-upload connection exhaustion. Applies to<br />all transports. Defaults to 30s if not specified. Example: "1m". |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPServerStatus
@@ -3472,7 +3606,7 @@ _Appears in:_
 | `url` _string_ | URL is the URL where the MCP server can be accessed |  | Optional: \{\} <br /> |
 | `phase` _[api.v1beta1.MCPServerPhase](#apiv1beta1mcpserverphase)_ | Phase is the current phase of the MCPServer |  | Enum: [Pending Ready Failed Terminating Stopped] <br />Optional: \{\} <br /> |
 | `message` _string_ | Message provides additional information about the current phase |  | Optional: \{\} <br /> |
-| `readyReplicas` _integer_ | ReadyReplicas is the number of ready proxy replicas |  | Optional: \{\} <br /> |
+| `readyReplicas` _integer_ | ReadyReplicas is the number of ready proxy replicas |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPTelemetryConfig
@@ -3809,7 +3943,7 @@ _Appears in:_
 | `additionalTokenParams` _object (keys:string, values:string)_ | AdditionalTokenParams are extra form-body parameters to include in<br />token requests (authorization code exchange and refresh) sent to the<br />upstream provider's token endpoint.<br />This is useful for providers that enforce RFC 8707 resource indicators<br />on token requests, where the resource parameter must accompany the code<br />exchange and refresh, not only the authorization request.<br />Framework-managed parameters (grant_type, code, redirect_uri, client_id,<br />client_secret, code_verifier, refresh_token, scope) are not allowed. |  | MaxProperties: 16 <br />Optional: \{\} <br /> |
 | `omitScopeOnRefresh` _boolean_ | OmitScopeOnRefresh stops the scope parameter from being sent on<br />refresh_token grant requests to the upstream provider's token endpoint.<br />Scopes are still sent on the authorization request.<br />By default (false), the configured scopes are sent on refresh as well,<br />which some providers require to avoid narrowing the refreshed token.<br />Set it for providers that reject scope on refresh, such as Salesforce<br />("invalid_request - scope parameter not supported"). |  | Optional: \{\} <br /> |
 | `caBundleRef` _[api.v1beta1.CABundleSource](#apiv1beta1cabundlesource)_ | CABundleRef references a ConfigMap containing a CA bundle added to the<br />system roots when connecting to this upstream; it does not restrict trust<br />to this bundle or disable public-root trust. The selected key is projected<br />as ca.crt. |  | Optional: \{\} <br /> |
-| `insecureAllowHTTP` _boolean_ | InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs<br />for this upstream. Only for in-cluster development environments (e.g. an<br />OAuth2 provider served over HTTP in a kind cluster) where TLS is not<br />available. Never set this in production. |  | Optional: \{\} <br /> |
+| `insecureAllowHTTP` _boolean_ | InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo<br />endpoint URLs for this upstream. Only for in-cluster development<br />environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)<br />where TLS is not available. Never set this in production. |  | Optional: \{\} <br /> |
 | `allowPrivateIPs` _boolean_ | AllowPrivateIPs permits the upstream provider's HTTP client to connect to<br />private IP ranges (RFC-1918, link-local). Use only when the upstream is<br />hosted inside the same cluster and has no public endpoint. HTTP-scheme<br />restrictions are unchanged — HTTPS is still required for non-localhost<br />hosts unless InsecureAllowHTTP is set. Defaults to false. |  | Optional: \{\} <br /> |
 | `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration against the upstream<br />authorization server. When set, the client credentials are obtained at<br />runtime rather than being pre-provisioned, and ClientID must be left empty.<br />Mutually exclusive with ClientID. |  | Optional: \{\} <br /> |
 
@@ -3821,27 +3955,25 @@ _Appears in:_
 OBOConfig holds configuration for the On-Behalf-Of (OBO) external auth type.
 Only used when Type is "obo".
 
-This is the user-facing CRD surface for the Microsoft Entra OBO flow. It is
-structurally valid in upstream (OSS) builds but inert: an upstream-only build
-returns obo.ErrEnterpriseRequired at reconcile (Valid=False, Reason:
-EnterpriseRequired) because no OBO handler is registered via
-controllerutil.RegisterOBOHandler. A build with the enterprise OBO handler
-translates these fields into the runtime wire contract obo.MiddlewareParameters,
-so the field names and semantics here track that contract rather than the
-upstream TokenExchangeConfig (which uses different names, e.g.
+This is the user-facing CRD surface for the Microsoft Entra OBO flow. The
+operator translates these fields into the runtime wire contract
+obo.MiddlewareParameters (MCPServer, MCPRemoteProxy) or the vMCP OBOConfig
+(VirtualMCPServer), so the field names and semantics here track that
+contract rather than TokenExchangeConfig (which uses different names, e.g.
 subjectProviderName / externalTokenHeaderName). In particular there is no
 externalTokenHeaderName: the OBO subject is sourced from the authenticated
-Identity, never from an inbound request header.
+Identity, never from an inbound request header. An MCPServer or
+MCPRemoteProxy that references an obo config must also set oidcConfigRef,
+so it has an authenticated user token to exchange.
 
-Field-to-contract mapping performed by the operator's OBO handler:
+Field-to-contract mapping performed by the operator:
   - tenantId (+ optional authority) → tokenUrl
     (https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token, or the
     configured authority base joined with the tenant for sovereign clouds)
   - clientSecretRef → resolved into a pod env var; only the env var name
     travels in the contract, as clientSecretEnvVar
   - audience / scopes → collapsed to a single exchange target by
-    obo.MiddlewareParameters.ExchangeTarget() (space-joined scopes win,
-    otherwise audience)
+    exchange.Target (space-joined scopes win, otherwise <audience>/.default)
   - cacheSkew → the contract's integer-seconds cacheSkewSeconds
 
 Every field is optional at the CRD level, and the schema deliberately carries
@@ -3850,8 +3982,8 @@ placeholder ({}) in earlier releases, so adding a required field or an
 admission rule that rejects {} would be a backward-incompatible narrowing of
 an already-stored, round-trippable object. Presence and combination
 requirements — a tenant, a client-auth credential, and at least one of
-audience/scopes — are therefore enforced by the registered OBO handler at
-reconcile, which reports a violation as Valid=False / Reason=InvalidConfig.
+audience/scopes — are therefore enforced by the operator at reconcile, which
+reports a violation as Valid=False / Reason=InvalidConfig.
 The per-field patterns below still apply, but only to a value that is present.
 
 
@@ -3861,14 +3993,14 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `tenantId` _string_ | TenantID is the Microsoft Entra (Azure AD) directory (tenant) identifier.<br />Optional at the CRD level (see the type doc); the operator enforces its<br />presence, since an OBO confidential-client exchange must target a specific<br />tenant. When set, it must be one of the two forms the Entra v2.0 token<br />endpoint addresses: a directory GUID, or a verified domain name (e.g.<br />contoso.onmicrosoft.com). Well-known aliases such as "common",<br />"organizations", and "consumers" are NOT accepted. The operator<br />interpolates it into the token endpoint<br />(<authority>/<tenantId>/oauth2/v2.0/token), so the value is constrained to<br />the GUID/domain shape (no path metacharacters); the pattern and 253-char<br />cap mirror the enterprise exchanger's validateTenant, so any tenantId<br />admitted here is one the runtime can consume. |  | MaxLength: 253 <br />Pattern: `^([0-9a-fA-F]\{8\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{12\}\|([a-zA-Z0-9]([a-zA-Z0-9-]\{0,61\}[a-zA-Z0-9])?\.)+[a-zA-Z]\{2,\})$` <br />Optional: \{\} <br /> |
+| `tenantId` _string_ | TenantID is the Microsoft Entra (Azure AD) directory (tenant) identifier.<br />Optional at the CRD level (see the type doc); the operator enforces its<br />presence, since an OBO confidential-client exchange must target a specific<br />tenant. When set, it must be one of the two forms the Entra v2.0 token<br />endpoint addresses: a directory GUID, or a verified domain name (e.g.<br />contoso.onmicrosoft.com). Well-known aliases such as "common",<br />"organizations", and "consumers" are NOT accepted. The operator<br />interpolates it into the token endpoint<br />(<authority>/<tenantId>/oauth2/v2.0/token), so the value is constrained to<br />the GUID/domain shape (no path metacharacters); the pattern and 253-char<br />cap mirror the Entra exchanger's tenant validation, so any tenantId<br />admitted here is one the runtime can consume. |  | MaxLength: 253 <br />Pattern: `^([0-9a-fA-F]\{8\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{4\}-[0-9a-fA-F]\{12\}\|([a-zA-Z0-9]([a-zA-Z0-9-]\{0,61\}[a-zA-Z0-9])?\.)+[a-zA-Z]\{2,\})$` <br />Optional: \{\} <br /> |
 | `authority` _string_ | Authority overrides the default Entra login host<br />(https://login.microsoftonline.com) for sovereign or national clouds, e.g.<br />https://login.microsoftonline.us (US Gov) or<br />https://login.partner.microsoftonline.cn (China). When set, the operator<br />builds the token endpoint by joining <authority>, <tenantId>, and the<br />v2.0 token path. Must be an HTTPS URL with no userinfo, query, fragment,<br />or trailing slash; a path IS permitted and is prefixed before the tenant<br />segment, as some sovereign / B2C / CIAM endpoints require. The OBO exchange<br />POSTs the client secret and the end-user assertion to this host, so it is a<br />credential trust boundary: HTTPS is required and userinfo (user@host) is<br />rejected to prevent host confusion (per RFC 3986 the real host follows the<br />"@", so https://login.microsoftonline.com@attacker.example targets<br />attacker.example). This is intentionally stricter than the downstream<br />exchanger's validateHTTPSURL, which also accepts http for loopback hosts<br />and tolerates a trailing slash — rejecting those at admission is the safe<br />direction. |  | Pattern: `^https://[^\s?#@]+[^/\s?#@]$` <br />Optional: \{\} <br /> |
 | `clientId` _string_ | ClientID is the confidential client's application (client) ID registered<br />in Entra. Emitted verbatim as the runtime contract's clientId.<br />Optional at the CRD level so future client-authentication methods (e.g.<br />certificate or workload-identity credentials, planned fast-follows) can be<br />added without a breaking schema change. The operator enforces that clientId<br />and clientSecretRef are both present for the v1 shared-secret flow. |  | Optional: \{\} <br /> |
 | `clientSecretRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | ClientSecretRef references a Kubernetes Secret containing the confidential<br />client's secret. v1 supports a shared client secret only. The operator<br />injects the resolved value into the proxyrunner pod as an environment<br />variable and emits only that variable's name in the runtime contract, as<br />clientSecretEnvVar — the secret value never travels in the contract.<br />Optional at the CRD level for the same forward-compatibility reason as<br />clientId (a certificate/workload-identity flow needs no client secret);<br />the operator enforces presence for the v1 shared-secret flow. |  | Optional: \{\} <br /> |
-| `audience` _string_ | Audience is the backend target identifier requested in the exchanged<br />token. Used as the exchange target when Scopes is empty. At least one of<br />audience or scopes must be set; the operator enforces that at reconcile<br />(it is not an admission-time rule — see the type doc). |  | Optional: \{\} <br /> |
+| `audience` _string_ | Audience is the backend resource the exchanged token is for: its<br />Application ID URI (e.g. api://backend) or application (client) ID. Used<br />when Scopes is empty, as the scope <audience>/.default (a trailing "/" is<br />dropped, and a value already ending in /.default is sent as is), because<br />the Entra v2.0 endpoint accepts only scopes. To request specific delegated<br />permissions, use Scopes instead. At least one of audience or scopes must be<br />set; the operator enforces that at reconcile (it is not an admission-time<br />rule — see the type doc). |  | Optional: \{\} <br /> |
 | `scopes` _string array_ | Scopes are the delegated scopes to request for the exchanged token, e.g.<br />["api://<backend>/.default"]. When non-empty they take precedence over<br />Audience. At least one of audience or scopes must be set; the operator<br />enforces that at reconcile. The MaxItems and per-item length caps are<br />defensive bounds on an otherwise unbounded list. |  | MaxItems: 20 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
-| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects the source of the OBO subject (assertion)<br />token from the request's authenticated Identity:<br />  - Omitted: use the inbound end-user token the client presented<br />    (Identity.Token) — the deployment with no embedded auth server, where<br />    the client holds an Entra token directly.<br />  - Set: use the named upstream provider's token<br />    (Identity.UpstreamTokens[<name>]) — the embedded-auth-server<br />    deployment, where the inbound token is the proxy's own session token.<br />    The value must match a configured upstream provider name.<br />The subject is always sourced from the authenticated Identity, never from<br />an inbound request header, so the upstream auth middleware must run first. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` <br />Optional: \{\} <br /> |
-| `cacheSkew` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | CacheSkew overrides the OBO token cache's default expiry skew (the margin<br />by which a cached token is treated as expired before its real expiry),<br />e.g. "30s". The operator converts it to the runtime contract's<br />integer-seconds cacheSkewSeconds. Should not be negative, but the schema<br />does not enforce that — metav1.Duration carries no numeric minimum — and<br />upstream builds do not reject it. A negative value is rejected only by an<br />enterprise build's OBO handler once that handler validates the converted<br />parameters; it is not enforced at admission or in upstream-only builds.<br />When omitted, the cache default applies. |  | Optional: \{\} <br /> |
+| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects the source of the OBO subject (assertion)<br />token from the request's authenticated Identity:<br />  - Omitted, with no embedded auth server: use the inbound end-user token<br />    the client presented (Identity.Token), where the client holds an Entra<br />    token directly.<br />  - Omitted, behind an embedded auth server: defaults to its upstream<br />    provider, since the inbound token is then the proxy's own session<br />    token. A VirtualMCPServer whose embedded auth server has more than one<br />    upstream must set it explicitly.<br />  - Set: use the named upstream provider's token<br />    (Identity.UpstreamTokens[<name>]) — the embedded-auth-server<br />    deployment, where the inbound token is the proxy's own session token.<br />    The value must match a configured upstream provider name.<br />The subject is always sourced from the authenticated Identity, never from<br />an inbound request header, so the upstream auth middleware must run first. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` <br />Optional: \{\} <br /> |
+| `cacheSkew` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | CacheSkew overrides the OBO token cache's default expiry skew (the margin<br />by which a cached token is treated as expired before its real expiry),<br />e.g. "30s". The operator converts it to the runtime contract's<br />integer-seconds cacheSkewSeconds (truncated toward zero). Must be between<br />zero and 2147483647 seconds (math.MaxInt32); admission enforces both<br />bounds, and the operator re-checks them at reconcile (Valid=False,<br />Reason: InvalidConfig). When omitted, the cache default applies. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.OIDCUpstreamConfig
@@ -3886,7 +4018,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `issuerUrl` _string_ | IssuerURL is the OIDC issuer URL for automatic endpoint discovery.<br />Must be a valid HTTPS URL. |  | Pattern: `^https://.*$` <br />Required: \{\} <br /> |
 | `clientId` _string_ | ClientID is the OAuth 2.0 client identifier registered with the upstream IdP. |  | Optional: \{\} <br /> |
-| `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID<br />and ClientSecretRef must be omitted. If neither discoveryUrl nor<br />registrationEndpoint is set, discovery is derived from issuerUrl. |  | Optional: \{\} <br /> |
+| `dcrConfig` _[api.v1beta1.DCRUpstreamConfig](#apiv1beta1dcrupstreamconfig)_ | DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID<br />and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery<br />is derived from issuerUrl, also when registrationEndpoint is set; the<br />client then registers at registrationEndpoint instead of the endpoint the<br />discovery document names. |  | Optional: \{\} <br /> |
 | `clientSecretRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | ClientSecretRef references a Kubernetes Secret containing the OAuth 2.0 client secret.<br />Optional for public clients using PKCE instead of client secret. |  | Optional: \{\} <br /> |
 | `redirectUri` _string_ | RedirectURI is the callback URL where the upstream IdP will redirect after authentication.<br />When not specified, defaults to `\{resourceUrl\}/oauth/callback` where `resourceUrl` is the<br />URL associated with the resource (e.g., MCPServer or vMCP) using this config.<br />Its hostname must match the browser-facing authorization endpoint (`issuer`, or<br />`authorizationEndpointBaseUrl` when set): the callback is bound to the browser that<br />started the login by a host-only cookie, so a different host rejects every browser login. |  | Optional: \{\} <br /> |
 | `scopes` _string array_ | Scopes are the OAuth scopes to request from the upstream IdP.<br />If not specified, defaults to ["openid", "offline_access"].<br />When using additionalAuthorizationParams with provider-specific refresh token<br />mechanisms (e.g., Google's access_type=offline), set explicit scopes to avoid<br />sending both offline_access and the provider-specific parameter. |  | Optional: \{\} <br /> |
@@ -3954,7 +4086,9 @@ _Appears in:_
 
 
 
-OutgoingAuthConfig configures authentication from Virtual MCP to backend MCPServers
+OutgoingAuthConfig configures authentication from Virtual MCP to backend resources.
+Referenced MCPExternalAuthConfig resources support tokenExchange, headerInjection,
+unauthenticated, awsSts, upstreamInject, xaa, and obo.
 
 
 
@@ -3963,7 +4097,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `source` _string_ | Source defines how backend authentication configurations are determined<br />- discovered: Automatically discover from backend's MCPServer.spec.externalAuthConfigRef<br />- inline: Explicit per-backend configuration in VirtualMCPServer | discovered | Enum: [discovered inline] <br />Optional: \{\} <br /> |
+| `source` _string_ | Source defines how backend authentication configurations are determined<br />- discovered: Automatically discover from backend MCPServer, MCPRemoteProxy,<br />  and MCPServerEntry externalAuthConfigRef fields<br />- inline: Explicit per-backend configuration in VirtualMCPServer | discovered | Enum: [discovered inline] <br />Optional: \{\} <br /> |
 | `default` _[api.v1beta1.BackendAuthConfig](#apiv1beta1backendauthconfig)_ | Default defines default behavior for backends without explicit auth config |  | Optional: \{\} <br /> |
 | `backends` _object (keys:string, values:[api.v1beta1.BackendAuthConfig](#apiv1beta1backendauthconfig))_ | Backends defines per-backend authentication overrides<br />Works in all modes (discovered, inline) |  | Optional: \{\} <br /> |
 
@@ -4042,7 +4176,7 @@ _Appears in:_
 | `imagePullSecrets` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#localobjectreference-v1-core) array_ | ImagePullSecrets allows specifying image pull secrets for the proxy runner<br />These are applied to both the Deployment and the ServiceAccount |  | Optional: \{\} <br /> |
 | `nodeSelector` _object (keys:string, values:string)_ | NodeSelector constrains the proxy pod to nodes with matching labels.<br />Mirrors the scheduling control podTemplateSpec gives the MCP server pod, so<br />the proxy can be steered onto the same nodes (e.g. a pre-warmed pool).<br />On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two<br />maps are merged, and podTemplateSpec wins on keys set in both. |  | Optional: \{\} <br /> |
 | `tolerations` _[Toleration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#toleration-v1-core) array_ | Tolerations allow the proxy pod to schedule onto tainted nodes, such as a<br />dedicated pre-warmed pool.<br />On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod, and this<br />list is atomic: a podTemplateSpec that sets tolerations replaces this field<br />rather than adding to it. |  | Optional: \{\} <br /> |
-| `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#affinity-v1-core)_ | Affinity sets node/pod affinity and anti-affinity for the proxy pod.<br />On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two<br />are merged per sub-field, and podTemplateSpec wins on sub-fields set in both. |  | Optional: \{\} <br /> |
+| `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#affinity-v1-core)_ | Affinity sets node/pod affinity and anti-affinity for the proxy pod.<br />On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two<br />are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.<br />The schema does not enforce int32 on the embedded weights, so these rules do. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.RateLimitBucket
@@ -4103,7 +4237,7 @@ _Appears in:_
 | `masterName` _string_ | MasterName is the name of the Redis master monitored by Sentinel. |  | Required: \{\} <br /> |
 | `sentinelAddrs` _string array_ | SentinelAddrs is a list of Sentinel host:port addresses.<br />Mutually exclusive with SentinelService. |  | Optional: \{\} <br /> |
 | `sentinelService` _[api.v1beta1.SentinelServiceRef](#apiv1beta1sentinelserviceref)_ | SentinelService enables automatic discovery from a Kubernetes Service.<br />Mutually exclusive with SentinelAddrs. |  | Optional: \{\} <br /> |
-| `db` _integer_ | DB is the Redis database number. | 0 | Optional: \{\} <br /> |
+| `db` _integer_ | DB is the Redis database number. | 0 | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.RedisStorageConfig
@@ -4243,9 +4377,9 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `claim` _string_ | Claim is a simple claim value to match against<br />The claim type is specified by AWSStsConfig.RoleClaim<br />For example, if RoleClaim is "groups", this would be a group name<br />Internally compiled to a CEL expression: "<claim_value>" in claims["<role_claim>"]<br />Mutually exclusive with Matcher |  | MinLength: 1 <br />Optional: \{\} <br /> |
-| `matcher` _string_ | Matcher is a CEL expression for complex matching against JWT claims<br />The expression has access to a "claims" variable containing all JWT claims as map[string]any<br />Examples:<br />  - "admins" in claims["groups"]<br />  - claims["sub"] == "user123" && !("act" in claims)<br />Mutually exclusive with Claim |  | MinLength: 1 <br />Optional: \{\} <br /> |
+| `matcher` _string_ | Matcher is a CEL expression for complex matching against JWT claims<br />The expression has access to a "claims" variable containing all JWT claims as map[string]any<br />Examples:<br />  - "admins" in claims["groups"]<br />  - claims["sub"] == "user123" && !("act" in claims)<br />An expression outside the shape rules described in<br />docs/arch/17-token-exchange-delegation.md (macros range only over<br />claims fields, no empty [] or \{\} literals, nesting at most 24 levels<br />deep) is rejected when the workload starts.<br />Mutually exclusive with Claim |  | MinLength: 1 <br />Optional: \{\} <br /> |
 | `roleArn` _string_ | RoleArn is the IAM role ARN to assume when this mapping matches |  | Pattern: `^arn:(aws\|aws-cn\|aws-us-gov):iam::\d\{12\}:role/[\w+=,.@\-_/]+$` <br />Required: \{\} <br /> |
-| `priority` _integer_ | Priority determines evaluation order (lower values = higher priority)<br />Allows fine-grained control over role selection precedence<br />When omitted, this mapping has the lowest possible priority and<br />configuration order acts as tie-breaker via stable sort |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `priority` _integer_ | Priority determines evaluation order (lower values = higher priority)<br />Allows fine-grained control over role selection precedence<br />When omitted, this mapping has the lowest possible priority and<br />configuration order acts as tie-breaker via stable sort |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.SPIFFEAuthenticationMethod
@@ -4536,7 +4670,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `provider` _string_ | Provider is the session storage backend type |  | Enum: [memory redis] <br />Required: \{\} <br /> |
 | `address` _string_ | Address is the Redis server address (required when provider is redis) |  | MinLength: 1 <br />Optional: \{\} <br /> |
-| `db` _integer_ | DB is the Redis database number | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
+| `db` _integer_ | DB is the Redis database number | 0 | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `keyPrefix` _string_ | KeyPrefix is an optional prefix for all Redis keys used by ToolHive |  | Optional: \{\} <br /> |
 | `passwordRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | PasswordRef is a reference to a Secret key containing the Redis password |  | Optional: \{\} <br /> |
 | `tls` _[api.v1beta1.RedisTLSConfig](#apiv1beta1redistlsconfig)_ | TLS enables TLS for the Redis session storage connection and, when rate<br />limiting is configured, for the rate-limit connection to the same Redis.<br />When omitted, the connections are plaintext and the Redis password and<br />session data cross the network unencrypted. An empty object enables TLS<br />with server certificate verification against the system root CAs; set<br />caCertSecretRef for a private CA. A failed handshake never falls back to<br />plaintext. Only used when provider is redis. |  | Optional: \{\} <br /> |
@@ -4567,7 +4701,7 @@ _Appears in:_
 TokenExchangeConfig holds configuration for RFC-8693 OAuth 2.0 Token Exchange.
 This configuration is used to exchange incoming authentication tokens for tokens
 that can be used with external services.
-The structure matches the tokenexchange.Config from pkg/oauthproto/tokenexchange/middleware.go
+The structure matches the tokenexchange.Config from pkg/auth/tokenexchange/middleware.go
 
 
 
@@ -4620,7 +4754,7 @@ _Appears in:_
 | `expectedAudience` _string_ | ExpectedAudience is the required RFC 8693 subject-token audience. |  | MaxLength: 2048 <br />MinLength: 1 <br /> |
 | `actorClaim` _string_ | ActorClaim names the claim containing the external actor identity. |  | MaxLength: 64 <br />Optional: \{\} <br /> |
 | `allowedActors` _string array_ |  |  | MaxItems: 50 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
-| `actorMatcher` _string_ |  |  | MaxLength: 4096 <br />Optional: \{\} <br /> |
+| `actorMatcher` _string_ | ActorMatcher is a CEL expression over the subject token's verified<br />claims map (bound as "claims") that authorizes a class of external<br />actors alongside allowedActors. An expression that does not compile,<br />or falls outside the shape rules described in<br />docs/arch/17-token-exchange-delegation.md (macros range only over<br />claims fields, no empty [] or \{\} literals, nesting at most 24 levels<br />deep), fails reconciliation. |  | MaxLength: 4096 <br />Optional: \{\} <br /> |
 | `allowedDelegateClients` _string array_ |  |  | MaxItems: 50 <br />MinItems: 1 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br /> |
 | `allowMayAct` _boolean_ |  |  | Optional: \{\} <br /> |
 
@@ -4763,7 +4897,7 @@ _Appears in:_
 | `caBundleRef` _[api.v1beta1.CABundleSource](#apiv1beta1cabundlesource)_ | CABundleRef references a ConfigMap containing PEM CA certificates used when<br />fetching this issuer's OIDC discovery document and JWKS. The bundle is added<br />to the system roots for this issuer's client only; public roots still apply<br />and other issuers are unaffected. Write access to the referenced ConfigMap is<br />equivalent to controlling this issuer's trust anchor for subject-token<br />validation — restrict it with the same care as a signing-key Secret. |  | Optional: \{\} <br /> |
 | `actorClaim` _string_ | ActorClaim names the claim identifying the client that requested the<br />subject token from this external issuer (used by allowedActors below).<br />Defaults to "azp" when empty; use "appid" for Microsoft Entra v1, "cid"<br />for Okta. The special value "client_id" reads the subject token's<br />client_id claim instead.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. |  | MaxLength: 64 <br />Optional: \{\} <br /> |
 | `allowedActors` _string array_ | AllowedActors is the allowlist of actorClaim values authorized to<br />exchange a subject token from this issuer when it carries no<br />"may_act" claim, in addition to (not instead of) actorMatcher below —<br />either signal is sufficient. Empty denies every token unless<br />actorMatcher is set, or allowMayAct is true and the token carries a<br />permitted may_act claim.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. |  | MaxItems: 50 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
-| `actorMatcher` _string_ | ActorMatcher is an admin-authored CEL expression evaluated against the<br />subject token's complete signature-verified claims map (bound as<br />"claims") to authorize a class of external actors, in addition to (not<br />instead of) allowedActors — either signal is sufficient. Must evaluate<br />to a boolean; a non-boolean result denies the token at evaluation time,<br />not at reconcile time. A syntactically invalid expression fails<br />reconciliation (surfaced via the AuthServerConfigValidated condition),<br />not admission — there is no validating webhook for this field.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. |  | MaxLength: 4096 <br />Optional: \{\} <br /> |
+| `actorMatcher` _string_ | ActorMatcher is a CEL expression evaluated against the subject token's<br />complete signature-verified claims map (bound as "claims") to authorize<br />a class of external actors, in addition to (not instead of)<br />allowedActors — either signal is sufficient. Must evaluate to a<br />boolean; a non-boolean result denies the token at evaluation time, not<br />at reconcile time. A syntactically invalid expression, or one outside<br />the shape rules described in docs/arch/17-token-exchange-delegation.md<br />(macros range only over claims fields, no empty [] or \{\} literals,<br />nesting at most 24 levels deep), fails reconciliation, not admission —<br />there is no validating webhook for this field. An MCPExternalAuthConfig<br />reports it as Valid=False (reason ValidationFailed), a VirtualMCPServer<br />as AuthServerConfigValidated=False, and an MCPServer or MCPRemoteProxy<br />as Phase=Failed.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. |  | MaxLength: 4096 <br />Optional: \{\} <br /> |
 | `allowedDelegateClients` _string array_ | AllowedDelegateClients restricts which ToolHive client IDs may exchange<br />an RFC 8693 subject token from this issuer. Required unless only<br />jwtBearerGrant is configured; set it to ["*"] to permit any confidential<br />client holding the token-exchange grant, or list specific client IDs to<br />bind delegation to them.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. |  | MaxItems: 50 <br />MinItems: 1 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
 | `allowMayAct` _boolean_ | AllowMayAct permits this external issuer's may_act claim to authorize<br />delegation. Defaults to false; external issuers must be opted in<br />explicitly because may_act bypasses allowedActors and actorMatcher.<br />Does not affect self-issued subject tokens. The wildcard is never<br />permitted alongside specific allowedDelegateClients, regardless of<br />this setting.<br />This legacy field is deprecated; configure RFC 8693 policy under<br />inboundGrants.tokenExchange.issuerPolicies. | false | Optional: \{\} <br /> |
 | `jwtBearerGrant` _[api.v1beta1.JWTBearerGrantConfig](#apiv1beta1jwtbearergrantconfig)_ | JWTBearerGrant enables the plain RFC 7523 JWT-bearer grant for this<br />issuer. It is independent of RFC 8693 delegation policy.<br />This legacy field is deprecated; configure RFC 7523 policy under<br />inboundGrants.jwtBearer.issuerPolicies. |  | Optional: \{\} <br /> |
@@ -5089,7 +5223,7 @@ _Appears in:_
 | `message` _string_ | Message provides detail about the runtime phase. |  | Optional: \{\} <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#condition-v1-meta) array_ | Conditions contains runtime health observations. |  | Optional: \{\} <br /> |
 | `discoveredBackends` _[api.v1beta1.DiscoveredBackend](#apiv1beta1discoveredbackend) array_ | DiscoveredBackends contains the runtime's latest backend observations. |  | Optional: \{\} <br /> |
-| `backendCount` _integer_ | BackendCount is the number of routable backends observed by the runtime. |  | Optional: \{\} <br /> |
+| `backendCount` _integer_ | BackendCount is the number of routable backends observed by the runtime. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.VirtualMCPServerSpec
@@ -5116,8 +5250,9 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `incomingAuth` _[api.v1beta1.IncomingAuthConfig](#apiv1beta1incomingauthconfig)_ | IncomingAuth configures authentication for clients connecting to the Virtual MCP server.<br />Must be explicitly set - use "anonymous" type when no authentication is required.<br />This field takes precedence over config.IncomingAuth and should be preferred because it<br />supports Kubernetes-native secret references (SecretKeyRef, ConfigMapRef) for secure<br />dynamic discovery of credentials, rather than requiring secrets to be embedded in config. |  | Required: \{\} <br /> |
-| `outgoingAuth` _[api.v1beta1.OutgoingAuthConfig](#apiv1beta1outgoingauthconfig)_ | OutgoingAuth configures authentication from Virtual MCP to backend MCPServers.<br />This field takes precedence over config.OutgoingAuth and should be preferred because it<br />supports Kubernetes-native secret references (SecretKeyRef, ConfigMapRef) for secure<br />dynamic discovery of credentials, rather than requiring secrets to be embedded in config. |  | Optional: \{\} <br /> |
+| `outgoingAuth` _[api.v1beta1.OutgoingAuthConfig](#apiv1beta1outgoingauthconfig)_ | OutgoingAuth configures authentication from Virtual MCP to backend resources.<br />This field takes precedence over config.OutgoingAuth and should be preferred because it<br />supports Kubernetes-native secret references (SecretKeyRef, ConfigMapRef) for secure<br />dynamic discovery of credentials, rather than requiring secrets to be embedded in config.<br />Referenced MCPExternalAuthConfig types supported by VirtualMCPServer are tokenExchange,<br />headerInjection, unauthenticated, awsSts, upstreamInject, xaa, and obo.<br />Unsupported types are reported per backend in<br />status.conditions with Reason: UnsupportedAuthType. |  | Optional: \{\} <br /> |
 | `passthroughHeaders` _string array_ | PassthroughHeaders is an allowlist of incoming client request header names<br />forwarded verbatim to all backends (e.g. an API key the backend resolves to<br />a user). Takes precedence over config.PassthroughHeaders. Names must not be<br />restricted headers (Host, hop-by-hop, X-Forwarded-*). Forwarded headers are<br />attacker-influenceable unless a trusted upstream sets them. |  | Optional: \{\} <br /> |
+| `instructions` _[mcp.instructions.Config](#mcpinstructionsconfig)_ | Instructions sets the instructions clients receive in the result of a successful<br />initialize or server/discover request: the Virtual MCP server combines it with<br />any instructions it produces, as mode says. Clients commonly add server<br />instructions to the model's context, so this adds policy or usage guidance<br />without changing the server. Set this or config.instructions, not both. |  | Type: object <br />Optional: \{\} <br /> |
 | `serviceType` _string_ | ServiceType specifies the Kubernetes service type for the Virtual MCP server | ClusterIP | Enum: [ClusterIP NodePort LoadBalancer] <br />Optional: \{\} <br /> |
 | `sessionAffinity` _string_ | SessionAffinity controls whether the Service routes repeated client connections to the same pod.<br />MCP protocols (SSE, streamable-http) are stateful, so ClientIP is the default.<br />Set to "None" for stateless servers or when using an external load balancer with its own affinity. | ClientIP | Enum: [ClientIP None] <br />Optional: \{\} <br /> |
 | `serviceAccount` _string_ | ServiceAccount is the name of an already existing service account to use by the Virtual MCP server.<br />If not specified, a ServiceAccount will be created automatically and used by the Virtual MCP server. |  | Optional: \{\} <br /> |
@@ -5128,7 +5263,7 @@ _Appears in:_
 | `embeddingServerRef` _[api.v1beta1.EmbeddingServerRef](#apiv1beta1embeddingserverref)_ | EmbeddingServerRef references an existing EmbeddingServer resource by name.<br />When the optimizer is enabled, this field is required to point to a ready EmbeddingServer<br />that provides embedding capabilities.<br />The referenced EmbeddingServer must exist in the same namespace and be ready. |  | Optional: \{\} <br /> |
 | `authServerConfig` _[api.v1beta1.EmbeddedAuthServerConfig](#apiv1beta1embeddedauthserverconfig)_ | AuthServerConfig configures an embedded OAuth authorization server.<br />When set, the vMCP server acts as an OIDC issuer, drives users through<br />upstream IDPs, and issues ToolHive JWTs. The embedded AS becomes the<br />IncomingAuth OIDC provider — its issuer must match IncomingAuth.OIDCConfigRef<br />so that tokens it issues are accepted by the vMCP's incoming auth middleware.<br />When nil, IncomingAuth uses an external IDP and behavior is unchanged. |  | Optional: \{\} <br /> |
 | `authServerUpstreamFilter` _[api.v1beta1.AuthServerUpstreamFilterConfig](#apiv1beta1authserverupstreamfilterconfig)_ | AuthServerUpstreamFilter optionally narrows the multi-upstream<br />authorization chain per-request based on the first upstream's resolved<br />identity, so principals only walk the upstream providers they are<br />entitled to. Lives beside AuthServerConfig (rather than nested in it)<br />because the shared EmbeddedAuthServerConfig type is also used by<br />MCPExternalAuthConfig, where multi-upstream filtering has no meaning.<br />When nil, every request walks the full upstream chain in configured<br />order — the behavior from before the filter hook existed. The filter<br />only controls which OAuth credentials are collected during login;<br />backend and tool authorization remain Cedar's responsibility. |  | Optional: \{\} <br /> |
-| `replicas` _integer_ | Replicas is the desired number of vMCP pod replicas.<br />VirtualMCPServer creates a single Deployment for the vMCP aggregator process,<br />so there is only one replicas field (unlike MCPServer which has separate<br />Replicas and BackendReplicas for its two Deployments).<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `replicas` _integer_ | Replicas is the desired number of vMCP pod replicas.<br />VirtualMCPServer creates a single Deployment for the vMCP aggregator process,<br />so there is only one replicas field (unlike MCPServer which has separate<br />Replicas and BackendReplicas for its two Deployments).<br />When nil, the operator does not set Deployment.Spec.Replicas, leaving replica<br />management to an HPA or other external controller. |  | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
 | `sessionStorage` _[api.v1beta1.SessionStorageConfig](#apiv1beta1sessionstorageconfig)_ | SessionStorage configures session storage for stateful horizontal scaling.<br />When nil, no session storage is configured. |  | Optional: \{\} <br /> |
 | `imagePullSecrets` _[LocalObjectReference](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#localobjectreference-v1-core) array_ | ImagePullSecrets allows specifying image pull secrets for the vMCP workload.<br />These are applied to both the vMCP Deployment's PodSpec.ImagePullSecrets<br />and to the operator-managed ServiceAccount the vMCP server runs as, so private<br />images are pullable through either path.<br />Merge semantics with PodTemplateSpec:<br />The deployed PodSpec.ImagePullSecrets is the Kubernetes-native strategic-merge<br />union of this field and spec.podTemplateSpec.spec.imagePullSecrets, merged by<br />the patchStrategy:"merge" / patchMergeKey:"name" tags on corev1.PodSpec.<br />  - This field is rendered first as the controller-generated default.<br />  - spec.podTemplateSpec.spec.imagePullSecrets is then strategic-merge-patched<br />    on top, keyed by Name. Distinct names from the two sources are unioned in<br />    the resulting list; entries with the same Name are deduplicated and the<br />    PodTemplateSpec entry wins on overlap (user override).<br />  - Order in the resulting list is not guaranteed and should not be relied on:<br />    strategic merge by name is order-insensitive.<br />  - The operator-managed ServiceAccount's imagePullSecrets list is populated<br />    ONLY from this field. spec.podTemplateSpec.spec.imagePullSecrets does not<br />    reach the ServiceAccount because PodTemplateSpec has no notion of a<br />    ServiceAccount. To make a secret usable via the ServiceAccount path<br />    (e.g. for sidecars or init containers that pull images independently),<br />    list it here rather than under spec.podTemplateSpec.<br />Note on cross-CRD consistency:<br />MCPRegistry currently uses an atomic-replace strategy for its imagePullSecrets<br />(the user-provided value replaces the controller-generated list rather than<br />being merged on top). VirtualMCPServer follows the Kubernetes-native<br />strategic-merge-by-name behavior described above. Aligning the two is tracked<br />as a separate follow-up; until then, manifests that set imagePullSecrets on<br />both CRDs will see different override behavior between them. |  | Optional: \{\} <br /> |
 
@@ -5153,7 +5288,7 @@ _Appears in:_
 | `message` _string_ | Message provides additional information about the current phase |  | Optional: \{\} <br /> |
 | `url` _string_ | URL is the URL where the Virtual MCP server can be accessed |  | Optional: \{\} <br /> |
 | `discoveredBackends` _[api.v1beta1.DiscoveredBackend](#apiv1beta1discoveredbackend) array_ | DiscoveredBackends lists discovered backend configurations from the MCPGroup |  | Optional: \{\} <br /> |
-| `backendCount` _integer_ | BackendCount is the number of routable backends (ready + unauthenticated).<br />Excludes unavailable, degraded, and unknown backends. |  | Optional: \{\} <br /> |
+| `backendCount` _integer_ | BackendCount is the number of routable backends (ready + unauthenticated).<br />Excludes unavailable, degraded, and unknown backends. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br />Optional: \{\} <br /> |
 | `authzConfigHash` _string_ | AuthzConfigHash is the hash of the referenced MCPAuthzConfig spec for change detection.<br />Only populated when IncomingAuth.AuthzConfigRef is set. |  | Optional: \{\} <br /> |
 | `oidcConfigHash` _string_ | OIDCConfigHash is the hash of the referenced MCPOIDCConfig spec for change detection.<br />Only populated when IncomingAuth.OIDCConfigRef is set. |  | Optional: \{\} <br /> |
 | `telemetryConfigHash` _string_ | TelemetryConfigHash is the hash of the referenced MCPTelemetryConfig spec for change detection.<br />Only populated when TelemetryConfigRef is set. |  | Optional: \{\} <br /> |
@@ -5227,7 +5362,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `name` _string_ | Name is a unique identifier for this webhook |  | MaxLength: 63 <br />MinLength: 1 <br /> |
 | `url` _string_ | URL is the endpoint to call for this webhook. Must be an HTTP/HTTPS URL. |  | Format: uri <br /> |
-| `timeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | Timeout configures the maximum time to wait for the webhook to respond.<br />Defaults to 10s if not specified. Maximum is 30s. |  | Format: duration <br />Type: string <br />Optional: \{\} <br /> |
+| `timeout` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#duration-v1-meta)_ | Timeout configures the maximum time to wait for the webhook to respond.<br />Defaults to 10s if not specified. Maximum is 30s. |  | Pattern: `^([0-9]+(\.[0-9]+)?(ns\|us\|µs\|ms\|s\|m\|h))+$` <br />Type: string <br />Optional: \{\} <br /> |
 | `failurePolicy` _[api.v1beta1.WebhookFailurePolicy](#apiv1beta1webhookfailurepolicy)_ | FailurePolicy defines how to handle errors when communicating with the webhook.<br />Supported values: "fail", "ignore". Defaults to "fail". | fail | Enum: [fail ignore] <br />Optional: \{\} <br /> |
 | `tlsConfig` _[api.v1beta1.WebhookTLSConfig](#apiv1beta1webhooktlsconfig)_ | TLSConfig contains optional TLS configuration for the webhook connection. |  | Optional: \{\} <br /> |
 | `hmacSecretRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | HMACSecretRef references a Kubernetes Secret containing the HMAC signing key<br />used to sign the webhook payload. If set, the X-Toolhive-Signature header will be injected. |  | Optional: \{\} <br /> |
@@ -5338,6 +5473,10 @@ _Appears in:_
 
 
 
+
+
+
+
 #### pkg.vmcp.DiscoveredBackend
 
 
@@ -5362,6 +5501,10 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `circuitLastChanged` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | CircuitLastChanged is the timestamp when the circuit breaker state last changed.<br />Empty when circuit breaker is disabled or has never changed state. |  | Optional: \{\} <br /> |
 | `consecutiveFailures` _integer_ | ConsecutiveFailures is the current count of consecutive health check failures.<br />Resets to 0 when the backend becomes healthy again. |  | Optional: \{\} <br /> |
 | `mcpRevision` _string_ | MCPRevision is the backend's negotiated MCP protocol revision<br />("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed. |  | Optional: \{\} <br /> |
+
+
+
+
 
 
 

@@ -16,7 +16,7 @@
 // OAuth authorization server.
 package storage
 
-//go:generate mockgen -destination=mocks/mock_storage.go -package=mocks -source=types.go Storage,PendingAuthorizationStorage,DeviceCodeStorage,PendingDeviceLoginStorage,PendingDeviceConfirmationStorage,RememberedConsentStorage,AssertionJWTConsumer,ClientRegistry,UpstreamTokenStorage,UpstreamTokenRefresher,UserStorage,ExchangeGrantStorage
+//go:generate mockgen -destination=mocks/mock_storage.go -package=mocks -source=types.go Storage,PendingAuthorizationStorage,DeviceCodeStorage,PendingDeviceLoginStorage,PendingDeviceConfirmationStorage,RememberedConsentStorage,AssertionJWTConsumer,ClientRegistry,UpstreamTokenStorage,UpstreamTokenRefresher,UserStorage,ProviderIdentitySwapper,ExchangeGrantStorage
 
 //go:generate mockgen -destination=mocks/mock_dcr_store.go -package=mocks github.com/stacklok/toolhive/pkg/authserver/storage DCRCredentialStore
 
@@ -36,6 +36,7 @@ import (
 	"github.com/ory/fosite/handler/oauth2"
 	"github.com/ory/fosite/handler/pkce"
 
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	authsession "github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
@@ -67,6 +68,12 @@ var (
 	// ErrInvalidBinding is returned when token binding validation fails
 	// (e.g., subject or client ID mismatch).
 	ErrInvalidBinding = errors.New("storage: token binding validation failed")
+
+	// ErrNoCanonicalUser is returned by user-keyed upstream token storage when
+	// the context carries no canonical user (see identity.CanonicalUserFromContext).
+	// The storage never falls back to another key: without a user there is no
+	// row to address.
+	ErrNoCanonicalUser = errors.New("storage: no canonical user in context")
 
 	// ErrClientCapacity is returned by RegisterClient when the number of live
 	// clients counted against the DCR cap has reached it. Nothing is written.
@@ -109,12 +116,32 @@ var (
 	// ErrInvalidState is returned when an operation requires an item to be in a
 	// particular lifecycle state (e.g. a pending device request) but it is not.
 	ErrInvalidState = errors.New("storage: item is not in the required state")
+
+	// ErrProviderIdentityChanged is returned by
+	// ProviderIdentitySwapper.CompareAndSwapProviderIdentity when the currently
+	// stored row's (UserID, Issuer, SubjectClaim) no longer equals the caller's
+	// expected value. Nothing is written.
+	ErrProviderIdentityChanged = errors.New("storage: provider identity row changed concurrently")
 )
 
-// notFoundRFC6749Error preserves the storage and Fosite not-found identities.
-func notFoundRFC6749Error(hint string) *fosite.RFC6749Error {
+// NotFoundRFC6749Error preserves the storage and Fosite not-found identities.
+func NotFoundRFC6749Error(hint string) *fosite.RFC6749Error {
 	return fosite.ErrNotFound.WithHint(hint).WithWrap(ErrNotFound)
 }
+
+// RecentRotationWindow is how long after a refresh token is rotated that
+// presenting it is still answered as "not found" instead of as reuse. A
+// parallel refresh that read the token just before the winner rotated it
+// lands in this window, and must not revoke the grant.
+const RecentRotationWindow = 5 * time.Second
+
+// RevokedGrantTTL is how long the marker for a revoked grant lives. A refresh
+// token row never lives longer than the longest refresh token lifespan the
+// server accepts (server.MaxRefreshTokenLifespan, 30 days). The marker is
+// written when reuse is detected and can precede a refresh token stored just
+// after it, so it carries one extra hour. Markers are tiny and written only
+// when reuse is detected, so the generous lifetime costs little.
+const RevokedGrantTTL = server.MaxRefreshTokenLifespan + time.Hour
 
 // DefaultPendingAuthorizationTTL is the default TTL for pending authorization requests.
 const DefaultPendingAuthorizationTTL = 10 * time.Minute
@@ -166,7 +193,10 @@ type UpstreamTokens struct {
 	UpstreamSubject string
 
 	// ClientID is the OAuth client that initiated the authorization.
-	// Tokens should only be accessible to the same client that obtained them.
+	// With session-keyed storage, tokens should only be accessible to the
+	// same client that obtained them. Under UserKeyedUpstreamStorage every
+	// client of a user shares one row per provider; ClientID records the
+	// client that last wrote it, and reads do not check it.
 	ClientID string
 }
 
@@ -198,11 +228,11 @@ func ScopesHash(scopes []string) string {
 	return dcrkey.ScopesHash(scopes)
 }
 
-// validateDCRCredentialsForStore applies the shared dcrstore.Validate gate and
+// ValidateDCRCredentialsForStore applies the shared dcrstore.Validate gate and
 // reports a rejection as a fosite invalid_request error carrying the same hint
 // text as before the rules moved. Every DCRCredentialStore backend calls it, so
 // the validation set cannot drift across implementations.
-func validateDCRCredentialsForStore(creds *DCRCredentials) error {
+func ValidateDCRCredentialsForStore(creds *DCRCredentials) error {
 	err := dcrstore.Validate(creds)
 	var ve *dcrstore.ValidationError
 	if errors.As(err, &ve) {
@@ -211,13 +241,13 @@ func validateDCRCredentialsForStore(creds *DCRCredentials) error {
 	return err
 }
 
-// validateDCRCompareAndSet enforces the input contract of
+// ValidateDCRCompareAndSet enforces the input contract of
 // DCRCredentialStore.UpdateDCRCredentialsIfUnchanged on top of
-// validateDCRCredentialsForStore: expected must be present and must address
+// ValidateDCRCredentialsForStore: expected must be present and must address
 // the same row as creds, so a caller cannot gate a write to one key on the
 // contents of another.
-func validateDCRCompareAndSet(creds, expected *DCRCredentials) error {
-	if err := validateDCRCredentialsForStore(creds); err != nil {
+func ValidateDCRCompareAndSet(creds, expected *DCRCredentials) error {
+	if err := ValidateDCRCredentialsForStore(creds); err != nil {
 		return err
 	}
 	if expected == nil {
@@ -265,11 +295,86 @@ type ProviderIdentity struct {
 	// ProviderSubject is the subject identifier from the upstream provider.
 	ProviderSubject string
 
+	// Issuer identifies the upstream authority that produced ProviderSubject:
+	// the OIDC issuer URL for OIDC upstreams, or
+	// oauth2:<mode>:sha256:<hex of host[:non-default port]> for plain OAuth 2.0
+	// upstreams (no endpoint URL is stored). Empty on legacy unstamped rows.
+	Issuer string
+
+	// SubjectClaim names the claim or extraction rule that produced
+	// ProviderSubject (e.g., "sub", "oid", or an OAuth 2.0 extractor rule).
+	// Empty on legacy unstamped rows.
+	SubjectClaim string
+
 	// LinkedAt is when this identity was linked to the user.
 	LinkedAt time.Time
 
 	// LastUsedAt is when this identity was last used to authenticate.
 	LastUsedAt time.Time
+}
+
+// IsUnstamped reports whether p was persisted without issuer or subject-claim
+// binding (both fields empty). A half-stamped row returns false so callers fail
+// closed rather than treating partial data as legacy unstamped state.
+func (p *ProviderIdentity) IsUnstamped() bool {
+	return p != nil && p.Issuer == "" && p.SubjectClaim == ""
+}
+
+// MatchesBinding reports whether p carries the exact non-empty issuer and
+// subject claim. Unstamped and half-stamped rows return false; callers that
+// accept legacy unstamped rows check IsUnstamped separately.
+func (p *ProviderIdentity) MatchesBinding(issuer, subjectClaim string) bool {
+	return p != nil && issuer != "" && subjectClaim != "" &&
+		p.Issuer == issuer && p.SubjectClaim == subjectClaim
+}
+
+// ValidateProviderIdentity validates the shared input invariants for
+// CreateProviderIdentity. Both Issuer and SubjectClaim may be empty (legacy /
+// unbound callers), or both non-empty; half-stamped rows are rejected.
+func ValidateProviderIdentity(identity *ProviderIdentity) error {
+	if identity == nil {
+		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
+	}
+	if identity.UserID == "" {
+		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+	}
+	if identity.ProviderID == "" {
+		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
+	}
+	if identity.ProviderSubject == "" {
+		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+	}
+	if (identity.Issuer == "") != (identity.SubjectClaim == "") {
+		return fosite.ErrInvalidRequest.WithHint("issuer and subject claim must both be set or both be empty")
+	}
+	return nil
+}
+
+// ValidateProviderIdentityCAS enforces the input contract of
+// ProviderIdentitySwapper.CompareAndSwapProviderIdentity.
+func ValidateProviderIdentityCAS(expected, replacement *ProviderIdentity) error {
+	if expected == nil {
+		return fosite.ErrInvalidRequest.WithHint("expected identity cannot be nil")
+	}
+	if expected.UserID == "" {
+		return fosite.ErrInvalidRequest.WithHint("expected user ID cannot be empty")
+	}
+	if expected.ProviderID == "" {
+		return fosite.ErrInvalidRequest.WithHint("expected provider ID cannot be empty")
+	}
+	if expected.ProviderSubject == "" {
+		return fosite.ErrInvalidRequest.WithHint("expected provider subject cannot be empty")
+	}
+	if err := ValidateProviderIdentity(replacement); err != nil {
+		return err
+	}
+	if expected.ProviderID != replacement.ProviderID || expected.ProviderSubject != replacement.ProviderSubject {
+		return fosite.ErrInvalidRequest.WithHint("expected and replacement provider identities must share the same key")
+	}
+	if replacement.Issuer == "" || replacement.SubjectClaim == "" {
+		return fosite.ErrInvalidRequest.WithHint("replacement identity must set both issuer and subject claim")
+	}
+	return nil
 }
 
 // Consent stages for a pending client authorization. Empty is a legacy record
@@ -313,6 +418,14 @@ type RememberedConsentStorage interface {
 	DeleteConsentSession(ctx context.Context, digest string) error
 	StoreClientApproval(ctx context.Context, userID, clientID string, approval *ClientApproval) error
 	GetClientApproval(ctx context.Context, userID, clientID string) (*ClientApproval, error)
+}
+
+// ConnectTarget names the upstream provider a connect authorization connects.
+// It is a struct, not a bare string, so the record can carry more about the
+// target without a shape change.
+type ConnectTarget struct {
+	// Provider is the configured name of the upstream to connect.
+	Provider string
 }
 
 // PendingAuthorization tracks a client's authorization request while they
@@ -420,7 +533,20 @@ type PendingAuthorization struct {
 	// connect a single specific provider without other configured-but-tokenless
 	// upstreams hijacking the flow into a full chain walk. Defaults to false, which
 	// preserves the multi-upstream chaining behavior.
+	//
+	// Only the first upstream creates users. A SingleLeg authorization against a
+	// later upstream without ResolvedUserID is resolved by lookup: it succeeds when
+	// that upstream's identity is already linked to a user, and is refused with
+	// access_denied, creating nothing, when it is not. Callers that connect a
+	// downstream provider for a signed-in user should set ResolvedUserID.
 	SingleLeg bool
+
+	// Connect marks an authorization started by the connect entry point
+	// (GET /oauth/connect) instead of by an OAuth client. It is set on both legs
+	// of a connect started by that entry point. A connect record has no
+	// ClientID, RedirectURI or consent stage. Nil for every other authorization,
+	// including records written before the field existed.
+	Connect *ConnectTarget
 
 	// ChainUpstreams is the ordered, effective set of upstream provider names this
 	// authorization must walk, always led by the required first upstream. It is
@@ -431,6 +557,15 @@ type PendingAuthorization struct {
 	// unset (e.g. a pending written before this field existed) is rejected rather
 	// than recomputed, so the filter is never re-run against a later leg's context.
 	ChainUpstreams []string
+
+	// SkippedUpstreams names the non-first legs of ChainUpstreams that failed earlier
+	// in this walk and were skipped because the authorization server is configured
+	// with NonFatalSecondaryLegs. The walk does not prompt for them again, even
+	// though they still have no satisfying token. It is always a subset of
+	// ChainUpstreams that never contains the first upstream; a pending that breaks
+	// that rule is rejected as stale or tampered. Empty when no leg was skipped,
+	// including every pending written before this field existed.
+	SkippedUpstreams []string
 
 	// CreatedAt is when the pending authorization was created. It must be set on
 	// the first leg and preserved across subsequent legs; storage expires the
@@ -831,12 +966,12 @@ func LiveExchangeGrant(
 	return grant, nil
 }
 
-// validateExchangeGrantShape checks the parts of a grant that every backend
+// ValidateExchangeGrantShape checks the parts of a grant that every backend
 // must refuse before writing: it must be non-nil, have a Signature and an
 // ExpiresAt, and be either a top-level grant (no ParentSignature, SourceIssuer
 // and SourceJTI both set, and a SourceExpiresAt) or a child (a ParentSignature
 // other than its own Signature, and no SourceIssuer or SourceJTI).
-func validateExchangeGrantShape(g *ExchangeGrant) error {
+func ValidateExchangeGrantShape(g *ExchangeGrant) error {
 	if g == nil {
 		return errors.New("exchange grant is nil")
 	}
@@ -861,8 +996,8 @@ func validateExchangeGrantShape(g *ExchangeGrant) error {
 	return nil
 }
 
-// validateExchangeGrantRevokeTime refuses a zero revocation time.
-func validateExchangeGrantRevokeTime(now time.Time) error {
+// ValidateExchangeGrantRevokeTime refuses a zero revocation time.
+func ValidateExchangeGrantRevokeTime(now time.Time) error {
 	if now.IsZero() {
 		return errors.New("revoke time must not be zero")
 	}
@@ -965,11 +1100,11 @@ func ValidateRegisterableClientID(id string) error {
 	return nil
 }
 
-// checkConfiguredClientType refuses a non-reserved client that
+// CheckConfiguredClientType refuses a non-reserved client that
 // registration.MarkConfigured cannot wrap, so a stamped row is always readable
 // as stamped. The reserved SPIFFE placeholder is exempt: it is never wrapped.
-func checkConfiguredClientType(client fosite.Client) error {
-	if isReservedPlaceholder(client) {
+func CheckConfiguredClientType(client fosite.Client) error {
+	if IsReservedPlaceholder(client) {
 		return nil
 	}
 	if registration.IsConfigured(client) {
@@ -994,9 +1129,9 @@ func sameStringSet(a, b []string) bool {
 	return slices.Equal(as, bs)
 }
 
-// clientFingerprint holds the fields ReconcileConfiguredClient compares when a
+// ClientFingerprint holds the fields ReconcileConfiguredClient compares when a
 // configured client is declared over an existing row at the same ID. How much
-// of it matters depends on the row's kind (see configuredClientConflict):
+// of it matters depends on the row's kind (see ConfiguredClientConflict):
 // only the reserved kind and, for non-reserved clients, the public class decide
 // a conflict; the remaining fields feed the replacement WARN (see
 // policyChanged). Client secrets are deliberately excluded -- an
@@ -1013,30 +1148,30 @@ func sameStringSet(a, b []string) bool {
 //
 // Resources and identity are populated for reserved rows only. A conflict is
 // decided from the reserved kind and the public class alone.
-type clientFingerprint struct {
-	scopes        []string
-	audience      []string
-	grantTypes    []string
-	responseTypes []string
-	// redirectURIs is empty for reserved placeholders, which never carry
+type ClientFingerprint struct {
+	Scopes        []string
+	Audience      []string
+	GrantTypes    []string
+	ResponseTypes []string
+	// RedirectURIs is empty for reserved placeholders, which never carry
 	// redirect URIs.
-	redirectURIs []string
-	// tokenEndpointAuthMethod is empty for clients that are not a
+	RedirectURIs []string
+	// TokenEndpointAuthMethod is empty for clients that are not a
 	// fosite.OpenIDConnectClient, including unpinned secret clients and
 	// reserved placeholders.
-	tokenEndpointAuthMethod string
-	// resources is the RFC 8707 resource allowlist, the only target list a
-	// SPIFFE client has (see resourceScopedClient in spiffe_decorator.go). Only reserved rows
+	TokenEndpointAuthMethod string
+	// Resources is the RFC 8707 resource allowlist, the only target list a
+	// SPIFFE client has (see ResourceScopedClient in spiffe_decorator.go). Only reserved rows
 	// carry it: buildStoredClient persists it for them alone.
-	resources []string
-	// identityFingerprint is the SPIFFE association hash, covering trust
+	Resources []string
+	// IdentityFingerprint is the SPIFFE association hash, covering trust
 	// domain ref, principal, grant types and methods. Like resources, it is
 	// only populated for reserved rows.
-	identityFingerprint string
-	public              bool
-	// reserved marks a SPIFFE static-client placeholder, as opposed to an
+	IdentityFingerprint string
+	Public              bool
+	// Reserved marks a SPIFFE static-client placeholder, as opposed to an
 	// ordinary configured client such as a delegate.
-	reserved bool
+	Reserved bool
 }
 
 // policyChanged reports whether the scopes, audience, grant types, redirect
@@ -1045,17 +1180,17 @@ type clientFingerprint struct {
 // client is replaced with a different policy. Response types and JWKS keys
 // are deliberately not compared, so a private_key_jwt key rotation replaces
 // the stored row silently.
-func (f clientFingerprint) policyChanged(o clientFingerprint) bool {
-	return !sameStringSet(f.scopes, o.scopes) ||
-		!sameStringSet(f.audience, o.audience) ||
-		!sameStringSet(f.grantTypes, o.grantTypes) ||
-		!sameStringSet(f.redirectURIs, o.redirectURIs) ||
-		f.tokenEndpointAuthMethod != o.tokenEndpointAuthMethod ||
-		!sameStringSet(f.resources, o.resources) ||
-		f.identityFingerprint != o.identityFingerprint
+func (f ClientFingerprint) policyChanged(o ClientFingerprint) bool {
+	return !sameStringSet(f.Scopes, o.Scopes) ||
+		!sameStringSet(f.Audience, o.Audience) ||
+		!sameStringSet(f.GrantTypes, o.GrantTypes) ||
+		!sameStringSet(f.RedirectURIs, o.RedirectURIs) ||
+		f.TokenEndpointAuthMethod != o.TokenEndpointAuthMethod ||
+		!sameStringSet(f.Resources, o.Resources) ||
+		f.IdentityFingerprint != o.IdentityFingerprint
 }
 
-// configuredClientConflict decides whether incoming may replace existing at
+// ConfiguredClientConflict decides whether incoming may replace existing at
 // the same client ID in ReconcileConfiguredClient, after the backend has
 // already refused DCR-issued rows. It returns nil to replace, or an
 // ErrAlreadyExists-wrapped error to refuse:
@@ -1072,66 +1207,66 @@ func (f clientFingerprint) policyChanged(o clientFingerprint) bool {
 //     to public would let refresh tokens issued to a confidential client be
 //     used without a secret; the reverse is refused to stay symmetric, since
 //     a class change is a different client.
-func configuredClientConflict(id string, existing, incoming clientFingerprint) error {
+func ConfiguredClientConflict(id string, existing, incoming ClientFingerprint) error {
 	switch {
-	case existing.reserved != incoming.reserved:
-		if existing.reserved {
+	case existing.Reserved != incoming.Reserved:
+		if existing.Reserved {
 			return fmt.Errorf("%w: client %q is already registered as a different configured client "+
 				"(the stored row is a SPIFFE-reserved placeholder)", ErrAlreadyExists, id)
 		}
 		return fmt.Errorf("%w: client %q is already registered as a different configured client "+
 			"(the incoming client is SPIFFE-reserved and the stored one is not)", ErrAlreadyExists, id)
-	case existing.reserved:
+	case existing.Reserved:
 		return nil
-	case existing.public != incoming.public:
+	case existing.Public != incoming.Public:
 		return fmt.Errorf("%w: client %q is already registered as a different configured client "+
 			"(public and confidential clients cannot replace each other)", ErrAlreadyExists, id)
 	}
 	return nil
 }
 
-// warnConfiguredClientReplaced logs, after a successful replace, that a
+// WarnConfiguredClientReplaced logs, after a successful replace, that a
 // configured client's scopes, audience, grant types, redirect URIs, token
 // endpoint auth method, resources or SPIFFE association identity changed.
 // It is the operator's signal for replicas overwriting each other during a
 // rolling update and for an edited SPIFFE association taking effect. Secrets and
 // the identity hash are never logged; identity_changed appears only as true.
-func warnConfiguredClientReplaced(id string, existing, incoming clientFingerprint) {
+func WarnConfiguredClientReplaced(id string, existing, incoming ClientFingerprint) {
 	if !existing.policyChanged(incoming) {
 		return
 	}
 	attrs := []any{
 		"client_id", id,
-		"old_scopes", existing.scopes, "new_scopes", incoming.scopes,
-		"old_audiences", existing.audience, "new_audiences", incoming.audience,
-		"old_grant_types", existing.grantTypes, "new_grant_types", incoming.grantTypes,
-		"old_redirect_uris", existing.redirectURIs, "new_redirect_uris", incoming.redirectURIs,
-		"old_token_endpoint_auth_method", existing.tokenEndpointAuthMethod,
-		"new_token_endpoint_auth_method", incoming.tokenEndpointAuthMethod,
+		"old_scopes", existing.Scopes, "new_scopes", incoming.Scopes,
+		"old_audiences", existing.Audience, "new_audiences", incoming.Audience,
+		"old_grant_types", existing.GrantTypes, "new_grant_types", incoming.GrantTypes,
+		"old_redirect_uris", existing.RedirectURIs, "new_redirect_uris", incoming.RedirectURIs,
+		"old_token_endpoint_auth_method", existing.TokenEndpointAuthMethod,
+		"new_token_endpoint_auth_method", incoming.TokenEndpointAuthMethod,
 	}
-	if !sameStringSet(existing.resources, incoming.resources) {
-		attrs = append(attrs, "old_resources", existing.resources, "new_resources", incoming.resources)
+	if !sameStringSet(existing.Resources, incoming.Resources) {
+		attrs = append(attrs, "old_resources", existing.Resources, "new_resources", incoming.Resources)
 	}
-	if existing.identityFingerprint != incoming.identityFingerprint {
+	if existing.IdentityFingerprint != incoming.IdentityFingerprint {
 		attrs = append(attrs, "identity_changed", true)
 	}
 	slog.Warn("configured client replaced with a different policy", attrs...)
 }
 
-// fingerprintOfClient reads a live fosite.Client. Safe here because a
+// FingerprintOfClient reads a live fosite.Client. Safe here because a
 // deliberately-empty client is the live inertPlaceholderClient, whose
 // overridden getters correctly return nil on both sides of the comparison.
 // resources and identity are read only for a reserved placeholder, mirroring
 // buildStoredClient, so both backends compare the same inputs.
-func fingerprintOfClient(c fosite.Client) clientFingerprint {
-	reserved := isReservedPlaceholder(c)
+func FingerprintOfClient(c fosite.Client) ClientFingerprint {
+	reserved := IsReservedPlaceholder(c)
 	var resources []string
 	var identityFingerprint string
 	if reserved {
-		if rc, ok := c.(resourceScopedClient); ok {
+		if rc, ok := c.(ResourceScopedClient); ok {
 			resources = rc.Resources()
 		}
-		if identity, ok := c.(spiffeIdentityClient); ok {
+		if identity, ok := c.(SPIFFEIdentityClient); ok {
 			identityFingerprint = identity.IdentityFingerprint()
 		}
 	}
@@ -1139,17 +1274,17 @@ func fingerprintOfClient(c fosite.Client) clientFingerprint {
 	if oidcClient, ok := c.(fosite.OpenIDConnectClient); ok {
 		tokenEndpointAuthMethod = oidcClient.GetTokenEndpointAuthMethod()
 	}
-	return clientFingerprint{
-		scopes:                  c.GetScopes(),
-		audience:                c.GetAudience(),
-		grantTypes:              c.GetGrantTypes(),
-		responseTypes:           c.GetResponseTypes(),
-		redirectURIs:            c.GetRedirectURIs(),
-		tokenEndpointAuthMethod: tokenEndpointAuthMethod,
-		resources:               resources,
-		identityFingerprint:     identityFingerprint,
-		public:                  c.IsPublic(),
-		reserved:                reserved,
+	return ClientFingerprint{
+		Scopes:                  c.GetScopes(),
+		Audience:                c.GetAudience(),
+		GrantTypes:              c.GetGrantTypes(),
+		ResponseTypes:           c.GetResponseTypes(),
+		RedirectURIs:            c.GetRedirectURIs(),
+		TokenEndpointAuthMethod: tokenEndpointAuthMethod,
+		Resources:               resources,
+		IdentityFingerprint:     identityFingerprint,
+		Public:                  c.IsPublic(),
+		Reserved:                reserved,
 	}
 }
 
@@ -1236,11 +1371,11 @@ type ClientRegistry interface {
 // logical upstream token row. Callers must not persist, log, or expose it.
 type UpstreamTokenRowID string
 
-// upstreamTokenRowID returns a SHA-256 digest of the supplied row-key components.
+// NewUpstreamTokenRowID returns a SHA-256 digest of the supplied row-key components.
 // Each component is length-prefixed so the encoding is self-delimiting: distinct
 // inputs cannot share a canonical representation when a component contains the
 // delimiter. Hashing keeps the session ID out of a value that is easy to log.
-func upstreamTokenRowID(components ...string) UpstreamTokenRowID {
+func NewUpstreamTokenRowID(components ...string) UpstreamTokenRowID {
 	h := sha256.New()
 	for _, component := range components {
 		// hash.Hash.Write never returns an error.
@@ -1258,6 +1393,14 @@ func upstreamTokenRowID(components ...string) UpstreamTokenRowID {
 // providers per session. Each provider's tokens are stored and retrieved independently.
 // A secondary lookup by (userID, providerID) is exposed via GetLatestUpstreamTokensForUser;
 // see that method for usage and security contract.
+//
+// UserKeyedUpstreamStorage changes the keying: rows are addressed by the canonical user
+// in the context and the sessionID argument is ignored. Every keyed method returns
+// ErrNoCanonicalUser when the context carries no user; writes also refuse a
+// tokens.UserID that differs from it. For a row whose UserID is not that user,
+// GetUpstreamTokens returns ErrInvalidBinding and GetAllUpstreamTokens skips the
+// row and logs it at ERROR. DeleteUpstreamTokens returns an error matching
+// errors.ErrUnsupported.
 type UpstreamTokenStorage interface {
 	// ResolveUpstreamTokenRowID returns an opaque non-empty identity for the
 	// (sessionID, providerName) row. Equal physical rows must resolve to equal
@@ -1467,6 +1610,57 @@ type UserStorage interface {
 	GetUserProviderIdentities(ctx context.Context, userID string) ([]*ProviderIdentity, error)
 }
 
+// ProviderIdentitySwapper is an optional capability implemented by storage
+// backends that support atomic compare-and-swap on a provider identity's
+// ownership and (Issuer, SubjectClaim) binding.
+//
+// It is deliberately not embedded in UserStorage or Storage so external
+// storage decorators remain compatible without implementing local row
+// replacement. Callers find it through ProviderIdentitySwapperFor, which looks
+// underneath only ToolHive's own storage decorators (those marked by the
+// unexported storageDecorator interface). An external decorator must implement
+// this interface itself, or callers treat the capability as absent. When it is
+// absent, sign-in leaves unstamped rows unstamped and refuses a stamped
+// mismatch with the handlers package's ErrIdentityBindingMismatch.
+//
+// A storage wrapper that sits over real provider-identity rows should forward
+// this capability. A plain struct{ storage.Storage } embed does not forward it,
+// and ProviderIdentitySwapperFor follows Unwrap only through types that carry
+// the package's decorator marker, so an outside wrapper must implement the
+// method itself. Storage that serves identity rows itself (for example one
+// that builds each row from a directory service and refuses writes) should
+// leave it unimplemented. It must not fill in Issuer or SubjectClaim on the
+// rows it returns unless it computes them exactly as the auth server does,
+// because a differing value is refused as a binding mismatch.
+//
+// Unlike AssertionJWTConsumer, it is not forwarded through each decorator:
+// absence is a legitimate state here, and the resolver handles it deliberately.
+type ProviderIdentitySwapper interface {
+	// CompareAndSwapProviderIdentity atomically updates the row at
+	// (replacement.ProviderID, replacement.ProviderSubject) iff
+	// replacement.UserID exists, the row currently exists, and the stored
+	// row's (UserID, Issuer, SubjectClaim) equals expected's. LinkedAt and
+	// LastUsedAt are not part of the comparison.
+	//
+	// When expected.UserID == replacement.UserID (stamping an unstamped row),
+	// the backend updates Issuer and SubjectClaim while preserving the stored
+	// LinkedAt and LastUsedAt so concurrent UpdateProviderIdentityLastUsed
+	// calls are not clobbered.
+	//
+	// When expected.UserID != replacement.UserID (replacing a mismatched row),
+	// the backend writes replacement in full and moves the reverse-index entry
+	// from expected.UserID to replacement.UserID.
+	//
+	// Returns:
+	//   - fosite.ErrInvalidRequest if either argument is nil, required fields
+	//     are empty, expected and replacement name different (ProviderID,
+	//     ProviderSubject) keys, or replacement omits Issuer or SubjectClaim;
+	//   - ErrNotFound if replacement.UserID or the identity row does not exist;
+	//   - ErrProviderIdentityChanged if the stored row's (UserID, Issuer,
+	//     SubjectClaim) differs from expected.
+	CompareAndSwapProviderIdentity(ctx context.Context, expected, replacement *ProviderIdentity) error
+}
+
 // Storage combines fosite storage interfaces with ToolHive-specific storage for
 // upstream IDP tokens, pending authorization requests, and client registration.
 // The auth server requires a Storage implementation; use NewMemoryStorage() for
@@ -1540,6 +1734,14 @@ type Storage interface {
 	// accepts an accessSignature to link refresh tokens to their access tokens for rotation.
 	// RotateRefreshToken uses requestID to invalidate both the refresh token and all
 	// related access tokens from the same authorization grant.
+	//
+	// Rotation leaves a tombstone, not a gap, and only the first rotation of a
+	// token wins; a second returns fosite.ErrSerializationFailure and changes
+	// nothing. GetRefreshTokenSession on a rotated token returns a not-found error
+	// during the first RecentRotationWindow after rotation, then a requester
+	// holding only the request ID together with fosite.ErrInactiveToken, which
+	// makes fosite revoke the grant. DeleteRefreshTokenSession on a rotated token
+	// returns nil and keeps the tombstone, so a replay always re-runs the revocation.
 	oauth2.RefreshTokenStorage
 
 	// TokenRevocationStorage provides token revocation per RFC 7009. RevokeAccessToken
@@ -1560,4 +1762,14 @@ type Storage interface {
 	// Close releases any resources held by the storage implementation.
 	// This should be called when the storage is no longer needed.
 	Close() error
+}
+
+// cloneConnectTarget returns a copy of c, so a stored record never shares the
+// pointer with a caller's.
+func cloneConnectTarget(c *ConnectTarget) *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
 }

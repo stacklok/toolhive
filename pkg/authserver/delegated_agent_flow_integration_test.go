@@ -7,12 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/oauth2-proxy/mockoidc"
 	"github.com/stretchr/testify/assert"
@@ -135,6 +138,13 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 		res = f.as1Env.requestRefreshToken(t, broker, f.sessionLogin, entryForm(oauthproto.TokenTypeIDJAG, nil))
 		requireError(t, res, "invalid_request", "token_used")
 		assert.True(t, f.as1Env.grant(t, f.session).RevokedAt.IsZero(), "a reused login token leaves the first grant live")
+
+		// A login-shaped token that carries the delegated-access
+		// marker is refused, with a jti no grant has used. Nothing can mint a
+		// marked token over HTTP, so it is signed with AS-1's own key.
+		marked := signMarkedLoginToken(t, f.as1Env.embedded, sessionClaims)
+		res = f.as1Env.requestRefreshToken(t, broker, marked, entryForm(oauthproto.TokenTypeIDJAG, nil))
+		requireError(t, res, "invalid_request", "subject_token_delegated_access")
 	})
 
 	t.Run("child grant", func(t *testing.T) {
@@ -254,7 +264,8 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 			})
 		}
 		res = f.as1Env.requestIDJAGWith(t, broker, f.session, f.as2Issuer, actorPairWith("plain-error"))
-		requireRefusal(t, res, http.StatusInternalServerError, "server_error")
+		require.Equal(t, http.StatusInternalServerError, res.status, res.body)
+		assert.Equal(t, "server_error", res.body["error"])
 		// The decoded body re-encoded is equivalent to the raw body for this
 		// plain-ASCII marker.
 		raw, err := json.Marshal(res.body)
@@ -307,6 +318,8 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 			assert.NotEmpty(t, claims["jti"], tc.name)
 			assert.NotEmpty(t, claims["iat"], tc.name)
 			assert.NotContains(t, claims, "tsid", tc.name)
+			assert.Equal(t, true, claims[claimnames.DelegatedAccessKey], tc.name)
+			assert.Equal(t, true, claims[claimnames.NoUpstreamSessionKey], tc.name)
 			exp, ok := claims["exp"].(float64)
 			require.True(t, ok, tc.name)
 			assert.LessOrEqual(t, int64(exp), intClaim(t, idjagClaims, "exp"), "%s: exp is capped by the ID-JAG", tc.name)
@@ -315,18 +328,15 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 			// value for the session grant's ID-JAG and for the scheduled run's
 			// child grant.
 			assert.Equal(t, wantAct, claims["act"], tc.name)
-			// Until Delegated access: subject mapping at ID-JAG redemption (#6887)
-			// is built, AS-2 has no local user for AS-1's subject, so sub is
-			// the issuer-qualified AS-1 subject. That change flips this.
-			assert.Equal(t, f.as1+"#"+f.sub, claims["sub"], tc.name)
+			// AS-2 resolves the ID-JAG's upstream subject to the user its own
+			// sign-in created, so sub is that local user, not AS-1's subject.
+			assert.Equal(t, f.as2User, claims["sub"], tc.name)
+			assert.NotEqual(t, f.as1+"#"+f.sub, claims["sub"], tc.name)
 		}
 
-		// A downstream client expects invalid_assertion for a replayed
-		// ID-JAG. ToolHive sends invalid_grant with a hint only; see
-		// Authorization server: reason codes in error_description for ID-JAG
-		// redemption refusals (#7030).
+		// A replayed ID-JAG is refused with the invalid_assertion reason.
 		res := f.as2.redeem(t, f.as2.client, f.sessionIDJAG)
-		requireRefusal(t, res, http.StatusBadRequest, "invalid_grant")
+		requireError(t, res, "invalid_grant", "invalid_assertion: The JWT bearer assertion has already been used.")
 
 		// This ID-JAG has the same issuer, client ID and resource as
 		// a good one and differs only in aud (and in the subject claims its
@@ -338,12 +348,12 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 		require.Equal(t, http.StatusOK, res.status, res.body)
 		assert.Equal(t, mark+1, a.callCount())
 		res = f.as2.redeem(t, f.as2.client, res.str(t, "access_token"))
-		requireRefusal(t, res, http.StatusBadRequest, "invalid_grant")
+		requireError(t, res, "invalid_grant", "invalid_assertion: The ID-JAG assertion is invalid or could not be verified.")
 
-		// AS-2 binds exactly one subject, f.sub. Another real user's ID-JAG from
-		// the same AS-1 has the same issuer, client ID, audience and resource as
-		// a good one and differs in its subject (and the subject claims that
-		// follow from it), so the refusal can only be the subject binding.
+		// AS-2 has a user for one upstream identity only. Another real user's
+		// ID-JAG from the same AS-1 has the same issuer, client ID, audience and
+		// resource as a good one and differs in the upstream identity it names,
+		// which never signed in at AS-2, so the refusal can only be resolution.
 		f.oidc.QueueUser(&mockoidc.MockUser{Subject: "other-upstream-subject", Email: "other@example.com"})
 		otherLogin := realLoginAccessToken(t, f.as1Env)
 		grant := f.as1Env.requestRefreshToken(t, broker, otherLogin, entryForm(oauthproto.TokenTypeIDJAG, nil))
@@ -354,14 +364,72 @@ func runDelegatedAgentFlow(t *testing.T, f *flow) {
 		assert.Equal(t, mark+1, a.callCount())
 		otherIDJAG := res.str(t, "access_token")
 		_, otherClaims := decodeIDJAG(t, otherIDJAG)
-		require.NotEqual(t, f.sub, otherClaims["sub"])
+		_, aliceClaims := decodeIDJAG(t, f.sessionIDJAG)
+		require.NotEqual(t, aliceClaims[claimnames.UpstreamSubjectKey], otherClaims[claimnames.UpstreamSubjectKey])
 		res = f.as2.redeem(t, f.as2.client, otherIDJAG)
-		requireRefusal(t, res, http.StatusBadRequest, "invalid_grant")
+		requireError(t, res, "access_denied", "subject_unknown")
+
+		// A requested resource that the ID-JAG's resource claim does not list is
+		// refused before the assertion is consumed, so the replayed session
+		// ID-JAG reaches the check.
+		res = postToken(t, f.as2.srv.URL, f.as2.client, url.Values{
+			"grant_type": {oauthproto.GrantTypeJWTBearer},
+			"assertion":  {f.sessionIDJAG},
+			"resource":   {"https://gw.example.net/not-allowed"},
+		})
+		requireError(t, res, "invalid_target", "The requested resource is invalid, unknown, or malformed.")
 
 		// An AS-1 login access token is not an ID-JAG. Its typ is at+jwt, so the
 		// plain JWT-bearer handler gets it and refuses the typ.
 		res = f.as2.redeem(t, f.as2.client, f.sessionLogin)
-		requireRefusal(t, res, http.StatusBadRequest, "invalid_grant")
+		requireError(t, res, "invalid_grant", "invalid_assertion: The assertion JOSE typ header is not supported.")
+
+		// The broker sends one call entry on the ID-JAG request. AS-1
+		// signs it into the ID-JAG and returns it; the broker redeems with no
+		// parameter, and AS-2 copies the signed entry into the access token
+		// and returns it. All four are the same bytes, and the token still
+		// lives no longer than the ID-JAG.
+		entry := `[` + e2eCall + `]`
+		mintWith := func(details string) tokenResult {
+			return f.as1Env.requestIDJAGWith(t, broker, f.session, f.as2Issuer, func(form url.Values) {
+				actorPairWith("accept")(form)
+				form.Set("authorization_details", details)
+			})
+		}
+		before := time.Now()
+		res = mintWith(entry)
+		require.Equal(t, http.StatusOK, res.status, res.body)
+		idjag := res.str(t, "access_token")
+		assert.Equal(t, entry, string(res.details(t)))
+		assert.Equal(t, entry, string(jwtDetailsClaim(t, idjag)))
+		_, idjagClaims := decodeIDJAG(t, idjag)
+		assert.Equal(t, map[string]any{"iss": flowActIssuer, "sub": flowAgentID}, idjagClaims["act"])
+		res = f.as2.redeem(t, f.as2.client, idjag)
+		require.Equal(t, http.StatusOK, res.status, res.body)
+		assert.Equal(t, entry, string(res.details(t)))
+		assert.Equal(t, entry, string(jwtDetailsClaim(t, res.str(t, "access_token"))))
+		expiresIn, ok := res.body["expires_in"].(float64)
+		require.True(t, ok, "expires_in is a number: %v", res.body["expires_in"])
+		assert.LessOrEqual(t, int64(expiresIn), intClaim(t, idjagClaims, "exp")-before.Unix(),
+			"expires_in is capped by the ID-JAG")
+
+		// A second entry is refused at AS-1, before the actor validator.
+		mark = a.callCount()
+		twoEntries := strings.TrimSuffix(entry, "]") + "," + strings.TrimPrefix(entry, "[")
+		res = mintWith(twoEntries)
+		requireError(t, res, "invalid_authorization_details", e2eSingleEntry)
+		assert.Equal(t, mark, a.callCount(), "a refused entry never reaches the validator")
+
+		// A redemption that still sends the parameter is refused.
+		res = mintWith(entry)
+		require.Equal(t, http.StatusOK, res.status, res.body)
+		res = postToken(t, f.as2.srv.URL, f.as2.client, url.Values{
+			"grant_type":            {oauthproto.GrantTypeJWTBearer},
+			"assertion":             {res.str(t, "access_token")},
+			"resource":              {xrtIDJAGResource},
+			"authorization_details": {entry},
+		})
+		requireError(t, res, "invalid_authorization_details", "parameter_not_allowed")
 	})
 
 	t.Run("revoke", func(t *testing.T) {
@@ -481,6 +549,7 @@ type flow struct {
 	actor          *flowActor
 
 	sub           string // AS-1's local subject for the user (one user, two logins)
+	as2User       string // the user AS-2's sign-in created for the same person
 	sessionLogin  string // login 1: opens the session grant
 	scheduleLogin string // login 2: opens the schedule grant
 
@@ -499,7 +568,8 @@ type flow struct {
 
 // startFlow starts both servers and signs the user in twice. AS-1 gives the
 // user a random subject at the first login and resolves the second login to
-// the same one. AS-2 binds that subject exactly, so it starts after the logins.
+// the same one. AS-2 resolves the user's upstream identity to its own user, so
+// it starts after the logins and the user then signs in there once.
 func startFlow(t *testing.T, backend string) *flow {
 	t.Helper()
 	f := &flow{}
@@ -513,6 +583,10 @@ func startFlow(t *testing.T, backend string) *flow {
 	f.oidc = startRealLoginUpstream(t)
 	// Each login consumes one queued user.
 	f.oidc.QueueUser(&mockoidc.MockUser{Subject: realLoginUpstreamSubject, Email: realLoginUpstreamEmail})
+
+	// A call type is registered on both servers: AS-1 signs the entry into
+	// the ID-JAG, and AS-2 copies it into the access token.
+	callRegistry := e2eDetailsRegistry(t)
 
 	f.as1Env = startXRTServerOn(t, backend, l1, func(cfg *authserver.RunConfig, issuer string) {
 		cfg.Upstreams = []authserver.UpstreamRunConfig{realLoginUpstream(t, f.oidc, issuer)}
@@ -533,6 +607,7 @@ func startFlow(t *testing.T, backend string) *flow {
 		authserverrunner.WithActorTokenValidators(map[string]tokenexchange.ActorValidatorRegistration{
 			actorTestValidator: {Validator: f.actor.mock, ActIssuer: flowActIssuer},
 		}),
+		authserverrunner.WithAuthorizationDetailsRegistry(callRegistry),
 	)
 	f.actor.setEnv(f.as1Env)
 	require.Equal(t, f.as1, f.as1Env.issuer)
@@ -568,17 +643,51 @@ func startFlow(t *testing.T, backend string) *flow {
 
 	f.sub, f.sessionLogin, f.scheduleLogin = sub, login1, login2
 
-	f.as2 = startAS2(t, l2, f.as1, f.sub, authserverrunner.WithAccessTokenType("at+jwt"))
+	// AS-2 resolves the ID-JAG's upstream subject to its own user, so the user
+	// signs in there once, through the same company IdP, before any redemption.
+	f.as2 = startAS2With(t, l2, f.as1, f.sub, []string{xrtIDJAGResource},
+		resolveAS2(t, f.oidc, flowActIssuer),
+		authserverrunner.WithAccessTokenType("at+jwt"),
+		authserverrunner.WithAuthorizationDetailsRegistry(callRegistry),
+		authserverrunner.WithUserKeyedUpstreamStorage())
 	require.Equal(t, f.as2Issuer, f.as2.issuer)
+
+	f.oidc.QueueUser(&mockoidc.MockUser{Subject: realLoginUpstreamSubject, Email: realLoginUpstreamEmail})
+	as2Login := accessTokenClaims(t, f.as2.embedded, f.as2.login(t))
+	f.as2User, _ = as2Login["sub"].(string)
+	require.NotEmpty(t, f.as2User)
+	require.NotEqual(t, sub, f.as2User, "AS-2's user is its own, not AS-1's")
+	user, err := f.as2.store.GetUser(t.Context(), f.as2User)
+	require.NoError(t, err)
+	require.Equal(t, f.as2User, user.ID)
+	link, err := f.as2.store.GetProviderIdentity(t.Context(), "mockoidc", realLoginUpstreamSubject)
+	require.NoError(t, err)
+	require.Equal(t, f.as2User, link.UserID, "the sign-in linked the company identity to the user")
 	return f
 }
 
-// requireRefusal checks status and error only, for refusals whose
-// error_description is a hint clients should not parse.
-func requireRefusal(t *testing.T, res tokenResult, status int, code string) {
+// signMarkedLoginToken re-signs a copy of a login token's claims, with a fresh
+// jti and the delegated-access marker, using the server's own signing key.
+func signMarkedLoginToken(t *testing.T, embedded *authserverrunner.EmbeddedAuthServer, loginClaims map[string]any) string {
 	t.Helper()
-	require.Equal(t, status, res.status, "error=%v error_description=%v", res.body["error"], res.body["error_description"])
-	assert.Equal(t, code, res.body["error"])
+	signingKey, err := embedded.KeyProvider().SigningKey(t.Context())
+	require.NoError(t, err)
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.SignatureAlgorithm(signingKey.Algorithm), Key: signingKey.Key},
+		(&jose.SignerOptions{}).WithType("at+jwt").WithHeader("kid", signingKey.KeyID),
+	)
+	require.NoError(t, err)
+	claims := maps.Clone(loginClaims)
+	claims["jti"] = "marked-" + time.Now().Format(time.RFC3339Nano)
+	claims[claimnames.DelegatedAccessKey] = true
+	// Preserve json.Number timestamps as JSON numbers when re-signing.
+	payload, err := json.Marshal(claims)
+	require.NoError(t, err)
+	signed, err := signer.Sign(payload)
+	require.NoError(t, err)
+	token, err := signed.CompactSerialize()
+	require.NoError(t, err)
+	return token
 }
 
 // flowActor is the actor validator stub of one AS-1. The actor_token value

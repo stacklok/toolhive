@@ -37,12 +37,14 @@ type jsonAmbiguityScanner struct {
 	rootComplete bool
 }
 
-// hasAmbiguousJSONMembers reports whether a syntactically valid JSON value has
+// HasAmbiguousJSONMembers reports whether a syntactically valid JSON value has
 // duplicate or case-fold-equivalent member names in any object. JSON permits
 // case-distinct names, but ToolHive rejects them deliberately because downstream
 // decoders may merge them and act on a value different from the one authorized.
-// Syntax errors and trailing values are left to the request parser.
-func hasAmbiguousJSONMembers(body []byte) bool {
+// Syntax errors and trailing values are left to the request parser. It is
+// exported so tool arguments that do not arrive as a JSON-RPC message (vMCP code
+// mode builds them from a script) are held to the rule the parser applies.
+func HasAmbiguousJSONMembers(body []byte) bool {
 	body = bytes.TrimPrefix(body, UTF8BOM)
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()

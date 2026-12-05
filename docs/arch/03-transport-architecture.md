@@ -158,9 +158,10 @@ ToolHive uses two different proxy implementations:
 - Uses Go's `httputil.ReverseProxy`
 - Validates every POST routed to the backend-forwarding MCP handler with shared MCP message admission, regardless of path or Content-Type
 - Forwards admitted body bytes and headers without reserializing the envelope.
-  The one exception is `Accept-Encoding`, which the authorization middleware
-  (on requests whose response it filters) and the tool filter (on every request)
-  withhold, so that Go's
+  The one exception is `Accept-Encoding`, which the proxy itself withholds on
+  every id-bearing request (see [Upstream response validation](#upstream-response-validation)),
+  and which the authorization middleware (on requests whose response it filters)
+  and the tool filter (on every request) also withhold, so that Go's
   transport negotiates and decodes the encoding itself (see
   [Middleware Architecture](../middleware.md))
 - Applies the MCP middleware chain only to traffic routed to the backend-forwarding handler
@@ -184,7 +185,92 @@ Current admission is stricter than base JSON-RPC:
 - IDs, when present, must be strings or signed-int64 values written as lexical JSON integers. `null`, fractional spellings such as `1.0`, and exponent spellings such as `1e0` are rejected.
 - Valid client error responses may omit the ID, as MCP permits; successful responses require an ID. Client responses remain subject to transport and authorization handling.
 - Invalid envelopes and unreadable bodies return `400`; bodies exceeding the configured limit return `413`.
+- The body must be UTF-8 JSON as sent. A POST whose `Content-Type` declares a charset other than UTF-8 or US-ASCII (such as `charset=utf-7`, `charset=utf-16` or an empty `charset=""`), names the charset in a form parsers disagree on (two charsets, a malformed parameter, or the RFC 2231 `charset*=` form), or whose `Content-Encoding` is anything other than `identity` is rejected with `400` and JSON-RPC error `-32600` before the body is read. The body is forwarded with the client's headers unchanged, so a backend that decoded it by the declared encoding would read a different message than the one authorized. A missing `Content-Type`, or one without a charset, is still accepted. A body that is not well-formed UTF-8 is a parse error (`-32700`).
 - Only a `POST` body is parsed as an MCP message. A request carrying a body on any other method (matched case-sensitively, so `post` is not `POST`) is rejected with `400` rather than forwarded unparsed: forwarding it would skip the request-level middleware that act on the parsed message. Bodyless `GET` (SSE stream), `DELETE` (session termination), and `OPTIONS` (CORS preflight) pass through unchanged; method-specific `405`/`Allow` responses stay with the transport handlers, which know the methods their endpoint serves.
+
+##### Request methods
+
+The backend-forwarding handler accepts only the methods an MCP HTTP transport
+uses: `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively.
+Any other method, including a lower-case spelling such as `get`, is answered
+with `405 Method Not Allowed` and an `Allow` header before any middleware runs,
+and never reaches the backend. A workload on the legacy `sse` transport also
+refuses `DELETE`, which that transport does not use, so its `Allow` header
+lists `GET, HEAD, POST, OPTIONS`; `streamable-http` workloads, and `thv proxy`
+with no transport type, keep `DELETE`. When the proxy runs `--stateless`, or a
+request carries the Modern (2026-07-28) `MCP-Protocol-Version`, `GET`, `HEAD`
+and `DELETE` are refused too, with `Allow: POST, OPTIONS`.
+
+The check (`methodGate`) reads only the request line and headers, never the
+body. It exists because Go forwards a method verbatim, and a backend that
+serves its event stream without checking the method would answer `get` or
+`DELETE` with that stream. Middleware that act on the stream match `GET`
+exactly (the authorization stream filter, the instructions middleware and
+audit), so such a stream would reach the client unfiltered. The local routes
+listed above (prefix handlers, `/health`, `/metrics` and `/.well-known/`) sit
+outside the check and keep their own method handling.
+
+The proxy also checks the backend's answer against the request method. A 2xx
+response whose `Content-Type` (any of its values) names `text/event-stream` is
+refused with `502 Bad Gateway` and a plain-text body when the method has no use
+for an event stream: on a legacy `sse` workload, any method other than `GET`,
+`POST` included, since legacy SSE answers a POST with `202` and delivers the
+result on the GET stream; on any other transport type (`streamable-http`, and
+`thv proxy` with no transport type), `OPTIONS`, `DELETE` or `HEAD`. `GET` and
+`POST` keep their event streams there. The refusal happens in the proxy's
+transport (`refuseUnexpectedEventStream`, applied to every response
+`RoundTrip` returns, including recovery replays) before any byte reaches the
+client, and the backend's stream is closed. It is logged at DEBUG. This covers a
+backend that serves its stream whatever the method, which would otherwise hand
+it out on a method the stream middleware do not act on.
+
+##### Upstream response validation
+
+When a POST carries a JSON-RPC request with an `id`, the proxy checks the
+backend's answer before forwarding it. A `200` response labeled
+`application/json` (media type matched case-insensitively, parameters ignored)
+must hold a single structurally valid JSON-RPC response, as checked by
+`mcp.ValidateResponse` with the envelope rules used for client messages: a
+leading UTF-8 BOM, string or integer ids, and an error response without an `id`
+are accepted, as is an explicit `null` for the member a response does not use
+(`"error":null` beside a result, or `"result":null` beside an error), which
+serializers that do not omit nulls emit. Invalid JSON, an empty body, batches, requests,
+notifications, `null` or fractional ids, and an envelope that repeats a member
+or aliases a reserved one by case are rejected. Only the envelope is checked:
+member names inside `result` and `error.data` may differ only by case, as JSON
+permits. A valid body is forwarded byte for byte, BOM included. The body is
+buffered up to 100 MiB, so a larger response that was previously streamed
+through is now rejected.
+
+A response that fails the check, exceeds the limit, cannot be read, or still
+carries a content coding is replaced with HTTP `502 Bad Gateway` and a JSON-RPC
+error that echoes the client's request `id`:
+
+```json
+{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"Invalid upstream JSON-RPC response"}}
+```
+
+The replacement carries none of the backend's headers (no `Mcp-Session-Id` or
+`Set-Cookie`), and the proxy logs one warning naming the cause, the method and
+the target. A rejected `initialize` response registers no proxy session and does
+not mark the server initialized. The proxy does not send the backend a `DELETE`
+for a session id that rejected response carried, so that backend session stays
+open until the backend's own idle timeout; clients never receive its id and
+cannot reuse it.
+
+So that the body can be read, the proxy forwards id-bearing requests without the
+client's `Accept-Encoding`. Go's transport then asks for gzip itself and decodes
+it, so the client receives an uncompressed response. A body that still arrives
+with a content coding (one the backend applied unprompted, or one the transport
+does not decode, such as `br` or `zstd`) is rejected rather than forwarded
+unchecked.
+
+Scope: SSE (`text/event-stream`) responses, non-`200` statuses, other media
+types, responses to notifications and client responses, bodiless `GET`/`DELETE`,
+and the requests replayed during backend session recovery are not validated.
+This is a best-effort structural check that keeps a broken backend's output
+from reaching clients as a successful response. It is not a security control:
+a well-formed response with malicious content passes.
 
 **Why transparent:**
 - Container already speaks HTTP
@@ -232,36 +318,95 @@ When stdio transport is selected, the proxy mode determines which HTTP protocol 
 
 ### Session Ownership
 
-Ordinary proxies use `pkg/auth/sessionbinding` to bind each session to the
-validated request identity's issuer and subject under `vmcp.identity.binding`.
-The complete bound record is inserted conditionally (memory/Redis SET NX) before
-publishing an ID or SSE endpoint. Refreshed tokens for the same principal work;
-changing either issuer or subject does not.
+Ordinary proxies and vMCP use `pkg/auth/sessionbinding` to bind sessions to the
+validated request identity under `vmcp.identity.binding`. Interactive and
+unspecified routes, including sessionless grants without the delegated-access
+marker (RFC 8693 token exchange and unmarked JWT-bearer), keep the two-field
+`iss + "\x00" + sub` binding. The delegated binding (`AdmissionRouteDelegated`)
+contains `iss`, `sub`, the `delegated` route tag, `client_id`, and, when present,
+the current actor's `act.iss` and `act.sub`. It excludes `jti`, `exp`, and
+`authorization_details`, so renewed tokens work if the full binding matches.
+Delegated sessions cannot be reused by interactive or unspecified callers, and
+vice versa, even for the same issuer and user. See the
+[admission route rules](17-token-exchange-delegation.md#delegated-access-marker)
+for the validator configuration this isolation requires.
+
+Tokens on unrecognised routes cannot create or use sessions. Delegated tokens
+with a missing or invalid `client_id`, a malformed `act` (including a malformed
+nested actor) or an explicit `act: null` are also refused. `client_id` must be a nonempty string without NUL
+bytes. An absent `act` is allowed; a present `act` requires nonempty `iss` and
+`sub` strings without NUL bytes. Ordinary proxies insert the complete bound
+record conditionally (memory/Redis SET NX) before publishing an ID or SSE endpoint.
 
 Ownership is checked after authentication, before forwarding, stream replacement,
 delete, or backend recovery. SSE-to-stdio uses the `session_id` query parameter;
-direct Streamable HTTP uses `Mcp-Session-Id`; transparent proxies validate both
+direct Streamable HTTP uses `Mcp-Session-Id` and validates a session query
+parameter the same way, as the authz middleware scopes tool hints by it (an unknown
+one gets 404, not sessionless handling); transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
-carriers. Transparent requests that forward a backend SID are checked even for
+carriers, including a query key that differs from a known spelling only in case
+(such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for
 Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
 Missing, foreign, and legacy unowned sessions all return a non-disclosing 404;
-legacy clients must reinitialize. Storage failures return 503 before streaming;
-a binding failure discovered inside an upstream SSE stream terminates it without
+legacy clients must reinitialize. Session IDs are never taken from the client.
+On the stdio streamable proxy, an `initialize` that carries an `Mcp-Session-Id`
+is accepted only on the caller's own live session, and gets the same 404 for an
+expired or unknown ID instead of starting a session under it. That proxy's
+per-session routing state (resource subscriptions, standalone GET streams) is
+reaped on its own ticker and can briefly outlive the session record, so a
+session started under a reused ID would pick that state up. Storage
+failures return 503 before streaming; a binding failure discovered inside an upstream SSE stream terminates it without
 publishing the conflicting endpoint. Rejection does not delete or close the owner's session. With authentication disabled, only an
 actually absent identity uses the unauthenticated sentinel. Non-nil identities
 (including synthetic anonymous/local identities) require valid nonempty string
 `iss` and `sub` claims without NUL bytes. Ownership never comes from outbound
 Authorization headers. Shared metadata does not replace live-stream affinity.
 
-vMCP applies the same check (`sessionbinding.Validate`) to every request carrying
-`Mcp-Session-Id`, with the shared carrier parsing. Its 404 is a plain-text
+vMCP applies the same check (`sessionbinding.Validate`) to every Legacy request
+carrying `Mcp-Session-Id`, with the shared carrier parsing. Its 404 is a plain-text
 `Session terminated` rather than the proxies' JSON-RPC body, so go-sdk clients
-re-initialize. See *Session
-Ownership* in [Virtual MCP](10-virtual-mcp-architecture.md).
+re-initialize. See [vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
+
+**Rolling upgrades.** Older replicas do not understand a delegated binding, and
+how they react depends on the version:
+
+- Ordinary proxies (streamable, transparent and HTTP+SSE) check session owners
+  only from v0.51.0. Before that they did not read the binding at all, so a
+  streamable `DELETE` removed a session without checking who owned it.
+- vMCP rejects an unparsable binding when it restores a session, and on each
+  per-operation check, since v0.29.0. It answers 404 to every session request
+  with such a binding only since v0.57.0.
+
+A proxy replica older than v0.51.0, or a vMCP replica older than v0.57.0, that
+shares the session store may serve, change or delete a delegated session. Do
+not serve delegated sessions from a store that such replicas share.
+
+In the other direction, an older replica that creates a session for a delegated
+token writes the two-field binding, the same one the user's interactive session
+has. Plan the rollout by case:
+
+1. First-time enablement: upgrade every replica before enabling delegated
+   subject resolution (`SubjectMode` set to `resolve`, a Go-only setting; see
+   [Subject mode](17-token-exchange-delegation.md#subject-mode-go-only)).
+2. Delegated subject resolution was already enabled while older replicas ran:
+   the sessions those replicas created for delegated tokens carry the two-field
+   binding, and an interactive token of the same user still matches it after the
+   upgrade. Invalidate those sessions, or wait for them to expire, before
+   relying on cross-route isolation. Do not rewrite two-field records as
+   delegated ones: the original route cannot be recovered.
 
 ### Middleware Integration
+
+Token exchange's host adapter and host tests live in `pkg/auth/tokenexchange`;
+`factory.go` handles runner setup and lifecycle, while `middleware.go` holds
+runtime behavior and configuration. Reusable RFC 8693 exchange and normalization
+remain in `pkg/oauthproto/tokenexchange`.
+The host depends on the reusable package, never the reverse. Runner startup uses
+`GetSupportedMiddlewareFactories` to select the host factory by `tokenexchange`;
+there is no token-exchange `init()` registration. See the
+[Go API migration](../middleware.md#8-token-exchange-middleware) for moved symbols.
 
 All proxy types integrate with the middleware chain:
 
@@ -379,31 +524,28 @@ In Kubernetes, the operator projects each selected ConfigMap key as a read-only 
 | **Start/Stop/Restart** | Yes | Yes (proxy only) |
 | **Logs** | Container logs | N/A |
 | **Permission Profile** | Yes | N/A |
-| **Health Checks** | Always enabled | Disabled by default (opt-in via env var) |
+| **Health Checks** | Always enabled | Enabled by default (opt out with `TOOLHIVE_REMOTE_HEALTHCHECKS=false`) |
 
-### Health Checks for Remote Workloads
+### Health Checks
 
-**Implementation**: `pkg/transport/http.go:shouldEnableHealthCheck`
+**Implementation**: `pkg/transport/proxy/transparent/transparent_proxy.go:monitorHealth`
 
-ToolHive performs health checks to verify that workloads are running and responding correctly. The behavior differs based on workload type:
+ToolHive performs health checks to verify that workloads are running and responding correctly. Health checks are **always enabled** for local workloads and **enabled by default** for remote workloads (see the opt-out below).
 
 **Local workloads (containers):**
-- Health checks are **always enabled**
-- Verifies container is running and responding
+- Verifies the container is running and responding
 - Critical for detecting container failures
 
 **Remote workloads:**
-- Health checks are **disabled by default**
-- Rationale: Avoid unnecessary network traffic to remote servers
-- Can be enabled with environment variable: `TOOLHIVE_REMOTE_HEALTHCHECKS=true` or `TOOLHIVE_REMOTE_HEALTHCHECKS=1`
-- Useful when you want to monitor remote server availability through ToolHive
-
-**Usage example:**
-```bash
-# Enable health checks for remote workloads
-export TOOLHIVE_REMOTE_HEALTHCHECKS=true
-thv proxy --remote-url https://example.com/mcp my-remote-server
-```
+- Verifies the upstream server is reachable and not answering with a 5xx status. The check goes to the remote URL's path and query, not the host's root, so a failing MCP endpoint on a shared host is detected; any status below 500, including 401, counts as healthy
+- Each check is a plain `GET` to the remote MCP endpoint (a `POST` of an MCP `ping` when the server is run with `--stateless`), sent every `TOOLHIVE_HEALTH_CHECK_INTERVAL` (default: 10s). For an SSE remote, the `GET` opens an SSE connection and drops it once the response headers arrive, so every check is a new stream on the remote server
+- Failures count from the first interval check, without waiting for initialization, because a remote server that keeps failing never completes it
+- After `TOOLHIVE_HEALTH_CHECK_FAILURE_THRESHOLD` consecutive failures (default: 5), the workload transitions to `unhealthy` with the status context "Remote server failed health checks", but the proxy keeps running and checking, since ToolHive does not own the remote server's lifecycle
+- When a later check passes, the workload returns to `running` without a restart (for example, a scale-to-zero backend after a cold start)
+- While the server stays unhealthy, every failed check notifies the runner again. The runner re-reads the stored status and writes `unhealthy` only if it is something else; it keeps an `unauthenticated` status, because a health check cannot tell that the credentials work again, and keeps `stopping`, `stopped`, and `removing`, nor recreates the status of a deleted workload. A check that finishes after the proxy starts shutting down does not notify the runner. These are best-effort: the workload manager writes from another process, so a write can still land between the runner's read and write, though `thv stop` writes `stopped` last, after signalling the proxy. If writing `running` on recovery fails, each later passing check retries it until it is recorded
+- `thv list` shows unhealthy remote workloads, with that context, without `-a`
+- A failed check's error, reported in the `mcp.error` member of the proxy's unauthenticated `/health` response and in the pinger's debug logs, names the remote URL by scheme and host only (for example, `https://example.com`), because a remote URL's path or query can carry secrets
+- Setting `TOOLHIVE_REMOTE_HEALTHCHECKS=false` (or `0`) turns the checks off for remote workloads, for a server that answers the health check request badly while serving MCP requests normally, or where a request every interval is unwanted (for example, an SSE server that should not see a new connection per check)
 
 ### Proxy Request Timeout (Stdio Transport)
 
@@ -468,17 +610,17 @@ The transparent proxy health check behavior can be tuned via environment variabl
 | `TOOLHIVE_HEALTH_CHECK_INTERVAL` | How often to run health checks | `10s` | duration |
 | `TOOLHIVE_HEALTH_CHECK_PING_TIMEOUT` | Timeout for each health check ping | `5s` | duration |
 | `TOOLHIVE_HEALTH_CHECK_RETRY_DELAY` | Delay between retry attempts after a failure | `5s` | duration |
-| `TOOLHIVE_HEALTH_CHECK_FAILURE_THRESHOLD` | Consecutive failures before proxy shutdown | `5` | integer |
+| `TOOLHIVE_HEALTH_CHECK_FAILURE_THRESHOLD` | Consecutive failures before the workload is marked unhealthy (and, for local workloads, the proxy shuts down) | `5` | integer |
 
 Duration values use Go's `time.ParseDuration` format (e.g., `10s`, `500ms`, `1m30s`). Invalid values are ignored with a warning log, and the default is used instead.
 
-**Threshold of 1**: Setting `TOOLHIVE_HEALTH_CHECK_FAILURE_THRESHOLD=1` means the proxy shuts down on the first health check failure with no retries.
+**Threshold of 1**: Setting `TOOLHIVE_HEALTH_CHECK_FAILURE_THRESHOLD=1` means the workload is marked unhealthy (and a local workload's proxy shuts down) on the first health check failure with no retries.
 
-**Failure window**: With the defaults, the proxy tolerates roughly `(threshold-1) × (interval + retryDelay)` before shutting down — approximately 60 seconds with default values. This is designed to survive transient network disruptions without prematurely killing healthy backends. If `TOOLHIVE_HEALTH_CHECK_PING_TIMEOUT` exceeds `TOOLHIVE_HEALTH_CHECK_INTERVAL`, each health check cycle takes longer than one interval tick, extending the failure window beyond what the formula predicts.
+**Failure window**: With the defaults, the proxy tolerates roughly `(threshold-1) × (interval + retryDelay)` before marking the workload unhealthy — approximately 60 seconds with default values. This is designed to survive transient network disruptions without prematurely killing healthy backends. If `TOOLHIVE_HEALTH_CHECK_PING_TIMEOUT` exceeds `TOOLHIVE_HEALTH_CHECK_INTERVAL`, each health check cycle takes longer than one interval tick, extending the failure window beyond what the formula predicts.
 
-**Before initialization**: The background monitor checks the backend when the proxy starts and on every interval tick from then on, but a failure counts toward the threshold only once the MCP server has been initialized: a successful `initialize` exchange, or, for a server on the stateless 2026-07-28 revision, its first successful request. Before that, the checks only keep the `/health` answer current.
+**Before initialization**: The background monitor checks the backend when the proxy starts and on every interval tick from then on, but for a local workload a failure counts toward the threshold only once the MCP server has been initialized: a successful `initialize` exchange, or, for a server on the stateless 2026-07-28 revision, its first successful request. Before that, the checks only keep the `/health` answer current. A remote workload's failures count from the first interval check; the check at startup only feeds `/health`.
 
-**What `/health` answers**: With health checks enabled, `/health` answers from the monitor's most recent check instead of pinging the backend for each request, so a backend that is slow to answer cannot hold a Kubernetes probe past its timeout, and the ping timeout no longer has to stay below the probe timeouts. The answer is at most about one interval plus one ping timeout old, or two ping timeouts if the ping timeout exceeds the interval; once the MCP server is initialized, a failed check that is retried can instead leave the answer up to two ping timeouts plus the retry delay old, whichever is longer (15 seconds with the defaults); its `timestamp` and `mcp.last_checked` members say when the check started. Until the first check completes, `/health` reports `healthy` without the `mcp` member. A failed check is reported as `degraded` with HTTP 200, as before. With health checks disabled, as for remote workloads by default, `/health` reports the proxy alone. The HTTP-SSE and streamable HTTP proxies, whose `/health` never waits on a backend, still build their answer per request.
+**What `/health` answers**: With health checks enabled, `/health` answers from the monitor's most recent check instead of pinging the backend for each request, so a backend that is slow to answer cannot hold a Kubernetes probe past its timeout, and the ping timeout no longer has to stay below the probe timeouts. The answer is at most about one interval plus one ping timeout old, or two ping timeouts if the ping timeout exceeds the interval; once failures count toward the threshold, a failed check that is retried can instead leave the answer up to two ping timeouts plus the retry delay old, whichever is longer (15 seconds with the defaults); its `timestamp` and `mcp.last_checked` members say when the check started. Until the first check completes, `/health` reports `healthy` without the `mcp` member. A failed check is reported as `degraded` with HTTP 200, as before. With health checks disabled, `/health` reports the proxy alone. The HTTP-SSE and streamable HTTP proxies, whose `/health` never waits on a backend, still build their answer per request.
 
 **Usage example** (increase tolerance for a flaky network):
 ```bash
@@ -609,6 +751,14 @@ stdin, stdout, err := t.deployer.AttachToWorkload(ctx, t.containerName)
 `pkg/transport/proxy/httpsse/routing.go`
 
 - Unique client ID per connection, used as the `session_id` in the POST endpoint
+- One middleware chain serves both `/sse` and `/messages`, so a stateful
+  middleware sees a client's stream and its posts through the same instance:
+  the authorization middleware applies tool annotations learned from a
+  `tools/list` answer on the stream to `tools/call` requests posted to
+  `/messages` in the same session. It learns the stream's session from the
+  `endpoint` event, so hints never cross sessions (see
+  [Tool annotation attributes](../authz.md#tool-annotation-attributes)).
+  `/health`, `/metrics` and `/.well-known/` stay outside the chain
 - Message channel per client
 - No replay buffer: a message the backend emits while no client is connected
   reaches nobody, then or later (same as the streamable proxy)
@@ -791,18 +941,21 @@ that verbosity.
 **Lifecycle.** `sessionRouter`'s three tables (progress tokens, subscriptions,
 log levels) each have their own mutex (no shared locking). Progress tokens are
 request-scoped and dropped when their request completes.
-Subscriptions/log-levels are session-scoped and are purged in two ways: (1)
-explicitly, by `handleDelete` (`purgeSession`), and (2) periodically, by a
-reaper goroutine (`reapRoutingState`, started alongside `dispatchResponses` in
-`Start`) that ticks at `sessionTTL/2` (matching `session.Manager`'s own
-cleanup cadence) and drops state for any session `session.Manager` no longer
-reports as active. That liveness check is the session manager's ordinary
-`Get`, which -- by design, to keep genuinely active sessions alive -- refreshes
-the session's TTL on every call; using it here means a session that still owns
-routing state can have its expiry delayed by up to one reap tick beyond actual
-client inactivity. This is an accepted, documented tradeoff, not a leak: `Get`
-on an already-deleted session simply returns false without refreshing
-anything, so routing state can never outlive a session's true deletion.
+Subscriptions/log-levels are session-scoped and are purged in three ways:
+(1) explicitly, by `handleDelete` (`purgeSession`); (2) by an open standalone
+GET stream, which on each keep-alive tick (every 30 seconds, or every
+`sessionTTL/2` when that is shorter) refreshes its session's TTL through
+`session.Manager`'s `Get`, so a client that only listens keeps its session,
+and, once the session record is gone (expired, deleted on another replica, or
+evicted from shared storage), purges the session's routing state and ends the
+stream, so it stops receiving broadcasts and subscription notifications within
+one tick; and (3) periodically, by a reaper goroutine (`reapRoutingState`,
+started alongside `dispatchResponses` in `Start`) that ticks at `sessionTTL/2`
+(matching `session.Manager`'s own cleanup cadence) and drops state, and closes
+any stream, for every session whose record `LookupOwner` no longer finds. The
+reaper's check does not refresh the TTL, so reaping never keeps an idle
+session alive. A storage error during a stream's check is not treated as
+expiry: the stream stays open and the next tick checks again.
 
 Because the GET handler (and every POST) is registered through the same
 `applyMiddlewares` chain, tool-filter and other response-shaping middleware

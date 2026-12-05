@@ -31,6 +31,7 @@ import (
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 func TestNewAuthorizationServerConfig(t *testing.T) {
@@ -109,6 +110,7 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 		hasStaticPrivateKeyJWT bool
 		disableTokenExchange   bool
 		jwtBearerGrantEnabled  bool
+		nonFatalSecondaryLegs  bool
 	}{
 		{name: "public only", allowConfidential: false, hasStaticConfidential: false},
 		{name: "confidential DCR", allowConfidential: true, hasStaticConfidential: false},
@@ -118,6 +120,7 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 		{name: "mixed static delegate clients", hasStaticConfidential: true, hasStaticSecret: true,
 			hasStaticPrivateKeyJWT: true},
 		{name: "JWT bearer without token exchange", disableTokenExchange: true, jwtBearerGrantEnabled: true},
+		{name: "non-fatal secondary legs", nonFatalSecondaryLegs: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,6 +141,7 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 				HasStaticPrivateKeyJWTClients:       tt.hasStaticPrivateKeyJWT,
 				DisableTokenExchange:                tt.disableTokenExchange,
 				JWTBearerGrantEnabled:               tt.jwtBearerGrantEnabled,
+				NonFatalSecondaryLegs:               tt.nonFatalSecondaryLegs,
 			})
 			require.NoError(t, err)
 			assert.Equal(t, tt.allowConfidential, config.AllowConfidentialClientRegistration)
@@ -147,6 +151,7 @@ func TestNewAuthorizationServerConfig_ConfidentialClientCapabilities(t *testing.
 			assert.Equal(t, tt.hasStaticPrivateKeyJWT, config.HasStaticPrivateKeyJWTClients)
 			assert.Equal(t, !tt.disableTokenExchange, config.TokenExchangeEnabled)
 			assert.Equal(t, tt.jwtBearerGrantEnabled, config.JWTBearerGrantEnabled)
+			assert.Equal(t, tt.nonFatalSecondaryLegs, config.NonFatalSecondaryLegs)
 		})
 	}
 }
@@ -473,14 +478,32 @@ func TestNewAuthorizationServerConfig_InvalidConfig(t *testing.T) {
 			},
 			wantErr: `baseline_client_scopes contains "offline_access"`,
 		},
+		{
+			// Profiles are redeemed through the JWT-bearer grant, so a caller
+			// that advertises one without enabling the grant is rejected.
+			name: "grant profiles without JWT-bearer grant",
+			params: &AuthorizationServerParams{
+				Issuer:                     "https://auth.example.com",
+				AccessTokenLifespan:        time.Hour,
+				RefreshTokenLifespan:       time.Hour * 24,
+				AuthCodeLifespan:           time.Minute * 10,
+				HMACSecrets:                servercrypto.NewHMACSecrets([]byte("test-secret-with-32-bytes-long!!")),
+				SigningKeyID:               "key-1",
+				SigningKeyAlgorithm:        "RS256",
+				SigningKey:                 rsaKey,
+				AuthorizationGrantProfiles: []string{oauthproto.GrantProfileWAG},
+			},
+			wantErr: "require JWTBearerGrantEnabled",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := NewAuthorizationServerConfig(tt.params)
+			config, err := NewAuthorizationServerConfig(tt.params)
 			require.Error(t, err)
+			assert.Nil(t, config)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}

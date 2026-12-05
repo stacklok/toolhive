@@ -264,3 +264,64 @@ func TestApplyPatch(t *testing.T) {
 		})
 	}
 }
+
+func TestChangedRequestIdentity(t *testing.T) {
+	t.Parallel()
+	const original = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/tmp"}}}`
+	tests := []struct {
+		name     string
+		original string
+		patched  string
+		want     string
+	}{
+		{
+			name:     "argument change keeps identity",
+			original: original,
+			patched:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc"}}}`,
+			want:     "",
+		},
+		{
+			name:     "equal values in another encoding keep identity",
+			original: original,
+			patched:  `{"params":{"arguments":{"path":"/tmp"},"name":"read\u005ffile"},"method":"tools/call","id":1,"jsonrpc":"2.0"}`,
+			want:     "",
+		},
+		{
+			name:     "method change",
+			original: original,
+			patched:  `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"read_file"}}`,
+			want:     "method",
+		},
+		{
+			name:     "tool name change",
+			original: original,
+			patched:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file"}}`,
+			want:     "params.name",
+		},
+		{
+			name:     "tool name added",
+			original: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`,
+			patched:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_file"}}`,
+			want:     "params.name",
+		},
+		{
+			name:     "params replaced by a non-object drops the tool name",
+			original: original,
+			patched:  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["read_file"]}`,
+			want:     "params.name",
+		},
+		{
+			name:     "patched body that is not an object",
+			original: original,
+			patched:  `[]`,
+			want:     "method",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, changedRequestIdentity([]byte(tt.original), []byte(tt.patched)))
+		})
+	}
+}

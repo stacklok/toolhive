@@ -42,6 +42,13 @@ const (
 	MinAccessTokenLifespan = 1 * time.Minute
 	// MaxAccessTokenLifespan is the maximum allowed access token lifetime.
 	MaxAccessTokenLifespan = 24 * time.Hour
+	// MinClientAccessTokenLifespan is the minimum per-client access token
+	// lifetime for ID-JAG redemption. exp is signed in whole seconds, rounded
+	// down, and expires_in is truncated when the response is written, so a
+	// lifetime under about two seconds can produce a token that is already
+	// expired, or reports expires_in 0, after its single-use ID-JAG has been
+	// consumed.
+	MinClientAccessTokenLifespan = 2 * time.Second
 	// MinRefreshTokenLifespan is the minimum allowed refresh token lifetime.
 	MinRefreshTokenLifespan = 1 * time.Hour
 	// MaxRefreshTokenLifespan is the maximum allowed refresh token lifetime (30 days).
@@ -238,11 +245,22 @@ type AuthorizationServerConfig struct {
 	// only when this is true, mirroring how the grant itself is only
 	// registered with fosite when true (see buildProvider).
 	JWTBearerGrantEnabled bool
+	// AuthorizationGrantProfiles lists the JWT authorization grant profile URNs
+	// computed from the trusted issuers' accepted assertion types. Discovery
+	// copies it into authorization_grant_profiles_supported. Every profile is
+	// redeemed through the JWT-bearer grant, so NewAuthorizationServerConfig
+	// rejects a non-empty list unless JWTBearerGrantEnabled is true.
+	AuthorizationGrantProfiles []string
 	// DeviceFlowEnabled indicates that the RFC 8628 device authorization
 	// grant is registered and advertised. Discovery advertises
 	// urn:ietf:params:oauth:grant-type:device_code in grant_types_supported,
 	// and POST /oauth/device_authorization is mounted, only when this is true.
 	DeviceFlowEnabled bool
+	// NonFatalSecondaryLegs makes a failed non-first leg of a multi-upstream
+	// authorization chain non-fatal: the callback records the leg as skipped,
+	// continues the walk, and issues the authorization code without it. The first
+	// leg, and every check that ties a callback to its browser, stay fatal.
+	NonFatalSecondaryLegs bool
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint (RFC 8628 Section 3.5), and the
 	// value advertised in the device authorization response's "interval"
@@ -373,10 +391,16 @@ type AuthorizationServerParams struct {
 	// RFC 7523 JWT-bearer grant configured. See AuthorizationServerConfig's
 	// field of the same name.
 	JWTBearerGrantEnabled bool
+	// AuthorizationGrantProfiles is the metadata list described on
+	// AuthorizationServerConfig's field of the same name.
+	AuthorizationGrantProfiles []string
 	// DeviceFlowEnabled indicates that the RFC 8628 device authorization
 	// grant should be registered and advertised. See AuthorizationServerConfig's
 	// field of the same name.
 	DeviceFlowEnabled bool
+	// NonFatalSecondaryLegs makes a failed non-first chain leg non-fatal. See
+	// AuthorizationServerConfig's field of the same name.
+	NonFatalSecondaryLegs bool
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint. See AuthorizationServerConfig's
 	// field of the same name.
@@ -565,6 +589,18 @@ func validateParams(cfg *AuthorizationServerParams) error {
 	); err != nil {
 		return err
 	}
+	return validateAdvertisedMetadata(cfg)
+}
+
+// validateAdvertisedMetadata checks that what discovery advertises agrees with
+// what the server grants.
+func validateAdvertisedMetadata(cfg *AuthorizationServerParams) error {
+	// Every grant profile is redeemed through the JWT-bearer grant, so
+	// advertising one without that grant would send clients to a grant the
+	// token endpoint refuses with unsupported_grant_type.
+	if len(cfg.AuthorizationGrantProfiles) > 0 && !cfg.JWTBearerGrantEnabled {
+		return fmt.Errorf("authorization grant profiles %v require JWTBearerGrantEnabled", cfg.AuthorizationGrantProfiles)
+	}
 	// Defense-in-depth: re-check the baseline-⊆-scopes_supported invariant.
 	// RunConfig.Validate performs the same check at the operator-supplied
 	// wire-format boundary; this gate covers callers that construct
@@ -676,7 +712,9 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 		ForceConfidentialRedirectURIs:             cfg.ForceConfidentialRedirectURIs,
 		TokenExchangeEnabled:                      !cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     cfg.JWTBearerGrantEnabled,
+		AuthorizationGrantProfiles:                slices.Clone(cfg.AuthorizationGrantProfiles),
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
+		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,
 		SPIFFEClientResolver:                      cfg.SPIFFEClientResolver,
 		SPIFFEX509BundleSource:                    cfg.SPIFFEX509BundleSource,
@@ -750,11 +788,14 @@ func NewAuthorizationServer(
 		recoverTimeErrors = true
 	}
 	// The JWS guard is outermost so it runs before any strategy parses
-	// a client assertion (see fositejose.IsUnsafeJWS).
+	// a client assertion (see fositejose.IsUnsafeJWS). The audience strategy
+	// applies to the caller-supplied strategy too, like the JWS guard, and must
+	// stay above the clock skew strategy, whose recovery does not check aud.
 	fositeConfig.ClientAuthenticationStrategy = newUnsafeJWSGuardClientAuthenticationStrategy(
 		newSPIFFEClientAuthenticationStrategy(
-			newClientAssertionErrorStrategy(newClientAssertionClockSkewStrategy(
-				defaultStrategy, assertionStore, clientAssertionAudiences(&fositeConfig), time.Now, recoverTimeErrors,
+			newClientAssertionErrorStrategy(newClientAssertionAudienceStrategy(
+				newClientAssertionClockSkewStrategy(defaultStrategy, assertionStore, time.Now, recoverTimeErrors),
+				fositeConfig.AccessTokenIssuer,
 			)), config.GetAccessTokenIssuer(),
 			config.SPIFFEJWTBundleSource, config.SPIFFEX509BundleSource, providerConfig.SPIFFEClientResolver,
 			providerConfig.SPIFFEX509ClientMatcher,

@@ -32,12 +32,20 @@ type testJWKS struct {
 func newTestJWKS(t *testing.T) *testJWKS {
 	t.Helper()
 
+	return newTestJWKSWithKID(t, "test-key-1")
+}
+
+// newTestJWKSWithKID is newTestJWKS with a caller-chosen kid, for tests that
+// need a key the served JWKS does not contain.
+func newTestJWKSWithKID(t *testing.T, kid string) *testJWKS {
+	t.Helper()
+
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 
 	jwk := jose.JSONWebKey{
 		Key:       privateKey,
-		KeyID:     "test-key-1",
+		KeyID:     kid,
 		Algorithm: string(jose.ES256),
 		Use:       "sig",
 	}
@@ -49,7 +57,7 @@ func newTestJWKS(t *testing.T) *testJWKS {
 	}
 }
 
-// publicJWKS returns the public-only JWKS, mirroring how Factory constructs
+// publicJWKS returns the public-only JWKS, mirroring how the token-exchange factory constructs
 // the validator from AuthorizationServerConfig.PublicJWKS().
 func (tj *testJWKS) publicJWKS() *jose.JSONWebKeySet {
 	return &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{tj.jwk.Public()}}
@@ -451,10 +459,10 @@ func TestSelfIssuedTokenValidator_AudienceValidation(t *testing.T) {
 	}
 }
 
-// TestSelfIssuedTokenValidator_IDJAGType pins that an ID-JAG signed by this
+// TestSelfIssuedTokenValidator_AuthorizationGrantType pins that an ID-JAG or WAG signed by this
 // server's key is refused as a subject token even when its audience is allowed,
 // so only the typ stops it (RFC 8725 Section 3.12).
-func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
+func TestSelfIssuedTokenValidator_AuthorizationGrantType(t *testing.T) {
 	t.Parallel()
 
 	tj := newTestJWKS(t)
@@ -467,6 +475,7 @@ func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", typ: ""},
 	}
 	for _, tt := range tests {
@@ -487,10 +496,10 @@ func TestSelfIssuedTokenValidator_IDJAGType(t *testing.T) {
 	}
 }
 
-// TestRejectIDJAGType pins that rejectIDJAGType accepts a non-string typ header,
-// since it cannot name the ID-JAG type. The signature is never checked there,
+// TestRejectAuthorizationGrantType pins that rejectAuthorizationGrantType accepts
+// a non-string typ header, since it cannot name an authorization grant type. The signature is never checked there,
 // so the hand-built token carries a bogus one.
-func TestRejectIDJAGType(t *testing.T) {
+func TestRejectAuthorizationGrantType(t *testing.T) {
 	t.Parallel()
 
 	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
@@ -498,7 +507,7 @@ func TestRejectIDJAGType(t *testing.T) {
 
 	parsed, err := jwt.ParseSigned(token, allowedSignatureAlgorithms)
 	require.NoError(t, err)
-	require.NoError(t, rejectIDJAGType(parsed))
+	require.NoError(t, rejectAuthorizationGrantType(parsed))
 }
 
 // newECDSAJWK generates a fresh ECDSA P-256 key with the given key ID. The
@@ -517,7 +526,7 @@ func newECDSAJWK(t *testing.T, kid string) jose.JSONWebKey {
 }
 
 // publicJWKSOf builds a JWKS containing only the public portion of each key,
-// mirroring how Factory constructs the validator from PublicJWKS().
+// mirroring how the token-exchange factory constructs the validator from PublicJWKS().
 func publicJWKSOf(keys ...jose.JSONWebKey) *jose.JSONWebKeySet {
 	public := make([]jose.JSONWebKey, len(keys))
 	for i, k := range keys {

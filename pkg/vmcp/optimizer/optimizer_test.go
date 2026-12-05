@@ -1028,3 +1028,10 @@ func TestCallToolArgToolNameMatchesStructTag(t *testing.T) {
 	require.True(t, ok, "CallToolInput must have a ToolName field")
 	assert.Equal(t, callToolArgToolName, f.Tag.Get("json"))
 }
+
+func TestNewOptimizerFactoryRequiresStorePackage(t *testing.T) {
+	t.Parallel()
+
+	_, _, err := NewOptimizerFactory(&Config{})
+	require.ErrorContains(t, err, "import github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore")
+}

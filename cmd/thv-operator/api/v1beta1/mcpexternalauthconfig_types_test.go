@@ -12,11 +12,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 )
 
 // makeStringOfLen returns a string of exactly n ASCII bytes.
 func makeStringOfLen(n int) string {
 	return strings.Repeat("a", n)
+}
+
+// makeMultibyteStringOfRunes returns a string of exactly n runes, each 3 bytes
+// ("あ"), so its byte length is 3n. Useful for boundary-length tests that must
+// distinguish rune counts from byte counts.
+func makeMultibyteStringOfRunes(n int) string {
+	return strings.Repeat("あ", n)
 }
 
 // makeURLOfLen returns an https URL whose total length is exactly n.
@@ -319,7 +328,8 @@ func TestMCPExternalAuthConfig_Validate(t *testing.T) {
 			// Go Validate() intentionally does NOT check OBOConfig fields: the
 			// required-field, pattern, and "at least one of audience or scopes"
 			// rules are enforced by the kubebuilder markers + CEL at admission,
-			// and the registered OBO handler validates semantics at reconcile.
+			// and the operator's reconcile-time OBO validation
+			// (controllerutil.ValidateOBO) validates semantics.
 			// So a minimal obo block passes the Go method even though the
 			// apiserver would reject it (covered by the envtest CEL suite).
 			name: "obo type with minimal OBOConfig passes Go Validate (field checks deferred)",
@@ -930,6 +940,40 @@ func TestMCPExternalAuthConfig_validateEmbeddedAuthServer(t *testing.T) {
 			errMsg:    "actor_matcher",
 		},
 		{
+			// Each link doubles the type the checker infers. Validation must
+			// reject it from its shape, before type checking, or it costs
+			// the operator time and memory exponential in the link count.
+			name: "trusted issuer with actorMatcher ranging over another macro's result - invalid",
+			config: &MCPExternalAuthConfig{
+				Spec: MCPExternalAuthConfigSpec{
+					Type: ExternalAuthTypeEmbeddedAuthServer,
+					EmbeddedAuthServer: &EmbeddedAuthServerConfig{
+						Issuer: "https://auth.example.com",
+						UpstreamProviders: []UpstreamProviderConfig{
+							{
+								Name: "okta",
+								Type: UpstreamProviderTypeOIDC,
+								OIDCConfig: &OIDCUpstreamConfig{
+									IssuerURL: "https://okta.example.com",
+									ClientID:  "client",
+								},
+							},
+						},
+						TrustedIssuers: []TrustedIssuerConfig{
+							{
+								IssuerURL:              "https://external.example.com",
+								ExpectedAudience:       "aud",
+								ActorMatcher:           "[1]" + strings.Repeat(".map(a, {a: a})", 10) + ".size() > 0",
+								AllowedDelegateClients: []string{"*"},
+							},
+						},
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "unsupported matcher shape",
+		},
+		{
 			// validateEmbeddedAuthServer deliberately runs no Go-level
 			// permission-shaped SPIFFE pre-check (resources/scopes) at this
 			// layer — same precedent as DelegateClients: a meaningful
@@ -1192,6 +1236,207 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_TrustedIssuerEndpoints(t
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(t *testing.T) {
+	t.Parallel()
+
+	const selfIssuer = "https://auth.example.com"
+	subjectBindings := []JWTBearerSubjectBinding{{
+		Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+	}}
+	claimBindings := func(name string) []JWTBearerSubjectBinding {
+		return []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: name, Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+	}
+	grant := func(
+		types []JWTBearerAssertionType, audiences []string, bindings []JWTBearerSubjectBinding,
+	) JWTBearerGrantConfig {
+		return JWTBearerGrantConfig{
+			MaxAssertionAge:        &metav1.Duration{Duration: time.Minute},
+			SubjectBindings:        bindings,
+			AcceptedAssertionTypes: types,
+			AcceptedAudiences:      audiences,
+		}
+	}
+	newConfig := func(canonical bool, g JWTBearerGrantConfig) EmbeddedAuthServerConfig {
+		issuer := TrustedIssuerConfig{Name: "external", IssuerURL: "https://issuer.example.com"}
+		config := EmbeddedAuthServerConfig{Issuer: selfIssuer}
+		if canonical {
+			config.TrustedIssuers = []TrustedIssuerConfig{issuer}
+			config.InboundGrants = &InboundGrantsConfig{JWTBearer: &JWTBearerInboundGrantConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyConfig{{IssuerRef: "external", JWTBearerGrantConfig: g}},
+			}}
+			return config
+		}
+		issuer.JWTBearerGrant = &g
+		config.TrustedIssuers = []TrustedIssuerConfig{issuer}
+		return config
+	}
+
+	idJAG := []JWTBearerAssertionType{JWTBearerAssertionTypeIDJAG}
+	wag := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	wagJWTBearer := []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeWAG}
+	acme := &JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+	tests := []struct {
+		name      string
+		types     []JWTBearerAssertionType
+		audiences []string
+		bindings  []JWTBearerSubjectBinding
+		tenant    *JWTBearerClaimMatch
+		single    bool
+		wantErr   string
+	}{
+		{name: "id_jag without issuer audience rejected", types: idJAG, audiences: []string{"https://other.example.com"},
+			wantErr: "must include the authorization server issuer"},
+		{name: "id_jag with no audiences accepted, the issuer is the default", types: idJAG},
+		{name: "id_jag with issuer audience accepted", types: idJAG, audiences: []string{selfIssuer}},
+		{name: "unsupported assertion type rejected", types: []JWTBearerAssertionType{"bogus"},
+			wantErr: "unsupported value"},
+		{name: "unset assertion types keep prior behavior", audiences: []string{"https://other.example.com"}},
+		{name: "wag with claim binding and tenant claim accepted", types: wag, bindings: claimBindings("roles"), tenant: acme},
+		{name: "wag with single tenant issuer accepted", types: wag, single: true},
+		{name: "jwt_bearer and wag with single tenant issuer accepted", types: wagJWTBearer, single: true},
+		{name: "wag without tenancy rejected by Go validation when CEL is bypassed", types: wag,
+			wantErr: "must set tenant_claim"},
+		{name: "jwt_bearer and wag without tenancy rejected", types: wagJWTBearer, wantErr: "must set tenant_claim"},
+		{name: "tenant claim with single tenant issuer rejected", types: wag, tenant: acme, single: true,
+			wantErr: "must not set both tenant_claim and single_tenant_issuer"},
+		{name: "tenant claim with jwt_bearer and wag rejected", types: wagJWTBearer, tenant: acme,
+			wantErr: "tenant_claim requires accepted_assertion_types [wag]"},
+		{name: "single tenant issuer without wag rejected", types: idJAG, single: true,
+			wantErr: "single_tenant_issuer requires wag"},
+		{name: "reserved tenant claim name rejected", types: wag, tenant: &JWTBearerClaimMatch{Name: "sub", Value: "acme"},
+			wantErr: `tenant_claim name "sub" is reserved`},
+		{name: "empty tenant claim value rejected", types: wag, tenant: &JWTBearerClaimMatch{Name: "tenant"},
+			wantErr: "tenant_claim.value is required"},
+		{name: "binding on the tenant claim name rejected", types: wag, bindings: claimBindings("tenant"), tenant: acme,
+			wantErr: `selects on the tenant claim "tenant"`},
+		{name: "jwt_bearer with claim binding rejected",
+			types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, bindings: claimBindings("roles"),
+			wantErr: "require accepted_assertion_types [wag]"},
+		{name: "reserved claim name rejected", types: wag, bindings: claimBindings("nickname"), tenant: acme,
+			wantErr: `claim name "nickname" is reserved`},
+	}
+
+	for _, tt := range tests {
+		for _, canonical := range []bool{false, true} {
+			shape := map[bool]string{false: "legacy", true: "canonical"}[canonical]
+			t.Run(shape+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+				bindings := tt.bindings
+				if bindings == nil {
+					bindings = subjectBindings
+				}
+				g := grant(tt.types, tt.audiences, bindings)
+				g.TenantClaim = tt.tenant
+				g.SingleTenantIssuer = tt.single
+				config := newConfig(canonical, g)
+				err := config.ValidateInboundGrants()
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, tt.wantErr)
+			})
+		}
+	}
+}
+
+func TestBuildJWTBearerGrantPolicy_AssertionTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		types []JWTBearerAssertionType
+		want  []tokenexchange.JWTBearerAssertionType
+	}{
+		{name: "nil stays nil"},
+		{name: "empty stays empty non-nil", types: []JWTBearerAssertionType{}, want: []tokenexchange.JWTBearerAssertionType{}},
+		{name: "values converted", types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeIDJAG},
+			want: []tokenexchange.JWTBearerAssertionType{
+				tokenexchange.JWTBearerAssertionTypeJWTBearer, tokenexchange.JWTBearerAssertionTypeIDJAG}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			policy := BuildJWTBearerGrantPolicy(&JWTBearerGrantConfig{AcceptedAssertionTypes: tt.types})
+			require.NotNil(t, policy)
+			assert.Equal(t, tt.want, policy.AcceptedAssertionTypes)
+			assert.Empty(t, policy.MaxAssertionAge, "nil maxAssertionAge must not panic")
+		})
+	}
+}
+
+func TestBuildJWTBearerGrantPolicy_Tenancy(t *testing.T) {
+	t.Parallel()
+
+	grant := &JWTBearerGrantConfig{
+		AcceptedAssertionTypes: []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+		TenantClaim:            &JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
+	}
+	policy := BuildJWTBearerGrantPolicy(grant)
+	require.NotNil(t, policy.TenantClaim)
+	assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}, *policy.TenantClaim)
+	assert.False(t, policy.SingleTenantIssuer)
+
+	grant.TenantClaim.Name = "mutated"
+	assert.Equal(t, "tenant", policy.TenantClaim.Name, "the policy must not share the CRD's pointer")
+
+	single := BuildJWTBearerGrantPolicy(&JWTBearerGrantConfig{SingleTenantIssuer: true})
+	assert.True(t, single.SingleTenantIssuer)
+	assert.Nil(t, single.TenantClaim)
+}
+
+func TestBuildJWTBearerSubjectBindings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil input yields empty non-nil slice", func(t *testing.T) {
+		t.Parallel()
+		got := BuildJWTBearerSubjectBindings(nil)
+		require.NotNil(t, got)
+		assert.Empty(t, got)
+	})
+
+	t.Run("subject binding", func(t *testing.T) {
+		t.Parallel()
+		got := BuildJWTBearerSubjectBindings([]JWTBearerSubjectBinding{{
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}})
+		assert.Equal(t, []tokenexchange.JWTBearerSubjectBinding{{
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}}, got)
+		assert.Nil(t, got[0].Claim)
+	})
+
+	t.Run("claim binding copies into a fresh pointer", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		require.Len(t, got, 1)
+		require.NotNil(t, got[0].Claim)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"}, *got[0].Claim)
+		assert.Empty(t, got[0].Subject)
+	})
+
+	t.Run("mutating the input afterwards leaves the output unchanged", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		in[0].AllowedResources[0] = "https://mutated.example.com"
+		in[0].Claim.Name = "mutated"
+		in[0].Claim.Value = "mutated"
+		assert.Equal(t, []string{"https://mcp.example.com"}, got[0].AllowedResources)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"}, *got[0].Claim)
+	})
 }
 
 func TestEmbeddedAuthServerConfig_ValidateInboundGrants_DuplicateCredentialIssuerRedaction(t *testing.T) {
@@ -1938,6 +2183,141 @@ func TestMCPExternalAuthConfig_validateUpstreamProvider(t *testing.T) {
 			},
 			expectErr: true,
 			errMsg:    "dcrConfig.softwareStatement: length",
+		},
+		{
+			name: "OAuth2 provider with DCRConfig clientName at MaxLength is accepted",
+			provider: UpstreamProviderConfig{
+				Name: "dcr-client-name-at-cap",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://idp.example.com/authorize",
+					TokenEndpoint:         "https://idp.example.com/token",
+					UserInfo:              &UserInfoConfig{EndpointURL: "https://idp.example.com/userinfo"},
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeStringOfLen(MaxDCRClientNameLength),
+					},
+				},
+			},
+			expectErr: false,
+		},
+		{
+			name: "OAuth2 provider with DCRConfig clientName over MaxLength is rejected",
+			provider: UpstreamProviderConfig{
+				Name: "dcr-client-name-over-cap",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://idp.example.com/authorize",
+					TokenEndpoint:         "https://idp.example.com/token",
+					UserInfo:              &UserInfoConfig{EndpointURL: "https://idp.example.com/userinfo"},
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeStringOfLen(MaxDCRClientNameLength + 1),
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "dcrConfig.clientName: must be at most 256 characters",
+		},
+		{
+			name: "OIDC provider with DCRConfig clientName at MaxLength is accepted",
+			provider: UpstreamProviderConfig{
+				Name: "oidc-dcr-client-name-at-cap",
+				Type: UpstreamProviderTypeOIDC,
+				OIDCConfig: &OIDCUpstreamConfig{
+					IssuerURL: "https://idp.example.com",
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeStringOfLen(MaxDCRClientNameLength),
+					},
+				},
+			},
+			expectErr: false,
+		},
+		{
+			name: "OIDC provider with DCRConfig clientName over MaxLength is rejected",
+			provider: UpstreamProviderConfig{
+				Name: "oidc-dcr-client-name-over-cap",
+				Type: UpstreamProviderTypeOIDC,
+				OIDCConfig: &OIDCUpstreamConfig{
+					IssuerURL: "https://idp.example.com",
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeStringOfLen(MaxDCRClientNameLength + 1),
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "oidcConfig.dcrConfig.clientName: must be at most 256 characters",
+		},
+		{
+			name: "OAuth2 provider with DCRConfig clientName of 256 multibyte runes is accepted",
+			provider: UpstreamProviderConfig{
+				Name: "dcr-client-name-multibyte-at-cap",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://idp.example.com/authorize",
+					TokenEndpoint:         "https://idp.example.com/token",
+					UserInfo:              &UserInfoConfig{EndpointURL: "https://idp.example.com/userinfo"},
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeMultibyteStringOfRunes(MaxDCRClientNameLength),
+					},
+				},
+			},
+			expectErr: false,
+		},
+		{
+			name: "OAuth2 provider with DCRConfig clientName of 257 multibyte runes is rejected",
+			provider: UpstreamProviderConfig{
+				Name: "dcr-client-name-multibyte-over-cap",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://idp.example.com/authorize",
+					TokenEndpoint:         "https://idp.example.com/token",
+					UserInfo:              &UserInfoConfig{EndpointURL: "https://idp.example.com/userinfo"},
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   makeMultibyteStringOfRunes(MaxDCRClientNameLength + 1),
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "dcrConfig.clientName: must be at most 256 characters",
+		},
+		{
+			name: "OAuth2 provider with DCRConfig whitespace-only clientName is rejected",
+			provider: UpstreamProviderConfig{
+				Name: "dcr-client-name-whitespace-only",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &OAuth2UpstreamConfig{
+					AuthorizationEndpoint: "https://idp.example.com/authorize",
+					TokenEndpoint:         "https://idp.example.com/token",
+					UserInfo:              &UserInfoConfig{EndpointURL: "https://idp.example.com/userinfo"},
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   "   ",
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "dcrConfig.clientName: must not have leading or trailing whitespace",
+		},
+		{
+			name: "OIDC provider with DCRConfig whitespace-only clientName is rejected",
+			provider: UpstreamProviderConfig{
+				Name: "oidc-dcr-client-name-whitespace-only",
+				Type: UpstreamProviderTypeOIDC,
+				OIDCConfig: &OIDCUpstreamConfig{
+					IssuerURL: "https://idp.example.com",
+					DCRConfig: &DCRUpstreamConfig{
+						DiscoveryURL: "https://idp.example.com/.well-known/openid-configuration",
+						ClientName:   "   ",
+					},
+				},
+			},
+			expectErr: true,
+			errMsg:    "oidcConfig.dcrConfig.clientName: must not have leading or trailing whitespace",
 		},
 		{
 			name: "OAuth2 provider with identityFromToken empty subjectPath rejected",

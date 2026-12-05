@@ -12,18 +12,21 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/cimd"
 )
@@ -69,7 +72,9 @@ func newTestBase(t *testing.T) *MemoryStorage {
 // newEnabledDecorator creates a CIMDStorageDecorator wrapping base.
 func newEnabledDecorator(t *testing.T, base *MemoryStorage, maxSize int, ttl time.Duration) *CIMDStorageDecorator {
 	t.Helper()
-	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{Enabled: true, CacheMaxSize: maxSize, FallbackTTL: ttl})
+	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
+		Enabled: true, CacheMaxSize: maxSize, FallbackTTL: ttl, AllowHTTPLoopback: true,
+	})
 	require.NoError(t, err)
 	return got.(*CIMDStorageDecorator)
 }
@@ -274,9 +279,10 @@ func TestCIMDShapeGuardStorage_DecoratorActiveStillWorks(t *testing.T) {
 	assert.Equal(t, int32(1), fetchCount.Load())
 }
 
-// --- fetchOrCached / fetch (loopback HTTP accepted by FetchClientMetadataDocument) ---
+// --- fetchOrCached / fetch (loopback HTTP enabled via AllowHTTPLoopback) ---
 // These tests call fetchOrCached directly (same package) using http://127.0.0.1
-// URLs, which FetchClientMetadataDocument accepts for testing purposes.
+// URLs, which FetchClientMetadataDocument accepts only because the decorator
+// is built with AllowHTTPLoopback, as a local development server would be.
 
 func TestCIMDStorageDecorator_FetchOrCached_FetchesAndReturnsClient(t *testing.T) {
 	t.Parallel()
@@ -291,6 +297,47 @@ func TestCIMDStorageDecorator_FetchOrCached_FetchesAndReturnsClient(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, id, got.GetID())
 	assert.Equal(t, int32(1), fetchCount.Load())
+}
+
+// TestCIMDStorageDecorator_GetClient_HTTPLoopbackFollowsConfig pins that a
+// plain-http loopback client_id reaches the document host only when the
+// decorator is built with AllowHTTPLoopback; the client_id alone never enables
+// the fetch.
+func TestCIMDStorageDecorator_GetClient_HTTPLoopbackFollowsConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		allow       bool
+		wantFetches int32
+	}{
+		{name: "not enabled", allow: false, wantFetches: 0},
+		{name: "enabled", allow: true, wantFetches: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var fetchCount atomic.Int32
+			srv := serveCIMDDoc(t, "/metadata.json", func() { fetchCount.Add(1) })
+			id := cimdURL(srv, "/metadata.json")
+
+			got, err := NewCIMDStorageDecorator(newTestBase(t), CIMDDecoratorConfig{
+				Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, AllowHTTPLoopback: tt.allow,
+			})
+			require.NoError(t, err)
+
+			client, err := got.GetClient(context.Background(), id)
+			if tt.allow {
+				require.NoError(t, err)
+				assert.Equal(t, id, client.GetID())
+			} else {
+				require.ErrorIs(t, err, fosite.ErrNotFound)
+				assert.Nil(t, client)
+			}
+			assert.Equal(t, tt.wantFetches, fetchCount.Load(), "requests received by the document host")
+		})
+	}
 }
 
 func TestCIMDStorageDecorator_FetchOrCached_CacheHitAvoidsSecondFetch(t *testing.T) {
@@ -563,7 +610,7 @@ func newStaleFixtureOn(t *testing.T, base Storage, maxStale, expiredFor time.Dur
 	f.id = cimdURL(f.srv, "/a.json")
 
 	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
-		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, MaxStale: maxStale,
+		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, MaxStale: maxStale, AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	f.dec = got.(*CIMDStorageDecorator)
@@ -1247,6 +1294,11 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 				[]string{oauthproto.GrantTypeAuthorizationCode, "client_credentials"}, true, true, false,
 			},
 			{"no authorization_code grant is refused", []string{oauthproto.GrantTypeRefreshToken}, true, true, false},
+			{
+				// Written before FilterPublicGrantTypes deduplicated.
+				"a row with repeated allowed grants passes",
+				[]string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeAuthorizationCode}, true, true, true,
+			},
 			{"a non-public client is refused", defaultRowGrants(), false, true, false},
 			{"a row without the DCR-issued marker is refused", defaultRowGrants(), true, false, false},
 		}
@@ -1308,7 +1360,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 			t.Run(tt.name, func(t *testing.T) {
 				t.Parallel()
 				id := cimdURL(srv, tt.path)
-				dec, rec := newRowDecorator(t, CIMDDecoratorConfig{})
+				dec, rec := newRowDecorator(t, CIMDDecoratorConfig{AllowHTTPLoopback: true})
 				dec.fetchLimiter = rate.NewLimiter(rate.Every(time.Hour), 1)
 				putRowFor(t, rec, id, nil, []string{"openid"})
 
@@ -1394,7 +1446,7 @@ func TestCIMDStorageDecorator_RenewClientTTL_RedisRowTTL(t *testing.T) {
 	srv := serveCIMDDoc(t, "/a.json", nil)
 	cimdID := cimdURL(srv, "/a.json")
 	got, err := NewCIMDStorageDecorator(redisStore, CIMDDecoratorConfig{
-		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute,
+		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -1405,8 +1457,8 @@ func TestCIMDStorageDecorator_RenewClientTTL_RedisRowTTL(t *testing.T) {
 	opaque := registration.MarkDCRIssued(&fosite.DefaultClient{ID: "opaque-dcr-id", Public: true})
 	require.NoError(t, redisStore.RegisterClient(ctx, opaque))
 
-	cimdKey := redisKey(redisStore.keyPrefix, KeyTypeClient, cimdID)
-	opaqueKey := redisKey(redisStore.keyPrefix, KeyTypeClient, "opaque-dcr-id")
+	cimdKey := redisTestKey(KeyTypeClient, cimdID)
+	opaqueKey := redisTestKey(KeyTypeClient, "opaque-dcr-id")
 	// Stay inside the opaque row's DefaultUnusedDCRClientTTL so it is still
 	// live when renewed.
 	mr.FastForward(DefaultUnusedDCRClientTTL - time.Hour)
@@ -1910,6 +1962,7 @@ func TestFetch_ScopeResolution(t *testing.T) {
 				FallbackTTL:          time.Minute,
 				ScopesSupported:      tt.scopesSupported,
 				BaselineClientScopes: tt.baseline,
+				AllowHTTPLoopback:    true,
 			})
 			require.NoError(t, err)
 			dec := got.(*CIMDStorageDecorator)
@@ -2004,9 +2057,10 @@ func TestCIMDStorageDecorator_PersistFailureDoesNotFailResolution(t *testing.T) 
 
 	srv := serveCIMDDocWithFields(t, nil)
 	got, err := NewCIMDStorageDecorator(&registerFailingStorage{Storage: newTestBase(t)}, CIMDDecoratorConfig{
-		Enabled:      true,
-		CacheMaxSize: 10,
-		FallbackTTL:  time.Minute,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -2084,10 +2138,11 @@ func TestCIMDStorageDecorator_FetchOrCached_ClientCarriesConfiguredAudience(t *t
 	base := newTestBase(t)
 
 	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
-		Enabled:          true,
-		CacheMaxSize:     10,
-		FallbackTTL:      time.Minute,
-		AllowedAudiences: allowed,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowedAudiences:  allowed,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -2141,10 +2196,11 @@ func TestCIMDStorageDecorator_RefreshGrantAudienceMatch(t *testing.T) {
 	allowedAudiences := []string{"https://mcp.example.com"}
 
 	got, err := NewCIMDStorageDecorator(newTestBase(t), CIMDDecoratorConfig{
-		Enabled:          true,
-		CacheMaxSize:     10,
-		FallbackTTL:      time.Minute,
-		AllowedAudiences: allowedAudiences,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowedAudiences:  allowedAudiences,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -2208,4 +2264,99 @@ func TestCIMDStorageDecorator_RepeatFetchRenewsPersistedClient(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"https://example.com/callback-v2"}, stored.GetRedirectURIs(),
 		"the persisted row must be renewed with the newly-fetched document, not left stale")
+}
+
+// TestRedisStorage_CIMDBuiltClientRoundTrip pins that a client built by the
+// CIMD decorator survives UpsertDCRIssuedClient + GetClient intact, since the
+// decorator serves that row when its fetch limiter refuses a lookup.
+//
+//nolint:paralleltest // parallel execution handled by withRedisStorage helper
+func TestRedisStorage_CIMDBuiltClientRoundTrip(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s Storage, _ *miniredis.Miniredis) {
+		id := "https://client.example.com/metadata.json"
+		built := registration.MarkDCRIssued(buildFositeClient(fositeClientParams{
+			doc: &cimd.ClientMetadataDocument{
+				ClientID:     id,
+				RedirectURIs: []string{"https://client.example.com/cb", "http://localhost/cb"},
+			},
+			resolvedScopes:          []string{"openid", "profile"},
+			grantTypes:              []string{"authorization_code", "refresh_token"},
+			responseTypes:           []string{"code"},
+			tokenEndpointAuthMethod: defaultCIMDTokenEndpointAuthMethod,
+			allowedAudiences:        []string{"https://mcp.example.com"},
+		}))
+		require.NoError(t, s.UpsertDCRIssuedClient(ctx, built))
+
+		got, err := s.GetClient(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, got.IsPublic())
+		assert.True(t, registration.DCRIssued(got))
+		assert.Equal(t, built.GetRedirectURIs(), got.GetRedirectURIs())
+		assert.ElementsMatch(t, built.GetGrantTypes(), got.GetGrantTypes())
+		assert.ElementsMatch(t, built.GetResponseTypes(), got.GetResponseTypes())
+		assert.ElementsMatch(t, built.GetScopes(), got.GetScopes())
+		assert.ElementsMatch(t, built.GetAudience(), got.GetAudience())
+		oidc, ok := got.(fosite.OpenIDConnectClient)
+		require.True(t, ok)
+		assert.Equal(t, oauthproto.TokenEndpointAuthMethodNone, oidc.GetTokenEndpointAuthMethod())
+		_, ok = registration.RegisteredLoopbackRedirectURI(got, "http://localhost:54321/cb")
+		assert.True(t, ok, "loopback dynamic-port matching must survive the round trip")
+	})
+}
+
+// TestRedisStorage_CIMDClientSessionRehydration is the issue #6187 scenario:
+// a session created for a CIMD-resolved client must survive rehydration, which
+// resolves the client through the bare RedisStorage row lookup rather than the
+// CIMD decorator. The decorator's write-through persistence is what makes that
+// row exist. The document server is shut down before rehydration to prove no
+// re-fetch is involved — the session survives even if the document has rotated
+// or disappeared since authorize time.
+//
+//nolint:paralleltest // parallel execution handled by withRedisStorage helper
+func TestRedisStorage_CIMDClientSessionRehydration(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s Storage, mr *miniredis.Miniredis) {
+		srv := serveCIMDDocWithFields(t, nil)
+		decorated, err := NewCIMDStorageDecorator(s, CIMDDecoratorConfig{
+			Enabled:           true,
+			CacheMaxSize:      10,
+			FallbackTTL:       time.Minute,
+			AllowHTTPLoopback: true,
+		})
+		require.NoError(t, err)
+		dec := decorated.(*CIMDStorageDecorator)
+
+		id := srv.URL + "/meta.json"
+		client, err := dec.fetchOrCached(ctx, id)
+		require.NoError(t, err)
+
+		// The persisted row must carry the anti-bloat TTL: unauthenticated
+		// authorize traffic can mint these rows, so they must never be
+		// permanent.
+		require.Positive(t, mr.TTL(redisTestKey(KeyTypeClient, id)),
+			"persisted CIMD client row must expire")
+
+		request := newSerializableRequester("req-cimd", client)
+		require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "cimd-code", request))
+
+		srv.Close()
+
+		retrieved, err := s.GetAuthorizeCodeSession(ctx, "cimd-code", nil)
+		require.NoError(t, err,
+			"rehydration must find the persisted CIMD client without the decorator or a document re-fetch")
+		assert.Equal(t, id, retrieved.GetClient().GetID())
+	})
+}
+
+func newSerializableRequester(id string, client fosite.Client) fosite.Requester {
+	return &fosite.Request{
+		ID:                id,
+		RequestedAt:       time.Now(),
+		Client:            client,
+		RequestedScope:    fosite.Arguments{"openid", "profile"},
+		GrantedScope:      fosite.Arguments{"openid"},
+		RequestedAudience: fosite.Arguments{},
+		GrantedAudience:   fosite.Arguments{},
+		Form:              make(url.Values),
+		Session:           session.New("test-subject", "", "", session.UserClaims{}),
+	}
 }

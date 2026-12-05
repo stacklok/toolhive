@@ -95,8 +95,11 @@ spec:
                       description: |-
                         Timeout configures the maximum time to wait for the webhook to respond.
                         Defaults to 10s if not specified. Maximum is 30s.
-                      format: duration
+                      pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a valid duration
+                        rule: duration(self) >= duration('0s')
                     tlsConfig:
                       description: TLSConfig contains optional TLS configuration for
                         the webhook connection.
@@ -203,8 +206,11 @@ spec:
                       description: |-
                         Timeout configures the maximum time to wait for the webhook to respond.
                         Defaults to 10s if not specified. Maximum is 30s.
-                      format: duration
+                      pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a valid duration
+                        rule: duration(self) >= duration('0s')
                     tlsConfig:
                       description: TLSConfig contains optional TLS configuration for
                         the webhook connection.

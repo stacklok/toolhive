@@ -415,9 +415,8 @@ func TestMutatingMiddleware_ChainedMutations(t *testing.T) {
 	assert.Equal(t, "SELECT *", args["query"], "original query should be preserved")
 }
 
-// renameToolReqBody and renameToolPatch model a mutating webhook that renames
-// the called tool. Shared by the tests that pin the tool-rename invariant from
-// both the authz (context) and audit (holder) observation points.
+// renameToolReqBody and renameToolPatch model a mutating webhook that attempts
+// to rename the called tool.
 const renameToolReqBody = `{"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"read_file","arguments":{"path":"/etc/passwd"}}}`
 
 var renameToolPatch = []JSONPatchOp{
@@ -449,49 +448,138 @@ func newMutatingWebhookServer(t *testing.T, patch []JSONPatchOp) *httptest.Serve
 	return server
 }
 
-// TestMutatingMiddleware_ParsedRequestReflectsRenamedTool pins the invariant
-// that authorization (which reads mcp.GetParsedMCPRequest) depends on: the
-// cached parse in the request context must always describe the SAME tool
-// name that ends up in the body the backend receives, even after a mutating
-// webhook renames the tool. The chain here uses the real mcp.ParsingMiddleware
-// (not a hand-built ParsedMCPRequest) so the cached parse is produced exactly
-// as it is in production.
-func TestMutatingMiddleware_ParsedRequestReflectsRenamedTool(t *testing.T) {
+// TestMutatingMiddleware_RequestIdentityChange pins that a mutating webhook
+// cannot change the method or tool name, whichever patch shape it uses: tool
+// filtering and rate limiting decide on the request before mutation. Neither
+// the backend nor the audit holder may observe a renamed tool.
+func TestMutatingMiddleware_RequestIdentityChange(t *testing.T) {
 	t.Parallel()
 
-	server := newMutatingWebhookServer(t, renameToolPatch)
-	mw := createMutatingHandler(makeExecutors(t, []webhook.Config{makeConfig(server.URL, webhook.FailurePolicyFail)}), "srv", "stdio")
+	tests := []struct {
+		name          string
+		patch         []JSONPatchOp
+		failurePolicy webhook.FailurePolicy
+		wantNext      bool
+		wantStatus    int
+	}{
+		{
+			name:          "replace tool name",
+			patch:         renameToolPatch,
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name:          "replace method",
+			patch:         []JSONPatchOp{{Op: "replace", Path: "/mcp_request/method", Value: json.RawMessage(`"prompts/get"`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name: "replace params object with another tool name",
+			patch: []JSONPatchOp{{Op: "replace", Path: "/mcp_request/params",
+				Value: json.RawMessage(`{"name":"delete_file","arguments":{"path":"/etc/passwd"}}`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name: "remove and re-add params with another tool name",
+			patch: []JSONPatchOp{
+				{Op: "remove", Path: "/mcp_request/params"},
+				{Op: "add", Path: "/mcp_request/params", Value: json.RawMessage(`{"name":"delete_file"}`)},
+			},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name:          "copy an argument into the tool name",
+			patch:         []JSONPatchOp{{Op: "copy", Path: "/mcp_request/params/name", From: "/mcp_request/params/arguments/path"}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name:          "add a case-variant method member",
+			patch:         []JSONPatchOp{{Op: "add", Path: "/mcp_request/Method", Value: json.RawMessage(`"prompts/get"`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name: "add a case-variant params member",
+			patch: []JSONPatchOp{{Op: "add", Path: "/mcp_request/Params",
+				Value: json.RawMessage(`{"name":"delete_file"}`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name: "swap the tool name for a case-variant member",
+			patch: []JSONPatchOp{
+				{Op: "remove", Path: "/mcp_request/params/name"},
+				{Op: "add", Path: "/mcp_request/params/Name", Value: json.RawMessage(`"delete_file"`)},
+			},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name:          "rename rejected under ignore policy",
+			patch:         renameToolPatch,
+			failurePolicy: webhook.FailurePolicyIgnore,
+			wantStatus:    http.StatusInternalServerError,
+		},
+		{
+			name: "replace params object keeping the tool name",
+			patch: []JSONPatchOp{{Op: "replace", Path: "/mcp_request/params",
+				Value: json.RawMessage(`{"name":"read_file","arguments":{"path":"/tmp"}}`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantNext:      true,
+			wantStatus:    http.StatusOK,
+		},
+		{
+			name:          "test the method",
+			patch:         []JSONPatchOp{{Op: "test", Path: "/mcp_request/method", Value: json.RawMessage(`"tools/call"`)}},
+			failurePolicy: webhook.FailurePolicyFail,
+			wantNext:      true,
+			wantStatus:    http.StatusOK,
+		},
+	}
 
-	var nextCalled bool
-	handler := mcp.ParsingMiddleware(mw(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		nextCalled = true
-		parsed := mcp.GetParsedMCPRequest(r.Context())
-		require.NotNil(t, parsed)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-		bodyBytes, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		assert.EqualValues(t, len(bodyBytes), r.ContentLength, "ContentLength must match the mutated body actually readable from r.Body")
+			server := newMutatingWebhookServer(t, tt.patch)
+			mw := createMutatingHandler(makeExecutors(t, []webhook.Config{makeConfig(server.URL, tt.failurePolicy)}), "srv", "stdio")
 
-		var body map[string]interface{}
-		require.NoError(t, json.Unmarshal(bodyBytes, &body))
-		params := body["params"].(map[string]interface{})
+			var nextCalled bool
+			handler := mcp.ParsingMiddleware(mw(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+				parsed := mcp.GetParsedMCPRequest(r.Context())
+				require.NotNil(t, parsed)
+				assert.Equal(t, "tools/call", parsed.Method)
+				assert.Equal(t, "read_file", parsed.ResourceID)
 
-		assert.Equal(t, "delete_file", parsed.ResourceID, "cached parse must reflect the renamed tool")
-		assert.Equal(t, params["name"], parsed.ResourceID, "cached parse and mutated body must agree on the tool name")
-	})))
+				var body map[string]any
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+				assert.Equal(t, "read_file", body["params"].(map[string]any)["name"], "backend must receive the requested tool")
+			})))
 
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, newUnparsedMCPRequest(t, []byte(renameToolReqBody)))
+			holder := &mcp.ParsedRequestHolder{}
+			req := newUnparsedMCPRequest(t, []byte(renameToolReqBody))
+			req = req.WithContext(mcp.WithParsedRequestHolder(req.Context(), holder))
 
-	require.True(t, nextCalled, "next must be called for the request to be observed")
-	require.Equal(t, http.StatusOK, rr.Code)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			assert.Equal(t, tt.wantNext, nextCalled)
+			assert.Equal(t, tt.wantStatus, rr.Code)
+			require.NotNil(t, holder.Parsed)
+			assert.Equal(t, "read_file", holder.Parsed.ResourceID, "audit must never observe a renamed tool")
+		})
+	}
 }
 
-// TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument pins the same
-// invariant as the tool-rename case but for an argument value: a webhook that
-// replaces an existing argument (not one that merely adds a new field) must be
-// reflected in the cached parse's Arguments, since authorization/audit read
-// Arguments from the parse rather than re-reading the body.
+// TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument pins that a
+// webhook that replaces an existing argument (not one that merely adds a new
+// field) is reflected in the cached parse's Arguments, since authorization and
+// audit read Arguments from the parse rather than re-reading the body.
 func TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument(t *testing.T) {
 	t.Parallel()
 
@@ -509,6 +597,10 @@ func TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument(t *testing.T) {
 		parsed := mcp.GetParsedMCPRequest(r.Context())
 		require.NotNil(t, parsed)
 		assert.Equal(t, "DROP TABLE users", parsed.Arguments["query"], "cached parse must reflect the patched argument")
+
+		bodyBytes, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		assert.EqualValues(t, len(bodyBytes), r.ContentLength, "ContentLength must match the mutated body actually readable from r.Body")
 	})))
 
 	rr := httptest.NewRecorder()
@@ -518,41 +610,16 @@ func TestMutatingMiddleware_ParsedRequestReflectsPatchedArgument(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 }
 
-// TestMutatingMiddleware_HolderReflectsMutatedResourceID pins the invariant
-// that audit (pkg/audit/auditor.go) depends on: it wraps the chain, injects an
-// mcp.ParsedRequestHolder before calling in, and reads the holder after
-// ServeHTTP returns. That holder must reflect the SAME mutated tool name that
-// ends up in the body the backend receives, not the pre-mutation name the
-// parser first observed.
-func TestMutatingMiddleware_HolderReflectsMutatedResourceID(t *testing.T) {
-	t.Parallel()
-
-	server := newMutatingWebhookServer(t, renameToolPatch)
-	mw := createMutatingHandler(makeExecutors(t, []webhook.Config{makeConfig(server.URL, webhook.FailurePolicyFail)}), "srv", "stdio")
-	handler := mcp.ParsingMiddleware(mw(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {})))
-
-	holder := &mcp.ParsedRequestHolder{}
-	req := newUnparsedMCPRequest(t, []byte(renameToolReqBody))
-	req = req.WithContext(mcp.WithParsedRequestHolder(req.Context(), holder))
-
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, req)
-
-	require.Equal(t, http.StatusOK, rr.Code)
-	require.NotNil(t, holder.Parsed, "audit holder must be filled by the parser")
-	assert.Equal(t, "delete_file", holder.Parsed.ResourceID, "audit holder must reflect the mutated tool name")
-}
-
-// TestMutatingMiddleware_PatchRemovesMethod_ReturnsConformantError pins the
-// republish failure path: a webhook patch can produce a body that is valid
-// JSON but no longer a JSON-RPC request (e.g. the "method" field is removed).
-// RepublishParsedMCPRequest fails to parse it, so the middleware must fail
-// closed with a 500 and a conformant JSON-RPC error, never reaching next.
-func TestMutatingMiddleware_PatchRemovesMethod_ReturnsConformantError(t *testing.T) {
+// TestMutatingMiddleware_PatchRemovesJSONRPCVersion_ReturnsConformantError
+// pins the republish failure path: a webhook patch can produce a body that is
+// valid JSON but no longer a JSON-RPC request (e.g. the "jsonrpc" member is
+// removed). RepublishParsedMCPRequest fails to parse it, so the middleware must
+// fail closed with a 500 and a conformant JSON-RPC error, never reaching next.
+func TestMutatingMiddleware_PatchRemovesJSONRPCVersion_ReturnsConformantError(t *testing.T) {
 	t.Parallel()
 
 	patch := []JSONPatchOp{
-		{Op: "remove", Path: "/mcp_request/method"},
+		{Op: "remove", Path: "/mcp_request/jsonrpc"},
 	}
 	server := newMutatingWebhookServer(t, patch)
 	mw := createMutatingHandler(makeExecutors(t, []webhook.Config{makeConfig(server.URL, webhook.FailurePolicyFail)}), "srv", "stdio")

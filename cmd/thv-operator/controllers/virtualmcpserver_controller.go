@@ -38,6 +38,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
@@ -86,7 +87,7 @@ type AuthConfigError struct {
 	Error error
 	// Reason, when non-empty, overrides the default "ConversionFailed" condition reason.
 	// Used to mirror upstream MCPExternalAuthConfig.Status.Conditions[Valid].Reason
-	// (e.g. "EnterpriseRequired") onto the per-backend auth config condition so the
+	// (e.g. "InvalidConfig") onto the per-backend auth config condition so the
 	// failure surfaces with the same taxonomy on the consumer CR.
 	Reason string
 }
@@ -151,6 +152,7 @@ type VirtualMCPServerReconciler struct {
 
 // +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=virtualmcpservers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=virtualmcpservers/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=virtualmcpservers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=mcpgroups,verbs=get;list;watch
 // +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=mcpservers,verbs=get;list;watch
 // +kubebuilder:rbac:groups=toolhive.stacklok.dev,resources=mcpremoteproxies,verbs=get;list;watch
@@ -218,6 +220,15 @@ func (r *VirtualMCPServerReconciler) reconcileResources(
 				log.FromContext(ctx).Error(statusErr, "Failed to apply status updates after invalid embedded auth server configuration")
 			}
 			return ctrl.Result{}, true, statusErr
+		}
+
+		// A spec the user must fix ends the reconcile here, without requeue.
+		// Continuing would let the pod-based status pass overwrite the Failed
+		// phase and Ready=False with the state of the pods still serving the
+		// previous configuration.
+		var specErr *SpecValidationError
+		if stderrors.As(err, &specErr) {
+			return ctrl.Result{}, true, r.handleSpecValidationError(ctx, vmcp, statusManager, err)
 		}
 
 		if applyErr := r.applyStatusUpdates(ctx, vmcp, statusManager); applyErr != nil {
@@ -366,6 +377,10 @@ func (r *VirtualMCPServerReconciler) validateSpec(
 	statusManager virtualmcpserverstatus.StatusManager,
 ) error {
 	ctxLogger := log.FromContext(ctx)
+
+	// Defaulting is controller-side and deliberately not persisted to the API
+	// server; it must run before validation (#4628).
+	vmcp.ApplyDefaults()
 
 	if err := vmcp.Validate(); err != nil {
 		ctxLogger.Error(err, "VirtualMCPServer spec validation failed")
@@ -644,7 +659,7 @@ func (r *VirtualMCPServerReconciler) validateAuthServerConfigCABundles(
 	if !stderrors.As(err, &invalidCABundleErr) {
 		return false, err
 	}
-	message := fmt.Sprintf("invalid CA bundle: %v", err)
+	message := ctrlutil.InvalidCABundleMessage(err)
 	statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
 	statusManager.SetMessage(message)
 	statusManager.SetAuthServerConfigValidatedCondition(
@@ -1183,11 +1198,17 @@ func (r *VirtualMCPServerReconciler) validateCompositeToolRefs(
 			return err
 		}
 
-		// Check that the composite tool definition is validated and valid
-		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid {
+		// Check that the composite tool definition is validated and valid. Nested
+		// output properties that did not decode are checked here too: the error is
+		// lost when the spec is copied into the vMCP config, which would ship the
+		// tool with those properties silently dropped.
+		decodeErr := vmcpconfig.ValidateOutputDecoded("spec", compositeToolDef.Spec.Output)
+		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid || decodeErr != nil {
 			message := fmt.Sprintf("Referenced VirtualMCPCompositeToolDefinition %s is invalid", ref.Name)
 			if len(compositeToolDef.Status.ValidationErrors) > 0 {
 				message = fmt.Sprintf("%s: %s", message, strings.Join(compositeToolDef.Status.ValidationErrors, "; "))
+			} else if decodeErr != nil {
+				message = fmt.Sprintf("%s: %s", message, decodeErr)
 			}
 			statusManager.SetObservedGeneration(vmcp.Generation)
 			statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
@@ -1340,17 +1361,15 @@ func (r *VirtualMCPServerReconciler) ensureAllResources(
 	}
 
 	// Ensure vmcp Config ConfigMap.
-	// handleSpecValidationError converts SpecValidationError to nil (no requeue)
-	// after applying status conditions, while passing through transient errors.
-	specValidationErr := r.ensureVmcpConfigConfigMap(ctx, vmcp, workloadNames, telemetryCfg, statusManager)
-	if specValidationErr != nil {
-		if err := r.handleSpecValidationError(ctx, vmcp, statusManager, specValidationErr); err != nil {
+	// A SpecValidationError is returned as is: reconcileResources applies the
+	// status it describes and ends the reconcile without requeue. Do not proceed
+	// to ensureDeployment — the ConfigMap was not created/updated.
+	if err := r.ensureVmcpConfigConfigMap(ctx, vmcp, workloadNames, telemetryCfg, statusManager); err != nil {
+		var specErr *SpecValidationError
+		if !stderrors.As(err, &specErr) {
 			ctxLogger.Error(err, "Failed to ensure vmcp Config ConfigMap")
-			return ctrl.Result{}, err
 		}
-		// SpecValidationError: status applied, stop reconciliation without requeue.
-		// Do not proceed to ensureDeployment — the ConfigMap was not created/updated.
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, err
 	}
 
 	// Ensure Deployment
@@ -2661,6 +2680,13 @@ func createVmcpServiceURL(vmcpName, namespace string, port int32) string {
 func (*VirtualMCPServerReconciler) convertExternalAuthConfigToStrategy(
 	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
 ) (*authtypes.BackendAuthStrategy, error) {
+	if err := externalauthsupport.Validate(
+		externalauthsupport.ConsumerVirtualMCPServer,
+		externalAuthConfig.Spec.Type,
+	); err != nil {
+		return nil, err
+	}
+
 	// Use the converter registry to convert to typed strategy
 	registry := converters.DefaultRegistry()
 	converter, err := registry.GetConverter(externalAuthConfig.Spec.Type)
@@ -2676,6 +2702,19 @@ func (*VirtualMCPServerReconciler) convertExternalAuthConfigToStrategy(
 
 	// Set unique env var names per ExternalAuthConfig to avoid conflicts
 	// when multiple configs of the same type reference different secrets
+	setUniqueSecretEnvNames(strategy, externalAuthConfig)
+
+	return strategy, nil
+}
+
+// setUniqueSecretEnvNames points each secret-bearing strategy at the env var
+// name the deployment mounts its secret under (see
+// getExternalAuthConfigSecretEnvVars). The names incorporate the
+// ExternalAuthConfig name so several configs of one type never collide.
+func setUniqueSecretEnvNames(
+	strategy *authtypes.BackendAuthStrategy,
+	externalAuthConfig *mcpv1beta1.MCPExternalAuthConfig,
+) {
 	if strategy.TokenExchange != nil &&
 		externalAuthConfig.Spec.TokenExchange != nil &&
 		externalAuthConfig.Spec.TokenExchange.ClientSecretRef != nil {
@@ -2686,6 +2725,11 @@ func (*VirtualMCPServerReconciler) convertExternalAuthConfigToStrategy(
 		externalAuthConfig.Spec.HeaderInjection.ValueSecretRef != nil {
 		strategy.HeaderInjection.HeaderValueEnv = ctrlutil.GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
 	}
+	if strategy.OBO != nil &&
+		externalAuthConfig.Spec.OBO != nil &&
+		externalAuthConfig.Spec.OBO.ClientSecretRef != nil {
+		strategy.OBO.ClientSecretEnv = ctrlutil.GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
+	}
 	if strategy.XAA != nil && externalAuthConfig.Spec.XAA != nil {
 		if externalAuthConfig.Spec.XAA.IDPClientSecretRef != nil {
 			strategy.XAA.IDPClientSecretEnv = ctrlutil.GenerateUniqueXAAIDPSecretEnvVarName(externalAuthConfig.Name)
@@ -2694,8 +2738,6 @@ func (*VirtualMCPServerReconciler) convertExternalAuthConfigToStrategy(
 			strategy.XAA.TargetClientSecretEnv = ctrlutil.GenerateUniqueXAATargetSecretEnvVarName(externalAuthConfig.Name)
 		}
 	}
-
-	return strategy, nil
 }
 
 // convertBackendAuthConfigToVMCP converts a BackendAuthConfig from CRD to vmcp config.
@@ -2841,9 +2883,9 @@ func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigs(
 			continue
 		}
 
-		// Mirror the source's Valid=False condition (e.g. EnterpriseRequired for
-		// obo-typed configs in upstream-only builds) onto the per-backend
-		// condition so the failure surfaces with the same reason taxonomy.
+		// Mirror the source's Valid=False condition (e.g. InvalidConfig for a
+		// malformed obo config) onto the per-backend condition so the failure
+		// surfaces with the same reason taxonomy.
 		if mirrored := mirroredExternalAuthConfigInvalid(externalAuthConfig); mirrored != nil {
 			authErrors = append(authErrors, AuthConfigError{
 				Context:     fmt.Sprintf("%s%s", authContextDiscoveredPrefix, workloadInfo.Name),
@@ -2865,6 +2907,7 @@ func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigs(
 				Context:     fmt.Sprintf("%s%s", authContextDiscoveredPrefix, workloadInfo.Name),
 				BackendName: workloadInfo.Name,
 				Error:       fmt.Errorf("failed to convert MCPExternalAuthConfig: %w", err),
+				Reason:      externalAuthReasonFromError(err),
 			})
 			continue
 		}
@@ -2963,7 +3006,7 @@ func (r *VirtualMCPServerReconciler) buildOutgoingAuthConfig(
 				Context:     authContextDefault,
 				BackendName: "",
 				Error:       fmt.Errorf("failed to convert default auth config: %w", err),
-				Reason:      mirroredReasonFromError(err),
+				Reason:      externalAuthReasonFromError(err),
 			})
 		} else if injected, injectErr := injectSubjectProviderIfNeeded(defaultStrategy, vmcp.Spec.AuthServerConfig); injectErr != nil {
 			allAuthErrors = append(allAuthErrors, AuthConfigError{
@@ -2996,7 +3039,7 @@ func (r *VirtualMCPServerReconciler) buildOutgoingAuthConfig(
 					Context:     fmt.Sprintf("%s%s", authContextBackendPrefix, backendName),
 					BackendName: backendName,
 					Error:       fmt.Errorf("failed to convert backend auth config: %w", err),
-					Reason:      mirroredReasonFromError(err),
+					Reason:      externalAuthReasonFromError(err),
 				})
 			} else if injected, injectErr := injectSubjectProviderIfNeeded(strategy, vmcp.Spec.AuthServerConfig); injectErr != nil {
 				allAuthErrors = append(allAuthErrors, AuthConfigError{
@@ -3015,10 +3058,10 @@ func (r *VirtualMCPServerReconciler) buildOutgoingAuthConfig(
 }
 
 // injectSubjectProviderIfNeeded auto-populates the upstream provider name on
-// token_exchange, aws_sts, and xaa strategies when the field is empty and an
-// embedded auth server is configured on the VirtualMCPServer. All three
-// strategies use SubjectProviderName for the same concept: which upstream
-// provider's token to pull from Identity.UpstreamTokens.
+// token_exchange, aws_sts, xaa, and obo strategies when the field is empty and
+// an embedded auth server is configured on the VirtualMCPServer. All four
+// strategies use the field (SubjectTokenProviderName for obo) for the same
+// concept: which upstream provider's token to pull from Identity.UpstreamTokens.
 //
 // The same first-upstream-name extraction appears in pkg/runner/middleware.go
 // and pkg/vmcp/config/defaults.go, which share the authserver.UpstreamRunConfig
@@ -3029,8 +3072,8 @@ func (r *VirtualMCPServerReconciler) buildOutgoingAuthConfig(
 // Delegates the actual defaulting to authtypes.DefaultSubjectProviderName.
 // Returns strategy unchanged when it is nil or no embedded auth server is
 // configured. Can return authtypes.ErrAmbiguousSubjectProvider when strategy
-// is xaa, SubjectProviderName is empty, and more than one upstream provider
-// is configured.
+// is xaa or obo, its subject provider name is empty, and more than one
+// upstream provider is configured.
 func injectSubjectProviderIfNeeded(
 	strategy *authtypes.BackendAuthStrategy,
 	embeddedCfg *mcpv1beta1.EmbeddedAuthServerConfig,
@@ -3812,7 +3855,7 @@ func setAuthConfigConditions(
 	if defaultAuthError != nil {
 		// Default auth has error - set False condition. When the source's
 		// MCPExternalAuthConfig surfaced a Valid=False condition we propagate
-		// the source's reason (e.g. EnterpriseRequired); otherwise we report
+		// the source's reason (e.g. InvalidConfig); otherwise we report
 		// ConversionFailed.
 		statusManager.SetAuthConfigCondition(
 			"DefaultAuthConfig",

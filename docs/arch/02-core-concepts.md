@@ -103,7 +103,7 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - Apply middleware chain
 - Handle sessions
 - Forward requests/responses
-- Health checking (for containers)
+- Health checking (always for containers; on by default for remote servers)
 - Expose telemetry and auth info endpoints
 
 **Implementation:**
@@ -125,6 +125,7 @@ A **proxy** is the component that sits between MCP clients and MCP servers, forw
 - **MCP Parser** (`mcp-parser`) - JSON-RPC parsing
 - **Tool Filter** (`tool-filter`) - Filter and override tools in `tools/list` responses
 - **Tool Call Filter** (`tool-call-filter`) - Validate and map `tools/call` requests
+- **Instructions** (`instructions`) - Set the instructions of `initialize` and `server/discover` results
 - **Rate Limit** (`ratelimit`) - Per-client request rate limiting
 - **Usage Metrics** (`usagemetrics`) - Anonymous usage metrics for ToolHive development, also reported by vMCP; the fields are listed in the [middleware docs](../middleware.md#6-usage-metrics-middleware) (opt-out: `thv config usage-metrics disable`)
 - **Telemetry** (`telemetry`) - OpenTelemetry instrumentation
@@ -154,7 +155,7 @@ Middleware is applied in reverse configuration order, and the chain composed for
 - **Networking**: `host`, `port`, `targetPort`, `targetHost`, `isolateNetwork`, `proxyMode`
 - **Security**: `permissionProfile`, `secrets`, `oidcConfig`, `authzConfig`, `trustProxyHeaders`
 - **Observability**: `auditConfig`, `telemetryConfig`, `debug`
-- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `ignoreConfig`
+- **Customization**: `envVars`, `volumes`, `toolsFilter`, `toolsOverride`, `instructions`, `ignoreConfig`
 - **Organization**: `group`, `containerLabels`
 - **Middleware**: `middlewareConfigs` - Dynamic middleware chain configuration
 - **Remote servers**: `remoteURL`, `remoteAuthConfig`
@@ -374,7 +375,7 @@ A **session** tracks state for MCP client connections, particularly for transpor
 **Implementation:**
 - Session manager: `pkg/transport/session/manager.go`
 - Session implementations: `pkg/transport/session/sse_session.go`, `streamable_session.go`, `proxy_session.go`
-- Storage abstraction: `pkg/transport/session/storage.go`
+- Storage abstraction: `pkg/transport/session/types/types.go`
 
 **Related concepts:** Transport, Proxy
 
@@ -404,6 +405,8 @@ Runtimes are registered with a numeric `Priority` (lower wins) in the runtime re
 
 - **Docker runtime** (`Priority: 100`, registered in `pkg/container/docker/register.go`) — covers Docker, Podman, Colima, Rancher Desktop, and OrbStack via per-runtime socket discovery (Podman → Docker → Colima).
 - **Kubernetes runtime** (`Priority: 200`, registered in `pkg/container/kubernetes/register.go`) — activated when running in-cluster (via `KUBERNETES_SERVICE_HOST`) or when `TOOLHIVE_RUNTIME=kubernetes` is set.
+
+`pkg/container` does not import either runtime: the ToolHive binaries blank-import `pkg/container/builtin`, which registers both. Library embedders must import it or a single runtime package such as `pkg/container/docker`.
 
 **Implementation:**
 - Interface: `pkg/container/runtime/types.go`

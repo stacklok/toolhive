@@ -21,8 +21,12 @@ import (
 // The gated allowed-call flow thus aggregates twice (once here, once in CallTool);
 // this is intentional and cheap in practice — the Serve-layer CachingAggregator
 // (30s TTL) turns the second view into a cache hit (vmcp anti-patterns #8/#9: the
-// core does not cache, Serve does). identity is never logged.
+// core does not cache, Serve does). That does not hold while a backend is
+// pending and sign-in tools are on: such a view is not cached, so each of the
+// two aggregations queries every backend. identity is never logged.
 func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, name string, args map[string]any) error {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	// Clone args before handing them to the admission seam, matching CallTool's
 	// copy-before-mutating-caller-input discipline (the caller's map — here the
 	// parsed request's Arguments, shared via context — must not be mutated).
@@ -34,13 +38,16 @@ func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, n
 		// it through existing mapping, rather than converting infra faults into 403s.
 		return err
 	}
-	return c.authorizeToolCall(ctx, identity, name, args, findAdvertisedTool(c.advertisedTools(agg), name))
+	return c.authorizeToolCall(ctx, identity, name, args,
+		toolForAuthorization(identity, agg, findAdvertisedTool(c.advertisedTools(agg), name), name))
 }
 
 // CheckResourceRead runs the ReadResource admission decision without reading the
 // resource. It needs no aggregated view (the URI alone identifies the decision),
 // so it works even when the aggregator is failing. identity is never logged.
 func (c *coreVMCP) CheckResourceRead(ctx context.Context, identity *auth.Identity, uri string) error {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	return c.authorizeResourceRead(ctx, identity, uri)
 }
 
@@ -48,6 +55,8 @@ func (c *coreVMCP) CheckResourceRead(ctx context.Context, identity *auth.Identit
 // prompt. It needs no aggregated view (the name alone identifies the decision),
 // so it works even when the aggregator is failing. identity is never logged.
 func (c *coreVMCP) CheckPromptGet(ctx context.Context, identity *auth.Identity, name string) error {
+	ctx = withExplicitIdentity(ctx, identity)
+
 	return c.authorizePromptGet(ctx, identity, name)
 }
 
@@ -64,10 +73,14 @@ func (c *coreVMCP) CheckPromptGet(ctx context.Context, identity *auth.Identity, 
 // (findAdvertisedTool over the advertised view) and hand it here, so the two
 // cannot drift. args is treated as read-only.
 //
-// tool is nil when name is absent from the advertised set; the decision then runs
-// against a bare stub carrying only the name, so an annotation-gated policy
-// evaluates with no hints (and may deny). CallTool rejects an absent name outright
-// but only AFTER this call: the denial must win over not-found (see CallTool).
+// tool is nil when name is absent from the advertised set and no sign-in answer
+// is possible for it; the decision then runs against a bare stub carrying only
+// the name, which admission evaluates with the MCP default hints, so a
+// hint-based forbid applies to it. For the sign-in name of a backend that is no
+// longer pending (toolForAuthorization), tool is a stub that carries that
+// backend, and the scope check runs as for an advertised tool. CallTool rejects
+// an absent name outright but only AFTER this call: the denial must win over
+// not-found (see CallTool).
 func (c *coreVMCP) authorizeToolCall(
 	ctx context.Context,
 	identity *auth.Identity,
@@ -75,6 +88,9 @@ func (c *coreVMCP) authorizeToolCall(
 	args map[string]any,
 	tool *vmcp.Tool,
 ) error {
+	if err := refusedAfterExpiry(identity, "tool", name); err != nil {
+		return err
+	}
 	advertised := tool != nil
 	if tool == nil {
 		tool = &vmcp.Tool{Name: name}
@@ -96,6 +112,9 @@ func (c *coreVMCP) authorizeToolCall(
 // authorizer error fails closed, classified as ErrAuthorizationFailed (see
 // authorizeToolCall). Shared by ReadResource and CheckResourceRead.
 func (c *coreVMCP) authorizeResourceRead(ctx context.Context, identity *auth.Identity, uri string) error {
+	if err := refusedAfterExpiry(identity, "resource", ""); err != nil {
+		return err
+	}
 	allowed, err := c.admission.AllowResourceRead(ctx, identity, &vmcp.Resource{URI: uri})
 	return resourceReadDecisionError(uri, allowed, err)
 }
@@ -104,6 +123,9 @@ func (c *coreVMCP) authorizeResourceRead(ctx context.Context, identity *auth.Ide
 // resource template: the string is a template, not a concrete URI, so admission
 // applies its template check instead of the canonical-form check.
 func (c *coreVMCP) authorizeResourceTemplateRead(ctx context.Context, identity *auth.Identity, tmpl string) error {
+	if err := refusedAfterExpiry(identity, "resource template", ""); err != nil {
+		return err
+	}
 	allowed, err := c.admission.AllowResourceTemplateRead(ctx, identity, &vmcp.ResourceTemplate{URITemplate: tmpl})
 	return resourceReadDecisionError(tmpl, allowed, err)
 }
@@ -133,10 +155,31 @@ func resourceReadDecisionError(uri string, allowed bool, err error) error {
 // error fails closed, classified as ErrAuthorizationFailed (see authorizeToolCall).
 // Shared by GetPrompt and CheckPromptGet.
 func (c *coreVMCP) authorizePromptGet(ctx context.Context, identity *auth.Identity, name string) error {
+	if err := refusedAfterExpiry(identity, "prompt", name); err != nil {
+		return err
+	}
 	if allowed, err := c.admission.AllowPromptGet(ctx, identity, &vmcp.Prompt{Name: name}); err != nil {
 		return fmt.Errorf("%w: prompt %q: %w", vmcp.ErrAuthorizationFailed, name, err)
 	} else if !allowed {
 		return fmt.Errorf("%w: prompt %q", vmcp.ErrAuthorizationFailed, name)
 	}
 	return nil
+}
+
+// refusedAfterExpiry refuses, with an error wrapping ErrAuthorizationFailed,
+// an identity whose access token the validator accepted after it expired
+// (auth.WithExpiredTokenAdmission): such a token may only send the messages of
+// a call already running, never start a call, read or get. The server's
+// call-binding middleware refuses these requests first; every admission
+// decision repeats the refusal, so the pre-dispatch gates of both revisions and
+// dispatch hold it too. name is the capability's name, or "" when it must not
+// be echoed.
+func refusedAfterExpiry(identity *auth.Identity, kind, name string) error {
+	if identity == nil || identity.AdmittedAfterExpiry.IsZero() {
+		return nil
+	}
+	if name == "" {
+		return fmt.Errorf("%w: %s: the access token has expired", vmcp.ErrAuthorizationFailed, kind)
+	}
+	return fmt.Errorf("%w: %s %q: the access token has expired", vmcp.ErrAuthorizationFailed, kind, name)
 }

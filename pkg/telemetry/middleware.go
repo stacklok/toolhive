@@ -574,30 +574,49 @@ func (m *HTTPMiddleware) sanitizeArguments(arguments map[string]interface{}) str
 		return ""
 	}
 
+	// redactValue returns a map for a map input, so the assertion always holds.
+	redacted, _ := m.redactValue(arguments).(map[string]interface{})
+
 	// Create a sanitized representation
 	var parts []string
-	for key, value := range arguments {
-		// Check for sensitive keys
-		if m.isSensitiveKey(key) {
-			parts = append(parts, fmt.Sprintf("%s=[REDACTED]", key))
-			continue
-		}
-
+	for key, value := range redacted {
 		// Limit value length and convert to string
 		valueStr := fmt.Sprintf("%v", value)
-		if len(valueStr) > 100 {
-			valueStr = valueStr[:100] + "..."
-		}
+		valueStr = truncateUTF8(valueStr, 100)
 
 		parts = append(parts, fmt.Sprintf("%s=%s", key, valueStr))
 	}
 
 	result := strings.Join(parts, ", ")
-	if len(result) > 200 {
-		result = result[:200] + "..."
-	}
+	result = truncateUTF8(result, 200)
 
 	return result
+}
+
+// redactValue returns a copy of value in which every map entry under a
+// sensitive key, at any depth, is replaced with "[REDACTED]". Maps and slices
+// are copied at each level, so the caller's arguments are never modified.
+func (m *HTTPMiddleware) redactValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(v))
+		for key, inner := range v {
+			if m.isSensitiveKey(key) {
+				out[key] = "[REDACTED]"
+				continue
+			}
+			out[key] = m.redactValue(inner)
+		}
+		return out
+	case []interface{}:
+		out := make([]interface{}, len(v))
+		for i, inner := range v {
+			out[i] = m.redactValue(inner)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 // isSensitiveKey checks if a key might contain sensitive information.
@@ -709,6 +728,20 @@ func (rw *responseWriter) Flush() {
 	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
+}
+
+// truncateUTF8 shortens s to at most maxBytes bytes, backing up to a UTF-8 rune
+// boundary so a multi-byte character is never split, and appends "..." when
+// the value was truncated.
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	limit := maxBytes
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit] + "..."
 }
 
 // truncateLabelValue bounds a client-controlled metric label value to

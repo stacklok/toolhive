@@ -30,6 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 const (
@@ -89,7 +90,7 @@ func signE2EAssertion(t *testing.T, key *ecdsa.PrivateKey, jti string, exp any) 
 		(&josev4.SignerOptions{}).WithType("JWT").WithHeader(josev4.HeaderKey("kid"), e2eKeyID))
 	require.NoError(t, err)
 	token, err := jwt.Signed(signer).Claims(map[string]any{
-		"iss": e2eClientID, "sub": e2eClientID, "aud": e2eTokenURL, "jti": jti, "exp": exp,
+		"iss": e2eClientID, "sub": e2eClientID, "aud": e2eIssuer, "jti": jti, "exp": exp,
 	}).Serialize()
 	require.NoError(t, err)
 	return token
@@ -147,7 +148,7 @@ func TestClientAssertionExpiry_ExpiredWithinTheSkewOnRedis(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	store := storage.NewRedisStorageWithClient(client, "e2e:auth:")
+	store := storageredis.NewRedisStorageWithClient(client, "e2e:auth:")
 	t.Cleanup(func() {
 		_ = store.Close()
 		mr.Close()

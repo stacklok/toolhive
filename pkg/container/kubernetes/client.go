@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -117,6 +118,8 @@ type Client struct {
 	namespaceFunc func() string
 	// exitFunc is used for testing to override os.Exit behavior
 	exitFunc func(code int)
+	// newAttachExecutor is used for testing to override the SPDY executor used by AttachToWorkload
+	newAttachExecutor func(config *rest.Config, method string, u *url.URL) (remotecommand.Executor, error)
 }
 
 // NewClient creates a new container client
@@ -138,21 +141,6 @@ func NewClientWithConfig(clientset kubernetes.Interface, config *rest.Config) *C
 		client:           clientset,
 		config:           config,
 		platformDetector: NewDefaultPlatformDetector(),
-	}
-}
-
-// NewClientWithConfigAndPlatformDetector creates a new container client with a provided config and platform detector
-// This is primarily used for testing with fake clients and mock platform detectors
-func NewClientWithConfigAndPlatformDetector(
-	clientset kubernetes.Interface,
-	config *rest.Config,
-	platformDetector PlatformDetector,
-) *Client {
-	return &Client{
-		runtimeType:      runtime.TypeKubernetes,
-		client:           clientset,
-		config:           config,
-		platformDetector: platformDetector,
 	}
 }
 
@@ -235,7 +223,11 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			// This is critical because the SPDY connection state becomes corrupted
 			// after certain failures (e.g., EOF from idle timeout), and reusing
 			// a stale executor prevents recovery.
-			exec, execErr := remotecommand.NewSPDYExecutor(c.config, "POST", attachURL)
+			newExecutor := c.newAttachExecutor
+			if newExecutor == nil {
+				newExecutor = remotecommand.NewSPDYExecutor
+			}
+			exec, execErr := newExecutor(c.config, "POST", attachURL)
 			if execErr != nil {
 				return nil, fmt.Errorf("failed to create SPDY executor: %w", execErr)
 			}
@@ -243,7 +235,12 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			return nil, exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 				Stdin:  stdinReader,
 				Stdout: stdoutWriter,
-				Stderr: stdoutWriter,
+				// stderr is the MCP server's log stream, not part of the protocol.
+				// Everything written to stdoutWriter is parsed as JSON-RPC from the
+				// server, so merging stderr into it would let logged client input
+				// be forwarded as server messages. It remains available through the
+				// pod's logs, and the Docker runtime discards it the same way.
+				Stderr: io.Discard,
 				Tty:    false,
 			})
 		},
@@ -591,6 +588,10 @@ func buildStatefulSetSpec(
 // ensureBackendServices creates the headless and ClusterIP services needed by
 // HTTP-based transports (SSE, streamable-http). Both services are owned by the
 // StatefulSet so Kubernetes GC can clean them up automatically.
+//
+// blockOwnerDeletion is deliberately not set: under OwnerReferencesPermissionEnforcement
+// (enabled on OpenShift) it would require update on statefulsets/finalizers, and it only
+// matters for foreground cascading deletion, which toolhive never uses.
 func (c *Client) ensureBackendServices(
 	ctx context.Context,
 	containerName, namespace string,
@@ -604,12 +605,11 @@ func (c *Client) ensureBackendServices(
 	}
 
 	stsOwner := &metav1.OwnerReference{
-		APIVersion:         appsv1.SchemeGroupVersion.String(),
-		Kind:               "StatefulSet",
-		Name:               sts.Name,
-		UID:                sts.UID,
-		BlockOwnerDeletion: ptr.To(true),
-		Controller:         ptr.To(true),
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "StatefulSet",
+		Name:       sts.Name,
+		UID:        sts.UID,
+		Controller: ptr.To(true),
 	}
 
 	// Create a headless service for DNS discovery
@@ -1141,7 +1141,6 @@ func (c *Client) applyService(
 			WithKind(owner.Kind).
 			WithName(owner.Name).
 			WithUID(owner.UID).
-			WithBlockOwnerDeletion(true).
 			WithController(true))
 	}
 

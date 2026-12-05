@@ -857,7 +857,7 @@ func unreadableBody(header http.Header) string {
 	if coding := contentCoding(header); coding != "" {
 		return "content coding " + coding
 	}
-	if charset := unreadableCharset(header); charset != "" {
+	if charset, ok := unreadableCharset(header); ok {
 		return "charset " + charset
 	}
 	return ""
@@ -927,21 +927,31 @@ func responseMediaType(header http.Header) (string, bool) {
 var readableCharsets = []string{"utf-8", "utf8", "us-ascii", "ascii"}
 
 // unreadableCharset returns the charset a response's Content-Type declares
-// when it is not one the filter reads a body in (see readableCharsets), or an
-// empty string when the response declares none or a readable one. A client
-// that decodes the body by the declared charset reads different text from it
-// than the filter does. Every Content-Type value is read, as a client may read
+// and true when it is not one the filter reads a body in (see
+// readableCharsets), or false when the response declares none or a readable
+// one. A client that decodes the body by the declared charset reads different
+// text from it than the filter does. Every Content-Type value is read, as a client may read
 // any of them; the charset is the one its parameters name, however the value
 // quotes or encodes it (RFC 2231), lower-cased, since charset names are
 // case-insensitive. A value that names a charset but that cannot be parsed,
 // as one with two charsets cannot, is returned as it is: which charset a
-// client reads it as is undecided.
-func unreadableCharset(header http.Header) string {
+// client reads it as is undecided. The same holds for, and the value is
+// returned for, a charset named in the extended form of RFC 2231 (charset*=
+// or a continuation such as charset*0=): mime.ParseMediaType lets it replace
+// a plain charset= beside it, while other parsers keep the plain one or
+// ignore the extended form, so a plain utf-7 beside an extended utf-8 is
+// UTF-8 to Go and UTF-7 to them. An empty charset (charset="") is not a
+// readable one either, and the value is returned for it, so that the
+// result is never empty when it is unreadable.
+func unreadableCharset(header http.Header) (string, bool) {
 	for _, value := range header.Values("Content-Type") {
+		if strings.Contains(strings.ToLower(value), "charset*") {
+			return value, true
+		}
 		_, params, err := mime.ParseMediaType(value)
 		if err != nil {
 			if strings.Contains(strings.ToLower(value), "charset") {
-				return value
+				return value, true
 			}
 			continue
 		}
@@ -949,11 +959,14 @@ func unreadableCharset(header http.Header) string {
 		if !ok {
 			continue
 		}
+		if charset == "" {
+			return value, true
+		}
 		if charset = strings.ToLower(charset); !slices.Contains(readableCharsets, charset) {
-			return charset
+			return charset, true
 		}
 	}
-	return ""
+	return "", false
 }
 
 // successResponse reports whether the response's status code is in the 2xx

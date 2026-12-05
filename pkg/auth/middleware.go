@@ -55,6 +55,11 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	if err := json.Unmarshal(config.Parameters, &params); err != nil {
 		return fmt.Errorf("failed to unmarshal auth middleware parameters: %w", err)
 	}
+	// Only vMCP wires a proxy token header; the token exchange and AWS STS
+	// middlewares used here still read Authorization.
+	if params.OIDCConfig != nil && !IsAuthorizationHeader(params.OIDCConfig.TokenHeader) {
+		return fmt.Errorf("oidc tokenHeader %q is only supported by vMCP", params.OIDCConfig.TokenHeader)
+	}
 
 	var opts []TokenValidatorOption
 	if reader := runner.GetUpstreamTokenReader(); reader != nil {

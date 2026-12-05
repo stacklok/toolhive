@@ -26,10 +26,12 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -137,8 +139,8 @@ type RunConfig struct {
 	// When true, the embedded auth server handles OAuth flows for clients, but instead of
 	// injecting upstream IdP tokens the proxy strips the client's credential headers
 	// (Authorization, Cookie, Proxy-Authorization) after the JWT is validated — the
-	// backend receives an unauthenticated request. Incompatible with token exchange
-	// and AWS STS, which would re-add credentials after the strip.
+	// backend receives an unauthenticated request. Incompatible with token exchange,
+	// AWS STS and OBO, which would re-add credentials after the strip.
 	//nolint:lll // field tags require full JSON+YAML names
 	DisableUpstreamTokenInjection bool `json:"disable_upstream_token_injection,omitempty" yaml:"disable_upstream_token_injection,omitempty"`
 
@@ -404,6 +406,64 @@ type DelegateClientRunConfig struct {
 	// and may exchange any self-issued token. A client that sets GrantTypes or
 	// uses private_key_jwt must declare the block.
 	TokenExchange *DelegateClientTokenExchange `json:"token_exchange,omitempty" yaml:"token_exchange,omitempty"`
+
+	// AccessTokenLifespan is the lifetime of the access tokens this client
+	// obtains by redeeming an ID-JAG, as a Go duration string. If omitted, the
+	// server's access_token_lifespan applies. When set it must be at least 2s
+	// and at most 24h. It is an upper bound: a token never outlives the
+	// assertion it was redeemed from, and a token that carries the
+	// delegated-access marker is capped further. Other grants ignore it.
+	AccessTokenLifespan string `json:"access_token_lifespan,omitempty" yaml:"access_token_lifespan,omitempty"`
+}
+
+// AccessTokenLifespanDuration parses AccessTokenLifespan. An omitted value
+// gives zero, which means the server lifespan applies; any set value must be in
+// [oauthserver.MinClientAccessTokenLifespan, oauthserver.MaxAccessTokenLifespan].
+func (c DelegateClientRunConfig) AccessTokenLifespanDuration() (time.Duration, error) {
+	if c.AccessTokenLifespan == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(c.AccessTokenLifespan)
+	if err != nil {
+		return 0, fmt.Errorf("delegate_clients: client_id %q: access_token_lifespan %q: %w",
+			c.ClientID, c.AccessTokenLifespan, err)
+	}
+	if err := checkDelegateAccessTokenLifespan(c.ClientID, d); err != nil {
+		return 0, err
+	}
+	return d, nil
+}
+
+// validateDelegateAccessTokenLifespanGrant refuses an access_token_lifespan
+// that could never apply: the lifespan is used only by ID-JAG redemption, so
+// a trusted issuer must accept ID-JAG assertions (an enabled JWT-bearer grant
+// whose issuers all accept plain assertions only is not enough), and a client
+// that sets grant_types must list the JWT-bearer grant. It runs on the
+// resolved Config because both are decided from the resolved trusted issuers.
+func validateDelegateAccessTokenLifespanGrant(clients []DelegateClient, idJAGRedeemable bool) error {
+	for _, client := range clients {
+		if client.AccessTokenLifespan == 0 {
+			continue
+		}
+		if !idJAGRedeemable {
+			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, errAccessTokenLifespanNeedsIDJAGIssuer)
+		}
+		if len(client.GrantTypes) > 0 && !slices.Contains(client.GrantTypes, oauthproto.GrantTypeJWTBearer) {
+			return fmt.Errorf("delegate_clients: client_id %q: %w", client.ClientID, errAccessTokenLifespanNeedsClientGrant)
+		}
+	}
+	return nil
+}
+
+// checkDelegateAccessTokenLifespan enforces
+// [MinClientAccessTokenLifespan, MaxAccessTokenLifespan] on a
+// set lifespan.
+func checkDelegateAccessTokenLifespan(clientID string, d time.Duration) error {
+	if d < oauthserver.MinClientAccessTokenLifespan || d > oauthserver.MaxAccessTokenLifespan {
+		return fmt.Errorf("delegate_clients: client_id %q: access_token_lifespan must be at least %v and at most %v, got %v",
+			clientID, oauthserver.MinClientAccessTokenLifespan, oauthserver.MaxAccessTokenLifespan, d)
+	}
+	return nil
 }
 
 // SelfIssuedSubjectTokens selects which self-issued subject tokens a delegate
@@ -628,6 +688,9 @@ func (c *RunConfig) Validate() error {
 	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
 		return err
 	}
+	if err := c.validateResolveIssuers(normalized.TrustedIssuers); err != nil {
+		return err
+	}
 	if err := c.validateSPIFFEClientIDsNotDelegates(normalized.DelegateClients); err != nil {
 		return err
 	}
@@ -660,7 +723,7 @@ func (c *RunConfig) Validate() error {
 	if err := c.validateRuntimeSPIFFEBundleSources(); err != nil {
 		return err
 	}
-	if err := c.validateUpstreamFilter(); err != nil {
+	if err := c.validateUpstreams(); err != nil {
 		return err
 	}
 	return c.validateBaselineClientScopes()
@@ -784,6 +847,18 @@ func (l *TLSListenerRunConfig) validate() error {
 	return nil
 }
 
+// validateUpstreams checks the run-config view of the upstream list: which
+// upstreams may be optional and the upstream filter. Optional upstreams are
+// checked here as well as in Config.Validate(): DCR registration runs in
+// buildUpstreamConfigs before Config.Validate() is reached, and the DCR check
+// needs the run-config shape.
+func (c *RunConfig) validateUpstreams() error {
+	if err := validateOptionalUpstreams(c.Upstreams); err != nil {
+		return err
+	}
+	return c.validateUpstreamFilter()
+}
+
 // validateUpstreamFilter rejects an UpstreamFilter configuration whose rules or
 // defaults reference upstream names that are not configured, that reference the
 // mandatory first upstream, or that otherwise violate the filter's static
@@ -874,6 +949,9 @@ func validateDelegateClients(
 ) error {
 	views := make([]delegateClientView, len(clients))
 	for i, client := range clients {
+		if _, err := client.AccessTokenLifespanDuration(); err != nil {
+			return err
+		}
 		views[i] = delegateClientView{
 			ClientID:      client.ClientID,
 			Scopes:        client.Scopes,
@@ -1163,6 +1241,11 @@ func validateResolvedDelegateClients(
 ) error {
 	views := make([]delegateClientView, len(clients))
 	for i, client := range clients {
+		if client.AccessTokenLifespan != 0 {
+			if err := checkDelegateAccessTokenLifespan(client.ClientID, client.AccessTokenLifespan); err != nil {
+				return err
+			}
+		}
 		if client.TokenEndpointAuthMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 			if client.ClientSecret == "" {
 				return fmt.Errorf("delegate_clients: client_id %q: resolved client secret is required", client.ClientID)
@@ -1315,6 +1398,13 @@ type UpstreamRunConfig struct {
 
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type UpstreamProviderType `json:"type" yaml:"type"`
+
+	// Required controls whether this upstream must be reachable at startup.
+	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+	// other than the first start unavailable while its discovery is retried in
+	// the background; see "Optional Upstreams at Startup" in
+	// docs/arch/10-virtual-mcp-architecture.md.
+	Required *bool `json:"required,omitempty" yaml:"required,omitempty"`
 
 	// OIDCConfig contains OIDC-specific configuration.
 	// Required when Type is "oidc", must be nil when Type is "oauth2".
@@ -1517,10 +1607,10 @@ type OAuth2UpstreamRunConfig struct {
 	// to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
 
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	//nolint:lll // field tags require full JSON+YAML names
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 }
@@ -1531,23 +1621,50 @@ type OAuth2UpstreamRunConfig struct {
 // a ClientID.
 //
 // OAuth2 upstreams must set exactly one of DiscoveryURL or
-// RegistrationEndpoint. OIDC upstreams may omit both and derive DiscoveryURL
-// from IssuerURL.
+// RegistrationEndpoint; OIDC upstreams may set at most one. DiscoveryURL
 // points at RFC 8414 / OIDC Discovery metadata from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// endpoint is resolved. On an OAuth2 upstream, RegistrationEndpoint is used
+// directly when the upstream does not publish discovery metadata. On an OIDC
+// upstream, DiscoveryURL is derived from IssuerURL whenever it is omitted, and
+// RegistrationEndpoint, when set, replaces the registration endpoint the
+// discovery document names.
 //
-// Trust assumption: DiscoveryURL and RegistrationEndpoint are operator-supplied
-// URLs validated only for HTTPS-or-loopback. The DCR resolver will issue
-// outbound HTTP requests — possibly carrying the RFC 7591 initial access token
-// as a bearer header — to whatever address those URLs resolve to. There is
-// currently no allowlist or RFC1918 / link-local / cloud-metadata-service
-// guard, because the operator role is fully trusted today. If the trust
-// boundary ever changes (e.g. a multi-tenant operator deployment, or a less-
-// privileged role gains write access to this struct via a CRD or YAML
-// surface), this field becomes a confused-deputy SSRF vector. Hardening is
-// tracked in https://github.com/stacklok/toolhive/issues/5135.
+// SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
+// validated only for HTTPS-or-loopback, but the resolver dials both of its
+// outbound calls (the discovery fetch and the registration POST, which may
+// carry the RFC 7591 initial access token as a bearer header) through a
+// private-IP-guarded client. Connections to private (RFC 1918), loopback and
+// link-local addresses, which include cloud metadata services such as
+// 169.254.169.254, are refused at connect time, so a hostname that rebinds to
+// one after validation is also refused. A localhost host stays reachable for
+// local development. The upstream's AllowPrivateIPs setting (allow_private_ips
+// on the OAuth2 or OIDC upstream config) opts in to private ranges for an
+// in-cluster IdP. The registration client also refuses redirects, and the
+// discovery fetch follows same-host redirects only.
+//
+// There is still no allowlist of permitted DCR hosts: the operator role is
+// trusted to choose which public host receives the request and the initial
+// access token. If the trust boundary ever changes (e.g. a multi-tenant
+// operator deployment, or a less-privileged role gains write access to this
+// struct via a CRD or YAML surface), a host allowlist or egress policy would
+// be needed on top of the address guard.
 type DCRUpstreamConfig struct {
+	// ClientName is the optional RFC 7591 "client_name" registration metadata
+	// sent when ToolHive registers with the upstream. When empty, ToolHive
+	// registers as "ToolHive MCP Client". It is display-only metadata: the
+	// upstream shows it on its authorization screen, and it is never used as
+	// a key. It is capped at 256 characters, matching the client_name bound
+	// the authserver enforces on inbound registrations. Names with leading
+	// or trailing whitespace, or containing control or format characters,
+	// are rejected.
+	//
+	// Changing it does not rename an already-registered client: the cached
+	// registration is keyed without the client name, so the new value applies
+	// only the next time ToolHive registers a fresh client — for example
+	// after rotating via RotationKey, or when the upstream rejects the cached
+	// registration.
+	ClientName string `json:"client_name,omitempty" yaml:"client_name,omitempty"`
+
 	// DiscoveryURL is the exact RFC 8414 / OIDC Discovery document URL to
 	// fetch at runtime. The resolver issues a single GET against this URL
 	// (no well-known-path fallback) and reads registration_endpoint,
@@ -1555,7 +1672,10 @@ type DCRUpstreamConfig struct {
 	// token_endpoint_auth_methods_supported, and scopes_supported from the
 	// response. Per RFC 8414 §3.3, the document's "issuer" field must
 	// exactly match the upstream issuer configured on the parent
-	// run-config.
+	// run-config, except that an origin-only issuer may differ by a
+	// trailing "/" (for example https://idp.example.com and
+	// https://idp.example.com/ are treated as equal). Scheme, host, port
+	// and any path must still match exactly.
 	//
 	// Use this field when the upstream publishes discovery metadata at a
 	// path that differs from the issuer-derived well-known paths — for
@@ -1565,13 +1685,21 @@ type DCRUpstreamConfig struct {
 	// Mutually exclusive with RegistrationEndpoint.
 	DiscoveryURL string `json:"discovery_url,omitempty" yaml:"discovery_url,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. Because no discovery is performed,
-	// server-capability fields (token_endpoint_auth_methods_supported,
-	// scopes_supported) are unavailable on this code path; the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-	// method falls back to the resolver's default (client_secret_basic).
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	//
+	// For an OAuth2 upstream it is used directly, bypassing discovery.
+	// Because no discovery is performed, server-capability fields
+	// (token_endpoint_auth_methods_supported, scopes_supported) are
+	// unavailable on this code path; the caller is expected to also supply
+	// AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+	// the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+	// resolver's default (client_secret_basic).
+	//
+	// For an OIDC upstream the client registers here, while the
+	// authorization and token endpoints and the advertised auth methods come
+	// from the issuer's discovery document
+	// ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+	// any registration_endpoint that document names.
 	//
 	// Mutually exclusive with DiscoveryURL.
 	RegistrationEndpoint string `json:"registration_endpoint,omitempty" yaml:"registration_endpoint,omitempty"`
@@ -1733,6 +1861,16 @@ type UpstreamConfig struct {
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type UpstreamProviderType `json:"type" yaml:"type"`
 
+	// Required controls whether a failure to construct this upstream's provider
+	// stops the server. Nil or true keeps the fail-fast behavior. False is
+	// allowed only for an "oidc" upstream other than the first: the server then
+	// starts with a placeholder that refuses every request with
+	// upstream.ErrUpstreamUnavailable and retries construction in the
+	// background until it succeeds or the server closes. Each attempt is
+	// bounded by a context deadline, which a custom UpstreamFactory must honor
+	// for startup and Close to stay bounded. See IsRequired.
+	Required *bool `json:"required,omitempty" yaml:"required,omitempty"`
+
 	// OAuth2Config contains OAuth 2.0 provider configuration.
 	// Used when Type is "oauth2". Must be nil when Type is "oidc".
 	OAuth2Config *upstream.OAuth2Config `json:"oauth2_config,omitempty" yaml:"oauth2_config,omitempty"`
@@ -1758,7 +1896,7 @@ type Config struct {
 	// Supports key rotation by returning multiple public keys for JWKS.
 	// If nil, an ephemeral key will be auto-generated (development only).
 	//
-	// Production: Use keys.NewFileProvider() or keys.NewProviderFromConfig()
+	// Production: Use keys.NewFileProvider()
 	// Testing: Use a mock or keys.NewGeneratingProvider()
 	KeyProvider keys.KeyProvider
 
@@ -1861,6 +1999,9 @@ type Config struct {
 	// credential is dead; use the seam for checks of your own. When deciding
 	// from upstream.ErrGrantRejected, note its doc: under a cross-replica
 	// refresh race it can occasionally be reported for a live credential.
+	// The shared refresher remembers a rejection for up to 5 minutes, so a
+	// handler that decides on ErrGrantRejected may see a remembered one
+	// without an IdP call. Only the built-in guard skips that memory.
 	//
 	// The seam only validates. PopulateTokenEndpointResponse and
 	// CanSkipClientAuth are never called, so client authentication still
@@ -1927,6 +2068,8 @@ type Config struct {
 	// not a nil-valued concrete pointer implementing UpstreamFilter — a typed-nil
 	// interface value is non-nil and will still be wired in. Has no effect with
 	// fewer than 2 configured upstreams; Validate rejects that combination.
+	// Validate also rejects it together with UserKeyedUpstreamStorage, because
+	// the read side does not apply the filter per user yet.
 	UpstreamFilter upstreamfilter.UpstreamFilter
 
 	// ScopesSupported lists the OAuth 2.0 scope values advertised in discovery documents.
@@ -2022,7 +2165,10 @@ type Config struct {
 	TrustedIssuers []tokenexchange.TrustedIssuer
 
 	// AuthorizationDetailsRegistry validates RFC 9396 authorization_details on
-	// RFC 8693 token-exchange requests. It is Go-only and is not part of RunConfig.
+	// RFC 8693 token-exchange requests, decides which requested entries a
+	// token exchange for an ID-JAG signs into the ID-JAG, and decides which
+	// entries of an ID-JAG's signed authorization_details claim a redemption
+	// grants into the issued token. It is Go-only and is not part of RunConfig.
 	AuthorizationDetailsRegistry *authorizationdetails.Registry
 
 	// AllowConfidentialClientRegistration permits DCR of confidential clients
@@ -2037,6 +2183,40 @@ type Config struct {
 	// DeviceFlowEnabled enables the RFC 8628 device authorization grant. See
 	// RunConfig.DeviceFlowEnabled for the full semantics.
 	DeviceFlowEnabled bool
+
+	// NonFatalSecondaryLegs makes a failed non-first leg of a multi-upstream
+	// authorization chain non-fatal. When false (the default), any failed leg ends
+	// the authorization with an error to the client, as before.
+	//
+	// When true, these failures on a leg after the first record that leg as
+	// skipped, continue the walk to the next missing leg, and issue the
+	// authorization code without it: an error the upstream IdP returns in place of
+	// a code (for example the user cancelling consent with access_denied), a failed
+	// code exchange or identity resolution (ID token, userinfo, or token-derived
+	// subject) on the leg's callback, and a failure to build the leg's
+	// authorization URL. This walk stores nothing for the skipped leg, and a
+	// credential stored by an earlier authorization is left in place. The skipped
+	// leg is not prompted again in the same walk; tokens stored by earlier legs are
+	// kept. ToolHive's token validator and the upstream refresh guard treat an
+	// unusable stored credential as fatal for the whole session, so with storage
+	// that keeps credentials across authorizations, a kept credential that cannot
+	// be refreshed makes the issued token unusable until it is replaced. Each
+	// skipped leg is logged once at WARN ("skipping failed upstream chain
+	// leg") with the provider name and failure class; an IdP error is also logged
+	// by the existing "upstream IDP returned error" WARN.
+	//
+	// These stay fatal whatever this says: every failure on the first (identity)
+	// leg; a missing, unknown, expired or replayed state; a failed browser-binding
+	// check; the consent-stage check; a pending whose stored redirect URI cannot be
+	// parsed; an upstream provider that is not configured; and a storage failure
+	// loading or storing the pending authorization.
+	// Skipping past those would let a forwarded callback URL complete an
+	// authorization in the wrong browser.
+	//
+	// Enable it only when the embedder can present a missing upstream to the user
+	// later (for example by answering a tool call with a connect link). SingleLeg
+	// authorizations are unaffected. Not exposed through RunConfig.
+	NonFatalSecondaryLegs bool
 
 	// DeviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint. If zero, defaults to
@@ -2080,6 +2260,54 @@ type Config struct {
 	// 1 registration per second with a burst of 5. See the identically named
 	// field on RunConfig.
 	RegistrationRateLimit *RegistrationRateLimitRunConfig
+
+	// UserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
+	// user ID instead of per login session, so a user's second client reuses
+	// their connections. The zero value keeps the session-keyed layout. It is
+	// an embedder-only option and is not part of RunConfig. Validate refuses it
+	// together with UpstreamFilter, because the read side does not apply the
+	// filter per user yet.
+	//
+	// It does not open the connect route: that is separate and off unless
+	// ConnectEntryPoint is set.
+	//
+	// The bearer validator loads upstream tokens for a user only when it is
+	// bound to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to
+	// its issuer), verifies tokens with the in-process key provider
+	// (auth.WithKeyProvider), and has an audience configured.
+	// auth.NewTokenValidator refuses to start without all three when its
+	// upstream token reader reports user-keyed storage
+	// (upstreamtoken.UserKeyedReader): an InProcessService over
+	// IDPTokenStorage() does, and a reader that wraps another must forward it.
+	// Behind a reader that does not report it, a validator bound to the
+	// embedded issuer that lacks the key provider or an audience loads no
+	// upstream tokens and serves the request without them, and a validator not
+	// bound to the embedded issuer fails the load with a 503.
+	//
+	// The server wraps the storage it is given and refuses storage that
+	// already contains the in-tree user-keyed layer. Do not enable it over
+	// another decorator that keys rows by user: the server cannot detect it,
+	// rows would be keyed twice, and deletes would find nothing. Read upstream
+	// tokens through the server's IDPTokenStorage(); a token service built
+	// over the raw storage handle bypasses the user keying. Before enabling
+	// it, go through "Adopting user-keyed storage in an embedder" in
+	// docs/arch/11-auth-server-storage.md.
+	UserKeyedUpstreamStorage bool
+
+	// ConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+	// provider for whoever signs in at the identity provider. It requires
+	// UserKeyedUpstreamStorage; Validate refuses it without. The route is
+	// unauthenticated, rate limited on its own, and off by default. See
+	// "Connecting one provider" in docs/arch/11-auth-server-storage.md.
+	ConnectEntryPoint bool
+
+	// ConnectReturnURL, when set, is where the connect entry point sends the
+	// browser when a connect ends: a 303 to this URL with only result=connected
+	// or result=not_connected added. Empty shows a fixed auth-server page
+	// instead. It must be absolute https (http only on a loopback host), with a
+	// host, no userinfo, no fragment and a query that parses. Validate refuses
+	// a bad URL, and refuses any URL without ConnectEntryPoint.
+	ConnectReturnURL string
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -2109,6 +2337,12 @@ type DelegateClient struct {
 
 	// TokenExchange carries the matching DelegateClientRunConfig field.
 	TokenExchange *DelegateClientTokenExchange
+
+	// AccessTokenLifespan is the parsed DelegateClientRunConfig field. Zero
+	// means unset: the server's access-token lifespan applies. A value below
+	// server.MinClientAccessTokenLifespan, or above
+	// server.MaxAccessTokenLifespan, is refused.
+	AccessTokenLifespan time.Duration
 }
 
 // Validate checks that the Config is valid.
@@ -2134,6 +2368,9 @@ func (c *Config) Validate() error {
 	c.warnOnAuthorizeCallbackHostMismatch()
 
 	if err := c.validateUpstreamFilter(); err != nil {
+		return err
+	}
+	if err := c.validateConnectEntryPoint(); err != nil {
 		return err
 	}
 
@@ -2303,7 +2540,7 @@ func (c *Config) validateIssuerAndConsentConfig() error {
 	if err := c.validatePrivateKeyJWTRequiresTokenExchange(); err != nil {
 		return err
 	}
-	if err := c.validateAuthorizationDetailsRequiresTokenExchange(); err != nil {
+	if err := c.validateAuthorizationDetailsRegistryReachable(); err != nil {
 		return err
 	}
 	if err := c.validateSPIFFEAssociationsRequireTokenExchange(); err != nil {
@@ -2314,8 +2551,14 @@ func (c *Config) validateIssuerAndConsentConfig() error {
 			return fmt.Errorf("authorization_endpoint_base_url: %w", err)
 		}
 	}
-	return consentpolicy.Validate(
+	return ValidateConsentPolicy(
 		c.ConsentExemptClientIDs, c.AuthorizationEndpointBaseURL, c.Issuer, len(c.Upstreams))
+}
+
+// ValidateConsentPolicy checks consent-exempt client IDs and their deployment
+// prerequisites without resolving client registrations. An empty list is valid.
+func ValidateConsentPolicy(clientIDs []string, authorizationBase, issuer string, upstreamCount int) error {
+	return consentpolicy.Validate(clientIDs, authorizationBase, issuer, upstreamCount)
 }
 
 // validateDelegationAndTrustConfig groups the delegate-client and SPIFFE
@@ -2373,13 +2616,13 @@ func (c *Config) validateRuntimeSPIFFEBundleSources() error {
 // runtime loader; bundle_endpoint and workload_api pass structural validation
 // but would fail at auth-server startup, so they are rejected here. The
 // operator calls it too, so the config CR and RunConfig.Validate agree.
-// subject is the full field path of the bundle_source, used as the error prefix.
-func ValidateRuntimeSPIFFEBundleSourceType(subject string, sourceType SPIFFEBundleSourceType) error {
+// fieldPath is the full field path of the bundle_source, used as the error prefix.
+func ValidateRuntimeSPIFFEBundleSourceType(fieldPath string, sourceType SPIFFEBundleSourceType) error {
 	if sourceType == SPIFFEBundleSourceTypeFile {
 		return nil
 	}
 	return fmt.Errorf("%s: type %q is not supported by this build; only %q is supported",
-		subject, sourceType, SPIFFEBundleSourceTypeFile)
+		fieldPath, sourceType, SPIFFEBundleSourceTypeFile)
 }
 
 // validateBaselineClientScopes ensures every baseline scope is advertised by
@@ -2403,6 +2646,9 @@ func (c *Config) validateDelegationConfig() error {
 	if err := ValidateIDJAGSubjectClaimAudiences(c.DelegateClients, c.SubjectIdentifierAudiences); err != nil {
 		return err
 	}
+	if err := validateDelegateAccessTokenLifespanGrant(c.DelegateClients, idJAGRedeemable(c.TrustedIssuers)); err != nil {
+		return err
+	}
 	spiffeIDs := make([]string, 0, len(c.SPIFFETrust.Associations()))
 	for _, association := range c.SPIFFETrust.Associations() {
 		spiffeIDs = append(spiffeIDs, association.ClientID())
@@ -2417,7 +2663,70 @@ func (c *Config) validateDelegationConfig() error {
 	if err := c.validateActorProfilesRegistered(); err != nil {
 		return err
 	}
-	return validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences)
+	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+		return err
+	}
+	return validateResolveIssuerUpstream(c.TrustedIssuers, c.signInUpstream())
+}
+
+// signInUpstream returns the first upstream's issuer and subject claim, or nil
+// when it is not an OIDC upstream.
+func (c *Config) signInUpstream() *signInUpstream {
+	if len(c.Upstreams) == 0 || c.Upstreams[0].Type != UpstreamProviderTypeOIDC || c.Upstreams[0].OIDCConfig == nil {
+		return nil
+	}
+	oidc := c.Upstreams[0].OIDCConfig
+	issuer, claim := oidcIdentityBinding(oidc.Issuer, oidc.SubjectClaim)
+	return &signInUpstream{issuer: issuer, subjectClaim: claim}
+}
+
+// validateResolveIssuers runs the resolve-issuer upstream check for the
+// run-config. Config.Validate also runs it, but this one fires first: it must
+// refuse before upstream registration, for the same reason as the delegate
+// clients in Validate. It runs before the upstream configs are validated, so a
+// missing oidc_config is refused here as not an OIDC identity provider.
+func (c *RunConfig) validateResolveIssuers(issuers []tokenexchange.TrustedIssuer) error {
+	if len(c.Upstreams) == 0 || c.Upstreams[0].Type != UpstreamProviderTypeOIDC || c.Upstreams[0].OIDCConfig == nil {
+		return validateResolveIssuerUpstream(issuers, nil)
+	}
+	oidc := c.Upstreams[0].OIDCConfig
+	issuer, claim := oidcIdentityBinding(oidc.IssuerURL, oidc.SubjectClaim)
+	return validateResolveIssuerUpstream(issuers, &signInUpstream{issuer: issuer, subjectClaim: claim})
+}
+
+// signInUpstream is the first upstream's issuer and subject claim, which a
+// resolve issuer's subject is matched against. The claim has its default
+// applied.
+type signInUpstream struct {
+	issuer, subjectClaim string
+}
+
+// validateResolveIssuerUpstream refuses a resolve issuer unless the first
+// upstream is an OIDC identity provider (signIn is nil otherwise) whose
+// subject claim is stable. Only the first upstream writes
+// provider-identity rows, and only an OIDC upstream has the issuer URL and
+// subject claim the resolution matches against. A mutable claim such as email
+// would let a user rename themselves into another user's identity. The Okta
+// warning ValidateBindingClaim can return is logged once at startup, where the
+// resolver is built.
+func validateResolveIssuerUpstream(issuers []tokenexchange.TrustedIssuer, signIn *signInUpstream) error {
+	for _, issuer := range issuers {
+		if issuer.JWTBearerGrant == nil || issuer.JWTBearerGrant.SubjectMode != tokenexchange.SubjectModeResolve {
+			continue
+		}
+		if signIn == nil {
+			return fmt.Errorf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant.subject_mode resolve needs an OIDC identity provider as the first upstream",
+				issuer.IssuerURL)
+		}
+		if _, err := subject.ValidateBindingClaim(signIn.issuer, signIn.subjectClaim); err != nil {
+			return fmt.Errorf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant.subject_mode resolve "+
+					"needs a stable subject_claim on the first upstream: %w",
+				issuer.IssuerURL, err)
+		}
+	}
+	return nil
 }
 
 // hasStaticConfidentialClients reports whether any delegate client is
@@ -2458,12 +2767,29 @@ func (c *Config) validatePrivateKeyJWTRequiresTokenExchange() error {
 	return nil
 }
 
-// validateAuthorizationDetailsRequiresTokenExchange rejects a registry combined
-// with a disabled token-exchange grant: authorization_details is only handled
-// on token exchange, so the registry could never be reached.
-func (c *Config) validateAuthorizationDetailsRequiresTokenExchange() error {
-	if c.AuthorizationDetailsRegistry != nil && c.DisableTokenExchange {
-		return fmt.Errorf("authorization details registry requires token exchange to be enabled")
+// ErrAuthorizationDetailsRegistryUnreachable is returned when an authorization
+// details registry is configured but no grant that handles it is enabled.
+var ErrAuthorizationDetailsRegistryUnreachable = errors.New(
+	"authorization details registry requires token exchange or ID-JAG redemption to be enabled")
+
+// AuthorizationDetailsRegistryReachable reports whether an authorization
+// details registry can be reached: token exchange reads the
+// authorization_details parameter, and ID-JAG redemption reads the claim of
+// the same name. The registry is reachable when token exchange is enabled or
+// a trusted issuer accepts ID-JAG assertions. A plain RFC 7523 assertion never
+// reaches it: that grant refuses an assertion that carries the claim.
+func AuthorizationDetailsRegistryReachable(
+	tokenExchangeEnabled bool, trustedIssuers []tokenexchange.TrustedIssuer,
+) bool {
+	return tokenExchangeEnabled || idJAGRedeemable(trustedIssuers)
+}
+
+// validateAuthorizationDetailsRegistryReachable rejects a registry that no
+// enabled grant could ever reach.
+func (c *Config) validateAuthorizationDetailsRegistryReachable() error {
+	if c.AuthorizationDetailsRegistry != nil &&
+		!AuthorizationDetailsRegistryReachable(!c.DisableTokenExchange, c.TrustedIssuers) {
+		return ErrAuthorizationDetailsRegistryUnreachable
 	}
 	return nil
 }
@@ -2541,8 +2867,8 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 			for _, resource := range binding.AllowedResources {
 				if !slices.Contains(allowedAudiences, resource) {
 					return fmt.Errorf(
-						"trusted_issuers: issuer_url %q: jwt_bearer_grant subject %q resource %q is not in allowed_audiences",
-						issuer.IssuerURL, binding.Subject, resource)
+						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
+						issuer.IssuerURL, binding.Label(), resource)
 				}
 			}
 		}
@@ -2572,7 +2898,9 @@ func (c *Config) warnTrustedIssuerAudiences() {
 
 // Validate checks that the OIDCUpstreamRunConfig has either a pre-provisioned
 // client ID or a DCR configuration, but not both. OIDC DCR may omit both endpoint
-// selectors because discovery is derived from IssuerURL.
+// selectors because discovery is derived from IssuerURL; IssuerURL is therefore
+// required whenever the DCR configuration omits DiscoveryURL, including when it
+// sets RegistrationEndpoint.
 func (c *OIDCUpstreamRunConfig) Validate() error {
 	hasClientID := c.ClientID != ""
 	hasDCR := c.DCRConfig != nil
@@ -2585,13 +2913,16 @@ func (c *OIDCUpstreamRunConfig) Validate() error {
 	if c.DCRConfig.DiscoveryURL != "" && c.DCRConfig.RegistrationEndpoint != "" {
 		return fmt.Errorf("oidc upstream: dcr_config discovery_url and registration_endpoint are mutually exclusive")
 	}
+	// Without discovery_url the runner derives the discovery document from
+	// issuer_url, also when registration_endpoint is set, so issuer_url is
+	// required on both of those paths.
+	if c.DCRConfig.DiscoveryURL == "" && c.IssuerURL == "" {
+		return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url")
+	}
 	if c.DCRConfig.DiscoveryURL == "" && c.DCRConfig.RegistrationEndpoint == "" {
 		if c.DCRConfig.InitialAccessTokenFile != "" && c.DCRConfig.InitialAccessTokenEnvVar != "" {
 			return fmt.Errorf(
 				"oidc upstream: dcr_config initial_access_token_file and initial_access_token_env_var are mutually exclusive")
-		}
-		if c.IssuerURL == "" {
-			return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url and registration_endpoint")
 		}
 		return nil
 	}
@@ -2692,9 +3023,11 @@ func (c *OAuth2UpstreamRunConfig) validateTokenEndpointAuthMethod() error {
 // InitialAccessTokenEnvVar) are not both set.
 //
 // DiscoveryURL triggers runtime resolution of the registration endpoint via
-// RFC 8414 / OIDC Discovery; RegistrationEndpoint bypasses discovery for
-// providers that do not publish metadata. Requiring exactly one prevents
-// ambiguity about which URL the authserver should contact for registration.
+// RFC 8414 / OIDC Discovery; RegistrationEndpoint names the registration
+// endpoint directly, bypassing discovery on an OAuth2 upstream (an OIDC
+// upstream still reads its other endpoints from the issuer's discovery
+// document). Requiring exactly one prevents ambiguity about which URL the
+// authserver should contact for registration.
 //
 // URL well-formedness and HTTPS are enforced here at the schema-validation
 // boundary so misconfiguration fails fast at startup rather than at first DCR
@@ -2730,10 +3063,8 @@ func (c *DCRUpstreamConfig) Validate() error {
 			"dcr_config: initial_access_token_file and initial_access_token_env_var are mutually exclusive")
 	}
 
-	// Mirrors the CRD's Pattern/MaxLength markers on rotationKey for the
-	// YAML and CLI run-config paths, which have no admission-time schema.
-	if c.RotationKey != "" && !dcrRotationKeyPattern.MatchString(c.RotationKey) {
-		return fmt.Errorf("dcr_config: rotation_key must be 1-64 characters from [A-Za-z0-9._-]")
+	if err := c.validateRegistrationMetadata(); err != nil {
+		return err
 	}
 
 	// Mirrors the CRD's Enum marker on registrationProbe; the resolver owns
@@ -2746,6 +3077,27 @@ func (c *DCRUpstreamConfig) Validate() error {
 		return fmt.Errorf("dcr_config: %w", err)
 	}
 
+	return nil
+}
+
+// validateRegistrationMetadata checks the DCR registration metadata fields:
+// the rotation key shape and the client name length and character class.
+// Split out of Validate to keep that method's cyclomatic complexity down
+// instead of suppressing the linter.
+func (c *DCRUpstreamConfig) validateRegistrationMetadata() error {
+	// Mirrors the CRD's Pattern/MaxLength markers on rotationKey for the
+	// YAML and CLI run-config paths, which have no admission-time schema.
+	if c.RotationKey != "" && !dcrRotationKeyPattern.MatchString(c.RotationKey) {
+		return fmt.Errorf("dcr_config: rotation_key must be 1-64 characters from [A-Za-z0-9._-]")
+	}
+
+	// Length and character class are enforced by registration.ValidateClientName,
+	// which mirrors the CRD's MaxLength marker on clientName and the inbound
+	// registration bound (registration.MaxClientNameLength). The length is
+	// counted in characters, matching the CRD's maxLength semantics.
+	if err := registration.ValidateClientName(c.ClientName); err != nil {
+		return fmt.Errorf("dcr_config: client_name: %w", err)
+	}
 	return nil
 }
 
@@ -2801,6 +3153,10 @@ func (c *Config) validateUpstreams() error {
 		seenNames[up.Name] = true
 
 		if err := validateUpstreamType(up, c.InsecureAllowHTTP); err != nil {
+			return err
+		}
+
+		if err := validateUpstreamRequired(i, up.Name, up.Type, up.IsRequired()); err != nil {
 			return err
 		}
 	}
@@ -2865,6 +3221,53 @@ func (c *Config) warnOnAuthorizeCallbackHostMismatch() {
 	}
 }
 
+// IsRequired reports whether the upstream must be constructed successfully for
+// the server to start. An unset Required means true.
+func (u *UpstreamConfig) IsRequired() bool {
+	return u.Required == nil || *u.Required
+}
+
+// IsRequired reports whether the upstream must be reachable at startup. An
+// unset Required means true.
+func (u *UpstreamRunConfig) IsRequired() bool {
+	return u.Required == nil || *u.Required
+}
+
+// validateOptionalUpstreams applies validateUpstreamRequired to the run config
+// and additionally rejects required=false with dcr_config: Dynamic Client
+// Registration contacts the upstream at startup, before the provider is built,
+// and has no deferred path.
+func validateOptionalUpstreams(upstreams []UpstreamRunConfig) error {
+	for i := range upstreams {
+		up := &upstreams[i]
+		if err := validateUpstreamRequired(i, up.Name, up.Type, up.IsRequired()); err != nil {
+			return err
+		}
+		if !up.IsRequired() && up.OIDCConfig != nil && up.OIDCConfig.DCRConfig != nil {
+			return fmt.Errorf("upstream %q: required=false is not supported with dcr_config", up.Name)
+		}
+	}
+	return nil
+}
+
+// validateUpstreamRequired rejects required=false where it cannot work as
+// documented: on the first upstream, which leads every authorization chain and
+// is never filtered out, and on any type other than "oidc", the only type that
+// contacts the upstream while it is constructed.
+func validateUpstreamRequired(i int, name string, typ UpstreamProviderType, required bool) error {
+	if required {
+		return nil
+	}
+	if i == 0 {
+		return fmt.Errorf("upstream %q: required=false is not allowed on the first upstream, "+
+			"which leads every authorization chain", name)
+	}
+	if typ != UpstreamProviderTypeOIDC {
+		return fmt.Errorf("upstream %q: required=false is only supported for type %q", name, UpstreamProviderTypeOIDC)
+	}
+	return nil
+}
+
 // redirectURI returns the upstream's configured callback URL for either
 // provider type, or "" when no provider config is set.
 func (u *UpstreamConfig) redirectURI() string {
@@ -2881,10 +3284,36 @@ func (u *UpstreamConfig) redirectURI() string {
 // 2 upstreams. handlers.computeChain consults the filter only when there is a
 // non-first upstream to narrow, so with a single upstream the filter would
 // silently never be invoked; this fails loudly instead of letting it no-op
-// without any indication to the caller.
+// without any indication to the caller. It also rejects an UpstreamFilter
+// together with UserKeyedUpstreamStorage: the read side does not apply the
+// filter per user yet. The connect entry point relies on that refusal, because
+// handlers.Handler.Connectable does not apply the filter.
 func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && len(c.Upstreams) < 2 {
 		return fmt.Errorf("upstream_filter is configured but has no effect with fewer than 2 upstreams")
+	}
+	if c.UpstreamFilter != nil && c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("UpstreamFilter cannot be combined with UserKeyedUpstreamStorage: " +
+			"the read side does not apply the filter per user yet")
+	}
+	return nil
+}
+
+// validateConnectEntryPoint checks the connect entry point's settings: it needs
+// user-keyed upstream storage, and a return URL needs the entry point and must
+// be acceptable to the handler.
+func (c *Config) validateConnectEntryPoint() error {
+	if c.ConnectEntryPoint && !c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("ConnectEntryPoint requires UserKeyedUpstreamStorage")
+	}
+	if c.ConnectReturnURL == "" {
+		return nil
+	}
+	if !c.ConnectEntryPoint {
+		return fmt.Errorf("ConnectReturnURL requires ConnectEntryPoint")
+	}
+	if err := handlers.ValidateConnectReturnURL(c.ConnectReturnURL); err != nil {
+		return fmt.Errorf("connect return URL: %w", err)
 	}
 	return nil
 }
@@ -3149,6 +3578,13 @@ const (
 
 var (
 	errIDJAGRequiresTokenExchange = errors.New("token_exchange.id_jag requires token exchange to be enabled")
+	// errAccessTokenLifespanNeedsIDJAGIssuer and
+	// errAccessTokenLifespanNeedsClientGrant refuse a per-client lifespan that
+	// ID-JAG redemption could never apply.
+	errAccessTokenLifespanNeedsIDJAGIssuer = errors.New(
+		"access_token_lifespan applies to ID-JAG redemption, which requires a trusted issuer that accepts ID-JAG assertions")
+	errAccessTokenLifespanNeedsClientGrant = errors.New(
+		"access_token_lifespan applies to ID-JAG redemption, so grant_types must include the JWT-bearer grant")
 	errIDJAGRequiresRestricted    = errors.New(`token_exchange.id_jag requires self_issued_subject_tokens "restricted"`)
 	errIDJAGRequiresSubjectSource = errors.New("token_exchange.id_jag requires a subject source: " +
 		"set token_exchange.exchange_refresh_tokens.id_jag_max_lifetime")

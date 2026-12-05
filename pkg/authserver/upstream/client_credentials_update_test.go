@@ -15,7 +15,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -176,20 +175,49 @@ func TestOIDCProvider_UpdateClientCredentials(t *testing.T) {
 	_, err = provider.validateIDToken(ctx, provider.client.Load(), mock.signIDToken("first-client", "user-1", "", expiry), "")
 	require.Error(t, err)
 
-	// OIDC providers keep sending credentials in the body, and keep their
-	// discovered endpoints.
+	// The negotiated auth method applies to the new client, and OIDC
+	// providers keep their discovered endpoints.
 	require.NoError(t, provider.UpdateClientCredentials(ClientCredentials{
 		ClientID:                "second-client",
 		ClientSecret:            "second-secret",
 		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic,
 		TokenEndpoint:           "https://elsewhere.example.com/token",
 	}))
-	assert.Equal(t, oauth2.AuthStyleInParams, provider.client.Load().oauth2.Endpoint.AuthStyle)
 	assert.Equal(t, mock.issuer+"/token", provider.client.Load().oauth2.Endpoint.TokenURL)
 	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
 	require.NoError(t, err)
-	assert.Equal(t, "second-client", seen.formID)
-	assert.Equal(t, "second-secret", seen.form)
+	assert.Equal(t, "second-client", seen.basicID, "the negotiated auth method must apply to the new client")
+	assert.Equal(t, "second-secret", seen.basicSecret)
+	assert.Empty(t, seen.form)
+	_, err = provider.RefreshTokens(ctx, "refresh-token", "")
+	require.NoError(t, err)
+	assert.Equal(t, "second-client", seen.basicID)
+
+	// A client_secret_post registration goes back to the body.
+	require.NoError(t, provider.UpdateClientCredentials(ClientCredentials{
+		ClientID:                "third-client",
+		ClientSecret:            "third-secret",
+		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost,
+	}))
+	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
+	require.NoError(t, err)
+	assert.Equal(t, "third-client", seen.formID)
+	assert.Equal(t, "third-secret", seen.form)
+	assert.Empty(t, seen.basicID)
+
+	// An unsupported method is rejected and the current client, secret and
+	// auth style are kept.
+	require.Error(t, provider.UpdateClientCredentials(ClientCredentials{
+		ClientID: "fourth-client", ClientSecret: "fourth-secret", TokenEndpointAuthMethod: "private_key_jwt",
+	}))
+	assert.Equal(t, "third-client", clientIDInAuthorizationURL(t, provider))
+	seen.mu.Lock()
+	seen.basicID, seen.basicSecret, seen.formID, seen.form = "", "", "", ""
+	seen.mu.Unlock()
+	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
+	require.NoError(t, err)
+	assert.Equal(t, "third-client", seen.formID)
+	assert.Equal(t, "third-secret", seen.form)
 	assert.Empty(t, seen.basicID)
 }
 

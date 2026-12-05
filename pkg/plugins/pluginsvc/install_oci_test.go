@@ -19,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	ocimocks "github.com/stacklok/toolhive-core/oci/plugins/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	plugmocks "github.com/stacklok/toolhive/pkg/plugins/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -246,7 +247,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 		require.NoError(t, err)
 
 		indexDigest := buildTestPlugin(t, ociStore, "my-plugin", "1.0.0")
-		require.NoError(t, ociStore.Tag(t.Context(), indexDigest, "my-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, indexDigest, "my-plugin"))
 
 		store := storemocks.NewMockPluginStore(ctrl)
 		adapter := plugmocks.NewMockMaterializationAdapter(ctrl)
@@ -277,7 +278,7 @@ func TestInstallFromLocalStore(t *testing.T) {
 		require.NoError(t, err)
 
 		indexDigest := buildTestPlugin(t, ociStore, "real-plugin", "1.0.0")
-		require.NoError(t, ociStore.Tag(t.Context(), indexDigest, "evil-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, indexDigest, "evil-plugin"))
 
 		store := storemocks.NewMockPluginStore(ctrl)
 		svc := newTestService(WithStore(store), WithOCIStore(ociStore),
@@ -301,6 +302,112 @@ func TestInstallFromLocalStore(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, http.StatusNotFound, httperr.Code(err))
 		assert.Contains(t, err.Error(), "not found in local store or registry")
+	})
+
+	t.Run("explicit name:tag installs from local store without remote pull", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(tempDir(t))
+		require.NoError(t, err)
+
+		d := buildTestPlugin(t, ociStore, "my-plugin", "0.1.0")
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-plugin:v0.1.0"))
+
+		store := storemocks.NewMockPluginStore(ctrl)
+		adapter := plugmocks.NewMockMaterializationAdapter(ctrl)
+		store.EXPECT().Get(gomock.Any(), "my-plugin", plugins.ScopeUser, "").Return(plugins.InstalledPlugin{}, storage.ErrNotFound)
+		adapter.EXPECT().Materialize(gomock.Any(), gomock.Any()).Return(&plugins.MaterializeResult{}, nil)
+		store.EXPECT().Create(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, p plugins.InstalledPlugin) error {
+				assert.Equal(t, "my-plugin", p.Metadata.Name)
+				assert.Equal(t, "my-plugin:v0.1.0", p.Reference)
+				return nil
+			})
+
+		svc := newTestService(WithStore(store), WithOCIStore(ociStore),
+			WithMaterializers(map[string]plugins.MaterializationAdapter{"claude-code": adapter}))
+		result, err := svc.Install(t.Context(), plugins.InstallOptions{
+			Name:    "my-plugin:v0.1.0",
+			Clients: []string{"claude-code"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "my-plugin", result.Plugin.Metadata.Name)
+	})
+
+	t.Run("explicit org/alias:tag installs under Config.Name", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(tempDir(t))
+		require.NoError(t, err)
+
+		d := buildTestPlugin(t, ociStore, "real-plugin", "0.2.0")
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "myorg/custom-alias:v0.2.0"))
+
+		store := storemocks.NewMockPluginStore(ctrl)
+		adapter := plugmocks.NewMockMaterializationAdapter(ctrl)
+		store.EXPECT().Get(gomock.Any(), "real-plugin", plugins.ScopeUser, "").Return(plugins.InstalledPlugin{}, storage.ErrNotFound)
+		adapter.EXPECT().Materialize(gomock.Any(), gomock.Any()).Return(&plugins.MaterializeResult{}, nil)
+		store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil)
+
+		svc := newTestService(WithStore(store), WithOCIStore(ociStore),
+			WithMaterializers(map[string]plugins.MaterializationAdapter{"claude-code": adapter}))
+		result, err := svc.Install(t.Context(), plugins.InstallOptions{
+			Name:    "myorg/custom-alias:v0.2.0",
+			Clients: []string{"claude-code"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "real-plugin", result.Plugin.Metadata.Name)
+	})
+
+	t.Run("missing registry-less name:tag returns 404 without remote pull", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(tempDir(t))
+		require.NoError(t, err)
+
+		reg := ocimocks.NewMockRegistryClient(ctrl)
+		svc := newTestService(
+			WithStore(storemocks.NewMockPluginStore(ctrl)),
+			WithOCIStore(ociStore),
+			WithRegistryClient(reg),
+			WithMaterializers(map[string]plugins.MaterializationAdapter{"claude-code": plugmocks.NewMockMaterializationAdapter(ctrl)}),
+		)
+		_, err = svc.Install(t.Context(), plugins.InstallOptions{Name: "my-plugin:v9.9.9"})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusNotFound, httperr.Code(err))
+	})
+
+	t.Run("plain name resolves default name:latest and matches version suffix", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(tempDir(t))
+		require.NoError(t, err)
+
+		d1 := buildTestPlugin(t, ociStore, "my-plugin", "1.0.0")
+		d2 := buildTestPlugin(t, ociStore, "my-plugin", "2.0.0")
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "my-plugin:v1.0.0"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "my-plugin:latest"))
+
+		store := storemocks.NewMockPluginStore(ctrl)
+		adapter := plugmocks.NewMockMaterializationAdapter(ctrl)
+		store.EXPECT().Get(gomock.Any(), "my-plugin", plugins.ScopeUser, "").Return(plugins.InstalledPlugin{}, storage.ErrNotFound).Times(2)
+		adapter.EXPECT().Materialize(gomock.Any(), gomock.Any()).Return(&plugins.MaterializeResult{}, nil).Times(2)
+		store.EXPECT().Create(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+
+		svc := newTestService(WithStore(store), WithOCIStore(ociStore),
+			WithMaterializers(map[string]plugins.MaterializationAdapter{"claude-code": adapter}))
+
+		// Without version -> prefers my-plugin:latest (2.0.0).
+		resLatest, err := svc.Install(t.Context(), plugins.InstallOptions{Name: "my-plugin", Clients: []string{"claude-code"}})
+		require.NoError(t, err)
+		assert.Equal(t, "2.0.0", resLatest.Plugin.Metadata.Version)
+
+		// With version "v1.0.0" -> matches my-plugin:v1.0.0 (1.0.0).
+		resV1, err := svc.Install(t.Context(), plugins.InstallOptions{
+			Name: "my-plugin", Version: "v1.0.0", Clients: []string{"claude-code"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "my-plugin:v1.0.0", resV1.Plugin.Reference)
 	})
 }
 

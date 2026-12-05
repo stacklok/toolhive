@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/fileutils"
@@ -30,8 +31,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
-	"github.com/stacklok/toolhive/pkg/transport"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/workloads/lister"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
 )
@@ -147,31 +148,6 @@ func defaultRetryConfig() retryConfig {
 	}
 }
 
-// managerOption configures a DefaultManager.
-type managerOption func(*DefaultManager)
-
-// withRetryConfig overrides the retry loop's tunable parameters.
-func withRetryConfig(cfg retryConfig) managerOption {
-	return func(d *DefaultManager) { d.retryConfig = &cfg }
-}
-
-// withRunnerFactory overrides the per-attempt runner constructor.
-func withRunnerFactory(f mcpRunnerFactory) managerOption {
-	return func(d *DefaultManager) { d.newRunner = f }
-}
-
-// withDetachedSpawner overrides the function used to start the detached
-// workload process. Intended for tests so they do not re-exec the test binary.
-func withDetachedSpawner(s detachedProcessSpawner) managerOption {
-	return func(d *DefaultManager) { d.detachedSpawner = s }
-}
-
-// withPortFreer overrides the function used to free an orphaned proxy port
-// during stop/delete. Intended for tests so they do not make real OS calls.
-func withPortFreer(f portFreer) managerOption {
-	return func(d *DefaultManager) { d.portFreer = f }
-}
-
 // retryConfigOrDefault returns the manager's retryConfig if set, otherwise defaults.
 func (d *DefaultManager) retryConfigOrDefault() retryConfig {
 	if d.retryConfig == nil {
@@ -265,21 +241,6 @@ func NewManagerFromRuntime(runtime rt.Runtime) (Manager, error) {
 		runtime:        runtime,
 		statuses:       statusManager,
 		configProvider: config.NewDefaultProvider(),
-	}, nil
-}
-
-// NewManagerFromRuntimeWithProvider creates a new container manager instance from an existing runtime with a
-// custom config provider.
-func NewManagerFromRuntimeWithProvider(runtime rt.Runtime, configProvider config.Provider) (Manager, error) {
-	statusManager, err := statuses.NewStatusManager(runtime)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create status manager: %w", err)
-	}
-
-	return &DefaultManager{
-		runtime:        runtime,
-		statuses:       statusManager,
-		configProvider: configProvider,
 	}, nil
 }
 
@@ -387,24 +348,8 @@ func (d *DefaultManager) DoesWorkloadExist(ctx context.Context, workloadName str
 
 // ListWorkloads retrieves the states of all workloads.
 func (d *DefaultManager) ListWorkloads(ctx context.Context, listAll bool, labelFilters ...string) ([]core.Workload, error) {
-	// For the sake of minimizing changes, delegate to the status manager.
-	// Whether this method should still belong to the workload manager is TBD.
-	containerWorkloads, err := d.statuses.ListWorkloads(ctx, listAll, labelFilters)
-	if err != nil {
-		return nil, err
-	}
-
-	// Get remote workloads from the state store
-	remoteWorkloads, err := d.getRemoteWorkloadsFromState(ctx, listAll, labelFilters)
-	if err != nil {
-		slog.Warn("failed to get remote workloads from state", "error", err)
-		// Continue with container workloads only
-	} else {
-		// Combine container and remote workloads
-		containerWorkloads = append(containerWorkloads, remoteWorkloads...)
-	}
-
-	return containerWorkloads, nil
+	l := lister.NewFromStatusManager(d.statuses, lister.WithRunConfigLoader(loadListerRunConfig))
+	return l.ListWorkloads(ctx, listAll, labelFilters...)
 }
 
 // StopWorkloads stops the specified workloads by name.
@@ -458,22 +403,22 @@ func (d *DefaultManager) stopRemoteWorkload(ctx context.Context, name string, ru
 	// A remote workload's proxy can outlive its recorded status (e.g. the status
 	// file went missing), so we always try to free an orphaned proxy below — only
 	// the status transitions and client-config cleanup are gated on the workload
-	// actually running.
+	// being active, meaning its status is one its proxy keeps running in.
 	workload, err := d.statuses.GetWorkload(ctx, name)
 	if err != nil && !errors.Is(err, rt.ErrWorkloadNotFound) {
 		return fmt.Errorf("failed to find workload %s: %w", name, err)
 	}
-	running := err == nil && workload.Status == rt.WorkloadStatusRunning
+	active := err == nil && remoteProxyActive(workload.Status)
 	switch {
 	case err != nil:
 		// Status is gone (e.g. a missing status file); don't fail the operation,
 		// but still free an orphaned proxy below.
 		slog.Warn("failed to stop workload", "workload", name, "error", err)
-	case !running:
+	case !active:
 		slog.Warn("Failed to stop workload", "workload", name, "error", ErrWorkloadNotRunning)
 	}
 
-	if running {
+	if active {
 		if err := d.statuses.SetWorkloadStatus(ctx, name, rt.WorkloadStatusStopping, ""); err != nil {
 			slog.Debug("failed to set workload status to stopping", "workload", name, "error", err)
 		}
@@ -485,7 +430,7 @@ func (d *DefaultManager) stopRemoteWorkload(ctx context.Context, name string, ru
 		d.ensureProxyStopped(ctx, name, runConfig.BaseName, runConfig)
 	}
 
-	if running {
+	if active {
 		// For remote workloads we only need to clean up client configurations; the
 		// saved state is preserved for restart capability.
 		if err := removeClientConfigurations(name, false); err != nil {
@@ -499,6 +444,24 @@ func (d *DefaultManager) stopRemoteWorkload(ctx context.Context, name string, ru
 		slog.Debug("remote workload stopped", "workload", name)
 	}
 	return nil
+}
+
+// remoteProxyActive reports whether a remote workload's proxy keeps running in the
+// given status, so stopping it must mark it stopped and remove its client
+// configuration: while starting, running, unhealthy (the proxy monitors for
+// recovery), retrying token refresh, or unauthenticated (the proxy keeps
+// serving and rejecting requests until the workload is restarted).
+func remoteProxyActive(status rt.WorkloadStatus) bool {
+	switch status {
+	case rt.WorkloadStatusStarting, rt.WorkloadStatusRunning, rt.WorkloadStatusUnhealthy,
+		rt.WorkloadStatusAuthRetrying, rt.WorkloadStatusUnauthenticated:
+		return true
+	case rt.WorkloadStatusStopping, rt.WorkloadStatusStopped, rt.WorkloadStatusRemoving,
+		rt.WorkloadStatusError, rt.WorkloadStatusPolicyStopped, rt.WorkloadStatusUnknown:
+		return false
+	default:
+		return false
+	}
 }
 
 // stopContainerWorkload stops a container-based workload. runConfig may be nil
@@ -1780,102 +1743,18 @@ func (*DefaultManager) ListWorkloadsUsingSecret(ctx context.Context, secretName 
 	return workloadsUsingSecret, nil
 }
 
-// getRemoteWorkloadsFromState retrieves remote servers from the state store
-func (d *DefaultManager) getRemoteWorkloadsFromState(
-	ctx context.Context,
-	listAll bool,
-	labelFilters []string,
-) ([]core.Workload, error) {
-	// Create a state store
-	store, err := state.NewRunConfigStore(state.DefaultAppName)
+// loadListerRunConfig keeps the migrations `runner.LoadState` applies.
+func loadListerRunConfig(ctx context.Context, name string) (lister.RunConfig, error) {
+	runConfig, err := runner.LoadState(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create state store: %w", err)
+		return lister.RunConfig{}, err
 	}
-
-	// List all configurations
-	configNames, err := store.List(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list configurations: %w", err)
-	}
-
-	// Parse the filters into a format we can use for matching
-	parsedFilters, err := types.ParseLabelFilters(labelFilters)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse label filters: %w", err)
-	}
-
-	var remoteWorkloads []core.Workload
-
-	for _, name := range configNames {
-		// Load the run configuration
-		runConfig, err := runner.LoadState(ctx, name)
-		if err != nil {
-			slog.Warn("failed to load state", "workload", name, "error", err)
-			continue
-		}
-
-		// Only include remote servers (those with RemoteURL set)
-		if runConfig.RemoteURL == "" {
-			continue
-		}
-
-		// Check the status from the status file
-		workloadStatus, err := d.statuses.GetWorkload(ctx, name)
-		if err != nil {
-			slog.Warn("failed to get status for remote workload", "workload", name, "error", err)
-			continue
-		}
-
-		// Apply listAll filter. AuthRetrying is intentionally surfaced
-		// alongside Running because the workload is still self-recovering
-		// without user intervention on a longer cadence — every other
-		// non-Running status is terminal until external intervention,
-		// and is hidden. Mirrors the filter in file_status.go:ListWorkloads.
-		if !listAll &&
-			workloadStatus.Status != rt.WorkloadStatusRunning &&
-			workloadStatus.Status != rt.WorkloadStatusAuthRetrying {
-			continue
-		}
-
-		// Use the transport type directly since it's already parsed
-		transportType := runConfig.Transport
-
-		// Generate the local proxy URL (not the remote server URL)
-		proxyURL := ""
-		if runConfig.Port > 0 {
-			proxyURL = transport.GenerateMCPServerURL(
-				transportType.String(),
-				string(runConfig.ProxyMode),
-				transport.LocalhostIPv4,
-				runConfig.Port,
-				name,
-				runConfig.RemoteURL, // Pass remote URL to preserve path
-			)
-		}
-
-		// Calculate the effective proxy mode that clients should use
-		effectiveProxyMode := types.GetEffectiveProxyMode(transportType, string(runConfig.ProxyMode))
-
-		// Create a workload from the run configuration
-		workload := core.Workload{
-			Name:          name,
-			Package:       "remote",
-			Status:        workloadStatus.Status,
-			URL:           proxyURL,
-			Port:          runConfig.Port,
-			TransportType: transportType,
-			ProxyMode:     effectiveProxyMode,
-			Group:         runConfig.Group,
-			CreatedAt:     workloadStatus.CreatedAt,
-			Labels:        runConfig.ContainerLabels,
-			Remote:        true,
-		}
-
-		// Apply label filtering
-		if types.MatchesLabelFilters(workload.Labels, parsedFilters) {
-			remoteWorkloads = append(remoteWorkloads, workload)
-		}
-	}
-
-	return remoteWorkloads, nil
+	return lister.RunConfig{
+		RemoteURL:       runConfig.RemoteURL,
+		Transport:       runConfig.Transport,
+		ProxyMode:       runConfig.ProxyMode,
+		Port:            runConfig.Port,
+		Group:           runConfig.Group,
+		ContainerLabels: runConfig.ContainerLabels,
+	}, nil
 }

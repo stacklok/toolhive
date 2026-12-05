@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/networking/loopback"
 )
 
 // AuthorityMatchesAny reports whether endpointURL's authority (host and port)
@@ -361,11 +361,35 @@ func ValidateLoopbackAddress(addr string) error {
 }
 
 // IsLocalhost checks if a host is a loopback address (for development).
-// The canonical implementation lives in pkg/oauthproto.IsLoopbackHost;
-// this function is a thin wrapper that preserves backward compatibility for
-// all callers in this package and beyond.
 func IsLocalhost(host string) bool {
-	return oauthproto.IsLoopbackHost(host)
+	return loopback.IsHost(host)
+}
+
+// IsNumericHost reports whether host (without port or brackets) is not an
+// IP address net.ParseIP accepts, but its last dot-separated label is a
+// decimal number or starts with "0x". System resolvers such as macOS's read
+// these names as IPv4 addresses in inet_aton form, so "2130706433",
+// "0x7f.1" and "127.1" all reach 127.0.0.1 even though net.ParseIP rejects
+// them. No DNS top-level domain looks like this, so SSRF host checks refuse
+// such names rather than parse every inet_aton variant.
+func IsNumericHost(host string) bool {
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	last := strings.ToLower(labels[len(labels)-1])
+	if strings.HasPrefix(last, "0x") {
+		return true
+	}
+	if last == "" {
+		return false
+	}
+	for _, c := range last {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // IsLoopbackHost reports whether the Host header value refers to a loopback

@@ -208,8 +208,9 @@ type OAuth2Config struct {
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
-	// InsecureAllowHTTP permits http:// authorization_endpoint and token_endpoint
-	// URLs for non-localhost hosts. Set only for trusted in-cluster deployments.
+	// InsecureAllowHTTP permits http:// authorization_endpoint, token_endpoint
+	// and userinfo endpoint_url URLs for non-localhost hosts. Set only for
+	// trusted in-cluster deployments.
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
@@ -258,7 +259,7 @@ func (c *OAuth2Config) ValidateWithInsecure(insecureAllowHTTP bool) error {
 		return fmt.Errorf("invalid token_endpoint: %w", err)
 	}
 	if c.UserInfo != nil {
-		if err := c.UserInfo.Validate(); err != nil {
+		if err := c.UserInfo.ValidateWithInsecure(insecureAllowHTTP); err != nil {
 			return fmt.Errorf("invalid userinfo config: %w", err)
 		}
 	}
@@ -292,7 +293,7 @@ func convertOAuth2Token(token *oauth2.Token) (*Tokens, error) {
 	// Validate token_type per RFC 6749 Section 5.1
 	// The comparison is case-insensitive per the spec
 	if !strings.EqualFold(token.TokenType, "bearer") {
-		return nil, fmt.Errorf("unexpected token_type: expected \"Bearer\", got %q", token.TokenType)
+		return nil, errors.New(`unexpected token_type: expected "Bearer"`)
 	}
 
 	// Extract ID token from extras (OIDC providers include it here)
@@ -359,6 +360,12 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 // server's refresher re-reads storage before surfacing the error, which
 // resolves the race once the winner's write has landed, but not before.
 var ErrGrantRejected = errors.New("invalid_grant")
+
+// ErrUpstreamUnavailable is returned by a provider that cannot serve requests
+// yet: an optional upstream whose OIDC discovery failed at startup and is still
+// being retried in the background. Callers can map it to a transient error with
+// errors.Is instead of treating it as a configuration or protocol failure.
+var ErrUpstreamUnavailable = errors.New("upstream identity provider is unavailable")
 
 // IdleConnectionCloser is an optional capability an OAuth2Provider may implement
 // to release the idle keep-alive connections held by its HTTP client. It is the

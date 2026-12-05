@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/httperr"
+	ociskills "github.com/stacklok/toolhive-core/oci/skills"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 )
@@ -347,4 +349,95 @@ func TestUpgrade_DoesNotResurrectRemovedLockEntry(t *testing.T) {
 
 	_, ok := readLockfile(t, projectRoot).Get("my-skill")
 	assert.False(t, ok, "upgrade must not rewrite a lock entry that was removed")
+}
+
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestUpgrade_LocalRefPicksUpRebuildAndKeepsLocalPin(t *testing.T) {
+	ociStore, err := ociskills.NewStore(t.TempDir())
+	require.NoError(t, err)
+	gr, _ := newGitResolverMock(t)
+	svc, projectRoot := newLockTestService(t, gr, WithOCIStore(ociStore))
+
+	v1 := buildTestArtifact(t, ociStore, "my-skill", "0.1.0")
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, v1, "my-skill:v0.1.0"))
+
+	_, err = svc.Install(t.Context(), skills.InstallOptions{
+		Name:          "my-skill:v0.1.0",
+		Scope:         skills.ScopeProject,
+		ProjectRoot:   projectRoot,
+		Clients:       []string{"claude-code"},
+		AllowUnsigned: true,
+	})
+	require.NoError(t, err)
+
+	// Unchanged local build reports up-to-date.
+	inner := svc.(*service) //nolint:forcetypeassert
+	res, err := inner.Upgrade(t.Context(), skills.UpgradeOptions{ProjectRoot: projectRoot})
+	require.NoError(t, err)
+	require.Len(t, res.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusUpToDate, res.Outcomes[0].Status)
+
+	// Rebuild under the same local ref with new content.
+	v2 := buildTestArtifact(t, ociStore, "my-skill", "0.2.0")
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, v2, "my-skill:v0.1.0"))
+
+	res, err = inner.Upgrade(t.Context(), skills.UpgradeOptions{ProjectRoot: projectRoot})
+	require.NoError(t, err)
+	require.Len(t, res.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusUpgraded, res.Outcomes[0].Status)
+	assert.Equal(t, v1.String(), res.Outcomes[0].OldDigest)
+	assert.Equal(t, v2.String(), res.Outcomes[0].NewDigest)
+
+	entry, ok := readLockfile(t, projectRoot).Get("my-skill")
+	require.True(t, ok)
+	assert.Equal(t, "my-skill:v0.1.0", entry.Source)
+	assert.Empty(t, entry.ResolvedReference, "local-store pin must keep ResolvedReference empty so sync restores by digest")
+	assert.Equal(t, v2.String(), entry.Digest)
+	assert.True(t, entry.Unsigned)
+
+	// Public-key re-anchoring is rejected for local-store entries.
+	res, err = inner.Upgrade(t.Context(), skills.UpgradeOptions{
+		ProjectRoot:       projectRoot,
+		AllowSignerChange: true,
+		PublicKey:         testPublicKeyB64,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusFailed, res.Outcomes[0].Status)
+	assert.Equal(t, skills.FailureReasonValidationRejected, res.Outcomes[0].Reason)
+}
+
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestUpgrade_PlainNameLocalBuildPicksUpRebuild(t *testing.T) {
+	ociStore, err := ociskills.NewStore(t.TempDir())
+	require.NoError(t, err)
+	gr, _ := newGitResolverMock(t)
+	svc, projectRoot := newLockTestService(t, gr, WithOCIStore(ociStore))
+
+	v1 := buildTestArtifact(t, ociStore, "my-skill", "0.1.0")
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, v1, "my-skill:latest"))
+
+	_, err = svc.Install(t.Context(), skills.InstallOptions{
+		Name:          "my-skill",
+		Scope:         skills.ScopeProject,
+		ProjectRoot:   projectRoot,
+		Clients:       []string{"claude-code"},
+		AllowUnsigned: true,
+	})
+	require.NoError(t, err)
+
+	v2 := buildTestArtifact(t, ociStore, "my-skill", "0.2.0")
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, v2, "my-skill:latest"))
+
+	res, err := svc.(*service).Upgrade(t.Context(), skills.UpgradeOptions{ProjectRoot: projectRoot}) //nolint:forcetypeassert
+	require.NoError(t, err)
+	require.Len(t, res.Outcomes, 1)
+	assert.Equal(t, skills.UpgradeStatusUpgraded, res.Outcomes[0].Status)
+	assert.Equal(t, v2.String(), res.Outcomes[0].NewDigest)
+
+	entry, ok := readLockfile(t, projectRoot).Get("my-skill")
+	require.True(t, ok)
+	assert.Equal(t, "my-skill", entry.Source)
+	assert.Empty(t, entry.ResolvedReference)
+	assert.Equal(t, v2.String(), entry.Digest)
 }

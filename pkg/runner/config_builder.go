@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -32,8 +33,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
-	"github.com/stacklok/toolhive/pkg/oauthproto/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/recovery"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/transport"
@@ -617,6 +618,25 @@ func WithOIDCConfig(
 	}
 }
 
+// WithOIDCRequiredSubject restricts the token "sub" claim accepted by the OIDC
+// validator: subject requires an exact match, prefix requires a prefix match.
+// Empty values apply no restriction. It must be applied after WithOIDCConfig;
+// setting a restriction when no OIDC configuration exists is an error, so a
+// subject restriction is never silently dropped.
+func WithOIDCRequiredSubject(subject, prefix string) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if subject == "" && prefix == "" {
+			return nil
+		}
+		if b.config.OIDCConfig == nil {
+			return errors.New("OIDC subject restriction requires an OIDC configuration")
+		}
+		b.config.OIDCConfig.RequiredSubject = subject
+		b.config.OIDCConfig.RequiredSubjectPrefix = prefix
+		return nil
+	}
+}
+
 // WithTokenExchangeConfig sets the token exchange configuration
 func WithTokenExchangeConfig(config *tokenexchange.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -711,6 +731,21 @@ func WithToolsOverride(toolOverride map[string]ToolOverride) RunConfigBuilderOpt
 	}
 }
 
+// WithInstructions sets the instructions the server returns in its initialize
+// and server/discover results. A nil cfg leaves them as the server sends them.
+func WithInstructions(cfg *instructions.Config) RunConfigBuilderOption {
+	return func(b *runConfigBuilder) error {
+		if cfg == nil {
+			return nil
+		}
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+		b.config.Instructions = cfg
+		return nil
+	}
+}
+
 // WithIgnoreConfig sets the ignore configuration
 func WithIgnoreConfig(ignoreConfig *ignore.Config) RunConfigBuilderOption {
 	return func(b *runConfigBuilder) error {
@@ -773,6 +808,17 @@ func WithMiddlewareFromFlags(
 			disableUsageMetrics,
 		)
 
+		// Add the instructions middleware inside the MCP parser that
+		// addCoreMiddlewares added, as PopulateMiddlewareConfigs does. It reads
+		// the RunConfig's Instructions and ProxyMode, so WithInstructions and
+		// WithProxyMode must come first.
+		var err error
+		middlewareConfigs, err = addInstructionsMiddleware(middlewareConfigs, b.config.Instructions,
+			types.EffectiveProxyMode(types.TransportType(transportType), b.config.ProxyMode))
+		if err != nil {
+			return err
+		}
+
 		// NOTE: Header forward middleware is NOT added here because secret-backed
 		// headers are not yet resolved at builder time. It is added in Runner.Run()
 		// after WithSecrets() resolves all secret references.
@@ -782,14 +828,10 @@ func WithMiddlewareFromFlags(
 		//
 		// NOTE: addCoreMiddlewares also injects usage metrics before webhook insertion here,
 		// which differs slightly from PopulateMiddlewareConfigs where usage metrics is added
-		// after webhooks. Since mutating webhooks republish the parsed request
-		// (mcp.RepublishParsedMCPRequest), the two paths now disagree when a webhook rewrites
-		// the JSON-RPC method: this path counts the method as received, the operator path counts
-		// the method as mutated. Only tool-call counts are affected, and only for a webhook that
-		// patches "method" itself. The broader ordering TODO remains to unify these paths.
+		// after webhooks. Mutating webhooks cannot change the JSON-RPC method, so both
+		// paths count the same tool calls. The broader ordering TODO remains to unify these paths.
 
 		// Add Mutating webhooks before Validating webhooks
-		var err error
 		middlewareConfigs, err = addMutatingWebhookMiddleware(middlewareConfigs, b.config)
 		if err != nil {
 			return err

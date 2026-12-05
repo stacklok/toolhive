@@ -236,6 +236,7 @@ spec:
                         (due to condition evaluating to false) or fails (when onError.action is "continue").
                         Each key corresponds to an output field name referenced by downstream steps.
                         Required if the step may be skipped AND downstream steps reference this step's output.
+                      type: object
                       x-kubernetes-preserve-unknown-fields: true
                     dependsOn:
                       description: DependsOn lists step IDs that must complete before
@@ -327,6 +328,9 @@ spec:
                             Only used when Action is "retry"
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       type: object
                     schema:
                       description: Schema defines the expected response schema for
@@ -335,15 +339,137 @@ spec:
                       x-kubernetes-preserve-unknown-fields: true
                     step:
                       description: |-
-                        InnerStep defines the step to execute for each item in the collection.
-                        Only used when Type is "forEach". Only tool-type inner steps are supported.
+                        InnerStep defines the tool step to execute for each item in the collection.
+                        Only used when Type is "forEach".
+                      properties:
+                        arguments:
+                          description: |-
+                            Arguments is a map of argument values with template expansion support.
+                            String values may also use .forEach.<itemVar> and .forEach.index.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        collection:
+                          description: Collection is ignored for an inner step.
+                          type: string
+                        condition:
+                          description: Condition is ignored for an inner step.
+                          type: string
+                        defaultResults:
+                          description: DefaultResults is ignored for an inner step.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        dependsOn:
+                          description: DependsOn is ignored for an inner step.
+                          items:
+                            type: string
+                          type: array
+                        id:
+                          description: ID identifies the inner step in logs and errors.
+                          type: string
+                        itemVar:
+                          description: ItemVar is ignored for an inner step.
+                          type: string
+                        maxIterations:
+                          description: MaxIterations is ignored for an inner step.
+                          type: integer
+                        maxParallel:
+                          description: MaxParallel is ignored for an inner step.
+                          type: integer
+                        message:
+                          description: Message is ignored for an inner step.
+                          type: string
+                        onCancel:
+                          description: OnCancel is ignored for an inner step.
+                          properties:
+                            action:
+                              default: abort
+                              description: |-
+                                Action defines the action to take when the user declines or cancels
+                                - skip_remaining: Skip remaining steps in the workflow
+                                - abort: Abort the entire workflow execution
+                                - continue: Continue to the next step
+                              enum:
+                              - skip_remaining
+                              - abort
+                              - continue
+                              type: string
+                          type: object
+                        onDecline:
+                          description: OnDecline is ignored for an inner step.
+                          properties:
+                            action:
+                              default: abort
+                              description: |-
+                                Action defines the action to take when the user declines or cancels
+                                - skip_remaining: Skip remaining steps in the workflow
+                                - abort: Abort the entire workflow execution
+                                - continue: Continue to the next step
+                              enum:
+                              - skip_remaining
+                              - abort
+                              - continue
+                              type: string
+                          type: object
+                        onError:
+                          description: OnError defines retry behavior for each item's
+                            tool call
+                          properties:
+                            action:
+                              default: abort
+                              description: Action defines the action to take on error
+                              enum:
+                              - abort
+                              - continue
+                              - retry
+                              type: string
+                            retryCount:
+                              description: |-
+                                RetryCount is the maximum number of retries
+                                Only used when Action is "retry"
+                              type: integer
+                            retryDelay:
+                              description: |-
+                                RetryDelay is the delay between retry attempts
+                                Only used when Action is "retry"
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                              type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
+                          type: object
+                        schema:
+                          description: Schema is ignored for an inner step.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        timeout:
+                          description: |-
+                            Timeout is ignored for an inner step; the forEach step's own timeout
+                            bounds all iterations.
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
+                        tool:
+                          description: 'Tool is the tool to call (format: "workload.tool_name")'
+                          type: string
+                        type:
+                          default: tool
+                          description: Type is the step type. Only "tool" is supported.
+                          enum:
+                          - tool
+                          - elicitation
+                          - forEach
+                          type: string
                       type: object
-                      x-kubernetes-preserve-unknown-fields: true
                     timeout:
                       description: Timeout is the maximum execution time for this
                         step
                       pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a valid duration
+                        rule: duration(self) >= duration('0s')
                     tool:
                       description: |-
                         Tool is the tool to call (format: "workload.tool_name")
@@ -365,6 +491,9 @@ spec:
                 description: Timeout is the maximum workflow execution time.
                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid duration
+                  rule: duration(self) >= duration('0s')
             required:
             - name
             - steps
@@ -686,6 +815,7 @@ spec:
                         (due to condition evaluating to false) or fails (when onError.action is "continue").
                         Each key corresponds to an output field name referenced by downstream steps.
                         Required if the step may be skipped AND downstream steps reference this step's output.
+                      type: object
                       x-kubernetes-preserve-unknown-fields: true
                     dependsOn:
                       description: DependsOn lists step IDs that must complete before
@@ -777,6 +907,9 @@ spec:
                             Only used when Action is "retry"
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       type: object
                     schema:
                       description: Schema defines the expected response schema for
@@ -785,15 +918,137 @@ spec:
                       x-kubernetes-preserve-unknown-fields: true
                     step:
                       description: |-
-                        InnerStep defines the step to execute for each item in the collection.
-                        Only used when Type is "forEach". Only tool-type inner steps are supported.
+                        InnerStep defines the tool step to execute for each item in the collection.
+                        Only used when Type is "forEach".
+                      properties:
+                        arguments:
+                          description: |-
+                            Arguments is a map of argument values with template expansion support.
+                            String values may also use .forEach.<itemVar> and .forEach.index.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        collection:
+                          description: Collection is ignored for an inner step.
+                          type: string
+                        condition:
+                          description: Condition is ignored for an inner step.
+                          type: string
+                        defaultResults:
+                          description: DefaultResults is ignored for an inner step.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        dependsOn:
+                          description: DependsOn is ignored for an inner step.
+                          items:
+                            type: string
+                          type: array
+                        id:
+                          description: ID identifies the inner step in logs and errors.
+                          type: string
+                        itemVar:
+                          description: ItemVar is ignored for an inner step.
+                          type: string
+                        maxIterations:
+                          description: MaxIterations is ignored for an inner step.
+                          type: integer
+                        maxParallel:
+                          description: MaxParallel is ignored for an inner step.
+                          type: integer
+                        message:
+                          description: Message is ignored for an inner step.
+                          type: string
+                        onCancel:
+                          description: OnCancel is ignored for an inner step.
+                          properties:
+                            action:
+                              default: abort
+                              description: |-
+                                Action defines the action to take when the user declines or cancels
+                                - skip_remaining: Skip remaining steps in the workflow
+                                - abort: Abort the entire workflow execution
+                                - continue: Continue to the next step
+                              enum:
+                              - skip_remaining
+                              - abort
+                              - continue
+                              type: string
+                          type: object
+                        onDecline:
+                          description: OnDecline is ignored for an inner step.
+                          properties:
+                            action:
+                              default: abort
+                              description: |-
+                                Action defines the action to take when the user declines or cancels
+                                - skip_remaining: Skip remaining steps in the workflow
+                                - abort: Abort the entire workflow execution
+                                - continue: Continue to the next step
+                              enum:
+                              - skip_remaining
+                              - abort
+                              - continue
+                              type: string
+                          type: object
+                        onError:
+                          description: OnError defines retry behavior for each item's
+                            tool call
+                          properties:
+                            action:
+                              default: abort
+                              description: Action defines the action to take on error
+                              enum:
+                              - abort
+                              - continue
+                              - retry
+                              type: string
+                            retryCount:
+                              description: |-
+                                RetryCount is the maximum number of retries
+                                Only used when Action is "retry"
+                              type: integer
+                            retryDelay:
+                              description: |-
+                                RetryDelay is the delay between retry attempts
+                                Only used when Action is "retry"
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                              type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
+                          type: object
+                        schema:
+                          description: Schema is ignored for an inner step.
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        timeout:
+                          description: |-
+                            Timeout is ignored for an inner step; the forEach step's own timeout
+                            bounds all iterations.
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
+                        tool:
+                          description: 'Tool is the tool to call (format: "workload.tool_name")'
+                          type: string
+                        type:
+                          default: tool
+                          description: Type is the step type. Only "tool" is supported.
+                          enum:
+                          - tool
+                          - elicitation
+                          - forEach
+                          type: string
                       type: object
-                      x-kubernetes-preserve-unknown-fields: true
                     timeout:
                       description: Timeout is the maximum execution time for this
                         step
                       pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                       type: string
+                      x-kubernetes-validations:
+                      - message: must be a valid duration
+                        rule: duration(self) >= duration('0s')
                     tool:
                       description: |-
                         Tool is the tool to call (format: "workload.tool_name")
@@ -815,6 +1070,9 @@ spec:
                 description: Timeout is the maximum workflow execution time.
                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                 type: string
+                x-kubernetes-validations:
+                - message: must be a valid duration
+                  rule: duration(self) >= duration('0s')
             required:
             - name
             - steps

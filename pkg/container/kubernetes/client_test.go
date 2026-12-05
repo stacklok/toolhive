@@ -6,6 +6,10 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,9 +22,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
+	metav1apply "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/utils/ptr"
 
 	"github.com/stacklok/toolhive/pkg/container/runtime"
@@ -788,16 +794,25 @@ func TestCreateContainerWithMCP(t *testing.T) {
 
 // TestDeployWorkloadCreatesBackendServices verifies that deploying with HTTP-based
 // transports (SSE and streamable-http) creates both a headless service and a ClusterIP
-// service with session affinity, and that both services have the StatefulSet as owner.
+// service with session affinity, and that both services have the StatefulSet as owner
+// without blockOwnerDeletion (#6836).
 func TestDeployWorkloadCreatesBackendServices(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
 		name          string
 		transportType string
+		// legacyBlockOwnerDeletion pre-applies both services under the same field
+		// manager with blockOwnerDeletion set, as older runner versions did.
+		legacyBlockOwnerDeletion bool
 	}{
 		{name: "sse transport", transportType: "sse"},
 		{name: "streamable-http transport", transportType: "streamable-http"},
+		{
+			name:                     "re-apply drops legacy blockOwnerDeletion",
+			transportType:            "streamable-http",
+			legacyBlockOwnerDeletion: true,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -836,6 +851,24 @@ func TestDeployWorkloadCreatesBackendServices(t *testing.T) {
 				"8080/tcp": {{HostPort: "8080"}},
 			}
 
+			if tc.legacyBlockOwnerDeletion {
+				for _, svcName := range []string{"mcp-" + containerName, "mcp-" + containerName + "-headless"} {
+					svc, err := clientset.CoreV1().Services("default").Apply(t.Context(),
+						corev1apply.Service(svcName, "default").
+							WithOwnerReferences(metav1apply.OwnerReference().
+								WithAPIVersion("apps/v1").
+								WithKind("StatefulSet").
+								WithName(containerName).
+								WithUID("test-uid-123").
+								WithBlockOwnerDeletion(true).
+								WithController(true)),
+						metav1.ApplyOptions{FieldManager: serviceFieldManager, Force: true})
+					require.NoError(t, err)
+					require.Len(t, svc.OwnerReferences, 1)
+					require.True(t, ptr.Deref(svc.OwnerReferences[0].BlockOwnerDeletion, false))
+				}
+			}
+
 			_, err := client.DeployWorkload(
 				t.Context(),
 				"test-image",
@@ -865,8 +898,7 @@ func TestDeployWorkloadCreatesBackendServices(t *testing.T) {
 			assert.Equal(t, k8stypes.UID("test-uid-123"), headlessSvc.OwnerReferences[0].UID)
 			require.NotNil(t, headlessSvc.OwnerReferences[0].Controller)
 			assert.True(t, *headlessSvc.OwnerReferences[0].Controller)
-			require.NotNil(t, headlessSvc.OwnerReferences[0].BlockOwnerDeletion)
-			assert.True(t, *headlessSvc.OwnerReferences[0].BlockOwnerDeletion)
+			assert.Nil(t, headlessSvc.OwnerReferences[0].BlockOwnerDeletion)
 
 			// Verify the MCP ClusterIP service was created
 			mcpSvc, err := clientset.CoreV1().Services("default").Get(
@@ -885,8 +917,7 @@ func TestDeployWorkloadCreatesBackendServices(t *testing.T) {
 			assert.Equal(t, k8stypes.UID("test-uid-123"), mcpSvc.OwnerReferences[0].UID)
 			require.NotNil(t, mcpSvc.OwnerReferences[0].Controller)
 			assert.True(t, *mcpSvc.OwnerReferences[0].Controller)
-			require.NotNil(t, mcpSvc.OwnerReferences[0].BlockOwnerDeletion)
-			assert.True(t, *mcpSvc.OwnerReferences[0].BlockOwnerDeletion)
+			assert.Nil(t, mcpSvc.OwnerReferences[0].BlockOwnerDeletion)
 
 			// Verify MCPServiceName was set on options
 			assert.Equal(t, "mcp-"+containerName, options.MCPServiceName)
@@ -1053,6 +1084,101 @@ func TestAttachToWorkloadNoPodFound(t *testing.T) {
 	// Should return error immediately (no pods found)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no pods found")
+}
+
+// fakeAttachExecutor stands in for the SPDY attach session. It writes fixed
+// bytes to the stdout and stderr writers it is given, the way the kubelet
+// copies a container's two output streams into an attach session.
+type fakeAttachExecutor struct {
+	stdout string
+	stderr string
+}
+
+func (f *fakeAttachExecutor) Stream(opts remotecommand.StreamOptions) error {
+	return f.StreamWithContext(context.Background(), opts)
+}
+
+func (f *fakeAttachExecutor) StreamWithContext(_ context.Context, opts remotecommand.StreamOptions) error {
+	if opts.Stderr != nil {
+		if _, err := io.WriteString(opts.Stderr, f.stderr); err != nil {
+			return err
+		}
+	}
+	if opts.Stdout != nil {
+		if _, err := io.WriteString(opts.Stdout, f.stdout); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestAttachToWorkloadKeepsStderrOutOfStdout verifies that the container's
+// stderr never reaches the reader returned by AttachToWorkload. The stdio
+// transport parses everything on that reader as JSON-RPC from the MCP server,
+// so a server that logs client input to stderr must not be able to inject
+// protocol messages through it.
+func TestAttachToWorkloadKeepsStderrOutOfStdout(t *testing.T) {
+	t.Parallel()
+
+	const (
+		workloadName = "notes"
+		podName      = "notes-0"
+	)
+
+	// A real clientset is needed because the fake clientset's RESTClient is nil
+	// and AttachToWorkload builds the attach URL from it. The API server only
+	// has to answer the pod lookup; the attach session itself is faked below.
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/"+defaultNamespace+"/pods" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&corev1.PodList{
+			TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"},
+			Items: []corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      podName,
+					Namespace: defaultNamespace,
+					Labels:    map[string]string{"app": workloadName},
+				},
+			}},
+		})
+	}))
+	t.Cleanup(apiServer.Close)
+
+	config := &rest.Config{Host: apiServer.URL, Transport: apiServer.Client().Transport}
+	clientset, err := kubernetes.NewForConfig(config)
+	require.NoError(t, err)
+
+	client := NewClientWithConfig(clientset, config)
+	client.namespaceFunc = func() string { return defaultNamespace }
+	client.exitFunc = func(code int) { t.Errorf("unexpected exit with code %d", code) }
+
+	const (
+		stdoutLine = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
+		// A server that logs a client-supplied string to stderr.
+		stderrLine = `INFO:notes:search_notes query: ` +
+			`{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"note":"injected"}}` + "\n"
+	)
+	var attachPath string
+	client.newAttachExecutor = func(_ *rest.Config, _ string, u *url.URL) (remotecommand.Executor, error) {
+		attachPath = u.Path
+		return &fakeAttachExecutor{stdout: stdoutLine, stderr: stderrLine}, nil
+	}
+
+	stdin, stdout, err := client.AttachToWorkload(t.Context(), workloadName)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stdin.Close() })
+
+	// The attach goroutine closes the stdout pipe once the session ends, so
+	// ReadAll returns everything the transport would have parsed.
+	got, err := io.ReadAll(stdout)
+	require.NoError(t, err)
+
+	assert.Equal(t, "/api/v1/namespaces/"+defaultNamespace+"/pods/"+podName+"/attach", attachPath)
+	assert.Equal(t, stdoutLine, string(got), "only the container's stdout may reach the JSON-RPC reader")
+	assert.NotContains(t, string(got), "injected")
 }
 
 // TestAttachRetryConstants verifies the retry configuration constants are set
@@ -1760,4 +1886,20 @@ func TestDeployWorkload_PreservesKubectlRestartedAt(t *testing.T) {
 	)
 	require.NoError(t, getErr)
 	assert.Equal(t, restartedAt, got.Spec.Template.Annotations[KubectlRestartedAtAnnotation])
+}
+
+// NewClientWithConfigAndPlatformDetector creates a container client with a
+// provided config and platform detector, for tests that use fake clientsets
+// and mock platform detectors.
+func NewClientWithConfigAndPlatformDetector(
+	clientset kubernetes.Interface,
+	config *rest.Config,
+	platformDetector PlatformDetector,
+) *Client {
+	return &Client{
+		runtimeType:      runtime.TypeKubernetes,
+		client:           clientset,
+		config:           config,
+		platformDetector: platformDetector,
+	}
 }

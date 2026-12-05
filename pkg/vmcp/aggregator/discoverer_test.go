@@ -16,8 +16,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
-	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
-	discoverermocks "github.com/stacklok/toolhive/pkg/vmcp/workloads/mocks"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
+	discoverermocks "github.com/stacklok/toolhive/pkg/vmcp/discovery/mocks"
 )
 
 const testGroupName = "test-group"
@@ -57,28 +57,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "workload1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "workload2",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload1",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(backend1, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload2",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(backend2, nil)
 
@@ -122,18 +122,18 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "healthy-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "unhealthy-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
-		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), workloads.TypedWorkload{Name: "healthy-workload", Type: workloads.WorkloadTypeMCPServer}).Return(healthyBackend, nil)
-		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), workloads.TypedWorkload{Name: "unhealthy-workload", Type: workloads.WorkloadTypeMCPServer}).Return(unhealthyBackend, nil)
+		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), discovery.TypedWorkload{Name: "healthy-workload", Type: discovery.WorkloadTypeMCPServer}).Return(healthyBackend, nil)
+		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), discovery.TypedWorkload{Name: "unhealthy-workload", Type: discovery.WorkloadTypeMCPServer}).Return(unhealthyBackend, nil)
 
 		discoverer := NewUnifiedBackendDiscoverer(mockWorkloadDiscoverer, mockGroups, nil)
 		backends, err := discoverer.Discover(context.Background(), testGroupName)
@@ -166,23 +166,23 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "workload1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "workload2",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
-		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), workloads.TypedWorkload{Name: "workload1", Type: workloads.WorkloadTypeMCPServer}).Return(backendWithURL, nil)
+		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(gomock.Any(), discovery.TypedWorkload{Name: "workload1", Type: discovery.WorkloadTypeMCPServer}).Return(backendWithURL, nil)
 		// workload2 has no URL, so GetWorkload returns nil
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload2",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(nil, nil)
 
@@ -204,28 +204,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "workload1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "workload2",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload1",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(nil, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload2",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(nil, nil)
 
@@ -283,7 +283,7 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 		mockGroups.EXPECT().Exists(gomock.Any(), "empty-group").Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(
 			gomock.Any(), "empty-group",
-		).Return([]workloads.TypedWorkload{}, nil)
+		).Return([]discovery.TypedWorkload{}, nil)
 
 		discoverer := NewUnifiedBackendDiscoverer(mockWorkloadDiscoverer, mockGroups, nil)
 		backends, err := discoverer.Discover(context.Background(), "empty-group")
@@ -311,28 +311,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "good-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "failing-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "good-workload",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(goodBackend, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "failing-workload",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(nil, errors.New("workload query failed"))
 
@@ -395,17 +395,17 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "workload1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload1",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(backend, nil)
 
@@ -451,28 +451,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "proxy1",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 				{
 					Name: "proxy2",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "proxy1",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(proxy1, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "proxy2",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(proxy2, nil)
 
@@ -521,28 +521,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "server1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "proxy1",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "server1",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(server, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "proxy1",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(proxy, nil)
 
@@ -594,17 +594,17 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "proxy1",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "proxy1",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(proxy, nil)
 
@@ -636,28 +636,28 @@ func TestBackendDiscoverer_Discover(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "good-proxy",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 				{
 					Name: "failing-proxy",
-					Type: workloads.WorkloadTypeMCPRemoteProxy,
+					Type: discovery.WorkloadTypeMCPRemoteProxy,
 				},
 			}, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "good-proxy",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(goodProxy, nil)
 		mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "failing-proxy",
-				Type: workloads.WorkloadTypeMCPRemoteProxy,
+				Type: discovery.WorkloadTypeMCPRemoteProxy,
 			},
 		).Return(nil, errors.New("proxy query failed"))
 
@@ -693,17 +693,17 @@ func TestCLIWorkloadDiscoverer(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockManager.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "workload1",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		mockManager.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "workload1",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(backend, nil)
 
@@ -741,29 +741,29 @@ func TestCLIWorkloadDiscoverer(t *testing.T) {
 
 		mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 		mockDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-			Return([]workloads.TypedWorkload{
+			Return([]discovery.TypedWorkload{
 				{
 					Name: "running-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 				{
 					Name: "stopped-workload",
-					Type: workloads.WorkloadTypeMCPServer,
+					Type: discovery.WorkloadTypeMCPServer,
 				},
 			}, nil)
 		// The discoverer iterates through all workloads in order
 		mockDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "running-workload",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(runningBackend, nil)
 		mockDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 			gomock.Any(),
-			workloads.TypedWorkload{
+			discovery.TypedWorkload{
 				Name: "stopped-workload",
-				Type: workloads.WorkloadTypeMCPServer,
+				Type: discovery.WorkloadTypeMCPServer,
 			},
 		).Return(stoppedBackend, nil)
 
@@ -1524,22 +1524,22 @@ func TestBackendDiscoverer_Discover_DeterministicOrdering_DynamicMode(t *testing
 	mockGroups.EXPECT().Exists(gomock.Any(), testGroupName).Return(true, nil)
 	// Return workloads in non-alphabetical order (zebra, alpha, middle)
 	mockWorkloadDiscoverer.EXPECT().ListWorkloadsInGroup(gomock.Any(), testGroupName).
-		Return([]workloads.TypedWorkload{
-			{Name: "zebra-backend", Type: workloads.WorkloadTypeMCPServer},
-			{Name: "alpha-backend", Type: workloads.WorkloadTypeMCPServer},
-			{Name: "middle-backend", Type: workloads.WorkloadTypeMCPServer},
+		Return([]discovery.TypedWorkload{
+			{Name: "zebra-backend", Type: discovery.WorkloadTypeMCPServer},
+			{Name: "alpha-backend", Type: discovery.WorkloadTypeMCPServer},
+			{Name: "middle-backend", Type: discovery.WorkloadTypeMCPServer},
 		}, nil)
 	mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 		gomock.Any(),
-		workloads.TypedWorkload{Name: "zebra-backend", Type: workloads.WorkloadTypeMCPServer},
+		discovery.TypedWorkload{Name: "zebra-backend", Type: discovery.WorkloadTypeMCPServer},
 	).Return(backend1, nil)
 	mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 		gomock.Any(),
-		workloads.TypedWorkload{Name: "alpha-backend", Type: workloads.WorkloadTypeMCPServer},
+		discovery.TypedWorkload{Name: "alpha-backend", Type: discovery.WorkloadTypeMCPServer},
 	).Return(backend2, nil)
 	mockWorkloadDiscoverer.EXPECT().GetWorkloadAsVMCPBackend(
 		gomock.Any(),
-		workloads.TypedWorkload{Name: "middle-backend", Type: workloads.WorkloadTypeMCPServer},
+		discovery.TypedWorkload{Name: "middle-backend", Type: discovery.WorkloadTypeMCPServer},
 	).Return(backend3, nil)
 
 	discoverer := NewUnifiedBackendDiscoverer(mockWorkloadDiscoverer, mockGroups, nil)

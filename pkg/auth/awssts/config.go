@@ -81,6 +81,10 @@ type RoleMapping struct {
 	// Examples:
 	//   - "admins" in claims["groups"]
 	//   - claims["sub"] == "user123" && !("act" in claims)
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the role mapper is built.
 	// Mutually exclusive with Claim.
 	Matcher string `json:"matcher,omitempty" yaml:"matcher,omitempty"`
 

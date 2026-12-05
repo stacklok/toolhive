@@ -15,6 +15,8 @@
 package handlers
 
 import (
+	"crypto"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -48,9 +50,13 @@ type testSetupOptions struct {
 	HasStaticPrivateKeyJWTClients       bool
 	DisableTokenExchange                bool
 	JWTBearerGrantEnabled               bool
+	AuthorizationGrantProfiles          []string
 	SPIFFEX509ClientAuthentication      bool
 	SPIFFEJWTClientAuthentication       bool
 	SPIFFEClientCredentialsGrant        bool
+	// SigningKey and SigningKeyAlgorithm override the default RS256 key.
+	SigningKey          crypto.Signer
+	SigningKeyAlgorithm string
 }
 
 // testSetup creates a Handler with all dependencies for testing.
@@ -68,12 +74,15 @@ func testSetupWithOptions(t *testing.T, opts testSetupOptions) *Handler {
 		ctrl.Finish()
 	})
 
-	// Generate RSA key for testing
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
+	signingKey, signingAlg := opts.SigningKey, opts.SigningKeyAlgorithm
+	if signingKey == nil {
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		signingKey, signingAlg = rsaKey, "RS256"
+	}
 
 	secret := make([]byte, 32)
-	_, err = rand.Read(secret)
+	_, err := rand.Read(secret)
 	require.NoError(t, err)
 
 	cfg := &server.AuthorizationServerParams{
@@ -87,6 +96,7 @@ func testSetupWithOptions(t *testing.T, opts testSetupOptions) *Handler {
 		HasStaticPrivateKeyJWTClients:          opts.HasStaticPrivateKeyJWTClients,
 		DisableTokenExchange:                   opts.DisableTokenExchange,
 		JWTBearerGrantEnabled:                  opts.JWTBearerGrantEnabled,
+		AuthorizationGrantProfiles:             opts.AuthorizationGrantProfiles,
 		SupportsSPIFFEX509ClientAuthentication: opts.SPIFFEX509ClientAuthentication,
 		SupportsSPIFFEJWTClientAuthentication:  opts.SPIFFEJWTClientAuthentication,
 		SupportsSPIFFEClientCredentialsGrant:   opts.SPIFFEClientCredentialsGrant,
@@ -95,8 +105,8 @@ func testSetupWithOptions(t *testing.T, opts testSetupOptions) *Handler {
 		AuthCodeLifespan:                       time.Minute * 10,
 		HMACSecrets:                            servercrypto.NewHMACSecrets(secret),
 		SigningKeyID:                           "test-key-1",
-		SigningKeyAlgorithm:                    "RS256",
-		SigningKey:                             rsaKey,
+		SigningKeyAlgorithm:                    signingAlg,
+		SigningKey:                             signingKey,
 	}
 
 	oauth2Config, err := server.NewAuthorizationServerConfig(cfg)
@@ -277,6 +287,35 @@ func TestOIDCDiscoveryHandler(t *testing.T) {
 	assert.Contains(t, discovery.CodeChallengeMethodsSupported, "S256")
 	// Flag off: only "none" is advertised (exact-slice, not Contains).
 	assert.Equal(t, []string{sharedobauth.TokenEndpointAuthMethodNone}, discovery.TokenEndpointAuthMethodsSupported)
+}
+
+// TestDiscoveryHandlers_Ed25519SigningKey verifies that an Ed25519 signing key
+// is advertised as EdDSA in id_token_signing_alg_values_supported and served by
+// the JWKS endpoint as an OKP key, so validators can resolve it.
+func TestDiscoveryHandlers_Ed25519SigningKey(t *testing.T) {
+	t.Parallel()
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	handler := testSetupWithOptions(t, testSetupOptions{SigningKey: edKey, SigningKeyAlgorithm: "EdDSA"})
+
+	rec := httptest.NewRecorder()
+	handler.OIDCDiscoveryHandler(rec, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var discovery sharedobauth.OIDCDiscoveryDocument
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&discovery))
+	assert.Equal(t, []string{"EdDSA"}, discovery.IDTokenSigningAlgValuesSupported)
+
+	rec = httptest.NewRecorder()
+	handler.JWKSHandler(rec, httptest.NewRequest(http.MethodGet, "/.well-known/jwks.json", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var jwks struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&jwks))
+	require.Len(t, jwks.Keys, 1)
+	assert.Equal(t, "OKP", jwks.Keys[0]["kty"])
+	assert.Equal(t, "Ed25519", jwks.Keys[0]["crv"])
+	assert.Equal(t, "EdDSA", jwks.Keys[0]["alg"])
 }
 
 // TestDiscoveryHandlers_ConfidentialAuthMethods verifies both discovery endpoints
@@ -485,10 +524,16 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 		name                  string
 		disableTokenExchange  bool
 		jwtBearerGrantEnabled bool
+		grantProfiles         []string
 		clientCredentials     bool
 	}{
 		{name: "historical token exchange default"},
 		{name: "token exchange and JWT bearer", jwtBearerGrantEnabled: true},
+		{
+			name:                  "JWT bearer with WAG profile",
+			jwtBearerGrantEnabled: true,
+			grantProfiles:         []string{sharedobauth.GrantProfileWAG},
+		},
 		{name: "all inbound grants disabled", disableTokenExchange: true},
 		{name: "JWT bearer independent of token exchange", disableTokenExchange: true, jwtBearerGrantEnabled: true},
 		{name: "SPIFFE client credentials", clientCredentials: true},
@@ -498,6 +543,7 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 			handler := testSetupWithOptions(t, testSetupOptions{
 				DisableTokenExchange:         tc.disableTokenExchange,
 				JWTBearerGrantEnabled:        tc.jwtBearerGrantEnabled,
+				AuthorizationGrantProfiles:   tc.grantProfiles,
 				SPIFFEClientCredentialsGrant: tc.clientCredentials,
 			})
 
@@ -516,13 +562,18 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 					require.Equal(t, http.StatusOK, rec.Code)
 
 					var meta sharedobauth.AuthorizationServerMetadata
-					require.NoError(t, json.NewDecoder(rec.Body).Decode(&meta))
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &meta))
+					var raw map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
 					assert.Equal(t, !tc.disableTokenExchange,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeTokenExchange))
 					assert.Equal(t, tc.jwtBearerGrantEnabled,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeJWTBearer))
 					assert.Equal(t, tc.clientCredentials,
 						slices.Contains(meta.GrantTypesSupported, sharedobauth.GrantTypeClientCredentials))
+					assert.Equal(t, tc.grantProfiles, meta.AuthorizationGrantProfilesSupported)
+					_, profilesPresent := raw["authorization_grant_profiles_supported"]
+					assert.Equal(t, len(tc.grantProfiles) > 0, profilesPresent)
 				})
 			}
 		})

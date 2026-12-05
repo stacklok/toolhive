@@ -1314,6 +1314,88 @@ func TestMiddlewareDetectsJSONRPCErrors(t *testing.T) {
 	})
 }
 
+// TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer covers responses the
+// detection prefix cannot hold in full, with and without IncludeResponseData,
+// whose rw.body keeps only writes that fit under MaxDataSize.
+func TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer(t *testing.T) {
+	t.Parallel()
+
+	// errorBody returns a JSON-RPC error response of exactly size bytes.
+	errorBody := func(size int) string {
+		const envelope = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":""}}`
+		return `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` +
+			strings.Repeat("a", size-len(envelope)) + `"}}`
+	}
+
+	// wantMessage is false when the message is cut off by the buffer and is
+	// recorded empty.
+	tests := []struct {
+		name        string
+		writes      []string
+		wantOutcome string
+		wantMessage bool
+	}{
+		{name: "error one byte under the buffer", writes: []string{errorBody(errorDetectionBufferSize - 1)}, wantOutcome: OutcomeApplicationError, wantMessage: true},
+		{name: "error filling the buffer", writes: []string{errorBody(errorDetectionBufferSize)}, wantOutcome: OutcomeApplicationError, wantMessage: true},
+		{name: "error one byte over the buffer", writes: []string{errorBody(errorDetectionBufferSize + 1)}, wantOutcome: OutcomeApplicationError, wantMessage: true}, // only the closing brace is cut
+		{name: "error larger than MaxDataSize", writes: []string{errorBody(2048)}, wantOutcome: OutcomeApplicationError},
+		{
+			name: "error written in chunks past MaxDataSize",
+			writes: func() []string {
+				body := errorBody(1200)
+				return []string{body[:300], body[300:]}
+			}(),
+			wantOutcome: OutcomeApplicationError,
+		},
+		{
+			name:        "error after leading whitespace",
+			writes:      []string{"\n" + errorBody(100)},
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: true,
+		},
+		{
+			name: "large result with a nested error key",
+			writes: []string{`{"jsonrpc":"2.0","id":1,"result":{"error":{"code":-32000,"message":"x"},"text":"` +
+				strings.Repeat("a", 2048) + `"}}`},
+			wantOutcome: OutcomeSuccess,
+		},
+	}
+
+	for _, includeResponseData := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/includeResponseData=%t", tt.name, includeResponseData), func(t *testing.T) {
+				t.Parallel()
+				auditor, logBuf := newBufferAuditorWithConfig(t, &Config{IncludeResponseData: includeResponseData, MaxDataSize: 1024})
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					for _, chunk := range tt.writes {
+						_, err := w.Write([]byte(chunk))
+						require.NoError(t, err)
+					}
+				})
+
+				rr := httptest.NewRecorder()
+				auditor.Middleware(handler).ServeHTTP(rr, newToolsCallRequest())
+
+				assert.Equal(t, strings.Join(tt.writes, ""), rr.Body.String())
+				events := decodeAuditEvents(t, logBuf)
+				require.Len(t, events, 1)
+				assert.Equal(t, tt.wantOutcome, events[0]["outcome"])
+				if tt.wantOutcome == OutcomeApplicationError {
+					extra, ok := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+					require.True(t, ok, "metadata.extra missing")
+					assert.EqualValues(t, -32000, extra["jsonrpc_error_code"])
+					if tt.wantMessage {
+						assert.NotEmpty(t, extra["jsonrpc_error_message"])
+					} else {
+						assert.Empty(t, extra["jsonrpc_error_message"])
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestAuditLoggerLevelFormat(t *testing.T) {
 	t.Parallel()
 
@@ -1473,6 +1555,69 @@ func TestMiddlewareAuditsInnerChainOutcomes(t *testing.T) {
 		require.Len(t, events, 1)
 		assert.Equal(t, OutcomeDenied, events[0]["outcome"],
 			"an authz refusal before message-level authorization must audit as denied, not a generic 400 failure")
+	})
+
+	t.Run("a denial reason from an inner middleware is recorded", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok {
+				marker.Denied = true
+				marker.Reason = "token_reused"
+			}
+			http.Error(w, "forbidden", http.StatusForbidden)
+		})
+		auditor.Middleware(refuse).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+		events := decodeAuditEvents(t, logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, OutcomeDenied, events[0]["outcome"])
+		metadata, ok := events[0]["metadata"].(map[string]any)
+		require.True(t, ok)
+		extra, ok := metadata["extra"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "token_reused", extra[MetadataExtraKeyDenialReason])
+	})
+
+	t.Run("a denial reason on a refused stream open is recorded", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok {
+				marker.Denied = true
+				marker.Reason = "token_expired"
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		req.Header.Set("Accept", "text/event-stream")
+		auditor.Middleware(refuse).ServeHTTP(httptest.NewRecorder(), req)
+
+		events := decodeAuditEvents(t, logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, EventTypeSSEConnection, events[0]["type"])
+		assert.Equal(t, OutcomeDenied, events[0]["outcome"])
+		metadata, ok := events[0]["metadata"].(map[string]any)
+		require.True(t, ok)
+		extra, ok := metadata["extra"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "token_expired", extra[MetadataExtraKeyDenialReason])
+	})
+
+	t.Run("a denial without a reason records none", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		refuse := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		})
+		auditor.Middleware(refuse).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+		events := decodeAuditEvents(t, logBuf)
+		require.Len(t, events, 1)
+		assert.NotContains(t, encodeAuditEvent(t, events[0]), MetadataExtraKeyDenialReason)
 	})
 
 	t.Run("event type comes from inner parser via holder", func(t *testing.T) {
@@ -1824,4 +1969,58 @@ func TestStreamOpenAuditEvents(t *testing.T) {
 		assert.False(t, exists,
 			"an authenticated non-delegated identity must not produce a delegation member on the stream-open path")
 	})
+}
+
+func encodeAuditEvent(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func TestAddMetadataAdmittedAfterExpiry(t *testing.T) {
+	t.Parallel()
+	auditor, err := NewAuditorWithTransport(&Config{}, "http")
+	require.NoError(t, err)
+	rw := &responseWriter{ResponseWriter: httptest.NewRecorder()}
+	entry := map[string]any{"type": "https://toolhive.dev/mcp_tool_call", "operation_id": "op-7"}
+
+	for name, tc := range map[string]struct {
+		identity      *auth.Identity
+		wantMarked    bool
+		wantOperation any
+	}{
+		"admitted with an operation ID": {
+			identity: &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{
+					"authorization_details": []any{map[string]any{"type": "other"}, entry},
+				}},
+				AdmittedAfterExpiry: time.Now().Add(-time.Minute),
+			},
+			wantMarked: true, wantOperation: "op-7",
+		},
+		"admitted without an entry": {
+			identity:   &auth.Identity{AdmittedAfterExpiry: time.Now().Add(-time.Minute)},
+			wantMarked: true,
+		},
+		"valid token": {
+			identity: &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{
+				"authorization_details": []any{entry},
+			}}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			event := NewAuditEvent("test", EventSource{}, OutcomeSuccess, map[string]string{}, "test")
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req = req.WithContext(auth.WithIdentity(req.Context(), tc.identity))
+			auditor.addMetadata(event, req, time.Millisecond, rw)
+			marked, ok := event.Metadata.Extra[MetadataExtraKeyAdmittedAfterExpiry]
+			assert.Equal(t, tc.wantMarked, ok)
+			if tc.wantMarked {
+				assert.Equal(t, true, marked)
+			}
+			assert.Equal(t, tc.wantOperation, event.Metadata.Extra[MetadataExtraKeyOperationID])
+		})
+	}
 }

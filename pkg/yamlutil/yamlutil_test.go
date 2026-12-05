@@ -202,3 +202,117 @@ func TestMappingValue(t *testing.T) {
 	assert.Nil(t, MappingValue(MappingValue(doc, "list"), "a"))
 	assert.Nil(t, MappingValue(nil, "info"))
 }
+
+// aliasBomb returns a list of one anchored string of size bytes followed by
+// n aliases to it: a small document that expands to about size*n bytes.
+func aliasBomb(size, n int) string {
+	return "list:\n- &p \"" + strings.Repeat("A", size) + "\"\n" + strings.Repeat("- *p\n", n)
+}
+
+// nestedAliasBomb returns a document of depth levels, each a list of ten
+// aliases to the level before: it expands to 10^depth scalars.
+func nestedAliasBomb(depth int) string {
+	var b strings.Builder
+	b.WriteString("l0: &l0 [lol]\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "l%d: &l%d [%s]\n", i, i,
+			strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*l%d,", i-1), 10), ","))
+	}
+	return b.String()
+}
+
+func TestCheckExpandedSize(t *testing.T) {
+	t.Parallel()
+
+	const limit = 1 << 20
+
+	tests := []struct {
+		name    string
+		data    string
+		limit   int
+		wantErr string
+	}{
+		{
+			name:  "document without aliases",
+			data:  "version: \"1.0\"\ntype: cedarv1\ncedar:\n  policies:\n  - permit(principal, action, resource);\n",
+			limit: limit,
+		},
+		{
+			name:  "small aliases and merge keys",
+			data:  "base: &b {author: x, team: y}\nlist: [*b, *b]\nm:\n  <<: *b\n  team: z\n",
+			limit: limit,
+		},
+		{
+			name:  "empty document",
+			data:  "",
+			limit: limit,
+		},
+		{
+			// Document node (1) + scalar "a" (2).
+			name:  "weight at limit",
+			data:  "a",
+			limit: 3,
+		},
+		{
+			name:    "weight one over limit",
+			data:    "a",
+			limit:   2,
+			wantErr: "document is larger than 2 bytes with its aliases expanded",
+		},
+		{
+			// About 200 KiB of input; 200 MB once expanded. The yaml
+			// packages' alias ratio checks accept it.
+			name:    "flat aliases to one large scalar",
+			data:    aliasBomb(20<<10, 10000),
+			limit:   limit,
+			wantErr: "with its aliases expanded",
+		},
+		{
+			name:    "nested aliases",
+			data:    nestedAliasBomb(9),
+			limit:   limit,
+			wantErr: "with its aliases expanded",
+		},
+		{
+			name: "merge keys",
+			data: "a: &a {k: \"" + strings.Repeat("A", 20<<10) + "\"}\n" +
+				mergeKeyMappings(100),
+			limit:   limit,
+			wantErr: "with its aliases expanded",
+		},
+		{
+			name:    "alias to its own anchor",
+			data:    "a: &a [*a]\n",
+			limit:   limit,
+			wantErr: `anchor "a" contains an alias to itself`,
+		},
+		{
+			name:    "syntax error",
+			data:    "a: [unclosed\n",
+			limit:   limit,
+			wantErr: "yaml:",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := CheckExpandedSize([]byte(tt.data), tt.limit)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// mergeKeyMappings returns n mappings that each merge the anchor a.
+func mergeKeyMappings(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "m%d: {<<: *a}\n", i)
+	}
+	return b.String()
+}

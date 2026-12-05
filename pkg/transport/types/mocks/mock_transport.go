@@ -14,9 +14,9 @@ import (
 	http "net/http"
 	reflect "reflect"
 
-	upstreamtoken "github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	types "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/types"
 	keys "github.com/stacklok/toolhive/pkg/authserver/server/keys"
-	types "github.com/stacklok/toolhive/pkg/transport/types"
+	types0 "github.com/stacklok/toolhive/pkg/transport/types"
 	gomock "go.uber.org/mock/gomock"
 	jsonrpc2 "golang.org/x/exp/jsonrpc2"
 	oauth2 "golang.org/x/oauth2"
@@ -61,10 +61,10 @@ func (mr *MockMiddlewareMockRecorder) Close() *gomock.Call {
 }
 
 // Handler mocks base method.
-func (m *MockMiddleware) Handler() types.MiddlewareFunction {
+func (m *MockMiddleware) Handler() types0.MiddlewareFunction {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Handler")
-	ret0, _ := ret[0].(types.MiddlewareFunction)
+	ret0, _ := ret[0].(types0.MiddlewareFunction)
 	return ret0
 }
 
@@ -99,7 +99,7 @@ func (m *MockMiddlewareRunner) EXPECT() *MockMiddlewareRunnerMockRecorder {
 }
 
 // AddMiddleware mocks base method.
-func (m *MockMiddlewareRunner) AddMiddleware(name string, middleware types.Middleware) {
+func (m *MockMiddlewareRunner) AddMiddleware(name string, middleware types0.Middleware) {
 	m.ctrl.T.Helper()
 	m.ctrl.Call(m, "AddMiddleware", name, middleware)
 }
@@ -111,10 +111,10 @@ func (mr *MockMiddlewareRunnerMockRecorder) AddMiddleware(name, middleware any) 
 }
 
 // GetConfig mocks base method.
-func (m *MockMiddlewareRunner) GetConfig() types.RunnerConfig {
+func (m *MockMiddlewareRunner) GetConfig() types0.RunnerConfig {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetConfig")
-	ret0, _ := ret[0].(types.RunnerConfig)
+	ret0, _ := ret[0].(types0.RunnerConfig)
 	return ret0
 }
 
@@ -139,10 +139,10 @@ func (mr *MockMiddlewareRunnerMockRecorder) GetKeyProvider() *gomock.Call {
 }
 
 // GetUpstreamTokenReader mocks base method.
-func (m *MockMiddlewareRunner) GetUpstreamTokenReader() upstreamtoken.TokenReader {
+func (m *MockMiddlewareRunner) GetUpstreamTokenReader() types.TokenReader {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetUpstreamTokenReader")
-	ret0, _ := ret[0].(upstreamtoken.TokenReader)
+	ret0, _ := ret[0].(types.TokenReader)
 	return ret0
 }
 
@@ -268,10 +268,10 @@ func (mr *MockTransportMockRecorder) IsRunning() *gomock.Call {
 }
 
 // Mode mocks base method.
-func (m *MockTransport) Mode() types.TransportType {
+func (m *MockTransport) Mode() types0.TransportType {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Mode")
-	ret0, _ := ret[0].(types.TransportType)
+	ret0, _ := ret[0].(types0.TransportType)
 	return ret0
 }
 
@@ -296,7 +296,7 @@ func (mr *MockTransportMockRecorder) ProxyPort() *gomock.Call {
 }
 
 // SetOnHealthCheckFailed mocks base method.
-func (m *MockTransport) SetOnHealthCheckFailed(callback types.HealthCheckFailedCallback) {
+func (m *MockTransport) SetOnHealthCheckFailed(callback types0.HealthCheckFailedCallback) {
 	m.ctrl.T.Helper()
 	m.ctrl.Call(m, "SetOnHealthCheckFailed", callback)
 }
@@ -307,8 +307,20 @@ func (mr *MockTransportMockRecorder) SetOnHealthCheckFailed(callback any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetOnHealthCheckFailed", reflect.TypeOf((*MockTransport)(nil).SetOnHealthCheckFailed), callback)
 }
 
+// SetOnHealthCheckRecovered mocks base method.
+func (m *MockTransport) SetOnHealthCheckRecovered(callback types0.HealthCheckRecoveredCallback) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetOnHealthCheckRecovered", callback)
+}
+
+// SetOnHealthCheckRecovered indicates an expected call of SetOnHealthCheckRecovered.
+func (mr *MockTransportMockRecorder) SetOnHealthCheckRecovered(callback any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetOnHealthCheckRecovered", reflect.TypeOf((*MockTransport)(nil).SetOnHealthCheckRecovered), callback)
+}
+
 // SetOnUnauthorizedResponse mocks base method.
-func (m *MockTransport) SetOnUnauthorizedResponse(callback types.UnauthorizedResponseCallback) {
+func (m *MockTransport) SetOnUnauthorizedResponse(callback types0.UnauthorizedResponseCallback) {
 	m.ctrl.T.Helper()
 	m.ctrl.Call(m, "SetOnUnauthorizedResponse", callback)
 }

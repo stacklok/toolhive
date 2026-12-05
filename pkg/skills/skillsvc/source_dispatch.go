@@ -7,10 +7,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-
-	nameref "github.com/google/go-containerregistry/pkg/name"
+	"strings"
 
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 )
@@ -20,10 +20,14 @@ import (
 type sourceOps[T any] struct {
 	// git handles a git:// reference.
 	git func(ctx context.Context, gitURL string) (T, error)
-	// oci handles a direct OCI reference.
-	oci func(ctx context.Context, ref nameref.Reference) (T, error)
+	// local handles a registry-less local OCI reference (e.g. "my-skill:v0.1.0",
+	// "org/my-skill:v0.1.0", "org/my-skill"). When nil, local references
+	// return 404 (subject to the ambiguous "namespace/name" catalogue fallback).
+	local func(ctx context.Context, ref oci.Reference) (T, error)
+	// oci handles a registry-qualified OCI reference (e.g. "ghcr.io/org/skill:v1").
+	oci func(ctx context.Context, ref oci.Reference) (T, error)
 	// registry handles a source resolved through the registry catalogue
-	// (either the OCI ambiguity fallback or a plain-name lookup).
+	// (either the ambiguous "namespace/name" fallback or a plain-name lookup).
 	registry func(ctx context.Context, resolved *registryResolveResult) (T, error)
 	// plainName, when non-nil, handles a validated bare skill name instead
 	// of the default registry lookup — for callers with a richer flow
@@ -32,19 +36,17 @@ type sourceOps[T any] struct {
 }
 
 // dispatchSource is the single source of truth for how a skill source
-// string is routed: git prefix first (unambiguous), then OCI-shaped
-// references — with a registry-catalogue fallback when a direct OCI
-// operation fails for an *ambiguous* "namespace/name" (see
-// isUnambiguousOCIRef) — and finally validated plain skill names via the
-// registry. Install and upgrade's re-resolution previously each maintained
-// their own copy of this sequence, and the two drifted (the upgrade copy
-// lost the fallback branch entirely); every consumer must go through this
-// function so they cannot diverge again.
+// string is routed: git prefix first (unambiguous), then structured OCI
+// references (split cleanly into registry-less local references and
+// registry-qualified remote references, with a registry-catalogue fallback
+// when an ambiguous tag-less "namespace/name" misses), and finally validated
+// plain skill names. Every consumer (Install, Upgrade) goes through this
+// function so routing cannot diverge.
 //
-// Fallback error precedence: when the direct OCI operation fails and the
+// Fallback error precedence: when the direct local/OCI operation fails and the
 // registry lookup itself errors, the registry error wins (it is the more
 // actionable signal); when the registry simply has no match, the original
-// OCI error is returned.
+// local/OCI error is returned.
 func dispatchSource[T any](ctx context.Context, s *service, source string, ops sourceOps[T]) (T, error) {
 	var zero T
 
@@ -52,31 +54,45 @@ func dispatchSource[T any](ctx context.Context, s *service, source string, ops s
 		return ops.git(ctx, source)
 	}
 
-	ref, isOCI, err := parseOCIReference(source)
-	if err != nil {
-		return zero, httperr.WithCode(
-			fmt.Errorf("invalid OCI reference %q: %w", source, err),
-			http.StatusBadRequest,
+	if strings.ContainsAny(source, "/:@") {
+		ref, err := oci.ParseRef(source)
+		if err != nil {
+			return zero, httperr.WithCode(
+				fmt.Errorf("invalid OCI reference %q: %w", source, err),
+				http.StatusBadRequest,
+			)
+		}
+
+		var (
+			result    T
+			directErr error
 		)
-	}
-	if isOCI {
-		result, ociErr := ops.oci(ctx, ref)
-		if ociErr == nil {
+		if ref.IsLocal() {
+			if ops.local != nil {
+				result, directErr = ops.local(ctx, ref)
+			} else {
+				directErr = localBuildNotFoundError(ref.Raw)
+			}
+		} else {
+			result, directErr = ops.oci(ctx, ref)
+		}
+		if directErr == nil {
 			return result, nil
 		}
-		// Direct OCI failed — an ambiguous "namespace/name" may be a
-		// registry catalogue name. Names that are unambiguously OCI
-		// (digest, explicit tag, or multi-segment path) must not trigger a
-		// registry search.
-		if isUnambiguousOCIRef(source, ref) {
-			return zero, ociErr
+
+		// Direct local/OCI resolution failed — an ambiguous tag-less
+		// "namespace/name" (e.g. "io.github.stacklok/skill" or "myorg/skill")
+		// may be a registry catalogue name. References with an explicit tag,
+		// digest, or more than one '/' never trigger a registry search.
+		if !isAmbiguousCatalogCandidate(ref) {
+			return zero, directErr
 		}
 		resolved, regErr := s.resolveFromRegistry(source)
 		if regErr != nil {
 			return zero, regErr
 		}
 		if resolved == nil {
-			return zero, ociErr
+			return zero, directErr
 		}
 		return ops.registry(ctx, resolved)
 	}

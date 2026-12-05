@@ -5,6 +5,7 @@ package pluginsvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,14 +14,15 @@ import (
 	"path/filepath"
 	"strings"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	orasregistry "oras.land/oras-go/v2/registry"
 
 	"github.com/stacklok/toolhive-core/container/signer"
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	"github.com/stacklok/toolhive/pkg/container/images"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 )
 
@@ -47,8 +49,9 @@ func (*service) Validate(_ context.Context, path string) (*plugins.ValidationRes
 }
 
 // Build packages a plugin directory into a local OCI artifact. Mirrors
-// skillsvc.Build: validateLocalPath → packager.Package → tag resolution →
-// tagAsLocalBuild.
+// skillsvc.Build: validateLocalPath → oci.ValidateBuildTagInput →
+// packager.Package → oci.ResolveBuildTag → collision check →
+// oci.TagAsLocalBuild.
 func (s *service) Build(ctx context.Context, opts plugins.BuildOptions) (*plugins.BuildResult, error) {
 	if s.packager == nil || s.ociStore == nil {
 		return nil, httperr.WithCode(
@@ -59,6 +62,12 @@ func (s *service) Build(ctx context.Context, opts plugins.BuildOptions) (*plugin
 	if err := validateLocalPath(opts.Path); err != nil {
 		return nil, err
 	}
+	// Fail fast before packaging so invalid tag syntax or digest references
+	// never leave orphaned blobs in the local OCI store.
+	if err := oci.ValidateBuildTagInput(opts.Tag); err != nil {
+		return nil, err
+	}
+
 	result, err := s.packager.Package(ctx, opts.Path, ociplugins.DefaultPackageOptions())
 	if err != nil {
 		// User-input failures (missing manifest, bad manifest, symlinks,
@@ -76,33 +85,33 @@ func (s *service) Build(ctx context.Context, opts plugins.BuildOptions) (*plugin
 		return nil, fmt.Errorf("packaging plugin: %w", err)
 	}
 
-	// Tag resolution precedence:
-	// 1. Explicit tag from BuildOptions.Tag
-	// 2. Plugin name from the parsed config (plugin.json)
-	// 3. No tag — use raw digest as the reference
-	tag := func() string {
-		if opts.Tag != "" {
-			return opts.Tag
-		}
-		if result.Config != nil && result.Config.Name != "" {
+	artifactName := func() string {
+		if result.Config != nil {
 			return result.Config.Name
 		}
 		return ""
 	}()
 
-	if tag != "" {
-		if err := validateOCITagOrReference(tag); err != nil {
-			return nil, err
-		}
+	tag, err := oci.ResolveBuildTag(opts.Tag, artifactName)
+	if err != nil {
+		return nil, err
 	}
 
 	if tag != "" {
+		// Note: checkBuildTagCollision and TagAsLocalBuild are not serialized
+		// under a store-wide lock, so two concurrent builds targeting the exact
+		// same tag can race (last writer wins).
+		if !opts.Force {
+			if collisionErr := s.checkBuildTagCollision(ctx, tag, artifactName); collisionErr != nil {
+				return nil, collisionErr
+			}
+		}
 		// Tag the artifact and stamp the local-build marker on the root-index
 		// descriptor entry so ListBuilds can distinguish this tag from ones
 		// created by OCI pulls (install, content preview). The marker lives at
 		// the descriptor level in index.json, not in the manifest blob, so it
 		// doesn't change the artifact digest and is not carried across push.
-		if tagErr := tagAsLocalBuild(ctx, s.ociStore, result.IndexDigest, tag); tagErr != nil {
+		if tagErr := oci.TagAsLocalBuild(ctx, s.ociStore, result.IndexDigest, tag); tagErr != nil {
 			return nil, fmt.Errorf("tagging artifact: %w", tagErr)
 		}
 	}
@@ -137,13 +146,18 @@ func (s *service) Push(ctx context.Context, opts plugins.PushOptions) error {
 	if err := plugins.ValidatePushSigning(opts); err != nil {
 		return err
 	}
+	parsedRef, err := oci.ValidatePushReference(opts.Reference)
+	if err != nil {
+		return err
+	}
+	pushRef := parsedRef.String()
 	if !opts.NoSign {
-		if err := validateSignedDestination(opts.Reference); err != nil {
+		if err := validateSignedDestination(pushRef); err != nil {
 			return err
 		}
 	}
 
-	d, err := s.ociStore.Resolve(ctx, opts.Reference)
+	d, err := s.resolveLocalTagForPush(ctx, opts.Reference, pushRef)
 	if err != nil {
 		slog.Debug("failed to resolve OCI reference", "reference", opts.Reference, "error", err)
 		return httperr.WithCode(
@@ -155,11 +169,12 @@ func (s *service) Push(ctx context.Context, opts plugins.PushOptions) error {
 	// An unsigned push has no ordering constraint to respect: there is no
 	// signature the requested reference could be published ahead of.
 	if opts.NoSign {
-		if err := s.registry.Push(ctx, s.ociStore, d, opts.Reference); err != nil {
+		if err := s.registry.Push(ctx, s.ociStore, d, pushRef); err != nil {
 			return fmt.Errorf("pushing to registry: %w", err)
 		}
 		return nil
 	}
+	opts.Reference = pushRef
 	return s.pushSigned(ctx, opts, d)
 }
 
@@ -259,7 +274,7 @@ func (s *service) ListBuilds(ctx context.Context) ([]plugins.LocalBuild, error) 
 
 	builds := make([]plugins.LocalBuild, 0, len(tags))
 	for _, tag := range tags {
-		local, markerErr := isLocalBuild(ctx, s.ociStore, tag)
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, tag)
 		if markerErr != nil {
 			slog.Debug("failed to read local-build marker", "tag", tag, "error", markerErr)
 			continue
@@ -315,6 +330,91 @@ func (s *service) DeleteBuild(ctx context.Context, tag string) error {
 		)
 	}
 	return s.ociStore.DeleteBuild(ctx, tag)
+}
+
+// checkBuildTagCollision verifies that tagging the local OCI store with tag
+// will not overwrite a build belonging to a different plugin or an unrelated
+// artifact. Retagging the same plugin — including over an unmarked pull-cache
+// tag at a registry-qualified reference (the build -> push -> install ->
+// rebuild workflow) — is allowed without --force.
+func (s *service) checkBuildTagCollision(ctx context.Context, tag, buildingPluginName string) error {
+	existingDigest, err := s.ociStore.Resolve(ctx, tag)
+	if err != nil {
+		return nil
+	}
+
+	local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, tag)
+	if (markerErr != nil || !local) && !oci.IsRegistryReference(tag) {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"tag %q already exists in the local store and is not a local plugin build; pass --force to overwrite",
+				tag,
+			),
+			http.StatusConflict,
+		)
+	}
+
+	existingName := s.extractPluginNameFromDigest(ctx, existingDigest)
+	if existingName == "" {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"tag %q already exists in the local store for an unknown artifact; pass --force to overwrite",
+				tag,
+			),
+			http.StatusConflict,
+		)
+	}
+
+	if existingName != buildingPluginName {
+		return httperr.WithCode(
+			fmt.Errorf(
+				"tag %q already points to a build of plugin %q (building %q); pass --force to overwrite",
+				tag, existingName, buildingPluginName,
+			),
+			http.StatusConflict,
+		)
+	}
+	return nil
+}
+
+// extractPluginNameFromDigest returns the plugin name recorded on the OCI
+// index or manifest annotations (falling back to the image config labels), or
+// empty string if the artifact is not a readable plugin artifact.
+func (s *service) extractPluginNameFromDigest(ctx context.Context, d digest.Digest) string {
+	if isPlugin, typeErr := s.isPluginArtifact(ctx, d); typeErr != nil || !isPlugin {
+		return ""
+	}
+	isIndex, err := s.ociStore.IsIndex(ctx, d)
+	if err == nil {
+		if isIndex {
+			if idx, idxErr := s.ociStore.GetIndex(ctx, d); idxErr == nil {
+				if name := idx.Annotations[ociplugins.AnnotationPluginName]; name != "" {
+					return name
+				}
+			}
+		} else if manifestBytes, mErr := s.ociStore.GetManifest(ctx, d); mErr == nil {
+			var manifest ocispec.Manifest
+			if json.Unmarshal(manifestBytes, &manifest) == nil {
+				if name := manifest.Annotations[ociplugins.AnnotationPluginName]; name != "" {
+					return name
+				}
+			}
+		}
+	}
+	if _, cfg, extractErr := s.extractPluginOCIContent(ctx, d); extractErr == nil && cfg != nil {
+		return cfg.Name
+	}
+	return ""
+}
+
+// resolveLocalTagForPush resolves rawRef in the local store, falling back to
+// normalizedRef (e.g. appending ":latest" for a tag-less registry ref).
+func (s *service) resolveLocalTagForPush(ctx context.Context, rawRef, normalizedRef string) (digest.Digest, error) {
+	d, err := s.ociStore.Resolve(ctx, rawRef)
+	if err == nil || normalizedRef == rawRef {
+		return d, err
+	}
+	return s.ociStore.Resolve(ctx, normalizedRef)
 }
 
 // validateSignedDestination rejects a digest-pinned destination for a signed
@@ -384,32 +484,6 @@ func validateLocalPath(path string) error {
 		if segment == ".." {
 			return httperr.WithCode(errors.New("path must not contain '..' traversal segments"), http.StatusBadRequest)
 		}
-	}
-	return nil
-}
-
-// validateOCITagOrReference accepts either a bare OCI tag ("v1.0.0") or a full
-// OCI reference ("ghcr.io/org/repo:v1.0.0"). The --tag flag in `thv plugin
-// build` supports both forms (matching `docker build -t` semantics), so we
-// route to the appropriate parser based on the presence of '/', ':', or '@'.
-// Mirror skillsvc.validateOCITagOrReference.
-func validateOCITagOrReference(value string) error {
-	if strings.ContainsAny(value, "/:@") {
-		// Looks like a full OCI reference — validate as such.
-		if _, err := nameref.ParseReference(value, nameref.StrictValidation); err != nil {
-			return httperr.WithCode(
-				fmt.Errorf("invalid OCI reference or tag %q: %w", value, err),
-				http.StatusBadRequest,
-			)
-		}
-		return nil
-	}
-	// Bare tag — construct a dummy reference to validate the tag portion.
-	if _, err := nameref.NewTag("dummy.invalid/repo:"+value, nameref.StrictValidation); err != nil {
-		return httperr.WithCode(
-			fmt.Errorf("invalid OCI reference or tag %q: %w", value, err),
-			http.StatusBadRequest,
-		)
 	}
 	return nil
 }

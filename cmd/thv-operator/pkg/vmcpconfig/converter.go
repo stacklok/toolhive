@@ -5,6 +5,7 @@
 package vmcpconfig
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 
@@ -129,6 +130,10 @@ func (c *Converter) Convert(
 	if len(vmcp.Spec.PassthroughHeaders) > 0 {
 		config.PassthroughHeaders = vmcp.Spec.PassthroughHeaders
 	}
+
+	// Promoted top-level field. Admission rejects setting it together with
+	// spec.config.instructions, which otherwise passes through as is.
+	config.Instructions = cmp.Or(vmcp.Spec.Instructions.DeepCopy(), config.Instructions)
 
 	// Override name with the CR name (authoritative source)
 	config.Name = vmcp.Name
@@ -289,12 +294,13 @@ func (c *Converter) resolveAuthzConfigRef(
 	}
 
 	authz := &vmcpconfig.AuthzConfig{
-		Type:            "cedar",
-		Policies:        opts.Policies,
-		EntitiesJSON:    opts.EntitiesJSON,
-		GroupClaimName:  opts.GroupClaimName,
-		RoleClaimName:   opts.RoleClaimName,
-		GroupEntityType: opts.GroupEntityType,
+		Type:              "cedar",
+		Policies:          opts.Policies,
+		EntitiesJSON:      opts.EntitiesJSON,
+		GroupClaimName:    opts.GroupClaimName,
+		RoleClaimName:     opts.RoleClaimName,
+		GroupEntityType:   opts.GroupEntityType,
+		MultiValuedClaims: opts.MultiValuedClaims,
 	}
 
 	// PrimaryUpstreamProvider is an auth-server (control-plane) property resolved
@@ -312,11 +318,13 @@ func (c *Converter) resolveAuthzConfigRef(
 // convertAuthzConfig resolves the AuthzConfig from either the inline spec or a
 // referenced ConfigMap and applies spec-level overrides for the source-agnostic
 // Cedar JWT-claim mapping fields (GroupClaimName, RoleClaimName,
-// GroupEntityType). PrimaryUpstreamProvider lives on
-// spec.authServerConfig.primaryUpstreamProvider and is resolved separately by
-// resolvePrimaryUpstreamProvider. The ConfigMap path uses the shared loader so
-// the same fetch/parse/validate path is exercised here as in the
-// MCPServer/MCPRemoteProxy runner flow.
+// GroupEntityType, MultiValuedClaims) through
+// controllerutil.ApplyClaimMappingOverridesToOptions, the same precedence
+// helper the MCPServer/MCPRemoteProxy runner path uses. PrimaryUpstreamProvider
+// lives on spec.authServerConfig.primaryUpstreamProvider and is resolved
+// separately by resolvePrimaryUpstreamProvider. The ConfigMap path uses the
+// shared loader so the same fetch/parse/validate path is exercised here as in
+// the runner flow.
 func (c *Converter) convertAuthzConfig(
 	ctx context.Context,
 	vmcp *mcpv1beta1.VirtualMCPServer,
@@ -327,6 +335,11 @@ func (c *Converter) convertAuthzConfig(
 	// source the policies are loaded from. Unknown values are rejected by the
 	// default arm of the switch below.
 	authz := &vmcpconfig.AuthzConfig{Type: "cedar"}
+
+	// Inline sources carry no claim-mapping baseline, so only the spec-level
+	// fields apply. The ConfigMap arm replaces this with the ConfigMap values
+	// overlaid by the spec.
+	claimMapping := controllerutil.ApplyClaimMappingOverridesToOptions(nil, authzRef)
 
 	// Pull policy content from the chosen source.
 	switch authzRef.Type {
@@ -348,13 +361,13 @@ func (c *Converter) convertAuthzConfig(
 		}
 		authz.Policies = opts.Policies
 		authz.EntitiesJSON = opts.EntitiesJSON
-		// ConfigMap-supplied JWT-claim mapping values are the default; spec-level
-		// overrides apply below. PrimaryUpstreamProvider is an auth-server property
-		// (spec.authServerConfig.primaryUpstreamProvider) so it is not read from
-		// the ConfigMap payload here.
-		authz.GroupClaimName = opts.GroupClaimName
-		authz.RoleClaimName = opts.RoleClaimName
-		authz.GroupEntityType = opts.GroupEntityType
+		// ConfigMap-supplied JWT-claim mapping values are the baseline and the
+		// spec wins when both are set: the spec is the control-plane source of
+		// truth and the ConfigMap is data-plane content that may be written by
+		// an external controller. PrimaryUpstreamProvider is an auth-server
+		// property (spec.authServerConfig.primaryUpstreamProvider) so it is not
+		// read from the ConfigMap payload here.
+		claimMapping = controllerutil.ApplyClaimMappingOverridesToOptions(opts, authzRef)
 
 	default:
 		// Defense in depth. The CRD enum (configMap;inline) blocks unknown
@@ -366,19 +379,10 @@ func (c *Converter) convertAuthzConfig(
 		return nil, fmt.Errorf("unsupported authz config type %q", authzRef.Type)
 	}
 
-	// Spec-level overrides for source-agnostic fields. Spec wins over ConfigMap
-	// when both are set — the spec is the control-plane source of truth and the
-	// ConfigMap is data-plane content that may be written by an external
-	// controller.
-	if authzRef.GroupClaimName != "" {
-		authz.GroupClaimName = authzRef.GroupClaimName
-	}
-	if authzRef.RoleClaimName != "" {
-		authz.RoleClaimName = authzRef.RoleClaimName
-	}
-	if authzRef.GroupEntityType != "" {
-		authz.GroupEntityType = authzRef.GroupEntityType
-	}
+	authz.GroupClaimName = claimMapping.GroupClaimName
+	authz.RoleClaimName = claimMapping.RoleClaimName
+	authz.GroupEntityType = claimMapping.GroupEntityType
+	authz.MultiValuedClaims = claimMapping.MultiValuedClaims
 
 	if err := c.resolvePrimaryUpstreamProvider(vmcp, authz); err != nil {
 		return nil, err
@@ -499,6 +503,8 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		Issuer:                          resolved.Issuer,
 		ClientID:                        resolved.ClientID,
 		Audience:                        resolved.Audience,
+		RequiredSubject:                 resolved.RequiredSubject,
+		RequiredSubjectPrefix:           resolved.RequiredSubjectPrefix,
 		Resource:                        resolved.ResourceURL,
 		JWKSURL:                         resolved.JWKSURL,
 		IntrospectionURL:                resolved.IntrospectionURL,
@@ -507,6 +513,8 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		InsecureAllowHTTP:               resolved.InsecureAllowHTTP,
 		Scopes:                          resolved.Scopes,
 		CABundlePath:                    resolved.ThvCABundlePath,
+		JWKSAuthTokenPath:               resolved.JWKSAuthTokenPath,
+		TokenHeader:                     resolved.TokenHeader,
 	}
 
 	// MCPOIDCConfig inline type may have a client secret
@@ -801,6 +809,11 @@ func (*Converter) convertExternalAuthConfigToStrategy(
 		externalAuthConfig.Spec.HeaderInjection != nil &&
 		externalAuthConfig.Spec.HeaderInjection.ValueSecretRef != nil {
 		strategy.HeaderInjection.HeaderValueEnv = controllerutil.GenerateUniqueHeaderInjectionEnvVarName(externalAuthConfig.Name)
+	}
+	if strategy.OBO != nil &&
+		externalAuthConfig.Spec.OBO != nil &&
+		externalAuthConfig.Spec.OBO.ClientSecretRef != nil {
+		strategy.OBO.ClientSecretEnv = controllerutil.GenerateUniqueOBOSecretEnvVarName(externalAuthConfig.Name)
 	}
 
 	return strategy, nil

@@ -777,13 +777,40 @@ func (h *httpBackendClient) defaultClientFactory(
 }
 
 // isAuthorizationRequired reports whether err is one of the mcp-go authorization-required
-// sentinels. Extracted to keep wrapBackendError within the cyclomatic complexity limit.
+// sentinels. classifyBackendError uses it to identify backend authorization failures.
 func isAuthorizationRequired(err error) bool {
 	return errors.Is(err, transport.ErrAuthorizationRequired) ||
 		errors.Is(err, transport.ErrOAuthAuthorizationRequired)
 }
 
-// wrapBackendError wraps an error with the appropriate sentinel error based on error type.
+// wrapBackendError preserves per-user credential failures before backend
+// error classification can discard the cause or expose transport details.
+func wrapBackendError(err error, backendID string, operation string) error {
+	if surfaced := delegatedFailure(err); surfaced != nil {
+		return surfaced
+	}
+	return classifyBackendError(err, backendID, operation)
+}
+
+// delegatedFailure returns the error to surface for a failure whose chain
+// carries a delegated credential error, and nil for any other failure.
+//
+// It is the bare delegated error, so transport details never reach the
+// client, unless the chain also carries an authorization denial or a URL
+// elicitation answer. Those outrank the delegated error when the failure is
+// rendered, so the chain is then returned unchanged and unclassified:
+// classifyBackendError formats most causes with %v and would drop them.
+func delegatedFailure(err error) error {
+	if authtypes.DelegatedCredentialError(err) == nil {
+		return nil
+	}
+	if bare := vmcp.DelegatedCredentialFailure(err); bare != nil {
+		return bare
+	}
+	return err
+}
+
+// classifyBackendError wraps an error with the appropriate sentinel error based on error type.
 // This enables type-safe error checking with errors.Is() instead of string matching.
 //
 // Error detection strategy (in order of preference):
@@ -798,7 +825,7 @@ func isAuthorizationRequired(err error) bool {
 // This is a deliberate trade-off due to Go's limitation of one %w per fmt.Errorf call.
 // If access to the underlying error type is needed in the future, consider implementing
 // a custom error type with multiple Unwrap() methods (Go 1.20+).
-func wrapBackendError(err error, backendID string, operation string) error {
+func classifyBackendError(err error, backendID string, operation string) error {
 	if err == nil {
 		return nil
 	}
@@ -1178,11 +1205,10 @@ func discoverModernCapabilities(ctx context.Context, hc *http.Client, endpoint s
 //     leaving it unprobed lets the next call re-probe once the outage clears.
 //
 // A hard error is also returned when the backend transport cannot be built at all
-// (e.g. invalid auth/CA config); that is a genuine misconfiguration. Note that
-// dispatch, the sole caller, does not distinguish these error classes — it falls
-// back to Legacy uncached on any error this function returns. A "sse" target
-// (see below) returns before that check runs, so its transport is first
-// validated on the Legacy call path instead.
+// (e.g. invalid auth/CA config). dispatch returns a delegated credential failure
+// from the probe directly (delegatedFailure) and, on an uncached lookup, falls back
+// to Legacy uncached for other probe errors. An "sse" target (see below) skips the
+// probe, so its transport is first validated on the Legacy call path instead.
 // The resolved capabilities are intentionally not returned: callers that need
 // them (ListCapabilities) re-fetch via modernDiscover, so probeRevision only
 // classifies and caches the revision.
@@ -1267,34 +1293,48 @@ func (h *httpBackendClient) modernEnumerate(
 		}
 	}
 
+	// unavailable names the optional lists that failed transiently (see
+	// modernListOptional), so a caller can tell their empty lists apart.
+	var unavailable []string
+	var skipped bool
+
 	var resources []mcp.Resource
 	var templates []mcp.ResourceTemplate
 	if caps != nil && caps.Resources != nil {
-		resources, err = modernListOptional[mcp.Resource](
+		resources, skipped, err = modernListOptional[mcp.Resource](
 			ctx, hc, endpoint, "resources/list", "resources", target.WorkloadName, true,
 		)
 		if err != nil {
 			return nil, wrapBackendError(err, target.WorkloadID, "list resources")
 		}
+		if skipped {
+			unavailable = append(unavailable, "resources/list")
+		}
 
 		// Resource templates share the resources capability flag. A backend that
 		// does not implement resources/templates/list (-32601) degrades to an
 		// empty template list, mirroring the Legacy queryResourceTemplates path.
-		templates, err = modernListOptional[mcp.ResourceTemplate](
+		templates, skipped, err = modernListOptional[mcp.ResourceTemplate](
 			ctx, hc, endpoint, "resources/templates/list", "resourceTemplates", target.WorkloadName, true,
 		)
 		if err != nil {
 			return nil, wrapBackendError(err, target.WorkloadID, "list resource templates")
 		}
+		if skipped {
+			unavailable = append(unavailable, "resources/templates/list")
+		}
 	}
 
 	var prompts []mcp.Prompt
 	if caps != nil && caps.Prompts != nil {
-		prompts, err = modernListOptional[mcp.Prompt](
+		prompts, skipped, err = modernListOptional[mcp.Prompt](
 			ctx, hc, endpoint, "prompts/list", "prompts", target.WorkloadName, true,
 		)
 		if err != nil {
 			return nil, wrapBackendError(err, target.WorkloadID, "list prompts")
+		}
+		if skipped {
+			unavailable = append(unavailable, "prompts/list")
 		}
 	}
 
@@ -1302,7 +1342,9 @@ func (h *httpBackendClient) modernEnumerate(
 		"backend", target.WorkloadName,
 		"tools", len(tools), "resources", len(resources),
 		"resource_templates", len(templates), "prompts", len(prompts))
-	return newCapabilityListFromMCP(target.WorkloadID, tools, resources, templates, prompts), nil
+	capabilities := newCapabilityListFromMCP(target.WorkloadID, tools, resources, templates, prompts)
+	capabilities.UnavailableLists = unavailable
+	return capabilities, nil
 }
 
 // modernListOptional enumerates an optional capability list via modernListAll.
@@ -1311,7 +1353,12 @@ func (h *httpBackendClient) modernEnumerate(
 //
 //   - a transient failure (errModernTransient: HTTP 408/429/5xx, a mid-stream
 //     read failure, or a transport/network error), after the mandatory
-//     tools/list has already succeeded, yields an empty list with a WARN;
+//     tools/list has already succeeded, yields an empty list with a WARN, and
+//     unavailable is true: the items are unknown, not absent. A delegated
+//     credential read that fails while sending the request also arrives as a
+//     transport error; it degrades the same way, but its WARN names the
+//     credential failure, so an empty list is not mistaken for a backend
+//     outage;
 //   - a -32601 not-implemented (mcp.ErrMethodNotFound) yields an empty list
 //     when degradeNotFound is set. This is used for optional resource and
 //     prompt surfaces so a backend's remaining capabilities can still aggregate.
@@ -1319,19 +1366,23 @@ func (h *httpBackendClient) modernEnumerate(
 // Any other error is returned to the caller, which fails the enumeration.
 func modernListOptional[T any](
 	ctx context.Context, hc *http.Client, endpoint, method, itemsField, backend string, degradeNotFound bool,
-) ([]T, error) {
-	items, err := modernListAll[T](ctx, hc, endpoint, method, itemsField, backend)
+) (items []T, unavailable bool, err error) {
+	items, err = modernListAll[T](ctx, hc, endpoint, method, itemsField, backend)
 	switch {
+	case errors.Is(err, errModernTransient) && authtypes.DelegatedCredentialError(err) != nil:
+		slog.Warn(method+" failed on a delegated credential read; degrading to empty list",
+			"backend", backend, "error", authtypes.DelegatedCredentialError(err))
+		return nil, true, nil
 	case errors.Is(err, errModernTransient):
 		slog.Warn(method+" transiently unavailable; degrading to empty list",
 			"backend", backend, "error", err)
-		return nil, nil
+		return nil, true, nil
 	case errors.Is(err, mcp.ErrMethodNotFound) && degradeNotFound:
-		return nil, nil
+		return nil, false, nil
 	case err != nil:
-		return nil, err
+		return nil, false, err
 	}
-	return items, nil
+	return items, false, nil
 }
 
 // cursorParams builds the Modern list request params carrying a pagination
@@ -1447,6 +1498,7 @@ func newCapabilityListFromMCP(
 
 		capabilities.Tools = append(capabilities.Tools, vmcp.Tool{
 			Name:         tool.Name,
+			Title:        tool.Title,
 			Description:  tool.Description,
 			InputSchema:  inputSchema,
 			OutputSchema: conversion.ConvertToolOutputSchema(tool.OutputSchema),
@@ -1566,11 +1618,7 @@ func (h *httpBackendClient) legacyListCapabilities(
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "create client")
 	}
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Debug("failed to close client", "error", err)
-		}
-	}()
+	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and get server capabilities
 	serverCaps, _, err := h.legacyInit(ctx, c, target)
@@ -1715,10 +1763,12 @@ func (h *httpBackendClient) hintRefuted(backendID string) bool {
 // and runs fn with it. Every call verb AND ListCapabilities route through this
 // seam so revision selection — and self-correction — lives in one place.
 //
-// A probeRevision error of any kind (inconclusive probe or transport-build
-// failure) falls back to Legacy — the pre-dual-era default — WITHOUT caching,
-// so a genuinely Modern backend re-probes on the next call instead of being
-// pinned to Legacy by one bad probe.
+// A delegated credential failure (delegatedFailure), from the probe, from fn,
+// or from the re-probe after a mismatch, ends dispatch without a Legacy
+// fallback, retry, or change to the cached revision. Other probe errors fall
+// back to Legacy — the pre-dual-era default — without caching, so a genuinely
+// Modern backend re-probes on the next call instead of being pinned to Legacy
+// by one bad probe.
 //
 // On a revision mismatch (isRevisionMismatch), dispatch always re-probes
 // authoritatively and flips the cache so future calls use the corrected
@@ -1741,6 +1791,9 @@ func (h *httpBackendClient) dispatch(
 	if !cached {
 		probed, err := h.probeRevision(ctx, target)
 		if err != nil {
+			if surfaced := delegatedFailure(err); surfaced != nil {
+				return surfaced
+			}
 			// A failed probe (auth blip / transient 5xx / timeout / connection
 			// refused, or a transport that could not be built) says nothing about
 			// the revision and must NOT fail a backend that is reachable on the
@@ -1757,6 +1810,9 @@ func (h *httpBackendClient) dispatch(
 	}
 
 	err := fn(ctx, rev)
+	if surfaced := delegatedFailure(err); surfaced != nil {
+		return surfaced
+	}
 	if err == nil || !isRevisionMismatch(rev, err) {
 		return err
 	}
@@ -1766,7 +1822,10 @@ func (h *httpBackendClient) dispatch(
 		return err
 	}
 
-	corrected := h.reclassify(ctx, target, rev)
+	corrected, probeErr := h.reclassify(ctx, target, rev)
+	if probeErr != nil {
+		return probeErr
+	}
 	if corrected == rev {
 		// Re-probe agreed with the cache: the mismatch was not a revision problem.
 		return err
@@ -1776,27 +1835,39 @@ func (h *httpBackendClient) dispatch(
 		// already executed this request — do NOT re-run it (no double-execution).
 		return err
 	}
-	return fn(ctx, corrected)
+	err = fn(ctx, corrected)
+	if surfaced := delegatedFailure(err); surfaced != nil {
+		return surfaced
+	}
+	return err
 }
 
 // reclassify re-probes the backend authoritatively (overwriting the cached
 // revision via probeRevision) and returns the corrected revision. On an actual
 // era change it emits a WARN and increments the reclassification counter; a
 // same-era re-probe (or a re-probe that can't run) is silent and returns prev.
+//
+// A re-probe that fails on a delegated credential returns that failure
+// (delegatedFailure) instead, so the caller reports it rather than the
+// mismatch that triggered the re-probe. A failed probe does not touch the
+// cached revision.
 func (h *httpBackendClient) reclassify(
 	ctx context.Context, target *vmcp.BackendTarget, prev mcpparser.Revision,
-) mcpparser.Revision {
+) (mcpparser.Revision, error) {
 	corrected, err := h.probeRevision(ctx, target)
 	if err != nil {
-		// Transport couldn't even be built to re-probe; keep the prior revision.
-		return prev
+		if surfaced := delegatedFailure(err); surfaced != nil {
+			return prev, surfaced
+		}
+		// Inconclusive, or the transport couldn't be built; keep the prior revision.
+		return prev, nil
 	}
 	if corrected != prev {
 		slog.WarnContext(ctx, "backend MCP revision reclassified after mismatch",
 			"backend", target.WorkloadID, "old", prev.String(), "new", corrected.String())
 		backendtelemetry.RecordRevisionReclassification(ctx)
 	}
-	return corrected
+	return corrected, nil
 }
 
 // isRevisionMismatch reports whether err from an attempt made under rev signals
@@ -1912,7 +1983,7 @@ func (h *httpBackendClient) modernCallTool(
 	); err != nil {
 		return nil, fmt.Errorf("%w: tool call failed on backend %s: %w", vmcp.ErrBackendUnavailable, target.WorkloadID, err)
 	}
-	return toolResultFromMCP(&result, toolName, target.WorkloadID), nil
+	return toolResultFromMCP(slog.Default(), &result, toolName, target.WorkloadID), nil
 }
 
 // legacyCallTool is the initialize + SDK CallTool path (unchanged behavior).
@@ -1926,11 +1997,7 @@ func (h *httpBackendClient) legacyCallTool(
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "create client")
 	}
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Debug("failed to close client", "error", err)
-		}
-	}()
+	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and capture the backend's advertised capabilities.
 	serverCaps, negotiatedVersion, err := h.legacyInit(ctx, c, target)
@@ -1981,18 +2048,53 @@ func (h *httpBackendClient) legacyCallTool(
 	// dropped. See drainServerToClientNotifications for the lost-notification race.
 	h.drainServerToClientNotifications(ctx, c)
 
-	return toolResultFromMCP(result, toolName, target.WorkloadID), nil
+	return toolResultFromMCP(slog.Default(), result, toolName, target.WorkloadID), nil
+}
+
+// cancelNoticeGrace is how long a per-call backend client stays open after its
+// request was cancelled. When a call's context is cancelled, go-sdk retires the
+// call at once and sends notifications/cancelled to the backend from a
+// background goroutine, giving it up to 5 seconds (notifyCancellationTimeout in
+// go-sdk's mcp/transport.go). Closing the client before that send starts drops
+// the notice, and the backend keeps running work nobody is waiting for.
+const cancelNoticeGrace = 6 * time.Second
+
+// closePerCallClient closes a client opened for a single Legacy request. A
+// request that ended normally closes it at once. A cancelled request closes it
+// in the background after cancelNoticeGrace, so go-sdk's cancel notice reaches
+// the backend first. The caller returns without waiting either way.
+func closePerCallClient(ctx context.Context, c *client.Client) {
+	closeNow := func() {
+		if err := c.Close(); err != nil {
+			slog.Debug("failed to close client", "error", err)
+		}
+	}
+	if ctx.Err() == nil {
+		closeNow()
+		return
+	}
+	time.AfterFunc(cancelNoticeGrace, closeNow)
 }
 
 // toolResultFromMCP converts an mcp.CallToolResult into the vmcp domain result,
 // shared by the Legacy and Modern tools/call paths so both handle IsError
 // logging, structuredContent, and _meta forwarding identically.
-func toolResultFromMCP(result *mcp.CallToolResult, toolName, backendID string) *vmcp.ToolCallResult {
+//
+// logger receives the IsError line. Callers pass slog.Default(); tests pass
+// their own logger, so they assert on that line without swapping the
+// process-global slog default.
+func toolResultFromMCP(
+	logger *slog.Logger, result *mcp.CallToolResult, toolName, backendID string,
+) *vmcp.ToolCallResult {
 	// Extract _meta field from backend response
 	responseMeta := conversion.FromMCPMeta(result.Meta)
 
-	// Log if tool returned IsError=true (MCP protocol-level error, not a transport error)
-	// We still return the full result to preserve metadata and error details for the client
+	// Log if tool returned IsError=true (MCP protocol-level error, not a transport error).
+	// The full result, error text included, still goes back to the client below.
+	// A caller can trigger this on every call, and the error text often repeats the
+	// call's arguments (a query the backend could not parse, an identifier, a file
+	// name), so the line is Debug only. Operators count these results with
+	// toolhive_vmcp_backend_tool_errors, recorded by the backend telemetry decorator.
 	if result.IsError {
 		var errorMsg string
 		if len(result.Content) > 0 {
@@ -2006,10 +2108,10 @@ func toolResultFromMCP(result *mcp.CallToolResult, toolName, backendID string) *
 
 		// Log with metadata for distributed tracing
 		if responseMeta != nil {
-			slog.Warn("tool returned IsError=true",
+			logger.Debug("tool returned IsError=true",
 				"tool", toolName, "backend", backendID, "error", errorMsg, "meta", responseMeta)
 		} else {
-			slog.Warn("tool returned IsError=true",
+			logger.Debug("tool returned IsError=true",
 				"tool", toolName, "backend", backendID, "error", errorMsg)
 		}
 		// Continue processing - we return the result with IsError flag and metadata preserved
@@ -2018,26 +2120,20 @@ func toolResultFromMCP(result *mcp.CallToolResult, toolName, backendID string) *
 	// Convert MCP content to vmcp.Content array.
 	contentArray := conversion.ConvertMCPContents(result.Content)
 
-	// Check for structured content first (preferred for composite tool step chaining).
-	// StructuredContent allows templates to access nested fields directly via {{.steps.stepID.output.field}}.
-	// Note: StructuredContent must be an object (map). Arrays or primitives are not supported.
+	// Keep structuredContent only when the backend sent one, and only when it is an
+	// object (the spec requires one; vmcp.ToolCallResult.StructuredContent is a map).
+	// Nothing is synthesized from Content here: this result also reaches clients on
+	// plain pass-through calls, and composite workflows build their own step-output
+	// map from Content when StructuredContent is nil.
 	var structuredContent map[string]any
 	if result.StructuredContent != nil {
 		if structuredMap, ok := result.StructuredContent.(map[string]any); ok {
-			slog.Debug("using structured content from tool", "tool", toolName, "backend", backendID)
+			logger.Debug("using structured content from tool", "tool", toolName, "backend", backendID)
 			structuredContent = structuredMap
 		} else {
-			// StructuredContent is not an object - fall through to Content processing
-			slog.Debug("structuredContent is not an object, falling back to Content",
+			logger.Debug("dropping structuredContent that is not an object",
 				"tool", toolName, "backend", backendID)
 		}
-	}
-
-	// If no structured content, convert result contents to a map for backward compatibility.
-	// MCP tools return an array of Content interface (TextContent, ImageContent, etc.).
-	// Text content is stored under "text" key, accessible via {{.steps.stepID.output.text}}.
-	if structuredContent == nil {
-		structuredContent = conversion.ContentArrayToMap(contentArray)
 	}
 
 	return &vmcp.ToolCallResult{
@@ -2127,11 +2223,7 @@ func (h *httpBackendClient) legacyReadResource(
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "create client")
 	}
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Debug("failed to close client", "error", err)
-		}
-	}()
+	defer closePerCallClient(ctx, c)
 
 	// Initialize the client
 	if _, _, err := h.legacyInit(ctx, c, target); err != nil {
@@ -2246,11 +2338,7 @@ func (h *httpBackendClient) legacyGetPrompt(
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "create client")
 	}
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Debug("failed to close client", "error", err)
-		}
-	}()
+	defer closePerCallClient(ctx, c)
 
 	// Initialize the client
 	if _, _, err := h.legacyInit(ctx, c, target); err != nil {
@@ -2390,11 +2478,7 @@ func (h *httpBackendClient) legacyComplete(
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "create client")
 	}
-	defer func() {
-		if err := c.Close(); err != nil {
-			slog.Debug("failed to close client", "error", err)
-		}
-	}()
+	defer closePerCallClient(ctx, c)
 
 	// Initialize the client and capture the backend's advertised capabilities.
 	serverCaps, _, err := h.legacyInit(ctx, c, target)

@@ -16,11 +16,11 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	tokentypes "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/types"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/transport/errors"
-	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessiontypes "github.com/stacklok/toolhive/pkg/transport/session/types"
 )
 
 // MiddlewareFunction is a function that wraps an http.Handler with additional functionality.
@@ -82,7 +82,7 @@ type MiddlewareRunner interface {
 
 	// GetUpstreamTokenReader returns a TokenReader for identity enrichment.
 	// Returns nil if the embedded auth server is not configured.
-	GetUpstreamTokenReader() upstreamtoken.TokenReader
+	GetUpstreamTokenReader() tokentypes.TokenReader
 
 	// GetKeyProvider returns the embedded auth server's public key provider
 	// for in-process JWKS key lookups. Returns nil if no embedded auth server
@@ -130,6 +130,10 @@ type Transport interface {
 	// SetOnHealthCheckFailed sets the callback for health check failures.
 	// For transports that don't support health checks (e.g., stdio), this is a no-op.
 	SetOnHealthCheckFailed(callback HealthCheckFailedCallback)
+
+	// SetOnHealthCheckRecovered sets the callback for health check recovery after failures.
+	// For transports that don't support health checks (e.g., stdio), this is a no-op.
+	SetOnHealthCheckRecovered(callback HealthCheckRecoveredCallback)
 
 	// SetOnUnauthorizedResponse sets the callback for 401 Unauthorized responses.
 	// For transports that don't support this (e.g., stdio), this is a no-op.
@@ -201,9 +205,18 @@ type Proxy interface {
 	ForwardResponseToClients(ctx context.Context, msg jsonrpc2.Message) error
 }
 
-// HealthCheckFailedCallback is a function that is called when a health check fails.
-// This allows the transport to notify the runner/status manager when remote servers become unhealthy.
+// HealthCheckFailedCallback is called when a server reaches the health check failure
+// threshold, so the runner/status manager can mark the workload unhealthy. For a remote
+// server it is called again on every failed check while the server stays unhealthy, so
+// implementations must be idempotent and should write only when the status differs.
 type HealthCheckFailedCallback func()
+
+// HealthCheckRecoveredCallback is called when a remote server passes a health check
+// after HealthCheckFailedCallback was called, so the runner/status manager can mark the
+// workload running again. A nil error means the recovery is handled (the status was
+// written, or deliberately left alone); a non-nil error means the proxy calls it again
+// on the next passing check. A recovery before the failure threshold does not call it.
+type HealthCheckRecoveredCallback func() error
 
 // UnauthorizedResponseCallback is a function that is called when a 401 Unauthorized response is received.
 // This allows the transport to notify the runner/status manager when bearer tokens become invalid.
@@ -289,7 +302,7 @@ type Config struct {
 	// SessionStorage overrides the default in-memory session store when set.
 	// Used for Redis-backed session sharing across replicas.
 	// When nil, transports use their default in-memory LocalStorage.
-	SessionStorage session.Storage
+	SessionStorage sessiontypes.Storage
 
 	// SessionTTL is the inactivity timeout for sessions managed by this proxy.
 	// Sessions idle for longer than this duration are cleaned up by the session

@@ -20,6 +20,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
+	"github.com/stacklok/toolhive/pkg/redisconfig/tlsload"
 	"github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -68,7 +69,7 @@ func NewRedisLimiter(params MiddlewareParams) (Limiter, io.Closer, error) {
 		return nil, nil, fmt.Errorf("rate limit middleware requires a Redis address")
 	}
 
-	tlsCfg, err := params.RedisTLS.Load()
+	tlsCfg, err := tlsload.Load(params.RedisTLS)
 	if err != nil {
 		return nil, nil, fmt.Errorf("rate limit middleware TLS configuration: %w", err)
 	}

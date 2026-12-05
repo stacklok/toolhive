@@ -9,6 +9,7 @@ import (
 
 	nameref "github.com/google/go-containerregistry/pkg/name"
 
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
 )
@@ -84,10 +85,27 @@ func isFullCommitHash(ref string) bool {
 	return true
 }
 
+// isLocalStorePin reports whether entry pins a local OCI-store artifact by
+// digest: a non-git, non-registry Source (plain name or local ref like
+// "my-skill:v0.1.0"), no remotely restorable ResolvedReference, and an OCI
+// digest. Sync restores these by loading the exact digest from the local
+// store rather than reinterpreting Source as a remote reference.
+func isLocalStorePin(entry lockfile.Entry) bool {
+	if entry.ResolvedReference != "" || entry.Digest == "" {
+		return false
+	}
+	if gitresolver.IsGitReference(entry.Source) {
+		return false
+	}
+	return !oci.IsRegistryReference(entry.Source)
+}
+
 // buildPinnedReference returns the exact reference sync must install: entry's
 // resolvedReference re-pointed at its pinned digest, never re-resolved from
 // source. This is what makes sync a restore operation rather than an upgrade
 // — installing this reference always yields entry's exact pinned content.
+// Local-store pins (empty ResolvedReference) are handled by
+// reinstallLocalStorePin instead of this helper.
 func buildPinnedReference(entry lockfile.Entry) (string, error) {
 	if gitresolver.IsGitReference(entry.ResolvedReference) {
 		return pinGitReference(entry)

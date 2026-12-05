@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +23,17 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 )
 
+// withLogger overrides the logger the seam emits its warnings to. Used by tests
+// to capture log output without mutating the global slog default.
+func withLogger(logger *slog.Logger) cedarOption {
+	return func(c *cedarAdmission) { c.logger = logger }
+}
+
+// withFilterBudget overrides the FilterTools deadline. Used by tests.
+func withFilterBudget(budget time.Duration) cedarOption {
+	return func(c *cedarAdmission) { c.filterBudget = budget }
+}
+
 // mockAuthorizer is a hand-rolled stub for the single-method authorizers.Authorizer
 // (no generated mock exists; the issue specifies a hand-rolled stub, as
 // pkg/authz/tool_filter_test.go does). It records each call — including what it
@@ -29,6 +42,14 @@ import (
 type mockAuthorizer struct {
 	results map[string]mockResult // keyed by resourceID
 	calls   []mockCall
+	// allowed, when set, decides by operation and takes precedence over results.
+	allowed map[authorizers.MCPOperation]bool
+	// blockRead makes tool:read wait for its context to end, like a hung PDP.
+	blockRead bool
+	// readErr, when set, is returned for tool:read.
+	readErr error
+	// reads counts the tool:read checks received.
+	reads atomic.Int32
 }
 
 type mockResult struct {
@@ -69,6 +90,20 @@ func (m *mockAuthorizer) AuthorizeWithJWTClaims(
 		call.identitySubject = id.Subject
 	}
 	m.calls = append(m.calls, call)
+
+	if operation == authorizers.MCPOperationRead {
+		m.reads.Add(1)
+		if m.blockRead {
+			<-ctx.Done()
+			return false, ctx.Err()
+		}
+		if m.readErr != nil {
+			return false, m.readErr
+		}
+	}
+	if m.allowed != nil {
+		return m.allowed[operation], nil
+	}
 
 	r, ok := m.results[resourceID]
 	if !ok {
@@ -196,7 +231,7 @@ func TestCedarAdmission_InvokesToolAuthorizerCorrectly(t *testing.T) {
 	require.Len(t, mock.calls, 2)
 	for _, c := range mock.calls {
 		assert.Equal(t, authorizers.MCPFeatureTool, c.feature)
-		assert.Equal(t, authorizers.MCPOperationCall, c.operation)
+		assert.Equal(t, authorizers.MCPOperationRead, c.operation)
 		assert.True(t, c.identityPresent, "adapter must re-inject identity into ctx")
 		assert.Equal(t, "user123", c.identitySubject)
 		assert.True(t, c.metadataPresent, "adapter must inject trusted resource metadata")
@@ -535,6 +570,102 @@ func TestCedarAdmission_AnnotationWhenClause(t *testing.T) {
 	assert.False(t, ok, "the call enforces the same readOnlyHint decision as the filter")
 }
 
+// TestCedarAdmission_AllowToolCallFillsMissingHints covers the MCP defaults on the
+// call path: every hint a tool does not declare is evaluated at its default, so the
+// has-guarded destructive forbid matches a tool without hints. The list filter
+// evaluates only the hints the tool declares.
+func TestCedarAdmission_AllowToolCallFillsMissingHints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		broadPermit = `permit(principal, action == Action::"call_tool", resource);`
+		guarded     = `forbid(principal, action == Action::"call_tool", resource) ` +
+			`when { resource has destructiveHint && resource.destructiveHint == true };`
+		readOnlyPermit = `permit(principal, action == Action::"call_tool", resource) ` +
+			`when { resource has readOnlyHint && resource.readOnlyHint };`
+	)
+
+	tests := []struct {
+		name        string
+		policies    []string
+		annotations *vmcp.ToolAnnotations
+		wantListed  bool
+		wantCall    bool
+	}{
+		{
+			name:       "tool without annotations is denied by the guarded forbid",
+			policies:   []string{broadPermit, guarded},
+			wantListed: true,
+			wantCall:   false,
+		},
+		{
+			name:        "tool with only a title is denied by the guarded forbid",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{Title: "Plain"},
+			wantListed:  true,
+			wantCall:    false,
+		},
+		{
+			name:        "tool with only readOnlyHint false gets destructiveHint true",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{ReadOnlyHint: boolPtr(false)},
+			wantListed:  true,
+			wantCall:    false,
+		},
+		{
+			name:        "tool declaring only readOnlyHint true is allowed",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{ReadOnlyHint: boolPtr(true)},
+			wantListed:  true,
+			wantCall:    true,
+		},
+		{
+			name:        "tool declaring destructiveHint false is allowed",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
+			wantListed:  true,
+			wantCall:    true,
+		},
+		{
+			name:        "tool declaring destructiveHint true is hidden and denied",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+			wantListed:  false,
+			wantCall:    false,
+		},
+		{
+			name:       "read-only permit denies a tool without annotations",
+			policies:   []string{readOnlyPermit},
+			wantListed: false,
+			wantCall:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			adm := cedarAdmissionWith(t, tc.policies...)
+			ctx := context.Background()
+			tool := vmcp.Tool{Name: "tool", BackendID: testBackendID, Annotations: tc.annotations}
+			var before *vmcp.ToolAnnotations
+			if tc.annotations != nil {
+				copied := *tc.annotations
+				before = &copied
+			}
+
+			listed, err := adm.FilterTools(ctx, cedarIdentity(), []vmcp.Tool{tool})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantListed, len(listed) == 1, "listed")
+
+			ok, err := adm.AllowToolCall(ctx, cedarIdentity(), &tool, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCall, ok, "call allowed")
+			assert.Equal(t, before, tool.Annotations, "the advertised annotations must not be modified")
+		})
+	}
+}
+
 // TestNewAdmission covers construction and R1(3): a nil Authz yields an allow-all
 // seam (every Filter* returns its input unchanged, every Allow* returns true).
 func TestNewAdmission(t *testing.T) {
@@ -585,6 +716,23 @@ func TestNewAdmission(t *testing.T) {
 		ok, err = adm.AllowToolCall(context.Background(), cedarIdentity(), &vmcp.Tool{Name: "calculator"}, nil)
 		require.NoError(t, err)
 		assert.False(t, ok)
+	})
+
+	t.Run("non-native authorizer lists tools through the tool:read fallback", func(t *testing.T) {
+		t.Parallel()
+		// The stub does not answer tool:read itself (no ToolReadNative), so it denies
+		// tool:read and allows tool:call. Only the decorator in newCedarAdmission can make
+		// weather visible; without it FilterTools would hide every tool. Cedar answers
+		// tool:read natively and never takes this path, so the stub is what tests it.
+		adm := newCedarAdmission(callOnlyStub{allow: "weather"})
+
+		filtered, err := adm.FilterTools(context.Background(), cedarIdentity(), []vmcp.Tool{
+			{Name: "weather"},
+			{Name: "calculator"},
+		})
+		require.NoError(t, err)
+		require.Len(t, filtered, 1)
+		assert.Equal(t, "weather", filtered[0].Name)
 	})
 
 	t.Run("empty server name with authz errors", func(t *testing.T) {
@@ -787,16 +935,19 @@ func TestAdmission_CallToolForwardsArgsToAuthorizer(t *testing.T) {
 
 // TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy exercises
 // findAdvertisedTool's nil branch end-to-end: a name that is routable but absent from
-// the advertised Tools is called with a synthesized bare Tool{Name} carrying no
-// annotations, so an annotation-gated policy evaluates with no hints and denies —
-// proving routing is not reached (no backend client call) and correcting the prior
-// "unroutable" assumption.
+// the advertised Tools is called with a synthesized bare Tool{Name}, which admission
+// evaluates with the MCP default hints, so the has-guarded destructive forbid denies
+// it — proving routing is not reached (no backend client call) and correcting the
+// prior "unroutable" assumption. Without the defaults the forbid would not match, the
+// broad permit would admit the name, and CallTool would answer ErrNotFound instead.
 func TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy(t *testing.T) {
 	t.Parallel()
 	cfg, m := baseConfig(t)
 	cfg.ServerName = "test-vmcp"
 	cfg.Authz = cedarAuthzConfig(t,
-		`permit(principal, action == Action::"call_tool", resource) when { resource.readOnlyHint == true };`)
+		`permit(principal, action == Action::"call_tool", resource);`,
+		`forbid(principal, action == Action::"call_tool", resource) `+
+			`when { resource has destructiveHint && resource.destructiveHint == true };`)
 
 	// "ghost" is in the routing table but NOT in the advertised Tools.
 	rt := &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"ghost": backendTarget()}}
@@ -814,7 +965,7 @@ func TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy(t *testi
 
 	_, err = c.CallTool(context.Background(), cedarIdentity(), "ghost", nil, nil)
 	assert.ErrorIs(t, err, vmcp.ErrAuthorizationFailed,
-		"a routable name absent from the advertised set is evaluated with no hints and denied")
+		"a routable name absent from the advertised set is evaluated with the MCP defaults and denied")
 }
 
 // TestAdmission_IdentityNeverLogged covers R1(5): the seam passes *auth.Identity
@@ -844,4 +995,73 @@ func TestAdmission_IdentityNeverLogged(t *testing.T) {
 	logs := buf.String()
 	require.NotEmpty(t, logs, "expected a skip warning so the assertion is not vacuous")
 	assert.NotContains(t, logs, secret, "identity token must never be logged")
+}
+
+func TestCedarAdmission_ReadGrantListsButDoesNotAllowCall(t *testing.T) {
+	t.Parallel()
+
+	adm := newCedarAdmission(&mockAuthorizer{allowed: map[authorizers.MCPOperation]bool{authorizers.MCPOperationRead: true}})
+	tool := vmcp.Tool{Name: "weather"}
+
+	filtered, err := adm.FilterTools(context.Background(), cedarIdentity(), []vmcp.Tool{tool})
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+
+	ok, err := adm.AllowToolCall(context.Background(), cedarIdentity(), &tool, nil)
+	require.NoError(t, err)
+	assert.False(t, ok, "tool:read must never allow invocation")
+}
+
+func TestCedarAdmission_FilterToolsStopsAtSharedDeadline(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockAuthorizer{
+		allowed:   map[authorizers.MCPOperation]bool{authorizers.MCPOperationCall: true},
+		blockRead: true,
+	}
+	adm := newCedarAdmission(mock, withFilterBudget(50*time.Millisecond))
+	// The outer timeout only keeps this test from hanging if the shared deadline is removed.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	filtered, err := adm.FilterTools(ctx, cedarIdentity(), []vmcp.Tool{{Name: "alpha"}, {Name: "beta"}, {Name: "gamma"}})
+
+	require.NoError(t, err)
+	assert.Empty(t, filtered, "no tool may be listed through the tool:call fallback after a timeout")
+	assert.Equal(t, int32(1), mock.reads.Load(), "the filter must stop at the first expired check")
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestCedarAdmission_FilterToolsHidesToolOnReadError(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockAuthorizer{
+		allowed: map[authorizers.MCPOperation]bool{authorizers.MCPOperationCall: true},
+		readErr: errors.New("PDP rejected mcp:tool:read"),
+	}
+	adm := newCedarAdmission(mock)
+
+	filtered, err := adm.FilterTools(context.Background(), cedarIdentity(), []vmcp.Tool{{Name: "weather"}})
+
+	require.NoError(t, err)
+	assert.Empty(t, filtered, "a tool:read error hides the tool without a tool:call check")
+	assert.Len(t, mock.calls, 1, "tool:call must not be asked after a tool:read error")
+}
+
+// callOnlyStub is a non-native authorizer: it denies tool:read for every tool and allows
+// tool:call only for allow. It does not implement ToolReadNative, so the decorator must
+// fall back from tool:read to tool:call for it.
+type callOnlyStub struct {
+	allow string
+}
+
+func (s callOnlyStub) AuthorizeWithJWTClaims(
+	_ context.Context,
+	_ authorizers.MCPFeature,
+	operation authorizers.MCPOperation,
+	resourceID string,
+	_ map[string]interface{},
+) (bool, error) {
+	return operation == authorizers.MCPOperationCall && resourceID == s.allow, nil
 }

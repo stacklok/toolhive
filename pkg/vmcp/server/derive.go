@@ -69,6 +69,8 @@ func deriveServerConfig(
 	sessionManagerConfig *sessionmanager.FactoryConfig,
 ) *ServerConfig {
 	return &ServerConfig{
+		ScopeAuthorization:      cfg.ScopeAuthorization,
+		ScopeChallenge:          cfg.ScopeChallenge,
 		Name:                    cfg.Name,
 		Version:                 cfg.Version,
 		GroupRef:                cfg.GroupRef,
@@ -80,6 +82,7 @@ func deriveServerConfig(
 		AuthMiddleware:          cfg.AuthMiddleware,
 		AuthInfoHandler:         cfg.AuthInfoHandler,
 		PassthroughHeaders:      cfg.PassthroughHeaders,
+		Instructions:            cfg.Instructions,
 		AuthServer:              cfg.AuthServer,
 		StatusReportingInterval: cfg.StatusReportingInterval,
 		StatusReporter:          cfg.StatusReporter,
@@ -92,6 +95,7 @@ func deriveServerConfig(
 		TelemetryProvider:    cfg.TelemetryProvider,
 		AuditConfig:          cfg.AuditConfig,
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
+		CallBinding:          cfg.CallBinding,
 	}
 }
 
@@ -108,6 +112,8 @@ func deriveServerConfig(
 //   - TelemetryProvider / AuditConfig / AuditSubjectEnricher — the cross-cutting fields
 //     shared with the transport (R3, not a clean partition); deriveServerConfig copies the
 //     same three.
+//   - ConnectAnswerer = connectAnswererFor(cfg): the embedder's answerer, else a default
+//     over cfg.AuthServer, else nil.
 //
 // Everything else is a collaborator passed through rather than reached out of cfg: the
 // aggregator, router, backend client, backend registry, and workflow definitions that
@@ -128,18 +134,20 @@ func deriveCoreConfig(
 	elicitation vmcp.ElicitationRequester,
 ) *core.Config {
 	return &core.Config{
-		Aggregator:      agg,
-		Router:          rt,
-		BackendRegistry: backendRegistry,
-		BackendClient:   backendClient,
-		WorkflowDefs:    workflowDefs,
-		Authz:           authzCfg,
-		ServerName:      cfg.Name,
+		ScopeAuthorization: cfg.ScopeAuthorization,
+		Aggregator:         agg,
+		Router:             rt,
+		BackendRegistry:    backendRegistry,
+		BackendClient:      backendClient,
+		WorkflowDefs:       workflowDefs,
+		Authz:              authzCfg,
+		ServerName:         cfg.Name,
 		// Cross-cutting (also on ServerConfig) — R3, not a clean partition:
 		TelemetryProvider:    cfg.TelemetryProvider,
 		AuditConfig:          cfg.AuditConfig,
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
 		HealthMonitorConfig:  cfg.HealthMonitorConfig,
 		Elicitation:          elicitation,
+		ConnectAnswerer:      connectAnswererFor(cfg),
 	}
 }

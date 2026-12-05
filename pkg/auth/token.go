@@ -22,9 +22,11 @@ import (
 
 	"github.com/cenkalti/backoff/v7"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -32,7 +34,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/pkg/oauthproto/idjag"
 )
 
 // TokenIntrospector defines the interface for token introspection providers
@@ -351,6 +352,7 @@ var (
 	ErrTokenExpired            = errors.New("token expired")
 	ErrInvalidIssuer           = errors.New("invalid issuer")
 	ErrInvalidAudience         = errors.New("invalid audience")
+	ErrInvalidSubject          = errors.New("invalid subject")
 	ErrMissingJWKSURL          = errors.New("missing JWKS URL")
 	ErrFailedToFetchJWKS       = errors.New("failed to fetch JWKS")
 	ErrFailedToDiscoverOIDC    = errors.New("failed to discover OIDC configuration")
@@ -362,6 +364,12 @@ type TokenValidator struct {
 	// OIDC configuration
 	issuer            string
 	audience          string
+	requiredSubject   string // Optional exact "sub" match
+	requiredSubPrefix string // Optional "sub" prefix match
+	// rejectedSubjects bounds the WARN volume of subject rejections: each
+	// rejected "sub" is logged at WARN at most once per
+	// rejectedSubjectLogInterval. Nil when no subject restriction is set.
+	rejectedSubjects  *expirable.LRU[string, struct{}]
 	jwksURL           string
 	clientID          string
 	clientSecret      string // Optional client secret for introspection
@@ -373,6 +381,9 @@ type TokenValidator struct {
 	registry          *Registry    // Token introspection providers
 	insecureAllowHTTP bool         // Allow HTTP (non-HTTPS) OIDC issuers for development/testing
 
+	// tokenHeader is the header the token is read from; empty means Authorization.
+	tokenHeader string
+
 	// upstreamTokenReader loads upstream provider tokens for identity enrichment.
 	// nil means no enrichment (no embedded auth server).
 	upstreamTokenReader upstreamtoken.TokenReader
@@ -383,9 +394,14 @@ type TokenValidator struct {
 	// nil when no embedded auth server is configured.
 	keyProvider keys.PublicKeyProvider
 
-	// embeddedAuthServerIssuer binds session-less-grant provenance to tokens
-	// validated for this embedded authorization server only.
+	// embeddedAuthServerIssuer binds session-less-grant provenance and the
+	// admission route to tokens validated for this embedded authorization
+	// server only.
 	embeddedAuthServerIssuer string
+
+	// expiredAdmission, when set, lets Middleware accept some requests whose
+	// JWT has expired (WithExpiredTokenAdmission). nil keeps exp strict.
+	expiredAdmission *expiredTokenAdmission
 
 	// Lazy JWKS registration
 	jwksRegistered      bool
@@ -409,6 +425,16 @@ type TokenValidatorConfig struct {
 
 	// Audience is the expected audience for the token
 	Audience string
+
+	// RequiredSubject, when non-empty, requires the token's "sub" claim to equal
+	// this value exactly. Tokens with a missing or empty "sub" are rejected.
+	// If RequiredSubjectPrefix is also set, both checks must pass.
+	RequiredSubject string
+
+	// RequiredSubjectPrefix, when non-empty, requires the token's "sub" claim to
+	// start with this value. Tokens with a missing or empty "sub" are rejected.
+	// If RequiredSubject is also set, both checks must pass.
+	RequiredSubjectPrefix string
 
 	// JWKSURL is the URL to fetch the JWKS from
 	JWKSURL string
@@ -444,6 +470,37 @@ type TokenValidatorConfig struct {
 	// Scopes is the list of OAuth scopes to advertise in the well-known endpoint (RFC 9728)
 	// If empty, defaults to ["openid"]
 	Scopes []string
+
+	// TokenHeader is the request header to read the token from. Empty or
+	// "Authorization" reads a bearer token; any other header reads a raw JWT
+	// forwarded by an identity-aware proxy. Requires Audience.
+	TokenHeader string `json:",omitempty"`
+}
+
+// usesProxyTokenHeader reports whether the config reads tokens from a header
+// other than Authorization.
+func (c TokenValidatorConfig) usesProxyTokenHeader() bool {
+	return !IsAuthorizationHeader(c.TokenHeader)
+}
+
+// validateProxyTokenHeaderConfig checks the request header tokens are read from
+// when it is not Authorization. Audience is required so a proxy assertion for
+// one application can't be replayed against another.
+func validateProxyTokenHeaderConfig(config TokenValidatorConfig) error {
+	if !config.usesProxyTokenHeader() {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(config.TokenHeader) {
+		return fmt.Errorf("token header %q is not a valid HTTP header name", config.TokenHeader)
+	}
+	if config.Audience == "" {
+		return fmt.Errorf("an audience is required when reading tokens from header %q", config.TokenHeader)
+	}
+	if config.IntrospectionURL != "" {
+		return fmt.Errorf("token introspection is not supported when reading tokens from header %q; "+
+			"the proxy forwards a signed JWT", config.TokenHeader)
+	}
+	return nil
 }
 
 // discoverOIDCConfiguration discovers OIDC configuration from the issuer's well-known endpoint
@@ -548,6 +605,60 @@ type tokenValidatorOptions struct {
 	upstreamTokenReader      upstreamtoken.TokenReader
 	keyProvider              keys.PublicKeyProvider
 	embeddedAuthServerIssuer string
+	expiredAdmission         *expiredTokenAdmission
+}
+
+// ExpiredToken is a JWT that passed every check of the validator except its
+// exp: its signature, iss, aud, nbf and subject restriction all hold.
+type ExpiredToken struct {
+	// Claims are the token's validated claims. The admitter must not modify
+	// them.
+	Claims jwt.MapClaims
+	// ExpiredAt is the token's exp.
+	ExpiredAt time.Time
+}
+
+// ExpiredTokenAdmitter decides whether the validator accepts r, whose token has
+// expired. It must decide from r's method, URL and headers and from the token;
+// it must not read or replace r's body. It runs for every request that carries
+// such a token, so it must be cheap and must not log at a level above DEBUG
+// for a refusal.
+type ExpiredTokenAdmitter func(r *http.Request, token ExpiredToken) bool
+
+type expiredTokenAdmission struct {
+	maxAge time.Duration
+	admit  ExpiredTokenAdmitter
+}
+
+// WithExpiredTokenAdmission lets Middleware accept some requests whose JWT has
+// expired: those admit reports true for. Without it, an expired token gets the
+// 401 it always gets.
+//
+// The option applies only when validation fails because of exp alone. The
+// token is then validated again with every check but exp: its signature, iss,
+// aud, nbf and subject restriction. Its exp must be present and less than
+// maxAge in the past. Only then is admit asked. An opaque token never
+// qualifies. When admit reports false, or any of these checks fails, the
+// request gets exactly the 401 it would get without the option.
+//
+// An identity accepted this way has Identity.AdmittedAfterExpiry set, and no
+// upstream tokens are loaded for it. Consumers that grant anything new must
+// refuse such an identity.
+//
+// NewTokenValidator refuses a maxAge that is not positive or a nil admit.
+func WithExpiredTokenAdmission(maxAge time.Duration, admit ExpiredTokenAdmitter) TokenValidatorOption {
+	return func(o *tokenValidatorOptions) {
+		o.expiredAdmission = &expiredTokenAdmission{maxAge: maxAge, admit: admit}
+	}
+}
+
+// WithStrictExpiry keeps exp strict: every expired token gets 401. That is
+// the default. It undoes an earlier WithExpiredTokenAdmission, and lets a
+// caller that only sometimes admits expired tokens say so explicitly.
+func WithStrictExpiry() TokenValidatorOption {
+	return func(o *tokenValidatorOptions) {
+		o.expiredAdmission = nil
+	}
 }
 
 // TokenValidatorOption is a functional option for NewTokenValidator.
@@ -575,9 +686,14 @@ func WithUpstreamTokenReader(reader upstreamtoken.TokenReader) TokenValidatorOpt
 	}
 }
 
-// WithEmbeddedAuthServerIssuer binds session-less-grant provenance to tokens
-// validated for this embedded authorization server. This runtime-only value is
-// deliberately separate from TokenValidatorConfig, which is user configuration.
+// WithEmbeddedAuthServerIssuer binds session-less-grant provenance and the
+// admission route (Identity.AdmissionRoute) to tokens validated for this
+// embedded authorization server. A bound validator assigns a route only to
+// tokens verified with the in-process key provider (WithKeyProvider), so one
+// bound without WithKeyProvider never assigns a route, and its Middleware
+// rejects every token carrying the delegated-access marker. This runtime-only value
+// is deliberately separate from TokenValidatorConfig, which is user
+// configuration.
 func WithEmbeddedAuthServerIssuer(issuer string) TokenValidatorOption {
 	return func(o *tokenValidatorOptions) {
 		o.embeddedAuthServerIssuer = issuer
@@ -591,6 +707,11 @@ func WithEmbeddedAuthServerIssuer(issuer string) TokenValidatorOption {
 // and jwksAllowPrivateIP flags.
 //
 // Only PublicKeyProvider is required — the validator never signs tokens.
+//
+// Together with WithEmbeddedAuthServerIssuer, this is what lets the validator
+// assign an admission route: a token verified only through the HTTP JWKS
+// fallback gets no route, and on a bound validator Middleware rejects it with
+// 401 if it carries the delegated-access marker.
 func WithKeyProvider(provider keys.PublicKeyProvider) TokenValidatorOption {
 	return func(o *tokenValidatorOptions) {
 		o.keyProvider = provider
@@ -655,6 +776,9 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 	for _, opt := range opts {
 		opt(o)
 	}
+	if a := o.expiredAdmission; a != nil && (a.maxAge <= 0 || a.admit == nil) {
+		return nil, errors.New("expired token admission needs a positive maximum age and an admitter")
+	}
 
 	// Log warning if insecure HTTP is enabled
 	if config.InsecureAllowHTTP {
@@ -671,6 +795,12 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 	}
 
 	if err := validateGoogleTokeninfoAudience(config); err != nil {
+		return nil, err
+	}
+	if err := validateProxyTokenHeaderConfig(config); err != nil {
+		return nil, err
+	}
+	if err := validateUserKeyedReader(config, o); err != nil {
 		return nil, err
 	}
 
@@ -707,6 +837,8 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 	validator := &TokenValidator{
 		issuer:                   config.Issuer,
 		audience:                 config.Audience,
+		requiredSubject:          config.RequiredSubject,
+		requiredSubPrefix:        config.RequiredSubjectPrefix,
 		jwksURL:                  jwksURL,
 		introspectURL:            config.IntrospectionURL,
 		clientID:                 config.ClientID,
@@ -717,9 +849,19 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 		scopes:                   config.Scopes,
 		registry:                 registry,
 		insecureAllowHTTP:        config.InsecureAllowHTTP,
+		tokenHeader:              config.TokenHeader,
 		upstreamTokenReader:      o.upstreamTokenReader,
 		keyProvider:              o.keyProvider,
 		embeddedAuthServerIssuer: o.embeddedAuthServerIssuer,
+		expiredAdmission:         o.expiredAdmission,
+	}
+
+	if config.RequiredSubject != "" || config.RequiredSubjectPrefix != "" {
+		validator.rejectedSubjects = expirable.NewLRU[string, struct{}](
+			rejectedSubjectLogCacheSize, nil, rejectedSubjectLogInterval)
+		slog.Debug("OIDC subject restriction enabled",
+			"required_subject", config.RequiredSubject,
+			"required_subject_prefix", config.RequiredSubjectPrefix)
 	}
 
 	return validator, nil
@@ -740,6 +882,42 @@ func validateGoogleTokeninfoAudience(config TokenValidatorConfig) error {
 			"without it any valid Google access token is accepted regardless of the OAuth client it was minted for")
 	}
 	return nil
+}
+
+// validateUserKeyedReader refuses a validator whose upstream token reader reads
+// storage keyed by user (upstreamtoken.UserKeyedReader) unless the validator
+// can classify a token as an interactive session: it must be bound to the
+// embedded issuer (WithEmbeddedAuthServerIssuer equal to the configured
+// issuer), verify with the in-process key provider (WithKeyProvider), and have
+// an audience. Without all three no token is interactive, so the user-keyed
+// storage never learns whose tokens to load: every request then loads nothing
+// (bound validator) or fails with 503 (unbound), and a client that signs in
+// again gets the same answer. Refusing at startup names the missing setting
+// instead. A validator for a different issuer must not be given the embedded
+// server's upstream token reader (WithUpstreamTokenReader).
+func validateUserKeyedReader(config TokenValidatorConfig, o *tokenValidatorOptions) error {
+	reader, ok := o.upstreamTokenReader.(upstreamtoken.UserKeyedReader)
+	if !ok || !reader.UserKeyed() {
+		return nil
+	}
+	var missing []string
+	embeddedIssuer := strings.TrimSpace(o.embeddedAuthServerIssuer)
+	if embeddedIssuer == "" || strings.TrimSpace(config.Issuer) != embeddedIssuer {
+		missing = append(missing, "binding to the embedded authorization server issuer (WithEmbeddedAuthServerIssuer)")
+	}
+	if o.keyProvider == nil {
+		missing = append(missing, "the in-process key provider (WithKeyProvider)")
+	}
+	if strings.TrimSpace(config.Audience) == "" {
+		missing = append(missing, "an audience")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("upstream token storage is keyed by user, so the token validator needs %s "+
+		"(a validator for a different issuer should not be given the embedded server's upstream token reader, "+
+		"WithUpstreamTokenReader)",
+		strings.Join(missing, ", "))
 }
 
 // ensureJWKSRegistered ensures that the JWKS URL is registered with the cache.
@@ -892,26 +1070,33 @@ func (v *TokenValidator) ensureOIDCDiscovered(ctx context.Context) error {
 	return nil
 }
 
-// validateTokenHeader checks the signing method is supported (RSA or ECDSA),
-// refuses an ID-JAG typ, and extracts the key ID from the token header. Returns
-// an error for unsupported methods, an ID-JAG typ or a missing kid claim.
+// validateTokenHeader checks the signing method is supported (RSA, ECDSA or
+// EdDSA), refuses an ID-JAG typ, and extracts the key ID from the token header.
+// Returns an error for unsupported methods, an ID-JAG typ or a missing kid claim.
+//
+// Only asymmetric methods are allowed, so a public key can never be used as an
+// HMAC secret. Each allowed method's Verify in golang-jwt also refuses a key of
+// the wrong Go type (*rsa.PublicKey for RS*, *ecdsa.PublicKey for ES*,
+// ed25519.PublicKey for EdDSA), so the key resolved for the kid must match the
+// alg in the header. golang-jwt does not check the ECDSA curve; a key on a
+// different curve than the alg names fails signature verification instead.
 func validateTokenHeader(token *jwt.Token) (string, error) {
 	switch token.Method.(type) {
-	case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA:
+	case *jwt.SigningMethodRSA, *jwt.SigningMethodECDSA, *jwt.SigningMethodEd25519:
 		// Supported signing methods
 	default:
 		return "", fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 	}
 
 	// RFC 8725 Section 3.12: validation rules for different token types must
-	// be mutually exclusive. An ID-JAG is not an access token. An issuer that
-	// signs ID-JAGs with the same key as its access tokens (an external IdP
+	// be mutually exclusive. An ID-JAG or WAG is not an access token. An issuer
+	// that signs them with the same key as its access tokens (an external IdP
 	// today, the embedded auth server once it issues ID-JAGs) would otherwise
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); idjag.IsIDJAG(typ) {
-		return "", errors.New("an ID-JAG is not accepted as an access token")
+	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
 	}
 
 	kid, ok := token.Header["kid"].(string)
@@ -952,15 +1137,18 @@ func (v *TokenValidator) getKeyFromLocalProvider(ctx context.Context, token *jwt
 	return nil, nil
 }
 
-// getKeyFromJWKS gets the key from the JWKS.
-func (v *TokenValidator) getKeyFromJWKS(ctx context.Context, token *jwt.Token) (interface{}, error) {
+// getKeyFromJWKS gets the key from the JWKS. fromLocalProvider reports whether
+// the key came from the in-process key provider rather than the HTTP JWKS.
+func (v *TokenValidator) getKeyFromJWKS(
+	ctx context.Context, token *jwt.Token,
+) (key interface{}, fromLocalProvider bool, err error) {
 	// Try local key provider first (embedded auth server in-process keys).
 	// This avoids self-referential HTTP calls when the auth server and
 	// token validator run in the same process.
-	if key, err := v.getKeyFromLocalProvider(ctx, token); err != nil {
-		return nil, err
-	} else if key != nil {
-		return key, nil
+	if localKey, err := v.getKeyFromLocalProvider(ctx, token); err != nil {
+		return nil, false, err
+	} else if localKey != nil {
+		return localKey, true, nil
 	}
 
 	// Fall through to HTTP-based JWKS lookup.
@@ -968,47 +1156,63 @@ func (v *TokenValidator) getKeyFromJWKS(ctx context.Context, token *jwt.Token) (
 	// skipped entirely, so jwksURL can legitimately be empty.
 	if v.jwksURL == "" {
 		if v.keyProvider != nil {
-			return nil, fmt.Errorf(
+			return nil, false, fmt.Errorf(
 				"local key provider could not resolve key and no JWKS URL is available: %w",
 				ErrMissingJWKSURL,
 			)
 		}
-		return nil, ErrMissingJWKSURL
+		return nil, false, ErrMissingJWKSURL
 	}
 
 	// Ensure JWKS is registered before attempting to use it
 	if err := v.ensureJWKSRegistered(ctx); err != nil {
-		return nil, fmt.Errorf("JWKS registration failed: %w", err)
+		return nil, false, fmt.Errorf("JWKS registration failed: %w", err)
 	}
 
 	kid, err := validateTokenHeader(token)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Get the key set from the JWKS.
 	keySet, err := v.jwksClient.Lookup(ctx, v.jwksURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to lookup JWKS: %w", err)
+		return nil, false, fmt.Errorf("failed to lookup JWKS: %w", err)
 	}
 
 	// Get the key with the matching key ID
-	key, found := keySet.LookupKeyID(kid)
+	jwkKey, found := keySet.LookupKeyID(kid)
 	if !found {
-		return nil, fmt.Errorf("key ID %s not found in JWKS", kid)
+		return nil, false, fmt.Errorf("key ID %s not found in JWKS", kid)
 	}
 
 	// Export the raw key.
-	rawKey, err := jwk.Export[any](key)
+	rawKey, err := jwk.Export[any](jwkKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to export raw key: %w", err)
+		return nil, false, fmt.Errorf("failed to export raw key: %w", err)
 	}
 
-	return rawKey, nil
+	return rawKey, false, nil
 }
 
 // validateClaims validates the claims in the token.
 func (v *TokenValidator) validateClaims(claims jwt.MapClaims) error {
+	if err := v.validateClaimsExceptExpiry(claims); err != nil {
+		return err
+	}
+
+	// Validate the expiration time
+	expirationTime, err := claims.GetExpirationTime()
+	if err != nil || expirationTime == nil || expirationTime.Before(time.Now()) {
+		return ErrTokenExpired
+	}
+
+	return nil
+}
+
+// validateClaimsExceptExpiry validates the issuer, audience and subject
+// restriction of the claims.
+func (v *TokenValidator) validateClaimsExceptExpiry(claims jwt.MapClaims) error {
 	// Validate the issuer if provided
 	if v.issuer != "" {
 		issuerClaim, err := claims.GetIssuer()
@@ -1038,14 +1242,53 @@ func (v *TokenValidator) validateClaims(claims jwt.MapClaims) error {
 			return ErrInvalidAudience
 		}
 	}
+	return v.validateSubject(claims)
+}
 
-	// Validate the expiration time
-	expirationTime, err := claims.GetExpirationTime()
-	if err != nil || expirationTime == nil || expirationTime.Before(time.Now()) {
-		return ErrTokenExpired
+// validateSubject enforces the configured subject restrictions, if any.
+// When both an exact subject and a prefix are configured, both must hold.
+func (v *TokenValidator) validateSubject(claims jwt.MapClaims) error {
+	if v.requiredSubject == "" && v.requiredSubPrefix == "" {
+		return nil
 	}
-
+	sub, err := claims.GetSubject()
+	if err != nil || sub == "" ||
+		(v.requiredSubject != "" && sub != v.requiredSubject) ||
+		(v.requiredSubPrefix != "" && !strings.HasPrefix(sub, v.requiredSubPrefix)) {
+		v.logRejectedSubject(sub)
+		return ErrInvalidSubject
+	}
 	return nil
+}
+
+const (
+	// rejectedSubjectLogInterval is how long a rejected subject stays quiet at
+	// WARN after it was logged.
+	rejectedSubjectLogInterval = 5 * time.Minute
+	// rejectedSubjectLogCacheSize caps the number of distinct rejected subjects
+	// tracked for WARN deduplication.
+	rejectedSubjectLogCacheSize = 256
+)
+
+// logRejectedSubject is the operator-visible signal for a subject rejection:
+// callers that worked before the restriction was enforced surface here.
+// Any workload that can mint a token for the audience can trigger it at
+// request rate, so the WARN is bounded by a negative cache: each subject is
+// logged at WARN once per rejectedSubjectLogInterval and at DEBUG otherwise.
+// Adding WARN lines requires distinct subjects, which in Kubernetes means
+// creating service accounts.
+func (v *TokenValidator) logRejectedSubject(sub string) {
+	if v.rejectedSubjects != nil {
+		if v.rejectedSubjects.Contains(sub) {
+			slog.Debug("token subject rejected by OIDC subject restriction", "sub", sub)
+			return
+		}
+		v.rejectedSubjects.Add(sub, struct{}{})
+	}
+	slog.Warn("token subject rejected by OIDC subject restriction",
+		"sub", sub,
+		"required_subject", v.requiredSubject,
+		"required_subject_prefix", v.requiredSubPrefix)
 }
 
 func parseIntrospectionClaims(r io.Reader) (jwt.MapClaims, error) {
@@ -1129,6 +1372,38 @@ func (v *TokenValidator) introspectOpaqueToken(ctx context.Context, tokenStr str
 
 // ValidateToken validates a token.
 func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) (jwt.MapClaims, error) {
+	claims, _, err := v.validateToken(ctx, tokenString)
+	return claims, err
+}
+
+// tokenProvenance records how much a validator can vouch for the claims it
+// returned.
+type tokenProvenance int
+
+const (
+	// provenanceUnverified marks claims from an introspection response: the
+	// introspection endpoint's word, not a token this validator saw signed.
+	provenanceUnverified tokenProvenance = iota
+	// provenanceSignedOther marks a JWT whose signature was verified with a key
+	// from the HTTP JWKS (for example an operator-configured jwksUrl).
+	provenanceSignedOther
+	// provenanceSignedEmbeddedKey marks a JWT whose signature was verified with a
+	// key from the in-process key provider, so the embedded authorization server
+	// signed it.
+	provenanceSignedEmbeddedKey
+)
+
+// signed reports whether the claims come from a JWT whose signature was verified.
+func (p tokenProvenance) signed() bool {
+	return p != provenanceUnverified
+}
+
+// validateToken validates a token and reports its provenance. Callers must not
+// derive admission provenance from introspected claims, and a route requires the
+// embedded server's own key.
+func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) (
+	claims jwt.MapClaims, provenance tokenProvenance, err error,
+) {
 	// Ensure OIDC discovery is complete (lazy discovery with retry).
 	// When a local key provider is configured (embedded auth server),
 	// discovery failure is non-fatal — signing keys can be resolved
@@ -1136,7 +1411,7 @@ func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) 
 	// the cluster. Mark discovery as done to avoid per-request retries.
 	if err := v.ensureOIDCDiscovered(ctx); err != nil {
 		if v.keyProvider == nil {
-			return nil, fmt.Errorf("OIDC discovery failed: %w", err)
+			return nil, provenanceUnverified, fmt.Errorf("OIDC discovery failed: %w", err)
 		}
 		slog.Warn("OIDC discovery failed, proceeding with local key provider",
 			"issuer", v.issuer, "error", err)
@@ -1146,8 +1421,13 @@ func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) 
 	}
 
 	// Parse the token
+	// keyFromLocalProvider is written only by this call's keyfunc, so concurrent
+	// validations never share it.
+	var keyFromLocalProvider bool
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
-		return v.getKeyFromJWKS(ctx, token)
+		key, fromLocal, err := v.getKeyFromJWKS(ctx, token)
+		keyFromLocalProvider = fromLocal
+		return key, err
 	})
 
 	if err != nil {
@@ -1155,50 +1435,168 @@ func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) 
 			// check against introspection endpoint if available
 			claims, err := v.introspectOpaqueToken(ctx, tokenString)
 			if err != nil {
-				return nil, fmt.Errorf("failed to introspect opaque token: %w", err)
+				return nil, provenanceUnverified, fmt.Errorf("failed to introspect opaque token: %w", err)
 			}
-			return claims, nil
+			return claims, provenanceUnverified, nil
 		}
-		return nil, fmt.Errorf("failed to parse token: %w", err)
+		return nil, provenanceUnverified, fmt.Errorf("failed to parse token: %w", err)
 	}
 
 	// it is a jwt token
 	// Check if the token is valid
 	if !token.Valid {
-		return nil, ErrInvalidToken
+		return nil, provenanceUnverified, ErrInvalidToken
 	}
 
 	// Get the claims
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return nil, fmt.Errorf("failed to get claims from token")
+		return nil, provenanceUnverified, fmt.Errorf("failed to get claims from token")
 	}
 
 	// Validate the claims
 	if err := v.validateClaims(claims); err != nil {
-		return nil, err
+		return nil, provenanceUnverified, err
 	}
 
-	return claims, nil
+	if keyFromLocalProvider {
+		return claims, provenanceSignedEmbeddedKey, nil
+	}
+	return claims, provenanceSignedOther, nil
+}
+
+// validateOrAdmit validates the token. A JWT refused for its exp alone may
+// still be admitted (WithExpiredTokenAdmission); its exp is then returned as
+// expiredAt. Otherwise expiredAt is zero, and a refused token returns
+// validateToken's error.
+func (v *TokenValidator) validateOrAdmit(r *http.Request, tokenString string) (
+	claims jwt.MapClaims, provenance tokenProvenance, expiredAt time.Time, err error,
+) {
+	claims, provenance, err = v.validateToken(r.Context(), tokenString)
+	if err == nil || v.expiredAdmission == nil || !errors.Is(err, jwt.ErrTokenExpired) {
+		return claims, provenance, time.Time{}, err
+	}
+	admittedClaims, admittedProvenance, expiredAt, admitted := v.admitExpiredToken(r, tokenString)
+	if !admitted {
+		return nil, provenanceUnverified, time.Time{}, err
+	}
+	return admittedClaims, admittedProvenance, expiredAt, nil
+}
+
+// admitExpiredToken handles a JWT that validateToken refused for its exp, when
+// WithExpiredTokenAdmission is set. It validates the token again with every
+// check but exp, requires exp to be present and less than the maximum age in
+// the past, and asks the admitter. It returns the token's claims, provenance
+// and exp, and true only when the admitter accepts r. Why it refused is logged
+// at DEBUG: a caller can trigger a refusal at request rate.
+func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) (
+	jwt.MapClaims, tokenProvenance, time.Time, bool,
+) {
+	refused := func(reason string) (jwt.MapClaims, tokenProvenance, time.Time, bool) {
+		slog.DebugContext(r.Context(), "expired token not admitted", "reason", reason)
+		return nil, provenanceUnverified, time.Time{}, false
+	}
+	var keyFromLocalProvider bool
+	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
+		key, fromLocal, err := v.getKeyFromJWKS(r.Context(), token)
+		keyFromLocalProvider = fromLocal
+		return key, err
+	}, jwt.WithoutClaimsValidation())
+	if err != nil || !token.Valid {
+		return refused("signature")
+	}
+	claims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return refused("claims")
+	}
+	// jwt.Parse checks nbf, with no leeway, when it validates claims; so does
+	// this.
+	now := time.Now()
+	if nbf, err := claims.GetNotBefore(); err != nil || (nbf != nil && now.Before(nbf.Time)) {
+		return refused("nbf")
+	}
+	if err := v.validateClaimsExceptExpiry(claims); err != nil {
+		return refused("claims")
+	}
+	exp, err := claims.GetExpirationTime()
+	if err != nil || exp == nil || now.Before(exp.Time) {
+		return refused("exp")
+	}
+	if now.Sub(exp.Time) >= v.expiredAdmission.maxAge {
+		return refused("too_old")
+	}
+	if !v.expiredAdmission.admit(r, ExpiredToken{Claims: claims, ExpiredAt: exp.Time}) {
+		return refused("admitter")
+	}
+	provenance := provenanceSignedOther
+	if keyFromLocalProvider {
+		provenance = provenanceSignedEmbeddedKey
+	}
+	return claims, provenance, exp.Time, true
 }
 
 // buildWWWAuthenticate builds a RFC 6750 / RFC 9728 compliant value for the
-// WWW-Authenticate header. It always includes realm and, if set, resource_metadata.
-// When errorCode is non-empty ("invalid_request", "invalid_token", or "insufficient_scope"),
-// it appends the error and optional error_description.
+// WWW-Authenticate header from the validator's issuer, resource URL and scopes.
+// See BearerChallenge.Header and BearerChallenge.ForTokenHeader.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
+	return BearerChallenge{Realm: v.issuer, ResourceURL: v.resourceURL, Scopes: v.scopes}.
+		ForTokenHeader(v.tokenHeader).
+		Header(errorCode, errDescription)
+}
+
+// BearerChallenge holds the parameters a protected resource puts on its Bearer
+// WWW-Authenticate challenges (RFC 6750 §3, RFC 9728 §5.1). The token validator
+// builds its challenges from it, and so can another component of the same
+// resource that refuses a token, so that both challenges carry the same realm,
+// resource metadata and scope.
+type BearerChallenge struct {
+	// Realm is the issuer the resource accepts tokens from. Empty omits realm.
+	Realm string
+	// ResourceURL is the protected resource's URL. When set, the challenge
+	// carries the URL of its RFC 9728 metadata.
+	ResourceURL string
+	// Scopes are the scopes the resource asks for. Empty omits scope.
+	Scopes []string
+}
+
+// ForTokenHeader returns the challenge a resource sends when it reads tokens
+// from the named request header. For Authorization (or an empty name) it
+// returns c unchanged. For any other header an identity-aware proxy owns
+// sign-in, so it drops realm and resource metadata: a client seeing either
+// would start an OAuth flow of its own against the resource.
+func (c BearerChallenge) ForTokenHeader(header string) BearerChallenge {
+	if IsAuthorizationHeader(header) {
+		return c
+	}
+	c.Realm = ""
+	c.ResourceURL = ""
+	return c
+}
+
+// Header returns the WWW-Authenticate value. It includes realm and
+// resource_metadata when they are set. When errorCode is non-empty ("invalid_request",
+// "invalid_token", or "insufficient_scope"), it appends the error and optional
+// error_description.
+func (c BearerChallenge) Header(errorCode string, errDescription string) string {
+	return c.header(errorCode, errDescription, "")
+}
+
+// header is Header with an optional reason auth-param after
+// error_description, written only with an errorCode. RFC 6750 §3 allows
+// auth-params beyond the ones it defines.
+func (c BearerChallenge) header(errorCode, errDescription, reason string) string {
 	var parts []string
 
 	// realm (RFC 6750)
-	if v.issuer != "" {
-		parts = append(parts, fmt.Sprintf(`realm="%s"`, EscapeQuotes(v.issuer)))
+	if c.Realm != "" {
+		parts = append(parts, fmt.Sprintf(`realm="%s"`, EscapeQuotes(c.Realm)))
 	}
 
 	// resource_metadata (RFC 9728)
 	// Per RFC 9728 Section 3.1, the well-known URI is inserted between the host and path components
 	// Example: https://resource.example.com/resource1 -> https://resource.example.com/.well-known/oauth-protected-resource/resource1
-	if v.resourceURL != "" {
-		parsedURL, err := url.Parse(v.resourceURL)
+	if c.ResourceURL != "" {
+		parsedURL, err := url.Parse(c.ResourceURL)
 		if err == nil {
 			// Per RFC 9728 Section 3.1, remove any terminating slash from path
 			path := parsedURL.Path
@@ -1216,8 +1614,8 @@ func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription s
 	}
 
 	// scope (RFC 6750 §3) - only when explicitly configured
-	if len(v.scopes) > 0 {
-		parts = append(parts, fmt.Sprintf(`scope="%s"`, EscapeQuotes(strings.Join(v.scopes, " "))))
+	if len(c.Scopes) > 0 {
+		parts = append(parts, fmt.Sprintf(`scope="%s"`, EscapeQuotes(strings.Join(c.Scopes, " "))))
 	}
 
 	// error fields (RFC 6750 §3)
@@ -1226,8 +1624,28 @@ func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription s
 		if errDescription != "" {
 			parts = append(parts, fmt.Sprintf(`error_description="%s"`, EscapeQuotes(errDescription)))
 		}
+		if reason != "" {
+			parts = append(parts, fmt.Sprintf(`reason="%s"`, EscapeQuotes(reason)))
+		}
 	}
 	return "Bearer " + strings.Join(parts, ", ")
+}
+
+// WriteInvalidToken answers 401 with an invalid_token challenge and an RFC 6750
+// error body, the way the token validator answers a token it refuses.
+// description must not carry the token or other secrets.
+func (c BearerChallenge) WriteInvalidToken(w http.ResponseWriter, description string) {
+	c.WriteInvalidTokenReason(w, description, "")
+}
+
+// WriteInvalidTokenReason is WriteInvalidToken with a reason: a fixed,
+// machine-readable code saying why the token is refused, for a client that
+// must act on it without matching description. A non-empty reason is sent as
+// a reason auth-param on the challenge and a reason member of the body; error
+// stays invalid_token. reason must not carry request data or secrets.
+func (c BearerChallenge) WriteInvalidTokenReason(w http.ResponseWriter, description, reason string) {
+	w.Header().Set("WWW-Authenticate", c.header(OAuthErrInvalidToken, description, reason))
+	writeOAuthErrorReason(w, OAuthErrInvalidToken, description, reason)
 }
 
 // RFC 6750 error code constants for Bearer token authentication.
@@ -1246,13 +1664,23 @@ const upstreamReauthRequired = "upstream token is no longer valid; re-authentica
 type RFC6750Error struct {
 	Error            string `json:"error"`
 	ErrorDescription string `json:"error_description"`
+	// Reason is a machine-readable code refining Error, omitted when empty.
+	// See BearerChallenge.WriteInvalidTokenReason.
+	Reason string `json:"reason,omitempty"`
 }
 
 // writeOAuthError writes an RFC 6750 compliant JSON error response.
 func writeOAuthError(w http.ResponseWriter, errorCode, description string) {
+	writeOAuthErrorReason(w, errorCode, description, "")
+}
+
+// writeOAuthErrorReason is writeOAuthError with a reason member, omitted when
+// reason is empty.
+func writeOAuthErrorReason(w http.ResponseWriter, errorCode, description, reason string) {
 	body, err := json.Marshal(RFC6750Error{
 		Error:            errorCode,
 		ErrorDescription: description,
+		Reason:           reason,
 	})
 	if err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -1278,16 +1706,45 @@ func (v *TokenValidator) writeUpstreamReauthRequired(w http.ResponseWriter) {
 // error (storage unavailable). A non-empty failed map means one or more
 // providers' tokens could not be refreshed; the caller should return HTTP 401
 // to trigger re-authentication.
+//
+// On a validator bound to the embedded authorization server the canonical-user
+// key of ctx is set from "sub" for an interactive route and shadowed with ""
+// for any other, so user-keyed storage never reads a row on behalf of a token
+// that did not log in through the embedded server. On a non-interactive route a
+// storage ErrNoCanonicalUser then means "no session of the embedded server" and
+// is not an error; on the interactive route it is one.
+//
+// An unbound validator leaves ctx untouched, so CanonicalUserFromContext keeps
+// falling back to the Identity in ctx. ErrNoCanonicalUser is an error there like
+// any other reader error: the fallback means it can only come from storage that
+// reads just the authorization server's own key (the in-tree user-keyed wrapper)
+// behind a validator not bound to the embedded issuer, a misconfiguration that
+// must surface as a 503 rather than as "no upstream tokens".
 func (v *TokenValidator) loadUpstreamTokens(
-	ctx context.Context, claims jwt.MapClaims,
+	ctx context.Context, claims jwt.MapClaims, route AdmissionRoute,
 ) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
 	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
 	if !ok || tsid == "" {
 		return nil, nil, nil
 	}
 
+	interactive := route == AdmissionRouteInteractive
+	if v.boundToEmbeddedIssuer() {
+		if interactive {
+			sub, _ := claims["sub"].(string)
+			ctx = WithPlatformUser(ctx, sub)
+		} else {
+			ctx = context.WithValue(ctx, PlatformUserContextKey{}, "")
+		}
+	}
+
 	creds, failed, err := v.upstreamTokenReader.GetAllUpstreamCredentials(ctx, tsid)
 	if err != nil {
+		if !interactive && v.boundToEmbeddedIssuer() && errors.Is(err, upstreamtoken.ErrNoCanonicalUser) {
+			slog.DebugContext(ctx, "no upstream credentials loaded on a non-interactive route",
+				"route", route)
+			return nil, nil, nil
+		}
 		// Log tsid at DEBUG only — it is credential-adjacent and must not
 		// leak into WARN-level logs or returned error strings.
 		slog.DebugContext(ctx, "load upstream credentials failed", "tsid", tsid, "error", err)
@@ -1298,7 +1755,9 @@ func (v *TokenValidator) loadUpstreamTokens(
 
 // isSessionlessGrant reports whether a validated token from the configured
 // embedded authorization server affirmatively proves it was minted without an
-// upstream session. A nil upstream-token map alone is never sufficient.
+// upstream session. A nil upstream-token map alone is never sufficient. Claims
+// that did not come from a verified JWT (provenanceUnverified, e.g. an introspection
+// response) never qualify, whatever they assert.
 //
 // The gate requires the validator's own issuer to be the embedded authorization
 // server's, rather than trusting the token's "iss" claim on its own. validateClaims
@@ -1307,21 +1766,45 @@ func (v *TokenValidator) loadUpstreamTokens(
 // to v.issuer makes "validated for the configured embedded authorization-server
 // issuer" true by construction instead of by deployment convention, and leaves the
 // claim comparison below as a redundant restatement of what validateClaims proved.
-func (v *TokenValidator) isSessionlessGrant(identity *Identity, claims jwt.MapClaims) bool {
-	// Trim on both sides, as validateClaims does: an issuer configured with stray
-	// whitespace must not silently turn this gate off and deny every session-less
-	// grant with no diagnostic.
-	embeddedIssuer := strings.TrimSpace(v.embeddedAuthServerIssuer)
-	if embeddedIssuer == "" || strings.TrimSpace(v.issuer) != embeddedIssuer {
+//
+// With an upstream token reader configured, a token carrying a non-empty string
+// "tsid" is never sessionless, even with a proof. The load then ran for that
+// session and either filled UpstreamTokens or ended the request with a 401 or
+// 503, except when a non-interactive load on a bound validator tolerated
+// ErrNoCanonicalUser and left UpstreamTokens nil. Without this rule, a token with both a tsid and a proof
+// (which the embedded server never mints) would pass that case as sessionless.
+// Without a reader no load is attempted, so the rule does not apply.
+func (v *TokenValidator) isSessionlessGrant(identity *Identity, claims jwt.MapClaims, provenance tokenProvenance) bool {
+	if !provenance.signed() || !v.boundToEmbeddedIssuer() {
 		return false
 	}
 	if identity.UpstreamTokens != nil {
 		return false
 	}
-	issuer, ok := claims["iss"].(string)
-	if !ok || strings.TrimSpace(issuer) != embeddedIssuer {
+	if tsid, ok := claims[claimnames.TokenSessionIDKey].(string); ok && tsid != "" && v.upstreamTokenReader != nil {
 		return false
 	}
+	issuer, ok := claims["iss"].(string)
+	if !ok || strings.TrimSpace(issuer) != strings.TrimSpace(v.embeddedAuthServerIssuer) {
+		return false
+	}
+	return sessionlessProof(identity, claims)
+}
+
+// boundToEmbeddedIssuer reports whether the validator's own issuer is the
+// embedded authorization server's.
+func (v *TokenValidator) boundToEmbeddedIssuer() bool {
+	// Trim on both sides, as validateClaims does: an issuer configured with stray
+	// whitespace must not silently turn this gate off, which would deny every
+	// session-less grant and leave every route unspecified with no diagnostic.
+	embeddedIssuer := strings.TrimSpace(v.embeddedAuthServerIssuer)
+	return embeddedIssuer != "" && strings.TrimSpace(v.issuer) == embeddedIssuer
+}
+
+// sessionlessProof reports whether the token affirmatively proves it was minted
+// without an upstream session: a well-formed act chain or the
+// no-upstream-session marker.
+func sessionlessProof(identity *Identity, claims jwt.MapClaims) bool {
 	if chain := identity.DelegationChain; chain != nil && !chain.Malformed && len(chain.Chain) > 0 {
 		return true
 	}
@@ -1329,19 +1812,76 @@ func (v *TokenValidator) isSessionlessGrant(identity *Identity, claims jwt.MapCl
 	return ok && marker
 }
 
+// classifyRoute derives the admission route from the raw validated claims.
+//
+// A token gets a route only when the validator is bound to the embedded
+// authorization server and the JWT was verified with the in-process key
+// provider (provenanceSignedEmbeddedKey). Introspected claims, and a JWT whose
+// key came only from the HTTP JWKS fallback, are not proof this server minted
+// the token. A validator bound without WithKeyProvider therefore never assigns
+// a route. Both routes also require a configured audience: validateClaims checks
+// "aud" only when one is set, so without it a token minted for another resource
+// on the same authorization server would be admitted. Every token that is neither
+// interactive nor delegated, including one carrying both a tsid and the
+// delegated-access marker, is left unspecified; Middleware then rejects such a
+// marked token on a bound validator.
+func (v *TokenValidator) classifyRoute(identity *Identity, claims jwt.MapClaims, provenance tokenProvenance) AdmissionRoute {
+	if provenance != provenanceSignedEmbeddedKey || !v.boundToEmbeddedIssuer() {
+		return AdmissionRouteUnspecified
+	}
+	if strings.TrimSpace(v.audience) == "" {
+		return AdmissionRouteUnspecified
+	}
+	_, markerPresent := claims[claimnames.DelegatedAccessKey]
+	hasTSID := hasUsableTSID(claims)
+
+	if isInteractiveToken(identity, claims, hasTSID, markerPresent) {
+		return AdmissionRouteInteractive
+	}
+	if markerPresent && !hasTSID {
+		return AdmissionRouteDelegated
+	}
+	return AdmissionRouteUnspecified
+}
+
+// hasUsableTSID reports whether the claims carry a non-empty string tsid, the
+// same predicate loadUpstreamTokens uses to decide whether to load credentials.
+func hasUsableTSID(claims jwt.MapClaims) bool {
+	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
+	return ok && tsid != ""
+}
+
+// isInteractiveToken reports whether a token that classifyRoute has already
+// gated (bound validator, configured audience, verified claims) came from an
+// interactive login: it has a usable tsid, no delegated-access marker, and no
+// proof of a session-less mint.
+func isInteractiveToken(identity *Identity, claims jwt.MapClaims, hasTSID, markerPresent bool) bool {
+	return hasTSID && !markerPresent && !sessionlessProof(identity, claims)
+}
+
+// loadsUpstreamTokens reports whether Middleware loads upstream tokens for an
+// identity whose token expired at expiredAt (zero for a valid token): only with
+// an upstream token reader, and never for an identity admitted after its token
+// expired, which may only send messages that belong to a call already running
+// and so needs no new upstream credential.
+func (v *TokenValidator) loadsUpstreamTokens(expiredAt time.Time) bool {
+	return v.upstreamTokenReader != nil && expiredAt.IsZero()
+}
+
 // Middleware creates an HTTP middleware that validates JWT tokens and creates Identity.
 func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Extract the bearer token from the Authorization header
-		tokenString, err := ExtractBearerToken(r)
+		// Extract the token from the configured header (Authorization by default)
+		tokenString, err := ExtractTokenFromHeader(r, v.tokenHeader)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidRequest, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidRequest, err.Error())
 			return
 		}
 
-		// Validate the token
-		claims, err := v.ValidateToken(r.Context(), tokenString)
+		// Validate the token. expiredAt is the exp of a token admitted after
+		// it expired, and zero otherwise.
+		claims, provenance, expiredAt, err := v.validateOrAdmit(r, tokenString)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidToken, fmt.Sprintf("Invalid token: %v", err))
@@ -1357,18 +1897,34 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		identity.AdmissionRoute = v.classifyRoute(identity, claims, provenance)
+		identity.AdmittedAfterExpiry = expiredAt
+
+		// A marked token must not fall back to ordinary admission when the
+		// validator is bound to the embedded issuer.
+		if _, marked := claims[claimnames.DelegatedAccessKey]; marked &&
+			v.boundToEmbeddedIssuer() && identity.AdmissionRoute != AdmissionRouteDelegated {
+			slog.WarnContext(r.Context(), "delegated-access marker present without delegated admission",
+				"reason", undelegatedMarkerReason(provenance, v.audience, claims))
+			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
+			writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
+			return
+		}
+
 		// Enrich Identity with upstream provider tokens when an embedded auth
 		// server is active (reader configured via WithUpstreamTokenReader). The
 		// load runs against a temporary load-scoped context carrying the Identity,
 		// so storage layers invoked during the load can resolve the canonical user
-		// from context (via CanonicalUserFromContext, which falls back to the
-		// Identity's PlatformUserID on this request-serving path). The in-place
+		// from context. On a validator not bound to the embedded issuer,
+		// CanonicalUserFromContext falls back to the Identity's PlatformUserID; a
+		// bound validator sets the key explicitly in loadUpstreamTokens (sub for
+		// an interactive session, empty otherwise), which wins. The in-place
 		// UpstreamTokens mutation completes here, before the publicly-reachable
 		// context is built below — so the Identity placed in the served context is
 		// never mutated afterwards (see the UpstreamTokens doc comment in identity.go).
-		if v.upstreamTokenReader != nil {
+		if v.loadsUpstreamTokens(expiredAt) {
 			loadCtx := WithIdentity(r.Context(), identity)
-			creds, failed, loadErr := v.loadUpstreamTokens(loadCtx, claims)
+			creds, failed, loadErr := v.loadUpstreamTokens(loadCtx, claims, identity.AdmissionRoute)
 			if loadErr != nil {
 				slog.WarnContext(loadCtx, "upstream token storage unavailable",
 					"error", loadErr,
@@ -1388,8 +1944,9 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			// Project the per-provider credential bundle onto the two
-			// consumer-facing Identity fields. creds is non-nil exactly when
-			// the token carried a tsid claim; without one both fields stay nil.
+			// consumer-facing Identity fields. creds is nil without a tsid claim,
+			// and also when a non-interactive load on a bound validator tolerated
+			// ErrNoCanonicalUser; then both fields stay nil.
 			if creds != nil {
 				accessTokens := make(map[string]string, len(creds))
 				idTokens := make(map[string]string, len(creds))
@@ -1432,7 +1989,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			}
 		}
 
-		identity.SessionlessGrant = v.isSessionlessGrant(identity, claims)
+		identity.SessionlessGrant = v.isSessionlessGrant(identity, claims, provenance)
 
 		// Add the fully-populated Identity to the request context and serve.
 		ctx := WithIdentity(r.Context(), identity)
@@ -1440,14 +1997,8 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// RFC9728AuthInfo represents the OAuth Protected Resource metadata as defined in RFC 9728
-type RFC9728AuthInfo struct {
-	Resource               string   `json:"resource"`
-	AuthorizationServers   []string `json:"authorization_servers"`
-	BearerMethodsSupported []string `json:"bearer_methods_supported"`
-	JWKSURI                string   `json:"jwks_uri,omitempty"`
-	ScopesSupported        []string `json:"scopes_supported"`
-}
+// RFC9728AuthInfo is oauthproto.RFC9728AuthInfo.
+type RFC9728AuthInfo = oauthproto.RFC9728AuthInfo
 
 // NewAuthInfoHandler creates an HTTP handler that returns RFC-9728 compliant OAuth Protected Resource metadata
 func NewAuthInfoHandler(issuer, resourceURL string, scopes []string) http.Handler {
@@ -1501,4 +2052,21 @@ func NewAuthInfoHandler(issuer, resourceURL string, scopes []string) http.Handle
 			return
 		}
 	})
+}
+
+// undelegatedMarkerReason names why a marked token on a validator bound to the
+// embedded issuer was not admitted as delegated, mirroring the checks in
+// classifyRoute. It returns "unclassified" for a cause it does not know, so a
+// new classifyRoute condition cannot be misreported as an existing one.
+func undelegatedMarkerReason(provenance tokenProvenance, audience string, claims jwt.MapClaims) string {
+	switch {
+	case provenance != provenanceSignedEmbeddedKey:
+		return "not_verified_with_in_process_key"
+	case strings.TrimSpace(audience) == "":
+		return "no_audience"
+	case hasUsableTSID(claims):
+		return "token_session_present"
+	default:
+		return "unclassified"
+	}
 }

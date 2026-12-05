@@ -47,7 +47,7 @@ The complete `RunConfig` struct is defined in `pkg/runner/config.go`.
 
 **Name sanitization**: Special characters replaced with `-`, reserved words handled
 
-**Implementation**: `pkg/workloads/types/validate.go`
+**Implementation**: `pkg/workloads/naming/naming.go`
 
 #### What to Run
 
@@ -268,6 +268,7 @@ thv run uvx://mcp-server \
 - `header-forward` - Forward request headers to upstream (constant: `HeaderForwardMiddlewareName`)
 - `validating-webhook` - Validating admission webhook
 - `mutating-webhook` - Mutating admission webhook
+- `instructions` - Set the instructions of `initialize` and `server/discover` results
 
 **Implementation**: `pkg/runner/config.go`, `pkg/transport/types/transport.go`
 
@@ -296,6 +297,24 @@ thv run uvx://mcp-server \
 ```
 
 **Implementation**: `pkg/runner/config.go`
+
+### Instructions
+
+**Add text to the instructions the server returns:**
+```json
+{
+  "instructions": {
+    "mode": "append",
+    "value": "Label any output that includes customer data."
+  }
+}
+```
+
+`mode` is `replace`, `append` (the default) or `prepend`. See [Instructions Middleware](../middleware.md#13-instructions-middleware).
+
+A RunConfig written by `thv run` holds the setting twice: as `instructions`, and as the `instructions` entry in `middleware_configs` that the proxy builds its chain from. When that entry is present it is what takes effect, so editing or removing `instructions` alone in an exported config changes nothing. `tools_filter` and the other middleware the CLI builds behave the same way.
+
+**Implementation**: `pkg/mcp/instructions`, `pkg/mcp/instructions_middleware.go`
 
 ## RunConfig Lifecycle
 
@@ -479,6 +498,11 @@ Three formats supported:
 }
 ```
 
+Entries match the host the workload asks the egress proxy for, as text. A
+request for an IP address matches only if that address is itself listed; the
+proxy does not look up the address's reverse DNS name to match it against a
+host-name entry. Both the Squid and Envoy backends behave this way.
+
 **Whitelist ports:**
 ```json
 {
@@ -538,28 +562,73 @@ When `isolate_network: true` in RunConfig:
 
 **Implementation**: `pkg/container/docker/squid.go`, `pkg/networking/`
 
+##### Host isolation of the internal network
+
+The egress proxy only sees traffic from clients that honor `HTTP_PROXY`. A
+workload that opens raw sockets is contained by its internal network instead.
+Docker's `internal` flag stops traffic from being forwarded off the bridge, but
+on its own the host keeps the bridge's gateway address, so a workload could
+connect directly to any host service listening on that address or on a wildcard
+address such as `0.0.0.0`.
+
+On Docker (including Colima), ToolHive therefore creates the internal network
+with the bridge driver options `gateway_mode_ipv4=isolated`,
+`gateway_mode_ipv6=isolated` and `inhibit_ipv4=true`, which leave the host with
+no address on the bridge. Containers on the network still reach each other,
+which is all the DNS, egress and ingress sidecars need.
+
+| Docker Engine | Result |
+| --- | --- |
+| 28 and later | No host address on the bridge in either address family |
+| 27 | Rejects gateway mode `isolated`; ToolHive retries with `inhibit_ipv4` and logs a `WARN`. No host IPv4 address; the host stays reachable over IPv6 only if the daemon enables IPv6 on new networks |
+| 26 and earlier | Ignores gateway mode `isolated`; `inhibit_ipv4` removes the host IPv4 address. Networks created by ToolHive have no IPv6 on these engines |
+
+Docker cannot change these options on an existing network, so ToolHive logs a
+`WARN` naming the network each time it reuses one that leaves the host
+reachable:
+
+- A network created by an earlier ToolHive version keeps its gateway until the
+  workload is removed and run again.
+- A network created on Docker Engine 27 with IPv6 enabled keeps the host
+  reachable over IPv6. Running the workload again on the same engine creates
+  the same network; the warning says to upgrade Docker Engine to 28 or later
+  and recreate the network.
+
+Podman networks are created without these options.
+
+Explicit host access does not use this path: `--allow-docker-gateway` permits
+the host through the egress proxy, which sits on the external network.
+
 ##### Host gateway protection (Docker and Podman)
 
 For isolated bridge workloads, both Squid and Envoy block host access by default,
 including when outbound permissions allow all traffic. The shared protected set
 contains all daemon bridge gateway IPs and the names `host.docker.internal`,
-`gateway.docker.internal`, and `host.containers.internal`. On Podman it also
-contains every address mapped to those names in the running DNS sidecar's
-`/etc/hosts`; these addresses need not be bridge gateways and are not a fixed
-link-local IP or subnet. Squid checks destination IPs before outbound allows;
-Envoy applies both authority matching and resolved-address filtering.
+`gateway.docker.internal`, and `host.containers.internal`. It also contains
+every address mapped to those names in the running DNS sidecar's `/etc/hosts`;
+these addresses need not be bridge gateways and are not a fixed link-local IP or
+subnet. On Docker Desktop, for example, `host.docker.internal` is the VM host
+address (such as `192.168.65.254`), which reaches host loopback services but is
+not the gateway of any bridge network. Squid checks destination IPs before
+outbound allows; Envoy applies both authority matching and resolved-address
+filtering.
 
-Podman discovery reads the running DNS sidecar's `/etc/hosts` through the runtime
+Host discovery reads the running DNS sidecar's `/etc/hosts` through the runtime
 archive API before proxy or MCP setup. ToolHive uses `dockurr/dnsmasq:latest` in
-bridge mode with the same endpoint map as its proxies, without mounts or extra
-hosts entries. Workload mounts do not propagate to sidecars. Runtime-generated
-hosts are a prerequisite: ToolHive does not configure image-owned hosts or
-disable runtime hosts management. Rootless sidecars use the same runtime host
-endpoint; all bridge gateways cover rootful Podman's gateway selection.
-Proxy image selection and image entrypoints are unchanged.
+bridge mode with the same endpoint map as its proxies, without mounts. Podman
+writes `host.containers.internal` itself. On Docker, which resolves
+`host.docker.internal` through its DNS rather than the hosts file, the sidecar
+is created with the extra hosts entry `host.docker.internal:host-gateway`, so the
+daemon writes its own host address into the file. A sidecar that lacks this
+entry is recreated rather than reused. Workload mounts do not propagate to
+sidecars. Runtime-generated hosts are a prerequisite: ToolHive does not configure
+image-owned hosts or disable runtime hosts management. Rootless sidecars use the
+same runtime host endpoint; all bridge gateways cover rootful Podman's gateway
+selection. Proxy image selection and image entrypoints are unchanged.
 
-`host.containers.internal` must be present with a valid address;
-`host.docker.internal` and `gateway.docker.internal` are protected when present. Missing/malformed/oversized hosts data or runtime read failures
+The runtime's own alias must be present with a valid address:
+`host.containers.internal` on Podman, `host.docker.internal` on Docker. The other
+names are protected when present. Missing/malformed/oversized hosts data or runtime read failures
 fail deployment with an error, **even with `--allow-docker-gateway`**. The archive
 read is bounded in size and time, with no host DNS, process-host filesystem, or
 hardcoded-address fallback. No extra discovery container is created.

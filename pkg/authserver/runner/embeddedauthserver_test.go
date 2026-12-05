@@ -44,6 +44,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
@@ -1103,6 +1104,36 @@ func TestNewEmbeddedAuthServer(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, server)
 	})
+
+	// The operator, vMCP and thv all reach the upstream through this RunConfig
+	// field, so this pins the userinfo scheme rule for every caller.
+	for _, tc := range []struct {
+		name              string
+		insecureAllowHTTP bool
+		wantErr           string
+	}{
+		{name: "plain-HTTP userinfo endpoint passes with upstream insecure_allow_http", insecureAllowHTTP: true},
+		{name: "plain-HTTP userinfo endpoint without upstream insecure_allow_http returns error", wantErr: "invalid userinfo config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := createMinimalValidConfig()
+			cfg.Upstreams[0].OAuth2Config.UserInfo = &authserver.UserInfoRunConfig{
+				EndpointURL: "http://identity-shim.default.svc.cluster.local/userinfo",
+			}
+			cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP = tc.insecureAllowHTTP
+
+			server, err := NewEmbeddedAuthServer(context.Background(), cfg)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.NoError(t, server.Close())
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Nil(t, server)
+		})
+	}
 }
 
 func TestWithConsentExemptClientIDsCopiesAndReplaces(t *testing.T) {
@@ -1396,7 +1427,169 @@ func minimalRunnerConsentConfig(issuer string) *authserver.RunConfig {
 	}
 }
 
-func TestEmbeddedAuthServer_AuthorizationDetailsRegistryRequiresTokenExchange(t *testing.T) {
+func TestEmbeddedAuthServer_AuthorizationDetailsRegistryReachability(t *testing.T) {
+	t.Parallel()
+
+	registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
+		"example": {
+			GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
+			Grant: func(_ context.Context, req authorizationdetails.Request) (authorizationdetails.Result, error) {
+				return authorizationdetails.Result{Entries: req.Entries}, nil
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	constructors := []struct {
+		name      string
+		construct func(*testing.T, context.Context, *authserver.RunConfig, ...EmbeddedAuthServerOption) (*EmbeddedAuthServer, error)
+	}{
+		{
+			name: "NewEmbeddedAuthServer",
+			construct: func(
+				_ *testing.T, ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption,
+			) (*EmbeddedAuthServer, error) {
+				return NewEmbeddedAuthServer(ctx, cfg, opts...)
+			},
+		},
+		{
+			name: "NewEmbeddedAuthServerWithStorage",
+			construct: func(
+				t *testing.T, ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption,
+			) (*EmbeddedAuthServer, error) {
+				t.Helper()
+				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { require.NoError(t, stor.Close()) })
+				return NewEmbeddedAuthServerWithStorage(ctx, cfg, stor, opts...)
+			},
+		},
+	}
+
+	cases := []struct {
+		name   string
+		grants *authserver.InboundGrantsRunConfig
+		// refused rows use an OIDC upstream whose discovery endpoint counts requests.
+		refused        bool
+		trustedIssuers []tokenexchange.TrustedIssuer
+	}{
+		{
+			// An explicit, empty inbound grants block leaves token exchange off.
+			name:    "token exchange off",
+			grants:  &authserver.InboundGrantsRunConfig{},
+			refused: true,
+		},
+		{
+			// No inbound grants block keeps the legacy default: token exchange on.
+			name:   "token exchange on by default",
+			grants: nil,
+		},
+		{
+			name: "token exchange on explicitly",
+			grants: &authserver.InboundGrantsRunConfig{
+				TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{},
+			},
+		},
+		{
+			// ID-JAG redemption reads the registry for the claim.
+			name:           "token exchange off, ID-JAG redemption on",
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeIDJAG),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+		},
+		{
+			// The plain RFC 7523 grant refuses the claim and never reads the
+			// registry.
+			name:           "token exchange off, plain JWT-bearer grant only",
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeJWTBearer),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+			refused:        true,
+		},
+	}
+
+	for _, ctor := range constructors {
+		for _, tc := range cases {
+			t.Run(ctor.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var discoveryRequests atomic.Int32
+				upstreamServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+					discoveryRequests.Add(1)
+				}))
+				t.Cleanup(upstreamServer.Close)
+
+				upstream := authserver.UpstreamRunConfig{
+					Name: "test-upstream",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://example.com/authorize",
+						TokenEndpoint:         "https://example.com/token",
+						ClientID:              "test-client-id",
+						RedirectURI:           "http://localhost:8080/oauth/callback",
+					},
+				}
+				if tc.refused {
+					upstream = authserver.UpstreamRunConfig{
+						Name: "test-upstream",
+						Type: authserver.UpstreamProviderTypeOIDC,
+						OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+							IssuerURL:         upstreamServer.URL,
+							ClientID:          "test-client-id",
+							RedirectURI:       "http://localhost:8080/oauth/callback",
+							InsecureAllowHTTP: true,
+						},
+					}
+				}
+				cfg := &authserver.RunConfig{
+					SchemaVersion:    authserver.CurrentSchemaVersion,
+					Issuer:           "http://localhost:8080",
+					Upstreams:        []authserver.UpstreamRunConfig{upstream},
+					AllowedAudiences: []string{"https://mcp.example.com"},
+					InboundGrants:    tc.grants,
+					TrustedIssuers:   tc.trustedIssuers,
+				}
+
+				server, err := ctor.construct(t, context.Background(), cfg, WithAuthorizationDetailsRegistry(registry))
+				if !tc.refused {
+					require.NoError(t, err)
+					require.NotNil(t, server)
+					t.Cleanup(func() { _ = server.Close() })
+					return
+				}
+				require.ErrorIs(t, err, authserver.ErrAuthorizationDetailsRegistryUnreachable)
+				assert.Nil(t, server)
+				assert.ErrorContains(t, err, "authorization details registry requires token exchange or ID-JAG redemption to be enabled")
+				assert.Zero(t, discoveryRequests.Load(), "the check must run before upstream discovery")
+			})
+		}
+	}
+}
+
+// jwtBearerOnlyGrants enables the JWT-bearer grant for the trusted issuer
+// "idp", accepting the given assertion types, and leaves token exchange off.
+func jwtBearerOnlyGrants(types ...tokenexchange.JWTBearerAssertionType) *authserver.InboundGrantsRunConfig {
+	return &authserver.InboundGrantsRunConfig{
+		JWTBearer: &authserver.JWTBearerInboundGrantRunConfig{
+			IssuerPolicies: []authserver.JWTBearerIssuerPolicyRunConfig{{
+				IssuerRef:              "idp",
+				MaxAssertionAge:        "5m",
+				AcceptedAssertionTypes: types,
+				SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
+					Subject:          "workload",
+					AllowedResources: []string{"https://mcp.example.com"},
+				}},
+			}},
+		},
+	}
+}
+
+func jwtBearerTrustedIssuers() []tokenexchange.TrustedIssuer {
+	return []tokenexchange.TrustedIssuer{{Name: "idp", IssuerURL: "https://idp.example.com"}}
+}
+
+// TestValidateAuthorizationDetailsRegistryForRunConfig pins the early check in
+// NewEmbeddedAuthServer on its own: the constructor test above would still pass
+// without it, because newEmbeddedAuthServerWithStorage refuses the same config
+// later, after storage has been created.
+func TestValidateAuthorizationDetailsRegistryForRunConfig(t *testing.T) {
 	t.Parallel()
 
 	registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
@@ -1410,55 +1603,60 @@ func TestEmbeddedAuthServer_AuthorizationDetailsRegistryRequiresTokenExchange(t 
 	require.NoError(t, err)
 
 	tests := []struct {
-		name      string
-		construct func(context.Context, *authserver.RunConfig, ...EmbeddedAuthServerOption) (*EmbeddedAuthServer, error)
+		name           string
+		registry       *authorizationdetails.Registry
+		grants         *authserver.InboundGrantsRunConfig
+		trustedIssuers []tokenexchange.TrustedIssuer
+		wantErr        error
 	}{
-		{name: "NewEmbeddedAuthServer", construct: NewEmbeddedAuthServer},
 		{
-			name: "NewEmbeddedAuthServerWithStorage",
-			construct: func(
-				ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption,
-			) (*EmbeddedAuthServer, error) {
-				stor := storage.NewMemoryStorage()
-				t.Cleanup(func() { require.NoError(t, stor.Close()) })
-				return NewEmbeddedAuthServerWithStorage(ctx, cfg, stor, opts...)
+			name:     "registry with token exchange off is refused",
+			registry: registry,
+			grants:   &authserver.InboundGrantsRunConfig{},
+			wantErr:  authserver.ErrAuthorizationDetailsRegistryUnreachable,
+		},
+		{
+			name:     "registry with token exchange on by default passes",
+			registry: registry,
+		},
+		{
+			name:     "registry with token exchange on explicitly passes",
+			registry: registry,
+			grants: &authserver.InboundGrantsRunConfig{
+				TokenExchange: &authserver.TokenExchangeInboundGrantRunConfig{},
 			},
 		},
+		{
+			name:           "registry with token exchange off and ID-JAG redemption on passes",
+			registry:       registry,
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeIDJAG),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+		},
+		{
+			name:           "registry with token exchange off and only the plain JWT-bearer grant is refused",
+			registry:       registry,
+			grants:         jwtBearerOnlyGrants(tokenexchange.JWTBearerAssertionTypeJWTBearer),
+			trustedIssuers: jwtBearerTrustedIssuers(),
+			wantErr:        authserver.ErrAuthorizationDetailsRegistryUnreachable,
+		},
+		{
+			name:   "no registry with token exchange off passes",
+			grants: &authserver.InboundGrantsRunConfig{},
+		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			var discoveryRequests atomic.Int32
-			upstreamServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-				discoveryRequests.Add(1)
-			}))
-			t.Cleanup(upstreamServer.Close)
-
-			cfg := &authserver.RunConfig{
-				SchemaVersion: authserver.CurrentSchemaVersion,
-				Issuer:        "http://localhost:8080",
-				Upstreams: []authserver.UpstreamRunConfig{{
-					Name: "test-upstream",
-					Type: authserver.UpstreamProviderTypeOIDC,
-					OIDCConfig: &authserver.OIDCUpstreamRunConfig{
-						IssuerURL:         upstreamServer.URL,
-						ClientID:          "test-client-id",
-						RedirectURI:       "http://localhost:8080/oauth/callback",
-						InsecureAllowHTTP: true,
-					},
-				}},
-				AllowedAudiences: []string{"https://mcp.example.com"},
-				// An explicit, empty inbound grants block leaves token exchange off.
-				InboundGrants: &authserver.InboundGrantsRunConfig{},
+			cfg := minimalRunnerConsentConfig("http://localhost:8080")
+			cfg.InboundGrants = tt.grants
+			cfg.TrustedIssuers = tt.trustedIssuers
+			err := validateAuthorizationDetailsRegistryForRunConfig(
+				cfg, embeddedAuthServerOptions{authorizationDetailsRegistry: tt.registry})
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
 			}
-
-			server, err := tt.construct(context.Background(), cfg, WithAuthorizationDetailsRegistry(registry))
-			require.Error(t, err)
-			assert.Nil(t, server)
-			assert.ErrorContains(t, err, "authorization details registry requires token exchange")
-			assert.Zero(t, discoveryRequests.Load(), "the check must run before upstream discovery")
+			require.NoError(t, err)
 		})
 	}
 }
@@ -1545,6 +1743,34 @@ func TestBuildUpstreamConfigs_CopiesDisplayName(t *testing.T) {
 				assert.Equal(t, displayName, got[0].DisplayName)
 			})
 		}
+	}
+}
+
+func TestBuildUpstreamConfigs_CopiesRequired(t *testing.T) {
+	t.Parallel()
+
+	optional, required := false, true
+	for name, value := range map[string]*bool{"unset": nil, "true": &required, "false": &optional} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			oidc := func(name string, required *bool) authserver.UpstreamRunConfig {
+				return authserver.UpstreamRunConfig{
+					Name: name, Type: authserver.UpstreamProviderTypeOIDC, Required: required,
+					OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+						IssuerURL: "https://" + name + ".example.com", ClientID: "c",
+						RedirectURI: "http://localhost:8080/callback",
+					},
+				}
+			}
+			// A required first upstream keeps the list valid when required is false.
+			upstreams := []authserver.UpstreamRunConfig{oidc("primary", nil), oidc("okta", value)}
+			got, _, err := buildUpstreamConfigs(context.Background(), upstreams,
+				"http://localhost:8080", newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			assert.Nil(t, got[0].Required)
+			assert.Equal(t, value, got[1].Required)
+		})
 	}
 }
 
@@ -1950,298 +2176,6 @@ func TestCreateStorage(t *testing.T) {
 		assert.Contains(t, err.Error(), "redis config is required")
 	})
 
-}
-
-// TestConvertRedisRunConfig covers the runner-owned conversion steps: nil
-// guard and ACL credential resolution. Connection-mode topology validation is
-// owned by the shared toolhive-core redis package and exercised in its tests.
-func TestConvertRedisRunConfig(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil config returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "redis config is required")
-	})
-
-	t.Run("nil ACL user config resolves to no-auth", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			// No ACLUserConfig: a no-auth connection to an unauthenticated Redis.
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Empty(t, cfg.Password)
-	})
-
-	t.Run("unset username env var returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "NONEXISTENT_REDIS_USER_VAR_12345",
-				PasswordEnvVar: "NONEXISTENT_REDIS_PASS_VAR_12345",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to resolve Redis username")
-	})
-
-	t.Run("aclUser auth type with nil ACL config returns error", func(t *testing.T) {
-		t.Parallel()
-		// AuthType declares authenticated intent; a nil ACLUserConfig alongside
-		// it is a misconfiguration, not a no-auth request, and must fail loudly
-		// rather than silently downgrade to unauthenticated.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			AuthType:  storage.AuthTypeACLUser,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "requires acl_user_config")
-	})
-
-	t.Run("populated ACL config with unset password env var returns actionable error", func(t *testing.T) {
-		t.Parallel()
-		// A populated block with no password_env_var must return the same
-		// actionable guidance as the empty-resolved-password case, not
-		// resolveEnvVar's generic "environment variable name is empty".
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "", // populated block, but no password source
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no password_env_var")
-		assert.Contains(t, err.Error(), "omit acl_user_config for a no-auth connection")
-	})
-}
-
-// TestConvertRedisRunConfig_WithEnvVars tests convertRedisRunConfig with environment variables.
-// These subtests use t.Setenv which is incompatible with t.Parallel.
-func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
-	t.Run("valid config with env vars resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CONV", "myuser")
-		t.Setenv("TEST_REDIS_PASS_CONV", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"10.0.0.1:26379", "10.0.0.2:26379"},
-				DB:            3,
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CONV",
-				PasswordEnvVar: "TEST_REDIS_PASS_CONV",
-			},
-			DialTimeout:  "10s",
-			ReadTimeout:  "5s",
-			WriteTimeout: "3s",
-		})
-		require.NoError(t, err)
-
-		require.NotNil(t, cfg.SentinelConfig)
-		assert.Equal(t, "mymaster", cfg.SentinelConfig.MasterName)
-		assert.Equal(t, []string{"10.0.0.1:26379", "10.0.0.2:26379"}, cfg.SentinelConfig.SentinelAddrs)
-		assert.Equal(t, 3, cfg.DB)
-		assert.Equal(t, "myuser", cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-		assert.Equal(t, 10*time.Second, cfg.DialTimeout)
-		assert.Equal(t, 5*time.Second, cfg.ReadTimeout)
-		assert.Equal(t, 3*time.Second, cfg.WriteTimeout)
-	})
-
-	t.Run("invalid timeout duration returns error", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_TO", "myuser")
-		t.Setenv("TEST_REDIS_PASS_TO", "mypass")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_TO",
-				PasswordEnvVar: "TEST_REDIS_PASS_TO",
-			},
-			DialTimeout: "not-a-duration",
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid dial timeout")
-	})
-
-	t.Run("zero timeouts use defaults from RedisConfig", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_ZT", "myuser")
-		t.Setenv("TEST_REDIS_PASS_ZT", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_ZT",
-				PasswordEnvVar: "TEST_REDIS_PASS_ZT",
-			},
-			// No timeouts set — should remain zero, defaults applied by NewRedisStorage
-		})
-		require.NoError(t, err)
-		assert.Zero(t, cfg.DialTimeout)
-		assert.Zero(t, cfg.ReadTimeout)
-		assert.Zero(t, cfg.WriteTimeout)
-	})
-
-	t.Run("standalone addr, no sentinel config", func(t *testing.T) {
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_USERNAME", "user")
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD", "pass")
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr: "redis.example.com:6379",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_USERNAME",
-				PasswordEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "redis.example.com:6379", cfg.Addr)
-		assert.Nil(t, cfg.SentinelConfig)
-	})
-
-	t.Run("empty UsernameEnvVar uses legacy password-only auth", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_LEGACY", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "memorystore.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // omitted: triggers legacy AUTH <password>
-				PasswordEnvVar: "TEST_REDIS_PASS_LEGACY",
-			},
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-	})
-
-	t.Run("populated ACL config with empty-resolved password returns error", func(t *testing.T) {
-		// Env var is set but empty: a populated ACL block that resolves to no
-		// password is a misconfiguration (mis-keyed / unsynced secret), not a
-		// request for no-auth, and must not silently downgrade to unauthenticated.
-		t.Setenv("TEST_REDIS_PASS_EMPTY", "")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // no username; only the password path matters here
-				PasswordEnvVar: "TEST_REDIS_PASS_EMPTY",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "password is empty for a populated ACL user config")
-	})
-
-	t.Run("cluster mode resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CLUSTER", "clusteruser")
-		t.Setenv("TEST_REDIS_PASS_CLUSTER", "clusterpass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:        "discovery.example.com:6379",
-			ClusterMode: true,
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CLUSTER",
-				PasswordEnvVar: "TEST_REDIS_PASS_CLUSTER",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "discovery.example.com:6379", cfg.Addr)
-		assert.True(t, cfg.ClusterMode)
-		assert.Nil(t, cfg.SentinelConfig)
-		assert.Equal(t, "clusteruser", cfg.Username)
-		assert.Equal(t, "clusterpass", cfg.Password)
-	})
-}
-
-// TestConvertRedisRunConfig_NoAuthWarns asserts a no-auth resolution (nil
-// ACLUserConfig) emits exactly one startup WARN naming the store, while an
-// authenticated resolution emits none. It swaps the process-global slog default,
-// so it is not parallel.
-//
-//nolint:paralleltest // mutates the package-global slog.Default()
-func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
-	t.Run("no-auth emits one WARN naming the store", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		// Count the distinctive message rather than the generic level=WARN
-		// token, so an unrelated WARN captured by the process-global default
-		// cannot skew the assertion.
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "redis.example.com:6379")
-	})
-
-	t.Run("no-auth WARN names the Sentinel master in Sentinel mode", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		// Sentinel mode leaves Addr empty, so redisStoreName must fall back to
-		// the master name for the store identifier in the WARN.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "sentinel:mymaster")
-	})
-
-	t.Run("authenticated resolution emits no WARN", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_WARN", "mypass")
-
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "TEST_REDIS_PASS_WARN",
-			},
-		})
-		require.NoError(t, err)
-		assert.Equal(t, 0, strings.Count(buf.String(), "without authentication"))
-	})
 }
 
 // TestCreateStorage_NoAuthRedisConnects covers the second half of issue #6550's
@@ -4222,6 +4156,41 @@ func TestResolveDelegateClients_CarriesExchangeRefreshTokens(t *testing.T) {
 	assert.Equal(t, "720h", got[0].TokenExchange.ExchangeRefreshTokens.RefreshTokenMaxLifetime)
 }
 
+func TestResolveDelegateClients_AccessTokenLifespan(t *testing.T) {
+	t.Parallel()
+	secretFile := filepath.Join(t.TempDir(), "delegate-secret")
+	require.NoError(t, os.WriteFile(secretFile, []byte("0123456789abcdef0123456789abcdef"), 0600))
+
+	tests := []struct {
+		name     string
+		lifespan string
+		want     time.Duration
+		wantErr  string
+	}{
+		{name: "omitted keeps the server lifespan", want: 0},
+		{name: "parsed", lifespan: "30s", want: 30 * time.Second},
+		{name: "zero is refused", lifespan: "0s", wantErr: "access_token_lifespan must be at least 2s"},
+		{name: "sub-second is refused", lifespan: "100ms", wantErr: "access_token_lifespan must be at least 2s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resolveDelegateClients([]authserver.DelegateClientRunConfig{{
+				ClientID: "delegate", ClientSecretFile: secretFile,
+				Scopes: []string{"openid"}, Audiences: []string{"https://mcp.example.com"},
+				AccessTokenLifespan: tt.lifespan,
+			}})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.want, got[0].AccessTokenLifespan)
+		})
+	}
+}
+
 func TestResolveDelegateClients_ClonesPermissions(t *testing.T) {
 	clients := []authserver.DelegateClientRunConfig{{
 		ClientID: "delegate", ClientSecretEnvVar: "TEST_DELEGATE_CLONE_SECRET",
@@ -4277,6 +4246,28 @@ func TestCloseIdleConnectionsWithoutCapability(t *testing.T) {
 	assert.Zero(t, stub.closed.Load(), "must not fall back to Close")
 }
 
+// optionalUpstreamsStubServer reports a fixed state for its optional upstreams.
+type optionalUpstreamsStubServer struct {
+	capabilityFreeStubServer
+	optional []authserver.UpstreamAvailability
+}
+
+func (s *optionalUpstreamsStubServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return s.optional
+}
+
+// TestOptionalUpstreamsDelegates pins that the wrapper reports the underlying
+// server's optional upstreams, and nothing when the server lacks the capability.
+func TestOptionalUpstreamsDelegates(t *testing.T) {
+	t.Parallel()
+
+	optional := []authserver.UpstreamAvailability{{Name: "secondary", Available: false}}
+	eas := &EmbeddedAuthServer{server: &optionalUpstreamsStubServer{optional: optional}}
+	assert.Equal(t, optional, eas.OptionalUpstreams())
+
+	assert.Nil(t, (&EmbeddedAuthServer{server: &capabilityFreeStubServer{}}).OptionalUpstreams())
+}
+
 // testSPIFFEAssociation returns a valid token-exchange association for the
 // "production" trust domain; callers override only the fields their case
 // cares about.
@@ -4290,4 +4281,100 @@ func testSPIFFEAssociation(clientID, principal string) authserver.SPIFFEClientAu
 		Resources:        []string{"https://mcp.example.com"},
 		GrantTypes:       []string{oauthproto.GrantTypeTokenExchange},
 	}
+}
+
+// storageChain lists a storage and everything below it, outermost first.
+func storageChain(stor storage.UpstreamTokenStorage) []any {
+	var chain []any
+	for current := any(stor); current != nil; {
+		chain = append(chain, current)
+		unwrapper, ok := current.(interface{ Unwrap() storage.Storage })
+		if !ok {
+			break
+		}
+		current = unwrapper.Unwrap()
+	}
+	return chain
+}
+
+func countUserKeyed(chain []any) int {
+	count := 0
+	for _, layer := range chain {
+		if _, ok := layer.(*storage.UserKeyedUpstreamStorage); ok {
+			count++
+		}
+	}
+	return count
+}
+
+func TestWithUserKeyedUpstreamStorage(t *testing.T) {
+	t.Parallel()
+
+	newTracker := func() *closeTrackingDCRStorage {
+		base := storage.NewMemoryStorage()
+		return &closeTrackingDCRStorage{
+			closeTrackingStorage: &closeTrackingStorage{Storage: base},
+			DCRCredentialStore:   base,
+		}
+	}
+
+	t.Run("borrowed storage through the exported constructor", func(t *testing.T) {
+		t.Parallel()
+		tracker := newTracker()
+		e, err := NewEmbeddedAuthServerWithStorage(t.Context(),
+			minimalRunnerConsentConfig("https://keyed-borrowed.example.com"), tracker, WithUserKeyedUpstreamStorage())
+		require.NoError(t, err)
+		chain := storageChain(e.IDPTokenStorage())
+		assert.IsType(t, &storage.UserKeyedUpstreamStorage{}, chain[0])
+		assert.Equal(t, 1, countUserKeyed(chain))
+		trackerLayers := 0
+		for _, layer := range chain {
+			if layer == any(tracker) {
+				trackerLayers++
+			}
+		}
+		assert.Equal(t, 1, trackerLayers, "Unwrap reaches the supplied storage once")
+		require.NoError(t, e.Close())
+		assert.Zero(t, tracker.closeCount.Load(), "borrowed storage is never closed")
+		require.NoError(t, tracker.Storage.Close())
+	})
+
+	t.Run("no layer without the option", func(t *testing.T) {
+		t.Parallel()
+		tests := []struct {
+			name             string
+			suppliedByCaller bool
+		}{
+			{name: "on caller-supplied storage", suppliedByCaller: true},
+			{name: "on runner-built storage"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				var (
+					e   *EmbeddedAuthServer
+					err error
+				)
+				if tt.suppliedByCaller {
+					tracker := newTracker()
+					e, err = NewEmbeddedAuthServerWithStorage(t.Context(),
+						minimalRunnerConsentConfig("https://keyed-off.example.com"), tracker)
+					t.Cleanup(func() { _ = tracker.Storage.Close() })
+				} else {
+					e, err = NewEmbeddedAuthServer(t.Context(), minimalRunnerConsentConfig("https://keyed-runner.example.com"))
+				}
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = e.Close() })
+				assert.Zero(t, countUserKeyed(storageChain(e.IDPTokenStorage())))
+			})
+		}
+	})
+
+	t.Run("runner-built storage refuses the option", func(t *testing.T) {
+		t.Parallel()
+		e, err := NewEmbeddedAuthServer(t.Context(),
+			minimalRunnerConsentConfig("https://keyed-refused.example.com"), WithUserKeyedUpstreamStorage())
+		require.Nil(t, e)
+		require.ErrorContains(t, err, "does not support user-keyed upstream storage")
+	})
 }

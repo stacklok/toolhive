@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -417,6 +420,168 @@ func TestNewServer_TrustedIssuerWithBothGrantsDisabled(t *testing.T) {
 	})
 }
 
+// TestNewServer_JWTBearerGrantAssertionTypeGating pins that AS startup
+// succeeds for every accepted-assertion-types shape except an explicit id_jag
+// without this AS's issuer audience. Both factories are always registered when
+// the grant is enabled.
+func TestNewServer_JWTBearerGrantAssertionTypeGating(t *testing.T) {
+	t.Parallel()
+
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	t.Cleanup(jwksServer.Close)
+
+	newTrustedIssuer := func(acceptedAssertionTypes []tokenexchange.JWTBearerAssertionType) tokenexchange.TrustedIssuer {
+		return tokenexchange.TrustedIssuer{
+			IssuerURL:         "https://issuer.example.com",
+			JWKSURL:           jwksServer.URL,
+			InsecureAllowHTTP: true,
+			AllowPrivateIPs:   true,
+			JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+				MaxAssertionAge: "10m",
+				SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
+					Subject:          "external-subject",
+					AllowedResources: []string{"https://mcp.example.com"},
+				}},
+				AcceptedAssertionTypes: acceptedAssertionTypes,
+				AcceptedAudiences:      []string{"https://example.com"},
+			},
+		}
+	}
+	newConfig := func(issuer tokenexchange.TrustedIssuer) Config {
+		return Config{
+			Issuer:           "https://example.com",
+			KeyProvider:      keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+			HMACSecrets:      &servercrypto.HMACSecrets{Current: validHMACSecret()},
+			Upstreams:        []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+			AllowedAudiences: []string{"https://mcp.example.com"},
+			TrustedIssuers:   []tokenexchange.TrustedIssuer{issuer},
+		}
+	}
+
+	withAudiences := func(issuer tokenexchange.TrustedIssuer, audiences ...string) tokenexchange.TrustedIssuer {
+		issuer.JWTBearerGrant.AcceptedAudiences = audiences
+		return issuer
+	}
+	idJAG := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeIDJAG}
+	plain := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeJWTBearer}
+	const tokenEndpointOnly = "https://example.com/oauth/token"
+
+	tests := []struct {
+		name    string
+		issuer  tokenexchange.TrustedIssuer
+		wantErr string
+	}{
+		{name: "nil AcceptedAssertionTypes starts", issuer: newTrustedIssuer(nil)},
+		{
+			name:   "nil AcceptedAssertionTypes with only the token endpoint audience starts",
+			issuer: withAudiences(newTrustedIssuer(nil), tokenEndpointOnly),
+		},
+		{name: "id_jag-only AcceptedAssertionTypes starts", issuer: newTrustedIssuer(idJAG)},
+		{name: "jwt_bearer-only AcceptedAssertionTypes starts", issuer: newTrustedIssuer(plain)},
+		{
+			name:   "explicit id_jag with no accepted audiences starts, the issuer is the default",
+			issuer: withAudiences(newTrustedIssuer(idJAG)),
+		},
+		{
+			name:    "explicit id_jag without this AS's issuer audience fails",
+			issuer:  withAudiences(newTrustedIssuer(idJAG), tokenEndpointOnly),
+			wantErr: "accepted_audiences must include the authorization server issuer",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			srv, err := newServer(context.Background(), newConfig(tt.issuer), storage.NewMemoryStorage())
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.Close() })
+			assert.NotNil(t, srv.trustedIssuerValidator,
+				"the JWT-bearer grant consumes the shared trusted-issuer validator")
+		})
+	}
+}
+
+// TestBuildJWTBearerFactories_RegistersBothHandlers pins that the plain and
+// ID-JAG factories are both registered however acceptedAssertionTypes
+// restricts the issuers, so an excluded form is rejected precisely rather than
+// falling through to fosite's generic invalid_request.
+func TestBuildJWTBearerFactories_RegistersBothHandlers(t *testing.T) {
+	t.Parallel()
+
+	jwksURL := testJWKSURL(t)
+	tests := []struct {
+		name     string
+		accepted []tokenexchange.JWTBearerAssertionType
+	}{
+		{name: "unset accepted types", accepted: nil},
+		{name: "id_jag-only", accepted: []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeIDJAG}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			issuers := []tokenexchange.TrustedIssuer{{
+				IssuerURL:         "https://issuer.example.com",
+				JWKSURL:           jwksURL,
+				InsecureAllowHTTP: true,
+				AllowPrivateIPs:   true,
+				JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+					MaxAssertionAge: "10m",
+					SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{
+						{Subject: "s", AllowedResources: []string{"https://mcp.example.com"}},
+					},
+					AcceptedAssertionTypes: tt.accepted,
+					AcceptedAudiences:      []string{"https://example.com"},
+				},
+			}}
+			shared := newTestSharedValidator(t, issuers)
+
+			factories, err := buildJWTBearerFactories(issuers, shared, nil, nil)
+			require.NoError(t, err)
+			assert.Len(t, factories, 2)
+		})
+	}
+}
+
+// testJWKSURL starts a JWKS endpoint with no keys and returns its URL, for
+// trusted issuers whose assertions the test never validates.
+func testJWKSURL(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// newTestSharedValidator builds the shared trusted-issuer validator for issuers
+// against a throwaway authorization server config.
+func newTestSharedValidator(t *testing.T, issuers []tokenexchange.TrustedIssuer) *tokenexchange.MultiIssuerTokenValidator {
+	t.Helper()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	asConfig, err := oauthserver.NewAuthorizationServerConfig(&oauthserver.AuthorizationServerParams{
+		Issuer:               "https://example.com",
+		AccessTokenLifespan:  time.Hour,
+		RefreshTokenLifespan: 24 * time.Hour,
+		AuthCodeLifespan:     10 * time.Minute,
+		HMACSecrets:          servercrypto.NewHMACSecrets([]byte("test-secret-with-32-bytes-long!!")),
+		SigningKeyID:         "key-1",
+		SigningKeyAlgorithm:  "RS256",
+		SigningKey:           rsaKey,
+		AllowedAudiences:     []string{"https://mcp.example.com"},
+	})
+	require.NoError(t, err)
+	shared, err := tokenexchange.NewSharedTrustedIssuerValidator(asConfig, issuers)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = shared.Close() })
+	return shared
+}
+
 // capturingSlogHandler records log records for assertions. slog's default
 // handler is process-global, so tests using it must not run in parallel with
 // other slog-capturing tests.
@@ -618,6 +783,91 @@ func TestNewServer_CIMDEnabled_WrapsStorage(t *testing.T) {
 	}
 }
 
+// TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer pins that a
+// plain-http loopback client_id is fetched only by a server whose own issuer
+// is a plain-http loopback URL. On any other server neither /oauth/token nor
+// /oauth/authorize may connect to the loopback host the client_id names.
+func TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer(t *testing.T) {
+	t.Parallel()
+
+	endpoints := []struct {
+		name    string
+		request func(clientID string) *http.Request
+	}{
+		{
+			name: "token",
+			request: func(clientID string) *http.Request {
+				form := url.Values{"grant_type": {"authorization_code"}, "code": {"x"}, "client_id": {clientID}}
+				req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				return req
+			},
+		},
+		{
+			name: "authorize",
+			request: func(clientID string) *http.Request {
+				q := url.Values{"client_id": {clientID}, "response_type": {"code"}}
+				return httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+			},
+		},
+	}
+	issuers := []struct {
+		name         string
+		issuer       string
+		insecureHTTP bool
+		wantFetch    bool
+	}{
+		{name: "https issuer", issuer: "https://example.com"},
+		{name: "http issuer on a non-loopback host", issuer: "http://auth.example.com", insecureHTTP: true},
+		{name: "http loopback issuer", issuer: "http://localhost:8080", wantFetch: true},
+	}
+
+	for _, iss := range issuers {
+		for _, ep := range endpoints {
+			t.Run(iss.name+"/"+ep.name, func(t *testing.T) {
+				t.Parallel()
+
+				var requests atomic.Int32
+				loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(loopback.Close)
+
+				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { _ = stor.Close() })
+				cfg := Config{
+					Issuer:               iss.issuer,
+					InsecureAllowHTTP:    iss.insecureHTTP,
+					KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+					HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
+					Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+					AllowedAudiences:     []string{"https://mcp.example.com"},
+					CIMDEnabled:          true,
+					CIMDCacheMaxSize:     16,
+					CIMDCacheFallbackTTL: 5 * time.Minute,
+					UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+						return upstreammocks.NewMockOAuth2Provider(gomock.NewController(t)), nil
+					},
+				}
+				srv, err := newServer(context.Background(), cfg, stor)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, ep.request(loopback.URL+"/admin?action=probe"))
+				assert.NotEqual(t, http.StatusOK, rec.Code, "an unresolvable client must not be accepted")
+
+				if iss.wantFetch {
+					assert.Greater(t, requests.Load(), int32(0), "the client_id must be fetched")
+				} else {
+					assert.Zero(t, requests.Load(), "the loopback host must not be contacted")
+				}
+			})
+		}
+	}
+}
+
 // TestServer_TokenEndpoint_CIMDFetchesAreRateLimited is the regression test for
 // GHSA-cmf3-r76g-m472: POST /oauth/token resolves the client_id before it
 // picks a grant handler, so every distinct CIMD URL it carries (form body or
@@ -627,11 +877,15 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 	t.Parallel()
 
 	const requests = 20
+	// A plain-http loopback issuer lets CIMD fetch the httptest host's
+	// http://127.0.0.1 client_ids, so the limiter is exercised against real
+	// fetches.
+	const issuer = "http://localhost:8080"
 
 	unsignedAssertion := func(sub string) string {
 		enc := base64.RawURLEncoding
 		header := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
-		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
+		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "aud": issuer, "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
 		require.NoError(t, err)
 		return header + "." + enc.EncodeToString(claims) + "." + enc.EncodeToString([]byte("sig"))
 	}
@@ -673,7 +927,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 			stor := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = stor.Close() })
 			cfg := Config{
-				Issuer:               "https://example.com",
+				Issuer:               issuer,
 				KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
 				HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
 				Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
@@ -707,6 +961,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 				}
 			}
 
+			assert.Greater(t, int(fetches.Load()), 0, "requests within the burst must reach the document host")
 			assert.LessOrEqual(t, int(fetches.Load()), 6, "outbound CIMD fetches must be bounded by the limiter")
 			assert.Equal(t, requests, unauthorized+limited)
 			assert.Greater(t, limited, 0, "requests past the burst must be answered 429")
@@ -804,10 +1059,11 @@ func TestNewServer_UpstreamRefresherSharedInstance(t *testing.T) {
 		"accessor must return the stored instance shared with the handler")
 }
 
-// TestNewUpstreamTokenRefresher_NilWhenNoUpstreams verifies the true-nil
-// interface contract: with no upstreams the constructor must return a nil
-// interface value, not a typed nil (*upstreamTokenRefresher)(nil) wrapped in an
-// interface, so that callers' `== nil` checks (runner, service, handler) work.
+// TestNewUpstreamTokenRefresher_NilWhenNoUpstreams verifies that with no
+// upstreams the constructor returns a nil pointer and refresherInterface turns
+// it into a nil interface, not a typed nil (*upstreamTokenRefresher)(nil)
+// wrapped in an interface, so that callers' `== nil` checks (runner, service,
+// handler) work.
 func TestNewUpstreamTokenRefresher_NilWhenNoUpstreams(t *testing.T) {
 	t.Parallel()
 
@@ -815,11 +1071,53 @@ func TestNewUpstreamTokenRefresher_NilWhenNoUpstreams(t *testing.T) {
 	t.Cleanup(func() { _ = stor.Close() })
 
 	refresher := newUpstreamTokenRefresher(nil, stor, 24*time.Hour)
+	require.Nil(t, refresher)
 	// Direct == nil comparison, not assert.Nil: testify's Nil also passes for a
 	// typed nil pointer, which would hide exactly the bug this guards against.
-	if refresher != nil {
-		t.Fatalf("expected a true nil interface, got non-nil %T", refresher)
+	if iface := refresherInterface(refresher); iface != nil {
+		t.Fatalf("expected a true nil interface, got non-nil %T", iface)
 	}
+}
+
+// TestNewServer_UpdateUpstreamClientCredentialsBumpsRefresher builds a server
+// through newServer and checks that replacing an upstream's client
+// registration reaches the refresher the server shares with its consumers.
+func TestNewServer_UpdateUpstreamClientCredentialsBumpsRefresher(t *testing.T) {
+	t.Parallel()
+
+	provider := &credentialsUpdatingProvider{OAuth2Provider: upstreammocks.NewMockOAuth2Provider(gomock.NewController(t))}
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+	cfg := Config{
+		Issuer:           "https://example.com",
+		KeyProvider:      keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+		HMACSecrets:      &servercrypto.HMACSecrets{Current: validHMACSecret()},
+		Upstreams:        []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+			return provider, nil
+		},
+	}
+	srv, err := newServer(context.Background(), cfg, stor)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	refresher, ok := srv.UpstreamTokenRefresher().(*upstreamTokenRefresher)
+	require.True(t, ok, "the accessor must return the server's concrete refresher")
+	require.Zero(t, refresher.clientGeneration.Load())
+
+	require.NoError(t, srv.UpdateUpstreamClientCredentials("default", upstream.ClientCredentials{ClientID: "replacement"}))
+	assert.Equal(t, uint64(1), refresher.clientGeneration.Load())
+}
+
+// credentialsUpdatingProvider adds the client registration swap the server
+// requires to a mock provider.
+type credentialsUpdatingProvider struct {
+	upstream.OAuth2Provider
+}
+
+func (*credentialsUpdatingProvider) UpdateClientCredentials(upstream.ClientCredentials) error {
+	return nil
 }
 
 // TestNewServer_DelegateClientReconciliation covers registerDelegateClients'
@@ -1419,4 +1717,195 @@ func TestStaticSPIFFEClientServedByRegistryIsSecretlessAndNonPublic(t *testing.T
 	assert.False(t, isOIDC)
 	assert.False(t, served.IsPublic())
 	assert.Nil(t, served.GetHashedSecret())
+}
+
+func TestUpstreamIdentityBinding(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		cfg        UpstreamConfig
+		wantIssuer string
+		wantClaim  string
+	}{
+		{
+			name: "OIDC with default subject claim",
+			cfg: UpstreamConfig{
+				Name:       "oidc-default",
+				Type:       UpstreamProviderTypeOIDC,
+				OIDCConfig: &upstream.OIDCConfig{Issuer: "https://idp.example.com"},
+			},
+			wantIssuer: "https://idp.example.com",
+			wantClaim:  "sub",
+		},
+		{
+			name: "OIDC with custom subject claim",
+			cfg: UpstreamConfig{
+				Name:       "entra",
+				Type:       UpstreamProviderTypeOIDC,
+				OIDCConfig: &upstream.OIDCConfig{Issuer: "https://login.microsoftonline.com/tid/v2.0", SubjectClaim: "oid"},
+			},
+			wantIssuer: "https://login.microsoftonline.com/tid/v2.0",
+			wantClaim:  "oid",
+		},
+		{
+			name: "OAuth2 with IdentityFromToken",
+			cfg: UpstreamConfig{
+				Name: "snowflake",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &upstream.OAuth2Config{
+					TokenEndpoint:     "https://acct.snowflakecomputing.com/oauth/token-request",
+					IdentityFromToken: &upstream.IdentityFromTokenConfig{SubjectPath: "username"},
+				},
+			},
+			wantIssuer: oauth2Issuer("token", "acct.snowflakecomputing.com"),
+			wantClaim:  "token:username",
+		},
+		{
+			name: "OAuth2 with UserInfo default subject fields",
+			cfg: UpstreamConfig{
+				Name: "generic",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &upstream.OAuth2Config{
+					TokenEndpoint: "https://oauth.example.com/token",
+					UserInfo:      &upstream.UserInfoConfig{EndpointURL: "https://oauth.example.com/userinfo"},
+				},
+			},
+			wantIssuer: oauth2Issuer("userinfo", "oauth.example.com"),
+			wantClaim:  `userinfo:["sub"]`,
+		},
+		{
+			name: "OAuth2 with UserInfo custom subject fields",
+			cfg: UpstreamConfig{
+				Name: "github",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &upstream.OAuth2Config{
+					TokenEndpoint: "https://github.com/login/oauth/access_token",
+					UserInfo: &upstream.UserInfoConfig{
+						EndpointURL:  "https://api.github.com/user",
+						FieldMapping: &upstream.UserInfoFieldMapping{SubjectFields: []string{"id", "login"}},
+					},
+				},
+			},
+			wantIssuer: oauth2Issuer("userinfo", "api.github.com"),
+			wantClaim:  `userinfo:["id","login"]`,
+		},
+		{
+			name: "OAuth2 synthesis mode",
+			cfg: UpstreamConfig{
+				Name: "opaque",
+				Type: UpstreamProviderTypeOAuth2,
+				OAuth2Config: &upstream.OAuth2Config{
+					TokenEndpoint: "https://opaque.example.com/token",
+				},
+			},
+			wantIssuer: oauth2Issuer("synthetic", "opaque.example.com"),
+			wantClaim:  "synthetic",
+		},
+		{
+			name: "unpopulated test stub config",
+			cfg:  UpstreamConfig{Name: "stub"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			gotIssuer, gotClaim := upstreamIdentityBinding(&tt.cfg)
+			assert.Equal(t, tt.wantIssuer, gotIssuer)
+			assert.Equal(t, tt.wantClaim, gotClaim)
+		})
+	}
+}
+
+func oauth2Issuer(mode, host string) string {
+	sum := sha256.Sum256([]byte(host))
+	return "oauth2:" + mode + ":sha256:" + hex.EncodeToString(sum[:])
+}
+
+func TestUpstreamIdentityBinding_OAuth2HostOnly(t *testing.T) {
+	t.Parallel()
+
+	userinfo := func(token, endpoint string) UpstreamConfig {
+		return UpstreamConfig{
+			Name: "generic",
+			Type: UpstreamProviderTypeOAuth2,
+			OAuth2Config: &upstream.OAuth2Config{
+				TokenEndpoint: token,
+				UserInfo:      &upstream.UserInfoConfig{EndpointURL: endpoint},
+			},
+		}
+	}
+	base, _ := upstreamIdentityBinding(ptr(userinfo("https://idp.example.com/token", "https://api.example.com/userinfo")))
+	require.True(t, strings.HasPrefix(base, "oauth2:userinfo:sha256:"))
+	assert.Len(t, base, len("oauth2:userinfo:sha256:")+64)
+
+	sameBinding := []struct {
+		name     string
+		endpoint string
+	}{
+		{"different path", "https://api.example.com/v2/me"},
+		{"query and trailing slash", "https://api.example.com/userinfo/?x=1"},
+		{"different scheme, same host", "http://api.example.com/userinfo"},
+	}
+	for _, tt := range sameBinding {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, _ := upstreamIdentityBinding(ptr(userinfo("https://idp.example.com/token", tt.endpoint)))
+			assert.Equal(t, base, got)
+		})
+	}
+
+	t.Run("userinfo mode ignores the token endpoint", func(t *testing.T) {
+		t.Parallel()
+		got, _ := upstreamIdentityBinding(ptr(userinfo("https://other-idp.example.net/token", "https://api.example.com/userinfo")))
+		assert.Equal(t, base, got)
+	})
+
+	t.Run("unparsable endpoint", func(t *testing.T) {
+		t.Parallel()
+		issuer, claim := upstreamIdentityBinding(ptr(userinfo("https://idp.example.com/token", "://bad")))
+		assert.Empty(t, issuer)
+		assert.Empty(t, claim)
+	})
+}
+
+func TestOAuth2BindingIssuer(t *testing.T) {
+	t.Parallel()
+
+	const mode = "userinfo"
+	tests := []struct {
+		name     string
+		endpoint string
+		sameAs   string
+		differs  string
+		empty    bool
+	}{
+		{name: "https default port", endpoint: "https://api.example.com:443/user", sameAs: "https://api.example.com/user"},
+		{name: "http default port", endpoint: "http://api.example.com:80/user", sameAs: "http://api.example.com/user"},
+		{name: "non-default port", endpoint: "https://api.example.com:8443/user", differs: "https://api.example.com/user"},
+		{name: "http default port on https", endpoint: "https://api.example.com:80/user", differs: "https://api.example.com/user"},
+		{name: "host case", endpoint: "https://API.Example.COM/user", sameAs: "https://api.example.com/user"},
+		{name: "ipv6 default port", endpoint: "https://[2001:db8::1]:443/user", sameAs: "https://[2001:db8::1]/user"},
+		{name: "ipv6 non-default port", endpoint: "https://[2001:db8::1]:8443/user", differs: "https://[2001:db8::1]/user"},
+		{name: "different host", endpoint: "https://api.other.example.com/user", differs: "https://api.example.com/user"},
+		{name: "unparsable", endpoint: "://bad", empty: true},
+		{name: "no host", endpoint: "/user", empty: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := oauth2BindingIssuer(mode, tt.endpoint)
+			switch {
+			case tt.empty:
+				assert.Empty(t, got)
+			case tt.sameAs != "":
+				assert.NotEmpty(t, got)
+				assert.Equal(t, oauth2BindingIssuer(mode, tt.sameAs), got)
+			default:
+				assert.NotEmpty(t, got)
+				assert.NotEqual(t, oauth2BindingIssuer(mode, tt.differs), got)
+			}
+		})
+	}
 }

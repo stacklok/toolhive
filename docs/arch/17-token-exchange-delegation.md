@@ -357,7 +357,7 @@ client_assertion=<signed-assertion>
 ```
 
 The assertion identifies the registered `client_id` in `iss` and `sub`, targets
-the token endpoint in `aud`, and includes a unique `jti` and an `exp`. The
+the issuer in `aud`, and includes a unique `jti` and an `exp`. The
 server verifies it against the stored inline JWKS and rejects replay while the
 assertion is valid. No `client_secret` is included in registration or token
 exchange.
@@ -438,25 +438,37 @@ public (`none`) client.
 
 ### Client-assertion audience
 
-A `private_key_jwt` client assertion is accepted when its `aud` claim is either
-of these, as a string or as an array containing either:
+A `private_key_jwt` client assertion is accepted only when its `aud` claim holds
+the issuer and nothing else. This follows RFC 10070 section 4, which requires
+the issuer identifier as the sole value of `aud` and forbids the token endpoint
+URL. The issuer may be sent as a JSON string or as a one-element array; RFC 7519
+section 4.1.3 allows both forms.
 
-- the issuer
-- the token endpoint URL (`{issuer}/oauth/token`)
+The server refuses these with `401 invalid_client` and issues no token:
+
+- the token endpoint URL (`{issuer}/oauth/token`), as a string or inside an array
+- an array with more than one value, even when one of them is the issuer
+- a missing `aud`, an empty array, or any other value
+- an assertion that go-jose v4 cannot read under strict base64url decoding, such
+  as one with base64 padding on a segment or a space or tab inside it, which
+  some JOSE parsers tolerate. The check must see `aud` as sent, so the server
+  does not leave such an assertion to a more lenient parser.
+
+The server logs each of these refusals at WARN with the cause and `client_id`,
+because a client that worked with an earlier release can start failing here.
+
+A client that sends the token endpoint URL as `aud` must be updated to send the
+issuer instead. The check has no setting; it always applies, including to an
+assertion that is accepted only through the 60-second clock skew allowance.
 
 Assertions with the `client-authentication+jwt` JOSE `typ` header
-(draft-ietf-oauth-rfc7523bis-11 section 4.1) are accepted.
+(RFC 10070 section 4) are accepted.
 
 Accepting the issuer is safe because the assertion is still bound by
 `iss == sub == client_id` and a signature from the client's registered keys.
 The issuer is this server's unique identifier (RFC 8414 section 2), and `aud` is
 compared as an exact string. An assertion addressed to this issuer is therefore
 not accepted by another issuer, even one on the same host.
-
-Two things do not meet draft-11 section 4(b), which requires the issuer as the
-sole value of `aud`: accepting the token endpoint URL, and accepting an `aud`
-array with more than one value that contains the issuer. Both are deprecated. A
-later release will require the issuer as the sole value.
 
 This applies to every `private_key_jwt` client. Inbound `private_key_jwt`
 clients come from Dynamic Client Registration and from configured delegate
@@ -510,8 +522,8 @@ with a `token_exchange` block, `checkSourcePolicy` and
    `cid` for Okta) matched an entry in that issuer's `allowedActors`, **or**
    its `actorMatcher` CEL expression evaluated to `true`. `allowedActors`
    holds client IDs in the *external* IdP's namespace, not ToolHive client
-   IDs — the likeliest misconfiguration. `actorMatcher` is an admin-authored
-   CEL expression whose only variable is `claims`, a `map[string]any`
+   IDs — the likeliest misconfiguration. `actorMatcher` is a CEL expression
+   whose only variable is `claims`, a `map[string]any`
    containing the complete signature-verified JWT claims map, including
    registered claims such as `iss`, `sub`, `aud`, `exp`, `iat`, `nbf`, and
    `jti`. It is compiled during config validation and validator construction;
@@ -537,6 +549,50 @@ with a `token_exchange` block, `checkSourcePolicy` and
    (which may be HR-synced or editable by the user themselves). A matcher
    written against the wrong kind of claim can grant delegation on a basis
    the operator never intended.
+
+   **`actorMatcher` shape rules.** Compilation goes through
+   `pkg/celmatcher`, which checks the parsed expression's shape before type
+   checking it. The expression is set on namespaced resources
+   (`MCPExternalAuthConfig`, `VirtualMCPServer`) and the cluster-wide
+   operator compiles it during reconcile, while CEL type checking can need
+   memory exponential in the expression's length. A macro's iteration
+   variable takes the element type of its range, so each link of
+   `[1].map(a, {a: a}).map(a, {a: a})...` doubles the inferred type, and
+   twenty links in under 300 characters need gigabytes. Separately, an empty
+   `[]` or `{}` takes whatever type it is compared or listed with, so a large
+   literal listed with hundreds of `[]` makes the checker copy its type once
+   per `[]`. An expression that breaks a rule fails validation with
+   `unsupported matcher shape` or `expression is too complex`, naming the
+   rule and the line and column. The operator reports it as `Valid=False`
+   with reason `ValidationFailed` on an `MCPExternalAuthConfig`, as
+   `AuthServerConfigValidated=False` on a `VirtualMCPServer` with an inline
+   auth server config, and as `Phase=Failed` on an `MCPServer` or
+   `MCPRemoteProxy` that uses the config; the auth server refuses to start
+   with it.
+
+   | Rule | Accepted | Rejected, and the accepted rewrite |
+   |------|----------|-------------------------------------|
+   | Macro range | `all`, `exists`, `exists_one`, `map` and `filter` range over `claims`, or a chain of field selections and index operations rooted at `claims` or at an enclosing macro's variable: `claims.groups`, `claims["realm_access"].roles`, `o.roles` inside `claims.orgs.exists(o, ...)`. | A literal: `["a", "b"].exists(x, x in claims.groups)` becomes `claims.groups.exists(g, g in ["a", "b"])`. Another macro's result: `claims.groups.filter(g, p(g)).exists(g, q(g))` becomes `claims.groups.exists(g, p(g) && q(g))`. A function or operator result, such as `(claims.a + claims.b).exists(...)`. |
+   | Empty literals | Non-empty list and map literals. | `[]` and `{}`: `claims.groups == []` becomes `type(claims.groups) == list && size(claims.groups) == 0`, which, like the original, is false when the claim is a string or map. |
+   | Depth | Expression trees at most 24 levels deep after macro expansion. `&&` and `\|\|` chains are balanced, so long conjunctions stay shallow; each macro adds three or four levels. | Deeper nesting. |
+
+   `claims` is a `map(string, dyn)`, so under these rules every macro
+   variable is a string key of `claims` or a `dyn`, and no literal has a
+   free element type. The macros' accumulator variable is given a name that
+   source cannot spell, so it cannot be referenced either. Measured with
+   cel-go v0.33.4 against an adversarial search of several hundred accepted
+   expressions (nested and fanned-out list and map literals, ternaries,
+   `dyn()`, `type()`, list concatenation, nested macros with large bodies,
+   long `&&`/`||` and `has()` chains, string functions), the worst
+   4096-character expression compiles in about 75ms with a peak live heap of
+   about 5MiB, and the worst at the 10000-character engine limit in about
+   250ms and 12MiB. The slowest cases nest a literal inside many `type()`
+   calls or list literals, because cel-go renders each inferred type as a
+   string at every level it substitutes, so time grows with type depth; the
+   depth rule bounds it. The same rules apply
+   to AWS STS `roleMappings[].matcher` expressions, which the workload
+   compiles when it builds its role mapper and which have no length limit
+   below the engine's 10000 characters.
 3. **`client_id` binding.** For a self-issued subject token (not part of the
    external path above), the token's `client_id` must match the authenticated
    client — **unless** the authenticated client is a configured delegate
@@ -677,6 +733,7 @@ optional; a client that sets none of them is the same client as before.
 | `jwks_file` | Path to the client's public JWKS. Required for `private_key_jwt`, forbidden otherwise. Each key must have `use: sig`. Private and symmetric keys are rejected, at most 10 keys are allowed, and the keys must match `token_endpoint_auth_signing_alg`. When that field is omitted, it is derived from the keys: each key's `alg`, or `ES256`, `ES384` or `ES512` from an EC key's curve; RSA keys without `alg` use `RS256`; keys that disagree are rejected and the field must be set. When the file holds more than one key, every key must have a unique, non-empty `kid`, and the client must send the `kid` of its signing key in the assertion header: fosite checks an assertion that has no `kid` only against the first signing key of the matching type, so a key added during a rotation would never be used otherwise. The `kid` rule is checked when the keys are loaded at startup, not when `RunConfig` is validated. |
 | `grant_types` | Omitted or empty means token exchange only. When set, the list must include token exchange. The other allowed values are `authorization_code`, `refresh_token` and the JWT-bearer grant. `refresh_token` is allowed only together with `authorization_code`. A client that sets `grant_types`, or uses `private_key_jwt`, must also declare a `token_exchange` block with `self_issued_subject_tokens` (see [Source policy and subject token audiences](#source-policy-and-subject-token-audiences)). |
 | `redirect_uris` | Required with `authorization_code`, forbidden without it. Each URI must be https and not loopback, as for any other confidential client. |
+| `access_token_lifespan` | A Go duration string, for example `30s`. The lifetime of the access tokens the client gets by redeeming an ID-JAG. Omitted: the server's `access_token_lifespan` applies. When set it must be at least `2s` and at most `24h`; smaller (including zero and negative) and larger values are refused when the configuration is loaded, so a bad value fails at startup and a zero never means unlimited. The floor exists because `exp` is signed in whole seconds, rounded down, so a sub-second lifespan could issue a token that is already expired after its single-use ID-JAG is consumed. `expires_in` is rounded down, so it is usually one second less than a whole-second lifespan. A client that sets it must be able to redeem ID-JAGs: startup fails when no trusted issuer accepts ID-JAG assertions (an enabled JWT-bearer grant whose issuers accept only plain assertions is not enough), or when the client sets `grant_types` without the JWT-bearer grant. Other grants ignore it. It is a `RunConfig` field only; the operator CRDs have no matching field. See [Lifetime of a redeemed token](#lifetime-of-a-redeemed-token). |
 
 A delegate's `audiences` limit what it may request. List the narrowest
 audience the client needs: with the default path-prefix strategy, an audience
@@ -774,8 +831,15 @@ in addition to other grants can log users in.
   operator adds an audience, an existing DCR client that asks for it gets
   `invalid_target` at `/authorize`, before the upstream login. The client has to
   register again to use the new audience.
-- **ID-JAG redemption.** The `resource` of an ID-JAG gets the same client
-  check, except for DCR and CIMD clients, which are not narrowed. They hold a
+- **ID-JAG redemption.** Only a client that authenticates gets this far: a
+  public client, which includes every CIMD client and a DCR client registered
+  with `token_endpoint_auth_method: none`, is refused with `invalid_client`
+  before the audience check (see
+  [Bound ID-JAG assertions](#bound-id-jag-assertions)). The `resource` of an ID-JAG
+  gets the same client check, except for DCR clients, which are not narrowed
+  (a `resolve` issuer refuses such a client; see
+  [Resolution at redemption](#resolution-at-redemption)).
+  They hold a
   copy of the server's allowed audiences taken at registration, not a
   per-client policy, so checking them adds nothing while the copy is current
   and would wrongly refuse an audience added since. The resource must still be
@@ -826,12 +890,13 @@ including an empty `token_exchange: {}`, fails validation. It has two values:
 
 The block may be omitted only by a secret-authenticated client whose
 `grant_types` is omitted or empty. Such a client behaves as `any` and logs the
-startup WARN; when a trusted issuer has the JWT-bearer grant enabled, the WARN
-carries `redeems_id_jag=true`, because the client can also redeem an ID-JAG
-and so mint its own self-issued tokens. A client that sets `grant_types`, or
-uses `private_key_jwt`, must declare the block and the mode, so a client
-written for the newer metadata never falls back to blanket trust because a
-block was dropped. A client with `restricted` logs no startup WARN.
+startup WARN; when a trusted issuer accepts `id_jag` assertions (an unset
+`acceptedAssertionTypes` accepts both types), the WARN carries
+`redeems_id_jag=true`, because the client can also redeem an ID-JAG and so
+mint its own self-issued tokens. A client that sets `grant_types`, or uses
+`private_key_jwt`, must declare the block and the mode, so a client written
+for the newer metadata never falls back to blanket trust because a block was
+dropped. A client with `restricted` logs no startup WARN.
 
 **External-issuer subject tokens** are never governed by
 `self_issued_subject_tokens`, in either mode. The trusted issuer's policy
@@ -900,7 +965,10 @@ the client type:
   [SPIFFE Association Declarations](18-spiffe-association-declarations.md)
   for the full rule).
 - **DCR and CIMD clients.** A copy of the server's list taken at registration.
-  ID-JAG redemption does not narrow them, so only the server list applies.
+  ID-JAG redemption does not narrow a confidential DCR client, so only the
+  server list applies, except at a `resolve` issuer, which refuses such a
+  client (see "Resolution at redemption"). Public clients, including every CIMD
+  client, cannot redeem an ID-JAG at all.
 - **Device flow.** The client receives all of its `audiences`.
 
 On token exchange, every audience the client receives must also appear, exactly,
@@ -1275,14 +1343,23 @@ rejected, regardless of which issuer each one refers to.
 They must be disjoint: configuring the same value in both is rejected, because
 a resource audience must not also make an assertion acceptable to the token
 endpoint. When `accepted_audiences` is omitted, a plain JWT-bearer assertion
-must name the token endpoint URL. An ID-JAG may name the token endpoint URL or
-this server's issuer identifier, which is the `aud` the draft requires. A
-configured list replaces both defaults.
+must name the token endpoint URL. An ID-JAG or a WAG (see [Workload
+Authorization Grants](#workload-authorization-grants-wag)) may name the token
+endpoint URL or this server's issuer identifier, which is the `aud` the drafts
+require. A configured list replaces both defaults, for every enabled assertion
+form, plain included. To avoid a plain assertion that names the issuer
+skipping the WAG rules, startup refuses a non-empty `accepted_audiences` when
+`accepted_assertion_types` lists both `jwt_bearer` and `wag`. To enable both
+forms, leave `accepted_audiences` unset: the plain form then accepts only the
+token endpoint, and the WAG form accepts the token endpoint and the issuer.
+`jwt_bearer` with `id_jag` and a list keeps its existing behavior.
 
 The one exception to the issuer default: when this server's issuer identifier
 is also listed in `allowed_audiences`, the ID-JAG handler does not accept it by
 default, for the same reason as the rule above. ID-JAGs then must name the
-token endpoint URL, as before. The server starts normally and logs one warning
+token endpoint URL, as before. An issuer that lists `wag` cannot be used this
+way: startup refuses the configuration, as described under the WAG assertion
+rules. The server starts normally and logs one warning
 at startup, naming the issuer, if any trusted issuer enables the grant without
 `accepted_audiences`. To accept the issuer in that case, a deployment must
 stop using it as a resource audience.
@@ -1315,7 +1392,6 @@ spec:
   type: embeddedAuthServer
   embeddedAuthServer:
     issuer: https://auth.example.com
-    allowedAudiences: [https://mcp.example.com]
     trustedIssuers:
       - issuerUrl: https://issuer.example.com
         jwtBearerGrant:
@@ -1326,9 +1402,12 @@ spec:
               allowedResources: [https://mcp.example.com]
 ```
 
+The CRD has no allowed-audiences field. As in the WAG example below, the
+resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
+
 - **Clientless.** `JWTBearerHandler.CanSkipClientAuth` permits a
-  credential-free plain assertion. Form-supplied client credentials prevent
-  this clientless path. Every storage backend's request-marshaling path still
+  credential-free plain assertion. Client credentials in the form or in HTTP
+  Basic prevent this clientless path. Every storage backend's request-marshaling path still
   needs a non-nil `fosite.Client`, so the handler attaches a synthetic one —
   see "Synthetic subject and client identity" below.
 - **Assertion bounds.** Beyond the standard RFC 7523 §3 claims (`iss`, `sub`,
@@ -1341,11 +1420,13 @@ spec:
   - `JWTBearerGrantPolicy.AcceptedAudiences` is the set of "this AS" identity
     strings the assertion's `aud` must intersect (`audienceIntersects`),
     checked by exact-match membership rather than equality — RFC 7523 §3
-    permits a multi-valued `aud`, so an assertion may additionally name other
-    audiences without losing its match. When unset, the plain JWT-bearer
+    permits a multi-valued `aud`, so a plain JWT-bearer assertion may
+    additionally name other audiences without losing its match. The ID-JAG
+    grant does not: it refuses an `aud` array with more than one value. When unset, the plain JWT-bearer
     grant defaults to `[tokenEndpoint]`, preserving the original
-    exact-endpoint-match behavior, and the ID-JAG grant defaults to
-    `[tokenEndpoint, issuer]`, so the issuer identifier is accepted. This exists
+    exact-endpoint-match behavior, and the ID-JAG and WAG grants default to
+    `[tokenEndpoint, issuer]`, so the issuer identifier is accepted. A configured
+    list replaces these defaults for every enabled form. This exists
     to let an issuer's assertions target this AS by more than one valid name
     (e.g. across an issuer/token-endpoint URL migration) — it is deliberately
     NOT the same relaxation as accepting an arbitrary RFC 8707 resource
@@ -1358,6 +1439,23 @@ spec:
   must be one of that binding's `allowed_resources`. There is no wildcard
   subject or resource — every accepted assertion subject and resource pair is
   named explicitly.
+- **No `cnf`.** An assertion that carries a `cnf` claim (RFC 7800) is refused
+  with `invalid_grant`, whatever the value: the claim means the issuer expects
+  proof of possession of a key, and redeeming the assertion as a bearer token
+  would silently drop that. Only the presence of the claim counts, so
+  `"cnf": null` and `"cnf": {}` are refused too. The check runs before the
+  assertion is consumed. It stays until proof of possession (DPoP or mTLS) is
+  verified. The grant still does not require client authentication.
+- **No `authorization_details`.** A plain assertion that carries an
+  `authorization_details` claim is refused with `invalid_grant`, whatever the
+  value. RFC 7523 defines no such claim, so redeeming the assertion would
+  silently drop the restriction its issuer signed. Only presence counts. The
+  check runs after the issuer's policy lookup, so an issuer that is not enabled
+  for the grant gets that refusal instead, and before the assertion is
+  consumed. See [Terminal tokens](#terminal-tokens). An ID-JAG's claim is
+  processed instead (see [On ID-JAG redemption](#on-id-jag-redemption)). Both
+  forms refuse the `authorization_details` parameter with
+  `parameter_not_allowed`, or with `invalid_request` when it is repeated.
 - **Synthetic subject and client identity.** The issued token's `sub` is
   `<assertion issuer>#<assertion subject>` (`session.New`'s first argument,
   matching the delegated-token subject qualification pattern in [Accepted
@@ -1404,6 +1502,10 @@ spec:
   computed by the same `jwtBearerGrantEnabled` helper that decides whether
   `buildProvider` registers the grant with fosite in the first place — the two
   can't drift out of sync).
+  `authorization_grant_profiles_supported` in the same two documents lists
+  `urn:ietf:params:oauth:grant-profile:wag` when at least one trusted issuer
+  accepts `wag` assertions, and is omitted otherwise. It is computed from the
+  same trusted issuers as the grant type. ID-JAG is not advertised.
 - **Validator sharing.** Whenever any trusted issuer is configured,
   `buildProvider` constructs a single `MultiIssuerTokenValidator`
   (`tokenexchange.NewSharedTrustedIssuerValidator`), holds it on the server, and
@@ -1415,12 +1517,602 @@ spec:
   handle to shut those workers down on `Close`. (Previously the shared validator
   was built only when the JWT-bearer grant was also enabled, and a token-exchange-only
   server built its validator inside a factory closure where nothing could release
-  it.)
+  it.) The list passed to the issuance factories must be the list the shared
+  validator was built from: each issuer's grant policy must equal the
+  validator's, or the factory is refused. The list is also checked again against
+  the server's issuer and allowed audiences when the server is composed.
 - **No delegation consent.** The JWT-bearer grant does not apply
   `allowedActors`, `actorMatcher`, or `may_act` — those are RFC 8693 delegation
   concepts. An issuer's JWT-bearer subjects are authorized entirely by
   `SubjectBindings`, independent of whatever `allowedActors`/`allowMayAct` that
   same issuer may also have configured for delegation.
+
+### Workload Authorization Grants (WAG)
+
+A Workload Authorization Grant (draft-carleton-workload-authz-grant) is a JWT
+signed by an agent platform this server trusts. The platform asserts claims
+about the agent, such as `roles`, and this server decides access from those
+claims. With the ID-JAG and plain forms, each agent's `sub` is listed in
+`subject_bindings` before its first request. With a WAG, the operator trusts
+the platform once and lists the claim values that may reach each resource;
+every agent the platform vouches for can then redeem, with no per-agent
+configuration.
+
+A WAG is handled by `JWTBearerHandler`, not a new handler. The handler reads
+the assertion's JOSE `typ` header and takes the WAG path when it matches
+`oauth-wag+jwt` as RFC 7515 section 4.1.9 describes: the comparison ignores
+case, and an `application/` prefix is allowed. Access-token validation and the
+RFC 8693 subject-token and actor-token checks use the same comparison. Any
+other `typ` is refused as unsupported. Only the exact `oauth-id-jag+jwt` is
+routed to the ID-JAG handler; any other spelling of the ID-JAG type reaches this
+handler and is refused with `invalid_grant`. The issuer must list `wag` in `accepted_assertion_types`.
+`wag` is never part of the default, so an issuer with the list unset cannot
+redeem a WAG and gets `invalid_assertion` ("The WAG assertion issuer is not
+enabled for this grant."). Upgrading changes nothing until an administrator
+opts in. The MCPExternalAuthConfig CRD, and VirtualMCPServer through the shared
+embedded auth server config, expose the same settings:
+`acceptedAssertionTypes: [wag]`, claim bindings (`subjectBindings[].claim`),
+`tenantClaim` and `singleTenantIssuer`.
+`wag` is still never on by default.
+
+Redeeming WAGs is opt-in per issuer. Refusing a WAG-typed JWT as a bearer
+credential, and as an RFC 8693 subject or actor token, takes effect on upgrade
+with no WAG policy configured: resource servers that use the ToolHive token
+validator answer such a token with `401 invalid_token`.
+
+```yaml
+issuer: https://tickets-as.example.com
+allowed_audiences: [https://tickets.mcp.example.com/mcp]
+trusted_issuers:
+  - name: platform-a
+    issuer_url: https://agents.platform-a.example
+    jwks_url: https://agents.platform-a.example/.well-known/jwks.json
+inbound_grants:
+  jwt_bearer:
+    issuer_policies:
+      - issuer_ref: platform-a
+        max_assertion_age: 5m
+        accepted_assertion_types: [wag]
+        tenant_claim: {name: tenant, value: acme}
+        subject_bindings:
+          - claim: {name: roles, value: databases-team}
+            allowed_resources: [https://tickets.mcp.example.com/mcp]
+          - claim: {name: team, value: sre}
+            allowed_resources: [https://tickets.mcp.example.com/mcp]
+```
+
+The equivalent operator configuration:
+
+```yaml
+spec:
+  type: embeddedAuthServer
+  embeddedAuthServer:
+    issuer: https://tickets-as.example.com
+    trustedIssuers:
+      - name: platform-a
+        issuerUrl: https://agents.platform-a.example
+        jwksUrl: https://agents.platform-a.example/.well-known/jwks.json
+    inboundGrants:
+      jwtBearer:
+        issuerPolicies:
+          - issuerRef: platform-a
+            maxAssertionAge: 5m
+            acceptedAssertionTypes: [wag]
+            tenantClaim: {name: tenant, value: acme}
+            subjectBindings:
+              - claim: {name: roles, value: databases-team}
+                allowedResources: [https://tickets.mcp.example.com/mcp]
+              - claim: {name: team, value: sre}
+                allowedResources: [https://tickets.mcp.example.com/mcp]
+```
+
+The CRD has no allowed-audiences field. The resource audience comes from the
+workload's OIDC config `resourceUrl` (`oidcConfigRef.resourceUrl`), which must
+equal each binding's `allowedResources` entry.
+
+**Tenancy.** An agent platform often signs WAGs for many customers under one
+issuer URL. The server keeps one policy per issuer URL, and matching bindings
+combine with OR. Without more, a binding on `roles: databases-team` admits the
+agent of any customer that carries that role, and a second binding on a
+tenant claim would not turn the rule into "tenant and role". So a policy that
+lists `wag` must say how this server's tenant is told apart. It sets exactly
+one of:
+
+- `tenant_claim: {name, value}`: for an issuer shared by several customers. The
+  claim names this server's tenant. Only for `accepted_assertion_types` of
+  exactly `[wag]`.
+- `single_tenant_issuer: true`: the issuer signs WAGs for this server's tenant
+  only, so no claim is needed. It changes nothing at redemption. It is the
+  only choice when the policy lists `wag` together with another form.
+
+Startup refuses a policy that lists `wag` and sets neither or both. It also
+refuses `tenant_claim` without exactly `[wag]`, `single_tenant_issuer` without
+`wag`, and a binding whose claim name is the tenant claim's name, because the
+tenant claim is checked first and that binding would repeat it or never match.
+The tenant claim name must not be empty, have leading or trailing white space,
+or be a reserved claim name (see claim bindings below), and its value must not
+be empty.
+
+`single_tenant_issuer: true` with a claim binding is allowed, but startup logs a
+warning naming the issuer. With no tenant check, a binding such as a role name
+admits every assertion the issuer signs, for any customer, so the setting is
+right only when the issuer signs for this server's tenant alone.
+
+A WAG matches the tenant claim only when the claim is a JSON string exactly
+equal to `value`. The comparison is case-sensitive, nothing is trimmed, and an
+array (even with one element), a number, a boolean, null, an object or a
+missing claim never matches. The check runs for every WAG from the issuer,
+before any binding, so subject bindings are limited to the tenant too. A WAG
+that fails it is refused as if the issuer were not enabled for `wag`:
+`400 invalid_grant`, `invalid_assertion: The WAG assertion issuer is not
+enabled for this grant.` The refusal does not say which tenants the server
+trusts, and the `jti` is not consumed. The server logs "Assertion refused"
+with reason `tenant_mismatch`, the issuer and the configured claim name,
+at warn level for the first refusal per issuer and at debug level after that.
+The log never contains a value from the assertion.
+
+Use the partition claim the platform defines for this (`tenant` in
+draft-carleton-workload-authz-grant -02, section 6.3) and a value that cannot
+be renamed, such as an ID, not a display name. Check who sets the claim:
+`aud_tenant` is often a value the customer can choose. Use a value that
+belongs to one customer only: a value that several customers of the platform
+share does not separate them. The server does not enforce this. Several customers of one issuer on
+one server are not supported: the policy holds one tenant value, and a second
+policy for the same issuer URL is refused.
+
+**Claim bindings.** A binding selects assertions by one top-level claim
+instead of a subject: `claim: {name, value}`. A binding sets exactly one of
+`subject` and `claim`.
+
+- The claim matches when it is a string equal to `value`, or an array of
+  strings that contains `value`. Names and values compare exactly. A number,
+  boolean, object, or an array with a non-string element never matches, and
+  values are never converted to strings.
+- Matching bindings combine: a resource is allowed when any binding that
+  matches the assertion lists it. Order does not matter, and two bindings may
+  repeat the same claim with different resources.
+- Claim bindings are allowed only when `accepted_assertion_types` is exactly
+  `[wag]`, and only the WAG path evaluates them. Startup refuses them
+  otherwise.
+- These claim names are reserved and refused at startup: the registered and
+  structural claims (`sub`, `iss`, `aud`, `exp`, `iat`, `nbf`, `jti`, `name`,
+  `email`, `scope`, `scp`, `may_act`, `act`, `cnf`, `authorization_details`,
+  `at_hash`, `c_hash`) and `nickname`, which the draft says must never be used
+  for authorization. An empty name or value is refused too, as is a name with leading or trailing
+  white space.
+- Plain `subject` bindings still work on a WAG issuer.
+
+**Assertion rules.** These are the ID-JAG rules, shared through one code path:
+the `aud` must hold exactly one value, which is this server's issuer
+identifier or its token endpoint URL (or a value in a configured
+`accepted_audiences`, which replaces both defaults); `jti` is required; and `cnf` is
+refused because this server cannot verify proof of possession. When `wag` is
+listed explicitly, startup applies the same issuer-audience rule as for
+`id_jag`: a non-empty `accepted_audiences` must include the issuer, and the
+issuer must not also be an allowed resource. When the issuer is also an allowed
+resource audience, the default drops the issuer and startup refuses the
+configuration. The example above omits `accepted_audiences`, which is valid
+unless the issuer is also a resource audience. An issuer that lists both
+`jwt_bearer` and `wag` must leave `accepted_audiences` unset (see [JWT-bearer
+configuration](#jwt-bearer-configuration)). The assertion's lifetime is bounded by
+`max_assertion_age` and the `resource` request parameter selects the target,
+as for the plain grant. Unlike an ID-JAG, which requires client
+authentication, a WAG needs none. A stolen WAG is limited by the `cnf`
+refusal, the single-use `jti`, and the issuer's bindings, which allow only the
+listed resources.
+
+**The issued token.** The subject is `<assertion issuer>#<assertion subject>`,
+the same form as every assertion-derived token. The `client_id` is a
+server-minted client whose id starts with `synthetic:jwt-bearer-`. The token
+carries the `https://toolhive.dev/no_upstream_session` claim set to `true`, carries no refresh token, and copies none of the
+platform's claims (neither `roles`, `nickname` nor `act`). Its lifetime is
+capped by the assertion's remaining validity, as for the other forms. The
+server stores no per-agent state, only the replay entry and the token row, and
+both expire.
+
+**Refusals.** A WAG whose claims match no binding, or whose bindings do not
+list the requested resource, is refused with `400 invalid_target` and reason
+`resource_denied`. The assertion is valid, so only the administrator can fix
+it, and `subject_unknown` is never used. An assertion from an untrusted
+issuer, or one that fails signature or claim checks, gets the generic
+`400 invalid_grant` with `invalid_assertion`, which does not reveal which
+issuers are configured. The other refusals use the `invalid_assertion` reason
+too:
+
+| Case | Response |
+| --- | --- |
+| Unknown `typ`, or a non-exact spelling of the ID-JAG type | `invalid_assertion: The assertion JOSE typ header is not supported.` |
+| Signature or claims fail, issuer not trusted, wrong `aud` | `invalid_assertion: The WAG assertion is invalid or could not be verified.` |
+| `aud` with more than one value | `invalid_assertion: The WAG assertion aud must name exactly one audience.` |
+| `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
+| Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
+| No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
+| `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
+| `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |
+| `authorization_details` request parameter, repeated (empty values included) | `400 invalid_request`, `The authorization_details parameter must not be repeated.` |
+| Lifetime above `max_assertion_age`, replay, expired | the existing `invalid_assertion` hints |
+| `resource` missing or repeated | `400 invalid_request` |
+| No binding matches, or none lists the resource | `400 invalid_target`, `resource_denied` |
+| JWKS unavailable | `503 temporarily_unavailable`, `issuer_unavailable` |
+
+**Security.**
+
+- **Trust moves to the platform.** With subject bindings, trust sits with each
+  agent the operator lists. With a WAG, it sits with the platform and the
+  claims it asserts. A compromised platform signing key yields every resource
+  its claims match, and there is no per-agent entry to revoke. Choose claim
+  names and values the platform controls, and keep the resource lists narrow.
+- **Single use depends on storage.** Each WAG redeems once, by `jti`. With
+  in-memory storage the replay record is per pod, so with more than one replica
+  one WAG can redeem once on each pod. Use Redis storage when running more
+  than one replica. Keep `max_assertion_age` short (5 minutes or less is
+  recommended) so a stolen WAG is useful only briefly.
+- **One issuer URL per authorization server.** If two servers share an issuer
+  URL, both accept the same WAG, once each. Give each its own.
+- **A WAG is not an access token.** Token validation and RFC 8693 subject-token
+  and actor-token validation refuse any token whose `typ` is a WAG or an
+  ID-JAG, in any spelling (RFC 8725 Section 3.12). This is what makes it safe
+  to accept the issuer as a WAG `aud`.
+- **Cedar and permit-all.** Authorization policies see the subject
+  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants no
+  scopes, and the policies do not see the platform's claims. A permit-all
+  policy on a resource therefore admits every agent whose claims match a
+  binding. The `no_upstream_session` claim and the client prefix mark a class
+  of tokens that have no upstream session and came from the JWT-bearer grant.
+  Plain JWT-bearer tokens carry both too, so they do not show that a token
+  came from a WAG. Write policies on the subject if the claim binding is too
+  coarse.
+- **Logging.** After a WAG is redeemed, the server logs "WAG redeemed" at debug
+  level with the internal `client_id`, the issuer, the resource and the
+  bindings that admitted it, so a token can be traced back to the
+  configuration that allowed it. A claim binding is named by its index and
+  its configured claim name and value; a subject binding by its index only.
+  Claim values from the assertion, `sub` and `nickname` are never logged, and
+  binding refusals are not logged. The line is a diagnostic, not an audit
+  record: it is off unless debug logging is enabled.
+
+### Subject mode (Go only)
+
+By default an ID-JAG redemption issues a token whose subject is
+`<assertion issuer>#<assertion subject>`. That subject is not a user in this
+server's own user table, so a gateway behind it cannot find that user's
+connections. Two per-issuer settings choose the alternative, which maps the
+ID-JAG's subject to a local user:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `SubjectMode` | empty, which means `namespaced` | `namespaced` issues `<iss>#<sub>`, as before. `resolve` maps the subject to a local user and implies the delegated-access marker |
+| `ActorIssuers` | empty | The `act.iss` values to accept besides the ID-JAG's own `iss`. Allowed only with `resolve`. Checked at redemption, before the actor policy runs |
+
+Both fields are set only from Go, by embedders: on
+`TrustedIssuer.JWTBearerGrant`, or on the `JWTBearerIssuerPolicyRunConfig` of
+`inbound_grants.jwt_bearer.issuer_policies`, which copies them into the
+runtime policy. Their tags are `json:"-" yaml:"-"`, like `ActorProfile` and
+`RequiredSubjectClaims`, so a config file or the CRD cannot set them, and they
+do not appear in the swagger or the SDK.
+
+Startup refuses these configurations. The first four are per-issuer checks, run
+at config validation and again when the validator is built. The last needs the
+upstream list, so it runs in `RunConfig.Validate`, before any upstream
+registration, and again in `Config.Validate`.
+
+| Configuration | Error |
+| --- | --- |
+| `SubjectMode` other than empty, `namespaced` or `resolve` | `issuer_url "<url>": jwt_bearer_grant.subject_mode has unsupported value "<value>"` |
+| `ActorIssuers` without `resolve` | `issuer_url "<url>": jwt_bearer_grant.actor_issuers requires subject_mode resolve` |
+| `resolve` with any `subject_bindings` | `issuer_url "<url>": jwt_bearer_grant.subject_bindings must be empty when subject_mode is resolve` |
+| `resolve` on an issuer that accepts `jwt_bearer` assertions (an unset `accepted_assertion_types` accepts both forms) | `issuer_url "<url>": jwt_bearer_grant.subject_mode resolve requires accepted_assertion_types [id_jag]` |
+| `resolve` when the server has no upstream, or its first upstream is not `oidc` | `trusted_issuers: issuer_url "<url>": jwt_bearer_grant.subject_mode resolve needs an OIDC identity provider as the first upstream` |
+| `resolve` when the first upstream's `subject_claim` is mutable (`email`, `preferred_username`, `upn` and the others `subject.ValidateBindingClaim` refuses) | `trusted_issuers: issuer_url "<url>": jwt_bearer_grant.subject_mode resolve needs a stable subject_claim on the first upstream: <reason>` |
+| More than one issuer mapped to the same provider when the resolver is built | `subject resolver: provider "<name>" maps to more than one issuer (<issuers>); a second issuer for one provider is not supported yet because rows are stamped with the sign-in issuer` |
+
+The issuer-per-provider row is not a config check: it fires when the server
+builds its subject resolver, which every construction path (run-config and
+library) goes through. Today the server maps only the first upstream's issuer,
+so it guards a future second mapping.
+
+`subject_bindings` stays required for a `namespaced` issuer, with the same
+error as before, and must be empty for a `resolve` issuer. A file-based
+configuration cannot set `resolve`, so for it nothing changes. Because a
+`resolve` issuer names `id_jag` explicitly, the existing `id_jag` rule applies
+to it too: a non-empty `accepted_audiences` must include this server's issuer,
+and an empty one accepts that issuer by default unless the issuer is also in
+`allowed_audiences`, which is refused.
+
+At redemption, a `resolve` issuer skips the subject-binding check, since it has
+no bindings. The other ID-JAG checks run unchanged.
+
+The first upstream must be OIDC because the first upstream is the only sign-in
+leg that writes the provider-identity rows a subject is resolved against, and
+only an OIDC upstream records the OIDC issuer URL and subject claim those rows
+are bound to. An OAuth2 first upstream also writes rows, bound to a hash of its
+endpoint's host (plus any non-default port) and its extraction rule rather than
+an OIDC issuer. A path change does not change the binding. A later OIDC upstream does
+not count, and a token-only server (no upstreams) is refused. The ID-JAG's
+`upstream_subject` claim is resolved by a resolver built from this server's
+configuration. Today it knows one pair: the first upstream's issuer and
+`subject_claim` (default `sub`). The resolver refuses any other `iss` or `claim`
+with `subject.ErrNotConfigured`, and the handler does not check the pair itself.
+When a row is found under the first upstream's name and `value`, the resolver
+checks the row's stored `Issuer` and `SubjectClaim` against the `iss` of the
+token being resolved and the provider's subject claim. While a provider has a
+single issuer, these equal the binding that sign-in stamps on the upstream's
+rows. There is no setting for a second issuer for one provider today. If a future
+change adds one, startup refuses it until the mapping is built, because rows
+are stamped with the sign-in issuer. A cross-issuer
+mapping (for example a token from an Okta custom authorization server that
+carries the subject in `uid`) will need the provider to carry the sign-in
+binding and compare against it; that belongs to the delegated access work
+"Delegated access: tokens and actors from third-party issuers". A row created
+under a different issuer or subject claim (or a half-stamped row) is refused with
+`subject.ErrUnknown` (`subject_unknown`) without writing to storage. A row that
+carries neither (written before binding existed) is accepted read-only and
+logged once per resolver at `WARN`; sign-in stamps it when the storage supports
+compare-and-swap. A row nobody has used since the upgrade therefore resolves to
+the old account under the new configuration; see [Migrating identity providers
+or subject claims](11-auth-server-storage.md#migrating-identity-providers-or-subject-claims).
+
+The resolver and the token endpoint are separate. A trusted issuer with
+`subject_mode: resolve` is refused by the closed gate before the resolver runs,
+until delegated access is turned on, so a user signing in does not by itself
+make such a redemption succeed.
+
+At startup the server logs a WARN once if the subject claim is `sub` and the
+first upstream's issuer looks like an Okta custom authorization server, because
+`sub` there may not match the sign-in subject and `uid` may be the better claim.
+
+### What a gateway needs
+
+A `resolve` redemption is live: when the subject resolves to a local user, the
+server issues the token. The authorization server cannot see how the gateway
+behind it is wired, so no configuration check can prove the gateway handles a
+marked token safely. Before an embedder sets `subject_mode: resolve`, the
+gateway must have all of these:
+
+- **User-keyed upstream storage** on this server
+  (`runner.WithUserKeyedUpstreamStorage()`), so the user's upstream credentials
+  are stored under the local user that resolution returns. See
+  [Auth server storage](11-auth-server-storage.md).
+- **A credential reader** for the gateway's outgoing strategies, so a marked
+  token reads that user's credential for the routed provider. Without one the
+  strategies fail closed. See
+  [Delegated upstream authentication](10-virtual-mcp-architecture.md#delegated-upstream-authentication).
+- **Delegated session binding.** The gateway binds a marked token's session to
+  the client and the actor as well as the user. A gateway release without this
+  binds the session the way it binds the user's interactive session, so a
+  marked token could reuse or take over that session. Upgrade every gateway
+  replica before turning `resolve` on. See
+  [Transport architecture](03-transport-architecture.md).
+
+The user must have signed in at this server once, through the first upstream,
+so a user row and a provider-identity row exist. A subject with no such row is
+refused as `subject_unknown`.
+
+### Resolution at redemption
+
+The check order for a `resolve` issuer is: client authentication and grant,
+the `authorization_details` parameter, assertion validation, `jti`, client
+binding, policy (resource), client audience, actor issuer, resolution,
+actor policy, the `authorization_details` claim, consume, lifetime.
+Resolution starts with a client check: a client registered through DCR that is
+not resource-scoped is refused before the resolver is called. It then requires
+the `resource` claim. The actor policy runs once the subject has resolved, with
+the resolved local user ID, and before the `jti` is used up (see "The actor, for
+`resolve` issuers only" under "Bound ID-JAG assertions"). Every refusal in
+resolution and in the actor policy happens before the `jti` is used up.
+
+Resolution reads the ID-JAG's `https://toolhive.dev/upstream_subject` claim, an
+object with `iss`, `claim` and `value`, and maps it to a local user through the
+provider-identity rows the sign-in leg wrote. The resolver is built at startup
+from the first upstream. It alone decides which issuers and claims resolve; one
+it does not know is reported with `subject.ErrNotConfigured` and refused as
+foreign, which keeps a wrong assertion apart from a user who is not
+provisioned.
+
+| Case | Client sees | Reason in the Debug log |
+| --- | --- | --- |
+| The redeeming client was registered through DCR and is not resource-scoped (CIMD clients are public and are refused earlier, at client authentication) | 400 `access_denied`, `client_not_permitted: This client may not redeem an ID-JAG assertion from this issuer.` | `client_not_permitted` |
+| The ID-JAG has no `resource` claim | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion must carry a 'resource' claim.` | `resource_claim_missing` |
+| `upstream_subject` missing, not an object, or `iss`, `claim` or `value` missing or not a non-empty string | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion has a missing or malformed upstream_subject claim.` | `upstream_subject_invalid` |
+| The resolver does not resolve this `iss` and `claim` (today: `iss` is not the first upstream's issuer, or `claim` is not its subject claim) | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion upstream_subject does not name this server's sign-in identity provider and subject claim.` | `upstream_subject_foreign` |
+| No local user, more than one, an empty user ID, or a row created under another issuer or subject claim | 400 `access_denied`, `subject_unknown` | `subject_unknown` |
+| The resolver failed, or no resolver is configured | 500 `server_error`, generic text ("The subject could not be resolved.") | `subject_resolver_unavailable` |
+
+The ID-JAG is not consumed in any of these cases. The Debug line names the
+issuer, the client and the reason, and never the subject, the `jti` or any
+`upstream_subject` member.
+
+A `resolve` issuer has no subject bindings, so nothing narrows the resource per
+subject. In `resolve` mode the resource is bounded by the ID-JAG's `resource`
+claim, which is required: an ID-JAG without it is refused with
+`invalid_assertion` and is not consumed, and the request's `resource` parameter
+is not used as a fallback. Draft -06 section 4.4.1 allows the resource server to
+require the claim and refuse with `invalid_grant`. The claim must list
+resources this server governs. A `namespaced` issuer uses the claim when it is
+present and otherwise the request parameter, within the client's allowed
+audiences. The resource is also bounded by the client-audience check. That
+check does not narrow a client registered through DCR that is not
+resource-scoped, so such a client is refused (reason `client_not_permitted`).
+This includes clients from the secretless private-key-JWT DCR flow. Every other
+client, configured or static delegate clients and resource-scoped clients such
+as SPIFFE clients, is checked against its own audiences or resource allowlist,
+so each marked token has a resource bound on this server's side.
+
+For redemption to work, the authorization server that issued the ID-JAG (AS-1)
+must send:
+
+1. A `resource` claim, and `upstream_subject` in AS-1's `required_subject_claims`.
+   `required_subject_claims` is AS-1 configuration: it must include
+   `upstream_subject` so the ID-JAG carries
+   `https://toolhive.dev/upstream_subject`.
+2. An actor issuer (`ActorProfile.ActIssuer`) that is listed in this server's
+   `actor_issuers`.
+3. An ID-JAG lifetime (`lifetime`, default 60 seconds, at most 300 seconds)
+   that outlasts the redemption.
+4. The same IdP issuer string and `subject_claim` as this server uses for its
+   first upstream. AS-1 stamps `upstream_subject` from its own first upstream,
+   so a different issuer string or claim makes every redemption fail with
+   `invalid_assertion`. The issuer string and claim name are not enough: both
+   OIDC client registrations (AS-1's and this server's) must also receive the
+   same value for the user. An IdP that issues a pairwise `sub` per application,
+   such as Microsoft Entra, gives each registration a different `sub`; use a
+   stable claim such as `oid` there, or redemptions fail with `subject_unknown`.
+
+A resolved redemption issues a token with these properties. `sub` is the local
+user, not `<iss>#<sub>`. It carries the delegated-access marker (see
+"Delegated-access marker") and `no_upstream_session`, has no `tsid`, and gets
+no refresh token even when the client asks for `offline_access`. It is granted
+no scope: requested scopes, `offline_access` included, are ignored, the
+response's `scope` member is the empty string and the token's `scp` claim is
+empty. Its granted audience is the resource, and its lifetime is capped as described below. `act`
+is copied from the ID-JAG. The token's `iss` is this server, so when the
+ID-JAG's `act` has no `iss` the server writes the ID-JAG issuer into the copy,
+the same issuer the actor check used. An `act.iss` the ID-JAG already carries,
+and any nested actor, stay as they are, and the ID-JAG itself is not changed.
+
+A `namespaced` redemption copies `act` as is, and its `sub` stays
+`<iss>#<sub>`. It carries the no-upstream-session claim but not the
+delegated-access marker, has no `tsid`, and gets no refresh token. It is also
+granted no scope: requested scopes, `offline_access` included, are ignored, the
+response's `scope` member is the empty string and the token's `scp` claim is
+empty.
+
+The token's lifetime is the shortest of: the client's `access_token_lifespan`
+(the server's access-token lifespan when the client sets none), the ID-JAG's
+remaining validity, and five minutes for a marked token. The five-minute cap is
+applied last, so it wins over a longer client lifespan. An expired ID-JAG is
+refused first. See [Lifetime of a redeemed token](#lifetime-of-a-redeemed-token).
+
+### Redemption refusal reasons
+
+Both assertion forms refuse with an `error_description` that starts with a
+reason code, so a client can act on the refusal without parsing prose. This
+holds for every refusal that carries a reason; the plain grant's two
+`subject_bindings` refusals, a repeated `authorization_details` parameter and
+fosite's own client-authentication errors do not (see the table). The description matches
+`^[a-z_]+(: .*)?$`: the reason, optionally followed by `: ` and a fixed hint. The hint is printable ASCII without `"` or `\` and never
+contains a claim value (`sub`, `jti`, `client_id`, issuer). The handlers build
+the error as a literal (`redemptionRefusal`) because fosite's `WithHint` puts
+its own default text before the reason.
+
+| Refusal | Plain JWT-bearer | ID-JAG |
+| --- | --- | --- |
+| Not a compact signed JWT, bad `typ` or algorithm (an assertion with such a `typ` is routed to the plain handler, never the ID-JAG one) | 400 `invalid_grant`, `invalid_assertion: <hint>` | n/a |
+| Signature or claim validation fails, issuer not enabled, assertion whose issued lifetime (`exp` − `iat`) exceeds `max_assertion_age`, replayed or expired | 400 `invalid_grant`, `invalid_assertion: <hint>` | same code and reason; the hint names an ID-JAG for the first two |
+| Redeeming client is public, or the request names no client at all (no `client_id`, `client_secret`, `client_assertion` or `client_assertion_type` form field, and no HTTP Basic credentials) | n/a (the plain grant does not require client authentication) | 401 `invalid_client`, `client_authentication_required: The ID-JAG grant requires client authentication.` The status is 401 whatever the request sent, the same as fosite's own `invalid_client`. The check runs before the assertion is validated or consumed (only its unverified `typ` header is read, to route the request), so the response says nothing about the assertion and the ID-JAG is not consumed |
+| Client credentials sent, but fosite cannot authenticate them (wrong secret, unknown client, a confidential client that sends only `client_id`, or a `client_secret` without a `client_id`) | fosite's error, before the handler runs: usually 401 `invalid_client`, or 400 `invalid_request` for missing or malformed credentials; fosite's text, no reason | same |
+| ID-JAG without a `jti` or `client_id`, or issued to another client | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
+| ID-JAG whose `aud` is an array with more than one value, for any issuer | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
+| Assertion that carries a `cnf` claim, with any value including `null`, for any issuer | 400 `invalid_grant`, `invalid_assertion: The JWT bearer assertion must not carry a 'cnf' claim.` | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion must not carry a 'cnf' claim.` Both checks run before the assertion is consumed |
+| The `authorization_details` parameter with a single non-empty value | 400 `invalid_authorization_details`, `parameter_not_allowed`, from an issuer enabled for the grant, after the `cnf` check and the claim refusal below (an assertion with both gets `invalid_assertion`) | 400 `invalid_authorization_details`, `parameter_not_allowed`, after client authentication and the client's grant check, before the ID-JAG is validated |
+| The `authorization_details` parameter repeated, empty values included | 400 `invalid_request`, "The authorization_details parameter must not be repeated.", no reason, at the same point as the row above | same, at the same point as the row above |
+| Assertion that carries an `authorization_details` claim, with any value including `null`, from an issuer enabled for the grant, that passes the checks above (no `cnf` claim) | 400 `invalid_grant`, `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` The assertion is not consumed | processed, after subject resolution; see the rows below and [On ID-JAG redemption](#on-id-jag-redemption) |
+| ID-JAG whose `authorization_details` claim is not a non-empty array of objects | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion authorization_details claim must be a non-empty array of objects.` The ID-JAG is not consumed |
+| ID-JAG whose claim holds a type that is not registered for the JWT-bearer grant, or any type when no registry is configured | n/a | 400 `invalid_authorization_details`, `unknown_type`. The ID-JAG is not consumed |
+| ID-JAG whose claim holds an entry that breaks the generic shape rules | n/a | 400 `invalid_authorization_details`, `malformed_entry`. The ID-JAG is not consumed |
+| ID-JAG whose claim a type's hook refuses, or of whose entries the hooks together keep none | n/a | 400 with the hook's code and reason, or `invalid_authorization_details`, `empty_grant`. The ID-JAG is not consumed |
+| ID-JAG whose claim a hook fails on, or for which a hook returns an entry the ID-JAG did not sign | n/a | 500 `server_error`, fixed text. The ID-JAG is not consumed |
+| Subject not listed in `subject_bindings` (namespaced issuers) | 400 `invalid_grant`, fosite text, no reason | 400 `access_denied`, `subject_unknown` |
+| Subject listed, resource not in its `allowed_resources` | 400 `invalid_target`, no description | 400 `access_denied`, `resource_denied` |
+| A malformed `resource` claim | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim is malformed.` |
+| A `resource` claim with a value that is not in `allowed_audiences` or is not a valid resource URI, whatever the request holds | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim names a resource this server does not govern.` |
+| Every `resource` claim value is in `allowed_audiences`, but the claim does not list the requested `resource` | n/a (the plain grant has no `resource` claim) | 400 `invalid_target`, no reason (the description does not name the resource) |
+| Resource outside the redeeming client's audiences | n/a (the plain grant does not check client audiences) | 400 `access_denied`, `resource_denied` (the description does not name the resource). A DCR-issued client that is not resource-scoped skips this check (`pkg/authserver/server/audience.go`) |
+| `resolve` issuer: `act` missing or malformed, or `act.iss` neither the ID-JAG's `iss` nor in `actor_issuers` | n/a | 400 `access_denied`, `actor_denied`. The ID-JAG is not consumed |
+| `resolve` issuer: the actor policy denies the actor for the resolved user | n/a | 400 `access_denied`, `actor_denied`. The ID-JAG is not consumed |
+| `resolve` issuer: the actor policy could not decide | n/a | 500 `server_error`, generic text ("The actor could not be checked."). The ID-JAG is not consumed |
+| `resolve` issuer: the redeeming client was registered through DCR and is not resource-scoped | n/a | 400 `access_denied`, `client_not_permitted: <hint>`. The ID-JAG is not consumed |
+| `resolve` issuer: the ID-JAG has no `resource` claim | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion must carry a 'resource' claim.` The ID-JAG is not consumed |
+| `resolve` issuer: `upstream_subject` missing or malformed, or naming an issuer and claim the resolver does not resolve (today the first upstream's issuer and subject claim) | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>`. The ID-JAG is not consumed |
+| `resolve` issuer: the subject maps to no user, more than one, or an empty user | n/a | 400 `access_denied`, `subject_unknown`. The ID-JAG is not consumed |
+| `resolve` issuer: the resolver is unavailable | n/a | 500 `server_error`, generic text. The ID-JAG is not consumed |
+| Issuer's signing keys could not be obtained (key fetch or cache lookup fails, or the key set is empty or too large) | 503 `temporarily_unavailable`, `issuer_unavailable` | same |
+| The request ended (client disconnect or deadline) while the keys were being fetched, or the server has no default audiences configured | 500 `server_error`, generic text | same |
+
+A WAG is redeemed by the plain handler. Its refusals differ from the plain column and are listed in [Workload Authorization Grants](#workload-authorization-grants-wag).
+
+`invalid_grant` means the assertion failed a validation rule, and a re-issued
+one may succeed. `access_denied` means the ID-JAG is valid but this server's
+allowlist does not permit it, and a re-issued one with the same claims will not
+help. The exception is `actor_denied` for a missing or malformed `act`: an
+ID-JAG re-issued with a correct `act` can pass the actor check (the
+re-issued ID-JAG then goes on to subject resolution). A client that retries a
+reasonless `invalid_grant` once with a new ID-JAG therefore stops retrying
+`invalid_assertion` refusals and the `access_denied` refusals that a new ID-JAG
+with the same claims would not change. An `invalid_authorization_details`
+refusal of the claim depends only on the signed details, so a re-issued ID-JAG
+with the same `authorization_details` gets the same answer;
+`parameter_not_allowed` goes away by dropping the parameter.
+`issuer_unavailable` is the retryable one: the assertion was never judged, because
+this server could not reach the issuer's signing keys, so the same ID-JAG may
+succeed once the issuer is reachable again. It is a 503 with no `Retry-After`
+header, and its description never names the issuer. The response body carries
+no cause text. The token endpoint logs each refused request at Debug, since any
+caller can trigger one. The cause is logged at Error once per 30-second backoff
+window per issuer, naming the issuer, when the server attempts a fetch and it
+fails. That line also covers discovery failures and an invalid or mismatched
+discovery document or `jwks_uri`, which retrying does not fix. It only covers
+failures before a usable key set exists. A fetched key set that the server cannot
+use (an empty key set, a cache lookup failure, only unsupported keys, or too many
+keys) also returns this
+503, and its cause is logged at Error once per 30-second window per issuer with the
+message "issuer signing keys unusable". When keys are in hand and the token's `kid` is
+not among them, even after the server refreshes the keys, the refusal stays
+`invalid_assertion`, so a freshly rotated `kid` that arrives while the issuer's
+key endpoint is down gets `invalid_assertion` until the keys are reachable.
+`invalid_assertion` is only ever used with `invalid_grant`. The plain RFC 7523
+grant keeps its codes for the two `subject_bindings` refusals, because it is
+outside the ID-JAG profile. The RFC 8693 token-exchange path is unchanged and
+still reports an unreachable issuer as `invalid_request`. Other refusals
+(`invalid_request`, `invalid_client`, `unauthorized_client`) are unchanged. On the
+plain JWT-bearer grant, the `server_error` row in the table (the request ended,
+or no default audiences are configured) was `invalid_grant` before this change. `invalid_target` for a `resource` the client
+may not target is unchanged on the plain JWT-bearer grant and on other grant
+types. On the ID-JAG grant that refusal is now `access_denied` with
+`resource_denied`, as the table shows, whether the client sent the `resource`
+parameter or the resource came from the ID-JAG's `resource` claim. Draft -06
+section 4.4.1 requires `access_denied` when none of the requested resources is
+acceptable.
+
+### Lifetime of a redeemed token
+
+A JWT-bearer or ID-JAG access token lives for the shortest of:
+
+1. the redeeming client's `access_token_lifespan` (see
+   [Configured client metadata](#configured-client-metadata)), or the server's
+   `access_token_lifespan` when the client sets none;
+2. the time left on the assertion when it is redeemed: the assertion's own
+   lifetime minus however long the client took to redeem it;
+3. for a token that carries the delegated-access marker, five minutes (see
+   [Delegated-access marker](#delegated-access-marker)). This cap is applied
+   last.
+
+The token's `exp` and the response's `expires_in` use that one value. It is
+computed once, from a single clock reading, as the earliest of now plus the
+lifespan, the assertion's own `exp`, and (for a marked token) now plus the cap,
+so a token never outlives its assertion. The
+per-client lifespan applies to ID-JAG redemption only, where the client is
+authenticated. A plain JWT-bearer assertion has no client and uses the server
+lifespan. Other grants are not affected. A client lifespan may be longer than
+the server lifespan; it replaces it, it is not capped by it.
+
+The client lifespan is an upper bound, not a guarantee. A longer lifespan is
+shortened silently, with no error, when the ID-JAG has less time left. AS-2
+cannot see AS-1's settings, so it does not compare the two. On a ToolHive AS-1
+an ID-JAG lives as long as its target's `lifetime`: 60 seconds when the target
+sets none, at most 300 seconds, and also capped by the actor credential's and
+the grant's expiry. Examples, for a redemption 2 seconds after issuance:
+
+| ID-JAG target lifetime at AS-1 | Client `access_token_lifespan` at AS-2 | Issued token lives |
+|---|---|---|
+| 60 s (default) | 30 s | 30 s |
+| 60 s (default) | 2 min | about 58 s |
+| 300 s (maximum) | 2 min | 2 min |
+| 300 s (maximum) | 5 min | about 298 s |
+
+To get the lifespan you configure, set the AS-1 target's ID-JAG lifetime to at
+least that lifespan plus the expected delay before redemption. With a ToolHive
+AS-1, a client lifespan above 300 seconds is never reached.
 
 ### Bound ID-JAG assertions
 
@@ -1434,54 +2126,153 @@ it at this token endpoint.
 
 One grant type, two handlers, split by the assertion's JOSE `typ` header:
 `JWTBearerHandler` claims plain assertions (`typ` absent, empty, or `JWT`) and
+WAGs (`typ: oauth-wag+jwt`, matched per RFC 7515 section 4.1.9), and
 `IDJAGHandler` claims exactly `typ: oauth-id-jag+jwt`. For any given request at
-most one is responsible; both are registered whenever any trusted issuer
-enables the grant, and both enforce the same per-issuer policy
-(`maxAssertionAge`, `acceptedAudiences`, `subjectBindings` — no separate
-configuration surface).
+most one is responsible. Both handlers are registered whenever the grant
+is enabled (see below). Both enforce the same
+per-issuer policy (`maxAssertionAge`, `acceptedAudiences`, and, for namespaced
+issuers, `subjectBindings` — no separate configuration surface).
+
+`acceptedAssertionTypes` (a list of `jwt_bearer`, `id_jag` and/or `wag`) narrows
+which form(s) a `jwtBearerGrant` issuer accepts. `wag` is accepted only when
+listed; see [Workload Authorization Grants](#workload-authorization-grants-wag)
+above. When it is omitted, the issuer accepts `jwt_bearer` and `id_jag` (never
+`wag`), which is exactly the behavior before the field existed, so
+upgrading changes nothing for existing deployments (ID-JAG shipped in v0.50.0).
+The default is applied at the Go level
+(`tokenexchange.IssuersAcceptingAssertionType`), not as a CRD default: a CRD
+default would be written into every stored object and make "explicitly listed"
+true for all of them, and non-Kubernetes deployments never see CRD defaults
+anyway.
+
+- `[id_jag]` restricts an IdP issuer (e.g. Okta acting as a Cross-App-Access
+  IdP) to ID-JAG grants, so its other signed JWTs cannot be redeemed on the
+  credential-free plain jwt-bearer path.
+- `[jwt_bearer]` refuses ID-JAG from that issuer.
+
+Enforcement works by construction, not by a separate check: an issuer whose
+`acceptedAssertionTypes` excludes a form is left out of that form's handler's
+per-issuer policy map, so it hits the same "issuer not enabled for this grant"
+rejection as an issuer that was never configured. Both
+handlers are registered whenever the jwt-bearer grant type is enabled, even
+with an empty policy map, so either assertion form from an excluded issuer
+gets that precise rejection instead of falling through every registered
+handler to fosite's generic `invalid_request`.
+
+Two things to know about the ID-JAG form:
+
+- When `id_jag` is listed explicitly, startup fails unless this AS's own
+  issuer identifier (the ID-JAG's `aud` per draft §4.4.1) is accepted: a
+  non-empty `acceptedAudiences` must include it, and an empty
+  `acceptedAudiences` accepts it by default, unless the issuer is also an
+  allowed audience (a resource), where the default is dropped and startup
+  fails. The check does not apply when `acceptedAssertionTypes` is unset, so
+  existing configs keep starting. At request time an ID-JAG's `aud` is
+  matched against `acceptedAudiences`, or against the token endpoint URL and
+  the issuer when the list is empty.
+- `subjectBindings` are shared between both forms: a binding added for an
+  ID-JAG's (human) subject also permits that subject on the plain jwt-bearer
+  grant for that issuer (client-auth-skippable there) whenever `jwt_bearer` is
+  accepted. To avoid that, list only `[id_jag]`.
 
 Where the two differ is the trust model — the ID-JAG handler is **bound**:
 
-- **Client authentication is never skipped.** An ID-JAG carries a `client_id`
+- **The client must authenticate.** An ID-JAG carries a `client_id`
   claim naming the OAuth client that may redeem it (draft §4.4.1; the IdP
-  mints it from its administrator-configured resource connection). The
-  handler's `CanSkipClientAuth` is unconditionally false, so fosite resolves
-  the caller before the handler runs — full authentication for a confidential
-  client, `client_id` identification for a public one — and the handler
-  rejects the grant unless the resolved client is the one the assertion names.
-  A public client suffices here because the assertion itself is the primary
-  credential: single-use, short-lived, and audience-pinned to this AS. The
+  mints it from its administrator-configured resource connection). fosite
+  authenticates a confidential client before the handler runs. A public client
+  it only identifies by `client_id`, and a request with no credentials gets a
+  placeholder client with an empty ID. Before it validates the assertion, the
+  handler refuses both with `invalid_client`, because draft §4.4 requires
+  client authentication or a sender-constrained ID-JAG, and this server
+  cannot yet verify a sender-constrained one (proof of possession, DPoP or
+  mTLS). A `client_id` is not a credential, and an assertion that is
+  single-use, short-lived and audience-pinned to this AS only decides who
+  redeems a leaked copy first. For a request with no client credentials at
+  all, `CanSkipClientAuth` returns true so that the handler returns this
+  refusal instead of fosite's `invalid_request`. A request with any
+  credentials is authenticated by fosite first, and a failure is fosite's own
+  error with no reason code (see the table). After the check, the handler
+  rejects the grant unless the authenticated client is the one the assertion
+  names. A CIMD or public DCR client therefore cannot redeem an ID-JAG. The
   client's registered `grant_types` metadata is deliberately not consulted —
   with open DCR, self-asserted metadata authorizes nothing. The exception is an
   operator-configured client that sets `grant_types` explicitly: those grants
   are operator policy, so they are enforced.
 - **`jti` is required.** The draft requires it, and it is what makes the
   assertion single-use; there is no assertion-hash fallback like the plain
-  handler's. Replay consumption uses its own purpose (`"id-jag"`,
+  handler's. A client must get a fresh ID-JAG for each token, because the
+  ID-JAG draft allows the server to accept each ID-JAG once by its `jti`. Replay consumption uses its own purpose (`"id-jag"`,
   `idJAGReplayPurpose`), keeping the two handlers' replay namespaces separate.
-- **Real client, no synthetic identity.** The issued token's subject is still
-  `<assertion issuer>#<assertion subject>` — one consistent subject form for
+- **Real client, no synthetic identity.** For namespaced issuers, the issued
+  token's subject is still `<assertion issuer>#<assertion subject>` — one consistent subject form for
   every assertion-derived token — but its `client_id` is the real redeeming
   client's, and the request keeps that client for storage marshaling.
 - **The actor chain survives redemption.** The assertion's `act` claim (for an
-  Okta-minted ID-JAG, the agent's identity at the IdP) is copied verbatim into
-  the issued token, so a resource server or auditor can still tell which agent
+  Okta-minted ID-JAG, the agent's identity at the IdP) is copied into
+  the issued token (for a `resolve` issuer with `iss` filled in when absent, see "Resolution at redemption"), so a resource server or auditor can still tell which agent
   acted for the subject. Other ID-JAG-specific claims (`aud_tenant`,
   `sub_profile`) are validated as opaque extras and not propagated.
+- **The actor, for `resolve` issuers only.** The check has two steps, and both
+  run before the `jti` is used up, so a refusal leaves the ID-JAG unused. The
+  first step checks the actor's issuer. It runs after the client-audience
+  check, before the `resource` claim check and before resolution, and needs no
+  storage. The second step asks the actor
+  policy. It runs after the subject has resolved, so the policy sees the local
+  user and not the ID-JAG's own `sub`. The effective actor is the outermost
+  `act`; an `act` without `iss` takes the ID-JAG's `iss`, and an `act` inside
+  `act` is not checked. A missing or malformed `act` (not an object, no `sub`,
+  or an `iss` that is not a non-empty string) is refused with `400 access_denied`,
+  `actor_denied`. So is an `act.iss` that is neither the ID-JAG's own `iss` nor
+  in `actor_issuers`; this is the issuer step, so it is refused before
+  resolution. The actor policy is built once per issuer at startup
+  from the ID-JAG's `iss` and `actor_issuers`. It is asked whether this actor,
+  from this issuer and for this client, may act for the resolved user on the
+  resource. A denial is
+  `actor_denied`. A policy that cannot decide
+  gives `500 server_error` instead of a denial. The log line for a refusal
+  names the issuer, the client and a reason, never the subject, the `jti` or
+  an `act` value. A denial is logged at Debug; a policy that cannot decide is
+  logged at Warn. A `namespaced` issuer is not checked: its `act` is still
+  copied without being read.
+
+  The default policy checks only the actor's issuer. It does not restrict
+  actors per subject or per client: any `act.sub` at an allowed issuer passes,
+  and an `act` without `iss` is checked as the ID-JAG's issuer. Which clients
+  may redeem is bounded separately, by the client checks. A finer check needs a
+  different `Policy`.
+- **The subject, for `resolve` issuers only.** After the actor issuer check, the server maps
+  the ID-JAG's `upstream_subject` to a local user, and the user ID becomes the
+  subject of the redemption. See "Resolution at redemption".
 - Everything else is shared with the plain handler: JWKS verification through
   the shared `MultiIssuerTokenValidator`, `NoUpstreamSessionClaimKey` stamping
   (an ID-JAG conveys no upstream vendor session at this server),
   consume-before-issue, and the issued token's lifetime being capped by the
-  assertion's remaining validity.
-- **One exception to the shared `resource` rule.** The plain handler needs
-  exactly one `resource` parameter. The ID-JAG handler needs the same, except
-  when the request has no `resource` parameter at all and the ID-JAG's
-  `resource` claim holds a single valid value: draft §4.4 defines no `resource`
-  parameter for redemption, so that value is used. Every other case, including
-  an empty or repeated parameter, still needs exactly one parameter. A single
-  claim value that is not an absolute URI is refused with `invalid_target`, the
-  same error a requested resource gets for that. The chosen
-  resource goes through the same subject-binding and client-audience checks.
+  assertion's remaining validity (see "Lifetime of a redeemed token"; only the
+  ID-JAG handler applies a client's own lifespan).
+- **The `resource` claim.** Draft §4.4.1 restricts the access token to the
+  resources in the `resource` claim, so the handler checks it. A claim that is
+  not a non-empty string or a non-empty array of distinct non-empty strings
+  (a JSON `null` counts) is refused with `invalid_grant`, `invalid_assertion`,
+  whatever the request holds. Draft §4.4.1 also requires every claim value to
+  be a resource this server governs. The governed resources are
+  `allowed_audiences`, and each claim value must equal one of them exactly
+  (draft §4.3: simple string comparison, no normalization). If any value is
+  not in that list, or is not a valid resource URI, the request is refused
+  with `invalid_grant`, `invalid_assertion`, whatever the request holds, even
+  when the requested resource is one of the governed values. A server with no
+  `allowed_audiences` refuses every ID-JAG that has a `resource` claim. When
+  every value is governed, the claim must list the `resource` parameter if the
+  request has one; if it does not, the request is refused with
+  `invalid_target`. None of these refusals names the resource or a claim
+  value. When the request has no `resource` parameter and the claim holds a
+  single value, that value is used (draft §4.4 defines no `resource` parameter
+  for redemption). Every other case needs exactly one `resource` parameter,
+  including an empty or repeated one and a claim with several values. A
+  requested resource that is not a valid URI still gets `invalid_target`. An
+  ID-JAG with no `resource` claim keeps the old rule: the parameter decides.
+  The chosen resource goes through the same subject-binding and
+  client-audience checks. The assertion age is checked first.
 
 **Departures from the draft are logged, not refused.** The handler accepts some
 ID-JAGs that draft §4.4.1 does not allow. It logs these only for a request that
@@ -1492,7 +2283,6 @@ finding at WARN, and later ones at DEBUG. The line carries only `issuer`,
 `client_id`, `finding` and, for one finding, `hint`. It never carries the
 subject, `jti` or claim values. The findings are:
 
-- `multiple_audiences`: `aud` has more than one value.
 - `audience_not_issuer`: `aud` does not contain this server's issuer
   identifier. The handler accepts any value in the assertion issuer's
   `jwt_bearer_grant.accepted_audiences`. When that list is empty, it accepts
@@ -1506,33 +2296,23 @@ subject, `jti` or claim values. The findings are:
   `allowed_audiences`, because then no `aud` can name it (see
   [JWT-bearer configuration](#jwt-bearer-configuration)); the startup warning
   reports that case instead.
-- `resource_malformed`: the ID-JAG has a `resource` claim (a JSON `null` counts)
-  that is not a non-empty string or a non-empty array of distinct non-empty
-  strings.
-- `resource_not_covered`: the `resource` claim is well formed, and the `resource`
-  the client requested is not in it. When the request has a `resource`
-  parameter, the handler takes the resource from it, so the claim can disagree.
-  A resource defaulted from the claim is always covered.
-
-A malformed claim is never also reported as not covered. An ID-JAG with no
-`resource` claim has no resource finding. The two audience findings can appear
-together.
 
 This is logging only. It changes nothing about what is accepted.
 
-The handler also accepts two things the draft does not allow, and nothing logs
-them:
+**ID-JAGs that carry `cnf` are refused.** Draft §9.11 says an ID-JAG with a
+`cnf` claim needs proof of possession, and a server that cannot check it MUST
+refuse the ID-JAG with `invalid_grant`. This server cannot check it yet, so the
+handler refuses every ID-JAG that has a `cnf` claim, for every issuer. Only the
+presence of the claim counts: `"cnf": null` and `"cnf": {}` are refused too, and
+the value is never read. The refusal stays until proof of possession (DPoP or
+mTLS) is verified.
 
-- Draft §4.4 says the server MUST reject a request that has neither client
-  authentication nor a sender-constrained ID-JAG (§9.11) with `invalid_client`.
-  The handler accepts a public client that is identified only by `client_id`.
-- Draft §9.11 says an ID-JAG with a `cnf` claim needs proof of possession, and
-  a server that cannot check it MUST refuse the ID-JAG with `invalid_grant`.
-  No code at this server reads `cnf`, so such an ID-JAG is accepted without
-  proof of possession.
-
-A strict mode would have to refuse these two as well as the four logged
-findings.
+**ID-JAGs that carry `authorization_details` are processed.** Draft §4.4.1
+asks the redeeming server to process the claim. The handler checks its shape
+and types, runs the registered hooks, and copies the entries they keep into the
+issued token and the response; any refusal comes before the ID-JAG is consumed.
+It only drops whole signed entries, and the token carries the bytes the issuer
+signed. See [On ID-JAG redemption](#on-id-jag-redemption).
 
 **Keeping AS-2 ID-JAG-only.** Trusting AS-1 as a JWT-bearer issuer at AS-2
 also lets AS-2's plain handler (`typ` `JWT`, empty or absent) accept AS-1's
@@ -1551,6 +2331,9 @@ resource checks still apply. Mitigations:
   value from AS-1's `allowed_audiences`, remove the DCR clients and refresh
   tokens granted it.
 - Keep AS-2's `max_assertion_age` short.
+
+A `resolve` issuer must accept only `id_jag` (see "Subject mode"), which closes
+the plain path for it.
 
 ## Operational notes
 
@@ -1631,43 +2414,75 @@ resource checks still apply. Mitigations:
 
 ## Authorization details
 
-RFC 9396 `authorization_details` is handled only on the RFC 8693 token-exchange
-handler. Without a type registry the parameter is ignored: no validation, no
-echo, and repeated values are not rejected.
+RFC 9396 `authorization_details` reaches this server in three places: as the
+request parameter of an RFC 8693 token exchange for an access token, which
+echoes the granted entries; as the request parameter of a token exchange for an
+ID-JAG, which signs them into the ID-JAG; and as the signed claim of an ID-JAG
+redeemed with the RFC 7523 JWT-bearer grant. All three read one type registry.
+Without a registry, a token exchange for an access token ignores the
+parameter, while a request for an ID-JAG that sends it and an ID-JAG that
+carries the claim are both refused with `unknown_type`.
 
-**With a registry.** The registry (`pkg/authserver/authorizationdetails`) is
+**The registry.** The registry (`pkg/authserver/authorizationdetails`) is
 Go-only. It is not part of `RunConfig`, YAML, or CRDs. It maps exact,
 case-sensitive `type` names to a `Type`, which lists the grant types it applies
-to (`GrantTypes`) and a `Grant` hook. Only token exchange uses the registry
-today; other grants, including JWT-bearer ID-JAG redemption, ignore the
-parameter. Nothing is advertised in discovery.
+to (`GrantTypes`) and a `Grant` hook. A type applies to ID-JAG redemption when
+it lists `urn:ietf:params:oauth:grant-type:jwt-bearer`; that grant type means
+ID-JAG redemption only, because the plain RFC 7523 grant refuses an assertion
+that carries the claim. A type that lists
+`urn:ietf:params:oauth:grant-type:token-exchange` applies to a token exchange
+for an access token, which only echoes the entries. A type applies to a token
+exchange for an ID-JAG, which signs the entries into the ID-JAG, only when it
+lists `authorizationdetails.IDJAGIssuance`
+(`urn:ietf:params:oauth:token-type:id-jag`, the ID-JAG token-type URN, which no
+grant type can equal). The two are independent, so a type written for
+exchanged access tokens is never signed into an ID-JAG that another server
+trusts unless its author opts in. Nothing is advertised in discovery.
 
-A request value must follow RFC 9396 section 2: one JSON array of objects, each
-with a non-empty string `type` registered for the grant type. `[]` is valid. An
-absent parameter or a single empty value (`authorization_details=`) is ignored
-and nothing is echoed, while `[]` is accepted and echoed as
-`"authorization_details":[]`. On top of that, ToolHive rejects duplicate member names after unescaping, member
-names that are equal under JSON case folding (the folding `encoding/json` uses
-to match struct fields), values over 64 KiB, and nesting deeper than 64
-containers.
+A value must follow RFC 9396 section 2: one JSON array of objects, each with a
+non-empty string `type` registered for the grant type. On top of that, ToolHive
+rejects duplicate member names after unescaping, member names that are equal
+under JSON case folding (the folding `encoding/json` uses to match struct
+fields), values over 64 KiB, and nesting deeper than 64 containers.
+
+Each type's `Grant` hook runs once per request, with all of that type's entries
+and the request context (a request for an ID-JAG decides in both of fosite's
+handler phases, so there it runs twice). The `Request` holds what every grant has (`Entries`,
+`GrantType`, `ClientID`, `GrantedAudience`, `Subject`) at the top level. What
+only one grant has is in its own part, nil on the other grant: `Exchange`
+(`Actor`, `ActorTokenPresent`, `RequestedTokenType`, `RequestedScopes`) on
+token exchange, and `Redemption` (`ResolvedUser`) on ID-JAG redemption. A hook
+checks that a part is not nil before reading it. Token issuance comes last, so hooks are decide-only: a
+hook may read state but must not commit it, because the request can still fail
+after a hook returns. On ID-JAG redemption the ID-JAG is consumed after the
+hooks run, so a hook can run again for the same ID-JAG when a later redemption
+of it is refused as a replay. A hook reads the entries from `Request.Entries`,
+which keep every digit of a number; `Request.Subject.Claims` leaves the
+`authorization_details` claim out.
+
+### On token exchange
+
+This subsection covers a token exchange for an access token. A request for an
+ID-JAG follows [On ID-JAG minting](#on-id-jag-minting) instead.
+
+An absent parameter or a single empty value (`authorization_details=`) is
+ignored and nothing is echoed, while `[]` is accepted and echoed as
+`"authorization_details":[]`.
 
 **Check order.** Fosite authenticates the client. The handler then checks for a
 public client, the grant type and the required parameters. Next come the
 repeated-value rejection and shape parsing, then the `requested_token_type`,
 subject token, actor, source policy (restricted delegate clients), delegation
-consent, scope and audience checks. Then each type's `Grant` hook runs once,
-with all of that type's entries and the request context. After the hooks, the handler still builds the `act` claim and checks
-the subject token's remaining lifetime, and either can fail the request before
-the token is issued. Token issuance comes last, so hooks are decide-only: a hook
-may read state but must not commit it, because the request can still fail after
-a hook returns.
+consent, scope and audience checks. Then the hooks run. After the hooks, the
+handler still builds the `act` claim and checks the subject token's remaining
+lifetime, and either can fail the request before the token is issued.
 
 **Response.** After the token is issued, the response member
 `authorization_details` holds the entries the hooks returned, not the request.
 The echo is equal to the hook output as JSON values, but not byte-identical:
 `encoding/json` compacts it and HTML-escapes `<`, `>` and `&`. Types appear in
 the order of their first appearance in the request, and each type's entries in
-the order its hook returned them.
+the order its hook returned them. The issued token does not carry them.
 
 **Errors.**
 
@@ -1685,18 +2500,208 @@ Each rejection is logged once at WARN with `client_id` and a fixed reason code
 also carry `code` and `hook_reason`. The text of a failed hook's error is not
 logged at any level, and the submitted value is never logged.
 
-**Boundary.** Details are not put in issued tokens, not persisted, and not
-conveyed to resource servers yet. Register only types ToolHive itself enforces,
-such as a session-binding type. Conveying details to resource servers is
-tracked in [#6909](https://github.com/stacklok/toolhive/issues/6909), and grant
-storage in [#6895](https://github.com/stacklok/toolhive/issues/6895). Refresh
-tokens issued through token exchange use their own entry type and registry; see
-[Refresh tokens through token exchange](#refresh-tokens-through-token-exchange).
+A subject or actor token that carries `authorization_details` is never
+exchanged (see [Terminal tokens](#terminal-tokens)).
 
-**Wiring.** Pass `runner.WithAuthorizationDetailsRegistry` to
-`NewEmbeddedAuthServer` or `NewEmbeddedAuthServerWithStorage`, or set
-`authserver.Config.AuthorizationDetailsRegistry` before `authserver.New`.
-Setting a registry while token exchange is disabled is a startup error.
+### On ID-JAG minting
+
+A client that requests an ID-JAG (see [Minting ID-JAGs from a
+grant](#minting-id-jags-from-a-grant)) may send the `authorization_details`
+parameter. AS-1 signs the entries it grants into the ID-JAG's
+`authorization_details` claim, which AS-2 must process (draft sections 4.3.3
+and 4.4.1; see [On ID-JAG redemption](#on-id-jag-redemption)). The steps:
+
+1. **The parameter's shape**, after the request parameters and the target and
+   before the grant is read. An absent parameter or a single empty value mints
+   an ID-JAG with no claim. A repeated parameter, empty values included, is
+   refused with `invalid_request`. A value that breaks the generic shape rules
+   above is `invalid_authorization_details` and `malformed_entry`, with or
+   without a registry (without one, a registry that knows no type parses it).
+   With no registry, or a type that does not list
+   `authorizationdetails.IDJAGIssuance` (listing only the token-exchange grant
+   type is not enough), the request is refused with `unknown_type`: an ID-JAG
+   carries what it is minted with, so a type that has not opted in is refused,
+   never ignored.
+2. **The hooks**, after every grant and subject-claim check and before the
+   actor validator, so a refused entry never reaches the validator. The hook
+   `Request` describes the grant behind the opaque refresh token:
+   `Subject.Issuer` is AS-1, `Subject.Subject` is the grant's user (the
+   ID-JAG's `sub`), `Subject.ClientID` is the client that holds the grant,
+   `Subject.IssuedAt` is the grant's creation, and `Subject.Expiry` is the
+   earlier of the grant's expiry and its `id_jag_max_lifetime` cap.
+   `GrantedAudience` is the target issuer (the ID-JAG's `aud`).
+   `Exchange.RequestedTokenType` is the ID-JAG type. For a client with an
+   actor profile, `Exchange.Actor` is empty and `Exchange.ActorTokenPresent` is
+   true, because the actor token is validated after the hooks; for any other
+   client `Exchange.Actor` is the client ID, or the verified SPIFFE ID for a
+   SPIFFE client, as on token exchange for an access token.
+3. **Whole entries only.** As on redemption, the hooks run through
+   `Pending.GrantSubset`: a hook returns the entries it keeps exactly as it
+   received them. A type whose hook keeps none of its entries is dropped. When
+   no entry is left, `[]` included, the request is refused with `empty_grant`,
+   because an ID-JAG without the claim would yield an unrestricted token. A
+   hook that changes or adds an entry is a `server_error`.
+4. **The signed size.** Kept entries over 32 KiB in the form they are signed
+   in are refused with `malformed_entry`, before the actor validator. The
+   escapes below can make that form several times the request's size, and the
+   redemption request carries the ID-JAG base64url-encoded in a body every token
+   endpoint caps at 64 KiB; 32 KiB leaves room there for the ID-JAG's other
+   claims and the rest of the form.
+
+**Token and response.** The ID-JAG's `authorization_details` claim holds each
+kept entry's request bytes in `encoding/json` form: compacted, with `<`, `>`,
+`&`, U+2028 and U+2029 escaped, and every digit of a number kept. Kept entries
+are grouped by type, types in the order they first appear, so a request that
+interleaves types comes back reordered. The response returns the same bytes in
+its `authorization_details` member (draft section 4.3.4). A ToolHive AS-2
+copies the signed bytes of the entries it keeps into its access token: when
+it keeps them all, the ID-JAG's claim, both responses and the access token's
+claim are the same bytes, and when its hooks drop some, the access token
+carries fewer.
+
+**Errors.** A refusal is sent in the first handler phase that reaches it, and
+nothing is minted.
+
+| Cause | Response |
+| --- | --- |
+| The parameter repeated | `invalid_request`, "The authorization_details parameter must not be repeated." |
+| No registry, or a type that does not list `authorizationdetails.IDJAGIssuance` | `invalid_authorization_details`, `unknown_type` |
+| A value that breaks the generic shape rules | `invalid_authorization_details`, `malformed_entry` |
+| A hook refuses with an `authorizationdetails.Error` | its code, its reason as `error_description` |
+| `[]`, or the hooks together keep none of the entries | `invalid_authorization_details`, `empty_grant` |
+| The kept entries are over 32 KiB in their signed form | `invalid_authorization_details`, `malformed_entry` |
+| A hook fails (any error but an `authorizationdetails.Error`, a fosite error included), returns invalid output, or changes or adds an entry | 500 `server_error`, "The authorization_details could not be processed." |
+
+Each refusal is logged as `Exchange grant refused` at WARN with a fixed reason:
+`repeated`, `unknown_type`, `malformed_entry`, `details_too_large`,
+`empty_grant` (with the dropped `types`), `hook_rejected` (with `code` and
+`hook_reason`) or `hook_failed`. The types of an `unknown_type` refusal are
+request text that matched no registration, so they are not logged, as on token
+exchange for an access token. The text of a failed hook's error and an entry's
+value are never logged.
+
+**Release order.** An AS-2 that predates claim processing ignores the claim and
+issues an access token the entry does not restrict. Send entries only to an
+AS-2 that processes the claim; a ToolHive AS-2 does from the release that
+signs them.
+
+### On ID-JAG redemption
+
+ID-JAG draft section 4.4.1 requires the redeeming server to process the
+`authorization_details` claim the ID-JAG's issuer signed. The ID-JAG handler
+does so after subject resolution and before the ID-JAG is consumed, so a
+refused ID-JAG stays unconsumed and, for a `resolve` issuer, the hooks see the
+resolved user. The
+steps:
+
+1. **The parameter is refused.** Redemption takes details only from the signed
+   claim. A JWT-bearer or ID-JAG redemption that sends the
+   `authorization_details` parameter is refused before the assertion is
+   consumed; the ID-JAG grant refuses it after client authentication and the
+   client's grant check, before the ID-JAG is validated. A single empty value
+   counts as absent, a single non-empty value is refused with
+   `invalid_authorization_details` and `parameter_not_allowed`, and any
+   repeat, empty values included, with `invalid_request` (RFC 6749 section
+   5.2). A plain RFC 7523 assertion that carries the claim is refused (see
+   [Terminal tokens](#terminal-tokens)); only an ID-JAG's claim is processed.
+2. **The claim must be a non-empty array of objects.** The claim is read from
+   the verified payload's raw bytes, so numbers keep every digit. Presence is
+   checked in the raw member and in both the full decoded claim set and the
+   extra claims. `null`, `[]`, a string,
+   an object, or an array that holds a non-object is refused with
+   `invalid_grant` and `invalid_assertion`. Treating `[]` as absent would issue
+   an unrestricted token.
+3. **Every type must be registered for the JWT-bearer grant.** With no
+   registry, any claim that passed step 2 is refused with
+   `invalid_authorization_details` and `unknown_type`. With a registry, a type
+   not registered for that grant is `unknown_type`, and an entry that does not
+   fit the generic shape above is `malformed_entry`.
+4. **The hooks decide.** The hook `Request` holds the authenticated client in
+   `ClientID`, the granted resource in `GrantedAudience`, and the ID-JAG in
+   `Subject`: `Subject.Subject` is the ID-JAG's `sub` and `External` is true.
+   `Redemption` is set and `Exchange` is nil. `Redemption.ResolvedUser` is the
+   local user for a `resolve` issuer (empty for a namespaced one). A hook's
+   `authorizationdetails.Error` passes through with its code and reason.
+5. **Hooks keep or drop whole signed entries.** The entries come from
+   `Pending.GrantSubset`. A hook returns the entries it keeps exactly as it
+   received them: each must equal a distinct signed entry of its type as a
+   JSON value, with numbers compared as written (`1` and `1.0` differ). The
+   token carries each kept entry with the bytes the issuer signed, never the
+   hook's. A hook that changes or adds an entry has a bug: the redemption fails
+   with 500 `server_error` and no token. A type whose hook keeps none of its
+   entries is dropped, and the other types' kept entries are still granted.
+   When no entry is left at all the redemption is refused with `empty_grant`,
+   because a token without the claim would be unrestricted. (On token exchange
+   a hook that returns no entries is still a `server_error`.)
+
+The draft lets the redeeming server "modify, filter, or omit" the entries. This
+server only omits whole signed entries: it never narrows inside an entry and
+never adds one. A refused claim content (`unknown_type`, `malformed_entry`,
+`empty_grant`) uses RFC 9396's `invalid_authorization_details`, and a hook's
+refusal its own code, rather than the draft's `invalid_grant` (section 4.4.3),
+so the client gets a reason it can act on. "Authorization server: narrow a
+JWT-bearer access token to one MCP call with authorization_details"
+([#7061](https://github.com/stacklok/toolhive/issues/7061)) asks for this
+code. Per-type narrowing is tracked in "Narrow authorization_details on token
+exchange and refresh"
+([#6912](https://github.com/stacklok/toolhive/issues/6912)).
+
+**Token and response.** The issued access token carries the granted entries in
+its `authorization_details` claim, and the token response returns the same
+entries in its `authorization_details` member, which the draft requires whether
+or not the redemption asked. Both come from the bytes the issuer signed, so an
+integer above 2^53 is kept. The entries never add a resource, scope or
+audience: the token's audience is the resource the redemption granted anyway.
+The session holds the claim as raw JSON, in memory and when read back from
+storage (`session.Session.UnmarshalJSON`), so a stored session keeps every
+digit too.
+
+**Errors.**
+
+| Cause | Response |
+| --- | --- |
+| The `authorization_details` parameter with a single non-empty value, on either redemption form | 400 `invalid_authorization_details`, `parameter_not_allowed` |
+| The `authorization_details` parameter repeated, on either redemption form | 400 `invalid_request`, "The authorization_details parameter must not be repeated." |
+| The claim is not a non-empty JSON array of objects | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion authorization_details claim must be a non-empty array of objects.` |
+| A member name repeated exactly anywhere in the ID-JAG | 400 `invalid_grant`, `invalid_assertion` (the JWT decoder refuses it) |
+| No registry, or a type not registered for the JWT-bearer grant | 400 `invalid_authorization_details`, `unknown_type` |
+| An entry that breaks the generic shape rules | 400 `invalid_authorization_details`, `malformed_entry` |
+| A hook refuses with an `authorizationdetails.Error` | 400 with its code and its reason as `error_description` |
+| The hooks together keep none of the entries | 400 `invalid_authorization_details`, `empty_grant` |
+| A hook fails, returns invalid output, or returns an entry that was not signed | 500 `server_error`, "The authorization_details could not be processed." |
+
+Every refusal in the table except the repeated member name, which the JWT
+decoder refuses before this processing, is logged as `authorization_details
+rejected` with the `client_id` and a fixed `reason`: `parameter_not_allowed`,
+`repeated`, `claim_not_array_of_objects`, `unknown_type`, `malformed_entry`,
+`empty_grant`, `hook_rejected` (with `code` and `hook_reason`) or
+`hook_failed`. An `unknown_type` line also names the ID-JAG's `issuer` and the
+entry `types` (at most eight; a type that is not a short URI-like name is
+logged as `<invalid>`), so the operator can see which registration is missing.
+An `empty_grant` line names the dropped `types`, which are registered names. An
+entry's value is never logged.
+
+A caller can repeat a refusal at request rate: a refused assertion is not
+consumed, so it can be resent until it expires, the plain grant needs no client
+authentication, and with confidential dynamic client registration any client
+can register itself. So each line is at WARN the first time per key and reason
+and at DEBUG after that. On the ID-JAG grant the key is the authenticated
+client for the parameter refusals, which run before the ID-JAG is validated,
+and the ID-JAG's issuer for the claim refusals. On the plain grant the key is
+the assertion's issuer, and the line names the synthetic client ID minted from
+the assertion.
+
+### Wiring
+
+Pass `runner.WithAuthorizationDetailsRegistry` to `NewEmbeddedAuthServer` or
+`NewEmbeddedAuthServerWithStorage`, or set
+`authserver.Config.AuthorizationDetailsRegistry` before `authserver.New`. The
+registry goes to the token-exchange factory and to the ID-JAG factory
+(`tokenexchange.WithAuthorizationDetailsRegistry`), and to the refresh-token
+factory that mints ID-JAGs (`tokenexchange.WithIDJAGAuthorizationDetailsRegistry`). Setting a registry while
+neither token exchange nor ID-JAG redemption (a trusted issuer that accepts
+`id_jag` assertions) is enabled is a startup error
+(`authserver.ErrAuthorizationDetailsRegistryUnreachable`).
 
 ```go
 registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
@@ -1708,6 +2713,49 @@ registry, err := authorizationdetails.New(map[string]authorizationdetails.Type{
 	},
 })
 ```
+
+**Boundary.** Details a token exchange for an access token grants are not put
+in its token, not persisted, and not conveyed to resource servers. Details a
+token exchange for an ID-JAG grants are signed into the ID-JAG, for AS-2 to
+process. Details an ID-JAG redemption grants are in the issued token; enforcing
+them is the resource server's job. The vMCP enforces the `mcp_tool_call` type;
+see [Call-bound access tokens](10-virtual-mcp-architecture.md#call-bound-access-tokens).
+Register only types the deployment enforces. Conveying exchanged details to
+resource servers is tracked in
+[#6909](https://github.com/stacklok/toolhive/issues/6909), and grant storage in
+[#6895](https://github.com/stacklok/toolhive/issues/6895). Refresh tokens issued
+through token exchange use their own entry type and registry; see
+[Refresh tokens through token exchange](#refresh-tokens-through-token-exchange).
+
+**MCP call type.** `pkg/mcp/toolcalldetails` defines
+`https://toolhive.dev/mcp_tool_call`, which is meant to narrow an access token
+to one MCP call: a tool call (`server`, `tool`, `arguments_sha256`,
+`operation_id`) or a list call (`server`, `method`). `server` is the ID of the
+vMCP backend the call is routed to; `tool` is the request's `params.name`
+exactly as sent, including any backend prefix; a list call is answered with
+that backend's items only. `arguments_sha256` is the lowercase hex
+SHA-256 of the RFC 8785 serialization of `params.arguments`, or of `{}` when
+the arguments are absent or `null`. Nothing registers it by default; an embedder
+adds it with `toolcalldetails.Register` to the types passed to
+`authorizationdetails.New`. It is registered for token exchange,
+`authorizationdetails.IDJAGIssuance` and JWT-bearer.
+On token exchange its hook refuses any request whose `requested_token_type` is
+not the ID-JAG type, with `invalid_request` and `id_jag_required`; it refuses
+the same way a request that carries neither the `Exchange` nor the
+`Redemption` part. On a request for an ID-JAG, a granted entry is signed into
+the ID-JAG; see [On ID-JAG minting](#on-id-jag-minting). On ID-JAG redemption,
+an entry signed by a trusted issuer goes through the same hook and, once
+granted, is in the issued access token; see [On ID-JAG
+redemption](#on-id-jag-redemption). For the end-to-end binding, register the
+type on both servers. The hook
+accepts exactly one entry of its type, with no other members, and grants it
+unchanged; it does not see entries of other registered types. Otherwise it
+refuses with `invalid_authorization_details` and one of
+`single_entry_required`, `malformed_entry`, `invalid_arguments_hash` or
+`invalid_method`. The authorization server checks only the entry's shape; the
+receiver of the token enforces the call, using `toolcalldetails.ParseEntry` for
+the same shape check. The vMCP enforces both kinds of entry; see
+[Call-bound access tokens](10-virtual-mcp-architecture.md#call-bound-access-tokens).
 
 ## Refresh tokens through token exchange
 
@@ -1863,6 +2911,8 @@ client receives them.
 | `expires_at` in the past, fractional, or not a number | `invalid_authorization_details` | `invalid_expires_at` |
 | Kind of token not enabled for the client | `invalid_authorization_details` | `token_type_not_permitted` |
 | Subject token expired, invalid, or not a login token (delegated, external, no upstream session, no `client_id` or `jti`) | `invalid_request` | `subject_token_invalid` |
+| Subject token carries the delegated-access marker (see [Terminal tokens](#terminal-tokens)) | `invalid_request` | `subject_token_delegated_access` |
+| Subject token carries `authorization_details` and no marker (see [Terminal tokens](#terminal-tokens)) | `invalid_request` | `subject_token_authorization_details` |
 | Subject token's `aud` has none of the client's `subject_token_audiences`, or it was issued to a client that is not in `allowed_source_clients` (this includes the exchanging client itself) | `invalid_request` | `subject_token_audience` or `subject_token_source_client` |
 | Subject token's scope has neither `offline_access` nor `offline` | `invalid_request` | `subject_token_offline_access` |
 | Subject token already used | `invalid_request` | `token_used` |
@@ -1873,9 +2923,9 @@ client receives them.
 
 Checks run in this order, after the public-client, grant, subject-type and feature
 checks: request parameters, then `authorization_details` presence and parsing,
-then the subject token (validation, then the login-subject checks), then the
-entry content. A request with an expired subject token and a bad entry therefore
-gets the subject-token error.
+then the subject token (validation, then the terminal-token refusal, then
+the login-subject checks), then the entry content. A request with an expired
+subject token and a bad entry therefore gets the subject-token error.
 
 A subject token that is expired, invalid, or not a login token gets
 `error_description` `subject_token_invalid`. A fresh login access token fixes
@@ -1888,6 +2938,10 @@ refreshed access token keeps its original scopes. The user must sign in again,
 and the source client must request `offline_access` or `offline` at sign-in. A
 source client that is not registered for the scope cannot request it: sign-in
 fails with `invalid_scope`.
+`subject_token_delegated_access` and `subject_token_authorization_details` are
+not a retry either: the token is terminal (see [Terminal tokens](#terminal-tokens)),
+and refreshing it only yields another one like it. The client must present a
+user's login access token instead.
 
 This path uses `invalid_request` for an expired subject token and for a disallowed
 source client, as RFC 8693 section 2.2.2 requires. The access-token handler uses
@@ -2123,11 +3177,13 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 ```
 
 `audience` must be exactly one target `issuer` and `resource` exactly one of
-that target's `resources`, both as written. `scope` and `authorization_details`
-are refused. `actor_token` and `actor_token_type` are refused too, unless the
-client has an actor profile, which must send both (see [Required actor
-parameters](#required-actor-parameters)). Unknown parameters, including `sub`,
-are ignored. The response is `200` with `Cache-Control: no-store`:
+that target's `resources`, both as written. `scope` is refused.
+`authorization_details` is optional: the entries AS-1 grants are signed into the
+ID-JAG (see [On ID-JAG minting](#on-id-jag-minting)). `actor_token` and
+`actor_token_type` are refused, unless the client has an actor profile, which
+must send both (see [Required actor parameters](#required-actor-parameters)).
+Unknown parameters, including `sub`, are ignored. The response is `200` with
+`Cache-Control: no-store`:
 
 ```json
 {
@@ -2138,7 +3194,9 @@ are ignored. The response is `200` with `Cache-Control: no-store`:
 }
 ```
 
-There is no `refresh_token` and no `scope`. The ID-JAG's header `typ` is
+There is no `refresh_token` and no `scope`. When the ID-JAG carries
+`authorization_details`, the response also has an `authorization_details`
+member with the same bytes as the claim. The ID-JAG's header `typ` is
 `oauth-id-jag+jwt`, and it is signed with AS-1's access-token key. Its claims
 are listed in "Claims and subject".
 
@@ -2148,12 +3206,13 @@ The server stops at the first check that fails:
 
 1. The client: confidential, with the token-exchange grant, and with both
    `exchange_refresh_tokens` and `id_jag.targets`.
-2. The request shape: `subject_token`, `audience`, `resource`, then `scope` and
-   `authorization_details` (refused). Then the actor parameters: a client
-   without an actor profile has `actor_token` and `actor_token_type` refused,
-   and a client with one must send them (see [Required actor
-   parameters](#required-actor-parameters)). Then a target of this client that
-   lists the `resource`. Nothing is read from the store yet.
+2. The request shape: `subject_token`, `audience`, `resource`, then `scope`
+   (refused). Then the actor parameters: a client without an actor profile has
+   `actor_token` and `actor_token_type` refused, and a client with one must
+   send them (see [Required actor parameters](#required-actor-parameters)).
+   Then a target of this client that lists the `resource`. Then the shape of
+   `authorization_details`, when sent (see [On ID-JAG
+   minting](#on-id-jag-minting)). Nothing is read from the store yet.
 3. The grant: an unknown, forged, foreign, login or expired token all get
    `grant_invalid`. Then revoked, parent revoked, and `not_issuable` when the
    grant does not list the ID-JAG output.
@@ -2162,16 +3221,21 @@ The server stops at the first check that fails:
    `upstream_subject` must both be complete, with `sub_id` in the `iss_sub`
    format and the same issuer in both, or both be absent. A broken pair is a
    `server_error`, and the validator is not called.
-6. For a client with an actor profile: the actor validator, called once, after
+6. When `authorization_details` was sent: the type hooks decide which entries
+   the ID-JAG carries. A refusal here never reaches the validator.
+7. For a client with an actor profile: the actor validator, called once, after
    every check above (see [Why the validator is last](#why-the-validator-is-last)).
    Its answer sets `act` and `iat` and caps `exp`. The bounds check and signing
-   follow.
+   follow. Just before the call, an actor token this server signed that is
+   terminal is refused (see [Terminal tokens](#terminal-tokens)).
 
 An `error_description` is either a *stable reason*, the whole text, which is
 safe to match on, or a *hint* that can change (match on `error`). Grant problems
 use `invalid_request`, as RFC 8693 section 2.2.2 requires. The stable reasons
 are `grant_invalid`, `revoked`, `parent_revoked`, `not_issuable`,
-`upstream_subject_missing`, `sub_id_missing` and `dpop_not_supported`. A client
+`upstream_subject_missing`, `sub_id_missing` and `dpop_not_supported`, and,
+under `invalid_authorization_details`, `unknown_type`, `malformed_entry`,
+`empty_grant` or a type hook's reason. A client
 with an actor profile can also get `actor_token_expired`, `approval_required` or
 `denied` from the actor check (see [Outcomes](#outcomes)). `bound_elapsed` is
 the one grant problem sent as `invalid_grant` (see [Grant reuse and
@@ -2217,7 +3281,7 @@ inbound_grants:
           id_jag:
             targets:
               - issuer: https://as2.example.com            # AS-2: the request's `audience`, the ID-JAG's `aud`
-                client_id: broker-at-as2                   # the broker's client_id registered at AS-2
+                client_id: broker-at-as2                   # the broker's confidential client at AS-2; its credentials are set where the broker redeems, not here
                 resources: [https://gw.example.com/mcp]    # behind AS-2: the request's `resource`
                 lifetime: 60s                              # how long each ID-JAG lives
 ```
@@ -2251,8 +3315,9 @@ broker's `subject_token_audiences` is missing there, a target that requires
 | `sub_id` | object | Only if the target requires it: `{"format": "iss_sub", "iss", "sub"}` (RFC 9493) |
 | `https://toolhive.dev/upstream_subject` | object | Only if the target requires it: `{"iss", "claim", "value"}`. The config calls it `upstream_subject` |
 | `act` | object | Only for a client with an actor profile: `{"iss", "sub"}`, the issuer registered for the client's validator and the agent ID it returned |
+| `authorization_details` | array | Only if the request sent it: the entries the type hooks kept, their request bytes in `encoding/json` form (see [On ID-JAG minting](#on-id-jag-minting)) |
 
-There is no `nbf`, `scope`, `cnf` or `authorization_details` claim. A client without
+There is no `nbf`, `scope` or `cnf` claim. A client without
 an actor profile sends no actor token, so the ID-JAG has no `act` and the client in
 `client_id` acts for the user. A client with an actor profile must send an actor
 token (see [Required actor parameters](#required-actor-parameters)), and its ID-JAG
@@ -2310,14 +3375,10 @@ with an empty audience `pkg/auth` skips the audience check.
 See [Bound ID-JAG assertions](#bound-id-jag-assertions) for how AS-2 redeems
 the ID-JAG. A ToolHive AS-2 finds the user by an exact AS-1 `sub` in
 `subject_bindings`, and its `max_assertion_age` must be at least the target's
-`lifetime`. Known gaps:
-
-- AS-2 takes the resource from the request form when it is present, and only
-  logs `resource_not_covered` when the `resource` claim does not list it. So an
-  ID-JAG minted for one resource redeems for any other resource in the subject
-  binding's `allowed_resources` and the client's audiences.
-- An AS-1 access token can redeem as a plain JWT-bearer assertion (see
-  "Keeping AS-2 ID-JAG-only").
+`lifetime`. It processes an `authorization_details` claim only for types
+registered for the JWT-bearer grant, and refuses the ID-JAG otherwise (see [On
+ID-JAG redemption](#on-id-jag-redemption)). One gap remains: an AS-1 access token can redeem as a plain
+JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
@@ -2335,7 +3396,9 @@ one Debug line, `ID-JAG minted`, with `client_id`, `sub`, `target`, `resource`,
 profile it also has `act_sub` (the AgentID) and, when the validator gives one,
 `actor_credential_subject`. ToolHive does not log the subject token,
 the actor token, the ID-JAG, any assertion, the form, the DPoP proof or
-`upstream_subject`. ToolHive redacts only the literal actor token, so a validator
+`upstream_subject`. Of `authorization_details` it logs only the entry `types`
+of a refusal, never an entry's value (see [On ID-JAG
+minting](#on-id-jag-minting)). ToolHive redacts only the literal actor token, so a validator
 must keep credentials and user identifiers out of its error text (see the
 `ActorTokenValidator` contract in
 `pkg/authserver/server/tokenexchange/actor_validator.go`). The Warn line carries
@@ -2552,6 +3615,8 @@ The last column is the reason on the Warn line of the log.
 | --- | --- | --- |
 | Refusal `actor_token_expired`, `approval_required` or `denied` | 400 `invalid_request`, with the reason | The same reason |
 | `ExpiresAt` at or before the check, less than 60 seconds earlier | 400 `invalid_request`, `actor_token_expired` | `actor_token_expired` |
+| Actor token is a delegated-access token this server issued (see [Terminal tokens](#terminal-tokens)) | 400 `invalid_request`, `actor_token_delegated_access` | `actor_token_delegated_access` |
+| Actor token this server issued carries `authorization_details` and no marker (see [Terminal tokens](#terminal-tokens)) | 400 `invalid_request`, `actor_token_authorization_details` | `actor_token_authorization_details` |
 | Missing or wrong actor parameters (see [Required actor parameters](#required-actor-parameters)) | 400 `invalid_request`, with the hint | `request_parameter_refused` |
 | Plain error, or a refusal ToolHive cannot read | 500 `server_error`, hint "The actor token could not be validated." | `actor_validator_error` |
 | AgentID in neither form, or `ExpiresAt` zero or 60 seconds or more earlier | 500 `server_error`, the same hint | `actor_result_invalid` |
@@ -2597,28 +3662,232 @@ credential's signature would let a client pair any user's grant with any
 agent's credential. ID-JAG -06 §9.10 asks profiles to say who authorizes this
 relationship; in ToolHive it is the validator.
 
+## Delegated-access marker
+
+The claim `https://toolhive.dev/claims/delegated_access` marks an access token
+issued through an approved delegated redemption. A gateway that holds a user's
+stored upstream credentials may read them for a marked token. Nothing in the
+shape of `sub` can say this: a synthetic subject, made for an upstream provider
+with no userinfo endpoint, looks like a real one.
+
+**Meaning.** Consumers check only that the claim is present and never read its
+value. The marker counts only on a token the embedded authorization server
+issued and the consumer validated against that server's own keys. The same claim
+on a token from any other issuer means nothing to a consumer. Middleware sees
+the claim in the validated raw claims, but it is left out of `Identity.Claims`,
+and so out of webhook payloads and audit output, like `tsid`.
+
+A marked token is terminal; see [Terminal tokens](#terminal-tokens).
+
+The authorization server issues the marker only on a token for a resolved
+`resolve` redemption, and caps that token's lifetime at five minutes. The
+terminal-token refusals below keep a marked token from being exchanged.
+
+### Terminal tokens
+
+A token that carries the delegated-access marker or an `authorization_details`
+claim is terminal: it is never exchanged into another token. The marker cannot
+become a token that lives longer or names another party, and a token narrowed
+with `authorization_details` cannot become one without the restriction, since
+no exchange copies the claim into the token it mints. Only the presence of a
+claim counts; its value is never read. Each exchange-site refusal runs after
+signature validation and before any other claim of the token is used. At plain
+RFC 7523 redemption the refusal runs after signature validation and the `cnf`
+check, and before the assertion is consumed. An ID-JAG's claim is not refused
+but processed (see [On ID-JAG redemption](#on-id-jag-redemption)).
+
+| Where | Marker | `authorization_details` | Issuers checked |
+| --- | --- | --- | --- |
+| RFC 8693 exchange, as `subject_token` | 400 `invalid_request`, hint "The subject token is a delegated-access token and cannot be exchanged." | 400 `invalid_request`, hint "The subject token carries authorization_details and cannot be exchanged." | This server and every trusted external issuer |
+| RFC 8693 exchange, as `actor_token` | 400 `invalid_request`, hint "The actor token is a delegated-access token and cannot be exchanged." | 400 `invalid_request`, hint "The actor token carries authorization_details and cannot be exchanged." | This server only |
+| Opening an exchange grant, as `subject_token` | 400 `invalid_request`, `subject_token_delegated_access` | 400 `invalid_request`, `subject_token_authorization_details` | This server only |
+| ID-JAG issuance, as `actor_token`, before the actor validator is called | 400 `invalid_request`, `actor_token_delegated_access` | 400 `invalid_request`, `actor_token_authorization_details` | Tokens this server signed; others go to the validator |
+| Plain RFC 7523 redemption, as `assertion` | not refused | 400 `invalid_grant`, `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` | Every issuer the grant accepts |
+
+At the four exchange sites a token that carries both claims gets the marker's
+response, so the wire text for a marked token is the same whether or not it
+also carries `authorization_details`. The RFC 8693 refusals log
+`Subject token refused` or `Actor token refused` at WARN with the reason
+`delegated_access_token` or `authorization_details_token`. Redemption does not
+refuse the marker, so a plain assertion that carries both is refused for its
+`authorization_details`, while one with the marker alone is redeemed. A `cnf`
+claim is refused first. The plain redemption refusal logs `Assertion refused` with the reason
+`authorization_details_assertion` and the assertion's issuer, at WARN the first
+time for each issuer and at DEBUG after that, since a refused assertion is not
+consumed and can be resent.
+
+The grant-opening refusal runs right after validation, before any other claim is
+read, so it does not depend on the `act` and no-upstream-session claims a
+redeemed token also carries.
+
+On the RFC 8693 `subject_token` path, whose validator also accepts trusted
+external issuers, a token with either claim from such an issuer is refused the
+same way as a self-issued one. No issuer may pass the marker on, and a trusted
+IdP's RFC 9396 token is refused rather than exchanged without its details. This
+is also what keeps a narrowed token narrow across servers: if
+another authorization server trusts this one as an external issuer and applies
+the same rule, a token this server narrowed cannot be exchanged there for an
+unrestricted one. The RFC 8693 `actor_token` and grant-opening paths validate
+against this server's own keys only, so a token from another issuer fails there
+as an invalid token before either claim is read.
+
+At ID-JAG issuance the actor token is opaque to ToolHive, because the client's
+validator decides on it. ToolHive checks only the signature against its own keys
+and the issuer: a terminal token it signed is refused even when it has expired or
+names another audience, because a verified signature is enough to refuse a token,
+though not to accept one. A token it did not sign goes to the validator unchanged:
+an external actor's `authorization_details` would describe the agent's own
+limits, not the subject's grant. This costs one signature check per ID-JAG
+request with an actor token.
+
+RFC 7523 defines no `authorization_details` claim, so the plain grant cannot
+know what the claim restricts and refuses the assertion instead of issuing an
+unrestricted token. The ID-JAG draft (section 4.4.1) defines the claim, and the
+ID-JAG handler processes it and carries the entries its hooks keep into the
+token.
+
+**Admission route.** The token validator records how it admitted a request's
+token in `Identity.AdmissionRoute`. Only the token validator sets it. It is
+internal provenance and is left out of `PrincipalInfo` and the JSON form of the
+identity.
+
+| Value | Meaning |
+| --- | --- |
+| `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
+| `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
+| (empty) | An admitted token that fits neither route. This is the zero value, `AdmissionRouteUnspecified`. |
+
+The validator classifies a route only when all of these hold:
+
+- It is bound to the embedded authorization server, meaning its own issuer is
+  the embedded server's issuer.
+- The JWT was verified with the embedded server's in-process signing keys. A
+  key found only through the HTTP JWKS fallback, or an introspection response,
+  gets no route. A validator bound to the embedded server but given no
+  in-process key provider never assigns a route.
+- The validator has an audience configured, so the token's `aud` was checked.
+  Without an audience the validator does not check `aud`, and a token minted
+  for another resource on the same authorization server would otherwise be
+  given a route.
+
+`SessionlessGrant` is looser on one point: any verified JWT signature counts,
+but claims from an introspection response never do, because they are the
+introspection endpoint's word, not a signature this validator checked.
+
+An unmarked token that fits neither route is still served as before, including
+loading its upstream tokens when applicable, except with user-keyed storage on a
+validator bound to the embedded issuer, where it loads nothing: this covers a
+validator without an audience, without an in-process key provider, a token
+verified through the JWKS fallback, and a token with a `tsid` plus proof of a
+session-less mint. `auth.NewTokenValidator` refuses to start a bound validator
+without an audience or key provider when its upstream token reader reports
+user-keyed storage. See
+[Validator rule for embedded-issuer tokens](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
+For a validator bound to the
+embedded issuer, a marked token that cannot be classified as `delegated` is
+rejected instead. This includes a token with a usable `tsid`, validation without
+an audience, and validation through introspection or HTTP JWKS fallback rather
+than the in-process keys. The middleware returns HTTP 401 `invalid_token` before
+loading any upstream credentials.
+
+When the validator has an upstream token reader, a token that carries a
+non-empty `tsid` is never `SessionlessGrant`, even if it also carries a proof of
+a session-less mint. The authorization server never issues that combination.
+
+An unmarked token validated without an audience gets no route, even one that
+would otherwise be interactive. With session-keyed storage it is
+still served exactly as before, including loading its upstream tokens. With
+user-keyed storage such a token loads no upstream tokens and the request is
+served without them; see
+[Validator rule for embedded-issuer tokens](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
+
+Consumers that grant anything must compare for one exact value, such as
+`delegated`. They must never test for a non-empty route or against the empty
+value, because new values may be added and `AdmissionRouteUnspecified` also
+covers tokens accepted by an unbound validator or through introspection.
+
+`pkg/auth/sessionbinding` consumes `AdmissionRouteDelegated` to isolate delegated
+MCP sessions from interactive sessions. This isolation requires a validator bound
+to the embedded authorization server, a configured `Audience`, and successful
+verification with the in-process signing keys supplied via `WithKeyProvider`.
+An unbound validator still leaves the route unspecified even if the token
+carries the delegated-access marker. An admitted token on that path retains the
+ordinary two-field session binding.
+
+Only delegated session bindings include the client and, if present, the actor.
+Other sessionless grants (RFC 8693 token exchange and unmarked JWT-bearer) keep
+the two-field binding. Self-issued RFC 8693 token exchanges are not marked
+delegated, so they keep the two-field binding: they can reuse the user's
+interactive session and share a binding across clients. Actor binding covers
+only the immediate actor (`act.iss`, `act.sub`); nested `act.act` is
+informational per RFC 8693 §4.1 and does not contribute to the binding. A
+malformed nested `act` prevents a delegated token from opening or reusing a
+session. Past the default maximum delegation depth, hops are counted but not
+inspected: a non-string `iss` or `sub` there does not prevent binding, but a
+nested `act` that is not an object prevents it at any depth. An explicit
+top-level `act: null` on a delegated token is refused, like a malformed `act`;
+a nested `act: null` just ends the chain. Without an actor, the binding isolates agents
+only if each uses its own `client_id`. See
+[vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
+The vMCP capability cache uses the same session binding in its key, so
+delegated and interactive identities never share a cached view, and an identity
+whose binding fails bypasses the cache.
+
+### Delegated upstream credentials in vMCP
+
+On `AdmissionRouteDelegated`, `upstream_inject` reads the backend's configured
+provider credential for `Identity.PlatformUserID`, the resolved user rather
+than the acting agent, through `upstreamtoken.UserCredentialReader`. If the
+reader is missing or the read fails, the strategy fails closed; it never falls
+back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
+unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+
+If the read says the user must authorize the provider while vMCP lists a
+backend's tools, the backend stays in the view with no capabilities. An embedder
+can list a sign-in tool for it; see
+[Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
+Any other failure while listing tools omits the backend from
+discovery. On a Modern backend, a failure on an optional list (resources,
+resource templates, prompts) after `tools/list` succeeded leaves the tools
+available, and only that list is empty. A direct call to a tool that is not in
+the view cannot reach the backend, so it does not get the provider-named
+`isError` result that an already-advertised tool can return after a refresh
+failure. A sign-in tool, when enabled, is in the view. See
+[delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
+for the wire responses and when newly connected providers become visible.
+When a connect answerer returns an answer, a call that needs the provider is
+answered with a URL elicitation, with the auth server's connect link in the
+default case; see
+[Answering an authorization-required call with a connect link](10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
+
 ## Implementation
 
 - `pkg/authserver/server/tokenexchange/actor_validator.go` — `ActorTokenValidator` and its contract, `ActorValidatorRegistration`, `ActIssuerProblem`, `ActorProfile`
 - `pkg/authserver/server/tokenexchange/handler.go` — `checkSourcePolicy`, `ConfiguredClientPolicy`, `checkDelegationConsent`, `grantScopes`, `grantAndBoundAudiences`, `externalOrigin`, `IDJAGTarget`, `ConfiguredClientPolicy.IDJAGTargets`, `ConfiguredClientPolicy.ActorProfile`
 - `pkg/authserver/server/tokenexchange/refresh_token_handler.go` — `RefreshTokenHandler`, `isRefreshTokenExchange`, `checkLoginToken`, `checkExchangeGrantSubject`
+- `pkg/authserver/server/tokenexchange/restriction.go` — `restrictions` and `restrictionsOf`: which of the marker, `authorization_details` and `cnf` a validated token carries, for each terminal-token and redemption site to refuse in its own order
 - `pkg/authserver/server/tokenexchange/exchange_grant.go` — the exchange-grant entry type and its validation
 - `pkg/authserver/server/tokenexchange/id_jag_mint.go` — the ID-JAG minting core: `checkIDJAGRequest` (including the required actor parameters for a client with an actor profile), `selectSubjectClaims`, `respondWithIDJAG`, `mintIDJAG`
 - `pkg/authserver/server/tokenexchange/refresh_token_id_jag.go` — `decideIDJAG`, `issueIDJAG`, `idJAGGrantOwner`, `grantUpstreamIdentity`, `validateIDJAGActor`, `idJAGMintWithActor`: the grant checks, the actor validator call and the Debug line for an ID-JAG
 - `pkg/authserver/server/id_jag_seam.go` — `OwnsResourceParameter`, `ReasonDPoPNotSupported`; the token endpoint calls them from `pkg/authserver/server/handlers/token.go`
+- `pkg/authserver/server/tokenexchange/redemption_details.go` — `refuseDetailsParameter`, `grantSignedDetails`, `setRedemptionDetails`, `echoRedemptionDetails`: the redemption parameter refusal, ID-JAG claim processing through `authorizationdetails.Pending.GrantSubset`, and the token claim and response member
+- `pkg/authserver/server/tokenexchange/id_jag_resolve.go` — `idJAGRedemption`, `resolveSubject`, `upstreamSubjectRef`: the redemption for an ID-JAG and, for a `resolve` issuer, the subject resolution
+- `pkg/authserver/server/tokenexchange/subject_mode.go` — `SubjectMode` and the subject-mode validation
 - `pkg/authserver/server/tokenexchange/multi_issuer_validator.go` — `MultiIssuerTokenValidator`, `TrustedIssuer`, `resolveActorAuthorization`, `ValidateJWKSURL`
 - `pkg/authserver/server/tokenexchange/validator.go` — `assignClaim`, `buildValidatedClaims`, `validateMayActShape`, `scpToScopeString`
-- `pkg/authserver/config.go` — `DelegateClientRunConfig`, delegate-client validation, `validateTrustedIssuerURL`, `validateJWKSEndpointURL`, `validateTrustedIssuers`, `warnTrustedIssuerAudiences`, `Config.ActorTokenValidators`, `DelegateClientTokenExchange.ActorProfile`, `validateActorTokenValidatorMap`, `validateActIssuer`, `validateActorProfilesRegistered`, `validateActorProfile`, `validateActorTokenType`, `ValidateActorProfilesForRunConfig`, `validateIDJAG`, `validateIDJAGTarget`, `claimIDJAGTargets`, `validateIDJAGSubjectClaims`, the exported `ValidateIDJAGSubjectClaimAudiences` (called by the runner before upstream registration), the issuer comparison used by the reserved check
+- `pkg/authserver/config.go` — `DelegateClientRunConfig`, delegate-client validation, `validateTrustedIssuerURL`, `validateJWKSEndpointURL`, `validateTrustedIssuers`, `validateResolveIssuerUpstream`, `warnTrustedIssuerAudiences`, `Config.ActorTokenValidators`, `DelegateClientTokenExchange.ActorProfile`, `validateActorTokenValidatorMap`, `validateActIssuer`, `validateActorProfilesRegistered`, `validateActorProfile`, `validateActorTokenType`, `ValidateActorProfilesForRunConfig`, `validateIDJAG`, `validateIDJAGTarget`, `claimIDJAGTargets`, `validateIDJAGSubjectClaims`, the exported `ValidateIDJAGSubjectClaimAudiences` (called by the runner before upstream registration), the issuer comparison used by the reserved check
 - `cmd/thv-operator/api/v1beta1/mcpexternalauthconfig_types.go` — `DelegateClientConfig`, `TrustedIssuerConfig`, `EmbeddedAuthServerConfig`
 - `cmd/thv-operator/pkg/controllerutil/authserver.go` — `buildDelegateClientRunConfigs`, `buildTrustedIssuerRunConfigs`, `BuildAuthServerRunConfig`
 - `pkg/authserver/runner/embeddedauthserver.go` — delegate-client secret-reference resolution at startup, `WithActorTokenValidators`, and the early `id_jag` check
-- `pkg/authserver/server_impl.go` — static delegate-client registration and precedence over an existing storage registration, `idJAGTargetPolicies`, `resolveActorProfile` (binds each profile to its validator), the DEBUG log in `configuredClientPolicies`
+- `pkg/authserver/server_impl.go` — `newSubjectResolver` (the resolver for `resolve` issuers, built from the first upstream), static delegate-client registration and precedence over an existing storage registration, `idJAGTargetPolicies`, `resolveActorProfile` (binds each profile to its validator), the DEBUG log in `configuredClientPolicies`
 - `pkg/authserver/server/endpoints.go` — `TokenEndpointPath`
-- `pkg/authserver/server/handlers/discovery.go` — advertised token-exchange and JWT-bearer grants, client-secret authentication methods
+- `pkg/authserver/server/handlers/discovery.go` — advertised token-exchange and JWT-bearer grants, authorization grant profiles, client-secret authentication methods
 - `cmd/thv-operator/api/v1beta1/mcpexternalauthconfig_types.go` — shared `DelegateClientConfig` CRD contract
 - `cmd/thv-operator/pkg/controllerutil/authserver.go` — Secret-reference to pod-environment conversion
 - `pkg/authserver/server/tokenexchange/jwt_bearer_handler.go` — `JWTBearerHandler`, `JWTBearerIssuanceFactory`, `NewSharedTrustedIssuerValidator`, synthetic client-ID minting
+- `pkg/authserver/server/tokenexchange/redeemer.go` — `redeemer`, the consume, lifetime, session and populate steps both JWT-bearer handlers share, the delegated-access marker on a resolved redemption and its five-minute cap
+- `pkg/authserver/server/tokenexchange/issuance_deps.go` — `issuanceDeps`, the compose-time inputs and per-form issuer policy filtering for both handlers
 - `pkg/authserver/storage/types.go` — `SyntheticClientIDPrefix`, `NewSyntheticClient`, `IsSyntheticClientID`
-- `pkg/authserver/storage/redis.go` — synthetic-client-aware `marshalRequester`/`unmarshalRequester`
+- `pkg/authserver/storage/redisstore/redis.go` — synthetic-client-aware `marshalRequester`/`unmarshalRequester`
 - `pkg/authserver/authorizationdetails/authorizationdetails.go`, `errors.go`, `scan.go` — `Registry`, `Type`, `Pending.Grant`, typed `Error`, strict JSON scanner
 - `pkg/authserver/server/tokenexchange/authdetails.go` — handler parsing, hook invocation, error mapping, response echo

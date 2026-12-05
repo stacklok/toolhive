@@ -23,6 +23,7 @@ import (
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
 	apierrors "github.com/stacklok/toolhive/pkg/api/errors"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	runtimemocks "github.com/stacklok/toolhive/pkg/container/runtime/mocks"
@@ -130,7 +131,7 @@ func TestExportWorkload_RedactsOIDCClientSecrets(t *testing.T) {
 
 	loadedBeforeExport, err := runner.LoadState(context.Background(), workloadName)
 	require.NoError(t, err)
-	_, err = redactRunConfigOIDCClientSecrets(loadedBeforeExport)
+	_, err = redactRunConfigClientSecrets(loadedBeforeExport)
 	require.NoError(t, err)
 	require.NotNil(t, loadedBeforeExport.OIDCConfig)
 	assert.Equal(t, clientSecret, loadedBeforeExport.OIDCConfig.ClientSecret)
@@ -181,6 +182,97 @@ func TestExportWorkload_RedactsOIDCClientSecrets(t *testing.T) {
 		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
 		require.NotNil(t, params.OIDCConfig)
 		assert.Equal(t, clientSecret, params.OIDCConfig.ClientSecret)
+	}
+}
+
+// TestExportWorkload_RedactsTokenExchangeClientSecret ensures export does not
+// disclose the token exchange client secret, whether it is stored in the
+// canonical RunConfig field or serialized inside the token exchange
+// middleware parameters.
+//
+//nolint:paralleltest // SaveState/LoadState use process-wide XDG state settings; keep sequential.
+func TestExportWorkload_RedactsTokenExchangeClientSecret(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+
+	const (
+		workloadName = "test-workload-token-exchange"
+		clientSecret = "token-exchange-secret"
+	)
+	persisted := runner.NewRunConfig()
+	persisted.Name = workloadName
+	persisted.BaseName = workloadName
+	persisted.TokenExchangeConfig = &tokenexchange.Config{
+		TokenURL:     "https://issuer.example.com/token",
+		ClientID:     "test-client",
+		ClientSecret: clientSecret,
+		Audience:     "https://backend.example.com",
+	}
+	require.NoError(t, runner.PopulateMiddlewareConfigs(persisted))
+	require.NoError(t, persisted.SaveState(context.Background()))
+
+	loadedBeforeExport, err := runner.LoadState(context.Background(), workloadName)
+	require.NoError(t, err)
+	require.NotNil(t, loadedBeforeExport.TokenExchangeConfig)
+	assert.Equal(t, clientSecret, loadedBeforeExport.TokenExchangeConfig.ClientSecret)
+	foundTokenExchangeMiddleware := false
+	for _, middlewareConfig := range loadedBeforeExport.MiddlewareConfigs {
+		if middlewareConfig.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		foundTokenExchangeMiddleware = true
+		var params tokenexchange.MiddlewareParams
+		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
+		require.NotNil(t, params.TokenExchangeConfig)
+		assert.Equal(t, clientSecret, params.TokenExchangeConfig.ClientSecret)
+	}
+	require.True(t, foundTokenExchangeMiddleware, "expected a token exchange middleware config")
+
+	redacted, err := redactRunConfigClientSecrets(loadedBeforeExport)
+	require.NoError(t, err)
+	require.NotNil(t, redacted.TokenExchangeConfig)
+	assert.Empty(t, redacted.TokenExchangeConfig.ClientSecret)
+	assert.Equal(t, clientSecret, loadedBeforeExport.TokenExchangeConfig.ClientSecret,
+		"redaction must not mutate the loaded configuration")
+
+	req := httptest.NewRequest(http.MethodGet, "/"+workloadName+"/export", nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("name", workloadName)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	w := httptest.NewRecorder()
+
+	apierrors.ErrorHandler((&WorkloadRoutes{}).exportWorkload).ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.NotContains(t, w.Body.String(), clientSecret)
+
+	var exported runner.RunConfig
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &exported))
+	require.NotNil(t, exported.TokenExchangeConfig)
+	assert.Empty(t, exported.TokenExchangeConfig.ClientSecret)
+	for _, middlewareConfig := range exported.MiddlewareConfigs {
+		if middlewareConfig.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		var params tokenexchange.MiddlewareParams
+		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
+		require.NotNil(t, params.TokenExchangeConfig)
+		assert.Empty(t, params.TokenExchangeConfig.ClientSecret)
+	}
+
+	loaded, err := runner.LoadState(context.Background(), workloadName)
+	require.NoError(t, err)
+	require.NotNil(t, loaded.TokenExchangeConfig)
+	assert.Equal(t, clientSecret, loaded.TokenExchangeConfig.ClientSecret)
+	for _, middlewareConfig := range loaded.MiddlewareConfigs {
+		if middlewareConfig.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		var params tokenexchange.MiddlewareParams
+		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
+		require.NotNil(t, params.TokenExchangeConfig)
+		assert.Equal(t, clientSecret, params.TokenExchangeConfig.ClientSecret)
 	}
 }
 

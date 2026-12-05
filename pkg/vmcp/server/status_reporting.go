@@ -14,7 +14,6 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/vmcp"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 // defaultVersionPollInterval is how often to check the registry version for
@@ -38,7 +37,7 @@ type StatusReportingConfig struct {
 	Interval time.Duration
 
 	// Reporter is the status reporter to use.
-	Reporter vmcpstatus.Reporter
+	Reporter vmcp.StatusReporter
 }
 
 // DefaultStatusReportingConfig returns sensible defaults.
@@ -127,7 +126,7 @@ func (s *Server) periodicStatusReporting(ctx context.Context, config StatusRepor
 }
 
 // reportStatus collects current runtime status and sends it to the reporter.
-func (s *Server) reportStatus(ctx context.Context, reporter vmcpstatus.Reporter) {
+func (s *Server) reportStatus(ctx context.Context, reporter vmcp.StatusReporter) {
 	// Update health monitor with current backends from registry (for dynamic discovery)
 	if dynamicReg, ok := s.backendRegistry.(vmcp.DynamicRegistry); ok {
 		currentBackends := dynamicReg.List(ctx)

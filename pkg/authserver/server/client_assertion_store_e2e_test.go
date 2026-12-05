@@ -30,6 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 const (
@@ -147,7 +148,7 @@ func TestClientAssertionExpiry_ExpiredWithinTheSkewOnRedis(t *testing.T) {
 	t.Parallel()
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	store := storage.NewRedisStorageWithClient(client, "e2e:auth:")
+	store := storageredis.NewRedisStorageWithClient(client, "e2e:auth:")
 	t.Cleanup(func() {
 		_ = store.Close()
 		mr.Close()

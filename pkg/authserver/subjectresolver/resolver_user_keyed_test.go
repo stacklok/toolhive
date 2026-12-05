@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/subjectresolver"
 )
@@ -35,7 +36,7 @@ func TestResolveThroughUserKeyedStorage(t *testing.T) {
 			t.Helper()
 			client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 			t.Cleanup(func() { _ = client.Close() })
-			return storage.NewRedisStorageWithClient(client, "resolver:{test}:")
+			return storageredis.NewRedisStorageWithClient(client, "resolver:{test}:")
 		},
 	}
 	for name, newBackend := range backends {

@@ -27,6 +27,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	storagemocks "github.com/stacklok/toolhive/pkg/authserver/storage/mocks"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 )
 
@@ -70,7 +71,7 @@ func userKeyedStores(t *testing.T) map[string]func(t *testing.T) (storage.Upstre
 		"redis": func(t *testing.T) (storage.UpstreamTokenStorage, storage.Storage) {
 			t.Helper()
 			mr := miniredis.RunT(t)
-			base := storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:auth:")
+			base := storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:auth:")
 			t.Cleanup(func() { _ = base.Close() })
 			wrapper, err := storage.NewUserKeyedUpstreamStorage(base)
 			require.NoError(t, err)

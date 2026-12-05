@@ -1566,7 +1566,7 @@ func createProvider(
 // data.
 func runLegacyMigration(ctx context.Context, stor storage.Storage, upstreams []UpstreamConfig) error {
 	base := storage.Unwrap(stor)
-	rs, ok := base.(*storage.RedisStorage)
+	rs, ok := base.(storage.LegacyDataMigrator)
 	if !ok {
 		return nil
 	}

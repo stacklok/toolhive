@@ -14,7 +14,11 @@ import (
 
 	"github.com/stacklok/toolhive-core/logging"
 	"github.com/stacklok/toolhive/cmd/vmcp/app"
-	_ "github.com/stacklok/toolhive/pkg/secrets/clients" // registers 1Password
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
+	_ "github.com/stacklok/toolhive/pkg/secrets/clients"               // registers 1Password
+	_ "github.com/stacklok/toolhive/pkg/vmcp/discovery/environment"    // registers runtime workload discovery
+	_ "github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore"    // registers the optimizer tool store
+	_ "github.com/stacklok/toolhive/pkg/vmcp/server/redisstorage"      // registers Redis session storage
 )
 
 func main() {

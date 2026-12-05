@@ -27,12 +27,9 @@ import (
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
-	"github.com/stacklok/toolhive-core/redisconn"
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
-	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/similarity"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/tokencounter"
-	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/toolstore"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/internal/types"
 )
 
@@ -279,74 +276,31 @@ func (in *CallToolInput) UnmarshalJSON(data []byte) error {
 }
 
 // FactoryOption configures NewOptimizerFactory.
-type FactoryOption func(*factoryOptions)
+type FactoryOption func(*types.FactoryOptions)
 
-type factoryOptions struct {
-	sharedRedis     *redisconn.Config
-	sharedKeyPrefix string
-}
-
-// WithSharedEmbeddings shares tool embeddings through Redis, so each vMCP
-// replica using the same Redis and keyPrefix (which must end with ':') reuses
-// the vectors any of them computed instead of embedding the catalogue again.
-//
-// It shares vectors only: each replica still builds its own index from its own
-// sessions, and replicas that miss the same vectors at the same moment both
-// embed them. Only vectors embedded under a verified model identity are
-// published. A build reads Redis at most once, before it waits for its turn to
-// embed, and writes at most once, after it commits. A slow Redis therefore
-// delays only that build, by the Redis timeouts on those calls, and a Redis
-// failure after startup costs reuse but never fails a session.
-// Anyone who can write the keyspace can replace vectors and so change find_tool
-// ranking, so the instance needs the access control the session data needs.
-func WithSharedEmbeddings(redisCfg redisconn.Config, keyPrefix string) FactoryOption {
-	return func(o *factoryOptions) {
-		o.sharedRedis = &redisCfg
-		o.sharedKeyPrefix = keyPrefix
-	}
-}
-
-// sharedEmbeddingsConnectTimeout bounds the startup connection check.
-const sharedEmbeddingsConnectTimeout = 10 * time.Second
-
-// NewOptimizerFactory creates the embedding client and SQLite tool store from
-// the given OptimizerConfig, then returns an OptimizerFactory and a cleanup
+// NewOptimizerFactory creates the embedding client and tool store from the
+// given OptimizerConfig, then returns an OptimizerFactory and a cleanup
 // function that closes the store. The caller must invoke the cleanup function
-// during shutdown to release resources. With WithSharedEmbeddings it also
+// during shutdown to release resources. The SQLite tool store is linked in by
+// importing pkg/vmcp/optimizer/sqlitestore, whose WithSharedEmbeddings also
 // connects to the shared embedding cache, failing if Redis is unreachable.
 func NewOptimizerFactory(cfg *Config, opts ...FactoryOption) (
 	func(context.Context, []server.ServerTool) (Optimizer, error),
 	func(context.Context) error,
 	error,
 ) {
-	var o factoryOptions
+	var o types.FactoryOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
 
-	embClient, err := similarity.NewEmbeddingClient(cfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to create embedding client: %w", err)
+	newStore := types.RegisteredStoreFactory()
+	if newStore == nil {
+		return nil, nil, errors.New(
+			"optimizer tool store is not linked in: import github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore")
 	}
-
-	var storeOpts []toolstore.Option
-	var sharedCache toolstore.EmbeddingCache
-	if o.sharedRedis != nil && embClient != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), sharedEmbeddingsConnectTimeout)
-		sharedCache, err = toolstore.NewRedisEmbeddingCache(ctx, *o.sharedRedis, o.sharedKeyPrefix)
-		cancel()
-		if err != nil {
-			return nil, nil, errors.Join(fmt.Errorf("failed to create shared embedding cache: %w", err), embClient.Close())
-		}
-		storeOpts = append(storeOpts, toolstore.WithEmbeddingCache(sharedCache))
-	}
-
-	store, err := toolstore.NewSQLiteToolStore(embClient, cfg, storeOpts...)
+	store, err := newStore(cfg, o)
 	if err != nil {
-		err = fmt.Errorf("failed to create optimizer store: %w", err)
-		if sharedCache != nil {
-			err = errors.Join(err, sharedCache.Close()) // the store owns it only once created
-		}
 		return nil, nil, err
 	}
 
@@ -354,13 +308,6 @@ func NewOptimizerFactory(cfg *Config, opts ...FactoryOption) (
 	cleanup := func(_ context.Context) error {
 		return store.Close()
 	}
-
-	slog.Debug("optimizer factory created",
-		"embedding_service", cfg.EmbeddingService,
-		"semantic_search_enabled", embClient != nil,
-		"shared_embeddings_enabled", sharedCache != nil,
-	)
-
 	return factory, cleanup, nil
 }
 

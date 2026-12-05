@@ -26,7 +26,7 @@ func TestPendingAuthorization_SkippedUpstreamsRoundTrip(t *testing.T) {
 		})
 	})
 	t.Run("redis", func(t *testing.T) {
-		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		withRedisStorage(t, func(ctx context.Context, s Storage, _ *miniredis.Miniredis) {
 			assertSkippedUpstreamsRoundTrip(ctx, t, s)
 		})
 	})

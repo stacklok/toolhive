@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -236,7 +237,7 @@ func TestConsentPage_DCRClientName(t *testing.T) {
 					mr := miniredis.RunT(t)
 					client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 					t.Cleanup(func() { require.NoError(t, client.Close()) })
-					s = storage.NewRedisStorageWithClient(client, "consent:name:")
+					s = storageredis.NewRedisStorageWithClient(client, "consent:name:")
 				} else {
 					mem := storage.NewMemoryStorage()
 					t.Cleanup(func() { require.NoError(t, mem.Close()) })
@@ -632,7 +633,7 @@ func TestDisplayNameChangeKeepsStoredRecordsValid(t *testing.T) {
 				mr := miniredis.RunT(t)
 				client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 				t.Cleanup(func() { require.NoError(t, client.Close()) })
-				s = storage.NewRedisStorageWithClient(client, "consent:display:")
+				s = storageredis.NewRedisStorageWithClient(client, "consent:display:")
 			} else {
 				mem := storage.NewMemoryStorage()
 				t.Cleanup(func() { require.NoError(t, mem.Close()) })

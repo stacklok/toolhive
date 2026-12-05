@@ -157,6 +157,7 @@ type VirtualMCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -410,6 +411,8 @@ type VirtualMCPServerRuntimeStatus struct {
 	DiscoveredBackends []DiscoveredBackend `json:"discoveredBackends,omitempty"`
 
 	// BackendCount is the number of routable backends observed by the runtime.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 }
@@ -452,6 +455,8 @@ type VirtualMCPServerStatus struct {
 
 	// BackendCount is the number of routable backends (ready + unauthenticated).
 	// Excludes unavailable, degraded, and unknown backends.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendCount int32 `json:"backendCount,omitempty"`
 

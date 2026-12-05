@@ -352,6 +352,28 @@ func TestResolveFromConfigRef_InlineType(t *testing.T) {
 			},
 		},
 		{
+			name: "token header from ref for an identity-aware proxy",
+			ref: &mcpv1beta1.MCPOIDCConfigReference{
+				Name: "i", Audience: "proxy-app-aud", TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+			oidcCfg: &mcpv1beta1.MCPOIDCConfig{
+				Spec: mcpv1beta1.MCPOIDCConfigSpec{
+					Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+					Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+						Issuer:  "https://team.cloudflareaccess.com",
+						JWKSURL: "https://team.cloudflareaccess.com/cdn-cgi/access/certs",
+					},
+				},
+			},
+			expected: &OIDCConfig{
+				Issuer:      "https://team.cloudflareaccess.com",
+				JWKSURL:     "https://team.cloudflareaccess.com/cdn-cgi/access/certs",
+				Audience:    "proxy-app-aud",
+				ResourceURL: "http://srv.default.svc.cluster.local:8080",
+				TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+		},
+		{
 			name: "protectedResourceAllowPrivateIP propagated from shared inline config",
 			ref: &mcpv1beta1.MCPOIDCConfigReference{
 				Name: "i", Audience: "inline-aud",

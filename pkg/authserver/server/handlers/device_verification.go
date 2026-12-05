@@ -426,7 +426,7 @@ func (h *Handler) persistDeviceSessionTokens(
 
 	return h.storeWithCarryForward(
 		ctx, sessionID, &storageTokens, confirmation.ResolvedUserID, storageTokens.UpstreamSubject,
-		storageTokens.ProviderID, confirmation.Synthetic,
+		storageTokens.ProviderID, confirmation.Synthetic, nil,
 	)
 }
 

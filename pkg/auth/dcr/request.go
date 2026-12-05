@@ -70,16 +70,19 @@ func (p RegistrationProbe) effective() RegistrationProbe {
 //
 //   - Identity: Issuer (the caller's logical scope — see the Issuer field
 //     doc for what each consumer puts there), Scopes, and RedirectURI.
-//   - Endpoint discovery: DiscoveryURL or RegistrationEndpoint, with optional
-//     explicit AuthorizationEndpoint / TokenEndpoint overrides.
+//   - Endpoint discovery: DiscoveryURL, RegistrationEndpoint, or both, with
+//     optional explicit AuthorizationEndpoint / TokenEndpoint overrides. With
+//     both set, the authorization and token endpoints and the advertised
+//     capabilities come from the DiscoveryURL document and the configured
+//     RegistrationEndpoint wins over the document's registration_endpoint.
 //   - Registration metadata: InitialAccessToken, ClientName. The caller is
 //     responsible for resolving any file-or-env reference (e.g. the embedded
 //     authserver's InitialAccessTokenFile / InitialAccessTokenEnvVar) into
 //     InitialAccessToken before constructing a Request.
 //
-// Mutually exclusive constraints are enforced at validation time:
+// Constraints enforced at validation time:
 //
-//   - Exactly one of DiscoveryURL / RegistrationEndpoint must be non-empty.
+//   - At least one of DiscoveryURL / RegistrationEndpoint must be non-empty.
 //   - Issuer must be non-empty.
 //
 // Constructing a Request is the caller's responsibility; the resolver does
@@ -137,17 +140,27 @@ type Request struct {
 	// also derives the cache key's UpstreamID from the upstream issuer
 	// recovered from this URL.
 	//
-	// Mutually exclusive with RegistrationEndpoint.
+	// When RegistrationEndpoint is also set, the document is still fetched
+	// and supplies every value above except registration_endpoint: the
+	// configured RegistrationEndpoint replaces it, and it is also the cache
+	// key's UpstreamID.
 	DiscoveryURL string
 
-	// RegistrationEndpoint is used directly when set, bypassing discovery.
-	// On this branch the caller is expected to also supply AuthorizationEndpoint
-	// and TokenEndpoint explicitly; the resolver's auth-method selection
-	// defaults to client_secret_basic because no server-capability fields
-	// are available unless CodeChallengeMethodsSupported is also set. This
-	// URL is also the cache key's UpstreamID on this branch.
+	// RegistrationEndpoint is the RFC 7591 registration endpoint to register
+	// at. It is the cache key's UpstreamID whenever it is set.
 	//
-	// Mutually exclusive with DiscoveryURL.
+	// Set alone, it is used directly, bypassing discovery. The caller is then
+	// expected to also supply AuthorizationEndpoint and TokenEndpoint
+	// explicitly; the resolver's auth-method selection defaults to
+	// client_secret_basic because no server-capability fields are available
+	// unless CodeChallengeMethodsSupported is also set.
+	//
+	// Set together with DiscoveryURL, the document supplies the other
+	// endpoints and the capabilities, and this configured endpoint wins over
+	// the document's registration_endpoint, whether the document names the
+	// same one, another one, or none ({issuer}/register is never synthesised
+	// in that case). It is not treated as server-supplied: its client policy
+	// follows ServerSuppliedEndpoints, as when it is set alone.
 	RegistrationEndpoint string
 
 	// RotationKey is an optional operator-chosen label folded into the cache
@@ -189,10 +202,10 @@ type Request struct {
 	TokenEndpointAuthMethod string
 
 	// CodeChallengeMethodsSupported lists the PKCE challenge methods the
-	// upstream advertises. Only consulted when RegistrationEndpoint is set;
-	// on the DiscoveryURL branch the resolver reads this value from the
-	// fetched metadata document. Callers that have already performed
-	// multi-URL AS metadata discovery (e.g. via
+	// upstream advertises. Only consulted when RegistrationEndpoint is set
+	// without DiscoveryURL; whenever DiscoveryURL is set the resolver reads
+	// this value from the fetched metadata document. Callers that have
+	// already performed multi-URL AS metadata discovery (e.g. via
 	// oauthproto.FetchAuthorizationServerMetadata) should populate this
 	// field so the S256 PKCE gate fires correctly without a redundant
 	// round-trip.

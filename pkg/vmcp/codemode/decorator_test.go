@@ -4,8 +4,10 @@
 package codemode
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -118,6 +120,61 @@ func TestNewDecorator_NilInnerPanics(t *testing.T) {
 		NewDecorator(nil, nil)
 	})
 }
+
+// TestNewDecorator_Sandbox swaps the default logger, so it must not run in
+// parallel with other tests.
+//
+//nolint:paralleltest // mutates the process-wide default slog logger
+func TestNewDecorator_Sandbox(t *testing.T) {
+	const (
+		disabledWarn  = `"level":"WARN","msg":"codemode: script sandbox disabled`
+		uncappedWarn  = `"level":"WARN","msg":"codemode: no cap on concurrent scripts`
+		defaultScript = `return echo(value="x")`
+	)
+	tests := []struct {
+		name        string
+		cfg         *Config
+		wantSandbox bool
+		wantLog     string
+	}{
+		{name: "sandboxed by default", cfg: nil, wantSandbox: true},
+		{name: "disabled runs scripts in process", cfg: &Config{DisableSandbox: true}, wantLog: disabledWarn},
+		{
+			name:        "zero removes the concurrency cap",
+			cfg:         &Config{MaxConcurrentScripts: ptr(0)},
+			wantSandbox: true,
+			wantLog:     uncappedWarn,
+		},
+		{name: "explicit cap", cfg: &Config{MaxConcurrentScripts: ptr(8)}, wantSandbox: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			d := NewDecorator(echoBackend(), tc.cfg)
+			assert.Equal(t, tc.wantSandbox, d.(*decorator).sandbox != nil)
+			res := callScript(context.Background(), t, d, defaultScript)
+			assert.False(t, res.IsError, resultText(t, res))
+
+			for _, warn := range []string{disabledWarn, uncappedWarn} {
+				if warn == tc.wantLog {
+					assert.Contains(t, buf.String(), warn)
+				} else {
+					assert.NotContains(t, buf.String(), warn)
+				}
+			}
+		})
+	}
+
+	t.Run("negative cap panics", func(t *testing.T) {
+		assert.Panics(t, func() { NewDecorator(echoBackend(), &Config{MaxConcurrentScripts: ptr(-1)}) })
+	})
+}
+
+func ptr[T any](v T) *T { return &v }
 
 func TestListTools_AppendsVirtualTool(t *testing.T) {
 	t.Parallel()

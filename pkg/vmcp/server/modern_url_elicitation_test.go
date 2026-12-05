@@ -182,6 +182,93 @@ func TestWriteModernCallFailure_URLElicitationFallback(t *testing.T) {
 	}
 }
 
+// TestWriteModernCallFailure_URLElicitationWithFallback pins that the embedder's
+// fallback text replaces -32021 for a Modern client that did not declare
+// elicitation.url, and only for it.
+func TestWriteModernCallFailure_URLElicitationWithFallback(t *testing.T) {
+	t.Parallel()
+
+	const fallbackText = "Connect GitHub at https://console.example.com/connect, then retry."
+	base := testURLAnswer(t)
+	withFallback, err := base.WithFallback(fallbackText)
+	require.NoError(t, err)
+	withLegacyOnly, err := base.WithLegacyFallback(fallbackText)
+	require.NoError(t, err)
+
+	undeclared := map[string]map[string]any{
+		"no _meta":       nil,
+		"no elicitation": clientCapsMeta(map[string]any{"sampling": map[string]any{}}),
+		"form only":      clientCapsMeta(map[string]any{"elicitation": map[string]any{"form": map[string]any{}}}),
+	}
+	for name, meta := range undeclared {
+		t.Run("set, "+name+": isError with the text", func(t *testing.T) {
+			t.Parallel()
+			status, decoded, body := runCallFailure(t, "tools/call", meta, withFallback)
+			require.Equal(t, http.StatusOK, status, body)
+			assert.Nil(t, decoded["error"], body)
+			result, _ := decoded["result"].(map[string]any)
+			require.NotNil(t, result, body)
+			assert.Equal(t, "complete", result["resultType"], body)
+			assert.Equal(t, true, result["isError"], body)
+			assert.Equal(t, []any{map[string]any{"type": "text", "text": fallbackText}}, result["content"], body)
+			assert.NotContains(t, body, "connect.example.com")
+		})
+		t.Run("unset, "+name+": -32021", func(t *testing.T) {
+			t.Parallel()
+			status, decoded, body := runCallFailure(t, "tools/call", meta, base)
+			require.Equal(t, http.StatusBadRequest, status, body)
+			errObj, _ := decoded["error"].(map[string]any)
+			require.NotNil(t, errObj, body)
+			assert.EqualValues(t, mcpparser.CodeMissingClientCapability, errObj["code"])
+		})
+		t.Run("legacy fallback only, "+name+": -32021", func(t *testing.T) {
+			t.Parallel()
+			status, decoded, body := runCallFailure(t, "tools/call", meta, withLegacyOnly)
+			require.Equal(t, http.StatusBadRequest, status, body)
+			errObj, _ := decoded["error"].(map[string]any)
+			require.NotNil(t, errObj, body)
+			assert.EqualValues(t, mcpparser.CodeMissingClientCapability, errObj["code"])
+			assert.NotContains(t, body, "console.example.com")
+		})
+	}
+
+	t.Run("declared URL mode still gets input_required", func(t *testing.T) {
+		t.Parallel()
+		status, decoded, body := runCallFailure(t, "tools/call", declaredURLMeta, withFallback)
+		require.Equal(t, http.StatusOK, status, body)
+		result, _ := decoded["result"].(map[string]any)
+		require.NotNil(t, result, body)
+		assert.Equal(t, "input_required", result["resultType"], body)
+		assert.NotContains(t, body, "console.example.com")
+	})
+
+	// A refusal ends the loop with Message() whatever the retry declares, so a
+	// retry that stops declaring elicitation.url cannot receive the fallback
+	// text, which may carry the link the user just refused.
+	refusalMetas := map[string]map[string]any{
+		"declared URL mode": declaredURLMeta,
+		"empty caps":        clientCapsMeta(map[string]any{}),
+		"no _meta":          nil,
+	}
+	for _, action := range []string{"decline", "cancel"} {
+		for name, meta := range refusalMetas {
+			t.Run(action+", "+name+": Message, not the fallback", func(t *testing.T) {
+				t.Parallel()
+				params := json.RawMessage(`{"name":"echo","inputResponses":{"github":{"action":"` + action + `"}}}`)
+				status, decoded, body := runCallFailureWithParams(
+					t, "tools/call", float64(7), meta, params, withFallback)
+				require.Equal(t, http.StatusOK, status, body)
+				result, _ := decoded["result"].(map[string]any)
+				require.NotNil(t, result, body)
+				assert.Equal(t, true, result["isError"], body)
+				assert.Equal(t, []any{map[string]any{"type": "text", "text": "Reconnect GitHub to continue"}},
+					result["content"], body)
+				assert.NotContains(t, body, "console.example.com")
+			})
+		}
+	}
+}
+
 // TestWriteModernURLElicitationUnsupported_OmitsAbsentID pins the
 // JSON-RPC envelope rule for the hand-built -32021 fallback: an absent request
 // id omits the "id" key rather than writing "id": null.
@@ -217,10 +304,11 @@ func TestWriteModernMissingCapability_StatusBadRequest(t *testing.T) {
 }
 
 // TestWriteModernToolCallFailure_URLElicitationRefused pins decline and
-// cancel handling: a retry whose inputResponses decline or cancel an
-// elicitation the answer asks for again gets a complete isError tool result
-// with the message and no URL, instead of another input_required. An accept,
-// a response for another key, or unusable params ask again.
+// cancel handling: a retry whose inputResponses decline or cancel any
+// elicitation gets a complete isError tool result with the message and no
+// URL, instead of another input_required, even when the declined key is not
+// an elicitation ID of the answer returned this time (a decorator that mints
+// a fresh ID per call). An accept or unusable params ask again.
 func TestWriteModernToolCallFailure_URLElicitationRefused(t *testing.T) {
 	t.Parallel()
 
@@ -236,7 +324,13 @@ func TestWriteModernToolCallFailure_URLElicitationRefused(t *testing.T) {
 		{name: "decline", params: responses("github", "decline"), wantRefused: true},
 		{name: "cancel", params: responses("github", "cancel"), wantRefused: true},
 		{name: "accept asks again", params: responses("github", "accept")},
-		{name: "decline for another key asks again", params: responses("jira", "decline")},
+		{name: "decline for a key the answer no longer uses", params: responses("nonce-1", "decline"), wantRefused: true},
+		{
+			name:        "accept for one key, cancel for another",
+			params:      json.RawMessage(`{"inputResponses":{"github":{"action":"accept"},"jira":{"action":"cancel"}}}`),
+			wantRefused: true,
+		},
+		{name: "unknown action asks again", params: responses("github", "later")},
 		{name: "no inputResponses asks again", params: json.RawMessage(`{"name":"echo"}`)},
 		{name: "no params asks again", params: nil},
 		{name: "params that do not decode ask again", params: json.RawMessage(`{"inputResponses":[1]}`)},

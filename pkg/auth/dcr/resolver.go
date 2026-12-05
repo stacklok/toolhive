@@ -513,11 +513,11 @@ func revalidateCachedResolution(
 		return replaceCachedRegistration(ctx, req, redirectURI, scopes, key, replacer, cached)
 	}
 
-	status, reason := verifyCachedRegistration(ctx, req, cached)
-	if status == registrationUnverified {
-		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, reason)
+	result, reason := verifyCachedRegistration(ctx, req, cached)
+	if result.Status == ClientProbeUnverified {
+		logUnverifiedRegistration(ctx, req, key, redirectURI, cached, result, reason)
 	}
-	if status != registrationRejected {
+	if result.Status != ClientProbeRejected {
 		return cached, nil
 	}
 
@@ -569,7 +569,7 @@ func replaceCachedRegistration(
 // private_key_jwt clients and ProbeNone asks for no probe, so those log at
 // Debug on every resolve; any other reason is unexpected and logs at Warn.
 func logUnverifiedRegistration(
-	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, reason error,
+	ctx context.Context, req *Request, key Key, redirectURI string, cached *Resolution, result ClientProbeResult, reason error,
 ) {
 	level := slog.LevelWarn
 	attrs := []any{
@@ -584,7 +584,7 @@ func logUnverifiedRegistration(
 	if errors.Is(reason, errProbeUnsupportedAuthMethod) || errors.Is(reason, errProbeDisabled) {
 		level = slog.LevelDebug
 	} else {
-		attrs = append(attrs, probeErrorAttrs(reason)...)
+		attrs = append(attrs, probeErrorAttrs(result, reason)...)
 	}
 	//nolint:gosec // G706: client_id is public metadata per RFC 7591.
 	slog.Log(ctx, level, "dcr: cached registration not verified; using it as-is", attrs...)
@@ -636,9 +636,11 @@ func registerClient(
 	redirectURI string,
 	scopes []string,
 ) (*Resolution, error) {
-	// Endpoint resolution: discover metadata when configured, otherwise use
-	// the caller-supplied RegistrationEndpoint directly. The upstream's
-	// expected issuer is recovered from req.DiscoveryURL inside the helper.
+	// Endpoint resolution: discover metadata when DiscoveryURL is set, and
+	// register at the caller-supplied RegistrationEndpoint when that is set,
+	// with or without discovery (see resolveDCREndpoints for the three
+	// shapes). The upstream's expected issuer is recovered from
+	// req.DiscoveryURL inside the helper.
 	// req.Issuer here is *this caller's* issuer — correct for cache keying
 	// and redirect URI defaulting, but it must not be used for RFC 8414
 	// §3.3 metadata verification (which is the upstream's concern).
@@ -891,9 +893,6 @@ func validateResolveInputs(
 	}
 	if req.DiscoveryURL == "" && req.RegistrationEndpoint == "" {
 		return fmt.Errorf("dcr: request must set either discovery_url or registration_endpoint")
-	}
-	if req.DiscoveryURL != "" && req.RegistrationEndpoint != "" {
-		return fmt.Errorf("dcr: discovery_url and registration_endpoint are mutually exclusive")
 	}
 	if err := req.RegistrationProbe.Validate(); err != nil {
 		return fmt.Errorf("dcr: %w", err)
@@ -1174,15 +1173,15 @@ type dcrEndpoints struct {
 
 // resolveDCREndpoints produces the endpoint bundle from req.
 //
-// Two branches, in priority order:
+// Three shapes:
 //
-//  1. req.RegistrationEndpoint set — use it directly and skip discovery
+//  1. Only req.RegistrationEndpoint set — use it directly and skip discovery
 //     entirely. Server-capability fields (token_endpoint_auth_methods_supported,
-//     scopes_supported) are unavailable on this branch; the caller is
+//     scopes_supported) are unavailable in this shape; the caller is
 //     expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
 //     explicit Scopes list. Auth method falls back to the
 //     selectTokenEndpointAuthMethod default.
-//  2. req.DiscoveryURL set — fetch the exact document the operator
+//  2. Only req.DiscoveryURL set — fetch the exact document the operator
 //     configured (bypassing the well-known path fallback). RFC 8414 §3.3
 //     requires the metadata's "issuer" field to match the authorization
 //     server's issuer identifier; that identifier is the upstream's, not
@@ -1190,15 +1189,21 @@ type dcrEndpoints struct {
 //     deriveExpectedIssuerFromDiscoveryURL rather than reusing
 //     req.Issuer (which names this caller and is used elsewhere in
 //     ResolveCredentials for redirect URI defaulting and cache keying).
+//  3. Both set — the discovery fetch of shape 2 supplies the authorization
+//     and token endpoints and the advertised capabilities, and the configured
+//     req.RegistrationEndpoint replaces whatever registration_endpoint the
+//     document names (or omits). Explicit caller configuration wins over
+//     discovery, as in applyExplicitEndpointOverrides. The configured endpoint
+//     is validated before the fetch, so a bad one costs no network call.
 //
-// validateResolveInputs enforces that exactly one of the two is set, so
-// this function does not re-check the both-empty case.
+// validateResolveInputs refuses a request with neither set, so this function
+// does not re-check that case.
 //
-// When metadata is returned but omits registration_endpoint, the resolver
-// synthesises {origin}/register — a convention used by nanobot and Hydra
-// for providers that ship DCR without advertising it in discovery. Origin
-// is taken from the upstream issuer, not this caller's issuer, so the
-// synthesised endpoint lands at the upstream.
+// When metadata is returned but omits registration_endpoint and the caller
+// configured none, the resolver synthesises {origin}/register — a convention
+// used by nanobot and Hydra for providers that ship DCR without advertising
+// it in discovery. Origin is taken from the upstream issuer, not this
+// caller's issuer, so the synthesised endpoint lands at the upstream.
 func resolveDCREndpoints(
 	ctx context.Context,
 	req *Request,
@@ -1209,10 +1214,12 @@ func resolveDCREndpoints(
 		if err := validateUpstreamEndpointURL(req.RegistrationEndpoint, "registration_endpoint"); err != nil {
 			return nil, fmt.Errorf("dcr: %w", err)
 		}
-		return &dcrEndpoints{
-			registrationEndpoint:          req.RegistrationEndpoint,
-			codeChallengeMethodsSupported: req.CodeChallengeMethodsSupported,
-		}, nil
+		if req.DiscoveryURL == "" {
+			return &dcrEndpoints{
+				registrationEndpoint:          req.RegistrationEndpoint,
+				codeChallengeMethodsSupported: req.CodeChallengeMethodsSupported,
+			}, nil
+		}
 	}
 
 	upstreamIssuer, err := deriveExpectedIssuerFromDiscoveryURL(req.DiscoveryURL)
@@ -1251,7 +1258,7 @@ func resolveDCREndpoints(
 	discoveryClient.CheckRedirect = networking.SameHostRedirectPolicy()
 
 	metadata, err := oauthproto.FetchAuthorizationServerMetadataFromURL(ctx, req.DiscoveryURL, upstreamIssuer, discoveryClient)
-	return endpointsFromMetadata(metadata, err, upstreamIssuer)
+	return endpointsFromMetadata(metadata, err, upstreamIssuer, req.RegistrationEndpoint)
 }
 
 // resolveUpstreamKeyIdentity returns the stable identifier for the upstream
@@ -1261,36 +1268,40 @@ func resolveDCREndpoints(
 // single embedded authserver — so they receive distinct dynamically-
 // registered clients instead of colliding on one cache entry (issue #5823).
 //
-// The identity source mirrors resolveDCREndpoints' own branch order so the
-// key names the exact server the client registers against:
+// The identity source follows resolveDCREndpoints' three shapes so the key
+// names the exact server the client registers against:
 //
-//   - RegistrationEndpoint set: the registration endpoint URL itself.
-//   - DiscoveryURL set: the upstream issuer recovered from the discovery URL
-//     via deriveExpectedIssuerFromDiscoveryURL — the same value used for
+//   - RegistrationEndpoint set: the registration endpoint URL itself, also
+//     when DiscoveryURL is set alongside it, because the configured endpoint
+//     is the one the client registers against (see resolveDCREndpoints).
+//   - Only DiscoveryURL set: the upstream issuer recovered from the discovery
+//     URL via deriveExpectedIssuerFromDiscoveryURL — the same value used for
 //     RFC 8414 §3.3 metadata verification.
 //
-// validateResolveInputs guarantees exactly one of the two is set, so the
-// final return is only reached on the DiscoveryURL branch. The derivation is
-// pure URL parsing (no network I/O), so computing it before the cache lookup
-// keeps the cache-hit path free of I/O; a malformed DiscoveryURL that fails
-// here could never have produced a stored entry to hit anyway, because a
-// successful registration requires the same derivation to succeed first.
+// validateResolveInputs guarantees at least one of the two is set, so the
+// final return is only reached in the DiscoveryURL-only shape. The
+// derivation is pure URL parsing (no network I/O), so computing it before
+// the cache lookup keeps the cache-hit path free of I/O; a malformed
+// DiscoveryURL that fails here could never have produced a stored entry to
+// hit anyway, because a successful registration requires the same
+// derivation to succeed first.
 //
-// Residual limitation: on the DiscoveryURL branch the identity is the derived
-// upstream *issuer*, not the discovery URL. For a custom (non-well-known)
-// discovery URL, deriveExpectedIssuerFromDiscoveryURL falls back to the bare
-// origin and discards the path, so two upstreams on the same host with
-// distinct custom metadata paths, the same scopes, and both declaring that
-// origin as their metadata "issuer" derive the same UpstreamID and still
-// collide. This is intentional: UpstreamID names the authorization server
-// (aligned with the RFC 8414 §3.3 issuer used for metadata verification), so
-// two configs that resolve to the same issuer are the same AS and correctly
-// share one registration. The collision is therefore confined to the
-// nonstandard case where a single issuer serves distinct registration
-// endpoints under custom (non-well-known) discovery paths: both upstreams
-// resolve to that one issuer, so their UpstreamIDs match. Upstreams that
-// resolve to different issuers derive different UpstreamIDs and never collide
-// — the key itself keeps them apart, independent of §3.3 verification.
+// Residual limitation: in the DiscoveryURL-only shape the identity is the
+// derived upstream *issuer*, not the discovery URL. For a custom
+// (non-well-known) discovery URL, deriveExpectedIssuerFromDiscoveryURL falls
+// back to the bare origin and discards the path, so two upstreams on the same
+// host with distinct custom metadata paths, the same scopes, and both
+// declaring that origin as their metadata "issuer" derive the same UpstreamID
+// and still collide. This is intentional: UpstreamID names the authorization
+// server (aligned with the RFC 8414 §3.3 issuer used for metadata
+// verification), so two configs that resolve to the same issuer are the same
+// AS and correctly share one registration. The collision is therefore
+// confined to the nonstandard case where a single issuer serves distinct
+// registration endpoints under custom (non-well-known) discovery paths: both
+// upstreams resolve to that one issuer, so their UpstreamIDs match. Upstreams
+// that resolve to different issuers derive different UpstreamIDs and never
+// collide — the key itself keeps them apart, independent of §3.3
+// verification.
 func resolveUpstreamKeyIdentity(req *Request) (string, error) {
 	if req.RegistrationEndpoint != "" {
 		return req.RegistrationEndpoint, nil
@@ -1384,6 +1395,14 @@ func deriveExpectedIssuerFromDiscoveryURL(discoveryURL string) (string, error) {
 // into a dcrEndpoints bundle. Handles the ErrRegistrationEndpointMissing
 // sentinel by synthesising {origin}/register.
 //
+// configuredRegistrationEndpoint, when non-empty, is the caller's
+// RegistrationEndpoint (already validated by resolveDCREndpoints). It
+// replaces the document's registration_endpoint, which is then neither
+// validated nor synthesised, and the registration endpoint is not treated as
+// server-supplied: the caller named it, so its policy follows
+// Request.ServerSuppliedEndpoints alone, as on the RegistrationEndpoint-only
+// branch.
+//
 // authorization_endpoint and token_endpoint are validated for HTTPS / well-
 // formedness before being copied into the bundle. A self-consistent metadata
 // document — possible if TLS to the metadata host is compromised, or if the
@@ -1402,6 +1421,7 @@ func endpointsFromMetadata(
 	metadata *oauthproto.AuthorizationServerMetadata,
 	fetchErr error,
 	upstreamIssuer string,
+	configuredRegistrationEndpoint string,
 ) (*dcrEndpoints, error) {
 	if fetchErr != nil && !errors.Is(fetchErr, oauthproto.ErrRegistrationEndpointMissing) {
 		return nil, fmt.Errorf("discover authorization server metadata: %w", fetchErr)
@@ -1417,6 +1437,18 @@ func endpointsFromMetadata(
 	}
 	if err := validateUpstreamEndpointURL(metadata.TokenEndpoint, "token_endpoint"); err != nil {
 		return nil, fmt.Errorf("dcr: discovered %w", err)
+	}
+
+	endpoints := dcrEndpoints{
+		authorizationEndpoint:             metadata.AuthorizationEndpoint,
+		tokenEndpoint:                     metadata.TokenEndpoint,
+		tokenEndpointAuthMethodsSupported: metadata.TokenEndpointAuthMethodsSupported,
+		scopesSupported:                   metadata.ScopesSupported,
+		codeChallengeMethodsSupported:     metadata.CodeChallengeMethodsSupported,
+	}
+	if configuredRegistrationEndpoint != "" {
+		endpoints.registrationEndpoint = configuredRegistrationEndpoint
+		return &endpoints, nil
 	}
 
 	registrationEndpoint := metadata.RegistrationEndpoint
@@ -1439,21 +1471,15 @@ func endpointsFromMetadata(
 		return nil, fmt.Errorf("dcr: discovered %w", err)
 	}
 
-	return &dcrEndpoints{
-		authorizationEndpoint:             metadata.AuthorizationEndpoint,
-		tokenEndpoint:                     metadata.TokenEndpoint,
-		registrationEndpoint:              registrationEndpoint,
-		tokenEndpointAuthMethodsSupported: metadata.TokenEndpointAuthMethodsSupported,
-		scopesSupported:                   metadata.ScopesSupported,
-		codeChallengeMethodsSupported:     metadata.CodeChallengeMethodsSupported,
-		// The document is upstream-controlled, so a registration_endpoint on any
-		// authority the operator did not name is server-supplied input.
-		// upstreamIssuer is derived from the operator's DiscoveryURL (not from the
-		// document), so an upstream naming its own authority — or the synthesised
-		// {issuer}/register above — stays within the operator's decision to
-		// configure it, while an endpoint pointing anywhere else does not.
-		registrationEndpointServerSupplied: !networking.AuthorityMatchesAny(registrationEndpoint, upstreamIssuer),
-	}, nil
+	endpoints.registrationEndpoint = registrationEndpoint
+	// The document is upstream-controlled, so a registration_endpoint on any
+	// authority the operator did not name is server-supplied input.
+	// upstreamIssuer is derived from the operator's DiscoveryURL (not from the
+	// document), so an upstream naming its own authority — or the synthesised
+	// {issuer}/register above — stays within the operator's decision to
+	// configure it, while an endpoint pointing anywhere else does not.
+	endpoints.registrationEndpointServerSupplied = !networking.AuthorityMatchesAny(registrationEndpoint, upstreamIssuer)
+	return &endpoints, nil
 }
 
 // synthesiseRegistrationEndpoint builds {upstreamIssuer}/register, used when

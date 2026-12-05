@@ -32,7 +32,9 @@ func GenerateToolDescription(tools []Tool) string {
 	b.WriteString("Built-in: parallel([fn1, fn2, ...]) executes zero-arg callables concurrently ")
 	b.WriteString("and returns results in order. Use with lambda to fan out tool calls. ")
 	b.WriteString("If a callable errors, the whole script fails, but sibling callables still ")
-	b.WriteString("run to completion first (no early cancellation).\n\n")
+	b.WriteString("run to completion first (no early cancellation). ")
+	b.WriteString("The callables share the script's step limit and cannot call parallel() themselves. ")
+	b.WriteString("Values they can reach, and the data arguments, become read-only once parallel() starts.\n\n")
 	b.WriteString("Named data arguments passed in the 'data' parameter are available as top-level variables.")
 	return b.String()
 }

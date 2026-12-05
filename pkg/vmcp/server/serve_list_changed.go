@@ -60,6 +60,11 @@ type listChangedResyncWorker struct {
 	// baseCtx bounds every run to the server lifetime (cancelled on Stop) so a
 	// late notification cannot start work that outlives the server.
 	baseCtx context.Context
+	// identity is the principal the session was registered for: the same value
+	// run re-derives under, nil for an anonymous session. ResyncTools matches on
+	// it to select sessions. It is shared with those runs and must be treated as
+	// read-only.
+	identity *auth.Identity
 
 	mu      sync.Mutex
 	running bool
@@ -74,7 +79,9 @@ type listChangedResyncWorker struct {
 // purge requests a capability-cache invalidation before the re-derivation. The
 // backend-notification path passes true: a backend's content can change under
 // an unchanged backend set, so the cached aggregation is stale under the SAME
-// cache key and must be evicted. The health-driven fan-out passes false: a
+// cache key and must be evicted. ResyncTools purges once for the whole fan-out
+// and uses triggerAfterPurge, which differs only for a worker already running.
+// The health-driven fan-out passes false: a
 // health flip changes the health-filtered backend-ID set inside the cache key,
 // and resyncSessionsOnBackendHealthChange already purges once per delivery
 // before triggering — a per-run purge there would only evict the entry a
@@ -86,6 +93,26 @@ func (w *listChangedResyncWorker) trigger(purge bool) {
 	defer w.mu.Unlock()
 	w.purge = w.purge || purge
 	if w.running {
+		w.dirty = true
+		return
+	}
+	w.running = true
+	go w.loop()
+}
+
+// triggerAfterPurge is trigger for a caller that has already purged the shared
+// capability cache once for a whole fan-out (ResyncTools). An idle worker starts
+// with purge=false, so siblings share the one repopulated entry. A worker that is
+// already running is different: its in-flight run began before the caller's purge
+// and can finish after it, writing a pre-change aggregation back under the SAME
+// cache key (a per-identity change does not alter the key, unlike a health flip).
+// The queued follow-up must therefore purge again, so it re-derives from the
+// backends instead of reading that stale entry.
+func (w *listChangedResyncWorker) triggerAfterPurge() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.running {
+		w.purge = true
 		w.dirty = true
 		return
 	}
@@ -161,7 +188,8 @@ func (s *Server) buildListChangedSink(
 ) (vmcpsession.ListChangedSink, *listChangedResyncWorker) {
 	newWorker := func(kind vmcpsession.ChangeKind) *listChangedResyncWorker {
 		return &listChangedResyncWorker{
-			baseCtx: s.resyncBaseCtx,
+			baseCtx:  s.resyncBaseCtx,
+			identity: identity,
 			run: func(ctx context.Context, purge bool) {
 				s.runListChangedResync(ctx, sessionID, session, identity, forwardedHeaders, kind, purge)
 			},
@@ -275,17 +303,19 @@ func (s *Server) runListChangedResync(
 }
 
 // resyncSessionTools re-derives sessionID's advertised tool set (via
-// serveSessionTools — the core, cache now cold, plus optimizer meta-tools when
-// enabled) and REPLACES the SDK session's tool store with it, so a tool the
-// backend removed (and the core therefore no longer advertises) disappears
-// rather than lingering (unlike setSessionToolsDirect's registration-time
-// MERGE, which only adds). The go-sdk server then auto-emits
+// serveSessionTools — the core plus optimizer meta-tools when enabled) and
+// REPLACES the SDK session's tool store with it, so a tool the backend removed
+// (and the core therefore no longer advertises) disappears rather than
+// lingering (unlike setSessionToolsDirect's registration-time MERGE, which
+// only adds). The go-sdk server then auto-emits
 // notifications/tools/list_changed to the downstream client, since serve.go
 // enables WithToolCapabilities(true).
 //
-// ctx must already carry the resyncing principal's identity and forwarded
-// headers (runListChangedResync builds it) so serveSessionTools ->
-// core.ListTools enumerates backends with the correct credentials and cache key.
+// identity is passed explicitly: core.ListTools derives the identity that
+// backend authentication and the cache key read from it, not from ctx. ctx must
+// still carry the request's forwarded headers, which the aggregator and backend
+// client read from ctx. The caller says why it resyncs in its own log line; this
+// function logs only the result.
 func (s *Server) resyncSessionTools(
 	ctx context.Context, session server.ClientSession, sessionID string, identity *auth.Identity,
 ) error {
@@ -305,8 +335,7 @@ func (s *Server) resyncSessionTools(
 	}
 	sessionWithTools.SetSessionTools(toolMap)
 
-	slog.Debug("resynced session tools after backend list_changed",
-		"session_id", sessionID, "tool_count", len(tools))
+	slog.Debug("resynced session tools", "session_id", sessionID, "tool_count", len(tools))
 	return nil
 }
 

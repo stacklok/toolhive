@@ -225,13 +225,21 @@ components:
           type: string
         registration_endpoint:
           description: |-
-            RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-            directly, bypassing discovery. Because no discovery is performed,
-            server-capability fields (token_endpoint_auth_methods_supported,
-            scopes_supported) are unavailable on this code path; the caller is
-            expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-            explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-            method falls back to the resolver's default (client_secret_basic).
+            RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+
+            For an OAuth2 upstream it is used directly, bypassing discovery.
+            Because no discovery is performed, server-capability fields
+            (token_endpoint_auth_methods_supported, scopes_supported) are
+            unavailable on this code path; the caller is expected to also supply
+            AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+            the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+            resolver's default (client_secret_basic).
+
+            For an OIDC upstream the client registers here, while the
+            authorization and token endpoints and the advertised auth methods come
+            from the issuer's discovery document
+            ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+            any registration_endpoint that document names.
 
             Mutually exclusive with DiscoveryURL.
           type: string
@@ -571,7 +579,8 @@ components:
         accepted_assertion_types:
           description: |-
             AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-            for the canonical config path; unset accepts both jwt_bearer and id_jag.
+            for the canonical config path; unset accepts both jwt_bearer and id_jag,
+            and wag only when listed.
           items:
             $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType'
           type: array
@@ -585,11 +594,15 @@ components:
           type: string
         max_assertion_age:
           type: string
+        single_tenant_issuer:
+          type: boolean
         subject_bindings:
           items:
             $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding'
           type: array
           uniqueItems: false
+        tenant_claim:
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch'
       type: object
     authserver.OAuth2UpstreamRunConfig:
       description: |-
@@ -654,10 +667,10 @@ components:
           $ref: '#/components/schemas/authserver.IdentityFromTokenRunConfig'
         insecure_allow_http:
           description: |-
-            InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-            for this upstream. Only for in-cluster development environments (e.g. an
-            OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-            available. Never set this in production.
+            InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+            endpoint URLs for this upstream. Only for in-cluster development
+            environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+            where TLS is not available. Never set this in production.
           type: boolean
         omit_scope_on_refresh:
           description: |-
@@ -1251,6 +1264,14 @@ components:
         actor_claim:
           type: string
         actor_matcher:
+          description: |-
+            ActorMatcher is a CEL expression over the subject token's verified
+            claims map (bound as "claims") that authorizes a class of external
+            actors alongside allowed_actors. An expression that does not compile,
+            or falls outside the shape rules described in
+            docs/arch/17-token-exchange-delegation.md (macros range only over
+            claims fields, no empty [] or {} literals, nesting at most 24 levels
+            deep), fails validation.
           type: string
         allow_may_act:
           type: boolean
@@ -1333,6 +1354,14 @@ components:
           $ref: '#/components/schemas/authserver.OAuth2UpstreamRunConfig'
         oidc_config:
           $ref: '#/components/schemas/authserver.OIDCUpstreamRunConfig'
+        required:
+          description: |-
+            Required controls whether this upstream must be reachable at startup.
+            Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+            other than the first start unavailable while its discovery is retried in
+            the background; see "Optional Upstreams at Startup" in
+            docs/arch/10-virtual-mcp-architecture.md.
+          type: boolean
         type:
           description: 'Type specifies the provider type: "oidc" or "oauth2".'
           type: string
@@ -1394,74 +1423,6 @@ components:
           description: |-
             HTTPMethod is the HTTP method to use for the userinfo request.
             If not specified, defaults to GET.
-          type: string
-      type: object
-    awssts.Config:
-      description: AWSStsConfig contains AWS STS token exchange configuration for
-        accessing AWS services
-      properties:
-        fallback_role_arn:
-          description: FallbackRoleArn is the IAM role ARN to assume when no role
-            mapping matches.
-          type: string
-        region:
-          description: Region is the AWS region for STS and SigV4 signing.
-          type: string
-        role_claim:
-          description: 'RoleClaim is the JWT claim to use for role mapping (default:
-            "groups").'
-          type: string
-        role_mappings:
-          description: RoleMappings maps JWT claim values to IAM roles with priority.
-          items:
-            $ref: '#/components/schemas/awssts.RoleMapping'
-          type: array
-          uniqueItems: false
-        service:
-          description: 'Service is the AWS service name for SigV4 signing (default:
-            "aws-mcp").'
-          type: string
-        session_duration:
-          description: 'SessionDuration is the duration in seconds for assumed role
-            credentials (default: 3600).'
-          type: integer
-        session_name_claim:
-          description: 'SessionNameClaim is the JWT claim to use for role session
-            name (default: "sub").'
-          type: string
-        subject_provider_name:
-          description: |-
-            SubjectProviderName identifies which upstream provider's access token to use
-            for STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer
-            token from the incoming HTTP request is used.
-          type: string
-      type: object
-    awssts.RoleMapping:
-      properties:
-        claim:
-          description: |-
-            Claim is the simple claim value to match (e.g., group name).
-            Internally compiles to a CEL expression: "<claim_value>" in claims["<role_claim>"]
-            Mutually exclusive with Matcher.
-          type: string
-        matcher:
-          description: |-
-            Matcher is a CEL expression for complex matching against JWT claims.
-            The expression has access to a "claims" variable containing all JWT claims.
-            Examples:
-              - "admins" in claims["groups"]
-              - claims["sub"] == "user123" && !("act" in claims)
-            Mutually exclusive with Claim.
-          type: string
-        priority:
-          description: |-
-            Priority determines selection order (lower number = higher priority).
-            When multiple mappings match, the one with the lowest priority is selected.
-            When nil (omitted), the mapping has the lowest possible priority, and
-            configuration order acts as tie-breaker via stable sort.
-          type: integer
-        role_arn:
-          description: RoleArn is the IAM role ARN to assume when this mapping matches.
           type: string
       type: object
     core.Workload:
@@ -1545,6 +1506,78 @@ components:
           description: URL is the URL of the workload exposed by the ToolHive proxy.
           type: string
       type: object
+    github_com_stacklok_toolhive_pkg_auth_awssts.Config:
+      description: AWSStsConfig contains AWS STS token exchange configuration for
+        accessing AWS services
+      properties:
+        fallback_role_arn:
+          description: FallbackRoleArn is the IAM role ARN to assume when no role
+            mapping matches.
+          type: string
+        region:
+          description: Region is the AWS region for STS and SigV4 signing.
+          type: string
+        role_claim:
+          description: 'RoleClaim is the JWT claim to use for role mapping (default:
+            "groups").'
+          type: string
+        role_mappings:
+          description: RoleMappings maps JWT claim values to IAM roles with priority.
+          items:
+            $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping'
+          type: array
+          uniqueItems: false
+        service:
+          description: 'Service is the AWS service name for SigV4 signing (default:
+            "aws-mcp").'
+          type: string
+        session_duration:
+          description: 'SessionDuration is the duration in seconds for assumed role
+            credentials (default: 3600).'
+          type: integer
+        session_name_claim:
+          description: 'SessionNameClaim is the JWT claim to use for role session
+            name (default: "sub").'
+          type: string
+        subject_provider_name:
+          description: |-
+            SubjectProviderName identifies which upstream provider's access token to use
+            for STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer
+            token from the incoming HTTP request is used.
+          type: string
+      type: object
+    github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping:
+      properties:
+        claim:
+          description: |-
+            Claim is the simple claim value to match (e.g., group name).
+            Internally compiles to a CEL expression: "<claim_value>" in claims["<role_claim>"]
+            Mutually exclusive with Matcher.
+          type: string
+        matcher:
+          description: |-
+            Matcher is a CEL expression for complex matching against JWT claims.
+            The expression has access to a "claims" variable containing all JWT claims.
+            Examples:
+              - "admins" in claims["groups"]
+              - claims["sub"] == "user123" && !("act" in claims)
+            An expression outside the shape rules described in
+            docs/arch/17-token-exchange-delegation.md (macros range only over
+            claims fields, no empty [] or {} literals, nesting at most 24 levels
+            deep) is rejected when the role mapper is built.
+            Mutually exclusive with Claim.
+          type: string
+        priority:
+          description: |-
+            Priority determines selection order (lower number = higher priority).
+            When multiple mappings match, the one with the lowest priority is selected.
+            When nil (omitted), the mapping has the lowest possible priority, and
+            configuration order acts as tie-breaker via stable sort.
+          type: integer
+        role_arn:
+          description: RoleArn is the IAM role ARN to assume when this mapping matches.
+          type: string
+      type: object
     github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config:
       description: |-
         UpstreamSwapConfig contains configuration for upstream token swap middleware.
@@ -1569,10 +1602,22 @@ components:
       enum:
       - jwt_bearer
       - id_jag
+      - wag
       type: string
       x-enum-varnames:
       - JWTBearerAssertionTypeJWTBearer
       - JWTBearerAssertionTypeIDJAG
+      - JWTBearerAssertionTypeWAG
+    github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch:
+      description: |-
+        TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+        of the same names for the canonical config path.
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+      type: object
     github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding:
       properties:
         allowed_resources:
@@ -1580,6 +1625,8 @@ components:
             type: string
           type: array
           uniqueItems: false
+        claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
         subject:
           type: string
       type: object
@@ -2136,9 +2183,9 @@ components:
             external-auth handlers (reached via *[]RunConfigBuilderOption) rather than
             derived from typed RunConfig fields. PopulateMiddlewareConfigs splices these
             into the chain in the backend-egress group — after auth and before recovery —
-            instead of discarding them. Upstream carries these configs verbatim and never
-            inspects their parameters; the middleware type identity (e.g. an enterprise
-            auth type) is supplied by the caller via types.MiddlewareConfig.Type.
+            instead of discarding them. The RunConfig carries these configs verbatim and
+            never inspects their parameters; the middleware type identity (e.g. "obo")
+            is supplied by the caller via types.MiddlewareConfig.Type.
 
             Each entry's Type is expected to be a NEW egress middleware type (e.g. OBO),
             not one already produced from a typed RunConfig field (auth, authz, audit,
@@ -2187,7 +2234,7 @@ components:
             AuthzConfigPath is the path to the authorization configuration file
           type: string
         aws_sts_config:
-          $ref: '#/components/schemas/awssts.Config'
+          $ref: '#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.Config'
         base_name:
           description: BaseName is the base name used for the container (without prefixes)
           type: string
@@ -3505,21 +3552,31 @@ components:
     pkg_api_v1.buildPluginRequest:
       description: Request to build a plugin from a local directory
       properties:
+        force:
+          description: Force overwrites an existing local tag even if it points to
+            a different plugin or non-local artifact
+          type: boolean
         path:
           description: Path to the plugin definition directory
           type: string
         tag:
-          description: OCI tag for the built artifact
+          description: Tag or OCI reference for the built artifact (bare tags are
+            scoped to <name>:<tag>)
           type: string
       type: object
     pkg_api_v1.buildSkillRequest:
       description: Request to build a skill from a local directory
       properties:
+        force:
+          description: Force overwrites an existing local tag even if it points to
+            a different skill or non-local artifact
+          type: boolean
         path:
           description: Path to the skill definition directory
           type: string
         tag:
-          description: OCI tag for the built artifact
+          description: Tag or OCI reference for the built artifact (bare tags are
+            scoped to <name>:<tag>)
           type: string
       type: object
     pkg_api_v1.bulkClientRequest:
@@ -5771,6 +5828,19 @@ components:
           description: TokenURL is the OAuth 2.0 token endpoint URL
           type: string
       type: object
+    tokenexchange.JWTBearerClaimMatch:
+      description: |-
+        TenantClaim names this server's tenant at a shared agent platform. A WAG
+        must carry it as a JSON string exactly equal to Value (case-sensitive, no
+        trimming; arrays and non-strings never match) before any binding is
+        evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+        that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+      type: object
     tokenexchange.JWTBearerGrantPolicy:
       description: |-
         JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
@@ -5790,12 +5860,18 @@ components:
             redeemed on the credential-free plain path; set {jwt_bearer} to refuse
             ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
             accepted: AcceptedAudiences, when set, must include it, and when empty
-            the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+            the issuer must not also be an allowed audience. wag is opt-in only and
+            never part of the default; listing it triggers the same issuer-audience
+            rule, and listing it together with jwt_bearer requires an empty
+            AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+            accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+            exactly one of TenantClaim and SingleTenantIssuer. See
             docs/arch/17-token-exchange-delegation.md.
           items:
             enum:
             - jwt_bearer
             - id_jag
+            - wag
             type: string
           type: array
           uniqueItems: false
@@ -5809,11 +5885,13 @@ components:
             identifier — a bare resource audience is deliberately not accepted
             here, that would let any RFC 8707 resource-scoped token satisfy the
             grant instead of only tokens minted for this AS. When empty, the plain
-            JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-            the token endpoint and this server's issuer identifier, unless the issuer
-            is also an allowed resource audience. A configured list replaces both
-            defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-            one value matches; the ID-JAG grant refuses any "aud" array with more
+            JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+            grants accept the token endpoint and this server's issuer identifier,
+            unless the issuer is also an allowed resource audience. A configured
+            list replaces those defaults for every enabled assertion form, plain
+            included, and must be empty when both jwt_bearer and wag are listed.
+            The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+            matches; the ID-JAG and WAG grants refuse any "aud" array with more
             than one value.
           items:
             type: string
@@ -5821,11 +5899,18 @@ components:
           uniqueItems: false
         max_assertion_age:
           type: string
+        single_tenant_issuer:
+          description: |-
+            SingleTenantIssuer states that the issuer signs WAGs for this server's
+            tenant only, so no claim is required. It changes no redemption behaviour.
+          type: boolean
         subject_bindings:
           items:
             $ref: '#/components/schemas/tokenexchange.JWTBearerSubjectBinding'
           type: array
           uniqueItems: false
+        tenant_claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
       type: object
     tokenexchange.JWTBearerSubjectBinding:
       properties:
@@ -5834,6 +5919,8 @@ components:
             type: string
           type: array
           uniqueItems: false
+        claim:
+          $ref: '#/components/schemas/tokenexchange.JWTBearerClaimMatch'
         subject:
           type: string
       type: object
@@ -5851,15 +5938,18 @@ components:
           type: string
         actor_matcher:
           description: |-
-            ActorMatcher is an admin-authored CEL expression evaluated against the
-            complete signature-verified JWT claims map as "claims". A true result
-            authorizes delegation alongside AllowedActors; a syntax or type error
-            fails configuration validation. An expression that compiles but does
-            not return bool is NOT caught at that point, though — it compiles
-            successfully and is only rejected the first time it is evaluated
-            against a real token, denying that token (and every one after it, since
-            the expression will never return bool). Any other runtime evaluation
-            error denies the token the same way.
+            ActorMatcher is a CEL expression evaluated against the complete
+            signature-verified JWT claims map as "claims". A true result
+            authorizes delegation alongside AllowedActors. A syntax or type error
+            fails configuration validation, as does an expression outside the
+            shape rules described in docs/arch/17-token-exchange-delegation.md
+            (macros range only over claims fields, no empty [] or {} literals,
+            nesting at most 24 levels deep). An expression that
+            compiles but does not return bool is NOT caught at that point,
+            though — it compiles successfully and is only rejected the first time
+            it is evaluated against a real token, denying that token (and every
+            one after it, since the expression will never return bool). Any other
+            runtime evaluation error denies the token the same way.
           type: string
         allow_may_act:
           description: |-
@@ -5970,6 +6060,7 @@ components:
             instantaneously before the bucket is depleted.
             +kubebuilder:validation:Required
             +kubebuilder:validation:Minimum=1
+            +kubebuilder:validation:Maximum=2147483647
           type: integer
         refillPeriod:
           $ref: '#/components/schemas/v1.Duration'
@@ -6127,6 +6218,9 @@ components:
         The effective refill rate is maxTokens / refillPeriod tokens per second.
         Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
         +kubebuilder:validation:Required
+        +kubebuilder:validation:Type=string
+        +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+        +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
       type: object
     v1beta1.RateLimitConfig:
       description: |-
@@ -6727,6 +6821,12 @@ paths:
               schema:
                 type: string
           description: Bad Request
+        "409":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Conflict
         "500":
           content:
             application/json:
@@ -6758,10 +6858,11 @@ paths:
       - plugins
   /api/v1beta/plugins/builds/{tag}:
     delete:
-      description: Remove a locally-built OCI plugin artifact and its blobs from the
-        local store
+      description: |-
+        Remove a locally-built OCI plugin artifact and its blobs from the local store.
+        The path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.
       parameters:
-      - description: Artifact tag
+      - description: Artifact tag or reference (may contain '/')
         in: path
         name: tag
         required: true
@@ -6774,6 +6875,12 @@ paths:
               schema:
                 type: string
           description: No Content
+        "400":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Bad Request
         "404":
           content:
             application/json:
@@ -6820,6 +6927,12 @@ paths:
               schema:
                 type: string
           description: Unauthorized (registry refused credentials)
+        "403":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Forbidden (browser request from another site, per Sec-Fetch-Site)
         "404":
           content:
             application/json:
@@ -7831,6 +7944,12 @@ paths:
               schema:
                 type: string
           description: Bad Request
+        "409":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Conflict
         "500":
           content:
             application/json:
@@ -7862,10 +7981,11 @@ paths:
       - skills
   /api/v1beta/skills/builds/{tag}:
     delete:
-      description: Remove a locally-built OCI skill artifact and its blobs from the
-        local store
+      description: |-
+        Remove a locally-built OCI skill artifact and its blobs from the local store.
+        The path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.
       parameters:
-      - description: Artifact tag
+      - description: Artifact tag or reference (may contain '/')
         in: path
         name: tag
         required: true
@@ -7878,6 +7998,12 @@ paths:
               schema:
                 type: string
           description: No Content
+        "400":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Bad Request
         "404":
           content:
             application/json:
@@ -7924,6 +8050,12 @@ paths:
               schema:
                 type: string
           description: Unauthorized (registry refused credentials)
+        "403":
+          content:
+            application/json:
+              schema:
+                type: string
+          description: Forbidden (browser request from another site, per Sec-Fetch-Site)
         "404":
           content:
             application/json:

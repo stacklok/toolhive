@@ -288,9 +288,9 @@ type RunConfig struct {
 	// external-auth handlers (reached via *[]RunConfigBuilderOption) rather than
 	// derived from typed RunConfig fields. PopulateMiddlewareConfigs splices these
 	// into the chain in the backend-egress group — after auth and before recovery —
-	// instead of discarding them. Upstream carries these configs verbatim and never
-	// inspects their parameters; the middleware type identity (e.g. an enterprise
-	// auth type) is supplied by the caller via types.MiddlewareConfig.Type.
+	// instead of discarding them. The RunConfig carries these configs verbatim and
+	// never inspects their parameters; the middleware type identity (e.g. "obo")
+	// is supplied by the caller via types.MiddlewareConfig.Type.
 	//
 	// Each entry's Type is expected to be a NEW egress middleware type (e.g. OBO),
 	// not one already produced from a typed RunConfig field (auth, authz, audit,

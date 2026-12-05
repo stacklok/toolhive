@@ -65,6 +65,9 @@ type embeddedAuthServerOptions struct {
 	authorizationDetailsRegistry *authorizationdetails.Registry
 	actorTokenValidators         map[string]tokenexchange.ActorValidatorRegistration
 	userKeyedUpstreamStorage     bool
+	nonFatalSecondaryLegs        bool
+	connectEntryPoint            bool
+	connectReturnURL             string
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -72,7 +75,8 @@ type embeddedAuthServerOptions struct {
 // one set of upstream tokens. It applies only to NewEmbeddedAuthServerWithStorage;
 // NewEmbeddedAuthServer builds its own storage and refuses the option. It is not
 // part of RunConfig. The server refuses it when RunConfig sets upstream_filter,
-// because the read side does not apply the filter per user yet.
+// because the read side does not apply the filter per user yet. It does not open
+// the connect route: that is separate and off unless WithConnectEntryPoint is set.
 //
 // The bearer validator loads upstream tokens for a user only when it is bound
 // to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to its
@@ -195,6 +199,55 @@ func WithAccessTokenType(typ string) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.accessTokenType = typ }
 }
 
+// WithConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+// provider for whoever signs in at the identity provider. It requires
+// WithUserKeyedUpstreamStorage; server construction fails without it. The route
+// is unauthenticated and rate limited on its own. It is deliberately not a
+// RunConfig field. See "Connecting one provider" in
+// docs/arch/11-auth-server-storage.md.
+func WithConnectEntryPoint() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectEntryPoint = true }
+}
+
+// WithConnectReturnURL sets where the connect entry point (GET /oauth/connect)
+// sends the browser when a connect ends: a 303 to u with only result=connected
+// or result=not_connected added. Without it the entry point ends on a fixed
+// auth-server page. u must be absolute https (http only on a loopback host),
+// with a host, no userinfo, no fragment and a query that parses, or server
+// construction fails. It also fails without WithConnectEntryPoint. It is
+// deliberately not a RunConfig field.
+func WithConnectReturnURL(u string) EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectReturnURL = u }
+}
+
+// WithNonFatalSecondaryLegs makes a failed or cancelled leg after the first in a
+// multi-upstream authorization chain non-fatal: the leg is skipped, the walk goes
+// on to the next missing leg, and the authorization code is issued without that
+// provider. It sets [authserver.Config.NonFatalSecondaryLegs], which lists the
+// failures that can be skipped and those that stay fatal. A server with one
+// upstream, and a SingleLeg authorization, is unaffected. It is deliberately not
+// a RunConfig field, so config files and operator CRDs cannot set it.
+//
+// Enable it only when the embedder can offer a missing provider to the user
+// later, for example by answering a tool call with a connect link. The issued
+// code does not say which provider was skipped: the embedder sees it as a
+// missing credential when it reads that provider's token, and the next full
+// sign-in prompts the leg again. The walk stores no token for the skipped leg.
+// With storage that keeps upstream tokens across authorizations
+// (WithUserKeyedUpstreamStorage, or injected storage that keys rows by user), a
+// token stored earlier is kept; if it cannot be refreshed, the issued token is
+// unusable until the token is replaced, because a validator that loads all
+// upstream credentials answers 401.
+//
+// Older replicas drop the record of skipped legs, so upgrade every replica that
+// shares the storage before enabling it. Before rolling back, turn it off on every
+// replica and let in-flight authorizations complete or expire (a pending
+// authorization lives 10 minutes). See "Non-fatal secondary chain legs" in
+// docs/arch/11-auth-server-storage.md.
+func WithNonFatalSecondaryLegs() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.nonFatalSecondaryLegs = true }
+}
+
 // EmbeddedAuthServer wraps the authorization server for integration with the proxy runner.
 // It handles configuration transformation from authserver.RunConfig to authserver.Config,
 // manages resource lifecycle, and provides HTTP handlers for OAuth/OIDC endpoints.
@@ -215,6 +268,7 @@ type EmbeddedAuthServer struct {
 	stopDCRRechecks func()
 	closeOnce       sync.Once
 	closeErr        error
+	issuer          string
 }
 
 func resolveEmbeddedAuthServerOptions(opts []EmbeddedAuthServerOption) embeddedAuthServerOptions {
@@ -565,6 +619,9 @@ func newEmbeddedAuthServerWithStorage(
 		DeviceFlowEnabled:            cfg.DeviceFlowEnabled,
 		UpstreamFilter:               upstreamFilter,
 		UserKeyedUpstreamStorage:     options.userKeyedUpstreamStorage,
+		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
+		ConnectEntryPoint:            options.connectEntryPoint,
+		ConnectReturnURL:             options.connectReturnURL,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)
@@ -586,6 +643,7 @@ func newEmbeddedAuthServerWithStorage(
 		listenerHost:    options.listenerHost,
 		dcrRechecks:     dcrRechecks,
 		stopDCRRechecks: startDCRRechecks(server, dcrRechecks),
+		issuer:          resolvedCfg.Issuer,
 	}
 	e.attachTLSListener(cfg, listenerKeyPair)
 	return e, nil
@@ -646,9 +704,32 @@ func (e *EmbeddedAuthServer) attachTLSListener(cfg *authserver.RunConfig, keyPai
 	)
 }
 
+// ConnectURL returns the fixed link that connects provider for whoever opens it
+// and signs in at the identity provider. It returns authserver.ErrConnectUnavailable
+// when the provider is unknown or is the identity provider (the first upstream),
+// or when WithConnectEntryPoint or user-keyed upstream storage is off. It is not
+// part of authserver.Server.
+//
+// # Stability
+//
+// This API is experimental. It is ready to use, but it may change in a minor
+// release while ToolHive gains its first embedders. ToolHive lists each change in
+// the release notes. Binding the link to the requesting user may add a new
+// function next to this one.
+func (e *EmbeddedAuthServer) ConnectURL(provider string) (string, error) {
+	return authserver.ConnectURL(e.server, provider)
+}
+
+// Issuer returns the issuer URL of the embedded auth server. It is not part of
+// authserver.Server.
+func (e *EmbeddedAuthServer) Issuer() string {
+	return e.issuer
+}
+
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
 //   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
 // The underlying authserver.Server rejects bodies with a declared Content-Length
@@ -703,6 +784,12 @@ func (e *EmbeddedAuthServer) Close() error {
 // does not stop the RegistrationProbeInterval re-check loops; Close does.
 func (e *EmbeddedAuthServer) CloseIdleConnections() {
 	authserver.CloseIdleConnections(e.server)
+}
+
+// OptionalUpstreams returns the state of every optional upstream, in
+// configured order, or nil when none is configured.
+func (e *EmbeddedAuthServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return authserver.OptionalUpstreams(e.server)
 }
 
 // IDPTokenStorage returns storage for upstream IDP tokens.
@@ -1028,11 +1115,11 @@ func buildOneUpstreamConfig(
 		return nil, nil, fmt.Errorf("upstream %q: %w", rc.Name, err)
 	}
 
-	// Apply the DCR-resolved ClientSecret to the built provider config. The
-	// split between consumeResolution/consumeOIDCResolution (run-config
-	// fields) and applyResolutionTo*Config (inline-only ClientSecret) is
-	// documented in dcr_adapter.go — both calls must be paired to produce a
-	// fully-resolved DCR client.
+	// Apply the DCR-resolved ClientSecret and TokenEndpointAuthMethod to the
+	// built provider config. The split between consumeResolution /
+	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
+	// (inline-only fields) is documented in dcr_adapter.go — both calls must
+	// be paired to produce a fully-resolved DCR client.
 	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
 
 	return cfg, recheck, nil
@@ -1091,8 +1178,9 @@ func resolveUpstreamDCR(
 	return req, resolution, nil
 }
 
-// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret onto the
-// built provider config. No-op when resolution is nil (no DCR was performed).
+// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret and
+// TokenEndpointAuthMethod onto the built provider config. No-op when
+// resolution is nil (no DCR was performed).
 func applyDCRResolutionToConfig(
 	cfg *authserver.UpstreamConfig,
 	upstreamType authserver.UpstreamProviderType,
@@ -1128,6 +1216,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:        rc.Name,
 			DisplayName: rc.DisplayName,
 			Type:        authserver.UpstreamProviderTypeOIDC,
+			Required:    rc.Required,
 			OIDCConfig:  oidcCfg,
 		}, nil
 
@@ -1140,6 +1229,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:         rc.Name,
 			DisplayName:  rc.DisplayName,
 			Type:         authserver.UpstreamProviderTypeOAuth2,
+			Required:     rc.Required,
 			OAuth2Config: oauth2Cfg,
 		}, nil
 

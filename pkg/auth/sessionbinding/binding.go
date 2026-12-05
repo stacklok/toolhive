@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/stacklok/toolhive-core/audit"
@@ -137,6 +138,64 @@ func RequestID(r *http.Request, queryKey string) (string, error) {
 		id = values[0]
 	}
 	return id, nil
+}
+
+// queryKeys are the query parameter names an MCP SSE server may use to carry the
+// session id in its endpoint event. The proxy does not get to choose the name, and
+// the spellings in the wild genuinely differ:
+//
+//   - "sessionId"  the TypeScript SDK and mcp-go
+//   - "sessionid"  mark3labs/mcp-go servers such as the yardstick test server,
+//     whose endpoint event reads `data: /sse?sessionid=...`
+//   - "session_id" ToolHive's own SSE proxy (pkg/transport/proxy/httpsse)
+//
+// Every site that reads, enforces or rewrites a session carrier must use this same
+// list. A carrier bound under one spelling and checked under another is how a
+// request gets authorized as one session and executed as another.
+var queryKeys = []string{"sessionId", "sessionid", "session_id"}
+
+// QueryKeys returns the query parameter names that carry an MCP session id, in a
+// new slice the caller may keep.
+func QueryKeys() []string {
+	return slices.Clone(queryKeys)
+}
+
+// ResolveRequestID resolves a request's session id from the Mcp-Session-Id header
+// or any query spelling in QueryKeys.
+//
+// Two carriers with different values are refused with ErrNotFound rather than
+// resolved to one of them: a proxy and the backend could pick differently, and a
+// disagreement there is a session-confusion bug. A query key that matches a known
+// spelling only when case is ignored (SessionId) is refused the same way, because
+// a backend that reads query keys case-insensitively would take it as a carrier.
+// An empty id is not an error; it means the request names no session, which
+// callers handle separately.
+func ResolveRequestID(r *http.Request) (string, error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", ErrNotFound
+	}
+	for key := range query {
+		if !slices.Contains(queryKeys, key) &&
+			slices.ContainsFunc(queryKeys, func(k string) bool { return strings.EqualFold(k, key) }) {
+			return "", ErrNotFound
+		}
+	}
+	var found string
+	for _, key := range queryKeys {
+		id, err := RequestID(r, key)
+		if err != nil {
+			return "", err
+		}
+		if id == "" {
+			continue
+		}
+		if found != "" && found != id {
+			return "", ErrNotFound
+		}
+		found = id
+	}
+	return found, nil
 }
 
 // Lookup reads authoritative owner metadata only, without restoring SDK sessions

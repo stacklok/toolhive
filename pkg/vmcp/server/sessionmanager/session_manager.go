@@ -34,6 +34,11 @@ import (
 )
 
 const (
+	// MetadataKeyClientName preserves the bounded initialize client name across replicas.
+	MetadataKeyClientName = "vmcp.client.name"
+	// MetadataKeyClientVersion preserves the version; neither field carries authorization grants.
+	MetadataKeyClientVersion = "vmcp.client.version"
+
 	// MetadataKeyTerminated is the session metadata key that marks a placeholder
 	// session as explicitly terminated by the client.
 	MetadataKeyTerminated = "terminated"
@@ -124,8 +129,8 @@ func WithSweptSessionHook(fn func(sessionID string)) Option {
 }
 
 // New creates a Manager backed by the given SessionDataStorage and backend
-// registry. It builds the decorating session factory from cfg, wiring the
-// optimizer and composite tool layers internally.
+// registry. It wraps cfg.Base as the session factory and exposes any resolved
+// optimizer factory for the Serve layer to compose with the core tools.
 //
 // An optimizer (FactoryConfig.OptimizerFactory or OptimizerConfig) requires
 // FactoryConfig.AdvertiseFromCore; New rejects the combination otherwise. The
@@ -165,8 +170,8 @@ func New(
 		return nil, nil, err
 	}
 
-	// Build the Manager first so we can reference sm.Terminate and sm.sessions
-	// directly in closures, eliminating the forward-reference variable pattern.
+	// Build the Manager first so cache callbacks can reference sm.loadSession,
+	// sm.checkSession, and sm.sessions without a forward-reference variable.
 	sm := &Manager{
 		storage:       storage,
 		backendReg:    backendRegistry,
@@ -206,7 +211,7 @@ func New(
 		},
 	)
 
-	sm.factory = buildDecoratingFactory(cfg, optimizerFactory, sm.Terminate)
+	sm.factory = cfg.Base
 
 	// Start the proactive cache sweep that reclaims sessions terminated on
 	// another replica (see sweepLoop). Disabled when SweepInterval is negative.
@@ -1038,6 +1043,13 @@ func (sm *Manager) loadSession(ctx context.Context, sessionID string) (vmcpsessi
 	// cache never serves a session that no longer exists in storage.
 	updateCtx, updateCancel := context.WithTimeout(context.WithoutCancel(ctx), restoreMetadataWriteTimeout)
 	defer updateCancel()
+	// The factory rebuilds backend and binding metadata; retain only these
+	// transport-owned profile fields alongside the freshly reconstructed values.
+	for _, key := range []string{MetadataKeyClientName, MetadataKeyClientVersion} {
+		if value, ok := metadata[key]; ok {
+			restored.SetMetadata(key, value)
+		}
+	}
 	updated, updateErr := sm.storage.Update(updateCtx, sessionID, restored.GetMetadata())
 	if updateErr != nil {
 		slog.Warn("Manager.loadSession: failed to persist restored session metadata",

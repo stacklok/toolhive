@@ -297,17 +297,50 @@ func TestMaterializeDependencies_RejectsTreeExceedingMaxDependencies(t *testing.
 	require.NoError(t, os.MkdirAll(skillDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), gitSkill("root-skill", depRef), 0o644))
 
-	// Pre-fill completed to the cap, as if this were deep in an already-large
-	// dependency tree; the next never-seen dependency must trip the limit
-	// rather than silently keep expanding.
+	// Pre-fill the budget to the cap, as if this were deep in an
+	// already-large dependency tree; the next never-seen dependency must trip
+	// the limit rather than silently keep expanding. Embedded copies an
+	// earlier skill in the tree fetched count the same as sibling skills.
+	fillers := map[string]func(*depState){
+		"sibling skills": func(d *depState) {
+			for i := range skills.MaxDependencies {
+				d.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
+			}
+		},
+		"embedded copies": func(d *depState) { d.embedded = skills.MaxDependencies },
+		"mixed": func(d *depState) {
+			for i := range skills.MaxDependencies / 2 {
+				d.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
+			}
+			d.embedded = skills.MaxDependencies - skills.MaxDependencies/2
+		},
+	}
+	for name, fill := range fillers {
+		t.Run(name, func(t *testing.T) {
+			deps := newDepState()
+			fill(deps)
+			err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "exceeds maximum")
+		})
+	}
+}
+
+func TestDepState_CountEmbeddedSharesTheBudget(t *testing.T) {
+	t.Parallel()
+
 	deps := newDepState()
-	for i := range skills.MaxDependencies {
+	for i := range skills.MaxDependencies - 2 {
 		deps.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
 	}
-
-	err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps)
+	require.NoError(t, deps.countEmbedded("root-skill", 2), "filling the budget exactly is allowed")
+	err := deps.countEmbedded("root-skill", 1)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceeds maximum")
+	assert.Equal(t, http.StatusUnprocessableEntity, httperr.Code(err))
+
+	var none *depState
+	assert.NoError(t, none.countEmbedded("root-skill", skills.MaxDependencies+1),
+		"a call outside a dependency traversal has no budget")
 }
 
 //nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel

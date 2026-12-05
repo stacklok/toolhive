@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	godigest "github.com/opencontainers/go-digest"
@@ -22,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociplugins "github.com/stacklok/toolhive-core/oci/plugins"
 	ocimocks "github.com/stacklok/toolhive-core/oci/plugins/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 )
 
@@ -139,19 +139,25 @@ func TestBuild(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
-			name: "invalid tag returns 400",
+			name: "invalid tag fails fast before packaging and returns 400",
 			opts: plugins.BuildOptions{Path: "/some/dir", Tag: "invalid tag!@#"},
 			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
 				require.NoError(t, err)
-				d := putTestManifest(t, ociStore)
-				p := ocimocks.NewMockPluginPackager(ctrl)
-				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
-					Return(&ociplugins.PackageResult{
-						IndexDigest: d,
-						Config:      &ociplugins.PluginConfig{},
-					}, nil)
-				return p, ociStore
+				return ocimocks.NewMockPluginPackager(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "digest tag fails fast before packaging and returns 400",
+			opts: plugins.BuildOptions{
+				Path: "/some/dir",
+				Tag:  "ghcr.io/org/my-plugin@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			},
+			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockPluginPackager(ctrl), ociStore
 			},
 			wantCode: http.StatusBadRequest,
 		},
@@ -253,7 +259,7 @@ func TestBuild(t *testing.T) {
 			wantErrIs: ociplugins.ErrTooManyFiles,
 		},
 		{
-			name: "successful build with explicit tag",
+			name: "bare tag is scoped to plugin name",
 			opts: plugins.BuildOptions{Path: "/some/dir", Tag: "v1.0.0"},
 			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
@@ -267,10 +273,61 @@ func TestBuild(t *testing.T) {
 					}, nil)
 				return p, ociStore
 			},
-			wantRef: "v1.0.0",
+			wantRef: "my-plugin:v1.0.0",
 		},
 		{
-			name: "build without tag uses config name",
+			name: "name:tag reference is stored verbatim",
+			opts: plugins.BuildOptions{Path: "/some/dir", Tag: "my-plugin:v0.1.0"},
+			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockPluginPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociplugins.PackageResult{
+						IndexDigest: d,
+						Config:      &ociplugins.PluginConfig{Name: "my-plugin"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "my-plugin:v0.1.0",
+		},
+		{
+			name: "org/name:tag reference is stored verbatim",
+			opts: plugins.BuildOptions{Path: "/some/dir", Tag: "myorg/my-plugin:v0.1.0"},
+			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockPluginPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociplugins.PackageResult{
+						IndexDigest: d,
+						Config:      &ociplugins.PluginConfig{Name: "my-plugin"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "myorg/my-plugin:v0.1.0",
+		},
+		{
+			name: "tag-less org/name appends latest",
+			opts: plugins.BuildOptions{Path: "/some/dir", Tag: "myorg/my-plugin"},
+			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockPluginPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociplugins.PackageResult{
+						IndexDigest: d,
+						Config:      &ociplugins.PluginConfig{Name: "my-plugin"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "myorg/my-plugin:latest",
+		},
+		{
+			name: "build without tag defaults to config-name:latest",
 			opts: plugins.BuildOptions{Path: "/some/dir"},
 			setup: func(ctrl *gomock.Controller) (ociplugins.PluginPackager, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
@@ -284,7 +341,7 @@ func TestBuild(t *testing.T) {
 					}, nil)
 				return p, ociStore
 			},
-			wantRef: "my-plugin",
+			wantRef: "my-plugin:latest",
 		},
 		{
 			name: "build without tag or config name returns digest",
@@ -416,8 +473,38 @@ func TestPush(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
+			name: "bare tag rejected with 400",
+			opts: plugins.PushOptions{Reference: "v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "registry-less name:tag rejected with 400",
+			opts: plugins.PushOptions{Reference: "my-plugin:v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "registry-less org/name:tag rejected with 400",
+			opts: plugins.PushOptions{Reference: "myorg/my-plugin:v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
+				ociStore, err := ociplugins.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
 			name: "resolve not found returns 404",
-			opts: plugins.PushOptions{Reference: "nonexistent", NoSign: true},
+			opts: plugins.PushOptions{Reference: "ghcr.io/org/nonexistent:v1", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
 				require.NoError(t, err)
@@ -427,16 +514,16 @@ func TestPush(t *testing.T) {
 		},
 		{
 			name: "registry push error propagates",
-			opts: plugins.PushOptions{Reference: "my-tag", NoSign: true},
+			opts: plugins.PushOptions{Reference: "ghcr.io/org/my-plugin:v1.0.0", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
 				require.NoError(t, err)
 				d, tagErr := ociStore.PutManifest(t.Context(), []byte(`{"schemaVersion":2}`))
 				require.NoError(t, tagErr)
-				require.NoError(t, ociStore.Tag(t.Context(), d, "my-tag"))
+				require.NoError(t, ociStore.Tag(t.Context(), d, "ghcr.io/org/my-plugin:v1.0.0"))
 
 				reg := ocimocks.NewMockRegistryClient(ctrl)
-				reg.EXPECT().Push(gomock.Any(), ociStore, d, "my-tag").
+				reg.EXPECT().Push(gomock.Any(), ociStore, d, "ghcr.io/org/my-plugin:v1.0.0").
 					Return(fmt.Errorf("auth failed"))
 				return reg, ociStore
 			},
@@ -444,16 +531,16 @@ func TestPush(t *testing.T) {
 		},
 		{
 			name: "successful push",
-			opts: plugins.PushOptions{Reference: "my-tag", NoSign: true},
+			opts: plugins.PushOptions{Reference: "ghcr.io/org/my-plugin:v1.0.0", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociplugins.RegistryClient, *ociplugins.Store) {
 				ociStore, err := ociplugins.NewStore(t.TempDir())
 				require.NoError(t, err)
 				d, tagErr := ociStore.PutManifest(t.Context(), []byte(`{"schemaVersion":2}`))
 				require.NoError(t, tagErr)
-				require.NoError(t, ociStore.Tag(t.Context(), d, "my-tag"))
+				require.NoError(t, ociStore.Tag(t.Context(), d, "ghcr.io/org/my-plugin:v1.0.0"))
 
 				reg := ocimocks.NewMockRegistryClient(ctrl)
-				reg.EXPECT().Push(gomock.Any(), ociStore, d, "my-tag").Return(nil)
+				reg.EXPECT().Push(gomock.Any(), ociStore, d, "ghcr.io/org/my-plugin:v1.0.0").Return(nil)
 				return reg, ociStore
 			},
 		},
@@ -486,57 +573,179 @@ func TestPush(t *testing.T) {
 	}
 }
 
-func TestValidateOCITagOrReference(t *testing.T) {
+func TestBuild_CollisionProtection(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		tag     string
-		wantErr bool
-	}{
-		{name: "simple version", tag: "v1.0.0", wantErr: false},
-		{name: "latest", tag: "latest", wantErr: false},
-		{name: "numeric", tag: "123", wantErr: false},
-		{name: "with dots", tag: "1.2.3", wantErr: false},
-		{name: "with hyphens", tag: "my-plugin", wantErr: false},
-		{name: "with underscores", tag: "my_plugin", wantErr: false},
-		{name: "mixed alphanumeric", tag: "v1.0.0-rc.1", wantErr: false},
-		{name: "uppercase", tag: "MyTag", wantErr: false},
-		{name: "single char", tag: "a", wantErr: false},
-		{name: "max length 128 chars", tag: strings.Repeat("a", 128), wantErr: false},
-		{name: "exceeds max length 129 chars", tag: strings.Repeat("a", 129), wantErr: true},
+	t.Run("two different plugins with same bare tag do not collide", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
 
-		{name: "ghcr tagged reference", tag: "ghcr.io/stacklok/toolhive-plugins/my-plugin:v1.0.0", wantErr: false},
-		{name: "CI format tag", tag: "ghcr.io/stacklok/toolhive-plugins/my-plugin:0.0.1-dev.123_abc1234", wantErr: false},
-		{name: "docker hub reference", tag: "docker.io/library/nginx:1.25", wantErr: false},
-		{name: "localhost with port", tag: "localhost:5000/my-plugin:v1", wantErr: false},
-		{name: "digest reference", tag: "ghcr.io/org/repo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", wantErr: false},
+		d1 := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		d2 := buildTestPlugin(t, ociStore, "plugin-b", "0.1.0")
 
-		{name: "empty string", tag: "", wantErr: true},
-		{name: "contains space", tag: "invalid tag", wantErr: true},
-		{name: "contains exclamation", tag: "invalid!", wantErr: true},
-		{name: "contains hash", tag: "invalid#tag", wantErr: true},
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d1, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-b", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d2, Config: &ociplugins.PluginConfig{Name: "plugin-b"}}, nil)
 
-		{name: "space in tag of reference", tag: "ghcr.io/org/repo:invalid tag", wantErr: true},
-		{name: "empty tag after colon", tag: "ghcr.io/org/repo:", wantErr: true},
-	}
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		res1, err := svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: "v0.1.0"})
+		require.NoError(t, err)
+		assert.Equal(t, "plugin-a:v0.1.0", res1.Reference)
 
-			err := validateOCITagOrReference(tt.tag)
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "invalid OCI reference or tag")
-				var coded *httperr.CodedError
-				require.ErrorAs(t, err, &coded)
-				assert.Equal(t, http.StatusBadRequest, coded.HTTPCode())
-			} else {
-				require.NoError(t, err)
-			}
-		})
-	}
+		res2, err := svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-b", Tag: "v0.1.0"})
+		require.NoError(t, err)
+		assert.Equal(t, "plugin-b:v0.1.0", res2.Reference)
+
+		builds, err := svc.ListBuilds(t.Context())
+		require.NoError(t, err)
+		require.Len(t, builds, 2)
+		assert.ElementsMatch(t, []string{"plugin-a:v0.1.0", "plugin-b:v0.1.0"}, []string{builds[0].Tag, builds[1].Tag})
+	})
+
+	t.Run("different plugin on same explicit reference returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d1 := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		d2 := buildTestPlugin(t, ociStore, "plugin-b", "0.1.0")
+
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d1, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-b", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d2, Config: &ociplugins.PluginConfig{Name: "plugin-b"}}, nil).Times(2)
+
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
+
+		const sharedRef = "ghcr.io/org/shared:v1.0.0"
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: sharedRef})
+		require.NoError(t, err)
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-b", Tag: sharedRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+		assert.Contains(t, err.Error(), "plugin-a")
+		assert.Contains(t, err.Error(), "--force")
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-b", Tag: sharedRef, Force: true})
+		require.NoError(t, err)
+		resolved, err := ociStore.Resolve(t.Context(), sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, d2, resolved)
+	})
+
+	t.Run("rebuilding same plugin overwrites silently without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d1 := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		d2 := buildTestPlugin(t, ociStore, "plugin-a", "0.2.0")
+
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d1, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: d2, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil)
+
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: "v1.0.0"})
+		require.NoError(t, err)
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: "v1.0.0"})
+		require.NoError(t, err)
+
+		resolved, err := ociStore.Resolve(t.Context(), "plugin-a:v1.0.0")
+		require.NoError(t, err)
+		assert.Equal(t, d2, resolved)
+	})
+
+	t.Run("rebuilding same plugin over unmarked registry pull-cache tag succeeds without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		pulled := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		const sharedRef = "ghcr.io/org/plugin-a:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), pulled, sharedRef))
+
+		built := buildTestPlugin(t, ociStore, "plugin-a", "0.2.0")
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: built, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil)
+
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
+
+		res, err := svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: sharedRef})
+		require.NoError(t, err)
+		assert.Equal(t, sharedRef, res.Reference)
+
+		resolved, err := ociStore.Resolve(t.Context(), sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, built, resolved)
+		isLocal, err := oci.IsLocalBuild(t.Context(), ociStore, sharedRef)
+		require.NoError(t, err)
+		assert.True(t, isLocal)
+	})
+
+	t.Run("different plugin over unmarked registry pull-cache tag returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		pulled := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		const sharedRef = "ghcr.io/org/plugin-a:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), pulled, sharedRef))
+
+		built := buildTestPlugin(t, ociStore, "plugin-b", "0.1.0")
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-b", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: built, Config: &ociplugins.PluginConfig{Name: "plugin-b"}}, nil).Times(2)
+
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-b", Tag: sharedRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-b", Tag: sharedRef, Force: true})
+		require.NoError(t, err)
+	})
+
+	t.Run("existing unmarked non-registry tag returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociplugins.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		unmarked := buildTestPlugin(t, ociStore, "plugin-a", "0.1.0")
+		const localRef = "plugin-a:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), unmarked, localRef))
+
+		built := buildTestPlugin(t, ociStore, "plugin-a", "0.2.0")
+		p := ocimocks.NewMockPluginPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/plugins/plugin-a", gomock.Any()).
+			Return(&ociplugins.PackageResult{IndexDigest: built, Config: &ociplugins.PluginConfig{Name: "plugin-a"}}, nil).Times(2)
+
+		svc := New(WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: localRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+		_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/plugins/plugin-a", Tag: localRef, Force: true})
+		require.NoError(t, err)
+	})
 }
 
 func TestListBuilds(t *testing.T) {
@@ -567,7 +776,7 @@ func TestListBuilds(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestPlugin(t, ociStore, "my-plugin", "1.2.3")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
 
 		svc := New(WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -586,9 +795,9 @@ func TestListBuilds(t *testing.T) {
 		require.NoError(t, err)
 
 		d1 := buildTestPlugin(t, ociStore, "plugin-a", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d1, "plugin-a"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "plugin-a"))
 		d2 := buildTestPlugin(t, ociStore, "plugin-b", "2.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "plugin-b"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "plugin-b"))
 
 		svc := New(WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -614,7 +823,7 @@ func TestListBuilds(t *testing.T) {
 		pluginIndex := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","artifactType":"dev.toolhive.plugins.v1","manifests":[]}`
 		d, putErr := ociStore.PutManifest(t.Context(), []byte(pluginIndex))
 		require.NoError(t, putErr)
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "bare-plugin-tag"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "bare-plugin-tag"))
 
 		svc := New(WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -633,7 +842,7 @@ func TestListBuilds(t *testing.T) {
 		require.NoError(t, err)
 
 		pluginDigest := buildTestPlugin(t, ociStore, "real-plugin", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, pluginDigest, "real-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, pluginDigest, "real-plugin"))
 
 		// Store an index whose ArtifactType is not the plugin type. Tagging it
 		// as a local build simulates a caller that mistakenly flagged a
@@ -641,7 +850,7 @@ func TestListBuilds(t *testing.T) {
 		otherIndex := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","artifactType":"application/vnd.docker.distribution.manifest.v2","manifests":[]}`
 		otherDigest, putErr := ociStore.PutManifest(t.Context(), []byte(otherIndex))
 		require.NoError(t, putErr)
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, otherDigest, "non-plugin-tag"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, otherDigest, "non-plugin-tag"))
 
 		svc := New(WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -679,7 +888,7 @@ func TestListBuilds(t *testing.T) {
 		require.NoError(t, ociStore.Tag(t.Context(), pulled, "ghcr.io/org/pulled-plugin:v9.9.9"))
 
 		built := buildTestPlugin(t, ociStore, "built-plugin", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, built, "built-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, built, "built-plugin"))
 
 		artifacts, err := svc.ListBuilds(t.Context())
 		require.NoError(t, err)
@@ -705,7 +914,7 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestPlugin(t, ociStore, "my-plugin", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
 
 		svc := New(WithOCIStore(ociStore))
 		require.NoError(t, svc.DeleteBuild(t.Context(), "my-plugin"))
@@ -732,8 +941,8 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestPlugin(t, ociStore, "shared-plugin", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "tag-a"))
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "tag-b"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "tag-a"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "tag-b"))
 
 		svc := New(WithOCIStore(ociStore))
 		require.NoError(t, svc.DeleteBuild(t.Context(), "tag-a"))
@@ -751,7 +960,7 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestPlugin(t, ociStore, "my-plugin", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-plugin"))
 
 		require.True(t, pluginIndexContainsTaggedMarker(t, storeRoot, "my-plugin"))
 
@@ -785,15 +994,15 @@ func TestBuild_StampsLocalBuildAnnotation(t *testing.T) {
 		WithOCIStore(ociStore),
 	)
 
-	_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/some/dir", Tag: "my-plugin"})
+	_, err = svc.Build(t.Context(), plugins.BuildOptions{Path: "/some/dir", Tag: "my-plugin:v1.0.0"})
 	require.NoError(t, err)
 
 	builds, err := svc.ListBuilds(t.Context())
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
-	assert.Equal(t, "my-plugin", builds[0].Tag)
+	assert.Equal(t, "my-plugin:v1.0.0", builds[0].Tag)
 
-	assert.True(t, pluginIndexContainsTaggedMarker(t, storeRoot, "my-plugin"),
+	assert.True(t, pluginIndexContainsTaggedMarker(t, storeRoot, "my-plugin:v1.0.0"),
 		"root index.json must carry the local-build annotation for the tag")
 }
 
@@ -811,8 +1020,9 @@ func TestBuildPushRoundTrip(t *testing.T) {
 	srcStore, err := ociplugins.NewStore(t.TempDir())
 	require.NoError(t, err)
 
+	ref := "ghcr.io/test/roundtrip-plugin:v3.1.4"
 	srcDigest := buildTestPlugin(t, srcStore, "roundtrip-plugin", "3.1.4")
-	require.NoError(t, tagAsLocalBuild(t.Context(), srcStore, srcDigest, "roundtrip-plugin"))
+	require.NoError(t, oci.TagAsLocalBuild(t.Context(), srcStore, srcDigest, ref))
 
 	// Read back the built config so assertions compare against the real
 	// packaged metadata, not hardcoded strings. extractPluginOCIContent is a
@@ -826,15 +1036,8 @@ func TestBuildPushRoundTrip(t *testing.T) {
 	dstStore, err := ociplugins.NewStore(t.TempDir())
 	require.NoError(t, err)
 
-	ref := "ghcr.io/test/roundtrip-plugin:v3.1.4"
-
-	// Mock registry: Push resolves the local tag "roundtrip-plugin" to its
-	// index digest and pushes using that local reference (the digest is the
-	// authoritative handle; the tag is the local lookup key). Pull builds the
-	// same plugin into dstStore (simulating a real pull by materializing
-	// identical blobs) and tags it, mirroring content_test.go:269-276.
 	reg := ocimocks.NewMockRegistryClient(ctrl)
-	reg.EXPECT().Push(gomock.Any(), srcStore, srcDigest, "roundtrip-plugin").Return(nil)
+	reg.EXPECT().Push(gomock.Any(), srcStore, srcDigest, ref).Return(nil)
 	reg.EXPECT().Pull(gomock.Any(), dstStore, ref).
 		DoAndReturn(func(ctx context.Context, store *ociplugins.Store, _ string) (godigest.Digest, error) {
 			d := buildTestPlugin(t, store, "roundtrip-plugin", "3.1.4")
@@ -847,7 +1050,7 @@ func TestBuildPushRoundTrip(t *testing.T) {
 		WithRegistryClient(reg),
 		WithOCIStore(srcStore),
 	)
-	require.NoError(t, srcSvc.Push(t.Context(), plugins.PushOptions{Reference: "roundtrip-plugin", NoSign: true}))
+	require.NoError(t, srcSvc.Push(t.Context(), plugins.PushOptions{Reference: ref, NoSign: true}))
 
 	// Pull into destination via GetContent and verify the config matches.
 	dstSvc := New(
@@ -882,7 +1085,7 @@ func pluginIndexContainsTaggedMarker(t *testing.T, storeRoot, tag string) bool {
 		if m.Annotations[ocispec.AnnotationRefName] != tag {
 			continue
 		}
-		if m.Annotations[LocalBuildAnnotation] == "true" {
+		if m.Annotations[oci.LocalBuildAnnotation] == "true" {
 			return true
 		}
 	}

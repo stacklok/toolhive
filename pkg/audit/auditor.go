@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -96,7 +97,9 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 	}, nil
 }
 
-// Close closes the underlying log writer if it implements io.Closer.
+// Close releases the auditor's log writer if it implements io.Closer. For a
+// log file this releases the auditor's handle; the file itself closes when the
+// last auditor writing to that path is closed.
 // This should be called when the auditor is no longer needed to properly release resources.
 func (a *Auditor) Close() error {
 	return closeLogWriter(a.logWriter)
@@ -120,8 +123,9 @@ func (a *Auditor) isSSETransport() bool {
 
 // errorDetectionBufferSize is the maximum number of bytes buffered from the
 // response body for JSON-RPC error detection. JSON-RPC error responses have
-// the "error" field near the top of the object, so a small prefix is
-// sufficient. This buffer is allocated independently of IncludeResponseData.
+// the "error" field near the top of the object, and mcp.ParseMCPResponse
+// reads the prefix token by token, so the rest of the body may be cut off.
+// This buffer is allocated independently of IncludeResponseData.
 const errorDetectionBufferSize = 512
 
 // maxAuditErrorMessageLength caps the JSON-RPC error message length stored
@@ -153,11 +157,6 @@ func (rw *responseWriter) Write(data []byte) (int, error) {
 		if len(data) <= rw.auditor.config.MaxDataSize-rw.body.Len() {
 			rw.body.Write(data)
 		} else {
-			if rw.auditor.config.ShouldDetectApplicationErrors() {
-				prefix := rw.body.Bytes()
-				rw.errorDetectionBody = &bytes.Buffer{}
-				rw.errorDetectionBody.Write(prefix[:min(len(prefix), errorDetectionBufferSize)])
-			}
 			rw.body = nil
 			rw.bodyOversized = true
 		}
@@ -286,39 +285,55 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 			rw.body = &bytes.Buffer{}
 		}
 
-		// Allocate a small prefix buffer for JSON-RPC error detection,
-		// independent of IncludeResponseData. When IncludeResponseData
-		// is already true, we reuse rw.body instead of double-buffering.
-		if a.config.ShouldDetectApplicationErrors() && !a.config.IncludeResponseData {
+		// Keep the JSON-RPC error detection prefix even when response data is omitted.
+		if a.config.ShouldDetectApplicationErrors() {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
+		// Log the audit event in a defer so panics (including http.ErrAbortHandler
+		// from httputil.ReverseProxy when a client disconnects mid-response) are
+		// still audited before re-panicking to net/http.
+		defer func() {
+			duration := time.Since(startTime)
+			if rec := recover(); rec != nil {
+				outcome := OutcomeError
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					outcome = OutcomeFailure
+				}
+				a.logAuditEvent(r, rw, requestData, requestOversized, duration, outcome)
+				panic(rec)
+			}
+			a.logAuditEvent(r, rw, requestData, requestOversized, duration, "")
+		}()
+
 		// Process the request
 		next.ServeHTTP(rw, r)
-
-		// Calculate duration
-		duration := time.Since(startTime)
-
-		// Create and log the audit event
-		a.logAuditEvent(r, rw, requestData, requestOversized, duration)
 	})
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
+// When outcomeOverride is non-empty (e.g. a panic or aborted response), it
+// replaces the status-derived outcome so a cut-short 200 response is not
+// recorded as a success.
 func (a *Auditor) logAuditEvent(
-	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool, duration time.Duration,
+	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool,
+	duration time.Duration, outcomeOverride string,
 ) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 
-	// Determine outcome based on status code
-	outcome := a.determineOutcome(rw.statusCode)
+	// Determine outcome based on status code, unless overridden by a panic/abort
+	outcome := outcomeOverride
+	var denialReason string
+	if outcome == "" {
+		outcome = a.determineOutcome(rw.statusCode)
 
-	// A refusal flagged on the marker is a denial whatever its status: the
-	// authz middleware's 400 for a request it refuses before message-level
-	// authorization could run, which determineOutcome would map to a generic
-	// failure, or a vMCP call-binding refusal, which also names its reason.
-	outcome, denialReason := markedDenial(r, outcome)
+		// A refusal flagged on the marker is a denial whatever its status: the
+		// authz middleware's 400 for a request it refuses before message-level
+		// authorization could run, which determineOutcome would map to a generic
+		// failure, or a vMCP call-binding refusal, which also names its reason.
+		outcome, denialReason = markedDenial(r, outcome)
+	}
 
 	// When HTTP status indicates success, check for JSON-RPC errors
 	// hidden inside HTTP 200 responses.
@@ -484,22 +499,13 @@ func (*Auditor) determineOutcome(statusCode int) string {
 }
 
 // detectApplicationError inspects the captured response body prefix for a
-// JSON-RPC error field. It reuses rw.body when IncludeResponseData is
-// enabled to avoid double-buffering.
+// top-level JSON-RPC error. The prefix may end mid-body; ParseMCPResponse
+// still finds an error whose "error" member starts within it.
 func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPResponse {
-	var prefix []byte
-	if rw.body != nil && rw.body.Len() > 0 {
-		prefix = rw.body.Bytes()
-		if len(prefix) > errorDetectionBufferSize {
-			prefix = prefix[:errorDetectionBufferSize]
-		}
-	} else if rw.errorDetectionBody != nil && rw.errorDetectionBody.Len() > 0 {
-		prefix = rw.errorDetectionBody.Bytes()
+	if rw.errorDetectionBody == nil {
+		return nil
 	}
-	if len(prefix) > 0 && prefix[0] == '{' {
-		return mcp.ParseMCPResponse(prefix)
-	}
-	return nil
+	return mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
 }
 
 // extractSource extracts source information from the HTTP request.

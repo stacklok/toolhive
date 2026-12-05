@@ -1680,3 +1680,75 @@ func TestNewOIDCProvider_DrainsOwnClientOnFailure(t *testing.T) {
 	assert.Eventually(t, func() bool { return openConns.Load() == 0 }, 5*time.Second, 10*time.Millisecond,
 		"a failed construction must drain the client it built")
 }
+
+// TestNewOIDCProvider_TokenEndpointAuthMethod verifies that the negotiated
+// token_endpoint_auth_method controls how an OIDC client presents its
+// credentials on the code exchange and on refresh, and that a client with no
+// method keeps sending them in the body (issue #7420).
+func TestNewOIDCProvider_TokenEndpointAuthMethod(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		authMethod string
+		wantHeader bool
+		wantErr    string
+	}{
+		{name: "client_secret_basic sends credentials in Basic header",
+			authMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic, wantHeader: true},
+		{name: "client_secret_post sends credentials in body",
+			authMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost},
+		{name: "unset keeps credentials in body"},
+		{name: "unsupported method fails construction",
+			authMethod: "private_key_jwt", wantErr: `unsupported token_endpoint_auth_method "private_key_jwt"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			mock := newMockOIDCServer(t)
+			t.Cleanup(mock.Close)
+			seen := &clientOnTokenRequest{}
+			mock.tokenHandler = seen.handler
+
+			provider, err := NewOIDCProvider(ctx, &OIDCConfig{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:     testClientID,
+					ClientSecret: testClientSecret,
+					RedirectURI:  testRedirectURI,
+					Scopes:       []string{"openid"},
+				},
+				Issuer:                  mock.issuer,
+				TokenEndpointAuthMethod: tt.authMethod,
+				InsecureAllowHTTP:       true,
+				AllowPrivateIPs:         true,
+			})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+
+			check := func(step string) {
+				t.Helper()
+				seen.mu.Lock()
+				defer seen.mu.Unlock()
+				if tt.wantHeader {
+					assert.Equal(t, testClientID, seen.basicID, step)
+					assert.Equal(t, testClientSecret, seen.basicSecret, step)
+					assert.Empty(t, seen.form, "%s: client_secret must not also appear in the body", step)
+					return
+				}
+				assert.Empty(t, seen.basicID, "%s: no Basic Authorization header expected", step)
+				assert.Equal(t, testClientID, seen.formID, step)
+				assert.Equal(t, testClientSecret, seen.form, step)
+			}
+			_, err = provider.exchangeCodeForTokens(ctx, "code", "")
+			require.NoError(t, err)
+			check("code exchange")
+			_, err = provider.RefreshTokens(ctx, "refresh-token", "")
+			require.NoError(t, err)
+			check("refresh")
+		})
+	}
+}

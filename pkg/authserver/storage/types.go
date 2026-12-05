@@ -36,6 +36,7 @@ import (
 	"github.com/ory/fosite/handler/oauth2"
 	"github.com/ory/fosite/handler/pkce"
 
+	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	authsession "github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
@@ -127,6 +128,20 @@ var (
 func notFoundRFC6749Error(hint string) *fosite.RFC6749Error {
 	return fosite.ErrNotFound.WithHint(hint).WithWrap(ErrNotFound)
 }
+
+// recentRotationWindow is how long after a refresh token is rotated that
+// presenting it is still answered as "not found" instead of as reuse. A
+// parallel refresh that read the token just before the winner rotated it
+// lands in this window, and must not revoke the grant.
+const recentRotationWindow = 5 * time.Second
+
+// revokedGrantTTL is how long the marker for a revoked grant lives. A refresh
+// token row never lives longer than the longest refresh token lifespan the
+// server accepts (server.MaxRefreshTokenLifespan, 30 days). The marker is
+// written when reuse is detected and can precede a refresh token stored just
+// after it, so it carries one extra hour. Markers are tiny and written only
+// when reuse is detected, so the generous lifetime costs little.
+const revokedGrantTTL = server.MaxRefreshTokenLifespan + time.Hour
 
 // DefaultPendingAuthorizationTTL is the default TTL for pending authorization requests.
 const DefaultPendingAuthorizationTTL = 10 * time.Minute
@@ -405,6 +420,14 @@ type RememberedConsentStorage interface {
 	GetClientApproval(ctx context.Context, userID, clientID string) (*ClientApproval, error)
 }
 
+// ConnectTarget names the upstream provider a connect authorization connects.
+// It is a struct, not a bare string, so the record can carry more about the
+// target without a shape change.
+type ConnectTarget struct {
+	// Provider is the configured name of the upstream to connect.
+	Provider string
+}
+
 // PendingAuthorization tracks a client's authorization request while they
 // authenticate with the upstream IDP.
 type PendingAuthorization struct {
@@ -517,6 +540,13 @@ type PendingAuthorization struct {
 	// access_denied, creating nothing, when it is not. Callers that connect a
 	// downstream provider for a signed-in user should set ResolvedUserID.
 	SingleLeg bool
+
+	// Connect marks an authorization started by the connect entry point
+	// (GET /oauth/connect) instead of by an OAuth client. It is set on both legs
+	// of a connect started by that entry point. A connect record has no
+	// ClientID, RedirectURI or consent stage. Nil for every other authorization,
+	// including records written before the field existed.
+	Connect *ConnectTarget
 
 	// ChainUpstreams is the ordered, effective set of upstream provider names this
 	// authorization must walk, always led by the required first upstream. It is
@@ -1704,6 +1734,14 @@ type Storage interface {
 	// accepts an accessSignature to link refresh tokens to their access tokens for rotation.
 	// RotateRefreshToken uses requestID to invalidate both the refresh token and all
 	// related access tokens from the same authorization grant.
+	//
+	// Rotation leaves a tombstone, not a gap, and only the first rotation of a
+	// token wins; a second returns fosite.ErrSerializationFailure and changes
+	// nothing. GetRefreshTokenSession on a rotated token returns a not-found error
+	// during the first recentRotationWindow after rotation, then a requester
+	// holding only the request ID together with fosite.ErrInactiveToken, which
+	// makes fosite revoke the grant. DeleteRefreshTokenSession on a rotated token
+	// returns nil and keeps the tombstone, so a replay always re-runs the revocation.
 	oauth2.RefreshTokenStorage
 
 	// TokenRevocationStorage provides token revocation per RFC 7009. RevokeAccessToken
@@ -1724,4 +1762,14 @@ type Storage interface {
 	// Close releases any resources held by the storage implementation.
 	// This should be called when the storage is no longer needed.
 	Close() error
+}
+
+// cloneConnectTarget returns a copy of c, so a stored record never shares the
+// pointer with a caller's.
+func cloneConnectTarget(c *ConnectTarget) *ConnectTarget {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	return &cp
 }

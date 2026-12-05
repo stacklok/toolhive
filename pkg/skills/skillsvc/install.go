@@ -12,10 +12,9 @@ import (
 	"strings"
 	"time"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
-
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -60,16 +59,16 @@ func (s *service) Install(ctx context.Context, opts skills.InstallOptions) (*ski
 	}
 
 	// When the caller supplies `version` separately and the name is a tag-less
-	// OCI-like reference (contains '/' but no ':' or '@'), splice the version
-	// in as the tag. Without this, parseOCIReference + qualifiedOCIRef would
-	// default the pull to ":latest" and silently drop opts.Version. An
-	// explicit tag in the name still wins (we only splice when none is set).
-	// Git references are unaffected: the git:// prefix contains "://".
+	// OCI-like reference (contains '/'), splice the version in as the tag.
+	// Without this, oci.ParseRef would default the reference to ":latest" and
+	// silently drop opts.Version. An explicit tag or digest in the name still
+	// wins (we only splice when none is set). Git references are unaffected.
 	if opts.Version != "" &&
 		!gitresolver.IsGitReference(opts.Name) &&
-		strings.ContainsRune(opts.Name, '/') &&
-		!strings.ContainsAny(opts.Name, ":@") {
-		opts.Name = opts.Name + ":" + opts.Version
+		strings.ContainsRune(opts.Name, '/') {
+		if parsed, parseErr := oci.ParseRef(opts.Name); parseErr == nil && !parsed.HasExplicitTag && !parsed.IsDigest() {
+			opts.Name = opts.Name + ":" + opts.Version
+		}
 	}
 
 	if scope == skills.ScopeProject {
@@ -109,7 +108,12 @@ func (s *service) installLocked(
 		git: func(ctx context.Context, _ string) (*skills.InstallResult, error) {
 			return s.installFromGit(ctx, &opts, scope, originalName, deps, alreadyLocked, constraints)
 		},
-		oci: func(ctx context.Context, ref nameref.Reference) (*skills.InstallResult, error) {
+		local: func(ctx context.Context, ref oci.Reference) (*skills.InstallResult, error) {
+			return s.installFromLocalRef(
+				ctx, &opts, scope, originalName, deps, alreadyLocked, ref, constraints,
+			)
+		},
+		oci: func(ctx context.Context, ref oci.Reference) (*skills.InstallResult, error) {
 			result, err := s.installFromOCI(
 				ctx, &opts, scope, originalName, deps, alreadyLocked, ref, constraints,
 			)
@@ -193,6 +197,7 @@ func (s *service) installByName(
 		}
 		applyDecisionToOpts(&opts, decision)
 	}
+	opts.RequiresMode = skills.RequiresModeFromLayer(opts.LayerData)
 
 	result, err := s.installWithExtraction(ctx, opts, scope)
 	if err != nil {
@@ -255,7 +260,7 @@ func (s *service) installFromResolvedRegistry(
 		slog.Info("resolved skill from registry (OCI)", "name", opts.Name, "oci_reference", resolved.OCIRef.String())
 		opts.Name = resolved.OCIRef.String()
 		return s.installFromOCI(
-			ctx, &opts, scope, originalName, deps, alreadyLocked, resolved.OCIRef, constraints,
+			ctx, &opts, scope, originalName, deps, alreadyLocked, *resolved.OCIRef, constraints,
 		)
 	case resolved.GitURL != "":
 		slog.Info("resolved skill from registry (git)", "name", opts.Name, "git_url", resolved.GitURL)
@@ -342,6 +347,7 @@ func (s *service) mergeRequiredByOnly(
 		Unsigned:          e.Unsigned,
 		RequiredByParent:  opts.RequiredByParent,
 		PreserveExplicit:  true,
+		Embedded:          e.Embedded,
 	}); err != nil {
 		return nil, fmt.Errorf("merging RequiredBy for shared dependency %q: %w", skillName, err)
 	}
@@ -413,6 +419,12 @@ func (s *service) installAndRegister(
 		return nil, errors.Join(fmt.Errorf("registering skill in group: %w", err), rollback(false))
 	}
 	addedToGroup = added
+
+	if !lockScoped && opts.RequiresMode == skills.RequiresModeEmbedded {
+		if err := s.embedForUser(ctx, opts, result.Skill); err != nil {
+			return nil, errors.Join(fmt.Errorf("embedding dependencies: %w", err), rollback(false))
+		}
+	}
 
 	if lockScoped {
 		var expected *lockfile.Entry

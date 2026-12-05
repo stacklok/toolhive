@@ -420,3 +420,19 @@ func containsSubstring(strs []string, substr string) bool {
 	}
 	return false
 }
+
+func TestValidateSkillDir_UnknownRequiresModeWarns(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "my-skill")
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "SKILL.md"),
+		[]byte("---\nname: my-skill\ndescription: test\ntoolhive.requires-mode: inline\n---\n# body\n"), 0o600))
+
+	result, err := ValidateSkillDir(dir)
+	require.NoError(t, err)
+	var rules []string
+	for _, f := range result.Findings {
+		rules = append(rules, f.Rule)
+	}
+	assert.Contains(t, rules, RuleUnknownRequiresMode)
+}

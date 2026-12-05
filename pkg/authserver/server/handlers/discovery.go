@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 
 	"github.com/ory/fosite"
 
@@ -114,6 +115,7 @@ func (h *Handler) buildOAuthMetadata() sharedobauth.AuthorizationServerMetadata 
 
 		// OPTIONAL
 		GrantTypesSupported:                        h.grantTypesSupported(),
+		AuthorizationGrantProfilesSupported:        slices.Clone(h.config.AuthorizationGrantProfiles),
 		TokenEndpointAuthMethodsSupported:          h.tokenEndpointAuthMethodsSupported(),
 		TokenEndpointAuthSigningAlgValuesSupported: h.tokenEndpointAuthSigningAlgorithms(),
 

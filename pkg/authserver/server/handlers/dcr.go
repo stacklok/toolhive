@@ -61,7 +61,7 @@ func (h *Handler) RegisterClientHandler(w http.ResponseWriter, req *http.Request
 	if err := json.NewDecoder(req.Body).Decode(&dcrReq); err != nil {
 		writeDCRError(w, http.StatusBadRequest, &registration.DCRError{
 			Error:            registration.DCRErrorInvalidClientMetadata,
-			ErrorDescription: "invalid JSON request body",
+			ErrorDescription: decodeErrorDescription(err),
 		})
 		return
 	}
@@ -425,4 +425,18 @@ func capacityRetryAfterSeconds(err error) int {
 		return 1
 	}
 	return max(int((capErr.RetryAfter+time.Second-1)/time.Second), 1)
+}
+
+// decodeErrorDescription names the inline jwks checks that run while the
+// request body is decoded, so a client sending a private key or an oversized
+// key set learns why, and reports any other decode failure generically.
+func decodeErrorDescription(err error) string {
+	switch {
+	case errors.Is(err, oauthproto.ErrPrivateJWKMember):
+		return "jwks must contain valid public signing keys"
+	case errors.Is(err, oauthproto.ErrInlineJWKSTooLarge):
+		return err.Error()
+	default:
+		return "invalid JSON request body"
+	}
 }

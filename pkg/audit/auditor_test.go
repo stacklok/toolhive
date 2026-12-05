@@ -1315,6 +1315,88 @@ func TestMiddlewareDetectsJSONRPCErrors(t *testing.T) {
 	})
 }
 
+// TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer covers responses the
+// detection prefix cannot hold in full, with and without IncludeResponseData,
+// whose rw.body keeps only writes that fit under MaxDataSize.
+func TestMiddlewareDetectsJSONRPCErrorsBeyondBuffer(t *testing.T) {
+	t.Parallel()
+
+	// errorBody returns a JSON-RPC error response of exactly size bytes.
+	errorBody := func(size int) string {
+		const envelope = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":""}}`
+		return `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` +
+			strings.Repeat("a", size-len(envelope)) + `"}}`
+	}
+
+	// wantMessage is false when the message is cut off by the buffer and is
+	// recorded empty.
+	tests := []struct {
+		name        string
+		writes      []string
+		wantOutcome string
+		wantMessage bool
+	}{
+		{name: "error one byte under the buffer", writes: []string{errorBody(errorDetectionBufferSize - 1)}, wantOutcome: OutcomeApplicationError, wantMessage: true},
+		{name: "error filling the buffer", writes: []string{errorBody(errorDetectionBufferSize)}, wantOutcome: OutcomeApplicationError, wantMessage: true},
+		{name: "error one byte over the buffer", writes: []string{errorBody(errorDetectionBufferSize + 1)}, wantOutcome: OutcomeApplicationError, wantMessage: true}, // only the closing brace is cut
+		{name: "error larger than MaxDataSize", writes: []string{errorBody(2048)}, wantOutcome: OutcomeApplicationError},
+		{
+			name: "error written in chunks past MaxDataSize",
+			writes: func() []string {
+				body := errorBody(1200)
+				return []string{body[:300], body[300:]}
+			}(),
+			wantOutcome: OutcomeApplicationError,
+		},
+		{
+			name:        "error after leading whitespace",
+			writes:      []string{"\n" + errorBody(100)},
+			wantOutcome: OutcomeApplicationError,
+			wantMessage: true,
+		},
+		{
+			name: "large result with a nested error key",
+			writes: []string{`{"jsonrpc":"2.0","id":1,"result":{"error":{"code":-32000,"message":"x"},"text":"` +
+				strings.Repeat("a", 2048) + `"}}`},
+			wantOutcome: OutcomeSuccess,
+		},
+	}
+
+	for _, includeResponseData := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("%s/includeResponseData=%t", tt.name, includeResponseData), func(t *testing.T) {
+				t.Parallel()
+				auditor, logBuf := newBufferAuditorWithConfig(t, &Config{IncludeResponseData: includeResponseData, MaxDataSize: 1024})
+				handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					for _, chunk := range tt.writes {
+						_, err := w.Write([]byte(chunk))
+						require.NoError(t, err)
+					}
+				})
+
+				rr := httptest.NewRecorder()
+				auditor.Middleware(handler).ServeHTTP(rr, newToolsCallRequest())
+
+				assert.Equal(t, strings.Join(tt.writes, ""), rr.Body.String())
+				events := decodeAuditEvents(t, logBuf)
+				require.Len(t, events, 1)
+				assert.Equal(t, tt.wantOutcome, events[0]["outcome"])
+				if tt.wantOutcome == OutcomeApplicationError {
+					extra, ok := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+					require.True(t, ok, "metadata.extra missing")
+					assert.EqualValues(t, -32000, extra["jsonrpc_error_code"])
+					if tt.wantMessage {
+						assert.NotEmpty(t, extra["jsonrpc_error_message"])
+					} else {
+						assert.Empty(t, extra["jsonrpc_error_message"])
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestAuditLoggerLevelFormat(t *testing.T) {
 	t.Parallel()
 

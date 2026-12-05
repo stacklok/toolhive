@@ -133,7 +133,7 @@ func testSkillClientIntegrations() []clientAppConfig {
 		{
 			ClientType:        Antigravity,
 			SupportsSkills:    true,
-			SkillsGlobalPath:  []string{".agents", "skills"},
+			SkillsGlobalPath:  []string{".gemini", "config", "skills"},
 			SkillsProjectPath: []string{".agents", "skills"},
 		},
 		{
@@ -528,7 +528,7 @@ func TestGetSkillPath(t *testing.T) {
 			client:    Antigravity,
 			skillName: "my-skill",
 			scope:     skills.ScopeUser,
-			wantPath:  filepath.Join(testHomeDir, ".agents", "skills", "my-skill"),
+			wantPath:  filepath.Join(testHomeDir, ".gemini", "config", "skills", "my-skill"),
 		},
 		{
 			name:        "ScopeProject Antigravity with explicit root",

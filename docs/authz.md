@@ -129,7 +129,9 @@ the caller can see but that is not served now, for its health status or because 
 that kind of item failed for now, gets **HTTP 503**. The 403 `server_not_found` and the
 503 for a backend's health status run the same authorization checks, over every
 backend's items, whichever backend they name, so the time they take does not tell which
-backends exist. While no backend of a non-empty group
+backends exist. A backend the user has not connected, which vMCP keeps
+with no items, counts as discovered, so when every backend is in that state, and
+sign-in tools are off, the answer is 403 `server_not_found`. While no backend of a non-empty group
 can be discovered, a valid list call that has to discover backends gets **HTTP 503**,
 whatever backend it names; a caller whose view is still cached is answered from it. None
 of these uses up the token. Before its `exp`, such a token may also send, to the MCP endpoint:
@@ -236,6 +238,79 @@ for the binding rules and upgrade requirements.
 
 See the [Virtual MCP architecture](arch/10-virtual-mcp-architecture.md#authorization-enforcement-core-admission-seam--pre-dispatch-gate)
 for details.
+
+### Incoming scope challenges for vMCP embedders
+
+Go applications embedding vMCP can require incoming-token scopes for individual
+direct tools through `server.Config.ScopeAuthorization` and configure refusal
+encoding through the separate `ScopeChallenge` field. Existing deployments leave
+these fields unset. Standalone YAML, CLI, and operator configuration do not expose
+this feature yet.
+
+Rules use exact final advertised tool names. All configured scopes are required;
+unmapped tools retain their existing behavior. Scopes come from the current
+validated identity, using the selected claim (`scope` by default). Cedar runs
+first: its denials remain ordinary authorization failures. Otherwise permitted
+tools remain discoverable when only upgradeable scopes are missing, and a denied
+call never executes the backend tool.
+
+Configure these fields on an existing authenticated `server.Config`:
+
+```go
+cfg.ScopeAuthorization = &vmcp.ScopeAuthorizationConfig{
+	Tools: map[string]vmcp.OAuthScopeSet{
+		"create_issue": {"issues.write"},
+	},
+}
+cfg.ScopeChallenge = &server.ScopeChallengeConfig{
+	ResourceURL:  "https://gateway.example/mcp",
+	ResponseMode: "auto",
+	ToolResultClients: []server.ScopeClientProfile{
+		{Name: "example-client", Version: "1.2.3"},
+	},
+}
+```
+
+The example client name and version are illustrative, not a verified product
+profile. Add only client versions whose authentication behavior you have tested.
+Matching is case sensitive. The table accepts at most 64 distinct name/version
+pairs, with each name and version containing 1–128 bytes and not being blank.
+`ResourceURL` must be the canonical public HTTP(S) gateway resource URL, without
+credentials, query, or fragment. Authentication middleware and a protected-resource
+metadata handler must also be configured. `server.New` wires the policy into the
+core; applications using `core.New` and `server.Serve` separately must supply the
+same policy to both. Composite workflows, optimizer, and code mode cannot be
+combined with this feature.
+
+| `ResponseMode` | Insufficient-scope response |
+| --- | --- |
+| Empty or `http` | HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope"`, the complete required scope set, and the gateway's `resource_metadata` URL |
+| `tool-result` | HTTP 200 error tool result with `isError: true` and `_meta["mcp/www_authenticate"]` |
+| `auto` | Tool-result encoding only for an exact configured client name/version match; HTTP 403 otherwise |
+
+In `auto`, Legacy clients use the profile captured during initialization and
+retained in session metadata. Existing sessions without that metadata use HTTP
+403; reinitialize to capture a profile. Modern clients use the current request's
+`_meta["io.modelcontextprotocol/clientInfo"]`. Missing, malformed, or unrecognized
+information falls back to HTTP 403. The two forced modes do not use the profile
+table for selection.
+Selection does not use User-Agent guesses or authorization-server routing, so
+clients with different response requirements can share one gateway URL. Profile
+matching never grants access or caches token scopes.
+
+Client metadata is self-reported. The [MCP schema](https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/main/schema/2026-07-28/schema.ts)
+discourages changing behavior based on it; `auto` is an explicit compatibility
+exception that changes only refusal encoding. It cannot distinguish clients that
+provide no usable identifying information. Both refusal encodings audit as
+`denied`, and the gateway never retries a denied tool call automatically.
+
+Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
+every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
+requires discovery metadata as well as runtime authentication metadata to trigger
+tool-level sign-in. [Claude scope step-up](https://claude.com/docs/connectors/building/lazy-authentication#ask-for-more-scope-with-403)
+uses HTTP 403 with the scope challenge. These contracts motivate the encodings;
+wire tests alone do not establish real-client UI compatibility. Verify the prompt,
+scope upgrade, and retry with the specific client products and versions you use.
 
 ## Configure authorization
 
@@ -361,7 +436,10 @@ Deployment, Service and authorization ConfigMap keep their last valid
 configuration in the meantime.
 
 Inline policies on `MCPServer` and `VirtualMCPServer`, and policies in a
-referenced ConfigMap, are not size-checked.
+referenced ConfigMap, are not size-checked. A referenced ConfigMap written in
+YAML may use anchors and aliases (`&name`, `*name`, `<<:` merge keys), but the
+operator rejects it as malformed if expanding every alias would make the
+config larger than 1 MiB.
 
 For large allowlists, use group or claim membership, or `entitiesJson`,
 instead of listing every value in a policy. Do not split a `forbid ... unless`
@@ -553,6 +631,86 @@ backend because workflow steps are not authorized as separate top-level tool
 calls. Express backend restrictions as conditions on `permit` policies and
 authorize composite tools separately by their `Tool` entity.
 
+##### The sign-in tool of a backend the user has not connected
+
+When an embedder enables sign-in tools, vMCP lists a sign-in tool for a backend
+whose user has not connected their account (see
+[Virtual MCP](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends)).
+Cedar sees it as any other tool: `Tool::"github_sign_in"` with the parent
+`Backend::"github"`. It declares no annotations, so a call to it is evaluated
+with the MCP default hints (see
+[Tool annotation attributes](#tool-annotation-attributes)). Listing it needs
+`read_tool` and calling it needs `call_tool`, as for any tool. The answer vMCP gives to a call
+without a call-bound token for the sign-in name of a backend that is no longer
+pending ("No sign-in is pending") is authorized the same way, as a tool of the
+backend, so the permits below cover it. A caller with nothing admitted on the
+backend gets the unknown-tool answer unless a policy refuses the call.
+
+Prefer a permit scoped to the backend. It covers the backend's real tools and its
+sign-in tool, and only for the users you name:
+
+```plain
+permit(
+  principal in THVGroup::"github-users",
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource in Backend::"github"
+);
+```
+
+Policies that admit tools by annotation do not list the sign-in tool, because it
+declares none. Users then see no sign-in tool for that backend. To show it, add a
+permit for its name with the same principal condition as the backend's other
+permits:
+
+```plain
+permit(
+  principal in THVGroup::"github-users",
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource in Backend::"github"
+) when { resource.name == "github_sign_in" };
+```
+
+A `forbid` keyed on the default hints, such as the destructive-tool `forbid` in
+[Tool annotation attributes](#tool-annotation-attributes), also refuses calls to
+the sign-in tool, because the tool declares no hints and is evaluated with the
+defaults. A `permit` cannot override a `forbid`, so exempt the sign-in tool in the
+`forbid` itself:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource)
+when { resource has destructiveHint && resource.destructiveHint == true }
+unless { resource.name == "github_sign_in" };
+```
+
+A policy that lists tool names admits the sign-in tool only when the list names
+it:
+
+```plain
+permit(
+  principal,
+  action in [Action::"call_tool", Action::"read_tool"],
+  resource
+) when { [Tool::"search", Tool::"github_sign_in"].contains(resource) };
+```
+
+A name-based permit must carry the same principal condition as the permits for
+the backend's other tools. Otherwise users who cannot use the backend still see
+its sign-in tool. Avoid an unscoped `resource.name like "*_sign_in"` when
+backends differ in who may use them, because it shows every backend's sign-in
+tool to every user it matches.
+
+A hint-based `forbid`, such as the guarded `destructiveHint` rule in
+[Tool annotation attributes](#tool-annotation-attributes), lists the sign-in
+tool but refuses calls to it, because the default hints make it destructive. A
+permit cannot override a forbid, so exempt the sign-in tool in the forbid
+itself:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  resource has destructiveHint && resource.destructiveHint == true
+} unless { resource.name == "github_sign_in" };
+```
+
 ##### Allow a specific prompt
 
 ```plain
@@ -687,7 +845,7 @@ A filtered method's response that the filter cannot read as labeled is not forwa
 - A body, labeled `application/json` or not, that carries a result outside a clean JSON-RPC response, or names a `result` the decoder cannot read (such as one nested past `encoding/json`'s depth limit), gets HTTP 500 with a generic JSON-RPC internal error, served as `application/json`. The error carries the request id, or the body's own top-level id when the request has none.
 - An SSE event with a lone CR line break, whose data could carry a result when split at that CR, is replaced with one `data:` line carrying a JSON-RPC error with the request id. Clients disagree on whether a lone CR ends a line, so the filter cannot know which data the client will read.
 
-The SSE transport (`--transport sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. Each event is filtered as it arrives, with the filter chosen from the result's shape:
+The SSE transport (`--transport sse`, or `stdio` with `--proxy-mode sse`) and the GET stream of streamable HTTP filter list answers on the event stream. The middleware wraps every `GET`, so this applies to each GET it sees. The proxy in front of `sse` and `streamable-http` workloads refuses any method other than `GET`, `POST`, `DELETE`, `OPTIONS` and `HEAD`, matched case-sensitively, and refuses `DELETE` for `sse` workloads. It also answers `502 Bad Gateway` in place of a 2xx `text/event-stream` response to a method that should not receive one: anything but `GET` for `sse` workloads, and `OPTIONS`, `DELETE` or `HEAD` for other transports. A backend that serves its stream whatever the method therefore cannot hand it out under another one. Each event is filtered as it arrives, with the filter chosen from the result's shape:
 
 - A list answer (tools, prompts, resources, resource templates, skills) is filtered by policy.
 - A `find_tool` answer is filtered.
@@ -695,6 +853,8 @@ The SSE transport (`--transport sse`) and the GET stream of streamable HTTP filt
 - A tool name under a member with another key, such as `related`, is not checked.
 - A result that is not a clean JSON-RPC response, carries more than one list, or is ambiguous fails closed with a JSON-RPC error that carries the request id.
 - Other results pass through unchanged.
+
+On the stream, only a `tools/list` answer updates the tool annotations (such as `readOnlyHint`) that `tools/call` policies read, and only for the stream's own session. A `find_tool` answer is filtered there but does not update them, because any tool's output can take its shape. On the POST path, the answer to a call to `find_tool` does update them.
 
 Permissions are taken from the request that opens the stream, and each event is checked against the authorizer as it arrives. A change to the caller's role or token takes effect when the client reconnects, not mid-stream.
 
@@ -848,6 +1008,64 @@ Both approaches work and can be used to make authorization decisions based on
 the client's identity. This policy allows only clients with the name "John Doe"
 to call the weather tool.
 
+#### Multi-valued claims
+
+Identity providers disagree on the shape of list-like claims: some send `scp`
+or `scope` as a JSON array, others as a space-delimited string. List such claims
+in `multi_valued_claims` to normalize them. Each listed claim is exposed to
+Cedar in two forms: `claim_<name>` as a space-delimited string and
+`claimset_<name>` as a Cedar Set of the claim's elements.
+
+```json
+{
+  "version": "1.0",
+  "type": "cedarv1",
+  "cedar": {
+    "multi_valued_claims": ["scope"],
+    "policies": [
+      "permit(principal, action == Action::\"call_tool\", resource == Tool::\"weather\") when { principal has claimset_scope && principal.claimset_scope.contains(\"weather:read\") };"
+    ],
+    "entities_json": "[]"
+  }
+}
+```
+
+Only list claims whose elements never contain spaces, such as OAuth scopes.
+Do not list group or role claims: a string value is split on spaces, so a
+`groups` claim of `"Domain Admins"` becomes the elements `Domain` and `Admins`,
+and `principal.claimset_groups.contains("Admins")` would permit a caller who is
+not in `Admins`.
+
+Prefer `claimset_<name>` with `.contains`, `.containsAll`, or `.containsAny`
+for exact-element membership. A `like` pattern on the joined `claim_<name>`
+string can substring-match (`"*Mail.Read*"` also matches `Mail.ReadWrite`).
+
+The operator CRDs expose the same list as `multiValuedClaims` on
+`authzConfig` (MCPServer, MCPRemoteProxy, and VirtualMCPServer
+`incomingAuth.authzConfig`). When the authz source is a ConfigMap, a non-empty
+spec list replaces the ConfigMap's `multi_valued_claims`; an empty or unset
+spec list leaves the ConfigMap value in place.
+
+Earlier releases silently ignored `multi_valued_claims` for VirtualMCPServer.
+Deployments that already list it (for example through an `MCPAuthzConfig` or
+ConfigMap shared with an MCPServer) see these changes on upgrade:
+
+- Policies on `claimset_<name>`, which previously always denied, start
+  permitting as written.
+- For IdPs that emit a listed claim as a JSON array (for example Okta `scp`),
+  `claim_<name>` changes from a Cedar Set to a space-joined string. Claims
+  already emitted as space-delimited strings (Entra `scp`, Keycloak `scope`)
+  are unchanged. Two kinds of policy on a listed array claim are affected:
+  - Set operations such as `principal.claim_scp.contains("x")`,
+    `.containsAll`, `.containsAny`, or `.isEmpty()` now hit a Cedar type error
+    and deny. Move them to `claimset_<name>` before upgrading.
+  - `like`/substring patterns now match against the joined string and can
+    grant more than intended. Audit them before upgrading.
+- The vmcp config loader rejects unknown keys. If the operator is upgraded
+  while a VirtualMCPServer pins an older vmcp image and the list is set, the
+  older vmcp fails to start on the new `multiValuedClaims` key. Upgrade the
+  vmcp image together with the operator.
+
 #### Knowing where a claim came from
 
 Claims do not always come from the same place. When `primaryUpstreamProvider` is
@@ -861,9 +1079,9 @@ principal and the context, naming the trust root behind the claims:
 | Value | Meaning |
 | --- | --- |
 | `request` | No `primaryUpstreamProvider` is configured. Claims come from the request's token, and no provenance was ever demanded. |
-| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
+| `upstream:<provider>` | Claims come from that upstream's access token, with any claim it omits filled from the same upstream's id_token — or, when the access token is opaque, from that id_token alone (see [Claims from the upstream id_token](#claims-from-the-upstream-id_token)). |
 | `request:no-upstream-session` | The validated embedded-auth-server token was proven to have been minted with no upstream login, so no upstream credential can exist for it. |
-| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, so evaluation degraded to the request token's claims. |
+| `request:upstream-opaque` | An upstream credential exists but is an opaque OAuth 2.0 access token whose claims cannot be read, and that upstream has no stored id_token to read instead (a pure OAuth 2.0 upstream), so evaluation degraded to the request token's claims. |
 
 Where a fallback value comes from is covered under [What the fallback claims
 actually are](#what-the-fallback-claims-actually-are) below.
@@ -880,7 +1098,52 @@ permit(principal, action == Action::"call_tool", resource == Tool::"deploy") whe
 
 The attribute is written after claim prefixing and its name does not start with
 `claim_`, so a token carrying a claim named `thv_claim_source` becomes
-`claim_thv_claim_source` and cannot spoof its own provenance.
+`claim_thv_claim_source` and cannot spoof its own provenance. Only an
+administrator can set it otherwise: a `Client` entity in `entities_json` that
+declares `thv_claim_source` pins `principal.thv_claim_source` for that client
+(see [Entity attributes](#entity-attributes)). `context.thv_claim_source` always
+reflects the request.
+
+##### The calling client and its scopes
+
+Under a pinned `primaryUpstreamProvider`, the `claim_` attributes come from the
+upstream's tokens, which do not carry the `client_id` or the granted scopes of
+the token the MCP client presented. Worse, an upstream JWT access token can carry
+a `client_id` of its own — ToolHive's registration at that upstream, not the MCP
+client — so `claim_client_id` is either absent or means something else. Two
+attributes therefore always describe the token the client presented, on the
+principal and the context, whatever `thv_claim_source` says:
+
+| Attribute | Type | Value |
+| --- | --- | --- |
+| `thv_client_id` | String | The presented token's `client_id` claim. Absent when the claim is missing, empty, or not a string. |
+| `thv_scopes` | Set of String | The presented token's granted scopes, from `scope` (a space-delimited string) or `scp` (a list, which is what ToolHive's authorization server issues). When both are present, `scope` is used and `scp` is ignored. Absent when neither is present as a string or list. |
+
+They work identically on every path, so rules about which client is calling
+belong on them rather than on `claim_client_id` or `claim_scp`:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  principal has thv_client_id && principal.thv_client_id == "untrusted-cli"
+};
+
+permit(principal, action == Action::"call_tool", resource == Tool::"deploy") when {
+  principal has thv_scopes && principal.thv_scopes.contains("mcp:deploy")
+};
+```
+
+Like `thv_claim_source`, they are written after claim prefixing, so a claim
+named `thv_client_id` in either the presented or an upstream token becomes
+`claim_thv_client_id` and cannot set them. As with `thv_claim_source`, a
+`Client` entity in `entities_json` that declares either attribute pins the
+principal's value, while the `context` values always reflect the request.
+
+The values are whatever the validated presented token asserts. With the
+embedded authorization server that is ToolHive's own token, and `client_id` is
+the registered MCP client. With no `primaryUpstreamProvider` the presented token
+may come from a third-party IdP, so `thv_client_id` is that IdP's `client_id`
+claim; an IdP that names the client in another claim (`azp`, `cid`) leaves it
+absent.
 
 ##### Claims from the upstream id_token
 
@@ -911,7 +1174,8 @@ roles and client scopes on that registration.
   `sid`, `client_id`, `typ`, `token_use`, `uti`, `rh`, `idtyp`, `ver`, `cnf`,
   `appid`, `appidacr`, `azpacr`, `cid`, `gty`, `allowed-origins`,
   `session_state`, `xms_cc`, `acrs`), the delegated grant (`scope`, `scp`,
-  `act`, `may_act`, `authorization_details`), and `sub`.
+  `act`, `may_act`, `authorization_details`), and `sub` (except for an opaque
+  access token, below).
 - **Group and role claims come from one token**: if the access token carries
   a list under any claim group extraction reads (`group_claim_name`,
   `role_claim_name` — `groupClaimName` and `roleClaimName` on the operator CRDs
@@ -931,7 +1195,9 @@ roles and client scopes on that registration.
 - **Freshness**: the id_token is used even after it expires. An expired one
   triggers an upstream refresh, and Entra ID, Okta, Auth0 and Keycloak return a
   new id_token on refresh when `openid` was requested, so filled groups track
-  the provider at about the id_token's lifetime. A provider that does not rotate
+  the provider at about the id_token's lifetime. Google also returns one when
+  `openid` was granted, but does not guarantee the same claims on it; see
+  "Opaque access tokens" below. A provider that does not rotate
   it, or a refresh that fails, leaves the old one in place for as long as the
   session is kept alive; the refresh-token lifespan is renewed on every refresh,
   so it bounds only idle sessions.
@@ -944,6 +1210,79 @@ roles and client scopes on that registration.
   keeping groups out of the id_token closes that case. Microsoft also advises against relying on an id_token returned by a
   refresh for authorization, so on Entra ID prefer group and role claims in the
   access token.
+
+**Opaque access tokens.** When the upstream's access token is not a JWT
+(Google's `ya29.…`, GitHub's `gho_…`), it has no claims to fill, so the same
+upstream's id_token is the whole claim source: its `sub` claim becomes the
+principal, and its other claims pass the same "never filled" list. That is the raw
+`sub` claim, as on the JWT path, even for an `oidc` upstream whose `subjectClaim`
+(for example `oid`) keys users by another claim. The request is still
+labelled `upstream:<provider>`, and the id_token is still used after it expires.
+A stored id_token that cannot be parsed denies the request rather than falling
+back, since falling back would silently change the principal. Only an upstream
+with no stored id_token at all falls back to `request:upstream-opaque`.
+
+Google returns a new id_token on refresh only when the `openid` scope was
+granted, and its OpenID Connect reference does not promise the same claims on a
+refreshed token. `sub` is always present and `hd` appears for Google Workspace
+users, but `name` and `picture` are "never guaranteed to be present", and
+`email` is documented only for requests that include the `email` scope. Because
+a rotated id_token replaces the stored one whole, a claim the refreshed token
+omits disappears from Cedar mid-session, about an hour in. A `has`-guarded
+permit on `claim_name` (or `claim_email`) can therefore start denying after the
+first refresh. For Google, key policies on `sub` and `hd`. Check the claim keys
+in the DEBUG `Resolved JWT claim keys for Cedar evaluation` line before and
+after a refresh before relying on any other claim.
+
+**A pinned upstream other than the first.** The auth server ties only the
+first upstream's login to the ToolHive user. A later upstream is a
+connect-this-backend leg, and the account behind it is whatever account the
+user signs in with there, possibly a personal one. When a `VirtualMCPServer`
+pins such an upstream, the principal and every `claim_*` come from that
+account. A `forbid` keyed on the first upstream's email or subject does not fire
+for it. This is the same on the JWT path; it is the meaning of pinning a
+provider, not a property of opaque tokens.
+
+An `oidc` upstream verifies its id_token at login. An `oauth2` upstream stores
+any id_token its token response carries without validating it, and does not
+compare its `sub` with the identity it resolved from the userinfo endpoint. If
+the provider supports OpenID Connect, configure it as an `oidc` upstream rather
+than adding `openid` to an `oauth2` upstream's scopes.
+
+> **Upgrading: opaque upstream access tokens**
+>
+> Earlier releases evaluated the ToolHive-issued token whenever the access token
+> was opaque. This affects every workload using the embedded authorization server
+> (`MCPServer`, `MCPRemoteProxy` and `VirtualMCPServer`) whose pinned upstream is
+> an OIDC provider that issues opaque access tokens, such as Google — not only
+> multi-upstream `VirtualMCPServer` deployments, since a single-upstream workload
+> pins its one upstream. With an id_token stored:
+>
+> - The principal is now the id_token's `sub` claim rather than ToolHive's
+>   internal user ID.
+> - `claim_email` is the pinned upstream's, and group and role claims from the
+>   id_token reach Cedar.
+> - Claims only the ToolHive-issued token carried are no longer visible:
+>   `claim_client_id`, `claim_scp`, that token's own `claim_iss`, `claim_aud`,
+>   `claim_exp`, `claim_iat` and `claim_jti`, and — where the subject-identifier
+>   audience opt-in applies — `claim_sub_id` and
+>   `claim_https://toolhive.dev/upstream_subject`. The client and scopes remain
+>   readable as `thv_client_id` and `thv_scopes`.
+> - `thv_claim_source` changes from `request:upstream-opaque` to
+>   `upstream:<provider>`.
+> - An unparsable stored id_token denies.
+>
+> **Audit `forbid` rules before upgrading.** A `permit` keyed on a claim that is
+> no longer visible stops matching and denies, but a `forbid` keyed on one — for
+> example `when { principal has claim_client_id && principal.claim_client_id ==
+> "x" }` — or on `Client::"<internal-user-id>"` stops firing, so a request that
+> was denied can now be permitted. Rewrite rules keyed on `claim_client_id` as
+> `principal has thv_client_id && principal.thv_client_id == "x"`, and rules
+> keyed on `claim_scp` as `principal has thv_scopes &&
+> principal.thv_scopes.contains("x")`; both read the presented token on every
+> path (see [The calling client and its
+> scopes](#the-calling-client-and-its-scopes)). Rewrite rules keyed on the
+> internal user ID against the id_token's `sub` or a claim the upstream asserts.
 
 > **Upgrading: claims from the id_token**
 >
@@ -967,8 +1306,12 @@ Both labels mean evaluation fell back to the claims in the ToolHive-issued token
 the client presented, but the two paths put different things in that token.
 
 On `request:upstream-opaque` the token is an ordinary login-issued access token.
-Its `name` and `email` are mirrored from the identity resolved at the **first**
-upstream in the authorization chain, which need not be the provider you pinned.
+Its `sub` is ToolHive's internal user ID, not the upstream subject, so a rule
+keyed on `Client::"<upstream-subject>"` cannot match. Its `name` and `email` are
+mirrored from the identity resolved at the **first** upstream in the
+authorization chain, which need not be the provider you pinned. Exposing the
+pinned upstream's own subject on this path is tracked in
+[#6053](https://github.com/stacklok/toolhive/issues/6053).
 
 On `request:no-upstream-session` the values depend on the grant. An RFC 8693
 delegated token copies `name` and `email` from its subject token — which is the
@@ -1034,7 +1377,7 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.claim_client_id` instead, because every workload that shares the client ID has the same `client_id` claim. See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied
@@ -1080,9 +1423,10 @@ JWT-bearer grant.
 
 Deployments that scrape the authorizer's DEBUG logs should note that the
 `source` field now uses the same vocabulary as `thv_claim_source`: the former
-`token`, `token-fallback` and `upstream` values are now `request`,
-`request:upstream-opaque` and `upstream:<provider>`, and the session-less path
-that previously denied now logs `request:no-upstream-session`.
+`token` and `upstream` values are now `request` and `upstream:<provider>`; the
+former `token-fallback` is now `request:upstream-opaque` when the upstream has no
+stored id_token, or `upstream:<provider>` when it has one; and the session-less
+path that previously denied now logs `request:no-upstream-session`.
 
 #### Using tool arguments in policies
 
@@ -1116,6 +1460,25 @@ literals. The `<`, `<=`, `>` and `>=` operators do not accept decimals and raise
 an error on one. ToolHive reads every JSON number as a 64-bit floating-point
 value first, so a number with more than about 15 significant digits may be
 rounded, and the rules below apply to the rounded value.
+
+A tool call made from a vMCP code-mode script (`execute_tool_script`) follows
+the same rules. Before the call is authorized, its arguments are encoded as
+JSON and decoded the way a `tools/call` request is, and the backend receives
+that decoded value. An integer the script passes, such as `amount=100`, is
+therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
+it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
+member names in one object that are equal ignoring letter case (`Path` and
+`path`), at any depth, is refused before authorization, as the HTTP path
+refuses such a request, and the script gets an error. A string that is not
+valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
+invalid byte with U+FFFD, so the policy and the backend both see the replaced
+value.
+
+Because a script's integers become JSON numbers, an integer above 2^53 reaches
+the policy and the backend rounded to the nearest 64-bit float, exactly as it
+does over HTTP. Pass large integer IDs from a script as strings. An integer
+beyond the 64-bit integer range is passed as a string, so a decimal method or
+`<` comparison on it is an evaluation error, and the request is denied.
 
 A decimal holds at most four fractional digits and values up to about
 +/-922337203685477.5. A number within that range and with at most four
@@ -1212,40 +1575,230 @@ permit(principal, action == Action::"call_tool", resource == Tool::"sensitive_da
 
 This policy allows clients with the "data_analyst" role to access the sensitive_data tool, but only if their clearance level (from JWT claims) is sufficient for the requested data level (from tool arguments). Both values must be JSON numbers with at most four fractional digits and within about +/-922337203685477.5, or the request is denied.
 
+#### Tool annotation attributes
+
+For `call_tool`, the Cedar resource has the MCP tool hints as attributes:
+`readOnlyHint`, `destructiveHint`, `idempotentHint` and `openWorldHint`. The HTTP PDP
+authorizer receives the same values as `context.mcp.annotations`, whatever the
+`include_args` and `include_operation` settings are. A `tools/call` request
+does not carry them, so the proxy records them from `tools/list` responses and looks them
+up by tool name when a call arrives.
+
+The proxy keeps a separate record for each MCP session, and a call uses only the hints
+listed in its own session. A backend may annotate tools differently per session or per
+user, for example marking every tool read-only in a session started in read-only mode, so
+a hint listed in one session says nothing about another session. Each `tools/list`
+response in a session, including each page, is merged into that session's record.
+
+- A session is identified by the caller's identity (issuer and subject, plus the client
+  and actor of a delegated identity) together with the `Mcp-Session-Id` header or, on the
+  legacy SSE transport, the session query parameter (`session_id`, `sessionId` or
+  `sessionid`). On the SSE stream, the session is taken from the request, or else from
+  the stream's `endpoint` event. The same session id presented by another caller is a
+  different session.
+- A request that carries no session id, carries conflicting ones, or spells a session
+  query parameter in another letter case (such as `SessionId`) neither records nor uses
+  hints: every call it makes gets the MCP defaults described below. The proxy does
+  not fall back to scoping by user, because nothing ties a sessionless list to the
+  backend state a later sessionless call runs against: the backend may annotate per
+  request, and with authentication off every client is the same user.
+- A request in the stateless MCP 2026-07-28 revision always gets the defaults, whether
+  it signals the revision with the `MCP-Protocol-Version` header or with reserved `_meta`
+  keys. That revision has no sessions, and not every proxy validates an `Mcp-Session-Id`
+  it carries, so such a request is treated as sessionless: its `tools/list` records
+  nothing and its `tools/call` reads nothing.
+- The record is in memory, per proxy instance, and keeps at most 4096 sessions. A session
+  is added only when a `tools/list` answer in it is recorded, so a request the proxy
+  refuses, such as one naming an unknown session, adds nothing. This covers the session
+  query parameters too: the streamable HTTP proxy checks them like the header, so a
+  request naming an unknown session in the query gets 404 rather than being served as
+  sessionless. Beyond the limit the least recently used session's hints are dropped, and
+  that session gets the defaults until it lists tools again.
+- Hints belong to the client's session, not the backend's. When the transparent proxy
+  re-initializes a backend session for the same client session (for example after the
+  backend pod restarts), the hints listed before stay in effect until the client lists
+  tools again.
+- Within one session, the last `tools/list` wins. A backend that annotates the same tool
+  differently from one request to the next within one session is not supported: every
+  call is authorized with the hints from the session's most recent list of that tool.
+
+Every `tools/call` is authorized with all four attributes. A hint the tool declared in a
+`tools/list` response keeps its value. Every other hint takes the MCP default:
+`readOnlyHint` false, `destructiveHint` true, `idempotentHint` false and `openWorldHint`
+true. That covers hints a listed tool leaves out, a listed tool that declares no hints,
+and every hint of a tool the caller's session has not listed on this proxy instance. The MCP specification
+defines the same defaults in every version that has tool annotations. Tool names are
+matched exactly, so a call that spells the name differently from the list (for example, a
+different letter case) is treated as unlisted.
+
+One default depends on another hint: a tool that declares `readOnlyHint` true and does
+not declare `destructiveHint` gets `destructiveHint` false. The specification gives
+`destructiveHint` meaning only when `readOnlyHint` is false, and a tool that does not
+modify its environment cannot destroy anything in it. A declared `destructiveHint` is
+always kept. A tool with no `readOnlyHint` gets `readOnlyHint` false and therefore
+`destructiveHint` true.
+
+This applies to `thv run` and to the proxies the operator deploys, through the
+authorization middleware, and to Virtual MCP, whose admission takes the hints from the
+tool it advertises and gives a name it does not advertise all four defaults.
+
+When a tool has not been listed in the caller's session, the proxy writes a debug log
+line, "tool not seen in a tools/list in this MCP session; applying MCP default
+annotations", with the tool name. Look for it when a call is denied unexpectedly.
+
+Prompts and resources have no annotation attributes. The `tools/list` filter, which
+decides which tools a user sees, evaluates each tool with only the hints it declares and
+applies no defaults. Under a hint-based `forbid` on `call_tool`, a tool that does not
+declare the hint can therefore be listed while its calls are refused.
+
+Write policies that block risky tools as `forbid` rules guarded by `has`:
+
+```plain
+forbid(principal, action == Action::"call_tool", resource) when {
+  resource has destructiveHint && resource.destructiveHint == true
+};
+```
+
+Guidance:
+
+- Guard every attribute with `has`, and use `forbid` rules, not `permit` rules, to block
+  risky tools. A `tools/call` always has all four attributes, but the `tools/list` filter
+  sees only the hints a tool declares. There, an unguarded `resource.destructiveHint` is an
+  evaluation error for a tool that does not declare it, and ToolHive denies the request on
+  any evaluation error, which hides the tool.
+- `destructiveHint` and `idempotentHint` only mean something when `readOnlyHint` is false.
+  A tool that declares only `readOnlyHint: true` gets `destructiveHint` false, so the
+  `forbid` above allows it.
+- A `permit` that matches the default values also matches every tool that does not
+  declare the hint, listed or not. For example, `readOnlyHint == false`,
+  `destructiveHint == true`, `destructiveHint != false`, `openWorldHint == true` and
+  `idempotentHint == false` all match a call to a tool that declares no hints. "Role X may
+  use mutating tools" therefore also admits tools that declare nothing.
+- A rule such as `forbid ... when { !(resource has destructiveHint) }` ("deny tools that
+  declare no hint") never matches a `tools/call`, because every call has all four
+  attributes. It only hides such tools from `tools/list`. Use the guarded `forbid` above,
+  which refuses calls to tools that do not declare `destructiveHint`.
+- An allow-list written as `permit ... when { resource has readOnlyHint && resource.readOnlyHint == true }`
+  denies every tool that does not declare `readOnlyHint` true, listed or not.
+- Hint policies assume an honest backend. A backend can list a destructive tool as
+  `destructiveHint: false`. The MCP specification says clients must treat annotations from
+  untrusted servers as untrusted.
+
+Under a hint-based `forbid`, a tool whose declared hints would let it through is still
+denied for a client until a `tools/list` response in the client's session reaches that
+proxy instance, because until then it has only the default hints. A tool that declares no
+hints is denied either way. This affects:
+
+- clients that call tools within the cache lifetime of a list obtained before a proxy
+  restart, rollout or scale-up, and clients that keep tool lists across sessions or
+  reconnects (for example, with Redis-backed sessions that survive a proxy pod restart);
+- requests spread across replicas with no session affinity, when the list went to a
+  different replica. `sessionAffinity: ClientIP` does not help behind an ingress or load
+  balancer, because the Service then sees the ingress address, not the client's;
+- scripted or agent clients that call fixed tool names and never list tools, or that list
+  tools in one session and call them from another;
+- clients that send no session id, and every request in the stateless MCP 2026-07-28
+  revision, whose calls always get the defaults;
+- sessions pushed out by more than 4096 more recently active sessions, until they list
+  tools again.
+
+Any client that calls a tool in a session where it never listed tools gets the MCP
+defaults on that call: a hint-based `permit` does not admit it, and a hint-based `forbid`
+treats the tool as destructive and not read-only. Three common cases:
+
+- Virtual MCP in front of an MCPServer. Virtual MCP opens a new backend session for each
+  tool call (initialize, call, close) and lists tools in other sessions, so the MCPServer's
+  own policy sees every call through Virtual MCP with the defaults.
+- `thv mcp call`, which opens a session, calls the tool and closes the session without
+  listing tools.
+- Servers in stateless streamable HTTP mode, such as one run with `thv run --stateless`.
+  Such a server issues no `Mcp-Session-Id`, so its clients send none and no call has a
+  session.
+
+For these clients, do not base the policy on hints. Write the rules by tool name,
+principal or claims instead, or, behind Virtual MCP, apply the hint-based policy in
+[Virtual MCP's own authorization](#virtual-mcp-parity), which has the hints.
+
+Virtual MCP's own admission takes hints from its aggregated tool list on every call, built
+for the caller's identity rather than learned from client lists, so none of these apply to
+it.
+
 ### Advanced Cedar topics
 
 #### Entity attributes
 
-Cedar entities can have attributes that can be used in policy conditions. The
-authorization middleware automatically adds JWT claims and tool arguments as
-attributes to the principal entity.
+Cedar entities can have attributes that can be used in policy conditions. For
+each request, the authorization middleware builds the principal, action and
+resource entities itself. JWT claims become `claim_*` attributes of the
+principal. Tool arguments become `arg_*` attributes of the resource, and tool
+annotations become attributes of the resource too. The middleware also adds
+parents: group claims on the principal, and the MCP server and vMCP backend on
+the resource.
 
-You can also define custom entities with attributes in the `entities_json` field
-of the configuration file:
+You can also define entities with attributes and parents in the `entities_json`
+field of the configuration file. Each entity needs `uid`, `attrs` and `parents`:
 
-```json
-{
-  "version": "1.0",
-  "type": "cedarv1",
-  "cedar": {
-    "policies": [
-      "permit(principal, action == Action::\"call_tool\", resource) when { resource.owner == principal.claim_sub };"
-    ],
-    "entities_json": "[
+```yaml
+version: "1.0"
+type: cedarv1
+cedar:
+  policies:
+    - 'permit(principal, action == Action::"call_tool", resource) when { resource has owner && resource.owner == principal.claim_sub };'
+  entities_json: |
+    [
       {
-        \"uid\": \"Tool::weather\",
-        \"attrs\": {
-          \"owner\": \"user123\"
-        }
+        "uid": {"type": "Tool", "id": "weather"},
+        "attrs": {"owner": "user123"},
+        "parents": []
       }
-    ]"
-  }
-}
+    ]
 ```
 
-This configuration defines a custom entity for the weather tool with an `owner`
-attribute set to `user123`. The policy allows clients to call tools only if they
-own them.
+This configuration defines an entity for the weather tool with an `owner`
+attribute set to `user123`. The policy allows a client to call a tool only if
+the tool has an owner and the client's `sub` claim matches it, so `user123` can
+call `weather`, and no one can call a tool without an `owner`.
+
+An entity in `entities_json` can have the same UID as an entity the middleware
+builds for the request, as `Tool::"weather"` does above. The two are then
+merged:
+
+- Parents are combined. The parents from `entities_json` and the parents the
+  middleware adds both apply, so `resource in ToolGroup::"approved"` (from
+  `entities_json`) and `resource in MCP::"github"` (from the request) can both
+  hold for one tool.
+- Attributes from `entities_json` win. The middleware's attributes are added
+  only for names that `entities_json` does not define for that entity. A token
+  claim, a tool argument or an annotation reported by the MCP server can
+  therefore never change an attribute you declared. For example, declaring
+  `"readOnlyHint": false` on a tool pins that value whatever the server
+  reports. The rule applies to top-level attribute names, so a record-valued
+  attribute is taken whole from `entities_json`. Tags follow the same rule.
+
+Because your values win, an attribute you declare replaces the one the
+middleware would set on that entity for every request. Do not declare any of
+these unless you mean to pin them:
+
+- On the principal (`Client::"<sub>"`): the token claims `claim_*` and
+  `claimset_*`, and `thv_claim_source`, `thv_client_id` and `thv_scopes`.
+- On the action: `operation`.
+- On the resource: `name`, `operation` and `feature`; `uri` on resources and
+  skills; `type` on the `FeatureType` resource of list requests; the tool
+  annotation hints `readOnlyHint`, `destructiveHint`, `idempotentHint` and
+  `openWorldHint`; and the request arguments `arg_*` and `arg_*_present`.
+
+A tool entity that declares `operation`, for example, shows the same value to
+`call_tool` and `read_tool` checks, and a client entity that declares
+`thv_claim_source` shows that value whatever token the client presents.
+
+`entities_json` never affects `context`. The context is built from the request
+alone, so `context.claim_*`, `context.arg_*`, `context.thv_claim_source` and
+the other `context` values always describe the current request. A rule that
+must see the request's value even when an entity pins the attribute should read
+it from `context`.
+
+An entity that appears only in `entities_json`, or only in the request, is used
+as it is.
 
 #### Policy evaluation
 
@@ -1412,6 +1965,7 @@ PORC:
 | MCP operation type | `context.mcp.operation` | The MCP operation - requires `include_operation: true` |
 | MCP resource ID | `context.mcp.resource_id` | The resource identifier - requires `include_operation: true` |
 | Tool arguments | `context.mcp.args` | Tool/prompt arguments - requires `include_args: true` |
+| Tool hints | `context.mcp.annotations` | `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` for `tool` requests. A `tools/call` always carries all four, with the MCP default for each hint the tool does not declare. The checks that filter `tools/list` carry only the hints a tool declares, and no `annotations` key for a tool that declares none. See [Tool annotation attributes](#tool-annotation-attributes) |
 
 ### Example PORC expressions
 
@@ -1605,6 +2159,9 @@ solutions:
 - Check that the JWT token contains the expected claims.
 - Remember that JWT claims are added with a `claim_` prefix (e.g., `claim_sub`,
   `claim_roles`).
+- With `primaryUpstreamProvider` set, `claim_` attributes come from the
+  upstream's tokens, not the token the client presented. Use `thv_client_id`
+  and `thv_scopes` for that token's client and scopes.
 
 ### Tool arguments are not available in policies
 

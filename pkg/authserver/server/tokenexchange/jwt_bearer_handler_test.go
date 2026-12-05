@@ -114,12 +114,19 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 		{
 			// Routing compares the ID-JAG typ exactly (see assertionType), so a
 			// spec-equivalent spelling stays here and is refused later by
-			// validateAssertionType. Together with the matching case in
+			// classifyAssertionType. Together with the matching case in
 			// TestIDJAGHandler_MatchingAndClientAuth this keeps the two
 			// matchers exact complements.
 			name:         "media-type ID-JAG assertion stays with the plain handler",
 			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:    signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeIDJAG),
+			wantHandles:  true,
+			wantSkipAuth: true,
+		},
+		{
+			name:         "WAG assertion matches and skips client authentication",
+			grantTypes:   fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			assertion:    signAssertionWithType(t, tj, oauthproto.JWTTypeWAG),
 			wantHandles:  true,
 			wantSkipAuth: true,
 		},
@@ -142,6 +149,25 @@ func TestJWTBearerHandler_MatchingAndClientAuth(t *testing.T) {
 			assert.Equal(t, tt.wantSkipAuth, h.CanSkipClientAuth(ctx, req))
 		})
 	}
+}
+
+// TestMediaTypeWAGRoutesToJWTBearerHandler pins that a WAG with a variant typ
+// spelling stays with the plain handler, which needs no client authentication,
+// and is never claimed by IDJAGHandler.
+func TestMediaTypeWAGRoutesToJWTBearerHandler(t *testing.T) {
+	t.Parallel()
+
+	tj := newTestJWKS(t)
+	plain := newTestJWTBearerHandler(t, testIssuanceDeps(&testJWTBearerAssertionValidator{}, nil))
+	idJAG := newIDJAGTestHandler(t, &testJWTBearerAssertionValidator{}, &recordingAssertionConsumer{})
+
+	assertion := signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeWAG)
+	req := newJWTBearerRequest(map[string][]string{"assertion": {assertion}})
+	ctx := contextWithHTTPRequest(t, "", "")
+
+	assert.True(t, plain.CanHandleTokenEndpointRequest(ctx, req))
+	assert.True(t, plain.CanSkipClientAuth(ctx, req))
+	assert.False(t, idJAG.CanHandleTokenEndpointRequest(ctx, req))
 }
 
 func TestJWTBearerPolicyChecks_RejectsMalformedResourceURI(t *testing.T) {
@@ -302,6 +328,8 @@ func TestJWTBearerHandler_CanSkipClientAuthRejectsFormCredentials(t *testing.T) 
 	}{
 		{name: "credential-free assertion", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}}, want: true},
 		{name: "client ID", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_id": {"client"}}},
+		// A bare client_id forces client authentication for a WAG too.
+		{name: "WAG with client ID", form: url.Values{"assertion": {signAssertionWithType(t, tj, oauthproto.JWTTypeWAG)}, "client_id": {"client"}}},
 		{name: "client secret", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_secret": {"secret"}}},
 		{name: "client assertion", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_assertion": {"credential"}}},
 		{name: "client assertion type", form: url.Values{"assertion": {signAssertionWithType(t, tj, nil)}, "client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"}}},
@@ -401,7 +429,7 @@ func TestJWTBearerPolicyChecks_ResourceAndPolicyErrors(t *testing.T) {
 	}
 }
 
-func TestValidateAssertionType_RejectsUntrustedAlgorithms(t *testing.T) {
+func TestClassifyAssertionType_RejectsUntrustedAlgorithms(t *testing.T) {
 	t.Parallel()
 
 	none := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + "." +
@@ -414,13 +442,13 @@ func TestValidateAssertionType_RejectsUntrustedAlgorithms(t *testing.T) {
 	for name, raw := range map[string]string{"alg none": none, "HS256": hmacToken} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			err := validateAssertionType(raw)
+			_, err := classifyAssertionType(raw)
 			requireRefusal(t, err, "invalid_grant", "invalid_assertion: The assertion is not a valid signed JWT.")
 		})
 	}
 }
 
-func TestValidateAssertionType_Typ(t *testing.T) {
+func TestClassifyAssertionType_Typ(t *testing.T) {
 	t.Parallel()
 
 	tj := newTestJWKS(t)
@@ -428,10 +456,27 @@ func TestValidateAssertionType_Typ(t *testing.T) {
 		name       string
 		typ        any
 		wantAccept bool
+		wantForm   JWTBearerAssertionType
 	}{
-		{name: "absent typ is accepted", typ: nil, wantAccept: true},
-		{name: "empty typ is accepted", typ: "", wantAccept: true},
-		{name: "JWT typ is accepted", typ: "JWT", wantAccept: true},
+		{name: "absent typ is accepted", typ: nil, wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
+		{name: "empty typ is accepted", typ: "", wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
+		{name: "JWT typ is accepted", typ: "JWT", wantAccept: true, wantForm: JWTBearerAssertionTypeJWTBearer},
+		{name: "exact WAG typ is a WAG", typ: oauthproto.JWTTypeWAG, wantAccept: true, wantForm: JWTBearerAssertionTypeWAG},
+		// A WAG typ is matched per RFC 7515 Section 4.1.9, so a spec-equivalent
+		// spelling is a WAG; anything that is not the same type is refused.
+		{
+			name: "media-type WAG typ is a WAG", typ: "application/" + oauthproto.JWTTypeWAG,
+			wantAccept: true, wantForm: JWTBearerAssertionTypeWAG,
+		},
+		{name: "upper-case WAG typ is a WAG", typ: "OAUTH-WAG+JWT", wantAccept: true, wantForm: JWTBearerAssertionTypeWAG},
+		{
+			name: "mixed-case media-type WAG typ is a WAG", typ: "Application/OAuth-WAG+JWT",
+			wantAccept: true, wantForm: JWTBearerAssertionTypeWAG,
+		},
+		{name: "WAG typ with a suffix is refused", typ: oauthproto.JWTTypeWAG + "x", wantAccept: false},
+		{name: "WAG typ under another media-type prefix is refused", typ: "text/" + oauthproto.JWTTypeWAG, wantAccept: false},
+		{name: "bare application/ prefix is refused", typ: "application/", wantAccept: false},
+		{name: "doubled application/ prefix is refused", typ: "application/application/" + oauthproto.JWTTypeWAG, wantAccept: false},
 		// IDJAGHandler claims the exact ID-JAG typ, so the plain handler never
 		// sees one. If it did, redeeming it here would skip the client
 		// authentication IDJAGHandler requires.
@@ -448,12 +493,14 @@ func TestValidateAssertionType_Typ(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := validateAssertionType(signAssertionWithType(t, tj, tt.typ))
+			form, err := classifyAssertionType(signAssertionWithType(t, tj, tt.typ))
 			if tt.wantAccept {
 				require.NoError(t, err)
+				assert.Equal(t, tt.wantForm, form)
 				return
 			}
 			require.Error(t, err)
+			assert.Empty(t, form)
 			requireRefusal(t, err, "invalid_grant", "invalid_assertion: The assertion JOSE typ header is not supported.")
 		})
 	}
@@ -615,7 +662,8 @@ func TestJWTBearerHandler_RejectsNoncanonicalCompactAssertion(t *testing.T) {
 		}
 	}
 	require.Len(t, parts, 3, "need non-multiple-of-three protected header and payload")
-	require.NoError(t, validateAssertionType(strings.Join(parts, ".")))
+	_, err := classifyAssertionType(strings.Join(parts, "."))
+	require.NoError(t, err)
 
 	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 	for i, segment := range []string{"header", "payload", "signature"} {
@@ -799,6 +847,7 @@ func TestBindingRefusalMappers_PassUnrecognisedErrorsThrough(t *testing.T) {
 	}{
 		{name: "plain grant mapper returns an unrecognised error unchanged", mapper: plainBindingRefusal},
 		{name: "ID-JAG mapper returns an unrecognised error unchanged", mapper: idJAGBindingRefusal},
+		{name: "WAG mapper returns an unrecognised error unchanged", mapper: wagBindingRefusal},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -811,4 +860,98 @@ func TestBindingRefusalMappers_PassUnrecognisedErrorsThrough(t *testing.T) {
 			assert.Same(t, other, got)
 		})
 	}
+}
+
+func TestCheckBindings(t *testing.T) {
+	t.Parallel()
+
+	const (
+		resourceA = "https://a.example.com"
+		resourceB = "https://b.example.com"
+	)
+	claimBinding := func(name, value string, resources ...string) JWTBearerSubjectBinding {
+		return JWTBearerSubjectBinding{Claim: &JWTBearerClaimMatch{Name: name, Value: value}, AllowedResources: resources}
+	}
+	subjectBinding := JWTBearerSubjectBinding{Subject: "agent", AllowedResources: []string{resourceA}}
+	rolesBinding := claimBinding("roles", "db", resourceA)
+
+	tests := []struct {
+		name       string
+		subject    string
+		claims     map[string]any
+		bindings   []JWTBearerSubjectBinding
+		resource   string
+		allowClaim bool
+		want       error
+	}{
+		{name: "subject binding lists the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceA, allowClaim: true},
+		{name: "subject binding without the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceB, allowClaim: true, want: errResourceUnbound},
+		{name: "no binding matches", subject: "other", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim string equals the value", claims: map[string]any{"roles": "db"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim array contains the value", claims: map[string]any{"roles": []any{"web", "db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim typed string array contains the value", claims: map[string]any{"roles": []string{"db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
+		{name: "claim array without the value", claims: map[string]any{"roles": []any{"web"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "mixed-type array never matches", claims: map[string]any{"roles": []any{"db", 5.0}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "number is not converted to a string", claims: map[string]any{"level": 5.0}, bindings: []JWTBearerSubjectBinding{claimBinding("level", "5", resourceA)}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "boolean never matches", claims: map[string]any{"admin": true}, bindings: []JWTBearerSubjectBinding{claimBinding("admin", "true", resourceA)}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "object never matches", claims: map[string]any{"roles": map[string]any{"db": "db"}}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "null never matches", claims: map[string]any{"roles": nil}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "absent claim never matches", claims: map[string]any{}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim name compares case-sensitively", claims: map[string]any{"Roles": "db"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{name: "claim value compares case-sensitively", claims: map[string]any{"roles": "DB"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true, want: errSubjectUnbound},
+		{
+			name:   "matching bindings combine: only the second lists the resource",
+			claims: map[string]any{"roles": []any{"db", "web"}},
+			bindings: []JWTBearerSubjectBinding{
+				claimBinding("roles", "db", resourceA), claimBinding("roles", "web", resourceB),
+			},
+			resource: resourceB, allowClaim: true,
+		},
+		{
+			name:    "subject and claim bindings combine",
+			subject: "agent",
+			claims:  map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				subjectBinding, claimBinding("roles", "db", resourceB),
+			},
+			resource: resourceB, allowClaim: true,
+		},
+		{
+			name:   "a non-matching binding's resources do not count",
+			claims: map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				claimBinding("roles", "db", resourceA), claimBinding("roles", "web", resourceB),
+			},
+			resource: resourceB, allowClaim: true, want: errResourceUnbound,
+		},
+		{name: "subject binding still matches without allowClaim", subject: "agent", bindings: []JWTBearerSubjectBinding{rolesBinding, subjectBinding}, resource: resourceA},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			claims := &ValidatedClaims{Subject: tt.subject, Claims: tt.claims}
+			policy := &JWTBearerGrantPolicy{SubjectBindings: tt.bindings}
+
+			err := checkBindings(claims, policy, tt.resource, tt.allowClaim)
+
+			if tt.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tt.want)
+		})
+	}
+}
+
+// TestCheckSubjectBinding_IgnoresClaimBindings pins that the plain and ID-JAG
+// paths never evaluate a claim binding, even one the assertion would match.
+func TestCheckSubjectBinding_IgnoresClaimBindings(t *testing.T) {
+	t.Parallel()
+
+	claims := &ValidatedClaims{Subject: "agent", Claims: map[string]any{"sub": "agent", "roles": "db"}}
+	policy := &JWTBearerGrantPolicy{SubjectBindings: []JWTBearerSubjectBinding{{
+		Claim: &JWTBearerClaimMatch{Name: "roles", Value: "db"}, AllowedResources: []string{"https://a.example.com"},
+	}}}
+
+	require.ErrorIs(t, checkSubjectBinding(claims, policy, "https://a.example.com"), errSubjectUnbound)
 }

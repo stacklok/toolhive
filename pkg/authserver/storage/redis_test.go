@@ -28,11 +28,13 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	miniserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -43,8 +45,9 @@ import (
 )
 
 // withRedisClock sets the clock that drives DCR cap index scores and every
-// exchange grant TTL and expiry decision, so tests can keep it in step with
-// miniredis's key TTLs.
+// exchange grant TTL and expiry decision. It also stamps the refresh token
+// rotation time and measures the rotation window. Tests use it to keep the
+// clock in step with miniredis's key TTLs.
 func withRedisClock(now func() time.Time) RedisStorageOption {
 	return func(s *RedisStorage) {
 		s.now = now
@@ -96,6 +99,23 @@ func withRedisStorage(t *testing.T, fn func(context.Context, *RedisStorage, *min
 		mr.Close()
 	})
 	fn(context.Background(), storage, mr)
+}
+
+// withClockedRedisStorage is withRedisStorage with a storage clock the test
+// moves by hand. The clock drives the rotation window; miniredis's FastForward
+// drives key TTLs.
+func withClockedRedisStorage(t *testing.T, fn func(context.Context, *RedisStorage, *miniredis.Miniredis, *manualClock)) {
+	t.Helper()
+	t.Parallel()
+	mr := miniredis.RunT(t)
+	clock := newManualClock()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	s := NewRedisStorageWithClient(client, "test:auth:", withRedisClock(clock.Now))
+	t.Cleanup(func() {
+		_ = s.Close()
+		mr.Close()
+	})
+	fn(context.Background(), s, mr, clock)
 }
 
 // newRedisTestRequester creates a fosite.Request with a real session.Session
@@ -1217,9 +1237,10 @@ func TestRedisStorage_CIMDClientSessionRehydration(t *testing.T) {
 	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 		srv := serveCIMDDocWithFields(t, nil)
 		decorated, err := NewCIMDStorageDecorator(s, CIMDDecoratorConfig{
-			Enabled:      true,
-			CacheMaxSize: 10,
-			FallbackTTL:  time.Minute,
+			Enabled:           true,
+			CacheMaxSize:      10,
+			FallbackTTL:       time.Minute,
+			AllowHTTPLoopback: true,
 		})
 		require.NoError(t, err)
 		dec := decorated.(*CIMDStorageDecorator)
@@ -1857,7 +1878,7 @@ func TestRedisStorage_RefreshToken(t *testing.T) {
 func TestRedisStorage_RotateRefreshToken(t *testing.T) {
 	t.Parallel()
 
-	t.Run("rotate deletes refresh and access tokens", func(t *testing.T) {
+	t.Run("rotate deletes access tokens and reports not found inside the window", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			client := testClient()
 			require.NoError(t, s.RegisterClient(ctx, client))
@@ -1870,14 +1891,575 @@ func TestRedisStorage_RotateRefreshToken(t *testing.T) {
 
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 			requireRedisNotFoundError(t, err)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
 			_, err = s.GetAccessTokenSession(ctx, "access-sig", nil)
 			requireRedisNotFoundError(t, err)
 		})
 	})
 
-	t.Run("rotate non-existent token (no error)", func(t *testing.T) {
+	t.Run("rotate non-existent token fails with a serialization failure", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			err := s.RotateRefreshToken(ctx, "non-existent", "non-existent")
+			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			assert.Empty(t, mr.Keys(), "a losing rotation must write nothing")
+		})
+	})
+}
+
+// rotateRefreshFixture creates refresh token "refresh-sig" of request
+// "request-123" and rotates it.
+func rotateRefreshFixture(ctx context.Context, t *testing.T, s *RedisStorage) {
+	t.Helper()
+	client := testClient()
+	require.NoError(t, s.RegisterClient(ctx, client))
+	request := newRedisTestRequester("request-123", client)
+	require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig", "access-sig", request))
+	require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig"))
+}
+
+func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("not found inside the window, reuse after it", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+
+			clock.Advance(recentRotationWindow - time.Millisecond)
+			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			requireRedisNotFoundError(t, err)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+
+			clock.Advance(time.Millisecond)
+			got, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NotNil(t, got)
+			assert.Equal(t, "request-123", got.GetID())
+		})
+	})
+
+	t.Run("exactly at the window boundary is reuse", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+
+			clock.Advance(recentRotationWindow)
+			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		})
+	})
+
+	t.Run("reader clock behind the rotation time is not found", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			clock.Advance(time.Minute)
+			rotateRefreshFixture(ctx, t, s)
+
+			clock.Advance(-30 * time.Second)
+			got, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			requireRedisNotFoundError(t, err)
+			assert.Nil(t, got)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+		})
+	})
+
+	t.Run("rotation writes the tombstone with the rotation time and no marker key", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+
+			raw, err := mr.Get(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "refresh-sig"))
+			require.NoError(t, err)
+			var tomb rotatedRefreshTombstone
+			require.NoError(t, json.Unmarshal([]byte(raw), &tomb))
+			assert.Equal(t, clock.Now().UnixMilli(), tomb.RotatedAtMs)
+
+			for _, k := range mr.Keys() {
+				assert.NotContains(t, k, "recent")
+			}
+			assert.True(t, mr.Exists(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "refresh-sig")))
+		})
+	})
+
+	t.Run("tombstone without a rotation time returns an error and a nil requester", func(t *testing.T) {
+		for name, value := range map[string]string{
+			"missing":  `{"request_id":"request-123","client_id":"c"}`,
+			"zero":     `{"request_id":"request-123","client_id":"c","rotated_at_ms":0}`,
+			"negative": `{"request_id":"request-123","client_id":"c","rotated_at_ms":-5}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+					mr.Set(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "old-sig"), value)
+
+					got, err := s.GetRefreshTokenSession(ctx, "old-sig", nil)
+					require.ErrorContains(t, err, "rotated_at_ms")
+					assert.Nil(t, got)
+					assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+					assert.NotErrorIs(t, err, fosite.ErrNotFound)
+				})
+			})
+		}
+	})
+
+	t.Run("rotation removes the signature from the request index", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			rotateRefreshFixture(ctx, t, s)
+			members, err := mr.SMembers(redisSetKey(s.keyPrefix, KeyTypeReqIDRefresh, "request-123"))
+			if err != nil {
+				assert.ErrorIs(t, err, miniredis.ErrKeyNotFound)
+			}
+			assert.NotContains(t, members, "refresh-sig")
+			assert.False(t, mr.Exists(redisKey(s.keyPrefix, KeyTypeRefresh, "refresh-sig")))
+		})
+	})
+
+	t.Run("second rotate fails and keeps access tokens", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
-			require.NoError(t, s.RotateRefreshToken(ctx, "non-existent", "non-existent"))
+			rotateRefreshFixture(ctx, t, s)
+			winner := newRedisTestRequester("request-123", testClient())
+			require.NoError(t, s.CreateAccessTokenSession(ctx, "winner-access", winner))
+
+			err := s.RotateRefreshToken(ctx, "request-123", "refresh-sig")
+			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+
+			_, err = s.GetAccessTokenSession(ctx, "winner-access", nil)
+			require.NoError(t, err)
+		})
+	})
+
+	t.Run("rotate after revocation fails", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			request := newRedisTestRequester("request-9", testClient())
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "sig-9", "", request))
+			require.NoError(t, s.RevokeRefreshToken(ctx, "request-9"))
+
+			err := s.RotateRefreshToken(ctx, "request-9", "sig-9")
+			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+		})
+	})
+
+	t.Run("delete on a tombstone returns nil and keeps it", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+
+			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		})
+	})
+
+	t.Run("delete without a live row or tombstone is not found", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			requireRedisNotFoundError(t, s.DeleteRefreshTokenSession(ctx, "unknown"))
+		})
+	})
+
+	t.Run("tombstone expires with the live row", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			client := testClient()
+			require.NoError(t, s.RegisterClient(ctx, client))
+			request := newRedisTestRequesterWithExpiration("request-123", client, fosite.RefreshToken, time.Now().Add(time.Hour))
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig", "", request))
+			liveTTL := mr.TTL(redisKey(s.keyPrefix, KeyTypeRefresh, "refresh-sig"))
+			require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig"))
+
+			tombKey := redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "refresh-sig")
+			assert.Equal(t, liveTTL, mr.TTL(tombKey))
+
+			mr.FastForward(2 * time.Hour)
+			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
+			requireRedisNotFoundError(t, err)
+			requireRedisNotFoundError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		})
+	})
+
+	t.Run("live row without a TTL gets the default TTL", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			rotateRefreshFixture(ctx, t, s)
+			liveKey := redisKey(s.keyPrefix, KeyTypeRefresh, "persist-sig")
+			mr.Set(liveKey, `{"client_id":"c1","request_id":"request-p"}`)
+			require.Zero(t, mr.TTL(liveKey))
+
+			require.NoError(t, s.RotateRefreshToken(ctx, "request-p", "persist-sig"))
+			assert.Equal(t, DefaultRefreshTokenTTL, mr.TTL(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "persist-sig")))
+		})
+	})
+
+	t.Run("live row with a 1ms TTL still rotates", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			liveKey := redisKey(s.keyPrefix, KeyTypeRefresh, "edge-sig")
+			mr.Set(liveKey, `{"client_id":"c1","request_id":"request-e"}`)
+			mr.SetTTL(liveKey, time.Millisecond)
+
+			require.NoError(t, s.RotateRefreshToken(ctx, "request-e", "edge-sig"))
+			assert.True(t, mr.Exists(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "edge-sig")))
+		})
+	})
+
+	t.Run("tombstone without a request ID returns an error and a nil requester", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis, clock *manualClock) {
+			mr.Set(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "noid-sig"),
+				fmt.Sprintf(`{"request_id":"","client_id":"c","rotated_at_ms":%d}`, clock.Now().UnixMilli()))
+			clock.Advance(recentRotationWindow + time.Second)
+
+			got, err := s.GetRefreshTokenSession(ctx, "noid-sig", nil)
+			require.ErrorContains(t, err, "no request ID")
+			assert.Nil(t, got)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+
+			require.ErrorContains(t, s.DeleteRefreshTokenSession(ctx, "noid-sig"), "no request ID")
+		})
+	})
+
+	t.Run("tombstone with a rotation time in exponent form returns an error", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis, clock *manualClock) {
+			mr.Set(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "exp-sig"),
+				`{"request_id":"r","client_id":"c","rotated_at_ms":1.7e12}`)
+			clock.Advance(recentRotationWindow + time.Second)
+
+			got, err := s.GetRefreshTokenSession(ctx, "exp-sig", nil)
+			require.ErrorContains(t, err, "not valid JSON")
+			assert.Nil(t, got)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+		})
+	})
+
+	t.Run("delete on an undecodable tombstone returns an error", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			mr.Set(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "bad-sig"), "not json")
+			err := s.DeleteRefreshTokenSession(ctx, "bad-sig")
+			require.ErrorContains(t, err, "not valid JSON")
+			assert.NotContains(t, err.Error(), "bad-sig")
+		})
+	})
+
+	t.Run("live row that is not JSON still rotates with an empty client ID", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			mr.Set(redisKey(s.keyPrefix, KeyTypeRefresh, "junk-sig"), "not json")
+
+			require.NoError(t, s.RotateRefreshToken(ctx, "request-j", "junk-sig"))
+
+			raw, err := mr.Get(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "junk-sig"))
+			require.NoError(t, err)
+			var tomb rotatedRefreshTombstone
+			require.NoError(t, json.Unmarshal([]byte(raw), &tomb))
+			assert.Equal(t, "request-j", tomb.RequestID)
+			assert.Empty(t, tomb.ClientID)
+			assert.Positive(t, tomb.RotatedAtMs)
+		})
+	})
+
+	t.Run("undecodable tombstone returns an error and a nil requester", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			mr.Set(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "bad-sig"), "not json")
+
+			got, err := s.GetRefreshTokenSession(ctx, "bad-sig", nil)
+			require.ErrorContains(t, err, "not valid JSON")
+			assert.Nil(t, got)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+		})
+	})
+
+	t.Run("32 concurrent rotations have exactly one winner", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			client := testClient()
+			require.NoError(t, s.RegisterClient(ctx, client))
+			request := newRedisTestRequester("request-race", client)
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "race-sig", "", request))
+
+			const racers = 32
+			var wins, losses atomic.Int32
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for range racers {
+				wg.Go(func() {
+					<-start
+					err := s.RotateRefreshToken(ctx, "request-race", "race-sig")
+					switch {
+					case err == nil:
+						wins.Add(1)
+					case errors.Is(err, fosite.ErrSerializationFailure):
+						losses.Add(1)
+					}
+				})
+			}
+			close(start)
+			waitOrFail(t, &wg, "concurrent rotations did not finish")
+
+			assert.Equal(t, int32(1), wins.Load())
+			assert.Equal(t, int32(racers-1), losses.Load())
+		})
+	})
+}
+
+// TestRedisStorage_RotatedRefreshToken_ReuseWarnedOnce does not run in
+// parallel: it swaps the global slog default.
+//
+//nolint:paralleltest // captures the process-global slog default
+func TestRedisStorage_RotatedRefreshToken_ReuseWarnedOnce(t *testing.T) {
+	logs := captureSlog(t)
+	mr := miniredis.RunT(t)
+	clock := newManualClock()
+	s := NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:auth:", withRedisClock(clock.Now))
+	t.Cleanup(func() { _ = s.Close() })
+	ctx := t.Context()
+	rotateRefreshFixture(ctx, t, s)
+	clock.Advance(recentRotationWindow)
+
+	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+	require.Len(t, logs.warnsFor(testClient().GetID()), 1, "the first delete reports the reuse")
+	assert.Equal(t, "request-123", logs.warnsFor(testClient().GetID())[0]["request_id"])
+
+	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+	assert.Len(t, logs.warnsFor(testClient().GetID()), 1, "replays must not warn again")
+
+	// A second rotated token of the same grant is the same reuse.
+	request := newRedisTestRequester("request-123", testClient())
+	require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig-2", "", request))
+	require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig-2"))
+	clock.Advance(recentRotationWindow)
+	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig-2"))
+	assert.Len(t, logs.warnsFor(testClient().GetID()), 1, "one warning per grant")
+}
+
+// attrsFor returns the attributes of every captured record of the given level and message.
+func (c *capturedLogs) attrsFor(level slog.Level, msg string) []map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []map[string]any
+	for _, r := range c.records {
+		if r.Level != level || r.Message != msg {
+			continue
+		}
+		attrs := map[string]any{}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.Any()
+			return true
+		})
+		out = append(out, attrs)
+	}
+	return out
+}
+
+// logCount returns how many records of the given level and message were captured.
+func (c *capturedLogs) logCount(level slog.Level, msg string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, r := range c.records {
+		if r.Level == level && r.Message == msg {
+			n++
+		}
+	}
+	return n
+}
+
+// TestRedisStorage_RevokedGrant_WriteFailureLogging does not run in parallel:
+// it swaps the global slog default and the process-level warning limiter.
+//
+//nolint:paralleltest // captures the process-global slog default
+func TestRedisStorage_RevokedGrant_WriteFailureLogging(t *testing.T) {
+	const failedMsg = "refresh token reuse detected; failed to record revoked grant"
+	oomOnSet := func(c *miniserver.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "SET") {
+			c.WriteError("OOM command not allowed when used memory > 'maxmemory'")
+			return true
+		}
+		return false
+	}
+	setup := func(t *testing.T) (context.Context, *RedisStorage, *miniredis.Miniredis, *capturedLogs) {
+		t.Helper()
+		logs := captureSlog(t)
+		orig := revokedGrantWriteWarn
+		revokedGrantWriteWarn = &rate.Sometimes{Interval: time.Minute}
+		t.Cleanup(func() { revokedGrantWriteWarn = orig })
+
+		mr := miniredis.RunT(t)
+		clock := newManualClock()
+		s := NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:auth:", withRedisClock(clock.Now))
+		t.Cleanup(func() { _ = s.Close() })
+		ctx := t.Context()
+		rotateRefreshFixture(ctx, t, s)
+		clock.Advance(recentRotationWindow)
+		return ctx, s, mr, logs
+	}
+
+	t.Run("the first failure warns and replays are rate limited", func(t *testing.T) {
+		ctx, s, mr, logs := setup(t)
+		mr.Server().SetPreHook(oomOnSet)
+
+		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		require.Len(t, logs.warnsFor(testClient().GetID()), 1)
+		warn := logs.warnsFor(testClient().GetID())[0]
+		assert.Equal(t, "request-123", warn["request_id"])
+		assert.NotNil(t, warn["error"])
+		assert.Equal(t, 1, logs.logCount(slog.LevelWarn, failedMsg))
+
+		for range 5 {
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		}
+		assert.Equal(t, 1, logs.logCount(slog.LevelWarn, failedMsg), "replays must not warn again")
+		assert.Equal(t, 5, logs.logCount(slog.LevelDebug, failedMsg), "replays log at debug")
+	})
+
+	t.Run("an existing marker logs at debug only", func(t *testing.T) {
+		ctx, s, mr, logs := setup(t)
+		require.NoError(t, mr.Set(redisKey(s.keyPrefix, KeyTypeRevokedGrant, "request-123"), "1"))
+		mr.Server().SetPreHook(oomOnSet)
+
+		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		assert.Empty(t, logs.warnsFor(testClient().GetID()))
+		assert.Zero(t, logs.logCount(slog.LevelWarn, failedMsg))
+		assert.Equal(t, 1, logs.logCount(slog.LevelDebug, "refresh token reuse replayed"))
+	})
+
+	t.Run("a failed existence check still warns", func(t *testing.T) {
+		ctx, s, mr, logs := setup(t)
+		mr.Server().SetPreHook(func(c *miniserver.Peer, cmd string, args ...string) bool {
+			if strings.EqualFold(cmd, "EXISTS") {
+				c.WriteError("ERR boom")
+				return true
+			}
+			return oomOnSet(c, cmd, args...)
+		})
+
+		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		assert.Equal(t, 1, logs.logCount(slog.LevelWarn, failedMsg))
+	})
+
+	t.Run("a refused live token warns", func(t *testing.T) {
+		ctx, s, _, logs := setup(t)
+		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", newRedisTestRequester("request-123", testClient())))
+
+		_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
+		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		assert.Equal(t, 1, logs.logCount(slog.LevelWarn, "refresh token of a revoked grant refused"))
+		for _, a := range logs.attrsFor(slog.LevelWarn, "refresh token of a revoked grant refused") {
+			assert.Equal(t, "request-123", a["request_id"])
+			assert.Equal(t, testClient().GetID(), a["client_id"])
+			assert.NotContains(t, a, "signature")
+		}
+	})
+}
+
+func TestRedisStorage_RevokedGrant(t *testing.T) {
+	t.Parallel()
+
+	t.Run("successor stored after the revocation is refused on first use", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+			require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", newRedisTestRequester("request-123", testClient())))
+
+			got, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NotNil(t, got)
+			assert.Equal(t, "request-123", got.GetID())
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "successor-sig"))
+			_, err = s.GetRefreshTokenSession(ctx, "successor-sig", nil)
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("a different grant is unaffected", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "other-sig", "", newRedisTestRequester("request-456", testClient())))
+			got, err := s.GetRefreshTokenSession(ctx, "other-sig", nil)
+			require.NoError(t, err)
+			assert.Equal(t, "request-456", got.GetID())
+		})
+	})
+
+	t.Run("marker key has the grant's request ID and the designed TTL", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+
+			key := redisKey(s.keyPrefix, KeyTypeRevokedGrant, "request-123")
+			assert.True(t, mr.Exists(key))
+			assert.Equal(t, revokedGrantTTL, mr.TTL(key))
+			assert.GreaterOrEqual(t, revokedGrantTTL, DefaultRefreshTokenTTL)
+
+			mr.FastForward(time.Minute)
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+			assert.Equal(t, revokedGrantTTL-time.Minute, mr.TTL(key), "a replay must not extend the marker")
+		})
+	})
+
+	t.Run("a token stored in the gap is removed when the successor is refused", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+			require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
+			require.NoError(t, s.RevokeAccessToken(ctx, "request-123"))
+
+			request := newRedisTestRequester("request-123", testClient())
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", request))
+			require.NoError(t, s.CreateAccessTokenSession(ctx, "gap-access-sig", request))
+
+			_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
+			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "successor-sig"))
+			require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
+			require.NoError(t, s.RevokeAccessToken(ctx, "request-123"))
+
+			_, err = s.GetAccessTokenSession(ctx, "gap-access-sig", nil)
+			requireRedisNotFoundError(t, err)
+			_, err = s.GetRefreshTokenSession(ctx, "successor-sig", nil)
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("delete still succeeds when the marker write fails", func(t *testing.T) {
+		withClockedRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis, clock *manualClock) {
+			rotateRefreshFixture(ctx, t, s)
+			clock.Advance(recentRotationWindow)
+			mr.Server().SetPreHook(func(c *miniserver.Peer, cmd string, _ ...string) bool {
+				if strings.EqualFold(cmd, "SET") {
+					c.WriteError("OOM command not allowed when used memory > 'maxmemory'")
+					return true
+				}
+				return false
+			})
+
+			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
+			assert.False(t, mr.Exists(redisKey(s.keyPrefix, KeyTypeRevokedGrant, "request-123")))
+			assert.True(t, mr.Exists(redisKey(s.keyPrefix, KeyTypeRotatedRefresh, "refresh-sig")), "the tombstone stays")
+		})
+	})
+
+	t.Run("a failed marker read is a plain error", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			require.NoError(t, s.RegisterClient(ctx, testClient()))
+			require.NoError(t, s.CreateRefreshTokenSession(ctx, "live-sig", "", newRedisTestRequester("request-123", testClient())))
+			mr.Server().SetPreHook(func(c *miniserver.Peer, cmd string, _ ...string) bool {
+				if strings.EqualFold(cmd, "EXISTS") {
+					c.WriteError("ERR boom")
+					return true
+				}
+				return false
+			})
+
+			got, err := s.GetRefreshTokenSession(ctx, "live-sig", nil)
+			require.Error(t, err)
+			assert.Nil(t, got)
+			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, fosite.ErrNotFound)
 		})
 	})
 }
@@ -2913,6 +3495,28 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 			assert.Equal(t, pending.ChainUpstreams, retrieved.ChainUpstreams)
 			assert.Equal(t, pending.VerifiedUpstream, retrieved.VerifiedUpstream)
 			assert.WithinDuration(t, pending.CreatedAt, retrieved.CreatedAt, time.Nanosecond)
+		})
+	})
+
+	t.Run("connect target round trip", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			pending := makePending("connect-state")
+			pending.Connect = &ConnectTarget{Provider: "github"}
+			require.NoError(t, s.StorePendingAuthorization(ctx, "connect-state", pending))
+
+			raw, err := mr.Get(redisKey(s.keyPrefix, KeyTypePending, "connect-state"))
+			require.NoError(t, err)
+			assert.Contains(t, raw, `"connect":{"provider":"github"}`)
+
+			retrieved, err := s.LoadPendingAuthorization(ctx, "connect-state")
+			require.NoError(t, err)
+			require.NotNil(t, retrieved.Connect)
+			assert.Equal(t, "github", retrieved.Connect.Provider)
+
+			require.NoError(t, s.StorePendingAuthorization(ctx, "plain-state", makePending("plain-state")))
+			plain, err := s.LoadPendingAuthorization(ctx, "plain-state")
+			require.NoError(t, err)
+			assert.Nil(t, plain.Connect)
 		})
 	})
 

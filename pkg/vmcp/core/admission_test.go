@@ -570,6 +570,102 @@ func TestCedarAdmission_AnnotationWhenClause(t *testing.T) {
 	assert.False(t, ok, "the call enforces the same readOnlyHint decision as the filter")
 }
 
+// TestCedarAdmission_AllowToolCallFillsMissingHints covers the MCP defaults on the
+// call path: every hint a tool does not declare is evaluated at its default, so the
+// has-guarded destructive forbid matches a tool without hints. The list filter
+// evaluates only the hints the tool declares.
+func TestCedarAdmission_AllowToolCallFillsMissingHints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		broadPermit = `permit(principal, action == Action::"call_tool", resource);`
+		guarded     = `forbid(principal, action == Action::"call_tool", resource) ` +
+			`when { resource has destructiveHint && resource.destructiveHint == true };`
+		readOnlyPermit = `permit(principal, action == Action::"call_tool", resource) ` +
+			`when { resource has readOnlyHint && resource.readOnlyHint };`
+	)
+
+	tests := []struct {
+		name        string
+		policies    []string
+		annotations *vmcp.ToolAnnotations
+		wantListed  bool
+		wantCall    bool
+	}{
+		{
+			name:       "tool without annotations is denied by the guarded forbid",
+			policies:   []string{broadPermit, guarded},
+			wantListed: true,
+			wantCall:   false,
+		},
+		{
+			name:        "tool with only a title is denied by the guarded forbid",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{Title: "Plain"},
+			wantListed:  true,
+			wantCall:    false,
+		},
+		{
+			name:        "tool with only readOnlyHint false gets destructiveHint true",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{ReadOnlyHint: boolPtr(false)},
+			wantListed:  true,
+			wantCall:    false,
+		},
+		{
+			name:        "tool declaring only readOnlyHint true is allowed",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{ReadOnlyHint: boolPtr(true)},
+			wantListed:  true,
+			wantCall:    true,
+		},
+		{
+			name:        "tool declaring destructiveHint false is allowed",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{DestructiveHint: boolPtr(false)},
+			wantListed:  true,
+			wantCall:    true,
+		},
+		{
+			name:        "tool declaring destructiveHint true is hidden and denied",
+			policies:    []string{broadPermit, guarded},
+			annotations: &vmcp.ToolAnnotations{DestructiveHint: boolPtr(true)},
+			wantListed:  false,
+			wantCall:    false,
+		},
+		{
+			name:       "read-only permit denies a tool without annotations",
+			policies:   []string{readOnlyPermit},
+			wantListed: false,
+			wantCall:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			adm := cedarAdmissionWith(t, tc.policies...)
+			ctx := context.Background()
+			tool := vmcp.Tool{Name: "tool", BackendID: testBackendID, Annotations: tc.annotations}
+			var before *vmcp.ToolAnnotations
+			if tc.annotations != nil {
+				copied := *tc.annotations
+				before = &copied
+			}
+
+			listed, err := adm.FilterTools(ctx, cedarIdentity(), []vmcp.Tool{tool})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantListed, len(listed) == 1, "listed")
+
+			ok, err := adm.AllowToolCall(ctx, cedarIdentity(), &tool, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCall, ok, "call allowed")
+			assert.Equal(t, before, tool.Annotations, "the advertised annotations must not be modified")
+		})
+	}
+}
+
 // TestNewAdmission covers construction and R1(3): a nil Authz yields an allow-all
 // seam (every Filter* returns its input unchanged, every Allow* returns true).
 func TestNewAdmission(t *testing.T) {
@@ -839,16 +935,19 @@ func TestAdmission_CallToolForwardsArgsToAuthorizer(t *testing.T) {
 
 // TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy exercises
 // findAdvertisedTool's nil branch end-to-end: a name that is routable but absent from
-// the advertised Tools is called with a synthesized bare Tool{Name} carrying no
-// annotations, so an annotation-gated policy evaluates with no hints and denies —
-// proving routing is not reached (no backend client call) and correcting the prior
-// "unroutable" assumption.
+// the advertised Tools is called with a synthesized bare Tool{Name}, which admission
+// evaluates with the MCP default hints, so the has-guarded destructive forbid denies
+// it — proving routing is not reached (no backend client call) and correcting the
+// prior "unroutable" assumption. Without the defaults the forbid would not match, the
+// broad permit would admit the name, and CallTool would answer ErrNotFound instead.
 func TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy(t *testing.T) {
 	t.Parallel()
 	cfg, m := baseConfig(t)
 	cfg.ServerName = "test-vmcp"
 	cfg.Authz = cedarAuthzConfig(t,
-		`permit(principal, action == Action::"call_tool", resource) when { resource.readOnlyHint == true };`)
+		`permit(principal, action == Action::"call_tool", resource);`,
+		`forbid(principal, action == Action::"call_tool", resource) `+
+			`when { resource has destructiveHint && resource.destructiveHint == true };`)
 
 	// "ghost" is in the routing table but NOT in the advertised Tools.
 	rt := &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"ghost": backendTarget()}}
@@ -866,7 +965,7 @@ func TestAdmission_CallToolNilAdvertisedToolDeniesUnderAnnotationPolicy(t *testi
 
 	_, err = c.CallTool(context.Background(), cedarIdentity(), "ghost", nil, nil)
 	assert.ErrorIs(t, err, vmcp.ErrAuthorizationFailed,
-		"a routable name absent from the advertised set is evaluated with no hints and denied")
+		"a routable name absent from the advertised set is evaluated with the MCP defaults and denied")
 }
 
 // TestAdmission_IdentityNeverLogged covers R1(5): the seam passes *auth.Identity

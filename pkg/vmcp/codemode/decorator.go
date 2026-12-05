@@ -131,6 +131,10 @@ type decorator struct {
 	// to refuse a tool set that holds the reserved name.
 	core.VMCP
 	cfg Config
+	// sandbox runs every script in a child process under a memory limit, and
+	// bounds how many run at once across all callers of this decorator. Nil
+	// when the sandbox is disabled: scripts then run in this process.
+	sandbox *script.Sandbox
 }
 
 var (
@@ -143,15 +147,43 @@ var (
 // scripts when that tool is called. A nil cfg uses defaults.
 //
 // inner must be non-nil; a nil inner is a composition-root wiring bug and panics rather
-// than deferring the failure to the first promoted method call.
+// than deferring the failure to the first promoted method call. A negative
+// cfg.MaxConcurrentScripts panics for the same reason; the config validator rejects it
+// on the configuration paths.
 func NewDecorator(inner core.VMCP, cfg *Config) core.VMCP {
 	if inner == nil {
 		panic("codemode: NewDecorator requires a non-nil inner VMCP")
 	}
+	resolved := resolve(cfg)
 	return &decorator{
-		VMCP: inner,
-		cfg:  resolve(cfg),
+		VMCP:    inner,
+		cfg:     resolved,
+		sandbox: newSandbox(resolved),
 	}
+}
+
+// newSandbox returns the sandbox for cfg, which resolve has defaulted, or nil
+// when cfg disables it. Turning the sandbox off, or removing its concurrency
+// cap, trades the memory bound for trust in every caller, so each is logged
+// once at WARN where it is applied.
+func newSandbox(cfg Config) *script.Sandbox {
+	if cfg.DisableSandbox {
+		slog.Warn("codemode: script sandbox disabled; scripts run inside vMCP with no memory limit," +
+			" so one script can exhaust its memory")
+		return nil
+	}
+	maxConcurrent := *cfg.MaxConcurrentScripts
+	if maxConcurrent == 0 {
+		slog.Warn("codemode: no cap on concurrent scripts; each script is limited in memory, but not their total",
+			"memory_limit_bytes", scriptMemoryLimit)
+	}
+	sandbox, err := script.NewSandbox(scriptMemoryLimit, maxConcurrent)
+	if err != nil {
+		// The memory limit is a constant and the config validator rejects a
+		// negative concurrency, so this is a wiring bug at the caller.
+		panic(fmt.Sprintf("codemode: script sandbox: %v", err))
+	}
+	return sandbox
 }
 
 // innerTools lists inner's admission-filtered tools and fails loud if any of them
@@ -340,14 +372,16 @@ func (d *decorator) runScript(
 		return nil, run.failure
 	}
 
-	// Bound the total wall-clock time of the whole script. This deadline is inherited by
-	// the inner tool calls (they derive their context from execCtx), so it caps both a
-	// single slow call and a long sequence of fast ones. execCtx carries the script
+	// Bound the total wall-clock time of the whole script. The engine stops running
+	// Starlark code when this deadline passes, and the inner tool calls inherit it (they
+	// derive their context from execCtx), so it caps a long computation, a single slow
+	// call and a long sequence of fast ones. execCtx carries the script
 	// span, so every inner call span, including those under parallel(), is its child.
 	execCtx, cancel := context.WithTimeout(ctx, defaultScriptTimeout)
 	defer cancel()
 
 	cfg := d.cfg.scriptConfig()
+	cfg.Sandbox = d.sandbox
 	// OnStats runs on this goroutine before Execute returns, so no lock is needed.
 	cfg.OnStats = func(s script.Stats) { run.engine = s }
 	exec := script.New(d.bindTools(identity, tools, run), cfg)
@@ -392,6 +426,23 @@ func (d *decorator) finishScript(
 		logArgs = append(logArgs, "error", run.failure.Error())
 	}
 	slog.DebugContext(ctx, "codemode: script finished", logArgs...)
+	// Unlike other failures these are logged at WARN: they are how an operator
+	// finds that scripts need more memory than the sandbox allows, or that
+	// someone is trying to exhaust it (the Go runtime of the sandbox can also
+	// fault, rather than report running out of memory, when the OS refuses it
+	// memory). Callers cannot raise their volume much: each line takes an
+	// authenticated script that starts a process and fills its memory, and by
+	// default at most two such scripts run at once.
+	switch {
+	case stats.Outcome == OutcomeMemoryLimit:
+		slog.WarnContext(ctx, "codemode: script exceeded its memory limit",
+			"script_hash", run.hash, "session_id", run.sessionID,
+			"memory_limit_bytes", scriptMemoryLimit)
+	case errors.Is(run.failure, script.ErrSandboxCrashed):
+		slog.WarnContext(ctx, "codemode: script sandbox crashed",
+			"script_hash", run.hash, "session_id", run.sessionID,
+			"memory_limit_bytes", scriptMemoryLimit, "error", run.failure.Error())
+	}
 
 	d.cfg.Telemetry.finishScript(ctx, span, run.hash, stats)
 	notify(ctx, d.cfg.OnScript, stats)
@@ -420,7 +471,9 @@ func virtualTool(innerTools []vmcp.Tool) vmcp.Tool {
 // engine itself imposes none — see the [script.Tool].Call contract). The virtual tool is
 // never bound, so a script cannot recurse into execute_tool_script. Every call,
 // including one that fails or is denied, is counted on run, and runs in its own
-// child span of the script span.
+// child span of the script span. Arguments are normalized by normalizeArguments
+// before the inner call, so a call it rejects never reaches authorization or a
+// backend.
 func (d *decorator) bindTools(identity *auth.Identity, tools []vmcp.Tool, run *scriptRun) []script.Tool {
 	out := make([]script.Tool, 0, len(tools))
 	for _, t := range tools {
@@ -434,6 +487,13 @@ func (d *decorator) bindTools(identity *auth.Identity, tools []vmcp.Tool, run *s
 			Call: func(callCtx context.Context, arguments map[string]any) (*mcp.CallToolResult, error) {
 				run.toolCalls.Add(1)
 				callCtx, span := d.cfg.Telemetry.startToolCall(callCtx, name)
+				// Authorization and the backend both get the normalized
+				// arguments, so the backend acts on exactly what was authorized.
+				arguments, err := normalizeArguments(arguments)
+				if err != nil {
+					endToolCall(span, true)
+					return nil, err
+				}
 				if d.cfg.ToolCallTimeout > 0 {
 					var cancel context.CancelFunc
 					callCtx, cancel = context.WithTimeout(callCtx, d.cfg.ToolCallTimeout)

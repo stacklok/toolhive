@@ -503,7 +503,10 @@ func isDeviceCodeOnlyRequest(grantTypes []string) bool {
 	return true
 }
 
+// validateGrantTypes deduplicates before validating, so the stored list is
+// bounded by allowedGrantTypes rather than by the request body size.
 func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRError) {
+	grantTypes = dedupe(grantTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(grantTypes) == 0 {
 			return []string{oauthproto.GrantTypeTokenExchange}, nil
@@ -514,7 +517,7 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 				ErrorDescription: "private_key_jwt registrations require exactly the token exchange grant",
 			}
 		}
-		return append([]string(nil), grantTypes...), nil
+		return grantTypes, nil
 	}
 	if isDeviceCodeOnlyRequest(grantTypes) {
 		for _, gt := range grantTypes {
@@ -525,10 +528,10 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 				}
 			}
 		}
-		return append([]string(nil), grantTypes...), nil
+		return grantTypes, nil
 	}
 	if len(grantTypes) == 0 {
-		grantTypes = defaultGrantTypes
+		return slices.Clone(defaultGrantTypes), nil
 	}
 	// Require authorization_code explicitly - provides a clearer error for the
 	// "refresh_token only" case that would otherwise pass the allowlist.
@@ -549,7 +552,10 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 	return grantTypes, nil
 }
 
+// validateResponseTypes deduplicates before validating, for the same reason
+// as validateGrantTypes.
 func validateResponseTypes(responseTypes []string, authMethod string, grantTypes []string) ([]string, *DCRError) {
+	responseTypes = dedupe(responseTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(responseTypes) != 0 {
 			return nil, &DCRError{
@@ -569,7 +575,7 @@ func validateResponseTypes(responseTypes []string, authMethod string, grantTypes
 		return nil, nil
 	}
 	if len(responseTypes) == 0 {
-		responseTypes = defaultResponseTypes
+		return slices.Clone(defaultResponseTypes), nil
 	}
 	// Require "code" explicitly - purely defense-in-depth since the allowlist
 	// currently only contains "code", but provides a clearer error message.
@@ -732,8 +738,8 @@ func FilterPublicGrantTypes(grantTypes []string) ([]string, *DCRError) {
 	if len(grantTypes) == 0 {
 		return slices.Clone(defaultGrantTypes), nil
 	}
-	filtered := make([]string, 0, len(grantTypes))
-	for _, gt := range grantTypes {
+	filtered := make([]string, 0, len(allowedGrantTypes))
+	for _, gt := range dedupe(grantTypes) {
 		if allowedGrantTypes[gt] {
 			filtered = append(filtered, gt)
 		}
@@ -759,8 +765,8 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 	if len(responseTypes) == 0 {
 		return slices.Clone(defaultResponseTypes), nil
 	}
-	filtered := make([]string, 0, len(responseTypes))
-	for _, rt := range responseTypes {
+	filtered := make([]string, 0, len(allowedResponseTypes))
+	for _, rt := range dedupe(responseTypes) {
 		if allowedResponseTypes[rt] {
 			filtered = append(filtered, rt)
 		}
@@ -772,4 +778,24 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 		}
 	}
 	return filtered, nil
+}
+
+// dedupe returns a new slice holding the first occurrence of each value in
+// values, in order. RFC 7591 grant_types and response_types are sets, and
+// RFC 7591 §2 lets the server replace requested metadata with the values it
+// accepts, so a repeated value is dropped rather than rejected. Returns nil
+// for empty input.
+func dedupe(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, v := range values {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }

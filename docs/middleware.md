@@ -33,7 +33,9 @@ Two webhook types are supported:
 1. **Mutating webhooks**: Transform the parsed MCP request before later policy evaluation.
 2. **Validating webhooks**: Approve or deny the request after mutation has completed.
 
-A mutating webhook therefore steers what authorization (and audit, telemetry, and usage metrics) evaluates, including the feature/operation mapping used to pick a Cedar policy. This is intended: an operator who configures a mutating webhook — including a fail-open one — is deliberately giving it influence over policy input, not introducing an accident.
+A mutating webhook therefore steers what authorization (and audit, telemetry, and usage metrics) evaluates, such as the tool arguments a Cedar policy conditions on. This is intended: an operator who configures a mutating webhook — including a fail-open one — is deliberately giving it influence over policy input, not introducing an accident.
+
+A mutating webhook cannot change which call is made. The tool-call filter and the rate limiter decide on the request before mutation, so the proxy rejects a patch that changes the JSON-RPC `method` or `params.name` of the request, whichever paths the patch targets (replacing the whole `params` object with a different `name` is rejected too). The request fails with HTTP 500 and a JSON-RPC error under either failure policy: like an explicit denial, the rename is the webhook's decision rather than an operational error, so `failurePolicy: ignore` does not drop the patch and run the original call. To expose a tool under another name, use tool overrides, which rename before the tool filter decides.
 
 When configured together, the effective order is:
 
@@ -64,8 +66,8 @@ Example config files:
 
 ### Known limitations
 
-- **Stale Modern headers.** A mutating webhook patches only the JSON body, so after it renames a tool the `Mcp-Method`/`Mcp-Name` headers forwarded to the backend still describe the original name. `ValidateHeaderConsistency` (`pkg/mcp/revision.go:512`) requires the header and body to agree and returns a `RequestHeaderMismatchError` (`CodeHeaderMismatch`) if they don't, but today that check is only wired into vMCP (`pkg/vmcp/server/classification.go:72`), which never runs the mutating webhook — so nothing in ToolHive catches this yet. A spec-conformant Modern (2026-07-28) backend will reject the mismatched request itself, so this fails closed rather than silently mis-authorizing. Practical guidance: a mutating webhook must not rename tools on the Modern path.
-- **Controls evaluated before mutation see the pre-mutation request.** The tool-call filter (`pkg/mcp/tool_filter.go`) reads the raw request body before parsing, and the rate limiter runs after parsing but before the mutating webhook (see the ordering rules below). Both decide against the request as received, not as mutated. A mutating webhook can therefore rename a call into a tool that `--tools` filtering excluded, and the rate limiter debits the bucket for the requested tool rather than the executed one. This is a known gap, not a regression: filtering must happen before excluded calls proceed, and rate limiting intentionally rejects excess traffic before making webhook round trips.
+- **Stale Modern headers.** A mutating webhook patches only the JSON body, so after it rewrites a resource URI (`params.uri` on `resources/read`) the `Mcp-Name` header forwarded to the backend still describes the original URI. Tool and prompt names cannot drift this way, because the webhook cannot change `params.name`. `ValidateHeaderConsistency` (`pkg/mcp/revision.go`) requires the header and body to agree and returns a `RequestHeaderMismatchError` (`CodeHeaderMismatch`) if they don't, but today that check is only wired into vMCP (`pkg/vmcp/server/classification.go`), which never runs the mutating webhook — so nothing in ToolHive catches this yet. A spec-conformant Modern (2026-07-28) backend will reject the mismatched request itself, so this fails closed rather than silently mis-authorizing. Practical guidance: a mutating webhook must not rewrite resource URIs on the Modern path.
+- **Controls evaluated before mutation see the pre-mutation request.** The tool-call filter (`pkg/mcp/tool_filter.go`) reads the raw request body before parsing, and the rate limiter runs after parsing but before the mutating webhook (see the ordering rules below). Both decide against the request as received. Because a mutating webhook cannot change the `method` or `params.name`, the filtered tool and the rate-limited tool are always the tool the backend executes; only the arguments can differ from what those controls saw.
 
 ## Architecture Diagram
 
@@ -170,7 +172,7 @@ sequenceDiagram
 **Responsibilities**:
 - Validate JWT token signature and expiration. With `WithExpiredTokenAdmission` (which an embedded vMCP sets through its call binding only when its Go embedder lists an issuer and client in `callbinding.Config.ExpiredTokenAdmission`; `vmcp serve` never does), a JWT refused for its expiry alone is checked again on everything else and, if a callback admits the request, accepted with `Identity.AdmittedAfterExpiry` set and no upstream credentials loaded. Because nothing is loaded, the 401 a request gets when its upstream session is gone or its refresh was refused does not happen for an admitted request: a logout or a revoked upstream session does not stop an open call's cancellation, replies, GET or DELETE until the entry's grace ends. The vMCP admits only the messages of a call that outlived its token, for the matching entry's grace; see [Call-bound access tokens](arch/10-virtual-mcp-architecture.md#call-bound-access-tokens). Without the option, or with `WithStrictExpiry`, an expired token gets 401 as before
 - Accept tokens signed with RS256, RS384, RS512, ES256, ES384, ES512 or EdDSA, and return 401 Unauthorized for any other `alg` (including `none`, HMAC and RSA-PSS). The key found for the token's `kid`, whether in-process from the embedded auth server or from a JWKS, must match the algorithm: an RSA key for RS*, an ECDSA key for ES*, an Ed25519 (OKP) key for EdDSA. So EdDSA tokens from the embedded auth server with an Ed25519 signing key, and from external identity providers that publish OKP keys, are accepted
-- Return 401 Unauthorized for a token whose JOSE `typ` header is `oauth-id-jag+jwt` (compared case-insensitively, with or without the `application/` prefix), even when its signature and claims are valid. This applies to tokens from every configured issuer, including external identity providers, and to vMCP incoming authentication. An ID-JAG is not an access token. An issuer that signs ID-JAGs with the same key as its access tokens (an external identity provider, or the embedded auth server) would otherwise have them accepted in place of access tokens (RFC 8725 Section 3.12). Configuring an expected audience is the main defence against one token type being used in place of another; this check is a backup for deployments without one.
+- Return 401 Unauthorized for a token whose JOSE `typ` header is `oauth-id-jag+jwt` (an ID-JAG) or `oauth-wag+jwt` (a Workload Authorization Grant) (compared case-insensitively, with or without the `application/` prefix), even when its signature and claims are valid. This applies to tokens from every configured issuer, including external identity providers, and to vMCP incoming authentication. Neither is an access token. An issuer that signs them with the same key as its access tokens (an external identity provider, or the embedded auth server) would otherwise have them accepted in place of access tokens (RFC 8725 Section 3.12). Configuring an expected audience is the main defence against one token type being used in place of another; this check is a backup for deployments without one.
 - Extract JWT claims (sub, name, roles, etc.)
 - Add claims to request context for downstream middleware
 - When the validator is bound to the embedded auth server's issuer, return HTTP 401 `invalid_token` in the Bearer challenge and JSON body if validated claims carry the delegated-access marker but do not qualify for [delegated admission](arch/17-token-exchange-delegation.md#delegated-access-marker). These requests no longer fall back to ordinary admission and are rejected before upstream credentials are loaded. Unmarked tokens and validators not bound to the embedded issuer retain their existing behavior.
@@ -178,6 +180,20 @@ sequenceDiagram
 - Return 401 Unauthorized with a `WWW-Authenticate: Bearer error="invalid_token"` challenge when a provider's access token can no longer be refreshed, or when the token session holds no usable upstream access token at all (every stored row has expired or been deleted), so the client signs in again instead of receiving a policy denial from a later middleware; the answer does not depend on whether a later middleware reads the credential. A client that answers this 401 by redeeming its refresh token gets HTTP 400 `invalid_grant` from the embedded auth server when the upstream credential is definitively dead (for example, no row is stored or the IdP rejected its refresh; see [Upstream refresh guard](arch/11-auth-server-storage.md#upstream-refresh-guard) for the full list), which sends it to a full authorization instead of looping on refresh. With user-keyed storage the guard checks only the identity provider, so a dead connector other than the identity provider keeps the bearer at 401 even though the refresh is granted; see [Upstream refresh guard under user-keyed storage](arch/11-auth-server-storage.md#upstream-refresh-guard-under-user-keyed-storage). These 401 answers apply to a load that names the session's user. With session-keyed storage every load with a `tsid` names it. With user-keyed storage only a token admitted as an interactive session of the embedded auth server does. On a validator bound to the embedded issuer, any other token with a `tsid` (for example a delegated token, or any token when the validator has no audience) loads no upstream tokens and gets no 401 here: the request continues without them. A validator not bound to the embedded issuer cannot load a user's tokens at all, so the request gets a 503. A validator whose upstream token reader reports user-keyed storage is refused at startup instead unless it is bound to the embedded issuer, has an audience and uses the in-process key provider. See [Validator rule for embedded-issuer tokens](arch/11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens)
 
   The embedded auth server remembers a refresh token its IdP rejected with `invalid_grant` for up to 5 minutes. After an administrator clears an IdP-side block (a disabled account or a Conditional Access block, for example), bearer requests on the same replica can keep getting 401 for up to 5 minutes. A refresh grant asks the IdP again instead of using that memory, so a client that answers the 401 with a refresh grant recovers as soon as the IdP accepts. Only if the IdP still rejects does the server answer 400 `invalid_grant`, and only then is a new sign-in needed. With session-keyed storage that rejection drops the session's upstream data. With user-keyed storage the server revokes the refresh token and clears the rejected upstream refresh token from the user's shared row, but keeps the row, because it belongs to all of the user's clients.
+
+**Reading tokens from a proxy header**: behind an identity-aware proxy such as Cloudflare Access, Google IAP or Pomerium, `tokenHeader` (`TokenValidatorConfig.TokenHeader`) names the request header the proxy forwards its signed JWT in, for example `Cf-Access-Jwt-Assertion`. The header holds the raw JWT with no `Bearer ` prefix, and the token gets the same signature, issuer, audience and expiry checks as a bearer token. An audience is required, and introspection cannot be combined with it. Only vMCP supports it for now: `thv run` refuses a config that sets it. Clients see different behaviour from the default:
+
+| | Default (`Authorization`) | With `tokenHeader` set |
+|---|---|---|
+| Where the token is read | `Authorization: Bearer <token>` | The named header only. `Authorization` is ignored, so a valid bearer token there does not authenticate the request |
+| Header missing | 401 `invalid_request` | 401 `invalid_request` |
+| Header sent more than once | Not applicable | 401 `invalid_request` |
+| `/.well-known/oauth-protected-resource` | Served | 404 (not served) |
+| 401 `WWW-Authenticate` challenge | Carries `realm` and `resource_metadata` | Carries neither, so clients do not start their own OAuth flow; the proxy owns sign-in |
+
+Cloudflare Access service-token JWTs (for non-interactive clients) have an empty `sub` and carry the identity in `common_name`. The validator requires a non-empty `sub`, so these get 401 for now.
+
+Outgoing token exchange, OBO and AWS STS strategies use the incoming token as their subject token, so with `tokenHeader` set they send the proxy's JWT to the configured token service.
 
 **Context Data Added**:
 - JWT claims with `claim_` prefix (e.g., `claim_sub`, `claim_name`)
@@ -254,6 +270,8 @@ This order is critical because:
 **Responsibilities**:
 - Validate every POST on any path in the MCP chain, regardless of Content-Type
 - Reject malformed, trailing, batched, ambiguous, or mixed JSON-RPC envelopes
+- Reject, with `400` and JSON-RPC error `-32600`, a POST whose `Content-Type` declares a charset other than UTF-8 or US-ASCII (an empty `charset=""` included), names its charset ambiguously (two charsets, a malformed parameter, or the RFC 2231 `charset*=` form), or whose `Content-Encoding` is not `identity`; log the rejection as a warning with the reason `charset` or `content_coding`
+- Reject a body that is not well-formed UTF-8 as a JSON-RPC parse error (`-32700`)
 - Strip a leading UTF-8 BOM from the forwarded body and refresh its length/replay body, without relabeling Content-Type
 - Leave valid client responses to transport handling without populating request context
 - Extract MCP method names (e.g., `tools/call`, `resources/read`)
@@ -338,7 +356,7 @@ The component that handles tool lists recognizes a tools list by the shape of th
 
 Because the component reads the bytes of the body, it forwards the request without the client's `Accept-Encoding`: the HTTP transport that carries the request to the backend then asks for gzip on its own and decodes what it asked for, so the component reads the body in the clear whether or not the backend compresses it. A body that still arrives with a content coding, as with a coding the transport does not decode (`br`, `zstd`), is withheld and logged as a warning whenever the component would have had to read it, and the client receives an error in its place. A response that declares a content coding but carries no body (a 204, a 304, the answer to a HEAD request, an empty 202) is forwarded as it is: there is nothing to read. The request the component received keeps the client's `Accept-Encoding` for the middleware around it.
 
-The component reads the bytes of a body as UTF-8, as MCP clients do. A body whose `Content-Type` declares another charset (`charset=utf-16le`, for example), which a client that decodes by the declared charset reads as different text, is withheld the same way whenever the component would have had to read it, and so is a body whose `Content-Type` names a charset the component cannot parse; `utf-8` and `us-ascii` are read as they are, and a response that declares another charset but carries no body is forwarded as it is.
+The component reads the bytes of a body as UTF-8, as MCP clients do. A body whose `Content-Type` declares another charset (`charset=utf-16le`, for example), which a client that decodes by the declared charset reads as different text, is withheld the same way whenever the component would have had to read it, and so is a body whose `Content-Type` names a charset the component cannot parse, or names it in the RFC 2231 extended form (`charset*=`), which clients read differently; `utf-8` and `us-ascii` are read as they are, and a response that declares another charset but carries no body is forwarded as it is.
 
 The component holds at most 16 MiB of an event stream it cannot read yet, an event that has not ended or a stream it holds until the response ends, and at most 100 MiB of any other body it cannot read yet: a JSON body that is not complete, or a body it holds until the response ends because its `Content-Type` is missing or ambiguous. Neither bound is configurable: no command-line flag, Helm value, or custom-resource field sets them. Before it counts what it holds, the component forwards what it can read already: the complete events of a stream, and a body it passes through unread. When a response would still make it hold more, the component logs a warning and sends the client an error. On an event stream whose status it has forwarded, only the event that would make it hold more is withheld: an error event takes that event's place at once when the component can name the request it answers, from the start of the withheld event, when that start names exactly one id beside a result or an error and no method, or else from the request that opened the stream, and otherwise the event is dropped without a replacement; the events after it reach the client, so a stream the backend holds open stays open. Any other response is withheld from then on, and the error takes the place of the rest; the client keeps what the component already forwarded.
 
@@ -655,6 +673,19 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
+#### Rotating the Log File
+
+Every auditor in a process whose `logFile` names the same path writes through one shared file handle. Paths are compared as absolute paths, so `/var/log/./audit.log` and `/var/log/audit.log` match, and a relative `logFile` is resolved against the working directory when the auditor is created. Symlinks are not resolved, so use one spelling of the path everywhere. A program that embeds ToolHive, for example one that runs the vMCP in-process, can rotate the file by renaming it and then calling `audit.ReopenLogFile(path)`:
+
+- Every event written before the call stays in the renamed file; every later event goes to the file at `path`. An event is never split between the two files.
+- If nothing is at `path`, ToolHive creates the file with 0600 permissions. If the rotation tool creates the new file first, ToolHive opens it as it is, so the tool must give it the permissions it needs.
+- If the new file cannot be opened, the auditors keep writing to the renamed file and `ReopenLogFile` returns the error.
+- If the new file opens but closing the renamed one fails, the auditors already write to the new file and `ReopenLogFile` still returns the error, since some earlier events may not have reached the disk.
+- When no auditor in the process has `path` open, `ReopenLogFile` returns an error wrapping `audit.ErrLogFileNotOpen`; test for it with `errors.Is`. Auditors are released when they are closed, which includes stopping a vMCP server and stopping or restarting a workload.
+- An auditor created after the file was renamed, with no `ReopenLogFile` call in between, writes to the file now at `path`, and the auditors already writing to that path switch to it too.
+
+ToolHive installs no signal handler for this; the embedding program calls `ReopenLogFile`, for example on `SIGHUP`. Use rename-and-reopen rather than `copytruncate`, which loses any event written between the copy and the truncate.
+
 #### Log Output Format
 
 Audit events are logged as structured JSON objects:
@@ -714,7 +745,21 @@ Audit events are logged as structured JSON objects:
 - `audit_id`: Unique identifier for the audit event (UUID format)
 - `type`: Event type (one of the event types listed above)
 - `logged_at`: ISO 8601 timestamp when the event was logged
-- `outcome`: Result of the operation (`success`, `failure`, `denied`, `error`)
+- `outcome`: Result of the operation (`success`, `failure`, `denied`, `error`,
+  `application_error`). `application_error` marks a 2xx response whose JSON-RPC
+  body has a top-level `error` object; it is controlled by
+  `detectApplicationErrors` (on by default) and adds `jsonrpc_error_code` and
+  `jsonrpc_error_message` (cut to 256 bytes) to `metadata.extra`. Detection
+  reads the first 512 bytes of the response, independent of
+  `includeResponseData` and `maxDataSize`: an error is found whenever the
+  `error` key and the opening `{` of its object fall within them, and the code
+  and message are recorded when they too were read in full, otherwise they are
+  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  cut short by a handler panic (including `http.ErrAbortHandler` when a client
+  disconnects mid-response), the audit middleware still records the event in a
+  `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for
+  any other panic — before re-panicking so `net/http` or an outer recovery
+  middleware handles it as usual.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)
@@ -1376,7 +1421,26 @@ The middleware chain execution order is critical and controlled by the order in 
 - OBO comes after Header Forward and before Recovery, so it has the final say on the outbound `Authorization` header; it needs the identity the Authentication Middleware publishes, which is why the operator requires `oidcConfigRef` alongside an `obo` config
 - Recovery is always last in config, making it the innermost wrapper (the chain wraps in reverse config order, so the first entry is the outermost and runs first)
 - Body-size limit and Origin validation stay OUTSIDE audit: oversized bodies must be rejected before audit buffers request data, and origin validation is a pre-auth DNS-rebind guard. The transparent proxy's `Connection` header check (see [Client `Connection` header](#client-connection-header)) runs before all of them. Their rejections (400/413/403) are the only ones not audited.
-- The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment at `pkg/runner/config_builder.go:700`) — both paths still run Mutating before Validating webhooks and both before Authorization.
+- The list above (steps 1-17) describes the operator/proxyrunner path (`PopulateMiddlewareConfigs` in `pkg/runner/middleware.go`). The CLI flag path (`WithMiddlewareFromFlags` in `pkg/runner/config_builder.go`) has no rate limiting at all, and orders Usage Metrics before the webhooks rather than after (see the comment in `WithMiddlewareFromFlags`) — both paths still run Mutating before Validating webhooks and both before Authorization.
+
+### Origin validation
+
+The MCP proxies (`thv run`, `thv proxy`, `thv-proxyrunner`) prepend the Origin
+middleware (`pkg/transport/middleware/origin`) as a pre-auth DNS-rebind guard
+per MCP 2025-11-25 §"Security Warning". A request whose Origin header is
+present and not on the allowlist gets HTTP 403 with a JSON-RPC error body;
+a request without Origin passes. `--allowed-origins` on `thv run` and
+`thv proxy`, or the RunConfig `allowed_origins` field (which is how
+`thv-proxyrunner` receives it), sets the allowlist. A loopback bind with no `--allowed-origins` derives `http://localhost:PORT`,
+`http://127.0.0.1:PORT` and `http://[::1]:PORT`. An empty RunConfig `host`
+(for example in a file passed to `thv run --from-config`) means `127.0.0.1`,
+for both the proxy's listener and its Origin allowlist.
+A non-loopback bind without `--allowed-origins` skips the middleware and logs
+a WARN.
+
+The `thv serve` management API and the `thv llm` proxy use a stricter variant
+that also rejects cross-site requests without an Origin; see
+[Deployment Modes](arch/01-deployment-modes.md#browser-protections-on-a-tcp-listener).
 
 ### Client `Connection` header
 

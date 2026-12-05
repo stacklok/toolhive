@@ -1215,6 +1215,105 @@ func TestValidator_ValidateFailureHandling(t *testing.T) {
 	}
 }
 
+func TestValidator_ValidateOperationalTimeouts(t *testing.T) {
+	t.Parallel()
+
+	const (
+		def      = Duration(30 * time.Second)
+		fiveSec  = Duration(5 * time.Second)
+		tenSec   = Duration(10 * time.Second)
+		negative = Duration(-time.Second)
+	)
+
+	tests := []struct {
+		name     string
+		timeouts *TimeoutConfig
+		errMsg   string // empty means valid
+	}{
+		{name: "only default is valid", timeouts: &TimeoutConfig{Default: def}},
+		{
+			name:     "zero default is rejected",
+			timeouts: &TimeoutConfig{},
+			errMsg:   "operational.timeouts.default must be positive",
+		},
+		{
+			name:     "non-positive per-workload timeout is rejected",
+			timeouts: &TimeoutConfig{Default: def, PerWorkload: map[string]Duration{"github": 0}},
+			errMsg:   "operational.timeouts.perWorkload.github must be positive",
+		},
+		{
+			name:     "negative backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: negative},
+			errMsg:   "operational.timeouts.backendInit must not be negative",
+		},
+		{
+			name:     "negative sessionInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: negative},
+			errMsg:   "operational.timeouts.sessionInit must not be negative",
+		},
+		{
+			name:     "sessionInit shorter than backendInit is rejected",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec, SessionInit: fiveSec},
+			errMsg:   "operational.timeouts.sessionInit must not be shorter than operational.timeouts.backendInit",
+		},
+		{
+			name:     "sessionInit longer than backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: tenSec},
+		},
+		{
+			name:     "sessionInit equal to backendInit is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: fiveSec, SessionInit: fiveSec},
+		},
+		{
+			name:     "sessionInit unset with backendInit set is valid",
+			timeouts: &TimeoutConfig{Default: def, BackendInit: tenSec},
+		},
+		{
+			name:     "sessionInit set with backendInit unset is valid",
+			timeouts: &TimeoutConfig{Default: def, SessionInit: fiveSec},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := NewValidator().validateOperational(&OperationalConfig{Timeouts: tt.timeouts})
+			if tt.errMsg == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.errMsg)
+		})
+	}
+}
+
+func TestValidateCodeMode(t *testing.T) {
+	t.Parallel()
+	zero, two, negative := 0, 2, -1
+	tests := []struct {
+		name    string
+		in      *CodeModeConfig
+		wantErr bool
+	}{
+		{name: "unset", in: nil},
+		{name: "maxConcurrentScripts unset", in: &CodeModeConfig{Enabled: true}},
+		{name: "zero maxConcurrentScripts removes the cap", in: &CodeModeConfig{MaxConcurrentScripts: &zero}},
+		{name: "positive maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &two}},
+		{name: "negative maxConcurrentScripts", in: &CodeModeConfig{MaxConcurrentScripts: &negative}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateCodeMode(tt.in)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "codeMode.maxConcurrentScripts must not be negative")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestValidateAuthServerIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -1929,4 +2028,112 @@ func TestValidator_ValidateStaticBackends(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	cfgWith := func(tokenHeader, introspectionURL string, headers ...string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:           "https://team.example.com",
+					Audience:         "app-audience",
+					IntrospectionURL: introspectionURL,
+					TokenHeader:      tokenHeader,
+				},
+			},
+			PassthroughHeaders: headers,
+		}
+	}
+
+	tests := []struct {
+		name    string
+		cfg     *Config
+		wantErr string
+	}{
+		{
+			name:    "the proxy token header carries the credential, so it is not forwarded",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "Cf-Access-Jwt-Assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "the passthrough comparison ignores case",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "", "cf-access-jwt-assertion"),
+			wantErr: "cannot be forwarded",
+		},
+		{
+			name:    "introspection cannot be combined with a proxy header",
+			cfg:     cfgWith("Cf-Access-Jwt-Assertion", "https://team.example.com/introspect"),
+			wantErr: "introspectionUrl cannot be used with tokenHeader",
+		},
+		{
+			name:    "an invalid header name is refused",
+			cfg:     cfgWith("Bad Header", ""),
+			wantErr: "not a valid HTTP header name",
+		},
+		{
+			name: "other headers are still forwarded",
+			cfg:  cfgWith("Cf-Access-Jwt-Assertion", "", "X-Env"),
+		},
+		{
+			name: "without a token header the same name is an ordinary header",
+			cfg:  cfgWith("", "", "Cf-Access-Jwt-Assertion"),
+		},
+		{
+			name: "Authorization keeps introspection available",
+			cfg:  cfgWith("Authorization", "https://team.example.com/introspect"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateProxyTokenHeader(tt.cfg)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestValidateAuthServerIntegration_ProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	rc := &authserver.RunConfig{
+		Issuer: "http://localhost:9090",
+		Upstreams: []authserver.UpstreamRunConfig{
+			{Name: "entra", Type: authserver.UpstreamProviderTypeOIDC},
+		},
+		AllowedAudiences: []string{"https://my-vmcp"},
+	}
+	cfgWith := func(tokenHeader string) *Config {
+		return &Config{
+			IncomingAuth: &IncomingAuthConfig{
+				Type: IncomingAuthTypeOIDC,
+				OIDC: &OIDCConfig{
+					Issuer:      "http://localhost:9090",
+					Audience:    "https://my-vmcp",
+					TokenHeader: tokenHeader,
+				},
+			},
+		}
+	}
+
+	err := ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), rc)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be used with the embedded auth server")
+
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Authorization"), rc),
+		"an explicit Authorization header keeps the default behaviour")
+	require.NoError(t, ValidateAuthServerIntegration(cfgWith("Cf-Access-Jwt-Assertion"), nil),
+		"without the embedded auth server the token header is allowed")
+
+	// Standalone vmcp serve calls the token-header check on its own.
+	require.Error(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), rc))
+	require.NoError(t, ValidateAuthServerTokenHeader(cfgWith("Cf-Access-Jwt-Assertion"), nil))
 }

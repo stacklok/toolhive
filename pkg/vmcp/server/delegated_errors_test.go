@@ -88,7 +88,7 @@ func TestCompositeToolDelegatedCredentialErrors(t *testing.T) {
 			srv, sessionID, _ := registerServeSessionWithCore(t, v, nil, registry)
 
 			req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "workflow", Arguments: map[string]any{}}}
-			res, err := srv.coreToolHandler(sessionID, "workflow", "")(t.Context(), req)
+			res, err := srv.coreToolHandler(sessionID, "workflow", "", false)(t.Context(), req)
 			if tt.wantText == "" {
 				require.Nil(t, res)
 				wireErr, ok := err.(*jsonrpc.Error)

@@ -131,7 +131,8 @@ The `status` attribute holds how the script ended:
 | `success` | The script ran and returned a result |
 | `error` | Invalid arguments, a runtime error in the script, or a failed tool call |
 | `timeout` | The script or one of its tool calls hit its deadline |
-| `step_limit` | The script, or a callable it ran under `parallel()`, used up its step budget |
+| `step_limit` | The script used up its step budget, which also covers the callables it ran under `parallel()` |
+| `memory_limit` | The script used more memory than its sandbox process allows (128 MiB), so the OS stopped it. vMCP also logs a WARN line with the script hash. Enforced on Linux only, and never reported with `codeMode.sandbox: false` |
 
 #### `toolhive_vmcp_code_mode_enabled` (Gauge)
 
@@ -288,7 +289,7 @@ nests under it.
 
 | Span | Attribute | Description |
 |------|-----------|-------------|
-| `codemode.ExecuteToolScript` | `script.status` | `success`, `error`, `timeout` or `step_limit` |
+| `codemode.ExecuteToolScript` | `script.status` | `success`, `error`, `timeout`, `step_limit` or `memory_limit` |
 | | `script.tool_count` | Tool calls the script started, including failed and denied ones |
 | | `script.parallel_used` | Whether the script called `parallel()` |
 | | `script.parallel_calls` | Number of `parallel()` calls |

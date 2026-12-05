@@ -230,6 +230,142 @@ func TestURLElicitationRequiredError_WithLegacyFallback(t *testing.T) {
 	})
 }
 
+func TestURLElicitationRequiredError_WithFallback(t *testing.T) {
+	t.Parallel()
+
+	const fallbackHost = "console.example.com"
+	const fallback = "Reconnect GitHub at https://" + fallbackHost + "/github/connect, then retry."
+	a := mustURLElicitation(t, "a", "https://connect.example.com/a?state=secret-a", "Reconnect GitHub")
+	b := mustURLElicitation(t, "b", "https://connect.example.com/b", "Reconnect Jira")
+	answer, err := vmcp.NewURLElicitationRequiredError(a, b)
+	require.NoError(t, err)
+
+	t.Run("unset by default", func(t *testing.T) {
+		t.Parallel()
+		text, ok := answer.MissingCapabilityFallback()
+		assert.False(t, ok)
+		assert.Empty(t, text)
+	})
+
+	t.Run("WithLegacyFallback leaves it unset", func(t *testing.T) {
+		t.Parallel()
+		got, err := answer.WithLegacyFallback(fallback)
+		require.NoError(t, err)
+		_, ok := got.MissingCapabilityFallback()
+		assert.False(t, ok)
+	})
+
+	for name, text := range map[string]string{"empty": "", "whitespace": " \t\n"} {
+		t.Run(name+" text rejected", func(t *testing.T) {
+			t.Parallel()
+			got, err := answer.WithFallback(text)
+			require.Error(t, err)
+			assert.Nil(t, got)
+		})
+	}
+
+	t.Run("returns a copy carrying the text for both fallbacks", func(t *testing.T) {
+		t.Parallel()
+		got, err := answer.WithFallback(fallback)
+		require.NoError(t, err)
+		assert.NotSame(t, answer, got)
+		assert.Equal(t, fallback, got.LegacyFallback())
+		text, ok := got.MissingCapabilityFallback()
+		assert.True(t, ok)
+		assert.Equal(t, fallback, text)
+		assert.Equal(t, []vmcp.URLElicitation{a, b}, got.Elicitations())
+		assert.Equal(t, answer.Message(), got.Message(), "Message stays the elicitation messages")
+
+		assert.Equal(t, "Reconnect GitHub; Reconnect Jira", answer.LegacyFallback(), "the receiver is unchanged")
+		_, ok = answer.MissingCapabilityFallback()
+		assert.False(t, ok, "the receiver is unchanged")
+
+		extracted, ok := vmcp.URLElicitationFromError(fmt.Errorf("backend: %w", got))
+		require.True(t, ok)
+		assert.Same(t, got, extracted)
+	})
+
+	t.Run("a later call replaces what it covers", func(t *testing.T) {
+		t.Parallel()
+		type step = func(*vmcp.URLElicitationRequiredError) (*vmcp.URLElicitationRequiredError, error)
+		withLegacy := func(text string) step {
+			return func(a *vmcp.URLElicitationRequiredError) (*vmcp.URLElicitationRequiredError, error) {
+				return a.WithLegacyFallback(text)
+			}
+		}
+		withBoth := func(text string) step {
+			return func(a *vmcp.URLElicitationRequiredError) (*vmcp.URLElicitationRequiredError, error) {
+				return a.WithFallback(text)
+			}
+		}
+		tests := []struct {
+			name                  string
+			first, second         step
+			wantLegacy, wantOther string
+		}{
+			{"WithFallback after WithLegacyFallback replaces both", withLegacy("text a"), withBoth("text b"), "text b", "text b"},
+			{"WithLegacyFallback after WithFallback replaces only Legacy", withBoth("text b"), withLegacy("text a"), "text a", "text b"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				first, err := tt.first(answer)
+				require.NoError(t, err)
+				got, err := tt.second(first)
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantLegacy, got.LegacyFallback())
+				text, ok := got.MissingCapabilityFallback()
+				assert.True(t, ok)
+				assert.Equal(t, tt.wantOther, text)
+			})
+		}
+	})
+
+	t.Run("elicitations are not shared with the receiver", func(t *testing.T) {
+		t.Parallel()
+		got, err := answer.WithFallback(fallback)
+		require.NoError(t, err)
+		first := got.Elicitations()
+		first[0] = b
+		assert.Equal(t, a, got.Elicitations()[0])
+		assert.Equal(t, a, answer.Elicitations()[0])
+		again, err := got.WithFallback("other text")
+		require.NoError(t, err)
+		assert.Equal(t, fallback, got.LegacyFallback(), "the copy's source is unchanged")
+		assert.Equal(t, "other text", again.LegacyFallback())
+	})
+
+	t.Run("fmt and slog never print the fallback", func(t *testing.T) {
+		t.Parallel()
+		got, err := answer.WithFallback(fallback)
+		require.NoError(t, err)
+		for _, out := range []string{
+			got.Error(),
+			fmt.Sprintf("%v", got),
+			fmt.Sprintf("%v", *got),
+			fmt.Sprintf("%+v", got),
+			fmt.Sprintf("%+v", *got),
+			fmt.Sprintf("%#v", got),
+			fmt.Sprintf("%#v", *got),
+			fmt.Sprintf("%s", got),
+			fmt.Sprintf("%s", *got),
+			fmt.Sprintf("%s", fmt.Errorf("step failed: %w", got)),
+		} {
+			assert.NotContains(t, out, fallbackHost)
+			assert.NotContains(t, out, "then retry")
+		}
+		for name, newHandler := range map[string]func(*bytes.Buffer) slog.Handler{
+			"text": func(b *bytes.Buffer) slog.Handler { return slog.NewTextHandler(b, nil) },
+			"json": func(b *bytes.Buffer) slog.Handler { return slog.NewJSONHandler(b, nil) },
+		} {
+			var buf bytes.Buffer
+			slog.New(newHandler(&buf)).Info("answer", "answer", got, "err", error(got), "value", *got)
+			assert.NotContains(t, buf.String(), fallbackHost, name)
+			assert.NotContains(t, buf.String(), "then retry", name)
+		}
+	})
+}
+
 // TestURLElicitation_FormattingOmitsURL pins that no fmt verb and no slog
 // handler prints the URL of an elicitation, of the Elicitations() slice, or of
 // the answer itself.

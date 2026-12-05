@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -191,6 +192,56 @@ func TestHandler_RejectsDNSRebindingHost(t *testing.T) {
 		p.handler(context.Background()).ServeHTTP(w, req)
 		assert.NotEqual(t, http.StatusForbidden, w.Code, "host %q should be allowed", host)
 	}
+}
+
+// TestHandler_RejectsBrowserCrossSiteRequests verifies that a web page cannot
+// make the proxy attach the user's token to a request.
+// A cross-site page can send CORS-simple requests (text/plain POST, no-cors
+// GET) without a preflight; the proxy sends no CORS headers, so no browser
+// client is legitimate and every browser-originated request is refused before
+// a token is fetched.
+func TestHandler_RejectsBrowserCrossSiteRequests(t *testing.T) {
+	t.Parallel()
+	var gatewayHits, tokenFetches atomic.Int32
+	p := newTLSGateway(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		gatewayHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	// Count token fetches too: the guard must run before the token is fetched,
+	// not only before the request is forwarded.
+	p.tokenSource = &stubTokenSource{token: "test-token", block: func(context.Context, string) {
+		tokenFetches.Add(1)
+	}}
+
+	tests := []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"foreign Origin", map[string]string{"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}},
+		{"loopback Origin", map[string]string{"Origin": "http://127.0.0.1:14000"}},
+		{"cross-site without Origin", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{"same-site without Origin", map[string]string{"Sec-Fetch-Site": "same-site"}},
+	}
+	for _, tc := range tests {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"x"}`))
+		req.Host = "127.0.0.1:14000"
+		req.Header.Set("Content-Type", "text/plain")
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		p.handler(context.Background()).ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, tc.name)
+	}
+	assert.Zero(t, tokenFetches.Load(), "no browser request may trigger a token fetch")
+	assert.Zero(t, gatewayHits.Load(), "no browser request may reach the gateway")
+
+	// A non-browser client (no Origin, no Sec-Fetch-Site) still goes through.
+	w := httptest.NewRecorder()
+	p.handler(context.Background()).ServeHTTP(w, loopbackRequest("/v1/models"))
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, int32(1), tokenFetches.Load())
+	assert.Equal(t, int32(1), gatewayHits.Load())
 }
 
 func TestHandler_Returns502OnTokenError(t *testing.T) {

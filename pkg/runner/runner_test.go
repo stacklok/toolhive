@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -221,6 +223,27 @@ func TestRunner_RunRejectsPrePopulatedChainWithoutCredentialStrip(t *testing.T) 
 
 	err := NewRunner(config, nil).Run(t.Context())
 	require.ErrorContains(t, err, "credential stripping requires strip-auth middleware")
+}
+
+func TestRunner_RunReleasesMiddlewaresOnStartupFailure(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "audit.log")
+	auditConfig, err := types.NewMiddlewareConfig(audit.MiddlewareType, audit.MiddlewareParams{
+		ConfigData: &audit.Config{LogFile: path},
+	})
+	require.NoError(t, err)
+
+	config := NewRunConfig()
+	// The audit middleware opens its log file; the unsupported entry after it
+	// then fails Run before the transport starts.
+	config.MiddlewareConfigs = []types.MiddlewareConfig{*auditConfig, {Type: "unsupported"}}
+
+	err = NewRunner(config, nil).Run(t.Context())
+	require.ErrorContains(t, err, "unsupported middleware type")
+
+	assert.ErrorIs(t, audit.ReopenLogFile(path), audit.ErrLogFileNotOpen,
+		"a failed Run must release the audit log file its middleware opened")
 }
 
 func TestRunner_RunCanonicalizesPrePopulatedOIDCMiddleware(t *testing.T) {

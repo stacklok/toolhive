@@ -17,6 +17,11 @@ Build an AI-tool plugin into a local OCI artifact
 
 Build a plugin from a local directory into an OCI artifact that can be pushed to a registry.
 
+Bare tags (e.g. --tag v1.0.0) are automatically scoped to <plugin-name>:<tag>.
+Local references (name:tag, org/name[:tag]) and registry-qualified references
+(ghcr.io/org/name[:tag]) are also accepted; omitting --tag defaults to
+<plugin-name>:latest.
+
 On success, prints the OCI reference of the built artifact to stdout.
 
 ```
@@ -26,8 +31,9 @@ thv ai-plugin build [path] [flags]
 ### Options
 
 ```
-  -h, --help[=true|false]   help for build
-  -t, --tag string          OCI tag for the built artifact
+      --force[=true|false]   Overwrite an existing local tag even if it belongs to a different plugin
+  -h, --help[=true|false]    help for build
+  -t, --tag string           Tag or OCI reference (e.g. v1.0.0, my-plugin:v1.0.0, ghcr.io/org/my-plugin:v1.0.0); bare tags are scoped to <name>:<tag>
 ```
 
 ### Options inherited from parent commands

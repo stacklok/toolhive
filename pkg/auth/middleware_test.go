@@ -186,6 +186,26 @@ func TestCreateMiddleware_InvalidParameters(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to unmarshal auth middleware parameters")
 }
 
+func TestCreateMiddleware_RejectsProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
+
+	paramsJSON, err := json.Marshal(MiddlewareParams{
+		OIDCConfig: &TokenValidatorConfig{
+			Issuer:      "https://issuer.example.com",
+			Audience:    "app-audience",
+			TokenHeader: "Cf-Access-Jwt-Assertion",
+		},
+	})
+	require.NoError(t, err)
+
+	err = CreateMiddleware(&types.MiddlewareConfig{Type: MiddlewareType, Parameters: paramsJSON}, mockRunner)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "only supported by vMCP")
+}
+
 func TestCreateMiddleware_NilParameters(t *testing.T) {
 	t.Parallel()
 

@@ -43,6 +43,14 @@ type timedEntry[T any] struct {
 	expiresAt time.Time
 }
 
+// rotatedRefreshToken is the tombstone MemoryStorage keeps for a rotated
+// refresh token. It carries only what refresh token reuse handling needs.
+type rotatedRefreshToken struct {
+	requestID string
+	clientID  string
+	rotatedAt time.Time
+}
+
 // upstreamKey is the composite key for the flat upstream token map.
 type upstreamKey struct {
 	sessionID    string
@@ -127,8 +135,11 @@ type MemoryStorage struct {
 	// row costs at most a document refetch. RedisStorage has no such cap.
 	maxCIMDClients int
 
-	// now returns the current time. It governs client expiry and exchange
-	// grant expiry; the other maps use time.Now.
+	// now returns the current time. It governs client expiry, exchange grant
+	// expiry, and the rotated-refresh-token window and tombstone expiry
+	// checks. A tombstone's expiresAt is copied from the live row, which is
+	// computed with the wall clock, and cleanupExpired and the other maps use
+	// time.Now.
 	now func() time.Time
 
 	// authCodes maps authorization code -> Requester. Codes are one-time-use;
@@ -142,6 +153,16 @@ type MemoryStorage struct {
 	// refreshTokens maps token signature -> Requester. Linked to access tokens
 	// via request ID for token rotation per RFC 6749.
 	refreshTokens map[string]*timedEntry[fosite.Requester]
+
+	// rotatedRefreshTokens maps the signature of a rotated refresh token ->
+	// tombstone. A presented token found here is reuse, unless it was rotated
+	// less than recentRotationWindow ago. Entries expire with the rotated row.
+	rotatedRefreshTokens map[string]*timedEntry[rotatedRefreshToken]
+
+	// revokedGrants maps the request ID of a grant on which refresh token reuse
+	// was detected -> marker expiry. A live refresh token of such a grant is
+	// refused on first use. See revokedGrantTTL.
+	revokedGrants map[string]time.Time
 
 	// pkceRequests maps code signature -> Requester containing the PKCE challenge.
 	// Validated during token exchange per RFC 7636.
@@ -270,6 +291,8 @@ func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 		authCodes:                  make(map[string]*timedEntry[fosite.Requester]),
 		accessTokens:               make(map[string]*timedEntry[fosite.Requester]),
 		refreshTokens:              make(map[string]*timedEntry[fosite.Requester]),
+		rotatedRefreshTokens:       make(map[string]*timedEntry[rotatedRefreshToken]),
+		revokedGrants:              make(map[string]time.Time),
 		pkceRequests:               make(map[string]*timedEntry[fosite.Requester]),
 		upstreamTokens:             make(map[upstreamKey]*timedEntry[*UpstreamTokens]),
 		pendingAuthorizations:      make(map[string]*timedEntry[*PendingAuthorization]),
@@ -374,6 +397,20 @@ func (s *MemoryStorage) cleanupExpired() {
 	for k, v := range s.refreshTokens {
 		if now.After(v.expiresAt) {
 			expiredRefreshTokens = append(expiredRefreshTokens, k)
+		}
+	}
+
+	var expiredRotatedRefreshTokens []string
+	for k, v := range s.rotatedRefreshTokens {
+		if now.After(v.expiresAt) {
+			expiredRotatedRefreshTokens = append(expiredRotatedRefreshTokens, k)
+		}
+	}
+
+	var expiredRevokedGrants []string
+	for k, expiresAt := range s.revokedGrants {
+		if now.After(expiresAt) {
+			expiredRevokedGrants = append(expiredRevokedGrants, k)
 		}
 	}
 
@@ -483,6 +520,7 @@ func (s *MemoryStorage) cleanupExpired() {
 		len(expiredInvalidatedCodes) == 0 &&
 		len(expiredAccessTokens) == 0 &&
 		len(expiredRefreshTokens) == 0 &&
+		len(expiredRotatedRefreshTokens) == 0 &&
 		len(expiredPKCERequests) == 0 &&
 		len(expiredUpstreamTokens) == 0 &&
 		len(expiredPendingAuthorizations) == 0 &&
@@ -527,6 +565,14 @@ func (s *MemoryStorage) cleanupExpired() {
 
 	for _, k := range expiredRefreshTokens {
 		delete(s.refreshTokens, k)
+	}
+
+	for _, k := range expiredRotatedRefreshTokens {
+		delete(s.rotatedRefreshTokens, k)
+	}
+
+	for _, k := range expiredRevokedGrants {
+		delete(s.revokedGrants, k)
 	}
 
 	for _, k := range expiredPKCERequests {
@@ -1259,37 +1305,112 @@ func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature s
 }
 
 // GetRefreshTokenSession retrieves the refresh token session by its signature.
+//
+// A live token whose grant is marked revoked is reported as inactive, so fosite
+// deletes it and revokes the grant again. A rotated token is answered in one of
+// two ways. Within recentRotationWindow of its rotation it is reported as not
+// found, as before rotation tombstones existed. After that it is reported as
+// reuse: a requester carrying only the request ID is returned together with
+// fosite.ErrInactiveToken, so fosite revokes the grant.
 func (s *MemoryStorage) GetRefreshTokenSession(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
 	s.mu.RLock()
+
+	if entry, ok := s.refreshTokens[signature]; ok {
+		if id := entry.value.GetID(); id != "" {
+			if expiresAt, revoked := s.revokedGrants[id]; revoked && !s.now().After(expiresAt) {
+				attrs := []any{"request_id", id}
+				if c := entry.value.GetClient(); c != nil {
+					attrs = append(attrs, "client_id", c.GetID())
+				}
+				s.mu.RUnlock()
+				slog.Warn("refresh token of a revoked grant refused", attrs...)
+				return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+			}
+		}
+		defer s.mu.RUnlock()
+		return snapshotRequester(entry.value), nil
+	}
 	defer s.mu.RUnlock()
 
-	entry, ok := s.refreshTokens[signature]
-	if !ok {
-		slog.Debug("refresh token not found")
-		return nil, notFoundRFC6749Error("Refresh token not found")
+	if tomb, ok := s.rotatedRefreshTokens[signature]; ok {
+		now := s.now()
+		if !now.After(tomb.expiresAt) && now.Sub(tomb.value.rotatedAt) >= recentRotationWindow {
+			if tomb.value.requestID == "" {
+				return nil, errors.New("rotated refresh token record has no request ID")
+			}
+			return &fosite.Request{ID: tomb.value.requestID}, fosite.ErrInactiveToken
+		}
 	}
-	return snapshotRequester(entry.value), nil
+
+	slog.Debug("refresh token not found")
+	return nil, notFoundRFC6749Error("Refresh token not found")
 }
 
-// DeleteRefreshTokenSession removes the refresh token session.
+// DeleteRefreshTokenSession removes the refresh token session. Deleting the
+// signature of a rotated token is how fosite revokes the grant after reuse: it
+// returns nil and keeps the tombstone, so every later replay revokes again.
+// The delete marks the grant revoked, and the reuse warning is logged only when
+// that mark is new, so a client replaying rotated tokens cannot control the
+// warning volume.
 func (s *MemoryStorage) DeleteRefreshTokenSession(_ context.Context, signature string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
-	if _, ok := s.refreshTokens[signature]; !ok {
+	if _, ok := s.refreshTokens[signature]; ok {
+		delete(s.refreshTokens, signature)
+		s.mu.Unlock()
+		return nil
+	}
+
+	tomb, ok := s.rotatedRefreshTokens[signature]
+	if !ok || s.now().After(tomb.expiresAt) {
+		s.mu.Unlock()
 		return notFoundRFC6749Error("Refresh token not found")
 	}
-	delete(s.refreshTokens, signature)
+	requestID, clientID := tomb.value.requestID, tomb.value.clientID
+	if requestID == "" {
+		s.mu.Unlock()
+		return errors.New("rotated refresh token record has no request ID")
+	}
+	now := s.now()
+	expiresAt, marked := s.revokedGrants[requestID]
+	first := !marked || now.After(expiresAt)
+	if first {
+		s.revokedGrants[requestID] = now.Add(revokedGrantTTL)
+	}
+	s.mu.Unlock()
+
+	if first {
+		slog.Warn("refresh token reuse detected", "client_id", clientID, "request_id", requestID)
+	} else {
+		slog.Debug("refresh token reuse replayed", "client_id", clientID, "request_id", requestID)
+	}
 	return nil
 }
 
-// RotateRefreshToken invalidates a refresh token and all its related token data.
-// This is called during token refresh to implement refresh token rotation.
+// RotateRefreshToken moves a refresh token to a tombstone and deletes the
+// access tokens issued under the same request ID. Only the first rotation of a
+// token wins: when the token's row is already gone, it returns
+// fosite.ErrSerializationFailure and changes nothing, because the access
+// tokens of that request ID may belong to the winner.
 func (s *MemoryStorage) RotateRefreshToken(_ context.Context, requestID string, refreshTokenSignature string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Delete the specific refresh token
+	entry, ok := s.refreshTokens[refreshTokenSignature]
+	if !ok {
+		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+	}
+
+	var clientID string
+	if c := entry.value.GetClient(); c != nil {
+		clientID = c.GetID()
+	}
+	now := s.now()
+	s.rotatedRefreshTokens[refreshTokenSignature] = &timedEntry[rotatedRefreshToken]{
+		value:     rotatedRefreshToken{requestID: requestID, clientID: clientID, rotatedAt: now},
+		createdAt: now,
+		expiresAt: entry.expiresAt,
+	}
 	delete(s.refreshTokens, refreshTokenSignature)
 
 	// TODO: Use the refreshToAccess map (once implemented) for direct access token lookup
@@ -1536,7 +1657,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 
 	entry, ok := s.upstreamTokens[upstreamKey{sessionID, providerName}]
 	if !ok {
-		slog.Debug("upstream tokens not found", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens not found", "provider_name", providerName)
 		return nil, notFoundRFC6749Error("Upstream tokens not found")
 	}
 
@@ -1550,7 +1671,7 @@ func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, provider
 	// (storage TTL which includes DefaultRefreshTokenTTL buffer for refresh token survival).
 	// Return tokens along with ErrExpired so callers can use the refresh token.
 	if !result.ExpiresAt.IsZero() && time.Now().After(result.ExpiresAt) {
-		slog.Debug("upstream tokens expired", "session_id", sessionID, "provider_name", providerName)
+		slog.Debug("upstream tokens expired", "provider_name", providerName)
 		return result, ErrExpired
 	}
 
@@ -1712,6 +1833,7 @@ func (s *MemoryStorage) StorePendingAuthorization(_ context.Context, state strin
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 cloneConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,
@@ -1773,6 +1895,7 @@ func (s *MemoryStorage) LoadPendingAuthorization(_ context.Context, state string
 		ResolvedUserEmail:       pending.ResolvedUserEmail,
 		VerifiedUpstream:        pending.VerifiedUpstream,
 		SingleLeg:               pending.SingleLeg,
+		Connect:                 cloneConnectTarget(pending.Connect),
 		ChainUpstreams:          slices.Clone(pending.ChainUpstreams),
 		SkippedUpstreams:        slices.Clone(pending.SkippedUpstreams),
 		CreatedAt:               pending.CreatedAt,

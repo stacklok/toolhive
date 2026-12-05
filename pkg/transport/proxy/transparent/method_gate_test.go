@@ -14,37 +14,68 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 func TestMethodGate(t *testing.T) {
 	t.Parallel()
 
+	const (
+		postOnlyAllow  = "POST, OPTIONS"
+		streamingAllow = "GET, HEAD, POST, DELETE, OPTIONS"
+		legacySSEAllow = "GET, HEAD, POST, OPTIONS"
+	)
+	sse := types.TransportTypeSSE.String()
+	streamable := types.TransportTypeStreamableHTTP.String()
+
 	tests := []struct {
 		name           string
 		stateless      bool
+		transportType  string
 		protocolHeader string
 		method         string
-		expectGated    bool
+		// expectAllow is the Allow header of a rejected request; "" means the
+		// request passes the gate.
+		expectAllow string
 	}{
 		// stateless=true gates GET/HEAD/DELETE regardless of header
-		{"stateless GET gated", true, "", http.MethodGet, true},
-		{"stateless HEAD gated", true, "", http.MethodHead, true},
-		{"stateless DELETE gated", true, "", http.MethodDelete, true},
-		{"stateless POST passes", true, "", http.MethodPost, false},
-		{"stateless with Modern header GET gated", true, mcp.MCPVersionModern, http.MethodGet, true},
+		{"stateless GET gated", true, "", "", http.MethodGet, postOnlyAllow},
+		{"stateless HEAD gated", true, "", "", http.MethodHead, postOnlyAllow},
+		{"stateless DELETE gated", true, "", "", http.MethodDelete, postOnlyAllow},
+		{"stateless POST passes", true, "", "", http.MethodPost, ""},
+		{"stateless with Modern header GET gated", true, "", mcp.MCPVersionModern, http.MethodGet, postOnlyAllow},
+		{"stateless DELETE on sse gated", true, sse, "", http.MethodDelete, postOnlyAllow},
+		{"stateless PATCH gated", true, "", "", http.MethodPatch, postOnlyAllow},
 
 		// stateless=false, Modern header gates GET/HEAD/DELETE
-		{"Modern header GET gated", false, mcp.MCPVersionModern, http.MethodGet, true},
-		{"Modern header HEAD gated", false, mcp.MCPVersionModern, http.MethodHead, true},
-		{"Modern header DELETE gated", false, mcp.MCPVersionModern, http.MethodDelete, true},
-		{"Modern header POST passes", false, mcp.MCPVersionModern, http.MethodPost, false},
+		{"Modern header GET gated", false, "", mcp.MCPVersionModern, http.MethodGet, postOnlyAllow},
+		{"Modern header HEAD gated", false, "", mcp.MCPVersionModern, http.MethodHead, postOnlyAllow},
+		{"Modern header DELETE gated", false, "", mcp.MCPVersionModern, http.MethodDelete, postOnlyAllow},
+		{"Modern header POST passes", false, "", mcp.MCPVersionModern, http.MethodPost, ""},
+		{"Modern header DELETE on streamable-http gated", false, streamable, mcp.MCPVersionModern, http.MethodDelete, postOnlyAllow},
 
-		// stateless=false, no/other header: legacy behavior, nothing gated
-		{"legacy GET passes", false, "", http.MethodGet, false},
-		{"legacy HEAD passes", false, "", http.MethodHead, false},
-		{"legacy DELETE passes", false, "", http.MethodDelete, false},
-		{"legacy POST passes", false, "", http.MethodPost, false},
-		{"other header GET passes", false, "2025-11-25", http.MethodGet, false},
+		// stateless=false, no/other header: the allowlisted methods pass
+		{"legacy GET passes", false, "", "", http.MethodGet, ""},
+		{"legacy HEAD passes", false, "", "", http.MethodHead, ""},
+		{"legacy DELETE passes", false, "", "", http.MethodDelete, ""},
+		{"legacy POST passes", false, "", "", http.MethodPost, ""},
+		{"legacy OPTIONS passes", false, "", "", http.MethodOptions, ""},
+		{"other header GET passes", false, "", "2025-11-25", http.MethodGet, ""},
+
+		// Methods outside the allowlist are rejected, matched case-sensitively
+		{"lower-case get rejected", false, "", "", "get", streamingAllow},
+		{"lower-case get on sse rejected", false, sse, "", "get", legacySSEAllow},
+		{"PATCH rejected", false, "", "", http.MethodPatch, streamingAllow},
+		{"PUT rejected", false, streamable, "", http.MethodPut, streamingAllow},
+		{"PUT on sse rejected", false, sse, "", http.MethodPut, legacySSEAllow},
+
+		// Legacy SSE has no DELETE; streamable HTTP keeps it
+		{"DELETE on sse rejected", false, sse, "", http.MethodDelete, legacySSEAllow},
+		{"DELETE on streamable-http passes", false, streamable, "", http.MethodDelete, ""},
+		{"GET on sse passes", false, sse, "", http.MethodGet, ""},
+		{"POST on sse passes", false, sse, "", http.MethodPost, ""},
+		{"OPTIONS on sse passes", false, sse, "", http.MethodOptions, ""},
+		{"HEAD on sse passes", false, sse, "", http.MethodHead, ""},
 	}
 
 	for _, tc := range tests {
@@ -52,13 +83,15 @@ func TestMethodGate(t *testing.T) {
 			t.Parallel()
 
 			var gotBody string
+			reached := false
 			inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reached = true
 				body, _ := io.ReadAll(r.Body)
 				gotBody = string(body)
 				w.WriteHeader(http.StatusOK)
 			})
 
-			p := &TransparentProxy{stateless: tc.stateless}
+			p := &TransparentProxy{stateless: tc.stateless, transportType: tc.transportType}
 			handler := p.methodGate(inner)
 			rec := httptest.NewRecorder()
 
@@ -73,14 +106,16 @@ func TestMethodGate(t *testing.T) {
 
 			handler.ServeHTTP(rec, req)
 
-			if tc.expectGated {
+			if tc.expectAllow != "" {
 				assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
-				assert.Equal(t, "POST, OPTIONS", rec.Header().Get("Allow"))
-			} else {
-				assert.Equal(t, http.StatusOK, rec.Code)
-				if tc.method == http.MethodPost {
-					require.Equal(t, body, gotBody, "POST body must reach next handler intact")
-				}
+				assert.Equal(t, tc.expectAllow, rec.Header().Get("Allow"))
+				assert.False(t, reached, "a rejected request must not reach the next handler")
+				return
+			}
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.True(t, reached, "an allowed request must reach the next handler")
+			if tc.method == http.MethodPost {
+				require.Equal(t, body, gotBody, "POST body must reach next handler intact")
 			}
 		})
 	}

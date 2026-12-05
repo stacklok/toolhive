@@ -478,10 +478,10 @@ func writeTestServerCert(t *testing.T, server *httptest.Server) string {
 	return tmpFile.Name()
 }
 
-// TestTokenValidator_IDJAGTypeWithoutAudience pins that a validator with no
-// audience configured, which skips the audience check, still refuses a token
-// typed as an ID-JAG on both key lookup paths (RFC 8725 Section 3.12).
-func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
+// TestTokenValidator_AuthorizationGrantTypeWithoutAudience pins that a validator
+// with no audience configured, which skips the audience check, still refuses a
+// token typed as an ID-JAG or WAG on both key lookup paths (RFC 8725 Section 3.12).
+func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	t.Parallel()
 
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -535,6 +535,7 @@ func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", omitTyp: true},
 	}
 	for _, lookup := range lookups {
@@ -570,6 +571,37 @@ func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
 			})
 		}
 	}
+}
+
+// newTestRSAJWKSServer generates an RSA key, publishes its public half under
+// testKeyID on a TLS JWKS server, and returns the private key, the server and
+// the server's CA certificate path. The server is closed when the test ends.
+func newTestRSAJWKSServer(t *testing.T) (*rsa.PrivateKey, *httptest.Server, string) {
+	t.Helper()
+
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
+	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
+	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
+	keySet := jwk.NewSet()
+	require.NoError(t, keySet.AddKey(key))
+
+	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
+	t.Cleanup(jwksServer.Close)
+	return privateKey, jwksServer, caCertPath
+}
+
+// signTestRS256 signs claims with signer as an RS256 JWT whose kid is testKeyID.
+func signTestRS256(t *testing.T, signer *rsa.PrivateKey, claims jwt.MapClaims) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok.Header["kid"] = testKeyID
+	s, err := tok.SignedString(signer)
+	require.NoError(t, err)
+	return s
 }
 
 // createTestJWKSServer creates a test JWKS server with TLS and returns the server and CA cert path

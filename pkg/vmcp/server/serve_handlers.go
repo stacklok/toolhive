@@ -148,6 +148,9 @@ func (s *Server) coreSessionTools(
 			RawInputSchema: schemaJSON,
 			Annotations:    conversion.ToMCPToolAnnotations(domainTool.Annotations),
 		}
+		if meta := domainTool.ListMeta(); meta != nil {
+			tool.Meta = &mcp.Meta{AdditionalFields: meta}
+		}
 		// Unlike the required InputSchema (a marshal failure aborts registration above),
 		// the optional OutputSchema is best-effort: on failure the tool is still advertised
 		// without it. Mirrors the legacy GetAdaptedTools adapter.
@@ -159,9 +162,11 @@ func (s *Server) coreSessionTools(
 			}
 		}
 
+		s.annotateScopeTool(&tool)
 		sdkTools = append(sdkTools, server.ServerTool{
-			Tool:    tool,
-			Handler: s.coreToolHandler(sessionID, domainTool.Name, s.backendDisplayName(ctx, domainTool.BackendID)),
+			Tool: tool,
+			Handler: s.coreToolHandler(sessionID, domainTool.Name,
+				s.backendDisplayName(ctx, domainTool.BackendID), domainTool.SignIn != nil),
 		})
 	}
 	return sdkTools, nil
@@ -266,7 +271,12 @@ func (s *Server) coreSessionPrompts(
 // event with backendName (the serving backend, pre-resolved at registration),
 // enforces the session's identity binding, then delegates to core.CallTool with the
 // caller's explicit identity. Admission (authorization) is the core's responsibility.
-func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server.ToolHandlerFunc {
+//
+// signIn is true for a backend's sign-in tool. The SDK serves tools/list and
+// tools/call from the session's own stores, filled at registration, so a
+// sign-in call that finds nothing pending is followed by a synchronous resync
+// of its tool store (see resyncStaleSessionTools).
+func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		ctx, end := s.openRequests.begin(ctx, sessionID)
 		defer end()
@@ -319,6 +329,9 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server
 			defer s.callBinding.dispatching(caller)()
 			return s.core.CallTool(ctx, caller, toolName, args, conversion.FromMCPMeta(req.Params.Meta))
 		}()
+		if signIn && (err == nil || errors.Is(err, vmcp.ErrNotFound)) {
+			s.resyncStaleSessionTools(ctx, sessionID, caller)
+		}
 		if err != nil {
 			return legacyToolCallError(server.ClientSessionFromContext(ctx), err)
 		}
@@ -329,6 +342,31 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string) server
 			StructuredContent: conversion.ToMCPStructuredContent(result.StructuredContent),
 			IsError:           result.IsError,
 		}, nil
+	}
+}
+
+// resyncStaleSessionTools replaces the session's tool store from what the core
+// advertises now. It runs after a sign-in tool's call returned without error,
+// which means no sign-in is pending: the user connected the backend since the
+// stores were filled. It also runs when a sign-in tool's call returned
+// vmcp.ErrNotFound: the backend is connected but offers this caller nothing, so
+// the stale sign-in entry must go. It runs before the call returns so the
+// client's next list is correct, and the SDK then sends the list_changed
+// notification. Resources and prompts are not resynced. A failure is logged
+// once and does not change the call's result. A not-found call to any other
+// tool does not resync: a lapsed credential is recovered by a reconnect, not by
+// this call.
+//
+// An optimizer session is resynced like any other: the tools resync rebuilds
+// the optimizer over the fresh core tools, so find_tool searches the new set.
+func (s *Server) resyncStaleSessionTools(ctx context.Context, sessionID string, caller *auth.Identity) {
+	session := server.ClientSessionFromContext(ctx)
+	if session == nil {
+		return
+	}
+	if err := s.resyncSessionTools(ctx, session, sessionID, caller); err != nil {
+		slog.DebugContext(ctx, "failed to resync session tools after sign-in",
+			"session_id", sessionID, "error", err)
 	}
 }
 

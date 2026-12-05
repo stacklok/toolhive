@@ -60,6 +60,26 @@ linters:
               desc: go-jose v3 has no JSON nesting limit (GHSA-vvm8-gf78-28g4); use go-jose v4, or guard with fositejose.IsUnsafeJWS
             - pkg: github.com/ory/fosite/token/jwt
               desc: fosite's JWT parser uses go-jose v3 (GHSA-vvm8-gf78-28g4); guard with fositejose.IsUnsafeJWS before parsing
+        # CEL type checking is not linear in expression length, and matcher
+        # expressions come from namespaced resources, so they compile through
+        # pkg/celmatcher, which bounds their shape first. The AWS STS role
+        # mapper also builds an engine for its constant claim-binding
+        # expression, and the token exchange validator names
+        # cel.CompiledExpression; both compile matchers through pkg/celmatcher.
+        restrict_cel:
+          list-mode: lax
+          files:
+            - $all
+            - '!$test'
+            - '!**/pkg/celmatcher/celmatcher.go'
+            - '!**/pkg/auth/awssts/role_mapper.go'
+          deny:
+            - pkg: github.com/stacklok/toolhive-core/cel
+              desc: compile CEL matcher expressions with celmatcher.Compile, which bounds their shape before type checking
+            - pkg: cel.dev/cel-go
+              desc: compile CEL matcher expressions with celmatcher.Compile, which bounds their shape before type checking
+            - pkg: github.com/google/cel-go
+              desc: compile CEL matcher expressions with celmatcher.Compile, which bounds their shape before type checking
     forbidigo:
       # yaml.Unmarshal into a Go value checks mapping keys for duplicates
       # pairwise and formats an error for every duplicate pair, so a small

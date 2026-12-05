@@ -38,7 +38,26 @@ func TestUnreadableCharset(t *testing.T) {
 		{name: "quoted upper-case utf-16le", contentTypes: []string{`text/event-stream; charset="UTF-16LE"`}, expected: "utf-16le"},
 		{name: "utf-7", contentTypes: []string{"text/event-stream; charset=utf-7"}, expected: "utf-7"},
 		{name: "utf-16le after another parameter", contentTypes: []string{"application/json; x=1; charset=utf-16le"}, expected: "utf-16le"},
-		{name: "extended charset parameter", contentTypes: []string{"text/event-stream; charset*=utf-8''utf-16le"}, expected: "utf-16le"},
+		{
+			name:         "extended charset parameter",
+			contentTypes: []string{"text/event-stream; charset*=utf-8''utf-16le"},
+			expected:     "text/event-stream; charset*=utf-8''utf-16le",
+		},
+		{
+			name:         "extended utf-8 beside a plain utf-7",
+			contentTypes: []string{"application/json; charset=utf-7; charset*=utf-8''utf-8"},
+			expected:     "application/json; charset=utf-7; charset*=utf-8''utf-8",
+		},
+		{
+			name:         "upper-case extended utf-8",
+			contentTypes: []string{"application/json; CHARSET*=utf-8''utf-8"},
+			expected:     "application/json; CHARSET*=utf-8''utf-8",
+		},
+		{
+			name:         "charset continuation",
+			contentTypes: []string{"application/json; charset*0=utf-; charset*1=8"},
+			expected:     "application/json; charset*0=utf-; charset*1=8",
+		},
 		{name: "utf-16le in a second value", contentTypes: []string{"application/json", "text/plain; charset=utf-16le"}, expected: "utf-16le"},
 		{
 			name:         "malformed value naming a charset",
@@ -51,6 +70,16 @@ func TestUnreadableCharset(t *testing.T) {
 			expected:     "text/event-stream; charset=utf-8; charset=utf-16le",
 		},
 		{name: "malformed value without a charset", contentTypes: []string{"text/event-stream; =x"}},
+		{
+			name:         "empty charset",
+			contentTypes: []string{`application/json; charset=""`},
+			expected:     `application/json; charset=""`,
+		},
+		{
+			name:         "empty charset before utf-7",
+			contentTypes: []string{`application/json; charset=""`, "application/json; charset=utf-7"},
+			expected:     `application/json; charset=""`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -61,7 +90,9 @@ func TestUnreadableCharset(t *testing.T) {
 			for _, value := range tt.contentTypes {
 				header.Add("Content-Type", value)
 			}
-			assert.Equal(t, tt.expected, unreadableCharset(header))
+			charset, unreadable := unreadableCharset(header)
+			assert.Equal(t, tt.expected, charset)
+			assert.Equal(t, tt.expected != "", unreadable)
 		})
 	}
 }
@@ -134,6 +165,13 @@ func TestListToolsFilterWithholdsBodiesInAnotherCharset(t *testing.T) {
 			status:      http.StatusOK,
 			contentType: "text/event-stream; charset*=utf-8''utf-16le",
 			chunks:      []string{utf16Event},
+			withheld:    true,
+		},
+		{
+			name:        "empty charset",
+			status:      http.StatusOK,
+			contentType: `text/event-stream; charset=""`,
+			chunks:      []string{sseEvent(list)},
 			withheld:    true,
 		},
 		{

@@ -156,6 +156,9 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 			return err
 		}
 	}
+	if err := config.ValidateAuthServerTokenHeader(vmcpCfg, authServerRC); err != nil {
+		return err
+	}
 
 	// Auto-populate SubjectProviderName on backend auth strategies that
 	// omitted it when an embedded auth server is active.
@@ -598,13 +601,16 @@ func sessionFactoryOptions(
 	if backendInit := backendInitTimeout(cfg); backendInit > 0 {
 		opts = append(opts, vmcpsession.WithBackendInitTimeout(backendInit))
 	}
+	if sessionInit := sessionInitTimeout(cfg); sessionInit > 0 {
+		opts = append(opts, vmcpsession.WithSessionInitTimeout(sessionInit))
+	}
 	if filter := listChangedFilter(cfg); filter != nil {
 		opts = append(opts, vmcpsession.WithListChangedFilter(filter))
 	}
 	return opts
 }
 
-// backendInitTimeout returns the configured session-init cap, or 0 when unset
+// backendInitTimeout returns the configured per-backend init cap, or 0 when unset
 // so the factory keeps its own default. Mirrors backendRequestTimeoutResolver's
 // nil-safety; there is no per-workload form because the cap exists to bound the
 // whole session handshake, which is only as fast as its slowest backend.
@@ -613,6 +619,16 @@ func backendInitTimeout(cfg *config.Config) time.Duration {
 		return 0
 	}
 	return time.Duration(cfg.Operational.Timeouts.BackendInit)
+}
+
+// sessionInitTimeout returns the configured cap on the whole session-init
+// backend fan-out, or 0 when unset so the factory applies no overall deadline.
+// Mirrors backendInitTimeout's nil-safety.
+func sessionInitTimeout(cfg *config.Config) time.Duration {
+	if cfg == nil || cfg.Operational == nil || cfg.Operational.Timeouts == nil {
+		return 0
+	}
+	return time.Duration(cfg.Operational.Timeouts.SessionInit)
 }
 
 // listChangedFilter builds the per-backend list_changed predicate from cfg, or

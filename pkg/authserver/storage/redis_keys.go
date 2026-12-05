@@ -19,6 +19,18 @@ const (
 	// KeyTypeRefresh is the key type for refresh tokens.
 	KeyTypeRefresh = "refresh"
 
+	// KeyTypeRotatedRefresh is the key type for the tombstone left behind when
+	// a refresh token is rotated. It holds the request ID, client ID and
+	// rotation time, and expires with the rotated token's row. Presenting the
+	// token again is refresh token reuse.
+	KeyTypeRotatedRefresh = "rotated_refresh"
+
+	// KeyTypeRevokedGrant is the key type for the marker that records reuse
+	// was detected on a grant, keyed by request ID. A live refresh token of a
+	// marked grant is refused on first use. The marker outlives every refresh
+	// token the grant can still have (see revokedGrantTTL).
+	KeyTypeRevokedGrant = "revoked_grant"
+
 	// KeyTypeAuthCode is the key type for authorization codes.
 	KeyTypeAuthCode = "authcode"
 

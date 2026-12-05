@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -24,16 +25,22 @@ import (
 // Result values retain all accepted JSON shapes; no result-object schema is imposed.
 // Only requests and notifications should be published as ParsedMCPRequest.
 //
-// Invalid JSON returns jsonrpc2.ErrParse; valid batches return *BatchUnsupportedError;
+// Invalid JSON, including text that is not well-formed UTF-8, returns
+// jsonrpc2.ErrParse; valid batches return *BatchUnsupportedError;
 // invalid envelopes, ambiguous members and unsupported IDs return a CodedError
 // with CodeInvalidRequest. A leading UTF-8 BOM and JSON whitespace are accepted.
 // A rejected message is logged as a warning; decodeMessage reads one without.
 func DecodeMessage(body []byte) (jsonrpc2.Message, error) {
-	msg, err := decodeMessage(body)
+	msg, _, err := decodeMessageWithParams(body)
+	return msg, err
+}
+
+func decodeMessageWithParams(body []byte) (jsonrpc2.Message, map[string]any, error) {
+	msg, params, err := decodeMessageWithoutWarning(body)
 	if err != nil {
 		slog.Warn("rejected invalid MCP JSON-RPC message", "reason", messageRejectionReason(err))
 	}
-	return msg, err
+	return msg, params, err
 }
 
 // decodeMessage is DecodeMessage without the warning, for a caller that reads
@@ -41,29 +48,46 @@ func DecodeMessage(body []byte) (jsonrpc2.Message, error) {
 // request the backend answers, and of an event it withholds for what its
 // result holds (see requestID and withheldEventID).
 func decodeMessage(body []byte) (jsonrpc2.Message, error) {
+	msg, _, err := decodeMessageWithoutWarning(body)
+	return msg, err
+}
+
+func decodeMessageWithoutWarning(body []byte) (jsonrpc2.Message, map[string]any, error) {
 	body = bytes.Trim(bytes.TrimPrefix(body, UTF8BOM), " \t\r\n")
-	if !json.Valid(body) {
-		return nil, jsonrpc2.ErrParse
+	// json.Valid accepts ill-formed UTF-8, which every decode below reads as
+	// U+FFFD while the original bytes are forwarded. A backend whose parser
+	// decodes an overlong form reads "n\xC1\xA1me" as a second "name" that
+	// the duplicate-member check and authorization never saw.
+	if !utf8.Valid(body) || !json.Valid(body) {
+		return nil, nil, jsonrpc2.ErrParse
 	}
 	if IsBatchRequest(body) {
-		return nil, &BatchUnsupportedError{}
+		return nil, nil, &BatchUnsupportedError{}
 	}
 	var envelope map[string]json.RawMessage
 	if body[0] != '{' || json.Unmarshal(body, &envelope) != nil ||
-		hasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
-		return nil, ambiguousRequest
+		HasAmbiguousJSONMembers(body) || reservedMemberAlias(envelope, "jsonrpc", "id", "method", "params", "result", "error") {
+		return nil, nil, ambiguousRequest
 	}
 	if !validMessageEnvelope(envelope) {
-		return nil, ambiguousRequest
+		return nil, nil, ambiguousRequest
 	}
 	id, err := decodeMessageID(envelope["id"])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if _, isRequest := envelope["method"]; isRequest && !decodableParams(envelope["params"]) {
-		return nil, newUndecodableParams(id)
+	var params map[string]any
+	if _, isRequest := envelope["method"]; isRequest {
+		params, err = decodeParams(envelope["params"])
+		if err != nil {
+			return nil, nil, newUndecodableParams(id)
+		}
 	}
-	return decodeWithExactID(body, envelope, id)
+	msg, err := decodeWithExactID(body, envelope, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	return msg, params, nil
 }
 
 // decodeWithExactID decodes an admitted envelope, preserving id exactly.
@@ -171,22 +195,9 @@ func validMessageEnvelope(envelope map[string]json.RawMessage) bool {
 	return validResponseEnvelope(envelope)
 }
 
-// decodableParams reports whether request params decode the way the parser
-// decodes them. Syntactically valid JSON can still fail to decode: a number
-// outside float64 range (e.g. 1e1000) is accepted by lenient backend parsers
-// but makes the decode fail, which would leave authorization, rate limiting and
-// audit acting on an empty resource ID while the backend executes the real one.
-// Such requests are rejected rather than decoded with json.Number, because
-// authorizers only consume float64 numeric arguments. Responses are not checked:
-// their results are opaque to ToolHive and may legitimately carry any number.
-func decodableParams(params json.RawMessage) bool {
-	_, err := decodeParams(params)
-	return err == nil
-}
-
-// decodeParams decodes request params into an object map. It is the single
-// decode shared by admission (decodableParams) and the parser, so the two
-// cannot disagree about which params are usable. Nil params decode to a nil map.
+// decodeParams builds the map used by the parser during admission. Nil params
+// decode to a nil map. Syntactically valid numbers outside float64 range are
+// rejected because authorizers only consume float64 numeric arguments.
 func decodeParams(params json.RawMessage) (map[string]any, error) {
 	if params == nil {
 		return nil, nil

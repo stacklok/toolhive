@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/authserver/server/handlers"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
@@ -722,7 +723,7 @@ func (c *RunConfig) Validate() error {
 	if err := c.validateRuntimeSPIFFEBundleSources(); err != nil {
 		return err
 	}
-	if err := c.validateUpstreamFilter(); err != nil {
+	if err := c.validateUpstreams(); err != nil {
 		return err
 	}
 	return c.validateBaselineClientScopes()
@@ -844,6 +845,18 @@ func (l *TLSListenerRunConfig) validate() error {
 		return fmt.Errorf("%s must be set", strings.Join(missing, " and "))
 	}
 	return nil
+}
+
+// validateUpstreams checks the run-config view of the upstream list: which
+// upstreams may be optional and the upstream filter. Optional upstreams are
+// checked here as well as in Config.Validate(): DCR registration runs in
+// buildUpstreamConfigs before Config.Validate() is reached, and the DCR check
+// needs the run-config shape.
+func (c *RunConfig) validateUpstreams() error {
+	if err := validateOptionalUpstreams(c.Upstreams); err != nil {
+		return err
+	}
+	return c.validateUpstreamFilter()
 }
 
 // validateUpstreamFilter rejects an UpstreamFilter configuration whose rules or
@@ -1386,6 +1399,13 @@ type UpstreamRunConfig struct {
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type UpstreamProviderType `json:"type" yaml:"type"`
 
+	// Required controls whether this upstream must be reachable at startup.
+	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+	// other than the first start unavailable while its discovery is retried in
+	// the background; see "Optional Upstreams at Startup" in
+	// docs/arch/10-virtual-mcp-architecture.md.
+	Required *bool `json:"required,omitempty" yaml:"required,omitempty"`
+
 	// OIDCConfig contains OIDC-specific configuration.
 	// Required when Type is "oidc", must be nil when Type is "oauth2".
 	OIDCConfig *OIDCUpstreamRunConfig `json:"oidc_config,omitempty" yaml:"oidc_config,omitempty"`
@@ -1587,10 +1607,10 @@ type OAuth2UpstreamRunConfig struct {
 	// to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
 
-	// InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-	// for this upstream. Only for in-cluster development environments (e.g. an
-	// OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-	// available. Never set this in production.
+	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+	// endpoint URLs for this upstream. Only for in-cluster development
+	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+	// where TLS is not available. Never set this in production.
 	//nolint:lll // field tags require full JSON+YAML names
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 }
@@ -1601,22 +1621,33 @@ type OAuth2UpstreamRunConfig struct {
 // a ClientID.
 //
 // OAuth2 upstreams must set exactly one of DiscoveryURL or
-// RegistrationEndpoint. OIDC upstreams may omit both and derive DiscoveryURL
-// from IssuerURL.
+// RegistrationEndpoint; OIDC upstreams may set at most one. DiscoveryURL
 // points at RFC 8414 / OIDC Discovery metadata from which the registration
-// endpoint is resolved; RegistrationEndpoint is used directly when the upstream
-// does not publish discovery metadata.
+// endpoint is resolved. On an OAuth2 upstream, RegistrationEndpoint is used
+// directly when the upstream does not publish discovery metadata. On an OIDC
+// upstream, DiscoveryURL is derived from IssuerURL whenever it is omitted, and
+// RegistrationEndpoint, when set, replaces the registration endpoint the
+// discovery document names.
 //
-// Trust assumption: DiscoveryURL and RegistrationEndpoint are operator-supplied
-// URLs validated only for HTTPS-or-loopback. The DCR resolver will issue
-// outbound HTTP requests — possibly carrying the RFC 7591 initial access token
-// as a bearer header — to whatever address those URLs resolve to. There is
-// currently no allowlist or RFC1918 / link-local / cloud-metadata-service
-// guard, because the operator role is fully trusted today. If the trust
-// boundary ever changes (e.g. a multi-tenant operator deployment, or a less-
-// privileged role gains write access to this struct via a CRD or YAML
-// surface), this field becomes a confused-deputy SSRF vector. Hardening is
-// tracked in https://github.com/stacklok/toolhive/issues/5135.
+// SSRF guard: DiscoveryURL and RegistrationEndpoint are operator-supplied URLs
+// validated only for HTTPS-or-loopback, but the resolver dials both of its
+// outbound calls (the discovery fetch and the registration POST, which may
+// carry the RFC 7591 initial access token as a bearer header) through a
+// private-IP-guarded client. Connections to private (RFC 1918), loopback and
+// link-local addresses, which include cloud metadata services such as
+// 169.254.169.254, are refused at connect time, so a hostname that rebinds to
+// one after validation is also refused. A localhost host stays reachable for
+// local development. The upstream's AllowPrivateIPs setting (allow_private_ips
+// on the OAuth2 or OIDC upstream config) opts in to private ranges for an
+// in-cluster IdP. The registration client also refuses redirects, and the
+// discovery fetch follows same-host redirects only.
+//
+// There is still no allowlist of permitted DCR hosts: the operator role is
+// trusted to choose which public host receives the request and the initial
+// access token. If the trust boundary ever changes (e.g. a multi-tenant
+// operator deployment, or a less-privileged role gains write access to this
+// struct via a CRD or YAML surface), a host allowlist or egress policy would
+// be needed on top of the address guard.
 type DCRUpstreamConfig struct {
 	// ClientName is the optional RFC 7591 "client_name" registration metadata
 	// sent when ToolHive registers with the upstream. When empty, ToolHive
@@ -1654,13 +1685,21 @@ type DCRUpstreamConfig struct {
 	// Mutually exclusive with RegistrationEndpoint.
 	DiscoveryURL string `json:"discovery_url,omitempty" yaml:"discovery_url,omitempty"`
 
-	// RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-	// directly, bypassing discovery. Because no discovery is performed,
-	// server-capability fields (token_endpoint_auth_methods_supported,
-	// scopes_supported) are unavailable on this code path; the caller is
-	// expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-	// explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-	// method falls back to the resolver's default (client_secret_basic).
+	// RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+	//
+	// For an OAuth2 upstream it is used directly, bypassing discovery.
+	// Because no discovery is performed, server-capability fields
+	// (token_endpoint_auth_methods_supported, scopes_supported) are
+	// unavailable on this code path; the caller is expected to also supply
+	// AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+	// the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+	// resolver's default (client_secret_basic).
+	//
+	// For an OIDC upstream the client registers here, while the
+	// authorization and token endpoints and the advertised auth methods come
+	// from the issuer's discovery document
+	// ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+	// any registration_endpoint that document names.
 	//
 	// Mutually exclusive with DiscoveryURL.
 	RegistrationEndpoint string `json:"registration_endpoint,omitempty" yaml:"registration_endpoint,omitempty"`
@@ -1821,6 +1860,16 @@ type UpstreamConfig struct {
 
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type UpstreamProviderType `json:"type" yaml:"type"`
+
+	// Required controls whether a failure to construct this upstream's provider
+	// stops the server. Nil or true keeps the fail-fast behavior. False is
+	// allowed only for an "oidc" upstream other than the first: the server then
+	// starts with a placeholder that refuses every request with
+	// upstream.ErrUpstreamUnavailable and retries construction in the
+	// background until it succeeds or the server closes. Each attempt is
+	// bounded by a context deadline, which a custom UpstreamFactory must honor
+	// for startup and Close to stay bounded. See IsRequired.
+	Required *bool `json:"required,omitempty" yaml:"required,omitempty"`
 
 	// OAuth2Config contains OAuth 2.0 provider configuration.
 	// Used when Type is "oauth2". Must be nil when Type is "oidc".
@@ -2219,6 +2268,9 @@ type Config struct {
 	// together with UpstreamFilter, because the read side does not apply the
 	// filter per user yet.
 	//
+	// It does not open the connect route: that is separate and off unless
+	// ConnectEntryPoint is set.
+	//
 	// The bearer validator loads upstream tokens for a user only when it is
 	// bound to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to
 	// its issuer), verifies tokens with the in-process key provider
@@ -2241,6 +2293,21 @@ type Config struct {
 	// it, go through "Adopting user-keyed storage in an embedder" in
 	// docs/arch/11-auth-server-storage.md.
 	UserKeyedUpstreamStorage bool
+
+	// ConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+	// provider for whoever signs in at the identity provider. It requires
+	// UserKeyedUpstreamStorage; Validate refuses it without. The route is
+	// unauthenticated, rate limited on its own, and off by default. See
+	// "Connecting one provider" in docs/arch/11-auth-server-storage.md.
+	ConnectEntryPoint bool
+
+	// ConnectReturnURL, when set, is where the connect entry point sends the
+	// browser when a connect ends: a 303 to this URL with only result=connected
+	// or result=not_connected added. Empty shows a fixed auth-server page
+	// instead. It must be absolute https (http only on a loopback host), with a
+	// host, no userinfo, no fragment and a query that parses. Validate refuses
+	// a bad URL, and refuses any URL without ConnectEntryPoint.
+	ConnectReturnURL string
 }
 
 // DelegateClient is the resolved form of DelegateClientRunConfig: the secret
@@ -2301,6 +2368,9 @@ func (c *Config) Validate() error {
 	c.warnOnAuthorizeCallbackHostMismatch()
 
 	if err := c.validateUpstreamFilter(); err != nil {
+		return err
+	}
+	if err := c.validateConnectEntryPoint(); err != nil {
 		return err
 	}
 
@@ -2797,8 +2867,8 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 			for _, resource := range binding.AllowedResources {
 				if !slices.Contains(allowedAudiences, resource) {
 					return fmt.Errorf(
-						"trusted_issuers: issuer_url %q: jwt_bearer_grant subject %q resource %q is not in allowed_audiences",
-						issuer.IssuerURL, binding.Subject, resource)
+						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
+						issuer.IssuerURL, binding.Label(), resource)
 				}
 			}
 		}
@@ -2828,7 +2898,9 @@ func (c *Config) warnTrustedIssuerAudiences() {
 
 // Validate checks that the OIDCUpstreamRunConfig has either a pre-provisioned
 // client ID or a DCR configuration, but not both. OIDC DCR may omit both endpoint
-// selectors because discovery is derived from IssuerURL.
+// selectors because discovery is derived from IssuerURL; IssuerURL is therefore
+// required whenever the DCR configuration omits DiscoveryURL, including when it
+// sets RegistrationEndpoint.
 func (c *OIDCUpstreamRunConfig) Validate() error {
 	hasClientID := c.ClientID != ""
 	hasDCR := c.DCRConfig != nil
@@ -2841,13 +2913,16 @@ func (c *OIDCUpstreamRunConfig) Validate() error {
 	if c.DCRConfig.DiscoveryURL != "" && c.DCRConfig.RegistrationEndpoint != "" {
 		return fmt.Errorf("oidc upstream: dcr_config discovery_url and registration_endpoint are mutually exclusive")
 	}
+	// Without discovery_url the runner derives the discovery document from
+	// issuer_url, also when registration_endpoint is set, so issuer_url is
+	// required on both of those paths.
+	if c.DCRConfig.DiscoveryURL == "" && c.IssuerURL == "" {
+		return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url")
+	}
 	if c.DCRConfig.DiscoveryURL == "" && c.DCRConfig.RegistrationEndpoint == "" {
 		if c.DCRConfig.InitialAccessTokenFile != "" && c.DCRConfig.InitialAccessTokenEnvVar != "" {
 			return fmt.Errorf(
 				"oidc upstream: dcr_config initial_access_token_file and initial_access_token_env_var are mutually exclusive")
-		}
-		if c.IssuerURL == "" {
-			return fmt.Errorf("oidc upstream: issuer_url is required when dcr_config omits discovery_url and registration_endpoint")
 		}
 		return nil
 	}
@@ -2948,9 +3023,11 @@ func (c *OAuth2UpstreamRunConfig) validateTokenEndpointAuthMethod() error {
 // InitialAccessTokenEnvVar) are not both set.
 //
 // DiscoveryURL triggers runtime resolution of the registration endpoint via
-// RFC 8414 / OIDC Discovery; RegistrationEndpoint bypasses discovery for
-// providers that do not publish metadata. Requiring exactly one prevents
-// ambiguity about which URL the authserver should contact for registration.
+// RFC 8414 / OIDC Discovery; RegistrationEndpoint names the registration
+// endpoint directly, bypassing discovery on an OAuth2 upstream (an OIDC
+// upstream still reads its other endpoints from the issuer's discovery
+// document). Requiring exactly one prevents ambiguity about which URL the
+// authserver should contact for registration.
 //
 // URL well-formedness and HTTPS are enforced here at the schema-validation
 // boundary so misconfiguration fails fast at startup rather than at first DCR
@@ -3078,6 +3155,10 @@ func (c *Config) validateUpstreams() error {
 		if err := validateUpstreamType(up, c.InsecureAllowHTTP); err != nil {
 			return err
 		}
+
+		if err := validateUpstreamRequired(i, up.Name, up.Type, up.IsRequired()); err != nil {
+			return err
+		}
 	}
 
 	return validateZeroUpstreamMode(
@@ -3140,6 +3221,53 @@ func (c *Config) warnOnAuthorizeCallbackHostMismatch() {
 	}
 }
 
+// IsRequired reports whether the upstream must be constructed successfully for
+// the server to start. An unset Required means true.
+func (u *UpstreamConfig) IsRequired() bool {
+	return u.Required == nil || *u.Required
+}
+
+// IsRequired reports whether the upstream must be reachable at startup. An
+// unset Required means true.
+func (u *UpstreamRunConfig) IsRequired() bool {
+	return u.Required == nil || *u.Required
+}
+
+// validateOptionalUpstreams applies validateUpstreamRequired to the run config
+// and additionally rejects required=false with dcr_config: Dynamic Client
+// Registration contacts the upstream at startup, before the provider is built,
+// and has no deferred path.
+func validateOptionalUpstreams(upstreams []UpstreamRunConfig) error {
+	for i := range upstreams {
+		up := &upstreams[i]
+		if err := validateUpstreamRequired(i, up.Name, up.Type, up.IsRequired()); err != nil {
+			return err
+		}
+		if !up.IsRequired() && up.OIDCConfig != nil && up.OIDCConfig.DCRConfig != nil {
+			return fmt.Errorf("upstream %q: required=false is not supported with dcr_config", up.Name)
+		}
+	}
+	return nil
+}
+
+// validateUpstreamRequired rejects required=false where it cannot work as
+// documented: on the first upstream, which leads every authorization chain and
+// is never filtered out, and on any type other than "oidc", the only type that
+// contacts the upstream while it is constructed.
+func validateUpstreamRequired(i int, name string, typ UpstreamProviderType, required bool) error {
+	if required {
+		return nil
+	}
+	if i == 0 {
+		return fmt.Errorf("upstream %q: required=false is not allowed on the first upstream, "+
+			"which leads every authorization chain", name)
+	}
+	if typ != UpstreamProviderTypeOIDC {
+		return fmt.Errorf("upstream %q: required=false is only supported for type %q", name, UpstreamProviderTypeOIDC)
+	}
+	return nil
+}
+
 // redirectURI returns the upstream's configured callback URL for either
 // provider type, or "" when no provider config is set.
 func (u *UpstreamConfig) redirectURI() string {
@@ -3158,7 +3286,8 @@ func (u *UpstreamConfig) redirectURI() string {
 // silently never be invoked; this fails loudly instead of letting it no-op
 // without any indication to the caller. It also rejects an UpstreamFilter
 // together with UserKeyedUpstreamStorage: the read side does not apply the
-// filter per user yet.
+// filter per user yet. The connect entry point relies on that refusal, because
+// handlers.Handler.Connectable does not apply the filter.
 func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && len(c.Upstreams) < 2 {
 		return fmt.Errorf("upstream_filter is configured but has no effect with fewer than 2 upstreams")
@@ -3166,6 +3295,25 @@ func (c *Config) validateUpstreamFilter() error {
 	if c.UpstreamFilter != nil && c.UserKeyedUpstreamStorage {
 		return fmt.Errorf("UpstreamFilter cannot be combined with UserKeyedUpstreamStorage: " +
 			"the read side does not apply the filter per user yet")
+	}
+	return nil
+}
+
+// validateConnectEntryPoint checks the connect entry point's settings: it needs
+// user-keyed upstream storage, and a return URL needs the entry point and must
+// be acceptable to the handler.
+func (c *Config) validateConnectEntryPoint() error {
+	if c.ConnectEntryPoint && !c.UserKeyedUpstreamStorage {
+		return fmt.Errorf("ConnectEntryPoint requires UserKeyedUpstreamStorage")
+	}
+	if c.ConnectReturnURL == "" {
+		return nil
+	}
+	if !c.ConnectEntryPoint {
+		return fmt.Errorf("ConnectReturnURL requires ConnectEntryPoint")
+	}
+	if err := handlers.ValidateConnectReturnURL(c.ConnectReturnURL); err != nil {
+		return fmt.Errorf("connect return URL: %w", err)
 	}
 	return nil
 }

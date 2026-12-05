@@ -175,6 +175,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -361,14 +364,23 @@ spec:
                                     be redeemed on the credential-free plain jwt-bearer path. Set
                                     ["jwt_bearer"] to refuse ID-JAG.
 
-                                    When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                    include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                    draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                    token endpoint URL. When acceptedAudiences is empty the issuer is
-                                    accepted by default, unless it is also listed as an allowed audience
-                                    (resource), which fails startup. Subject bindings are shared between both forms, so
-                                    each binding also authorizes a plain jwt-bearer assertion from that
-                                    subject whenever "jwt_bearer" is accepted.
+                                    When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                    it must include this AS's own issuer identifier (the assertion's "aud",
+                                    per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                    not just the token endpoint URL. When acceptedAudiences is empty the
+                                    issuer is accepted by default, unless it is also listed as an allowed
+                                    audience (resource), which fails startup. Subject bindings are shared between the
+                                    listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                    from that subject whenever "jwt_bearer" is accepted. When both
+                                    "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                    empty, because a configured list would also let plain assertions name the
+                                    issuer.
+
+                                    "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                    never part of the default. Claim bindings require exactly ["wag"]. Each
+                                    assertion is single use by jti; with in-memory auth server storage that
+                                    holds per pod, so use Redis storage when the server runs more than one
+                                    replica.
                                   items:
                                     description: |-
                                       JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -376,8 +388,9 @@ spec:
                                     enum:
                                     - jwt_bearer
                                     - id_jag
+                                    - wag
                                     type: string
-                                  maxItems: 2
+                                  maxItems: 3
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: set
@@ -387,7 +400,8 @@ spec:
                                     assertion audiences. When omitted, plain JWT-bearer assertions must name
                                     the token endpoint, and ID-JAG assertions may name the token endpoint or
                                     this server's issuer identifier, unless the issuer is also an allowed
-                                    resource audience. A configured list replaces these defaults.
+                                    resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                    configured list replaces these defaults.
                                   items:
                                     maxLength: 2048
                                     minLength: 1
@@ -404,19 +418,29 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                singleTenantIssuer:
+                                  description: |-
+                                    SingleTenantIssuer declares that this issuer signs assertions for this
+                                    server's tenant only (for example a dedicated issuer URL per customer), so
+                                    no tenant claim is needed. Use it instead of tenantClaim only when the
+                                    issuer URL itself identifies the tenant. Requires wag in
+                                    acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                    this field) and is mutually exclusive with tenantClaim.
+                                  type: boolean
                                 subjectBindings:
                                   description: |-
-                                    SubjectBindings maps an exact external subject to allowed RFC 8707
-                                    resources.
+                                    SubjectBindings maps an exact external subject, or for WAG an asserted
+                                    claim value, to allowed RFC 8707 resources. Matching bindings combine.
                                   items:
                                     description: |-
-                                      JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                      for one RFC 7523 JWT-bearer assertion identity.
+                                      JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                      resources. It matches either an exact subject or one asserted claim value.
                                     properties:
                                       allowedResources:
                                         description: |-
-                                          AllowedResources is the exact set of RFC 8707 resources this subject may
+                                          AllowedResources is the exact set of RFC 8707 resources this binding may
                                           request.
                                         items:
                                           maxLength: 2048
@@ -427,6 +451,40 @@ spec:
                                         minItems: 1
                                         type: array
                                         x-kubernetes-list-type: atomic
+                                      claim:
+                                        description: |-
+                                          Claim matches a claim the agent platform asserts instead of the subject,
+                                          so any agent with that claim value is authorized without being listed.
+                                          Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                        properties:
+                                          name:
+                                            description: Name is the claim name.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                          value:
+                                            description: |-
+                                              Value is the claim value to match. See the type description for how a
+                                              subject binding and a tenantClaim compare it.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                        required:
+                                        - name
+                                        - value
+                                        type: object
+                                        x-kubernetes-validations:
+                                        - message: claim name is reserved; use a claim
+                                            the agent platform asserts
+                                          rule: '!(self.name in [''sub'', ''iss'',
+                                            ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
+                                            ''name'', ''email'', ''scope'', ''scp'',
+                                            ''may_act'', ''nickname'', ''act'', ''cnf'',
+                                            ''authorization_details'', ''at_hash'',
+                                            ''c_hash''])'
+                                        - message: claim name must not have leading
+                                            or trailing white space
+                                          rule: self.name == self.name.trim()
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -436,12 +494,63 @@ spec:
                                         type: string
                                     required:
                                     - allowedResources
-                                    - subject
                                     type: object
+                                    x-kubernetes-validations:
+                                    - message: exactly one of subject or claim must
+                                        be set
+                                      rule: has(self.subject) != has(self.claim)
                                   maxItems: 50
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: atomic
+                                tenantClaim:
+                                  description: |-
+                                    TenantClaim names the claim that tells this server's tenant apart from
+                                    the other customers of a shared agent platform issuer. Every WAG from
+                                    this issuer is refused unless the claim, taken from the verified
+                                    assertion, is a JSON string exactly equal to value, before any subject
+                                    or claim binding is evaluated. The comparison is case-sensitive, with no
+                                    trimming or normalization; arrays (even with one element), numbers,
+                                    booleans, null, objects and a missing claim never match. Unlike claim
+                                    bindings, a tenant claim does not match array members.
+
+                                    Use it when the issuer is shared by several customers (the usual case for
+                                    an agent platform). Prefer the platform's partition claim, such as
+                                    "tenant", and an immutable identifier over a display name. Be careful with
+                                    claims the customer can set themselves, such as aud_tenant. Use a value
+                                    that belongs to one customer only: a value that several customers of the
+                                    platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                    acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                    with singleTenantIssuer. No subject binding may select on this claim name;
+                                    the auth server refuses that when it validates the policy.
+                                  properties:
+                                    name:
+                                      description: Name is the claim name.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    value:
+                                      description: |-
+                                        Value is the claim value to match. See the type description for how a
+                                        subject binding and a tenantClaim compare it.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  - value
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: claim name is reserved; use a claim the
+                                      agent platform asserts
+                                    rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                      ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                      ''email'', ''scope'', ''scp'', ''may_act'',
+                                      ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                      ''at_hash'', ''c_hash''])'
+                                  - message: claim name must not have leading or trailing
+                                      white space
+                                    rule: self.name == self.name.trim()
                               required:
                               - issuerRef
                               - maxAssertionAge
@@ -452,8 +561,42 @@ spec:
                                 rule: duration(self.maxAssertionAge) > duration('0s')
                               - message: subjectBindings must not contain duplicate
                                   subjects
-                                rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                                  other.subject == binding.subject).size() == 1)
+                                rule: self.subjectBindings.all(binding, !has(binding.subject)
+                                  || self.subjectBindings.filter(other, has(other.subject)
+                                  && other.subject == binding.subject).size() == 1)
+                              - message: claim bindings require acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                                  || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                                  t == ''wag''))'
+                              - message: 'acceptedAssertionTypes lists wag, so set
+                                  tenantClaim (the claim that names this server''s
+                                  tenant at a shared agent platform) or singleTenantIssuer:
+                                  true (the issuer signs for this server''s tenant
+                                  only)'
+                                rule: '!(has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes) || has(self.tenantClaim)
+                                  || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                              - message: tenantClaim and singleTenantIssuer are mutually
+                                  exclusive; set only one
+                                rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                                  && self.singleTenantIssuer)'
+                              - message: tenantClaim requires acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                                  && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                              - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                                rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                                  || (has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes)'
+                              - message: acceptedAudiences must be omitted or empty
+                                  when acceptedAssertionTypes lists both jwt_bearer
+                                  and wag; a configured list would also let plain
+                                  assertions name the issuer
+                                rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                                  in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                                  || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                                  == 0'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -677,6 +820,14 @@ spec:
                                   maxLength: 64
                                   type: string
                                 actorMatcher:
+                                  description: |-
+                                    ActorMatcher is a CEL expression over the subject token's verified
+                                    claims map (bound as "claims") that authorizes a class of external
+                                    actors alongside allowedActors. An expression that does not compile,
+                                    or falls outside the shape rules described in
+                                    docs/arch/17-token-exchange-delegation.md (macros range only over
+                                    claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                    deep), fails reconciliation.
                                   maxLength: 4096
                                   type: string
                                 allowMayAct:
@@ -829,6 +980,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -836,7 +988,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -1032,6 +1188,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -1097,6 +1254,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -1104,6 +1264,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -1113,6 +1276,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -1142,6 +1307,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -1218,6 +1385,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -1293,6 +1463,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -1300,6 +1473,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -1307,6 +1483,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -1335,14 +1514,19 @@ spec:
                           type: string
                         actorMatcher:
                           description: |-
-                            ActorMatcher is an admin-authored CEL expression evaluated against the
-                            subject token's complete signature-verified claims map (bound as
-                            "claims") to authorize a class of external actors, in addition to (not
-                            instead of) allowedActors — either signal is sufficient. Must evaluate
-                            to a boolean; a non-boolean result denies the token at evaluation time,
-                            not at reconcile time. A syntactically invalid expression fails
-                            reconciliation (surfaced via the AuthServerConfigValidated condition),
-                            not admission — there is no validating webhook for this field.
+                            ActorMatcher is a CEL expression evaluated against the subject token's
+                            complete signature-verified claims map (bound as "claims") to authorize
+                            a class of external actors, in addition to (not instead of)
+                            allowedActors — either signal is sufficient. Must evaluate to a
+                            boolean; a non-boolean result denies the token at evaluation time, not
+                            at reconcile time. A syntactically invalid expression, or one outside
+                            the shape rules described in docs/arch/17-token-exchange-delegation.md
+                            (macros range only over claims fields, no empty [] or {} literals,
+                            nesting at most 24 levels deep), fails reconciliation, not admission —
+                            there is no validating webhook for this field. An MCPExternalAuthConfig
+                            reports it as Valid=False (reason ValidationFailed), a VirtualMCPServer
+                            as AuthServerConfigValidated=False, and an MCPServer or MCPRemoteProxy
+                            as Phase=Failed.
                             This legacy field is deprecated; configure RFC 8693 policy under
                             inboundGrants.tokenExchange.issuerPolicies.
                           maxLength: 4096
@@ -1490,14 +1674,23 @@ spec:
                                 be redeemed on the credential-free plain jwt-bearer path. Set
                                 ["jwt_bearer"] to refuse ID-JAG.
 
-                                When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                token endpoint URL. When acceptedAudiences is empty the issuer is
-                                accepted by default, unless it is also listed as an allowed audience
-                                (resource), which fails startup. Subject bindings are shared between both forms, so
-                                each binding also authorizes a plain jwt-bearer assertion from that
-                                subject whenever "jwt_bearer" is accepted.
+                                When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                it must include this AS's own issuer identifier (the assertion's "aud",
+                                per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                not just the token endpoint URL. When acceptedAudiences is empty the
+                                issuer is accepted by default, unless it is also listed as an allowed
+                                audience (resource), which fails startup. Subject bindings are shared between the
+                                listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                from that subject whenever "jwt_bearer" is accepted. When both
+                                "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                empty, because a configured list would also let plain assertions name the
+                                issuer.
+
+                                "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                never part of the default. Claim bindings require exactly ["wag"]. Each
+                                assertion is single use by jti; with in-memory auth server storage that
+                                holds per pod, so use Redis storage when the server runs more than one
+                                replica.
                               items:
                                 description: |-
                                   JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -1505,8 +1698,9 @@ spec:
                                 enum:
                                 - jwt_bearer
                                 - id_jag
+                                - wag
                                 type: string
-                              maxItems: 2
+                              maxItems: 3
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: set
@@ -1516,7 +1710,8 @@ spec:
                                 assertion audiences. When omitted, plain JWT-bearer assertions must name
                                 the token endpoint, and ID-JAG assertions may name the token endpoint or
                                 this server's issuer identifier, unless the issuer is also an allowed
-                                resource audience. A configured list replaces these defaults.
+                                resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                configured list replaces these defaults.
                               items:
                                 maxLength: 2048
                                 minLength: 1
@@ -1528,19 +1723,29 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                            singleTenantIssuer:
+                              description: |-
+                                SingleTenantIssuer declares that this issuer signs assertions for this
+                                server's tenant only (for example a dedicated issuer URL per customer), so
+                                no tenant claim is needed. Use it instead of tenantClaim only when the
+                                issuer URL itself identifies the tenant. Requires wag in
+                                acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                this field) and is mutually exclusive with tenantClaim.
+                              type: boolean
                             subjectBindings:
                               description: |-
-                                SubjectBindings maps an exact external subject to allowed RFC 8707
-                                resources.
+                                SubjectBindings maps an exact external subject, or for WAG an asserted
+                                claim value, to allowed RFC 8707 resources. Matching bindings combine.
                               items:
                                 description: |-
-                                  JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                  for one RFC 7523 JWT-bearer assertion identity.
+                                  JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                  resources. It matches either an exact subject or one asserted claim value.
                                 properties:
                                   allowedResources:
                                     description: |-
-                                      AllowedResources is the exact set of RFC 8707 resources this subject may
+                                      AllowedResources is the exact set of RFC 8707 resources this binding may
                                       request.
                                     items:
                                       maxLength: 2048
@@ -1551,6 +1756,39 @@ spec:
                                     minItems: 1
                                     type: array
                                     x-kubernetes-list-type: atomic
+                                  claim:
+                                    description: |-
+                                      Claim matches a claim the agent platform asserts instead of the subject,
+                                      so any agent with that claim value is authorized without being listed.
+                                      Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                    properties:
+                                      name:
+                                        description: Name is the claim name.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                      value:
+                                        description: |-
+                                          Value is the claim value to match. See the type description for how a
+                                          subject binding and a tenantClaim compare it.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                    required:
+                                    - name
+                                    - value
+                                    type: object
+                                    x-kubernetes-validations:
+                                    - message: claim name is reserved; use a claim
+                                        the agent platform asserts
+                                      rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                        ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                        ''email'', ''scope'', ''scp'', ''may_act'',
+                                        ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                        ''at_hash'', ''c_hash''])'
+                                    - message: claim name must not have leading or
+                                        trailing white space
+                                      rule: self.name == self.name.trim()
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -1560,12 +1798,63 @@ spec:
                                     type: string
                                 required:
                                 - allowedResources
-                                - subject
                                 type: object
+                                x-kubernetes-validations:
+                                - message: exactly one of subject or claim must be
+                                    set
+                                  rule: has(self.subject) != has(self.claim)
                               maxItems: 50
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: atomic
+                            tenantClaim:
+                              description: |-
+                                TenantClaim names the claim that tells this server's tenant apart from
+                                the other customers of a shared agent platform issuer. Every WAG from
+                                this issuer is refused unless the claim, taken from the verified
+                                assertion, is a JSON string exactly equal to value, before any subject
+                                or claim binding is evaluated. The comparison is case-sensitive, with no
+                                trimming or normalization; arrays (even with one element), numbers,
+                                booleans, null, objects and a missing claim never match. Unlike claim
+                                bindings, a tenant claim does not match array members.
+
+                                Use it when the issuer is shared by several customers (the usual case for
+                                an agent platform). Prefer the platform's partition claim, such as
+                                "tenant", and an immutable identifier over a display name. Be careful with
+                                claims the customer can set themselves, such as aud_tenant. Use a value
+                                that belongs to one customer only: a value that several customers of the
+                                platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                with singleTenantIssuer. No subject binding may select on this claim name;
+                                the auth server refuses that when it validates the policy.
+                              properties:
+                                name:
+                                  description: Name is the claim name.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                value:
+                                  description: |-
+                                    Value is the claim value to match. See the type description for how a
+                                    subject binding and a tenantClaim compare it.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                              x-kubernetes-validations:
+                              - message: claim name is reserved; use a claim the agent
+                                  platform asserts
+                                rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                  ''exp'', ''iat'', ''nbf'', ''jti'', ''name'', ''email'',
+                                  ''scope'', ''scp'', ''may_act'', ''nickname'', ''act'',
+                                  ''cnf'', ''authorization_details'', ''at_hash'',
+                                  ''c_hash''])'
+                              - message: claim name must not have leading or trailing
+                                  white space
+                                rule: self.name == self.name.trim()
                           required:
                           - maxAssertionAge
                           - subjectBindings
@@ -1574,8 +1863,40 @@ spec:
                           - message: maxAssertionAge must be greater than zero
                             rule: duration(self.maxAssertionAge) > duration('0s')
                           - message: subjectBindings must not contain duplicate subjects
-                            rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                              other.subject == binding.subject).size() == 1)
+                            rule: self.subjectBindings.all(binding, !has(binding.subject)
+                              || self.subjectBindings.filter(other, has(other.subject)
+                              && other.subject == binding.subject).size() == 1)
+                          - message: claim bindings require acceptedAssertionTypes
+                              to be exactly ["wag"]
+                            rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                              || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                              t == ''wag''))'
+                          - message: 'acceptedAssertionTypes lists wag, so set tenantClaim
+                              (the claim that names this server''s tenant at a shared
+                              agent platform) or singleTenantIssuer: true (the issuer
+                              signs for this server''s tenant only)'
+                            rule: '!(has(self.acceptedAssertionTypes) && ''wag'' in
+                              self.acceptedAssertionTypes) || has(self.tenantClaim)
+                              || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                          - message: tenantClaim and singleTenantIssuer are mutually
+                              exclusive; set only one
+                            rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                              && self.singleTenantIssuer)'
+                          - message: tenantClaim requires acceptedAssertionTypes to
+                              be exactly ["wag"]
+                            rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                              && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                          - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                            rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                              || (has(self.acceptedAssertionTypes) && ''wag'' in self.acceptedAssertionTypes)'
+                          - message: acceptedAudiences must be omitted or empty when
+                              acceptedAssertionTypes lists both jwt_bearer and wag;
+                              a configured list would also let plain assertions name
+                              the issuer
+                            rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                              in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                              || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                              == 0'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.
@@ -1817,10 +2138,14 @@ spec:
                                   type: object
                                 registrationEndpoint:
                                   description: |-
-                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-                                    directly, bypassing discovery. When using this field, the caller is
-                                    expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-                                    explicit Scopes list on the parent OAuth2UpstreamConfig.
+                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+                                    For an OAuth2 upstream it is used directly, bypassing discovery, and the
+                                    caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+                                    and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+                                    OIDC upstream the client registers here, while the authorization and
+                                    token endpoints come from the issuer's discovery document
+                                    ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+                                    any registration_endpoint that document names.
                                     Mutually exclusive with DiscoveryURL.
                                     HTTPS is required because the registration endpoint carries the initial
                                     access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).
@@ -1964,10 +2289,10 @@ spec:
                               type: object
                             insecureAllowHTTP:
                               description: |-
-                                InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                                for this upstream. Only for in-cluster development environments (e.g. an
-                                OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                                available. Never set this in production.
+                                InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                                endpoint URLs for this upstream. Only for in-cluster development
+                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                                where TLS is not available. Never set this in production.
                               type: boolean
                             omitScopeOnRefresh:
                               description: |-
@@ -2236,8 +2561,10 @@ spec:
                             dcrConfig:
                               description: |-
                                 DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-                                and ClientSecretRef must be omitted. If neither discoveryUrl nor
-                                registrationEndpoint is set, discovery is derived from issuerUrl.
+                                and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+                                is derived from issuerUrl, also when registrationEndpoint is set; the
+                                client then registers at registrationEndpoint instead of the endpoint the
+                                discovery document names.
                               properties:
                                 clientName:
                                   description: |-
@@ -2288,10 +2615,14 @@ spec:
                                   type: object
                                 registrationEndpoint:
                                   description: |-
-                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-                                    directly, bypassing discovery. When using this field, the caller is
-                                    expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-                                    explicit Scopes list on the parent OAuth2UpstreamConfig.
+                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+                                    For an OAuth2 upstream it is used directly, bypassing discovery, and the
+                                    caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+                                    and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+                                    OIDC upstream the client registers here, while the authorization and
+                                    token endpoints come from the issuer's discovery document
+                                    ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+                                    any registration_endpoint that document names.
                                     Mutually exclusive with DiscoveryURL.
                                     HTTPS is required because the registration endpoint carries the initial
                                     access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).
@@ -3123,6 +3454,17 @@ spec:
                           Enabled turns code mode on. When false (the default), execute_tool_script is not
                           advertised in tools/list and scripts cannot be executed.
                         type: boolean
+                      maxConcurrentScripts:
+                        default: 2
+                        description: |-
+                          MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+                          server; another script waits for a free slot until its deadline. A script holds
+                          its slot until it ends, including while it waits on backends. Defaults to 2 if
+                          unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+                          on the total, so size the pod's memory limit for the expected number of
+                          concurrent scripts. Applies only when sandbox is enabled.
+                        minimum: 0
+                        type: integer
                       parallelMaxConcurrency:
                         default: 10
                         description: |-
@@ -3130,6 +3472,16 @@ spec:
                           may run concurrently. Defaults to 10 if unset or zero.
                         minimum: 1
                         type: integer
+                      sandbox:
+                        default: true
+                        description: |-
+                          Sandbox runs every script in a separate process with a 128 MiB memory limit
+                          (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+                          Setting it to false runs scripts inside the vMCP process with no memory bound:
+                          one script can then allocate until the pod is OOM-killed, failing every request
+                          it serves. Disable it only when every client that can call execute_tool_script is
+                          fully trusted.
+                        type: boolean
                       stepLimit:
                         default: 100000
                         description: |-
@@ -3146,6 +3498,9 @@ spec:
                           Defaults to 30s if unset.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   compositeToolRefs:
                     description: |-
@@ -3343,6 +3698,7 @@ spec:
                                   (due to condition evaluating to false) or fails (when onError.action is "continue").
                                   Each key corresponds to an output field name referenced by downstream steps.
                                   Required if the step may be skipped AND downstream steps reference this step's output.
+                                type: object
                                 x-kubernetes-preserve-unknown-fields: true
                               dependsOn:
                                 description: DependsOn lists step IDs that must complete
@@ -3436,6 +3792,9 @@ spec:
                                       Only used when Action is "retry"
                                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                     type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
                                 type: object
                               schema:
                                 description: Schema defines the expected response
@@ -3444,15 +3803,149 @@ spec:
                                 x-kubernetes-preserve-unknown-fields: true
                               step:
                                 description: |-
-                                  InnerStep defines the step to execute for each item in the collection.
-                                  Only used when Type is "forEach". Only tool-type inner steps are supported.
+                                  InnerStep defines the tool step to execute for each item in the collection.
+                                  Only used when Type is "forEach".
+                                properties:
+                                  arguments:
+                                    description: |-
+                                      Arguments is a map of argument values with template expansion support.
+                                      String values may also use .forEach.<itemVar> and .forEach.index.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  collection:
+                                    description: Collection is ignored for an inner
+                                      step.
+                                    type: string
+                                  condition:
+                                    description: Condition is ignored for an inner
+                                      step.
+                                    type: string
+                                  defaultResults:
+                                    description: DefaultResults is ignored for an
+                                      inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  dependsOn:
+                                    description: DependsOn is ignored for an inner
+                                      step.
+                                    items:
+                                      type: string
+                                    type: array
+                                  id:
+                                    description: ID identifies the inner step in logs
+                                      and errors.
+                                    type: string
+                                  itemVar:
+                                    description: ItemVar is ignored for an inner step.
+                                    type: string
+                                  maxIterations:
+                                    description: MaxIterations is ignored for an inner
+                                      step.
+                                    type: integer
+                                  maxParallel:
+                                    description: MaxParallel is ignored for an inner
+                                      step.
+                                    type: integer
+                                  message:
+                                    description: Message is ignored for an inner step.
+                                    type: string
+                                  onCancel:
+                                    description: OnCancel is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onDecline:
+                                    description: OnDecline is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onError:
+                                    description: OnError defines retry behavior for
+                                      each item's tool call
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: Action defines the action to
+                                          take on error
+                                        enum:
+                                        - abort
+                                        - continue
+                                        - retry
+                                        type: string
+                                      retryCount:
+                                        description: |-
+                                          RetryCount is the maximum number of retries
+                                          Only used when Action is "retry"
+                                        type: integer
+                                      retryDelay:
+                                        description: |-
+                                          RetryDelay is the delay between retry attempts
+                                          Only used when Action is "retry"
+                                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                        type: string
+                                        x-kubernetes-validations:
+                                        - message: must be a valid duration
+                                          rule: duration(self) >= duration('0s')
+                                    type: object
+                                  schema:
+                                    description: Schema is ignored for an inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  timeout:
+                                    description: |-
+                                      Timeout is ignored for an inner step; the forEach step's own timeout
+                                      bounds all iterations.
+                                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
+                                  tool:
+                                    description: 'Tool is the tool to call (format:
+                                      "workload.tool_name")'
+                                    type: string
+                                  type:
+                                    default: tool
+                                    description: Type is the step type. Only "tool"
+                                      is supported.
+                                    enum:
+                                    - tool
+                                    - elicitation
+                                    - forEach
+                                    type: string
                                 type: object
-                                x-kubernetes-preserve-unknown-fields: true
                               timeout:
                                 description: Timeout is the maximum execution time
                                   for this step
                                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                 type: string
+                                x-kubernetes-validations:
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                               tool:
                                 description: |-
                                   Tool is the tool to call (format: "workload.tool_name")
@@ -3475,6 +3968,9 @@ spec:
                           description: Timeout is the maximum workflow execution time.
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       required:
                       - name
                       - steps
@@ -3518,6 +4014,18 @@ spec:
                               empty. Must match the entity type used in EntitiesJSON for transitive
                               `in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported.
                             type: string
+                          multiValuedClaims:
+                            description: |-
+                              MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                              whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                              as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                              claim's elements. Only list claims whose elements never contain spaces,
+                              such as OAuth scopes; do not list group or role claims, because a string
+                              value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").
@@ -3636,6 +4144,12 @@ spec:
                             items:
                               type: string
                             type: array
+                          tokenHeader:
+                            description: |-
+                              TokenHeader is the request header to read the token from when behind an
+                              identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                              "Authorization: Bearer". Requires audience.
+                            type: string
                         required:
                         - audience
                         - clientId
@@ -3719,6 +4233,8 @@ spec:
                                 x-kubernetes-validations:
                                 - message: timeout must be >= 1s
                                   rule: self == '' || duration(self) >= duration('1s')
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                             type: object
                           healthCheckInterval:
                             default: 30s
@@ -3726,6 +4242,9 @@ spec:
                               health checks.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           healthCheckTimeout:
                             default: 10s
                             description: |-
@@ -3733,6 +4252,9 @@ spec:
                               Should be less than HealthCheckInterval to prevent checks from queuing up.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           partialFailureMode:
                             default: fail
                             description: |-
@@ -3751,6 +4273,9 @@ spec:
                               Lower values provide faster status updates but increase API server load.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           unhealthyThreshold:
                             default: 3
                             description: UnhealthyThreshold is the number of consecutive
@@ -3803,20 +4328,56 @@ spec:
                               fast, which partialFailureMode: best_effort turns into a usable session.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           default:
                             default: 30s
                             description: Default is the default timeout for backend
                               requests.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           perWorkload:
                             additionalProperties:
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
+                          sessionInit:
+                            description: |-
+                              SessionInit caps the whole backend fan-out when a session is created or
+                              restored. BackendInit bounds each backend on its own, but backends are
+                              initialised a limited number at a time, so with many stalling backends
+                              they queue and the total exceeds BackendInit. Unset or zero means no
+                              overall cap, the default.
+
+                              It is best-effort: backends that have not finished when it expires are
+                              omitted from that session. On restore, an omitted backend is dropped from
+                              the stored session's backend list and is not reconnected for that session.
+                              It bounds only backend connection and initialization, not the capability
+                              aggregation that runs afterwards during session registration, and it is a
+                              soft bound that relies on backend connectors honouring context
+                              cancellation. Restore already has its own fixed cap (15s), so a longer
+                              value has no effect there. When both are set, it must not be shorter
+                              than BackendInit.
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         type: object
+                        x-kubernetes-validations:
+                        - message: sessionInit must not be shorter than backendInit
+                          rule: '!has(self.backendInit) || !has(self.sessionInit)
+                            || duration(self.sessionInit) == duration(''0s'') || duration(self.backendInit)
+                            <= duration(self.sessionInit)'
                     type: object
                   optimizer:
                     description: |-
@@ -3896,6 +4457,9 @@ spec:
                           Defaults to 30s if not specified.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       hybridSearchSemanticRatio:
                         description: |-
                           HybridSearchSemanticRatio controls the balance between semantic (meaning-based)
@@ -3977,8 +4541,12 @@ spec:
                                           to match against the RoleClaim field.
                                         type: string
                                       matcher:
-                                        description: Matcher is a CEL expression for
-                                          complex matching against JWT claims.
+                                        description: |-
+                                          Matcher is a CEL expression for complex matching against JWT claims.
+                                          An expression outside the shape rules described in
+                                          docs/arch/17-token-exchange-delegation.md (macros range only over
+                                          claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                          deep) is rejected when the role mapper is built.
                                         type: string
                                       priority:
                                         description: |-
@@ -4003,6 +4571,8 @@ spec:
                                   description: SessionDuration is the duration in
                                     seconds for the STS session.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 sessionNameClaim:
                                   description: SessionNameClaim is the JWT claim to
@@ -4062,6 +4632,8 @@ spec:
                                     The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                     to an integer-seconds value for the vMCP runtime contract.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 clientId:
                                   description: ClientID is the OAuth client ID for
@@ -4287,8 +4859,12 @@ spec:
                                         match against the RoleClaim field.
                                       type: string
                                     matcher:
-                                      description: Matcher is a CEL expression for
-                                        complex matching against JWT claims.
+                                      description: |-
+                                        Matcher is a CEL expression for complex matching against JWT claims.
+                                        An expression outside the shape rules described in
+                                        docs/arch/17-token-exchange-delegation.md (macros range only over
+                                        claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                        deep) is rejected when the role mapper is built.
                                       type: string
                                     priority:
                                       description: |-
@@ -4313,6 +4889,8 @@ spec:
                                 description: SessionDuration is the duration in seconds
                                   for the STS session.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               sessionNameClaim:
                                 description: SessionNameClaim is the JWT claim to
@@ -4372,6 +4950,8 @@ spec:
                                   The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                   to an integer-seconds value for the vMCP runtime contract.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               clientId:
                                 description: ClientID is the OAuth client ID for the
@@ -4604,6 +5184,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -4611,7 +5192,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -4626,6 +5211,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -4633,7 +5219,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -4663,6 +5253,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -4670,7 +5261,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -4684,6 +5279,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -4691,7 +5287,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -4726,6 +5326,7 @@ spec:
                         default: 0
                         description: DB is the Redis database number.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       keyPrefix:
@@ -5047,6 +5648,25 @@ spec:
                         required:
                         - policies
                         type: object
+                      multiValuedClaims:
+                        description: |-
+                          MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                          whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                          as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                          claim's elements. Only list claims whose elements never contain spaces,
+                          such as OAuth scopes; do not list group or role claims, because a string
+                          value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+                          When Type is "configMap", a multi_valued_claims entry
+                          in the referenced ConfigMap is overridden by this field if both are set.
+                          The override applies only when this list is non-empty: leaving it unset
+                          or setting it to an empty list keeps the ConfigMap-supplied list, so it
+                          cannot be used to clear multi_valued_claims from the ConfigMap.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       roleClaimName:
                         description: |-
                           RoleClaimName is the JWT claim key that contains role membership for the
@@ -5123,6 +5743,15 @@ spec:
                           type: string
                         type: array
                         x-kubernetes-list-type: atomic
+                      tokenHeader:
+                        description: |-
+                          TokenHeader is the request header to read the token from when behind an
+                          identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                          "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                          only: MCPServer and MCPRemoteProxy reject it.
+                        maxLength: 256
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
+                        type: string
                     required:
                     - audience
                     - name
@@ -5291,6 +5920,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               serviceAccount:
@@ -5331,6 +5961,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -5474,6 +6105,8 @@ spec:
                   BackendCount is the number of routable backends (ready + unauthenticated).
                   Excludes unavailable, degraded, and unknown backends.
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               conditions:
                 description: Conditions represent the latest available observations
@@ -5635,6 +6268,8 @@ spec:
                     description: BackendCount is the number of routable backends observed
                       by the runtime.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   conditions:
                     description: Conditions contains runtime health observations.
@@ -5944,6 +6579,9 @@ spec:
                           Defaults to 5 minutes when Enabled is true and this field is omitted.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       cacheMaxSize:
                         description: |-
                           CacheMaxSize is the maximum number of CIMD documents held in the LRU cache.
@@ -6130,14 +6768,23 @@ spec:
                                     be redeemed on the credential-free plain jwt-bearer path. Set
                                     ["jwt_bearer"] to refuse ID-JAG.
 
-                                    When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                    include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                    draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                    token endpoint URL. When acceptedAudiences is empty the issuer is
-                                    accepted by default, unless it is also listed as an allowed audience
-                                    (resource), which fails startup. Subject bindings are shared between both forms, so
-                                    each binding also authorizes a plain jwt-bearer assertion from that
-                                    subject whenever "jwt_bearer" is accepted.
+                                    When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                    it must include this AS's own issuer identifier (the assertion's "aud",
+                                    per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                    not just the token endpoint URL. When acceptedAudiences is empty the
+                                    issuer is accepted by default, unless it is also listed as an allowed
+                                    audience (resource), which fails startup. Subject bindings are shared between the
+                                    listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                    from that subject whenever "jwt_bearer" is accepted. When both
+                                    "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                    empty, because a configured list would also let plain assertions name the
+                                    issuer.
+
+                                    "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                    never part of the default. Claim bindings require exactly ["wag"]. Each
+                                    assertion is single use by jti; with in-memory auth server storage that
+                                    holds per pod, so use Redis storage when the server runs more than one
+                                    replica.
                                   items:
                                     description: |-
                                       JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -6145,8 +6792,9 @@ spec:
                                     enum:
                                     - jwt_bearer
                                     - id_jag
+                                    - wag
                                     type: string
-                                  maxItems: 2
+                                  maxItems: 3
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: set
@@ -6156,7 +6804,8 @@ spec:
                                     assertion audiences. When omitted, plain JWT-bearer assertions must name
                                     the token endpoint, and ID-JAG assertions may name the token endpoint or
                                     this server's issuer identifier, unless the issuer is also an allowed
-                                    resource audience. A configured list replaces these defaults.
+                                    resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                    configured list replaces these defaults.
                                   items:
                                     maxLength: 2048
                                     minLength: 1
@@ -6173,19 +6822,29 @@ spec:
                                 maxAssertionAge:
                                   description: MaxAssertionAge caps the exp-iat interval
                                     independently of exp.
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                singleTenantIssuer:
+                                  description: |-
+                                    SingleTenantIssuer declares that this issuer signs assertions for this
+                                    server's tenant only (for example a dedicated issuer URL per customer), so
+                                    no tenant claim is needed. Use it instead of tenantClaim only when the
+                                    issuer URL itself identifies the tenant. Requires wag in
+                                    acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                    this field) and is mutually exclusive with tenantClaim.
+                                  type: boolean
                                 subjectBindings:
                                   description: |-
-                                    SubjectBindings maps an exact external subject to allowed RFC 8707
-                                    resources.
+                                    SubjectBindings maps an exact external subject, or for WAG an asserted
+                                    claim value, to allowed RFC 8707 resources. Matching bindings combine.
                                   items:
                                     description: |-
-                                      JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                      for one RFC 7523 JWT-bearer assertion identity.
+                                      JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                      resources. It matches either an exact subject or one asserted claim value.
                                     properties:
                                       allowedResources:
                                         description: |-
-                                          AllowedResources is the exact set of RFC 8707 resources this subject may
+                                          AllowedResources is the exact set of RFC 8707 resources this binding may
                                           request.
                                         items:
                                           maxLength: 2048
@@ -6196,6 +6855,40 @@ spec:
                                         minItems: 1
                                         type: array
                                         x-kubernetes-list-type: atomic
+                                      claim:
+                                        description: |-
+                                          Claim matches a claim the agent platform asserts instead of the subject,
+                                          so any agent with that claim value is authorized without being listed.
+                                          Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                        properties:
+                                          name:
+                                            description: Name is the claim name.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                          value:
+                                            description: |-
+                                              Value is the claim value to match. See the type description for how a
+                                              subject binding and a tenantClaim compare it.
+                                            maxLength: 256
+                                            minLength: 1
+                                            type: string
+                                        required:
+                                        - name
+                                        - value
+                                        type: object
+                                        x-kubernetes-validations:
+                                        - message: claim name is reserved; use a claim
+                                            the agent platform asserts
+                                          rule: '!(self.name in [''sub'', ''iss'',
+                                            ''aud'', ''exp'', ''iat'', ''nbf'', ''jti'',
+                                            ''name'', ''email'', ''scope'', ''scp'',
+                                            ''may_act'', ''nickname'', ''act'', ''cnf'',
+                                            ''authorization_details'', ''at_hash'',
+                                            ''c_hash''])'
+                                        - message: claim name must not have leading
+                                            or trailing white space
+                                          rule: self.name == self.name.trim()
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -6205,12 +6898,63 @@ spec:
                                         type: string
                                     required:
                                     - allowedResources
-                                    - subject
                                     type: object
+                                    x-kubernetes-validations:
+                                    - message: exactly one of subject or claim must
+                                        be set
+                                      rule: has(self.subject) != has(self.claim)
                                   maxItems: 50
                                   minItems: 1
                                   type: array
                                   x-kubernetes-list-type: atomic
+                                tenantClaim:
+                                  description: |-
+                                    TenantClaim names the claim that tells this server's tenant apart from
+                                    the other customers of a shared agent platform issuer. Every WAG from
+                                    this issuer is refused unless the claim, taken from the verified
+                                    assertion, is a JSON string exactly equal to value, before any subject
+                                    or claim binding is evaluated. The comparison is case-sensitive, with no
+                                    trimming or normalization; arrays (even with one element), numbers,
+                                    booleans, null, objects and a missing claim never match. Unlike claim
+                                    bindings, a tenant claim does not match array members.
+
+                                    Use it when the issuer is shared by several customers (the usual case for
+                                    an agent platform). Prefer the platform's partition claim, such as
+                                    "tenant", and an immutable identifier over a display name. Be careful with
+                                    claims the customer can set themselves, such as aud_tenant. Use a value
+                                    that belongs to one customer only: a value that several customers of the
+                                    platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                    acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                    with singleTenantIssuer. No subject binding may select on this claim name;
+                                    the auth server refuses that when it validates the policy.
+                                  properties:
+                                    name:
+                                      description: Name is the claim name.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    value:
+                                      description: |-
+                                        Value is the claim value to match. See the type description for how a
+                                        subject binding and a tenantClaim compare it.
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  - value
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: claim name is reserved; use a claim the
+                                      agent platform asserts
+                                    rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                      ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                      ''email'', ''scope'', ''scp'', ''may_act'',
+                                      ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                      ''at_hash'', ''c_hash''])'
+                                  - message: claim name must not have leading or trailing
+                                      white space
+                                    rule: self.name == self.name.trim()
                               required:
                               - issuerRef
                               - maxAssertionAge
@@ -6221,8 +6965,42 @@ spec:
                                 rule: duration(self.maxAssertionAge) > duration('0s')
                               - message: subjectBindings must not contain duplicate
                                   subjects
-                                rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                                  other.subject == binding.subject).size() == 1)
+                                rule: self.subjectBindings.all(binding, !has(binding.subject)
+                                  || self.subjectBindings.filter(other, has(other.subject)
+                                  && other.subject == binding.subject).size() == 1)
+                              - message: claim bindings require acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                                  || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                                  t == ''wag''))'
+                              - message: 'acceptedAssertionTypes lists wag, so set
+                                  tenantClaim (the claim that names this server''s
+                                  tenant at a shared agent platform) or singleTenantIssuer:
+                                  true (the issuer signs for this server''s tenant
+                                  only)'
+                                rule: '!(has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes) || has(self.tenantClaim)
+                                  || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                              - message: tenantClaim and singleTenantIssuer are mutually
+                                  exclusive; set only one
+                                rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                                  && self.singleTenantIssuer)'
+                              - message: tenantClaim requires acceptedAssertionTypes
+                                  to be exactly ["wag"]
+                                rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                                  && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                              - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                                rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                                  || (has(self.acceptedAssertionTypes) && ''wag''
+                                  in self.acceptedAssertionTypes)'
+                              - message: acceptedAudiences must be omitted or empty
+                                  when acceptedAssertionTypes lists both jwt_bearer
+                                  and wag; a configured list would also let plain
+                                  assertions name the issuer
+                                rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                                  in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                                  || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                                  == 0'
                             maxItems: 20
                             type: array
                             x-kubernetes-list-type: atomic
@@ -6446,6 +7224,14 @@ spec:
                                   maxLength: 64
                                   type: string
                                 actorMatcher:
+                                  description: |-
+                                    ActorMatcher is a CEL expression over the subject token's verified
+                                    claims map (bound as "claims") that authorizes a class of external
+                                    actors alongside allowedActors. An expression that does not compile,
+                                    or falls outside the shape rules described in
+                                    docs/arch/17-token-exchange-delegation.md (macros range only over
+                                    claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                    deep), fails reconciliation.
                                   maxLength: 4096
                                   type: string
                                 allowMayAct:
@@ -6598,6 +7384,7 @@ spec:
                           This is also the burst size: the maximum number of requests that can be served
                           instantaneously before the bucket is depleted.
                         format: int32
+                        maximum: 2147483647
                         minimum: 1
                         type: integer
                       refillPeriod:
@@ -6605,7 +7392,11 @@ spec:
                           RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                           The effective refill rate is maxTokens / refillPeriod tokens per second.
                           Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: refillPeriod must be a positive duration
+                          rule: duration(self) > duration('0s')
                     required:
                     - maxTokens
                     - refillPeriod
@@ -6801,6 +7592,7 @@ spec:
                           a large finite value, such as two to three times the observed live
                           client count, keeps some protection.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       redis:
@@ -6866,6 +7658,9 @@ spec:
                               Format: Go duration string (e.g., "5s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           readTimeout:
                             default: 3s
                             description: |-
@@ -6873,6 +7668,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           sentinelConfig:
                             description: |-
                               SentinelConfig holds Redis Sentinel configuration.
@@ -6882,6 +7680,8 @@ spec:
                                 default: 0
                                 description: DB is the Redis database number.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               masterName:
                                 description: MasterName is the name of the Redis master
@@ -6911,6 +7711,8 @@ spec:
                                     default: 26379
                                     description: Port of the Sentinel service.
                                     format: int32
+                                    maximum: 2147483647
+                                    minimum: -2147483648
                                     type: integer
                                 required:
                                 - name
@@ -6987,6 +7789,9 @@ spec:
                               Format: Go duration string (e.g., "3s", "1m").
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         required:
                         - aclUserConfig
                         type: object
@@ -7062,6 +7867,9 @@ spec:
                           If empty, defaults to 1 hour.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       authCodeLifespan:
                         description: |-
                           AuthCodeLifespan is the duration that authorization codes are valid.
@@ -7069,6 +7877,9 @@ spec:
                           If empty, defaults to 10 minutes.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       refreshTokenLifespan:
                         description: |-
                           RefreshTokenLifespan is the duration that refresh tokens are valid.
@@ -7076,6 +7887,9 @@ spec:
                           If empty, defaults to 7 days (168h).
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   trustedIssuers:
                     description: |-
@@ -7104,14 +7918,19 @@ spec:
                           type: string
                         actorMatcher:
                           description: |-
-                            ActorMatcher is an admin-authored CEL expression evaluated against the
-                            subject token's complete signature-verified claims map (bound as
-                            "claims") to authorize a class of external actors, in addition to (not
-                            instead of) allowedActors — either signal is sufficient. Must evaluate
-                            to a boolean; a non-boolean result denies the token at evaluation time,
-                            not at reconcile time. A syntactically invalid expression fails
-                            reconciliation (surfaced via the AuthServerConfigValidated condition),
-                            not admission — there is no validating webhook for this field.
+                            ActorMatcher is a CEL expression evaluated against the subject token's
+                            complete signature-verified claims map (bound as "claims") to authorize
+                            a class of external actors, in addition to (not instead of)
+                            allowedActors — either signal is sufficient. Must evaluate to a
+                            boolean; a non-boolean result denies the token at evaluation time, not
+                            at reconcile time. A syntactically invalid expression, or one outside
+                            the shape rules described in docs/arch/17-token-exchange-delegation.md
+                            (macros range only over claims fields, no empty [] or {} literals,
+                            nesting at most 24 levels deep), fails reconciliation, not admission —
+                            there is no validating webhook for this field. An MCPExternalAuthConfig
+                            reports it as Valid=False (reason ValidationFailed), a VirtualMCPServer
+                            as AuthServerConfigValidated=False, and an MCPServer or MCPRemoteProxy
+                            as Phase=Failed.
                             This legacy field is deprecated; configure RFC 8693 policy under
                             inboundGrants.tokenExchange.issuerPolicies.
                           maxLength: 4096
@@ -7259,14 +8078,23 @@ spec:
                                 be redeemed on the credential-free plain jwt-bearer path. Set
                                 ["jwt_bearer"] to refuse ID-JAG.
 
-                                When "id_jag" is listed explicitly and acceptedAudiences is set, it must
-                                include this AS's own issuer identifier (the ID-JAG's "aud" per
-                                draft-ietf-oauth-identity-assertion-authz-grant §4.4.1), not just the
-                                token endpoint URL. When acceptedAudiences is empty the issuer is
-                                accepted by default, unless it is also listed as an allowed audience
-                                (resource), which fails startup. Subject bindings are shared between both forms, so
-                                each binding also authorizes a plain jwt-bearer assertion from that
-                                subject whenever "jwt_bearer" is accepted.
+                                When "id_jag" or "wag" is listed explicitly and acceptedAudiences is set,
+                                it must include this AS's own issuer identifier (the assertion's "aud",
+                                per draft-ietf-oauth-identity-assertion-authz-grant §4.4.1 for ID-JAG),
+                                not just the token endpoint URL. When acceptedAudiences is empty the
+                                issuer is accepted by default, unless it is also listed as an allowed
+                                audience (resource), which fails startup. Subject bindings are shared between the
+                                listed forms, so each binding also authorizes a plain jwt-bearer assertion
+                                from that subject whenever "jwt_bearer" is accepted. When both
+                                "jwt_bearer" and "wag" are listed, acceptedAudiences must be omitted or
+                                empty, because a configured list would also let plain assertions name the
+                                issuer.
+
+                                "wag" accepts Workload Authorization Grants (typ oauth-wag+jwt) and is
+                                never part of the default. Claim bindings require exactly ["wag"]. Each
+                                assertion is single use by jti; with in-memory auth server storage that
+                                holds per pod, so use Redis storage when the server runs more than one
+                                replica.
                               items:
                                 description: |-
                                   JWTBearerAssertionType identifies one assertion form the RFC 7523
@@ -7274,8 +8102,9 @@ spec:
                                 enum:
                                 - jwt_bearer
                                 - id_jag
+                                - wag
                                 type: string
-                              maxItems: 2
+                              maxItems: 3
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: set
@@ -7285,7 +8114,8 @@ spec:
                                 assertion audiences. When omitted, plain JWT-bearer assertions must name
                                 the token endpoint, and ID-JAG assertions may name the token endpoint or
                                 this server's issuer identifier, unless the issuer is also an allowed
-                                resource audience. A configured list replaces these defaults.
+                                resource audience. WAG assertions use the same defaults as ID-JAG. A
+                                configured list replaces these defaults.
                               items:
                                 maxLength: 2048
                                 minLength: 1
@@ -7297,19 +8127,29 @@ spec:
                             maxAssertionAge:
                               description: MaxAssertionAge caps the exp-iat interval
                                 independently of exp.
+                              pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                            singleTenantIssuer:
+                              description: |-
+                                SingleTenantIssuer declares that this issuer signs assertions for this
+                                server's tenant only (for example a dedicated issuer URL per customer), so
+                                no tenant claim is needed. Use it instead of tenantClaim only when the
+                                issuer URL itself identifies the tenant. Requires wag in
+                                acceptedAssertionTypes (so ["jwt_bearer", "wag"] is possible only with
+                                this field) and is mutually exclusive with tenantClaim.
+                              type: boolean
                             subjectBindings:
                               description: |-
-                                SubjectBindings maps an exact external subject to allowed RFC 8707
-                                resources.
+                                SubjectBindings maps an exact external subject, or for WAG an asserted
+                                claim value, to allowed RFC 8707 resources. Matching bindings combine.
                               items:
                                 description: |-
-                                  JWTBearerSubjectBinding configures the exact subject and allowed resources
-                                  for one RFC 7523 JWT-bearer assertion identity.
+                                  JWTBearerSubjectBinding authorizes RFC 7523 assertions for a set of
+                                  resources. It matches either an exact subject or one asserted claim value.
                                 properties:
                                   allowedResources:
                                     description: |-
-                                      AllowedResources is the exact set of RFC 8707 resources this subject may
+                                      AllowedResources is the exact set of RFC 8707 resources this binding may
                                       request.
                                     items:
                                       maxLength: 2048
@@ -7320,6 +8160,39 @@ spec:
                                     minItems: 1
                                     type: array
                                     x-kubernetes-list-type: atomic
+                                  claim:
+                                    description: |-
+                                      Claim matches a claim the agent platform asserts instead of the subject,
+                                      so any agent with that claim value is authorized without being listed.
+                                      Only allowed when acceptedAssertionTypes is exactly ["wag"].
+                                    properties:
+                                      name:
+                                        description: Name is the claim name.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                      value:
+                                        description: |-
+                                          Value is the claim value to match. See the type description for how a
+                                          subject binding and a tenantClaim compare it.
+                                        maxLength: 256
+                                        minLength: 1
+                                        type: string
+                                    required:
+                                    - name
+                                    - value
+                                    type: object
+                                    x-kubernetes-validations:
+                                    - message: claim name is reserved; use a claim
+                                        the agent platform asserts
+                                      rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                        ''exp'', ''iat'', ''nbf'', ''jti'', ''name'',
+                                        ''email'', ''scope'', ''scp'', ''may_act'',
+                                        ''nickname'', ''act'', ''cnf'', ''authorization_details'',
+                                        ''at_hash'', ''c_hash''])'
+                                    - message: claim name must not have leading or
+                                        trailing white space
+                                      rule: self.name == self.name.trim()
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -7329,12 +8202,63 @@ spec:
                                     type: string
                                 required:
                                 - allowedResources
-                                - subject
                                 type: object
+                                x-kubernetes-validations:
+                                - message: exactly one of subject or claim must be
+                                    set
+                                  rule: has(self.subject) != has(self.claim)
                               maxItems: 50
                               minItems: 1
                               type: array
                               x-kubernetes-list-type: atomic
+                            tenantClaim:
+                              description: |-
+                                TenantClaim names the claim that tells this server's tenant apart from
+                                the other customers of a shared agent platform issuer. Every WAG from
+                                this issuer is refused unless the claim, taken from the verified
+                                assertion, is a JSON string exactly equal to value, before any subject
+                                or claim binding is evaluated. The comparison is case-sensitive, with no
+                                trimming or normalization; arrays (even with one element), numbers,
+                                booleans, null, objects and a missing claim never match. Unlike claim
+                                bindings, a tenant claim does not match array members.
+
+                                Use it when the issuer is shared by several customers (the usual case for
+                                an agent platform). Prefer the platform's partition claim, such as
+                                "tenant", and an immutable identifier over a display name. Be careful with
+                                claims the customer can set themselves, such as aud_tenant. Use a value
+                                that belongs to one customer only: a value that several customers of the
+                                platform share does not separate them. Reserved claim names (sub, iss, aud and the like) are refused. Requires
+                                acceptedAssertionTypes to be exactly ["wag"], and is mutually exclusive
+                                with singleTenantIssuer. No subject binding may select on this claim name;
+                                the auth server refuses that when it validates the policy.
+                              properties:
+                                name:
+                                  description: Name is the claim name.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                                value:
+                                  description: |-
+                                    Value is the claim value to match. See the type description for how a
+                                    subject binding and a tenantClaim compare it.
+                                  maxLength: 256
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              - value
+                              type: object
+                              x-kubernetes-validations:
+                              - message: claim name is reserved; use a claim the agent
+                                  platform asserts
+                                rule: '!(self.name in [''sub'', ''iss'', ''aud'',
+                                  ''exp'', ''iat'', ''nbf'', ''jti'', ''name'', ''email'',
+                                  ''scope'', ''scp'', ''may_act'', ''nickname'', ''act'',
+                                  ''cnf'', ''authorization_details'', ''at_hash'',
+                                  ''c_hash''])'
+                              - message: claim name must not have leading or trailing
+                                  white space
+                                rule: self.name == self.name.trim()
                           required:
                           - maxAssertionAge
                           - subjectBindings
@@ -7343,8 +8267,40 @@ spec:
                           - message: maxAssertionAge must be greater than zero
                             rule: duration(self.maxAssertionAge) > duration('0s')
                           - message: subjectBindings must not contain duplicate subjects
-                            rule: self.subjectBindings.all(binding, self.subjectBindings.filter(other,
-                              other.subject == binding.subject).size() == 1)
+                            rule: self.subjectBindings.all(binding, !has(binding.subject)
+                              || self.subjectBindings.filter(other, has(other.subject)
+                              && other.subject == binding.subject).size() == 1)
+                          - message: claim bindings require acceptedAssertionTypes
+                              to be exactly ["wag"]
+                            rule: '!self.subjectBindings.exists(binding, has(binding.claim))
+                              || (has(self.acceptedAssertionTypes) && self.acceptedAssertionTypes.all(t,
+                              t == ''wag''))'
+                          - message: 'acceptedAssertionTypes lists wag, so set tenantClaim
+                              (the claim that names this server''s tenant at a shared
+                              agent platform) or singleTenantIssuer: true (the issuer
+                              signs for this server''s tenant only)'
+                            rule: '!(has(self.acceptedAssertionTypes) && ''wag'' in
+                              self.acceptedAssertionTypes) || has(self.tenantClaim)
+                              || (has(self.singleTenantIssuer) && self.singleTenantIssuer)'
+                          - message: tenantClaim and singleTenantIssuer are mutually
+                              exclusive; set only one
+                            rule: '!(has(self.tenantClaim) && has(self.singleTenantIssuer)
+                              && self.singleTenantIssuer)'
+                          - message: tenantClaim requires acceptedAssertionTypes to
+                              be exactly ["wag"]
+                            rule: '!has(self.tenantClaim) || (has(self.acceptedAssertionTypes)
+                              && self.acceptedAssertionTypes.all(t, t == ''wag''))'
+                          - message: singleTenantIssuer requires wag in acceptedAssertionTypes
+                            rule: '!(has(self.singleTenantIssuer) && self.singleTenantIssuer)
+                              || (has(self.acceptedAssertionTypes) && ''wag'' in self.acceptedAssertionTypes)'
+                          - message: acceptedAudiences must be omitted or empty when
+                              acceptedAssertionTypes lists both jwt_bearer and wag;
+                              a configured list would also let plain assertions name
+                              the issuer
+                            rule: '!(has(self.acceptedAssertionTypes) && ''jwt_bearer''
+                              in self.acceptedAssertionTypes && ''wag'' in self.acceptedAssertionTypes)
+                              || !has(self.acceptedAudiences) || size(self.acceptedAudiences)
+                              == 0'
                         name:
                           description: |-
                             Name optionally identifies this trust declaration for canonical issuerRef references.
@@ -7586,10 +8542,14 @@ spec:
                                   type: object
                                 registrationEndpoint:
                                   description: |-
-                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-                                    directly, bypassing discovery. When using this field, the caller is
-                                    expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-                                    explicit Scopes list on the parent OAuth2UpstreamConfig.
+                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+                                    For an OAuth2 upstream it is used directly, bypassing discovery, and the
+                                    caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+                                    and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+                                    OIDC upstream the client registers here, while the authorization and
+                                    token endpoints come from the issuer's discovery document
+                                    ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+                                    any registration_endpoint that document names.
                                     Mutually exclusive with DiscoveryURL.
                                     HTTPS is required because the registration endpoint carries the initial
                                     access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).
@@ -7733,10 +8693,10 @@ spec:
                               type: object
                             insecureAllowHTTP:
                               description: |-
-                                InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                                for this upstream. Only for in-cluster development environments (e.g. an
-                                OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                                available. Never set this in production.
+                                InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                                endpoint URLs for this upstream. Only for in-cluster development
+                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                                where TLS is not available. Never set this in production.
                               type: boolean
                             omitScopeOnRefresh:
                               description: |-
@@ -8005,8 +8965,10 @@ spec:
                             dcrConfig:
                               description: |-
                                 DCRConfig enables RFC 7591 Dynamic Client Registration. When set, ClientID
-                                and ClientSecretRef must be omitted. If neither discoveryUrl nor
-                                registrationEndpoint is set, discovery is derived from issuerUrl.
+                                and ClientSecretRef must be omitted. If discoveryUrl is not set, discovery
+                                is derived from issuerUrl, also when registrationEndpoint is set; the
+                                client then registers at registrationEndpoint instead of the endpoint the
+                                discovery document names.
                               properties:
                                 clientName:
                                   description: |-
@@ -8057,10 +9019,14 @@ spec:
                                   type: object
                                 registrationEndpoint:
                                   description: |-
-                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-                                    directly, bypassing discovery. When using this field, the caller is
-                                    expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-                                    explicit Scopes list on the parent OAuth2UpstreamConfig.
+                                    RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+                                    For an OAuth2 upstream it is used directly, bypassing discovery, and the
+                                    caller is expected to also supply AuthorizationEndpoint, TokenEndpoint,
+                                    and an explicit Scopes list on the parent OAuth2UpstreamConfig. For an
+                                    OIDC upstream the client registers here, while the authorization and
+                                    token endpoints come from the issuer's discovery document
+                                    ({issuerUrl}/.well-known/openid-configuration); this endpoint replaces
+                                    any registration_endpoint that document names.
                                     Mutually exclusive with DiscoveryURL.
                                     HTTPS is required because the registration endpoint carries the initial
                                     access token and the issued client_secret (RFC 7591 §3, RFC 8414 §3).
@@ -8892,6 +9858,17 @@ spec:
                           Enabled turns code mode on. When false (the default), execute_tool_script is not
                           advertised in tools/list and scripts cannot be executed.
                         type: boolean
+                      maxConcurrentScripts:
+                        default: 2
+                        description: |-
+                          MaxConcurrentScripts caps how many sandboxed scripts run at once on this vMCP
+                          server; another script waits for a free slot until its deadline. A script holds
+                          its slot until it ends, including while it waits on backends. Defaults to 2 if
+                          unset. Zero removes the cap: scripts then use up to 128 MiB each with no bound
+                          on the total, so size the pod's memory limit for the expected number of
+                          concurrent scripts. Applies only when sandbox is enabled.
+                        minimum: 0
+                        type: integer
                       parallelMaxConcurrency:
                         default: 10
                         description: |-
@@ -8899,6 +9876,16 @@ spec:
                           may run concurrently. Defaults to 10 if unset or zero.
                         minimum: 1
                         type: integer
+                      sandbox:
+                        default: true
+                        description: |-
+                          Sandbox runs every script in a separate process with a 128 MiB memory limit
+                          (enforced on Linux), so a script cannot exhaust vMCP's memory. Defaults to true.
+                          Setting it to false runs scripts inside the vMCP process with no memory bound:
+                          one script can then allocate until the pod is OOM-killed, failing every request
+                          it serves. Disable it only when every client that can call execute_tool_script is
+                          fully trusted.
+                        type: boolean
                       stepLimit:
                         default: 100000
                         description: |-
@@ -8915,6 +9902,9 @@ spec:
                           Defaults to 30s if unset.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                     type: object
                   compositeToolRefs:
                     description: |-
@@ -9112,6 +10102,7 @@ spec:
                                   (due to condition evaluating to false) or fails (when onError.action is "continue").
                                   Each key corresponds to an output field name referenced by downstream steps.
                                   Required if the step may be skipped AND downstream steps reference this step's output.
+                                type: object
                                 x-kubernetes-preserve-unknown-fields: true
                               dependsOn:
                                 description: DependsOn lists step IDs that must complete
@@ -9205,6 +10196,9 @@ spec:
                                       Only used when Action is "retry"
                                     pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                     type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
                                 type: object
                               schema:
                                 description: Schema defines the expected response
@@ -9213,15 +10207,149 @@ spec:
                                 x-kubernetes-preserve-unknown-fields: true
                               step:
                                 description: |-
-                                  InnerStep defines the step to execute for each item in the collection.
-                                  Only used when Type is "forEach". Only tool-type inner steps are supported.
+                                  InnerStep defines the tool step to execute for each item in the collection.
+                                  Only used when Type is "forEach".
+                                properties:
+                                  arguments:
+                                    description: |-
+                                      Arguments is a map of argument values with template expansion support.
+                                      String values may also use .forEach.<itemVar> and .forEach.index.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  collection:
+                                    description: Collection is ignored for an inner
+                                      step.
+                                    type: string
+                                  condition:
+                                    description: Condition is ignored for an inner
+                                      step.
+                                    type: string
+                                  defaultResults:
+                                    description: DefaultResults is ignored for an
+                                      inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  dependsOn:
+                                    description: DependsOn is ignored for an inner
+                                      step.
+                                    items:
+                                      type: string
+                                    type: array
+                                  id:
+                                    description: ID identifies the inner step in logs
+                                      and errors.
+                                    type: string
+                                  itemVar:
+                                    description: ItemVar is ignored for an inner step.
+                                    type: string
+                                  maxIterations:
+                                    description: MaxIterations is ignored for an inner
+                                      step.
+                                    type: integer
+                                  maxParallel:
+                                    description: MaxParallel is ignored for an inner
+                                      step.
+                                    type: integer
+                                  message:
+                                    description: Message is ignored for an inner step.
+                                    type: string
+                                  onCancel:
+                                    description: OnCancel is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onDecline:
+                                    description: OnDecline is ignored for an inner
+                                      step.
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: |-
+                                          Action defines the action to take when the user declines or cancels
+                                          - skip_remaining: Skip remaining steps in the workflow
+                                          - abort: Abort the entire workflow execution
+                                          - continue: Continue to the next step
+                                        enum:
+                                        - skip_remaining
+                                        - abort
+                                        - continue
+                                        type: string
+                                    type: object
+                                  onError:
+                                    description: OnError defines retry behavior for
+                                      each item's tool call
+                                    properties:
+                                      action:
+                                        default: abort
+                                        description: Action defines the action to
+                                          take on error
+                                        enum:
+                                        - abort
+                                        - continue
+                                        - retry
+                                        type: string
+                                      retryCount:
+                                        description: |-
+                                          RetryCount is the maximum number of retries
+                                          Only used when Action is "retry"
+                                        type: integer
+                                      retryDelay:
+                                        description: |-
+                                          RetryDelay is the delay between retry attempts
+                                          Only used when Action is "retry"
+                                        pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                        type: string
+                                        x-kubernetes-validations:
+                                        - message: must be a valid duration
+                                          rule: duration(self) >= duration('0s')
+                                    type: object
+                                  schema:
+                                    description: Schema is ignored for an inner step.
+                                    type: object
+                                    x-kubernetes-preserve-unknown-fields: true
+                                  timeout:
+                                    description: |-
+                                      Timeout is ignored for an inner step; the forEach step's own timeout
+                                      bounds all iterations.
+                                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                                    type: string
+                                    x-kubernetes-validations:
+                                    - message: must be a valid duration
+                                      rule: duration(self) >= duration('0s')
+                                  tool:
+                                    description: 'Tool is the tool to call (format:
+                                      "workload.tool_name")'
+                                    type: string
+                                  type:
+                                    default: tool
+                                    description: Type is the step type. Only "tool"
+                                      is supported.
+                                    enum:
+                                    - tool
+                                    - elicitation
+                                    - forEach
+                                    type: string
                                 type: object
-                                x-kubernetes-preserve-unknown-fields: true
                               timeout:
                                 description: Timeout is the maximum execution time
                                   for this step
                                 pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                 type: string
+                                x-kubernetes-validations:
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                               tool:
                                 description: |-
                                   Tool is the tool to call (format: "workload.tool_name")
@@ -9244,6 +10372,9 @@ spec:
                           description: Timeout is the maximum workflow execution time.
                           pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
+                          x-kubernetes-validations:
+                          - message: must be a valid duration
+                            rule: duration(self) >= duration('0s')
                       required:
                       - name
                       - steps
@@ -9287,6 +10418,18 @@ spec:
                               empty. Must match the entity type used in EntitiesJSON for transitive
                               `in` checks to resolve. Namespaced names (`Foo::Bar`) are not yet supported.
                             type: string
+                          multiValuedClaims:
+                            description: |-
+                              MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                              whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                              as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                              claim's elements. Only list claims whose elements never contain spaces,
+                              such as OAuth scopes; do not list group or role claims, because a string
+                              value is split on spaces. See cedar.ConfigOptions.MultiValuedClaims.
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
                           policies:
                             description: Policies contains Cedar policy definitions
                               (when Type = "cedar").
@@ -9405,6 +10548,12 @@ spec:
                             items:
                               type: string
                             type: array
+                          tokenHeader:
+                            description: |-
+                              TokenHeader is the request header to read the token from when behind an
+                              identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                              "Authorization: Bearer". Requires audience.
+                            type: string
                         required:
                         - audience
                         - clientId
@@ -9488,6 +10637,8 @@ spec:
                                 x-kubernetes-validations:
                                 - message: timeout must be >= 1s
                                   rule: self == '' || duration(self) >= duration('1s')
+                                - message: must be a valid duration
+                                  rule: duration(self) >= duration('0s')
                             type: object
                           healthCheckInterval:
                             default: 30s
@@ -9495,6 +10646,9 @@ spec:
                               health checks.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           healthCheckTimeout:
                             default: 10s
                             description: |-
@@ -9502,6 +10656,9 @@ spec:
                               Should be less than HealthCheckInterval to prevent checks from queuing up.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           partialFailureMode:
                             default: fail
                             description: |-
@@ -9520,6 +10677,9 @@ spec:
                               Lower values provide faster status updates but increase API server load.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           unhealthyThreshold:
                             default: 3
                             description: UnhealthyThreshold is the number of consecutive
@@ -9572,20 +10732,56 @@ spec:
                               fast, which partialFailureMode: best_effort turns into a usable session.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           default:
                             default: 30s
                             description: Default is the default timeout for backend
                               requests.
                             pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                           perWorkload:
                             additionalProperties:
                               pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                               type: string
+                              x-kubernetes-validations:
+                              - message: must be a valid duration
+                                rule: duration(self) >= duration('0s')
                             description: PerWorkload defines per-workload timeout
                               overrides.
                             type: object
+                          sessionInit:
+                            description: |-
+                              SessionInit caps the whole backend fan-out when a session is created or
+                              restored. BackendInit bounds each backend on its own, but backends are
+                              initialised a limited number at a time, so with many stalling backends
+                              they queue and the total exceeds BackendInit. Unset or zero means no
+                              overall cap, the default.
+
+                              It is best-effort: backends that have not finished when it expires are
+                              omitted from that session. On restore, an omitted backend is dropped from
+                              the stored session's backend list and is not reconnected for that session.
+                              It bounds only backend connection and initialization, not the capability
+                              aggregation that runs afterwards during session registration, and it is a
+                              soft bound that relies on backend connectors honouring context
+                              cancellation. Restore already has its own fixed cap (15s), so a longer
+                              value has no effect there. When both are set, it must not be shorter
+                              than BackendInit.
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                            type: string
+                            x-kubernetes-validations:
+                            - message: must be a valid duration
+                              rule: duration(self) >= duration('0s')
                         type: object
+                        x-kubernetes-validations:
+                        - message: sessionInit must not be shorter than backendInit
+                          rule: '!has(self.backendInit) || !has(self.sessionInit)
+                            || duration(self.sessionInit) == duration(''0s'') || duration(self.backendInit)
+                            <= duration(self.sessionInit)'
                     type: object
                   optimizer:
                     description: |-
@@ -9665,6 +10861,9 @@ spec:
                           Defaults to 30s if not specified.
                         pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                         type: string
+                        x-kubernetes-validations:
+                        - message: must be a valid duration
+                          rule: duration(self) >= duration('0s')
                       hybridSearchSemanticRatio:
                         description: |-
                           HybridSearchSemanticRatio controls the balance between semantic (meaning-based)
@@ -9746,8 +10945,12 @@ spec:
                                           to match against the RoleClaim field.
                                         type: string
                                       matcher:
-                                        description: Matcher is a CEL expression for
-                                          complex matching against JWT claims.
+                                        description: |-
+                                          Matcher is a CEL expression for complex matching against JWT claims.
+                                          An expression outside the shape rules described in
+                                          docs/arch/17-token-exchange-delegation.md (macros range only over
+                                          claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                          deep) is rejected when the role mapper is built.
                                         type: string
                                       priority:
                                         description: |-
@@ -9772,6 +10975,8 @@ spec:
                                   description: SessionDuration is the duration in
                                     seconds for the STS session.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 sessionNameClaim:
                                   description: SessionNameClaim is the JWT claim to
@@ -9831,6 +11036,8 @@ spec:
                                     The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                     to an integer-seconds value for the vMCP runtime contract.
                                   format: int32
+                                  maximum: 2147483647
+                                  minimum: -2147483648
                                   type: integer
                                 clientId:
                                   description: ClientID is the OAuth client ID for
@@ -10056,8 +11263,12 @@ spec:
                                         match against the RoleClaim field.
                                       type: string
                                     matcher:
-                                      description: Matcher is a CEL expression for
-                                        complex matching against JWT claims.
+                                      description: |-
+                                        Matcher is a CEL expression for complex matching against JWT claims.
+                                        An expression outside the shape rules described in
+                                        docs/arch/17-token-exchange-delegation.md (macros range only over
+                                        claims fields, no empty [] or {} literals, nesting at most 24 levels
+                                        deep) is rejected when the role mapper is built.
                                       type: string
                                     priority:
                                       description: |-
@@ -10082,6 +11293,8 @@ spec:
                                 description: SessionDuration is the duration in seconds
                                   for the STS session.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               sessionNameClaim:
                                 description: SessionNameClaim is the JWT claim to
@@ -10141,6 +11354,8 @@ spec:
                                   The operator CRD stores this as CacheSkew *metav1.Duration and converts it
                                   to an integer-seconds value for the vMCP runtime contract.
                                 format: int32
+                                maximum: 2147483647
+                                minimum: -2147483648
                                 type: integer
                               clientId:
                                 description: ClientID is the OAuth client ID for the
@@ -10373,6 +11588,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -10380,7 +11596,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -10395,6 +11615,7 @@ spec:
                               This is also the burst size: the maximum number of requests that can be served
                               instantaneously before the bucket is depleted.
                             format: int32
+                            maximum: 2147483647
                             minimum: 1
                             type: integer
                           refillPeriod:
@@ -10402,7 +11623,11 @@ spec:
                               RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                               The effective refill rate is maxTokens / refillPeriod tokens per second.
                               Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                            pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                             type: string
+                            x-kubernetes-validations:
+                            - message: refillPeriod must be a positive duration
+                              rule: duration(self) > duration('0s')
                         required:
                         - maxTokens
                         - refillPeriod
@@ -10432,6 +11657,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -10439,7 +11665,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -10453,6 +11683,7 @@ spec:
                                     This is also the burst size: the maximum number of requests that can be served
                                     instantaneously before the bucket is depleted.
                                   format: int32
+                                  maximum: 2147483647
                                   minimum: 1
                                   type: integer
                                 refillPeriod:
@@ -10460,7 +11691,11 @@ spec:
                                     RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
                                     The effective refill rate is maxTokens / refillPeriod tokens per second.
                                     Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+                                  pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                                   type: string
+                                  x-kubernetes-validations:
+                                  - message: refillPeriod must be a positive duration
+                                    rule: duration(self) > duration('0s')
                               required:
                               - maxTokens
                               - refillPeriod
@@ -10495,6 +11730,7 @@ spec:
                         default: 0
                         description: DB is the Redis database number.
                         format: int32
+                        maximum: 2147483647
                         minimum: 0
                         type: integer
                       keyPrefix:
@@ -10816,6 +12052,25 @@ spec:
                         required:
                         - policies
                         type: object
+                      multiValuedClaims:
+                        description: |-
+                          MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+                          whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+                          as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+                          claim's elements. Only list claims whose elements never contain spaces,
+                          such as OAuth scopes; do not list group or role claims, because a string
+                          value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+                          When Type is "configMap", a multi_valued_claims entry
+                          in the referenced ConfigMap is overridden by this field if both are set.
+                          The override applies only when this list is non-empty: leaving it unset
+                          or setting it to an empty list keeps the ConfigMap-supplied list, so it
+                          cannot be used to clear multi_valued_claims from the ConfigMap.
+                        items:
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       roleClaimName:
                         description: |-
                           RoleClaimName is the JWT claim key that contains role membership for the
@@ -10892,6 +12147,15 @@ spec:
                           type: string
                         type: array
                         x-kubernetes-list-type: atomic
+                      tokenHeader:
+                        description: |-
+                          TokenHeader is the request header to read the token from when behind an
+                          identity-aware proxy, e.g. "Cf-Access-Jwt-Assertion". If empty, defaults to
+                          "Authorization: Bearer". Requires audience. Supported on VirtualMCPServer
+                          only: MCPServer and MCPRemoteProxy reject it.
+                        maxLength: 256
+                        pattern: ^[A-Za-z0-9!#$%&'*+.^_|~-]*$
+                        type: string
                     required:
                     - audience
                     - name
@@ -11060,6 +12324,7 @@ spec:
                   When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
                   management to an HPA or other external controller.
                 format: int32
+                maximum: 2147483647
                 minimum: 0
                 type: integer
               serviceAccount:
@@ -11100,6 +12365,7 @@ spec:
                     default: 0
                     description: DB is the Redis database number
                     format: int32
+                    maximum: 2147483647
                     minimum: 0
                     type: integer
                   keyPrefix:
@@ -11243,6 +12509,8 @@ spec:
                   BackendCount is the number of routable backends (ready + unauthenticated).
                   Excludes unavailable, degraded, and unknown backends.
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               conditions:
                 description: Conditions represent the latest available observations
@@ -11404,6 +12672,8 @@ spec:
                     description: BackendCount is the number of routable backends observed
                       by the runtime.
                     format: int32
+                    maximum: 2147483647
+                    minimum: -2147483648
                     type: integer
                   conditions:
                     description: Conditions contains runtime health observations.

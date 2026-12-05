@@ -248,6 +248,44 @@ func TestLegacyRender_UndeclaredURLFallsBack(t *testing.T) {
 	}
 }
 
+// TestLegacyRender_WithFallback pins that WithFallback renders on Legacy as
+// WithLegacyFallback does: -32042 for a session that declared URL mode, the
+// text otherwise.
+func TestLegacyRender_WithFallback(t *testing.T) {
+	t.Parallel()
+
+	const text = "Connect at https://console.example.com/connect, then retry."
+	both, err := twoURLAnswer(t).WithFallback(text)
+	require.NoError(t, err)
+
+	noURL := &legacySession{
+		version: mcpparser.MCPVersionLegacy, versionKnown: true,
+		caps: mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{}}, capsKnown: true,
+	}
+
+	t.Run("text reaches a session without URL mode", func(t *testing.T) {
+		t.Parallel()
+		res, err := legacyToolCallError(noURL, both)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.IsError)
+		require.Len(t, res.Content, 1)
+		tc, ok := res.Content[0].(mcp.TextContent)
+		require.True(t, ok)
+		assert.Equal(t, text, tc.Text)
+	})
+
+	t.Run("URL-mode session still gets -32042", func(t *testing.T) {
+		t.Parallel()
+		res, err := legacyToolCallError(urlDeclaringSession(), both)
+		assert.Nil(t, res)
+		var wireErr *jsonrpc.Error
+		require.ErrorAs(t, err, &wireErr)
+		assert.EqualValues(t, -32042, wireErr.Code)
+		assert.NotContains(t, string(wireErr.Data), "console.example.com")
+	})
+}
+
 func TestLegacyToolCallError_OtherErrorsUnchanged(t *testing.T) {
 	t.Parallel()
 

@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
@@ -1438,6 +1440,63 @@ func TestVirtualMCPServerReconciler_CompositeToolRefs_NotFound(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found", "error should mention not found")
 }
 
+// TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput checks
+// that a referenced definition whose nested output properties did not decode
+// fails ref validation. Nothing else validates a referenced definition, and the
+// decode error is lost once its spec is copied into the vMCP config.
+func TestVirtualMCPServerReconciler_CompositeToolRefs_MalformedNestedOutput(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	testScheme := testutil.NewScheme(t)
+
+	// The apiserver stores nested output properties without a schema, so it
+	// can return JSON that no typed object can hold; serve it from Get.
+	stored := []byte(`{
+		"apiVersion": "toolhive.stacklok.dev/v1beta1",
+		"kind": "VirtualMCPCompositeToolDefinition",
+		"metadata": {"name": "nested-tool", "namespace": "default"},
+		"spec": {
+			"name": "nested-tool",
+			"description": "d",
+			"steps": [{"id": "s", "tool": "backend.echo"}],
+			"output": {"properties": {"a": {"type": "object", "description": "a", "properties": {"b": "banana"}}}}
+		}
+	}`)
+
+	vmcpServer := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+		v1beta1test.WithVMCPGroupRef("test-group"),
+		v1beta1test.WithVMCPConfig(vmcpconfig.Config{
+			CompositeToolRefs: []vmcpconfig.CompositeToolRef{{Name: "nested-tool"}},
+		}),
+	)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(testScheme).
+		WithObjects(vmcpServer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if def, ok := obj.(*mcpv1beta1.VirtualMCPCompositeToolDefinition); ok && key.Name == "nested-tool" {
+					return json.Unmarshal(stored, def)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	reconciler := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: testScheme}
+
+	statusManager := virtualmcpserverstatus.NewStatusManager(vmcpServer)
+	err := reconciler.validateCompositeToolRefs(ctx, vmcpServer, statusManager)
+	require.Error(t, err)
+
+	statusManager.UpdateStatus(ctx, &vmcpServer.Status)
+	cond := meta.FindStatusCondition(vmcpServer.Status.Conditions, mcpv1beta1.ConditionTypeCompositeToolRefsValidated)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, mcpv1beta1.ConditionReasonCompositeToolRefInvalid, cond.Reason)
+	assert.Equal(t, "Referenced VirtualMCPCompositeToolDefinition nested-tool is invalid: "+
+		`spec.output.properties.a.properties is invalid: property "b" must be a JSON object, not a string`, cond.Message)
+}
+
 // TestConfigMapContent_DynamicMode tests that in dynamic mode (discovered),
 // the ConfigMap contains minimal content without backends
 func TestConfigMapContent_DynamicMode(t *testing.T) {
@@ -2785,6 +2844,74 @@ func TestEnsureVmcpConfigConfigMap_InvalidOIDCFilePath(t *testing.T) {
 		Name: vmcpConfigMapName(testVmcp.Name), Namespace: testVmcp.Namespace,
 	}, configMap)
 	require.Error(t, getErr, "ConfigMap must not be written for an invalid OIDC file path")
+}
+
+// TestEnsureVmcpConfigConfigMap_InvalidProxyTokenHeader verifies that a proxy
+// token header listed in passthroughHeaders is reported as a terminal spec
+// error on the VirtualMCPServer status and never written to the ConfigMap.
+func TestEnsureVmcpConfigConfigMap_InvalidProxyTokenHeader(t *testing.T) {
+	t.Parallel()
+
+	testVmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+		v1beta1test.WithVMCPGroupRef("test-group"),
+		v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+			Type: "oidc",
+			OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+				Name:        "test-oidc",
+				Audience:    "vmcp",
+				TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+		}),
+		v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) {
+			v.Generation = 4
+			v.Spec.PassthroughHeaders = []string{"Cf-Access-Jwt-Assertion"}
+		}),
+	)
+	mcpGroup := &mcpv1beta1.MCPGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"},
+	}
+	oidcConfig := &mcpv1beta1.MCPOIDCConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+		Spec: mcpv1beta1.MCPOIDCConfigSpec{
+			Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+			Inline: &mcpv1beta1.InlineOIDCSharedConfig{
+				Issuer: "https://issuer.example.com",
+			},
+		},
+	}
+
+	scheme := testutil.NewScheme(t)
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(testVmcp, mcpGroup, oidcConfig).
+		Build()
+	r := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+
+	mockCtrl := gomock.NewController(t)
+	mockStatus := statusmocks.NewMockStatusManager(mockCtrl)
+	mockStatus.EXPECT().SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed).Times(1)
+	mockStatus.EXPECT().SetMessage(gomock.Any()).Times(1).Do(func(message string) {
+		assert.Contains(t, message, "cannot be forwarded")
+	})
+	mockStatus.EXPECT().SetAuthConfiguredCondition(
+		mcpv1beta1.ConditionReasonAuthInvalid,
+		gomock.Any(),
+		metav1.ConditionFalse,
+	).Times(1)
+	mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation).Times(1)
+
+	ctx := context.Background()
+	err := r.ensureVmcpConfigConfigMap(ctx, testVmcp, nil, nil, mockStatus)
+
+	var specErr *SpecValidationError
+	require.True(t, stderrors.As(err, &specErr), "expected a *SpecValidationError, got %T: %v", err, err)
+	assert.Contains(t, specErr.Message, "cannot be forwarded")
+
+	configMap := &corev1.ConfigMap{}
+	getErr := fakeClient.Get(ctx, types.NamespacedName{
+		Name: vmcpConfigMapName(testVmcp.Name), Namespace: testVmcp.Namespace,
+	}, configMap)
+	require.Error(t, getErr, "ConfigMap must not be written for an unusable proxy token header")
 }
 
 func TestEnsureVmcpConfigConfigMap_DelegateClientValidationError(t *testing.T) {

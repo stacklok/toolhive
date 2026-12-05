@@ -70,6 +70,26 @@ When fixing one:
    each as an explicit decision. Prefer fail-closed *with* an operator-visible
    signal — log request-shape rejections at WARN — over silent breakage.
 
+## Credit oss-scanner Findings in the Fix Commit
+
+A commit that fixes an advisory reported by oss-scanner (Anthropic's OSS scanner)
+names each finding it fixes with a trailer line just above `Co-Authored-By`:
+
+```
+Fixes: ANT-2026-EG8D9O9P
+```
+
+Anthropic tracks whether enrolled projects act on its findings by these IDs.
+
+- Take the `ANT-…` ID from the advisory description. When a scanner advisory was
+  closed as a duplicate into a maintainer-authored one, the ID is on the closed
+  duplicate.
+- Add one line per finding the commit actually fixes. Leave out findings it only
+  touches or leaves open.
+- Advisory-fork merges are squashed, so repeat the same lines in the fork PR body.
+
+Precedent: `5d2fd9a27` (GHSA-q656).
+
 ## Preserve Access Across Security Migrations
 
 Security migrations may be automatic, but must preserve access for supported

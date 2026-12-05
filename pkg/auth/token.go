@@ -26,6 +26,7 @@ import (
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -33,7 +34,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/pkg/oauthproto/idjag"
 )
 
 // TokenIntrospector defines the interface for token introspection providers
@@ -381,6 +381,9 @@ type TokenValidator struct {
 	registry          *Registry    // Token introspection providers
 	insecureAllowHTTP bool         // Allow HTTP (non-HTTPS) OIDC issuers for development/testing
 
+	// tokenHeader is the header the token is read from; empty means Authorization.
+	tokenHeader string
+
 	// upstreamTokenReader loads upstream provider tokens for identity enrichment.
 	// nil means no enrichment (no embedded auth server).
 	upstreamTokenReader upstreamtoken.TokenReader
@@ -467,6 +470,37 @@ type TokenValidatorConfig struct {
 	// Scopes is the list of OAuth scopes to advertise in the well-known endpoint (RFC 9728)
 	// If empty, defaults to ["openid"]
 	Scopes []string
+
+	// TokenHeader is the request header to read the token from. Empty or
+	// "Authorization" reads a bearer token; any other header reads a raw JWT
+	// forwarded by an identity-aware proxy. Requires Audience.
+	TokenHeader string `json:",omitempty"`
+}
+
+// usesProxyTokenHeader reports whether the config reads tokens from a header
+// other than Authorization.
+func (c TokenValidatorConfig) usesProxyTokenHeader() bool {
+	return !IsAuthorizationHeader(c.TokenHeader)
+}
+
+// validateProxyTokenHeaderConfig checks the request header tokens are read from
+// when it is not Authorization. Audience is required so a proxy assertion for
+// one application can't be replayed against another.
+func validateProxyTokenHeaderConfig(config TokenValidatorConfig) error {
+	if !config.usesProxyTokenHeader() {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(config.TokenHeader) {
+		return fmt.Errorf("token header %q is not a valid HTTP header name", config.TokenHeader)
+	}
+	if config.Audience == "" {
+		return fmt.Errorf("an audience is required when reading tokens from header %q", config.TokenHeader)
+	}
+	if config.IntrospectionURL != "" {
+		return fmt.Errorf("token introspection is not supported when reading tokens from header %q; "+
+			"the proxy forwards a signed JWT", config.TokenHeader)
+	}
+	return nil
 }
 
 // discoverOIDCConfiguration discovers OIDC configuration from the issuer's well-known endpoint
@@ -763,6 +797,9 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 	if err := validateGoogleTokeninfoAudience(config); err != nil {
 		return nil, err
 	}
+	if err := validateProxyTokenHeaderConfig(config); err != nil {
+		return nil, err
+	}
 	if err := validateUserKeyedReader(config, o); err != nil {
 		return nil, err
 	}
@@ -812,6 +849,7 @@ func NewTokenValidator(ctx context.Context, config TokenValidatorConfig, opts ..
 		scopes:                   config.Scopes,
 		registry:                 registry,
 		insecureAllowHTTP:        config.InsecureAllowHTTP,
+		tokenHeader:              config.TokenHeader,
 		upstreamTokenReader:      o.upstreamTokenReader,
 		keyProvider:              o.keyProvider,
 		embeddedAuthServerIssuer: o.embeddedAuthServerIssuer,
@@ -1051,14 +1089,14 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 	}
 
 	// RFC 8725 Section 3.12: validation rules for different token types must
-	// be mutually exclusive. An ID-JAG is not an access token. An issuer that
-	// signs ID-JAGs with the same key as its access tokens (an external IdP
+	// be mutually exclusive. An ID-JAG or WAG is not an access token. An issuer
+	// that signs them with the same key as its access tokens (an external IdP
 	// today, the embedded auth server once it issues ID-JAGs) would otherwise
 	// get one accepted here when no audience is configured. This runs in the
 	// key function, before the signature is verified; that is safe because the
 	// check can only refuse a token.
-	if typ, _ := token.Header["typ"].(string); idjag.IsIDJAG(typ) {
-		return "", errors.New("an ID-JAG is not accepted as an access token")
+	if typ, _ := token.Header["typ"].(string); oauthproto.IsAuthorizationGrantJWT(typ) {
+		return "", errors.New("an authorization grant (ID-JAG or WAG) is not accepted as an access token")
 	}
 
 	kid, ok := token.Header["kid"].(string)
@@ -1499,9 +1537,10 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 
 // buildWWWAuthenticate builds a RFC 6750 / RFC 9728 compliant value for the
 // WWW-Authenticate header from the validator's issuer, resource URL and scopes.
-// See BearerChallenge.Header.
+// See BearerChallenge.Header and BearerChallenge.ForTokenHeader.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
 	return BearerChallenge{Realm: v.issuer, ResourceURL: v.resourceURL, Scopes: v.scopes}.
+		ForTokenHeader(v.tokenHeader).
 		Header(errorCode, errDescription)
 }
 
@@ -1520,8 +1559,22 @@ type BearerChallenge struct {
 	Scopes []string
 }
 
-// Header returns the WWW-Authenticate value. It always includes realm and, if
-// set, resource_metadata. When errorCode is non-empty ("invalid_request",
+// ForTokenHeader returns the challenge a resource sends when it reads tokens
+// from the named request header. For Authorization (or an empty name) it
+// returns c unchanged. For any other header an identity-aware proxy owns
+// sign-in, so it drops realm and resource metadata: a client seeing either
+// would start an OAuth flow of its own against the resource.
+func (c BearerChallenge) ForTokenHeader(header string) BearerChallenge {
+	if IsAuthorizationHeader(header) {
+		return c
+	}
+	c.Realm = ""
+	c.ResourceURL = ""
+	return c
+}
+
+// Header returns the WWW-Authenticate value. It includes realm and
+// resource_metadata when they are set. When errorCode is non-empty ("invalid_request",
 // "invalid_token", or "insufficient_scope"), it appends the error and optional
 // error_description.
 func (c BearerChallenge) Header(errorCode string, errDescription string) string {
@@ -1818,8 +1871,8 @@ func (v *TokenValidator) loadsUpstreamTokens(expiredAt time.Time) bool {
 // Middleware creates an HTTP middleware that validates JWT tokens and creates Identity.
 func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Extract the bearer token from the Authorization header
-		tokenString, err := ExtractBearerToken(r)
+		// Extract the token from the configured header (Authorization by default)
+		tokenString, err := ExtractTokenFromHeader(r, v.tokenHeader)
 		if err != nil {
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidRequest, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidRequest, err.Error())

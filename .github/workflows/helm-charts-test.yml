@@ -31,7 +31,42 @@ jobs:
         with:
           version: v4.3.2
 
+      # chart-testing-action installs cosign, then downloads ct with its
+      # certificate and signature from GitHub Releases and runs
+      # `cosign verify-blob` on them. Those downloads fail transiently: an error
+      # page in place of the certificate gives "error during PEM decoding", and
+      # a garbled signature is rejected by Rekor. The step is therefore tried
+      # up to three times. Every attempt runs the action's own verification
+      # unchanged, and the last attempt is not continue-on-error, so a
+      # persistent failure still fails the job.
       - name: Set up chart-testing
+        id: ct-attempt-1
+        continue-on-error: true
+        uses: helm/chart-testing-action@4ea74f62c9503ceaffb14a189bf252e7c68e87a3 # ct v3.14.0, cosign v2 compatibility
+
+      # The action creates its tool-cache directory before downloading and
+      # skips the install whenever that directory already exists, so a failed
+      # attempt must be removed, or the retry would "succeed" with no ct binary.
+      - name: Reset chart-testing before retry
+        if: steps.ct-attempt-1.outcome == 'failure'
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE}/ct"
+          sleep 30
+
+      - name: Set up chart-testing (attempt 2)
+        id: ct-attempt-2
+        if: steps.ct-attempt-1.outcome == 'failure'
+        continue-on-error: true
+        uses: helm/chart-testing-action@4ea74f62c9503ceaffb14a189bf252e7c68e87a3 # ct v3.14.0, cosign v2 compatibility
+
+      - name: Reset chart-testing before final retry
+        if: steps.ct-attempt-2.outcome == 'failure'
+        run: |
+          rm -rf "${RUNNER_TOOL_CACHE}/ct"
+          sleep 60
+
+      - name: Set up chart-testing (attempt 3)
+        if: steps.ct-attempt-2.outcome == 'failure'
         uses: helm/chart-testing-action@4ea74f62c9503ceaffb14a189bf252e7c68e87a3 # ct v3.14.0, cosign v2 compatibility
 
       - name: Install Task
@@ -50,6 +85,10 @@ jobs:
             git diff
             exit 1
           fi
+
+      - name: Check operator-crds release size
+        # Helm stores a release in a Secret limited to 1 MiB; fails above 90%.
+        run: deploy/charts/operator-crds/hack/check-release-size.sh
 
       - name: Run chart-testing (lint)
         run: ct lint --config ct.yaml

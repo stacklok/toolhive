@@ -663,3 +663,107 @@ func TestCreateEntitiesForRequest_BackendParent(t *testing.T) {
 		})
 	}
 }
+
+// TestMergeEntities verifies the merge of configured and request-built entities:
+// an entity in only one map is kept as is, and for a shared UID parents are
+// unioned and configured attributes and tags win key by key. Neither input map
+// may be modified; the inputs are built by functions so that each check compares
+// against a freshly built copy rather than one sharing the inputs' records.
+func TestMergeEntities(t *testing.T) {
+	t.Parallel()
+
+	toolUID := cedar.NewEntityUID("Tool", "weather")
+	staticOnlyUID := cedar.NewEntityUID("THVGroup", "eng")
+	requestOnlyUID := cedar.NewEntityUID("Client", "alice")
+	toolGroup := cedar.NewEntityUID("ToolGroup", "approved")
+	mcpParent := cedar.NewEntityUID("MCP", "github")
+
+	record := func(kv ...string) cedar.Record {
+		m := cedar.RecordMap{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[cedar.String(kv[i])] = cedar.String(kv[i+1])
+		}
+		return cedar.NewRecord(m)
+	}
+	entity := func(uid cedar.EntityUID, attrs, tags cedar.Record, parents ...cedar.EntityUID) cedar.Entity {
+		return cedar.Entity{UID: uid, Parents: cedar.NewEntityUIDSet(parents...), Attributes: attrs, Tags: tags}
+	}
+
+	tests := []struct {
+		name       string
+		configured func() cedar.EntityMap
+		request    func() cedar.EntityMap
+		want       cedar.EntityMap
+	}{
+		{
+			name: "shared UID unions parents and keeps configured attributes and tags",
+			configured: func() cedar.EntityMap {
+				return cedar.EntityMap{
+					toolUID: entity(toolUID, record("owner", "user123", "name", "configured"), record("tier", "gold"), toolGroup),
+				}
+			},
+			request: func() cedar.EntityMap {
+				return cedar.EntityMap{
+					toolUID: entity(toolUID, record("owner", "intruder", "name", "weather", "arg_city", "Sofia"),
+						record("tier", "free", "extra", "x"), mcpParent),
+				}
+			},
+			want: cedar.EntityMap{
+				toolUID: entity(toolUID, record("owner", "user123", "name", "configured", "arg_city", "Sofia"),
+					record("tier", "gold", "extra", "x"), toolGroup, mcpParent),
+			},
+		},
+		{
+			name: "shared UID with zero-value configured records takes request attributes",
+			configured: func() cedar.EntityMap {
+				return cedar.EntityMap{toolUID: {UID: toolUID}}
+			},
+			request: func() cedar.EntityMap {
+				return cedar.EntityMap{toolUID: entity(toolUID, record("name", "weather"), cedar.Record{}, mcpParent)}
+			},
+			want: cedar.EntityMap{
+				toolUID: entity(toolUID, record("name", "weather"), record(), mcpParent),
+			},
+		},
+		{
+			name: "entities in only one map are kept as is",
+			configured: func() cedar.EntityMap {
+				return cedar.EntityMap{staticOnlyUID: entity(staticOnlyUID, record("k", "v"), record(), toolGroup)}
+			},
+			request: func() cedar.EntityMap {
+				return cedar.EntityMap{requestOnlyUID: entity(requestOnlyUID, record("claim_sub", "alice"), record())}
+			},
+			want: cedar.EntityMap{
+				staticOnlyUID:  entity(staticOnlyUID, record("k", "v"), record(), toolGroup),
+				requestOnlyUID: entity(requestOnlyUID, record("claim_sub", "alice"), record()),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			configured, request := tt.configured(), tt.request()
+
+			got := mergeEntities(configured, request)
+
+			require.Len(t, got, len(tt.want))
+			for uid, want := range tt.want {
+				assert.True(t, want.Equal(got[uid]), "entity %s: want %+v, got %+v", uid, want, got[uid])
+			}
+			assertEntityMapsEqual(t, tt.configured(), configured, "configured")
+			assertEntityMapsEqual(t, tt.request(), request, "request")
+		})
+	}
+}
+
+// assertEntityMapsEqual fails the test unless got holds exactly the entities of
+// want, each equal to its counterpart. which names the map in failure messages.
+func assertEntityMapsEqual(t *testing.T, want, got cedar.EntityMap, which string) {
+	t.Helper()
+	require.Len(t, got, len(want), "%s map changed size", which)
+	for uid, w := range want {
+		assert.True(t, w.Equal(got[uid]), "%s entity %s was modified", which, uid)
+	}
+}

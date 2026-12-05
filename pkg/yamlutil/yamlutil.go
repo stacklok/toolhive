@@ -99,6 +99,75 @@ func checkMappings(n *yaml.Node, maxKeys int) error {
 	return nil
 }
 
+// CheckExpandedSize parses data and returns an error if the document, with
+// every alias expanded into a copy of the node it refers to, would weigh more
+// than limit. A node weighs one plus the length of its value, so the weight
+// bounds both the number of nodes and the bytes of scalar text that a decoder
+// produces when it builds a Go value from the document.
+//
+// Decoders that build a Go value, such as sigs.k8s.io/yaml, write out a full
+// copy of the anchored node for every alias. The yaml packages' own alias
+// checks count nodes, not bytes, so a 100 KiB document of aliases to one large
+// anchored string passes them and expands to hundreds of megabytes. This check
+// runs on the node tree, which keeps aliases as references, and takes time
+// linear in the size of the document. Merge keys ("<<: *a") are aliases and
+// are counted the same way.
+func CheckExpandedSize(data []byte, limit int) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	}
+	w := expandedWeigher{limit: limit, memo: map[*yaml.Node]int{}}
+	_, err := w.weigh(&doc)
+	return err
+}
+
+// inProgress marks a node in expandedWeigher.memo whose weight is still being
+// computed. Reaching it again through an alias means the alias refers to one of
+// its own ancestors.
+const inProgress = -1
+
+type expandedWeigher struct {
+	limit int
+	// memo holds the weight of every node visited, so an alias costs a map
+	// lookup however large the node it refers to is.
+	memo map[*yaml.Node]int
+}
+
+// weigh returns the expanded weight of n. It stops with an error as soon as
+// the weight passes the limit, so no sum grows past twice the limit.
+func (w *expandedWeigher) weigh(n *yaml.Node) (int, error) {
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return 0, fmt.Errorf("line %d: alias has no anchor", n.Line)
+		}
+		n = n.Alias
+	}
+	if weight, ok := w.memo[n]; ok {
+		if weight == inProgress {
+			return 0, fmt.Errorf("line %d: anchor %q contains an alias to itself", n.Line, n.Anchor)
+		}
+		return weight, nil
+	}
+	w.memo[n] = inProgress
+	weight := 1 + len(n.Value)
+	for _, c := range n.Content {
+		if weight > w.limit {
+			break
+		}
+		cw, err := w.weigh(c)
+		if err != nil {
+			return 0, err
+		}
+		weight += cw
+	}
+	if weight > w.limit {
+		return 0, fmt.Errorf("document is larger than %d bytes with its aliases expanded", w.limit)
+	}
+	w.memo[n] = weight
+	return weight, nil
+}
+
 // MappingValue returns the value stored under key in the mapping n, or nil
 // if n is not a mapping or has no such key. A document node is looked
 // through to its root, and alias nodes (for n and for the returned value)

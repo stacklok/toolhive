@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -285,30 +286,49 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 			rw.errorDetectionBody = &bytes.Buffer{}
 		}
 
+		// Log the audit event in a defer so panics (including http.ErrAbortHandler
+		// from httputil.ReverseProxy when a client disconnects mid-response) are
+		// still audited before re-panicking to net/http.
+		defer func() {
+			duration := time.Since(startTime)
+			if rec := recover(); rec != nil {
+				outcome := OutcomeError
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+					outcome = OutcomeFailure
+				}
+				a.logAuditEvent(r, rw, requestData, duration, outcome)
+				panic(rec)
+			}
+			a.logAuditEvent(r, rw, requestData, duration, "")
+		}()
+
 		// Process the request
 		next.ServeHTTP(rw, r)
-
-		// Calculate duration
-		duration := time.Since(startTime)
-
-		// Create and log the audit event
-		a.logAuditEvent(r, rw, requestData, duration)
 	})
 }
 
 // logAuditEvent creates and logs an audit event for the HTTP request.
-func (a *Auditor) logAuditEvent(r *http.Request, rw *responseWriter, requestData []byte, duration time.Duration) {
+// When outcomeOverride is non-empty (e.g. a panic or aborted response), it
+// replaces the status-derived outcome so a cut-short 200 response is not
+// recorded as a success.
+func (a *Auditor) logAuditEvent(
+	r *http.Request, rw *responseWriter, requestData []byte, duration time.Duration, outcomeOverride string,
+) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 
-	// Determine outcome based on status code
-	outcome := a.determineOutcome(rw.statusCode)
+	// Determine outcome based on status code, unless overridden by a panic/abort
+	outcome := outcomeOverride
+	var denialReason string
+	if outcome == "" {
+		outcome = a.determineOutcome(rw.statusCode)
 
-	// A refusal flagged on the marker is a denial whatever its status: the
-	// authz middleware's 400 for a request it refuses before message-level
-	// authorization could run, which determineOutcome would map to a generic
-	// failure, or a vMCP call-binding refusal, which also names its reason.
-	outcome, denialReason := markedDenial(r, outcome)
+		// A refusal flagged on the marker is a denial whatever its status: the
+		// authz middleware's 400 for a request it refuses before message-level
+		// authorization could run, which determineOutcome would map to a generic
+		// failure, or a vMCP call-binding refusal, which also names its reason.
+		outcome, denialReason = markedDenial(r, outcome)
+	}
 
 	// When HTTP status indicates success, check for JSON-RPC errors
 	// hidden inside HTTP 200 responses.

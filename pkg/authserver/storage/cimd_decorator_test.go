@@ -69,7 +69,9 @@ func newTestBase(t *testing.T) *MemoryStorage {
 // newEnabledDecorator creates a CIMDStorageDecorator wrapping base.
 func newEnabledDecorator(t *testing.T, base *MemoryStorage, maxSize int, ttl time.Duration) *CIMDStorageDecorator {
 	t.Helper()
-	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{Enabled: true, CacheMaxSize: maxSize, FallbackTTL: ttl})
+	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
+		Enabled: true, CacheMaxSize: maxSize, FallbackTTL: ttl, AllowHTTPLoopback: true,
+	})
 	require.NoError(t, err)
 	return got.(*CIMDStorageDecorator)
 }
@@ -274,9 +276,10 @@ func TestCIMDShapeGuardStorage_DecoratorActiveStillWorks(t *testing.T) {
 	assert.Equal(t, int32(1), fetchCount.Load())
 }
 
-// --- fetchOrCached / fetch (loopback HTTP accepted by FetchClientMetadataDocument) ---
+// --- fetchOrCached / fetch (loopback HTTP enabled via AllowHTTPLoopback) ---
 // These tests call fetchOrCached directly (same package) using http://127.0.0.1
-// URLs, which FetchClientMetadataDocument accepts for testing purposes.
+// URLs, which FetchClientMetadataDocument accepts only because the decorator
+// is built with AllowHTTPLoopback, as a local development server would be.
 
 func TestCIMDStorageDecorator_FetchOrCached_FetchesAndReturnsClient(t *testing.T) {
 	t.Parallel()
@@ -291,6 +294,47 @@ func TestCIMDStorageDecorator_FetchOrCached_FetchesAndReturnsClient(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, id, got.GetID())
 	assert.Equal(t, int32(1), fetchCount.Load())
+}
+
+// TestCIMDStorageDecorator_GetClient_HTTPLoopbackFollowsConfig pins that a
+// plain-http loopback client_id reaches the document host only when the
+// decorator is built with AllowHTTPLoopback; the client_id alone never enables
+// the fetch.
+func TestCIMDStorageDecorator_GetClient_HTTPLoopbackFollowsConfig(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		allow       bool
+		wantFetches int32
+	}{
+		{name: "not enabled", allow: false, wantFetches: 0},
+		{name: "enabled", allow: true, wantFetches: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var fetchCount atomic.Int32
+			srv := serveCIMDDoc(t, "/metadata.json", func() { fetchCount.Add(1) })
+			id := cimdURL(srv, "/metadata.json")
+
+			got, err := NewCIMDStorageDecorator(newTestBase(t), CIMDDecoratorConfig{
+				Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, AllowHTTPLoopback: tt.allow,
+			})
+			require.NoError(t, err)
+
+			client, err := got.GetClient(context.Background(), id)
+			if tt.allow {
+				require.NoError(t, err)
+				assert.Equal(t, id, client.GetID())
+			} else {
+				require.ErrorIs(t, err, fosite.ErrNotFound)
+				assert.Nil(t, client)
+			}
+			assert.Equal(t, tt.wantFetches, fetchCount.Load(), "requests received by the document host")
+		})
+	}
 }
 
 func TestCIMDStorageDecorator_FetchOrCached_CacheHitAvoidsSecondFetch(t *testing.T) {
@@ -563,7 +607,7 @@ func newStaleFixtureOn(t *testing.T, base Storage, maxStale, expiredFor time.Dur
 	f.id = cimdURL(f.srv, "/a.json")
 
 	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
-		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, MaxStale: maxStale,
+		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, MaxStale: maxStale, AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	f.dec = got.(*CIMDStorageDecorator)
@@ -1313,7 +1357,7 @@ func TestCIMDStorageDecorator_PersistedRowFallback(t *testing.T) {
 			t.Run(tt.name, func(t *testing.T) {
 				t.Parallel()
 				id := cimdURL(srv, tt.path)
-				dec, rec := newRowDecorator(t, CIMDDecoratorConfig{})
+				dec, rec := newRowDecorator(t, CIMDDecoratorConfig{AllowHTTPLoopback: true})
 				dec.fetchLimiter = rate.NewLimiter(rate.Every(time.Hour), 1)
 				putRowFor(t, rec, id, nil, []string{"openid"})
 
@@ -1399,7 +1443,7 @@ func TestCIMDStorageDecorator_RenewClientTTL_RedisRowTTL(t *testing.T) {
 	srv := serveCIMDDoc(t, "/a.json", nil)
 	cimdID := cimdURL(srv, "/a.json")
 	got, err := NewCIMDStorageDecorator(redisStore, CIMDDecoratorConfig{
-		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute,
+		Enabled: true, CacheMaxSize: 10, FallbackTTL: time.Minute, AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -1915,6 +1959,7 @@ func TestFetch_ScopeResolution(t *testing.T) {
 				FallbackTTL:          time.Minute,
 				ScopesSupported:      tt.scopesSupported,
 				BaselineClientScopes: tt.baseline,
+				AllowHTTPLoopback:    true,
 			})
 			require.NoError(t, err)
 			dec := got.(*CIMDStorageDecorator)
@@ -2009,9 +2054,10 @@ func TestCIMDStorageDecorator_PersistFailureDoesNotFailResolution(t *testing.T) 
 
 	srv := serveCIMDDocWithFields(t, nil)
 	got, err := NewCIMDStorageDecorator(&registerFailingStorage{Storage: newTestBase(t)}, CIMDDecoratorConfig{
-		Enabled:      true,
-		CacheMaxSize: 10,
-		FallbackTTL:  time.Minute,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -2089,10 +2135,11 @@ func TestCIMDStorageDecorator_FetchOrCached_ClientCarriesConfiguredAudience(t *t
 	base := newTestBase(t)
 
 	got, err := NewCIMDStorageDecorator(base, CIMDDecoratorConfig{
-		Enabled:          true,
-		CacheMaxSize:     10,
-		FallbackTTL:      time.Minute,
-		AllowedAudiences: allowed,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowedAudiences:  allowed,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)
@@ -2146,10 +2193,11 @@ func TestCIMDStorageDecorator_RefreshGrantAudienceMatch(t *testing.T) {
 	allowedAudiences := []string{"https://mcp.example.com"}
 
 	got, err := NewCIMDStorageDecorator(newTestBase(t), CIMDDecoratorConfig{
-		Enabled:          true,
-		CacheMaxSize:     10,
-		FallbackTTL:      time.Minute,
-		AllowedAudiences: allowedAudiences,
+		Enabled:           true,
+		CacheMaxSize:      10,
+		FallbackTTL:       time.Minute,
+		AllowedAudiences:  allowedAudiences,
+		AllowHTTPLoopback: true,
 	})
 	require.NoError(t, err)
 	dec := got.(*CIMDStorageDecorator)

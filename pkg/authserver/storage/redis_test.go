@@ -1237,9 +1237,10 @@ func TestRedisStorage_CIMDClientSessionRehydration(t *testing.T) {
 	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 		srv := serveCIMDDocWithFields(t, nil)
 		decorated, err := NewCIMDStorageDecorator(s, CIMDDecoratorConfig{
-			Enabled:      true,
-			CacheMaxSize: 10,
-			FallbackTTL:  time.Minute,
+			Enabled:           true,
+			CacheMaxSize:      10,
+			FallbackTTL:       time.Minute,
+			AllowHTTPLoopback: true,
 		})
 		require.NoError(t, err)
 		dec := decorated.(*CIMDStorageDecorator)

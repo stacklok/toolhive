@@ -130,7 +130,7 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		msg, err := DecodeMessage(bodyBytes)
+		msg, params, err := decodeMessageWithParams(bodyBytes)
 		if err != nil {
 			WriteClassificationError(w, nil, err)
 			return
@@ -148,11 +148,7 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Responses remain transport-owned and do not populate request context.
-		parsedRequest, err := parsedMCPMessage(msg)
-		if err != nil {
-			WriteClassificationError(w, nil, err)
-			return
-		}
+		parsedRequest := parsedMCPMessage(msg, params)
 		if parsedRequest != nil {
 			parsedRequest.MCPMethodHeader = r.Header.Get("Mcp-Method")
 			parsedRequest.MCPNameHeader = r.Header.Get("Mcp-Name")
@@ -191,14 +187,11 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 // The caller must also refresh r.ContentLength when it replaces r.Body, or the
 // reverse proxy will reject the forwarded request.
 func RepublishParsedMCPRequest(r *http.Request, body []byte) (*http.Request, error) {
-	msg, err := DecodeMessage(body)
+	msg, params, err := decodeMessageWithParams(body)
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := parsedMCPMessage(msg)
-	if err != nil {
-		return nil, err
-	}
+	parsed := parsedMCPMessage(msg, params)
 	if parsed == nil {
 		return nil, errors.New("republished body is not a valid JSON-RPC request")
 	}
@@ -349,23 +342,18 @@ func requestCarriesBody(r *http.Request) bool {
 	return !errors.Is(err, io.EOF)
 }
 
-// parsedMCPMessage returns nil, nil for responses. Request params that do not
-// decode fail closed with a CodedError rather than yielding an empty resource ID.
-func parsedMCPMessage(msg jsonrpc2.Message) (*ParsedMCPRequest, error) {
+// parsedMCPMessage builds a parsed request from an admitted message and its
+// decoded params. Responses return nil.
+func parsedMCPMessage(msg jsonrpc2.Message, params map[string]any) *ParsedMCPRequest {
 	// Handle only request messages (both calls with ID and notifications without ID)
 	req, ok := msg.(*jsonrpc2.Request)
 	if !ok {
 		// Response or error messages are not parsed here
-		return nil, nil
+		return nil
 	}
 
 	// Extract resource ID, arguments, and meta based on the method
-	resourceID, arguments, meta, err := extractResourceAndArguments(req.Method, req.Params)
-	if err != nil {
-		// The decode error text can quote the offending literal, so log a fixed reason only.
-		slog.Warn("rejected invalid MCP JSON-RPC message", "reason", "undecodable_params")
-		return nil, newUndecodableParams(req.ID)
-	}
+	resourceID, arguments, meta := extractResourceAndArguments(req.Method, params)
 	clientInfo, protocolVersion := extractModernMeta(meta)
 
 	// Determine the ID - will be nil for notifications
@@ -387,7 +375,7 @@ func parsedMCPMessage(msg jsonrpc2.Message) (*ParsedMCPRequest, error) {
 		// Batches are rejected in ParsingMiddleware before reaching here, so a
 		// parsed request is always a single, non-batch message.
 		IsBatch: false,
-	}, nil
+	}
 }
 
 // methodHandler defines a function type for handling specific MCP methods
@@ -435,24 +423,19 @@ var staticResourceIDs = map[string]string{
 	"server/discover":                      "discover",
 }
 
-// extractResourceAndArguments extracts the resource ID, arguments, and _meta field from the JSON-RPC params
-// based on the MCP method type. It returns an error if params do not decode as an object.
+// extractResourceAndArguments extracts the resource ID, arguments, and _meta
+// field from the decoded params based on the MCP method.
 func extractResourceAndArguments(
-	method string, params json.RawMessage,
-) (string, map[string]interface{}, map[string]interface{}, error) {
+	method string, params map[string]any,
+) (string, map[string]any, map[string]any) {
 	if params == nil {
-		return getStaticResourceID(method), nil, nil, nil
+		return getStaticResourceID(method), nil, nil
 	}
 
-	paramsMap, err := decodeParams(params)
-	if err != nil {
-		return "", nil, nil, err
-	}
+	meta := metaFromParamsMap(params)
 
-	meta := metaFromParamsMap(paramsMap)
-
-	resourceID, arguments := processMethodWithHandler(method, paramsMap)
-	return resourceID, arguments, meta, nil
+	resourceID, arguments := processMethodWithHandler(method, params)
+	return resourceID, arguments, meta
 }
 
 // extractModernMeta surfaces the Modern (stateless MCP) clientInfo and

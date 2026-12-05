@@ -1495,6 +1495,35 @@ if the relocated backend serves a different tool set, existing sessions pick
 it up via the backend's own `list_changed` or on reconnect, matching the
 agreed membership-only scope.
 
+**Embedder-triggered resync**: an embedder that wraps the core with a
+per-identity view (for example, one that hides a backend whose credential a
+user has lost) has a change that neither a backend `list_changed` nor a health
+flip reports. `Server.ResyncTools(match)` lets it trigger the same registered
+workers for the sessions whose registration-time identity satisfies `match`
+(nil selects all); `Server.ResyncToolsForIdentity(issuer, subject)` selects the
+sessions whose identity carries those `iss` and `sub` claims, whatever the
+admission route (so every delegated session of that principal matches, for any
+client or actor; an empty key or an anonymous session selects nothing).
+
+- **Cache**: it purges the capability cache once per call, like the health
+  fan-out, and the purge is global (every identity). It purges nothing when no
+  session matches. A session whose worker is already mid-run has its queued
+  follow-up purge again, so it cannot serve an entry the in-flight run cached
+  from before the change.
+- **Reach**: only registered sessions on this replica, so the same
+  health-monitoring requirement applies. With monitoring disabled, or in
+  optimizer mode, the call returns 0 and logs the reason at debug level. The
+  optimizer's per-session index is not rebuilt, a known limitation shared with
+  the health fan-out. An embedder running several replicas must call it on each;
+  vMCP does not fan it out.
+- **Notifications**: a resync replaces the session's tool store without
+  comparing sets, so the SDK can send `notifications/tools/list_changed` even
+  when the set did not change. There is no rate limit; callers bound their own
+  rate.
+- **Return value**: an upper bound on sessions resynced, not clients notified.
+  The re-derivation uses the registration-time identity, so claims that change
+  later (groups, roles) are not seen by it.
+
 **Implementation**: `pkg/vmcp/health/change_notifier.go` (`ChangeListener`,
 debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 `pkg/vmcp/health/status.go` (advertisability-transition detection),
@@ -1682,6 +1711,51 @@ authorise backends or tools — Cedar remains the authorization boundary.
 
 **Implementation**: `pkg/authserver/upstreamfilter/`,
 `pkg/authserver/server/handlers.UpstreamFilter`.
+
+### Optional Upstreams at Startup
+
+By default every upstream must be constructed while the vMCP starts, and an
+OIDC upstream performs discovery during construction. One unreachable issuer
+therefore fails startup for the whole vMCP, even when the upstream filter
+sends only a few users through it.
+
+An upstream can opt out with `required: false` in the auth server run config
+(`authserver-config.yaml`). Only an `oidc` upstream with a pre-provisioned
+`client_id` may do this; the first upstream, which leads every authorization
+chain, an `oauth2` upstream (which contacts nothing at construction), and an
+upstream using `dcr_config` stay required. For an optional upstream:
+
+- Startup makes one construction attempt per optional upstream, bounded to
+  10 seconds each. If it fails, the vMCP logs a warning naming the upstream
+  and starts without it.
+- The upstream keeps its place in the chain behind a placeholder that refuses
+  every call, so no authorization can complete through it. Discovery is
+  retried in the background, first after 5 seconds and then with exponential
+  backoff up to 5 minutes (with jitter), until it succeeds or the vMCP shuts
+  down; the provider is then swapped in without a restart. A failure that
+  persists is logged as a warning at most every 5 minutes, and recovery is
+  logged once at info level.
+- A user whose chain reaches the upstream while it is unavailable is
+  redirected back to the client with `error=temporarily_unavailable` and an
+  `error_description` naming the upstream. The same applies when the
+  upstream's callback reaches a replica that has not resolved the upstream
+  yet, although another replica already sent the user there. Tokens already collected for the
+  earlier upstreams of that session are kept, as on any other failure to
+  start a later leg. Users whose filter excludes the upstream are unaffected.
+- `/readyz` does not consult the auth server, so the pod stays ready.
+- The vMCP reports a runtime condition `UpstreamDiscoveryFailed`: `True` with
+  the names of the unavailable upstreams while any is being retried, `False`
+  once all optional upstreams are available. Without optional upstreams the
+  condition is not reported, and the operator removes it from the
+  VirtualMCPServer status. Each replica retries its upstreams on its own, so
+  the condition shows the state of whichever replica reported last; while
+  the replicas disagree it can change between reports.
+
+What a partly completed chain means for the session is out of scope here; see
+the multi-upstream degradation work in #5162.
+
+**Implementation**: `pkg/authserver/optional_upstream.go`,
+`pkg/vmcp/server/status_reporting.go`.
 
 ## Request Flow
 

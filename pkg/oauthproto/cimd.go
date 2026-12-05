@@ -15,10 +15,13 @@ import (
 // be used in production.
 const ToolHiveClientMetadataDocumentURL = "https://toolhive.dev/oauth/client-metadata.json"
 
-// IsClientIDMetadataDocumentURL returns true if clientID looks like a CIMD URL.
-// In production this means any HTTPS URL; in local development http://localhost,
-// http://127.0.0.1, and http://[::1] URLs are also accepted so that integration
-// tests can use plain httptest.Server instances without TLS setup. DCR-issued IDs
+// IsClientIDMetadataDocumentURL returns true if clientID looks like a CIMD URL:
+// any HTTPS URL, plus http://localhost, http://127.0.0.1, and http://[::1] URLs
+// so that local development servers and integration tests can use plain
+// httptest.Server instances without TLS setup. This is a shape check only:
+// whether a plain-http loopback URL may actually be fetched is decided by the
+// server's configuration (see cimd.FetchClientMetadataDocument), not by this
+// predicate or by the client_id. DCR-issued IDs
 // are always opaque strings that never begin with a URL scheme, so there is no
 // risk of false positives. Do not tighten this to an exact match against
 // ToolHiveClientMetadataDocumentURL — the embedded AS must accept CIMD URLs
@@ -32,9 +35,10 @@ func IsClientIDMetadataDocumentURL(clientID string) bool {
 	if strings.HasPrefix(clientID, "https://") {
 		return true
 	}
-	// Allow loopback HTTP URLs (localhost, 127.0.0.1, [::1]) for local
+	// Recognise loopback HTTP URLs (localhost, 127.0.0.1, [::1]) for local
 	// development and integration testing. These are the only HTTP URLs that
-	// FetchClientMetadataDocument / validateCIMDClientURL also accept.
+	// FetchClientMetadataDocument / validateCIMDClientURL can accept, and only
+	// when the server enables them.
 	if strings.HasPrefix(clientID, "http://") {
 		parsed, err := url.Parse(clientID)
 		if err != nil {

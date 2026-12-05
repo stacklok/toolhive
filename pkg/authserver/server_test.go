@@ -865,6 +865,91 @@ func TestNewServer_CIMDEnabled_WrapsStorage(t *testing.T) {
 	}
 }
 
+// TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer pins that a
+// plain-http loopback client_id is fetched only by a server whose own issuer
+// is a plain-http loopback URL. On any other server neither /oauth/token nor
+// /oauth/authorize may connect to the loopback host the client_id names.
+func TestServer_CIMDPlainHTTPLoopbackClientIDFollowsIssuer(t *testing.T) {
+	t.Parallel()
+
+	endpoints := []struct {
+		name    string
+		request func(clientID string) *http.Request
+	}{
+		{
+			name: "token",
+			request: func(clientID string) *http.Request {
+				form := url.Values{"grant_type": {"authorization_code"}, "code": {"x"}, "client_id": {clientID}}
+				req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				return req
+			},
+		},
+		{
+			name: "authorize",
+			request: func(clientID string) *http.Request {
+				q := url.Values{"client_id": {clientID}, "response_type": {"code"}}
+				return httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+			},
+		},
+	}
+	issuers := []struct {
+		name         string
+		issuer       string
+		insecureHTTP bool
+		wantFetch    bool
+	}{
+		{name: "https issuer", issuer: "https://example.com"},
+		{name: "http issuer on a non-loopback host", issuer: "http://auth.example.com", insecureHTTP: true},
+		{name: "http loopback issuer", issuer: "http://localhost:8080", wantFetch: true},
+	}
+
+	for _, iss := range issuers {
+		for _, ep := range endpoints {
+			t.Run(iss.name+"/"+ep.name, func(t *testing.T) {
+				t.Parallel()
+
+				var requests atomic.Int32
+				loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					http.NotFound(w, r)
+				}))
+				t.Cleanup(loopback.Close)
+
+				stor := storage.NewMemoryStorage()
+				t.Cleanup(func() { _ = stor.Close() })
+				cfg := Config{
+					Issuer:               iss.issuer,
+					InsecureAllowHTTP:    iss.insecureHTTP,
+					KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+					HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
+					Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
+					AllowedAudiences:     []string{"https://mcp.example.com"},
+					CIMDEnabled:          true,
+					CIMDCacheMaxSize:     16,
+					CIMDCacheFallbackTTL: 5 * time.Minute,
+					UpstreamFactory: func(_ context.Context, _ *UpstreamConfig) (upstream.OAuth2Provider, error) {
+						return upstreammocks.NewMockOAuth2Provider(gomock.NewController(t)), nil
+					},
+				}
+				srv, err := newServer(context.Background(), cfg, stor)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, ep.request(loopback.URL+"/admin?action=probe"))
+				assert.NotEqual(t, http.StatusOK, rec.Code, "an unresolvable client must not be accepted")
+
+				if iss.wantFetch {
+					assert.Greater(t, requests.Load(), int32(0), "the client_id must be fetched")
+				} else {
+					assert.Zero(t, requests.Load(), "the loopback host must not be contacted")
+				}
+			})
+		}
+	}
+}
+
 // TestServer_TokenEndpoint_CIMDFetchesAreRateLimited is the regression test for
 // GHSA-cmf3-r76g-m472: POST /oauth/token resolves the client_id before it
 // picks a grant handler, so every distinct CIMD URL it carries (form body or
@@ -874,11 +959,15 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 	t.Parallel()
 
 	const requests = 20
+	// A plain-http loopback issuer lets CIMD fetch the httptest host's
+	// http://127.0.0.1 client_ids, so the limiter is exercised against real
+	// fetches.
+	const issuer = "http://localhost:8080"
 
 	unsignedAssertion := func(sub string) string {
 		enc := base64.RawURLEncoding
 		header := enc.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
-		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "aud": "https://example.com", "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
+		claims, err := json.Marshal(map[string]any{"iss": sub, "sub": sub, "aud": issuer, "jti": "j", "exp": time.Now().Add(time.Hour).Unix()})
 		require.NoError(t, err)
 		return header + "." + enc.EncodeToString(claims) + "." + enc.EncodeToString([]byte("sig"))
 	}
@@ -920,7 +1009,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 			stor := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = stor.Close() })
 			cfg := Config{
-				Issuer:               "https://example.com",
+				Issuer:               issuer,
 				KeyProvider:          keys.NewGeneratingProvider(keys.DefaultAlgorithm),
 				HMACSecrets:          &servercrypto.HMACSecrets{Current: validHMACSecret()},
 				Upstreams:            []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()}},
@@ -954,6 +1043,7 @@ func TestServer_TokenEndpoint_CIMDFetchesAreRateLimited(t *testing.T) {
 				}
 			}
 
+			assert.Greater(t, int(fetches.Load()), 0, "requests within the burst must reach the document host")
 			assert.LessOrEqual(t, int(fetches.Load()), 6, "outbound CIMD fetches must be bounded by the limiter")
 			assert.Equal(t, requests, unauthorized+limited)
 			assert.Greater(t, limited, 0, "requests past the burst must be answered 429")

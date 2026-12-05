@@ -1455,6 +1455,14 @@ components:
                     $ref: '#/components/schemas/AuthenticationOAuth2UpstreamRunConfig'
                 oidc_config:
                     $ref: '#/components/schemas/AuthenticationOIDCUpstreamRunConfig'
+                required:
+                    description: |-
+                        Required controls whether this upstream must be reachable at startup.
+                        Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+                        other than the first start unavailable while its discovery is retried in
+                        the background; see "Optional Upstreams at Startup" in
+                        docs/arch/10-virtual-mcp-architecture.md.
+                    type: boolean
                 type:
                     description: 'Type specifies the provider type: "oidc" or "oauth2".'
                     type: string

@@ -31,11 +31,14 @@ import (
 	"github.com/stacklok/toolhive/test/e2e/images"
 )
 
+// jwtBearerExternalSubject is the subject of every assertion the JWT-bearer
+// specs mint and the only subject their binding accepts.
+const jwtBearerExternalSubject = "jwt-bearer-external-subject"
+
 var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered, func() {
 	const (
 		timeout      = 5 * time.Minute
 		pollInterval = 2 * time.Second
-		externalSub  = "jwt-bearer-external-subject"
 	)
 
 	var (
@@ -60,24 +63,11 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		serverIssuer = fmt.Sprintf("https://mcp-%s-proxy.%s.svc.cluster.local:8080", serverName, defaultNamespace)
 		resource = serverIssuer
 
-		privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(k8sClient.Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: signingKeySecretName, Namespace: defaultNamespace},
-			Data: map[string][]byte{"private-key": pem.EncodeToMemory(&pem.Block{
-				Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-			})},
-		})).To(gomega.Succeed())
-		hmac := make([]byte, 32)
-		_, err = rand.Read(hmac)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(k8sClient.Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: hmacSecretName, Namespace: defaultNamespace},
-			Data:       map[string][]byte{"hmac": hmac},
-		})).To(gomega.Succeed())
+		createAuthServerKeySecrets(signingKeySecretName, hmacSecretName)
 
 		dexInfo, cleanupDexFn = deployDex(ctx, k8sClient, dexName, serverIssuer+"/oauth/callback")
 		oidcIssuer, _, oidcCleanupFn = DeployParameterizedOIDCServer(ctx, k8sClient, oidcName, defaultNamespace, timeout, pollInterval)
+		var err error
 		oidcLocalPort, oidcPortForwardCleanup, err = startRateLimitServicePortForward(oidcName, 80)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -134,7 +124,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 						JWTBearerGrant: &mcpv1beta1.JWTBearerGrantConfig{
 							MaxAssertionAge: &metav1.Duration{Duration: time.Minute},
 							SubjectBindings: []mcpv1beta1.JWTBearerSubjectBinding{{
-								Subject: externalSub, AllowedResources: []string{resource},
+								Subject: jwtBearerExternalSubject, AllowedResources: []string{resource},
 							}},
 						},
 					}},
@@ -205,7 +195,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 
 		issuedAt := time.Now()
 		assertionExpiry := issuedAt.Add(30 * time.Second)
-		assertion := mintJWTBearerAssertion(oidcLocalPort, externalSub, tokenEndpointAudience(serverIssuer), "success-jti", issuedAt)
+		assertion := mintJWTBearerAssertion(oidcLocalPort, tokenEndpointAudience(serverIssuer), "success-jti", issuedAt)
 		status, body := requestJWTBearerGrant(endpoint, assertion, resource)
 		gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
 		var response struct {
@@ -219,7 +209,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		claims := decodeUnverifiedJWTClaims(response.AccessToken)
 		gomega.Expect(claims["aud"]).To(gomega.ConsistOf(resource),
 			"the issued token must be scoped to exactly the requested resource")
-		gomega.Expect(claims["sub"]).To(gomega.Equal(oidcIssuer+"#"+externalSub),
+		gomega.Expect(claims["sub"]).To(gomega.Equal(oidcIssuer+"#"+jwtBearerExternalSubject),
 			"the synthetic subject must bind the assertion issuer and subject, not a bare client identity")
 		clientID, ok := claims["client_id"].(string)
 		gomega.Expect(ok).To(gomega.BeTrue(), "client_id claim must be a string: %#v", claims["client_id"])
@@ -237,32 +227,30 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		mcpURL := endpoint + "/mcp"
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		// The issued token expires with its 30 s assertion, so each attempt
+		// redeems a fresh assertion.
 		var sessionID string
+		attempt := 0
 		gomega.Eventually(func() error {
-			var initErr error
-			sessionID, initErr = legacySessionInit(rawClient, mcpURL, "jwt-bearer-e2e", bearerHeader(response.AccessToken))
+			attempt++
+			retryToken := redeemJWTBearerForToken(oidcLocalPort, endpoint, tokenEndpointAudience(serverIssuer),
+				resource, fmt.Sprintf("success-jti-retry-%d", attempt))
+			id, initErr := legacySessionInit(rawClient, mcpURL, "jwt-bearer-e2e", bearerHeader(retryToken))
+			if initErr == nil {
+				sessionID = id
+			}
 			return initErr
 		}, timeout, pollInterval).Should(gomega.Succeed(),
 			"the proxy must accept the JWT-bearer-issued token as a normal bearer token")
 
-		toolCallReq, err := e2e.NewLegacyRequest("tools/call", map[string]any{
-			"name":      "echo",
-			"arguments": map[string]any{"input": "jwtbearere2e"},
-		})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		toolCallReq.WithSessionID(sessionID)
-		toolCallReq.SetHeader("Authorization", "Bearer "+response.AccessToken)
-		toolCallReq.SetHeader("Accept", "application/json, text/event-stream")
-		toolResp, err := rawClient.Send(context.Background(), mcpURL, toolCallReq)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(toolResp.StatusCode).To(gomega.Equal(http.StatusOK), string(toolResp.Body))
+		// Tokens live only as long as their assertion; the session binds issuer and subject, not the token.
+		freshToken := redeemJWTBearerForToken(oidcLocalPort, endpoint, tokenEndpointAudience(serverIssuer),
+			resource, "success-jti-fresh")
 
-		var toolResult struct {
-			IsError bool `json:"isError"`
-		}
-		gomega.Expect(json.Unmarshal(toolResp.Result, &toolResult)).To(gomega.Succeed())
-		gomega.Expect(toolResult.IsError).To(gomega.BeFalse(),
-			"the echo tool call must succeed once authenticated with the JWT-bearer-issued token: %s", toolResp.Body)
+		toolResp, err := legacySessionCallTool(rawClient, mcpURL, sessionID, "echo",
+			map[string]any{"input": "jwtbearere2e"}, bearerHeader(freshToken))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(dualEraEchoErr(toolResp, "jwtbearere2e", "")).To(gomega.Succeed())
 	})
 
 	ginkgo.It("rejects an assertion requesting an unauthorized resource with invalid_target", func() {
@@ -270,7 +258,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		defer cleanup()
 
-		assertion := mintJWTBearerAssertion(oidcLocalPort, externalSub, tokenEndpointAudience(serverIssuer), "wrong-resource-jti", time.Now())
+		assertion := mintJWTBearerAssertion(oidcLocalPort, tokenEndpointAudience(serverIssuer), "wrong-resource-jti", time.Now())
 		status, body := requestJWTBearerGrant(fmt.Sprintf("http://localhost:%d", port), assertion, "https://resource.example/forbidden")
 		gomega.Expect(status).To(gomega.Equal(http.StatusBadRequest), string(body))
 		gomega.Expect(decodeOAuthError(body)).To(gomega.Equal("invalid_target"))
@@ -282,7 +270,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		defer cleanup()
 
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
-		assertion := mintJWTBearerAssertion(oidcLocalPort, externalSub, tokenEndpointAudience(serverIssuer), "replayed-jti", time.Now())
+		assertion := mintJWTBearerAssertion(oidcLocalPort, tokenEndpointAudience(serverIssuer), "replayed-jti", time.Now())
 		status, body := requestJWTBearerGrant(endpoint, assertion, resource)
 		gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
 		status, body = requestJWTBearerGrant(endpoint, assertion, resource)
@@ -307,11 +295,12 @@ func bearerHeader(token string) map[string]string {
 // endpoint error response, failing the test with a clear message if the body
 // isn't a JSON object with that field.
 func decodeOAuthError(body []byte) string {
+	ginkgo.GinkgoHelper()
 	var oauthErr struct {
 		Error string `json:"error"`
 	}
-	gomega.ExpectWithOffset(1, json.Unmarshal(body, &oauthErr)).To(gomega.Succeed(), "error body: %s", body)
-	gomega.ExpectWithOffset(1, oauthErr.Error).NotTo(gomega.BeEmpty(), "error body: %s", body)
+	gomega.Expect(json.Unmarshal(body, &oauthErr)).To(gomega.Succeed(), "error body: %s", body)
+	gomega.Expect(oauthErr.Error).NotTo(gomega.BeEmpty(), "error body: %s", body)
 	return oauthErr.Error
 }
 
@@ -320,12 +309,13 @@ func decodeOAuthError(body []byte) string {
 // established by having come back from a 200 response on this server's own
 // /oauth/token — this only inspects its content.
 func decodeUnverifiedJWTClaims(token string) map[string]any {
+	ginkgo.GinkgoHelper()
 	parts := strings.Split(token, ".")
-	gomega.ExpectWithOffset(1, parts).To(gomega.HaveLen(3), "access token must be a JWT: %s", token)
+	gomega.Expect(parts).To(gomega.HaveLen(3), "access token must be a JWT: %s", token)
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	claims := map[string]any{}
-	gomega.ExpectWithOffset(1, json.Unmarshal(payload, &claims)).To(gomega.Succeed())
+	gomega.Expect(json.Unmarshal(payload, &claims)).To(gomega.Succeed())
 	return claims
 }
 
@@ -333,30 +323,64 @@ func tokenEndpointAudience(issuer string) string {
 	return issuer + "/oauth/token"
 }
 
-func mintJWTBearerAssertion(oidcLocalPort int, subject, audience, jti string, issuedAt time.Time) string {
-	params := url.Values{
-		"subject": {subject},
+func mintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) string {
+	ginkgo.GinkgoHelper()
+	return mintAssertion(oidcLocalPort, url.Values{
+		"subject": {jwtBearerExternalSubject},
 		"aud":     {audience},
 		"jti":     {jti},
 		"iat":     {fmt.Sprintf("%d", issuedAt.Unix())},
 		"exp":     {fmt.Sprintf("%d", issuedAt.Add(30*time.Second).Unix())},
+	})
+}
+
+// redeemJWTBearerForToken mints a JWT-bearer assertion issued now, redeems
+// it at endpoint for resource, requires a 200 with a non-empty access_token,
+// and returns the token.
+func redeemJWTBearerForToken(oidcLocalPort int, endpoint, audience, resource, jti string) string {
+	ginkgo.GinkgoHelper()
+	assertion := mintJWTBearerAssertion(oidcLocalPort, audience, jti, time.Now())
+	status, body := requestJWTBearerGrant(endpoint, assertion, resource)
+	gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
+	var resp struct {
+		AccessToken string `json:"access_token"`
 	}
+	gomega.Expect(json.Unmarshal(body, &resp)).To(gomega.Succeed(), string(body))
+	gomega.Expect(resp.AccessToken).NotTo(gomega.BeEmpty(), string(body))
+	return resp.AccessToken
+}
+
+// mintAssertion asks the mock issuer for a token with the given parameters,
+// requires a 200 response, and returns the access_token.
+func mintAssertion(oidcLocalPort int, params url.Values) string {
+	ginkgo.GinkgoHelper()
+	status, body := mintFromMock(oidcLocalPort, params)
+	gomega.Expect(status).To(gomega.Equal(http.StatusOK), "mock issuer body: %s", body)
+	var tok struct {
+		AccessToken string `json:"access_token"`
+	}
+	gomega.Expect(json.Unmarshal(body, &tok)).To(gomega.Succeed(), "mock issuer body: %s", body)
+	gomega.Expect(tok.AccessToken).NotTo(gomega.BeEmpty(), "mock issuer body: %s", body)
+	return tok.AccessToken
+}
+
+// mintFromMock calls the mock issuer's /token endpoint and returns the raw
+// status and body.
+func mintFromMock(oidcLocalPort int, params url.Values) (int, []byte) {
+	ginkgo.GinkgoHelper()
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		fmt.Sprintf("http://localhost:%d/token?%s", oidcLocalPort, params.Encode()), nil)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	resp, err := http.DefaultClient.Do(req)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	defer resp.Body.Close()
-	gomega.Expect(resp.StatusCode).To(gomega.Equal(http.StatusOK))
-	var body struct {
-		AccessToken string `json:"access_token"`
-	}
-	gomega.Expect(json.NewDecoder(resp.Body).Decode(&body)).To(gomega.Succeed())
-	gomega.Expect(body.AccessToken).NotTo(gomega.BeEmpty())
-	return body.AccessToken
+	body, err := io.ReadAll(resp.Body)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return resp.StatusCode, body
 }
 
 func requestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte) {
+	ginkgo.GinkgoHelper()
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"assertion":  {assertion},
@@ -371,4 +395,26 @@ func requestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte) {
 	body, err := io.ReadAll(resp.Body)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	return resp.StatusCode, body
+}
+
+// createAuthServerKeySecrets creates the RSA signing-key Secret (key
+// "private-key") and the HMAC Secret (key "hmac") an embedded auth server
+// needs.
+func createAuthServerKeySecrets(signingKeySecretName, hmacSecretName string) {
+	ginkgo.GinkgoHelper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(k8sClient.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: signingKeySecretName, Namespace: defaultNamespace},
+		Data: map[string][]byte{"private-key": pem.EncodeToMemory(&pem.Block{
+			Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
+		})},
+	})).To(gomega.Succeed())
+	hmac := make([]byte, 32)
+	_, err = rand.Read(hmac)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	gomega.Expect(k8sClient.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: hmacSecretName, Namespace: defaultNamespace},
+		Data:       map[string][]byte{"hmac": hmac},
+	})).To(gomega.Succeed())
 }

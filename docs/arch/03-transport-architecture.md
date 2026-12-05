@@ -892,7 +892,8 @@ authorization-denied subscribe is never recorded. A `resources/subscribe` for
 a `uri` with no existing subscriber is forwarded upstream (`interceptSubscribe`,
 via `doRequest`, under `uriLocks` for that `uri`), and is recorded in the
 subscription table **only if that upstream call succeeds**: a backend
-rejection, error, or timeout is returned to the client as-is and leaves no
+rejection, error, or timeout is returned to the client as-is (a call the
+client cancels gets no response, see **Cancellation** below) and leaves no
 trace in the subscription table, so a later session's subscribe for the same
 `uri` is free to try again upstream rather than being dedup-served a
 synthesized success for a subscription the backend never actually granted. A
@@ -920,6 +921,26 @@ subscribe handler*, keyed on the resource `uri`, is not re-invoked for the
 per-resource access control for `resources/subscribe` should account for this
 when sharing one backend across sessions with different resource
 entitlements.
+
+**Cancellation.** The backend knows each request only by its composite key, so
+a client's `notifications/cancelled` is forwarded with `params.requestId`
+rewritten to the composite key of the request it names in the client's own
+session (`forwardCancellation`). The lookup uses a per-session index from the
+client's id to the composite key (`cancelIndex`), kept apart from the waiter:
+an entry is added when the request is sent upstream and removed when the
+backend answers, when a cancellation for it is forwarded, or after twice the
+request timeout, so a client that closes its POST before cancelling (as the
+go-sdk client does) still reaches the backend. Forwarding the cancellation
+also completes the request locally, since a backend that honours it never
+answers: a JSON response ends with `202 Accepted` and no body, and an SSE
+response stream ends without a final event, instead of a timeout after the
+request timeout. A first `resources/subscribe` or last `resources/unsubscribe`
+cancelled this way is treated like a failed forward: it releases `uriLocks`
+at once and is not recorded. A cancellation that matches no request in flight
+in the session (already answered, or never sent) is dropped rather than
+forwarded verbatim: the backend could not match the client's id to anything,
+and a client-chosen `requestId` passed through unchanged could name another
+session's composite key.
 
 **Logging.** `logging/setLevel` is intercepted the same way: the client's
 requested level is recorded per-session, and if it changes the **maximum**

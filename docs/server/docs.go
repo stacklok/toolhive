@@ -1018,6 +1018,10 @@ const docTemplate = `{
                     "oidc_config": {
                         "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
                     },
+                    "required": {
+                        "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior. False lets an \"oidc\" upstream\nother than the first start unavailable while its discovery is retried in\nthe background; see \"Optional Upstreams at Startup\" in\ndocs/arch/10-virtual-mcp-architecture.md.",
+                        "type": "boolean"
+                    },
                     "type": {
                         "description": "Type specifies the provider type: \"oidc\" or \"oauth2\".",
                         "type": "string"

@@ -3988,7 +3988,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {

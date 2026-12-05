@@ -3961,7 +3961,9 @@ components:
           type: array
           uniqueItems: false
         force:
-          description: Force allows overwriting unmanaged skill directories
+          description: |-
+            Force allows overwriting unmanaged skill directories and replacing a
+            skill installed from a different source
           type: boolean
         group:
           description: Group is the group name to add the skill to after installation

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -106,7 +107,7 @@ func (s *service) installLocked(
 	alreadyLocked := scope == skills.ScopeProject
 	return dispatchSource(ctx, s, opts.Name, sourceOps[*skills.InstallResult]{
 		git: func(ctx context.Context, _ string) (*skills.InstallResult, error) {
-			return s.installFromGit(ctx, &opts, scope, originalName, deps, alreadyLocked, constraints)
+			return s.installFromGit(ctx, &opts, scope, originalName, "", deps, alreadyLocked, constraints)
 		},
 		local: func(ctx context.Context, ref oci.Reference) (*skills.InstallResult, error) {
 			return s.installFromLocalRef(
@@ -265,7 +266,7 @@ func (s *service) installFromResolvedRegistry(
 	case resolved.GitURL != "":
 		slog.Info("resolved skill from registry (git)", "name", opts.Name, "git_url", resolved.GitURL)
 		opts.Name = resolved.GitURL
-		return s.installFromGit(ctx, &opts, scope, originalName, deps, alreadyLocked, constraints)
+		return s.installFromGit(ctx, &opts, scope, originalName, resolved.Name, deps, alreadyLocked, constraints)
 	}
 	return nil, httperr.WithCode(
 		fmt.Errorf("skill %q resolved from registry but has no installable package", opts.Name),
@@ -306,6 +307,60 @@ func validateExpectedCanonicalName(opts skills.InstallOptions) error {
 			opts.Name, opts.ExpectedCanonicalName),
 		http.StatusUnprocessableEntity,
 	)
+}
+
+// checkReplaceSource rejects replacing an installed skill's content with
+// content from a different source unless the caller set Force. A digest
+// change counts as an upgrade only when it comes from the source the skill
+// was installed from; otherwise any install that resolves to the same skill
+// name — another git repository, another OCI repository, a dependency —
+// would overwrite that skill's files in every client directory. Lock-driven
+// installs (sync, upgrade) are exempt: the lock entry, not the store record,
+// decides where their content comes from, and upgrade applies its own
+// repository-change check. Returns a 409 httperr on a source change.
+func checkReplaceSource(existing skills.InstalledSkill, opts skills.InstallOptions) error {
+	if opts.Force || lockDrivenInstall(opts) || sameInstallSource(existing.Reference, opts.Reference) {
+		return nil
+	}
+	return httperr.WithCode(
+		fmt.Errorf("skill %q is already installed from %q; use force to replace it with %q",
+			opts.Name, existing.Reference, opts.Reference),
+		http.StatusConflict,
+	)
+}
+
+// sameInstallSource reports whether two install references name the same
+// source: the same repository and path for git references, the same registry
+// and repository for registry-qualified OCI references (tags and digests
+// differ between versions), and the local OCI store for any registry-less
+// reference, since local builds are tagged freely. An empty reference — a
+// record written before references were stored, or content supplied directly
+// by the caller — matches anything, as there is no source to compare.
+func sameInstallSource(existingRef, newRef string) bool {
+	if existingRef == "" || newRef == "" || existingRef == newRef {
+		return true
+	}
+	existingGit, newGit := gitresolver.IsGitReference(existingRef), gitresolver.IsGitReference(newRef)
+	if existingGit || newGit {
+		return existingGit && newGit && sameGitSource(existingRef, newRef)
+	}
+	existingRemote, newRemote := oci.IsRegistryReference(existingRef), oci.IsRegistryReference(newRef)
+	if !existingRemote || !newRemote {
+		return existingRemote == newRemote
+	}
+	return !repositoryMoved(existingRef, newRef)
+}
+
+// sameGitSource reports whether two git references point at the same
+// repository and path, ignoring the branch, tag, or commit.
+func sameGitSource(a, b string) bool {
+	refA, errA := gitresolver.ParseGitReference(a)
+	refB, errB := gitresolver.ParseGitReference(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return strings.TrimSuffix(refA.URL, ".git") == strings.TrimSuffix(refB.URL, ".git") &&
+		path.Clean(refA.Path) == path.Clean(refB.Path)
 }
 
 // mergeRequiredByOnly updates the lock entry so RequiredBy includes the

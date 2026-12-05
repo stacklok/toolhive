@@ -366,9 +366,11 @@ flowchart TD
    state. The transaction covers resolution, extraction, persistence,
    dependency changes, and compensation.
 
-3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference.
+3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference. For git installs, the `name` in `SKILL.md` must match the last segment of the `#path` fragment, or the repository name when there is no fragment; a skill resolved from the registry catalog must instead match the catalog entry's name. A mismatch fails with HTTP `422`.
 
-4. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
+4. **Replacing an installed skill**: Installing a skill that is already installed with different content is an upgrade only when the new content comes from the source the skill was installed from: the same git repository and path (any branch, tag, or commit), the same OCI registry and repository (any tag or digest), or the local OCI store. Content from any other source, including a `toolhive.requires` dependency, fails with HTTP `409 Conflict` and leaves the installed skill untouched; pass `--force` to replace it. `sync` and `upgrade` follow the lock file instead, and `upgrade` applies its own repository-change check (`--allow-ref-change`).
+
+5. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
 
 **Implementation:** `pkg/skills/skillsvc/install.go` (Install)
 
@@ -398,7 +400,8 @@ git://github.com/org/repo@main#skills/my-skill  # Branch + subdirectory
 2. Resolve authentication (`GITHUB_TOKEN` for github.com, `GITLAB_TOKEN` for gitlab.com — both host-scoped to prevent credential exfiltration; otherwise `GIT_TOKEN`, scoped by `GIT_TOKEN_HOSTS` — see [Git token scoping](#git-token-scoping))
 3. Clone the repository (2-minute timeout; shallow clone when a branch or tag is specified)
 4. Extract the skill directory files
-5. Validate and install as normal
+5. Check that the `SKILL.md` name matches the reference (see [Installation](#4-installation))
+6. Validate and install as normal
 
 **Security:** The resolver validates hosts against SSRF (no localhost, no private IPs, no numeric host names such as `127.1` or `2130706433`, unless in dev mode), validates refs against shell injection, and rejects path traversal.
 
@@ -773,6 +776,8 @@ The skills system applies defense-in-depth across multiple layers:
 
 ### Supply Chain
 - OCI artifact skill name must match the last path component of the OCI repository
+- Git `SKILL.md` name must match the git reference (path or repository name), or the catalog entry name for a registry-resolved install
+- An install whose content comes from a different source than the installed skill's fails with `409 Conflict` unless `--force` is set
 - Git authentication is host-scoped (GitHub token only sent to github.com; `GIT_TOKEN` scoped by `GIT_TOKEN_HOSTS`)
 - SSRF prevention: rejects localhost, literal private IPs and numeric host names (`127.1`, `0x7f.1`, `2130706433`, which system resolvers read as IPv4 addresses) in git references and in OCI registry hosts (install, content preview and upgrade), shared with the plugin service through `skills.ValidateOCIRegistryHost`
 - Content preview refuses cross-site browser requests (`Sec-Fetch-Site`)

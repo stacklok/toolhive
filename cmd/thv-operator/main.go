@@ -8,6 +8,7 @@ package main
 import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/app"
 	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
+	_ "github.com/stacklok/toolhive/pkg/container/builtin"             // registers runtimes
 	_ "github.com/stacklok/toolhive/pkg/secrets/clients"               // registers 1Password
 	_ "github.com/stacklok/toolhive/pkg/vmcp/discovery/environment"    // registers runtime workload discovery
 	_ "github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore"    // registers the optimizer tool store

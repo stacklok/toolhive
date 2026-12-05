@@ -24,7 +24,7 @@ const thv = "github.com/stacklok/toolhive/"
 
 // A trailing slash forbids the path and everything below it; otherwise the
 // match is exact, so light subpackages such as pkg/container/runtime pass.
-var heavyBackends = []string{
+var heavyModules = []string{
 	"k8s.io/client-go/",
 	"sigs.k8s.io/controller-runtime/",
 	"github.com/redis/go-redis/",
@@ -33,6 +33,9 @@ var heavyBackends = []string{
 	"github.com/ncruces/go-sqlite3/",
 	"github.com/docker/",
 	"github.com/moby/",
+}
+
+var heavyBackends = slices.Concat(heavyModules, []string{
 	thv + "pkg/workloads",
 	thv + "pkg/runner",
 	thv + "pkg/container",
@@ -40,7 +43,15 @@ var heavyBackends = []string{
 	thv + "pkg/vmcp/status",
 	thv + "pkg/vmcp/workloads",
 	thv + "pkg/vmcp/optimizer/internal/toolstore",
-}
+})
+
+var runtimeBackends = slices.Concat(heavyModules, []string{
+	thv + "pkg/container/docker/",
+	thv + "pkg/container/kubernetes/",
+	thv + "pkg/runner",
+	thv + "pkg/transport",
+	thv + "pkg/k8s",
+})
 
 var leafExtras = []string{
 	"github.com/1password/onepassword-sdk-go/",
@@ -61,6 +72,9 @@ var guarded = map[string][]string{
 	"pkg/fileutils":       leaf,
 	"pkg/workloads/types": leaf,
 	"pkg/oauthproto":      leaf,
+
+	"pkg/container":          runtimeBackends,
+	"pkg/workloads/statuses": runtimeBackends,
 
 	"pkg/vmcp":                            heavyBackends,
 	"pkg/vmcp/aggregator":                 heavyBackends,

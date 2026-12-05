@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: toolhive-release
 description: Creates ToolHive release PRs by analyzing commits since the last release, categorizing changes, recommending semantic version bump type (major/minor/patch), and triggering the release workflow. Use when cutting a release, preparing a new version, checking what changed since last release, or when the user mentions "release", "version bump", or "cut a release".
 ---

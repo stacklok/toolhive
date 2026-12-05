@@ -92,6 +92,15 @@ tasks:
     cmds:
       - go run github.com/norwoodj/helm-docs/cmd/helm-docs@{{.HELM_DOCS_VERSION}} --chart-search-root=deploy/charts
 
+  helm-check:
+    desc: Validate operator chart changes (render, ct lint, generated docs, unit tests)
+    cmds:
+      - helm template test deploy/charts/operator > /dev/null
+      - ct lint --config ct.yaml
+      # Regenerates the chart READMEs; commit any change it makes.
+      - task: helm-docs
+      - task: helm-unittest
+
   helm-unittest:
     desc: Run helm-unittest suites against the Helm charts
     vars:

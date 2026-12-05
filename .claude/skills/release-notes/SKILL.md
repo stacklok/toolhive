@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: release-notes
 description: Generates polished GitHub release notes for a ToolHive release by analyzing every merged PR, cross-referencing linked issues, dispatching expert agents to assess breaking changes, and producing a formatted release body. Use when the user provides a GitHub release URL, tag name, or says "release notes".
 ---

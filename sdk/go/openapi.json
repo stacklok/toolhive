@@ -1101,19 +1101,19 @@
         "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
         "properties": {
           "access_token_path": {
-            "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+            "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it falls back to the top-level access_token.",
             "type": "string"
           },
           "expires_in_path": {
-            "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+            "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token.",
             "type": "string"
           },
           "refresh_token_path": {
-            "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+            "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. At sign-in, a refresh token,\nexpiry or scope missing at its path is left unset rather than taken from\nthe top level of the response.",
             "type": "string"
           },
           "scope_path": {
-            "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+            "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").",
             "type": "string"
           }
         },

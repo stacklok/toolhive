@@ -4,6 +4,7 @@
 package upstream
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -30,6 +31,8 @@ func TestRewriteTokenResponse(t *testing.T) {
 		name    string
 		body    string
 		mapping *TokenResponseMapping
+		strict  bool
+		wantErr bool
 		check   func(t *testing.T, result map[string]any)
 	}{
 		{
@@ -114,13 +117,110 @@ func TestRewriteTokenResponse(t *testing.T) {
 				t.Helper()
 			},
 		},
+		{
+			name:    "invalid JSON returns body unchanged when the access token is required",
+			body:    `access_token=tok&token_type=bearer`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "access_token"},
+			strict:  true,
+			check: func(t *testing.T, _ map[string]any) {
+				t.Helper()
+			},
+		},
+		{
+			name:    "missing access token path keeps top-level token when not required",
+			body:    `{"access_token": "xoxb-bot", "token_type": "bot", "authed_user": {"id": "U1234"}}`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "xoxb-bot", result["access_token"])
+				assert.Equal(t, "Bearer", result["token_type"])
+			},
+		},
+		{
+			name:    "missing access token path fails when required",
+			body:    `{"access_token": "xoxb-bot", "token_type": "bot", "authed_user": {"id": "U1234"}}`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			strict:  true,
+			wantErr: true,
+		},
+		{
+			name: "present access token path is used when required",
+			body: `{"access_token": "xoxb-bot", "authed_user": {"access_token": "xoxp-user"}}`,
+			mapping: &TokenResponseMapping{
+				AccessTokenPath: "authed_user.access_token",
+			},
+			strict: true,
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "xoxp-user", result["access_token"])
+			},
+		}, {
+			name: "unset paths default to the fields next to a nested access token",
+			body: `{"access_token": "xoxb-bot", "refresh_token": "xoxe-bot", "expires_in": 100, "scope": "bot:scope",
+				"authed_user": {"access_token": "xoxp-user", "refresh_token": "xoxe-user", "expires_in": 200, "scope": "user:scope"}}`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			strict:  true,
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "xoxp-user", result["access_token"])
+				assert.Equal(t, "xoxe-user", result["refresh_token"])
+				assert.Equal(t, float64(200), result["expires_in"])
+				assert.Equal(t, "user:scope", result["scope"])
+			},
+		},
+		{
+			name: "strict drops top-level fields the mapping does not resolve",
+			body: `{"access_token": "xoxb-bot", "refresh_token": "xoxe-bot", "expires_in": 100, "scope": "bot:scope",
+				"authed_user": {"access_token": "xoxp-user"}}`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			strict:  true,
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "xoxp-user", result["access_token"])
+				assert.NotContains(t, result, "refresh_token")
+				assert.NotContains(t, result, "expires_in")
+				assert.NotContains(t, result, "scope")
+			},
+		},
+		{
+			name: "strict keeps top-level fields whose path is configured as top-level",
+			body: `{"refresh_token": "top-refresh", "expires_in": 100, "authed_user": {"access_token": "xoxp-user"}}`,
+			mapping: &TokenResponseMapping{
+				AccessTokenPath:  "authed_user.access_token",
+				RefreshTokenPath: "refresh_token",
+				ExpiresInPath:    "expires_in",
+			},
+			strict: true,
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "top-refresh", result["refresh_token"])
+				assert.Equal(t, float64(100), result["expires_in"])
+			},
+		},
+		{
+			name:    "not strict falls back to top-level fields the mapping does not resolve",
+			body:    `{"access_token": "xoxp-refreshed", "refresh_token": "xoxe-next", "expires_in": 100}`,
+			mapping: &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			check: func(t *testing.T, result map[string]any) {
+				t.Helper()
+				assert.Equal(t, "xoxp-refreshed", result["access_token"])
+				assert.Equal(t, "xoxe-next", result["refresh_token"])
+				assert.Equal(t, float64(100), result["expires_in"])
+			},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result := rewriteTokenResponse([]byte(tt.body), tt.mapping)
+			result, err := rewriteTokenResponse([]byte(tt.body), tt.mapping, tt.strict)
+			if tt.wantErr {
+				require.ErrorContains(t, err, tt.mapping.AccessTokenPath)
+				assert.Nil(t, result)
+				return
+			}
+			require.NoError(t, err)
 
 			var parsed map[string]any
 			if err := json.Unmarshal(result, &parsed); err != nil {
@@ -250,11 +350,25 @@ func TestTokenResponseRewriter_ErrorResponse(t *testing.T) {
 	assert.Equal(t, "invalid_grant", parsed["error"])
 }
 
-func TestPathOrDefault(t *testing.T) {
+func TestMappedFieldPath(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "custom.path", pathOrDefault("custom.path", "default"))
-	assert.Equal(t, "default", pathOrDefault("", "default"))
+	tests := []struct {
+		path, accessTokenPath, want string
+	}{
+		{"custom.path", "authed_user.access_token", "custom.path"},
+		{"", "authed_user.access_token", "authed_user.refresh_token"},
+		{"", "a.b.token", "a.b.refresh_token"},
+		{"", "access_token", "refresh_token"},
+		{"", "custom_token", "refresh_token"},
+		{"", "access_token|@upstreamjwt|sub", "refresh_token"},
+		{"", `data\.v1.token`, "refresh_token"},
+		{"", ".token", "refresh_token"},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, mappedFieldPath(tt.path, tt.accessTokenPath, "refresh_token"),
+			"path=%q accessTokenPath=%q", tt.path, tt.accessTokenPath)
+	}
 }
 
 func TestOAuth2Config_Validate_TokenResponseMapping(t *testing.T) {
@@ -483,4 +597,118 @@ func TestWrapHTTPClientForTokenExchange_BothNil(t *testing.T) {
 	result, rewriter := wrapHTTPClientForTokenExchange(original, nil, nil, "https://example.com/token")
 	assert.Same(t, original, result)
 	assert.Nil(t, rewriter)
+}
+
+// TestBaseOAuth2Provider_TokenResponseMapping_AccessTokenPath covers how the
+// code exchange and refresh treat a response that has nothing at the
+// configured access token path but carries a different access_token at the top
+// level, the shape Slack returns when the app's bot token is issued instead of
+// the user's token.
+func TestBaseOAuth2Provider_TokenResponseMapping_AccessTokenPath(t *testing.T) {
+	t.Parallel()
+
+	const (
+		userAndBotTokens = `{"ok":true,"access_token":"xoxb-bot","token_type":"bot",` +
+			`"authed_user":{"id":"U1234","access_token":"xoxp-user","token_type":"user"}}`
+		rotatingTokens = `{"ok":true,"access_token":"xoxb-bot","token_type":"bot","refresh_token":"xoxe-bot",` +
+			`"authed_user":{"id":"U1234","access_token":"xoxp-user","token_type":"user","refresh_token":"xoxe-user"}}`
+		botRefreshOnly = `{"ok":true,"access_token":"xoxb-bot","token_type":"bot","refresh_token":"xoxe-bot",` +
+			`"authed_user":{"id":"U1234","access_token":"xoxp-user","token_type":"user"}}`
+		botTokenOnly = `{"ok":true,"access_token":"xoxb-bot","token_type":"bot","authed_user":{"id":"U1234"}}`
+		noToken      = `{"ok":true,"authed_user":{"id":"U1234"}}`
+		flatRefresh  = `{"ok":true,"access_token":"xoxp-refreshed","token_type":"user","refresh_token":"xoxe-next"}`
+	)
+
+	tests := []struct {
+		name             string
+		refresh          bool
+		body             string
+		wantAccessToken  string
+		wantRefreshToken string
+		wantErr          string
+	}{
+		{
+			name:            "code exchange uses the token at the configured path",
+			body:            userAndBotTokens,
+			wantAccessToken: "xoxp-user",
+		},
+		{
+			name:             "code exchange takes the refresh token next to the access token",
+			body:             rotatingTokens,
+			wantAccessToken:  "xoxp-user",
+			wantRefreshToken: "xoxe-user",
+		},
+		{
+			name:            "code exchange ignores a top-level refresh token",
+			body:            botRefreshOnly,
+			wantAccessToken: "xoxp-user",
+		},
+		{
+			name:    "code exchange fails when only a top-level token is present",
+			body:    botTokenOnly,
+			wantErr: `no access token at the configured path "authed_user.access_token"`,
+		},
+		{
+			name:    "code exchange fails when no token is present",
+			body:    noToken,
+			wantErr: `no access token at the configured path "authed_user.access_token"`,
+		},
+		{
+			name:            "refresh uses the token at the configured path",
+			refresh:         true,
+			body:            userAndBotTokens,
+			wantAccessToken: "xoxp-user",
+		},
+		{
+			name:             "refresh accepts top-level tokens when the paths are absent",
+			refresh:          true,
+			body:             flatRefresh,
+			wantAccessToken:  "xoxp-refreshed",
+			wantRefreshToken: "xoxe-next",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mock := newMockOAuth2Server()
+			t.Cleanup(mock.Close)
+			mock.tokenHandler = tokenEndpointHandler(tt.body)
+
+			provider, err := NewOAuth2Provider(&OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:     "test-client",
+					ClientSecret: "test-secret",
+					RedirectURI:  "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint: mock.URL + "/authorize",
+				TokenEndpoint:         mock.URL + "/token",
+				TokenResponseMapping:  &TokenResponseMapping{AccessTokenPath: "authed_user.access_token"},
+			})
+			require.NoError(t, err)
+
+			tokens, err := func() (*Tokens, error) {
+				if tt.refresh {
+					return provider.RefreshTokens(context.Background(), "xoxe-refresh", "")
+				}
+				result, err := provider.exchangeCodeForTokens(context.Background(), "test-code", "test-verifier")
+				if err != nil {
+					return nil, err
+				}
+				return result.tokens, nil
+			}()
+
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Nil(t, tokens)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAccessToken, tokens.AccessToken)
+			if !tt.refresh || tt.wantRefreshToken != "" {
+				assert.Equal(t, tt.wantRefreshToken, tokens.RefreshToken)
+			}
+		})
+	}
 }

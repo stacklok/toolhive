@@ -6,9 +6,11 @@ package upstream
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/tidwall/gjson"
 )
@@ -30,6 +32,12 @@ import (
 // operator-actionable diagnostics (path names, type descriptions) without
 // re-reading the response body.
 //
+// When strictMapping is set, every mapped field comes only from its mapped
+// path: a response that has nothing at mapping.AccessTokenPath fails the round
+// trip, and a refresh token, expiry or scope missing at its path is dropped
+// rather than taken from the top level of the response. The authorization code
+// exchange sets it; refresh leaves it unset.
+//
 // Single-use contract: each instance handles exactly one token exchange and
 // must not be shared across goroutines or reused for multiple exchanges. The
 // caller reads extractedIdentity and extractionErr after Exchange returns —
@@ -42,6 +50,8 @@ type tokenResponseRewriter struct {
 	tokenURL          string
 	extractedIdentity *partialIdentity
 	extractionErr     error
+
+	strictMapping bool
 }
 
 // RoundTrip intercepts HTTP responses from the token endpoint and rewrites
@@ -92,11 +102,12 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 
 	// Only run the field-rewrite step when a mapping is configured.
 	// When mapping is nil (e.g. only identityCfg is set), pass the body through unchanged.
-	var rewritten []byte
+	rewritten := body
 	if t.mapping != nil {
-		rewritten = rewriteTokenResponse(body, t.mapping)
-	} else {
-		rewritten = body
+		rewritten, err = rewriteTokenResponse(body, t.mapping, t.strictMapping)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
@@ -109,17 +120,28 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 // and produces a new JSON object with standard OAuth 2.0 top-level field names.
 // Fields that already exist at the top level and aren't overridden by the
 // mapping are preserved.
-func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping) []byte {
+//
+// An unset refresh token, expiry or scope path defaults to the field next to
+// the access token (see mappedFieldPath).
+//
+// When strict is true, the mapped fields come only from their paths: nothing
+// at mapping.AccessTokenPath is an error, and a refresh token, expiry or scope
+// missing at a path other than its top-level name is removed rather than kept.
+// A provider such as Slack puts a different credential at the top level (the
+// app's bot token and its refresh token) next to the mapped one (the user's).
+func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping, strict bool) ([]byte, error) {
 	// Start with the original response to preserve any extra fields
 	var original map[string]any
 	if err := json.Unmarshal(body, &original); err != nil {
 		// If we can't parse, return as-is and let oauth2 library handle the error
-		return body
+		return body, nil
 	}
 
 	// Extract and set mapped fields at the top level
 	if v := gjson.GetBytes(body, mapping.AccessTokenPath); v.Exists() {
 		original["access_token"] = v.String()
+	} else if strict {
+		return nil, fmt.Errorf("token response has no access token at the configured path %q", mapping.AccessTokenPath)
 	}
 
 	// Always set token_type to "Bearer" for the oauth2 library.
@@ -128,29 +150,40 @@ func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping) []byte {
 	// the original token_type value is not meaningful for standard validation.
 	original["token_type"] = "Bearer"
 
-	if path := pathOrDefault(mapping.RefreshTokenPath, "refresh_token"); path != "" {
-		if v := gjson.GetBytes(body, path); v.Exists() {
-			original["refresh_token"] = v.String()
+	// dropUnmapped removes a top-level field the mapping did not resolve, so a
+	// strict exchange never keeps another credential's value for it.
+	dropUnmapped := func(field, path string) {
+		if strict && path != field {
+			delete(original, field)
 		}
 	}
 
-	if path := pathOrDefault(mapping.ExpiresInPath, "expires_in"); path != "" {
-		if v := gjson.GetBytes(body, path); v.Exists() && v.Int() > 0 {
-			original["expires_in"] = v.Int()
-		}
+	refreshPath := mappedFieldPath(mapping.RefreshTokenPath, mapping.AccessTokenPath, "refresh_token")
+	if v := gjson.GetBytes(body, refreshPath); v.Exists() {
+		original["refresh_token"] = v.String()
+	} else {
+		dropUnmapped("refresh_token", refreshPath)
 	}
 
-	if path := pathOrDefault(mapping.ScopePath, "scope"); path != "" {
-		if v := gjson.GetBytes(body, path); v.Exists() {
-			original["scope"] = v.String()
-		}
+	expiresPath := mappedFieldPath(mapping.ExpiresInPath, mapping.AccessTokenPath, "expires_in")
+	if v := gjson.GetBytes(body, expiresPath); v.Exists() && v.Int() > 0 {
+		original["expires_in"] = v.Int()
+	} else {
+		dropUnmapped("expires_in", expiresPath)
+	}
+
+	scopePath := mappedFieldPath(mapping.ScopePath, mapping.AccessTokenPath, "scope")
+	if v := gjson.GetBytes(body, scopePath); v.Exists() {
+		original["scope"] = v.String()
+	} else {
+		dropUnmapped("scope", scopePath)
 	}
 
 	rewritten, err := json.Marshal(original)
 	if err != nil {
-		return body
+		return body, nil
 	}
-	return rewritten
+	return rewritten, nil
 }
 
 // wrapHTTPClientForTokenExchange wraps an HTTP client's transport with a
@@ -187,10 +220,18 @@ func wrapHTTPClientForTokenExchange(
 	return &wrapped, rewriter
 }
 
-// pathOrDefault returns the path if non-empty, otherwise returns the default.
-func pathOrDefault(path, defaultPath string) string {
+// mappedFieldPath returns the configured path for field, or its default:
+// the field next to the access token when accessTokenPath is a plain nested
+// path (authed_user.access_token gives authed_user.refresh_token), else the
+// top-level field name. Paths with gjson modifiers, wildcards or escapes get
+// the top-level default.
+func mappedFieldPath(path, accessTokenPath, field string) string {
 	if path != "" {
 		return path
 	}
-	return defaultPath
+	i := strings.LastIndex(accessTokenPath, ".")
+	if i <= 0 || strings.ContainsAny(accessTokenPath, `\|@#*?!`) {
+		return field
+	}
+	return accessTokenPath[:i+1] + field
 }

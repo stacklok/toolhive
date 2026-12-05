@@ -225,15 +225,21 @@ type OAuth2Config struct {
 // OAuth token endpoint responses using gjson dot-notation paths.
 type TokenResponseMapping struct {
 	// AccessTokenPath is the gjson path to the access token (required).
+	// The authorization code exchange fails when nothing exists at this path;
+	// a refresh response without it falls back to the top-level access_token.
 	AccessTokenPath string
 
-	// ScopePath is the gjson path to the scope. Defaults to "scope".
+	// ScopePath is the gjson path to the scope. Defaults to "scope" next to the
+	// access token (see mappedFieldPath).
 	ScopePath string
 
-	// RefreshTokenPath is the gjson path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the gjson path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. The authorization code exchange
+	// leaves a refresh token, expiry or scope missing at its path unset.
 	RefreshTokenPath string
 
-	// ExpiresInPath is the gjson path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the gjson path to the expires_in value. Defaults to
+	// "expires_in" next to the access token.
 	ExpiresInPath string
 }
 
@@ -914,6 +920,14 @@ func (p *BaseOAuth2Provider) exchangeCodeForTokensWith(
 	httpClient, rewriter := wrapHTTPClientForTokenExchange(
 		p.httpClient, p.config.TokenResponseMapping, p.config.IdentityFromToken, tokenURL,
 	)
+	if rewriter != nil {
+		// The authorization request passes through the user's browser, so the
+		// user can change what the provider issues. Mapped fields come only
+		// from their paths here: an access token path that does not resolve
+		// fails the exchange, and no top-level refresh token, expiry or scope
+		// stands in for a mapped one.
+		rewriter.strictMapping = true
+	}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	// Build exchange options
@@ -991,6 +1005,9 @@ func (p *BaseOAuth2Provider) refreshTokensWith(ctx context.Context, state *clien
 	// in the initial auth-code response and is omitted on refresh. Identity is
 	// cached at auth-code time and read from session storage on subsequent requests.
 	// The rewriter is discarded because refresh does not produce identity.
+	// A missing access token path is tolerated here: the refresh token already
+	// fixes whose token comes back, and providers may answer a refresh with the
+	// standard top-level shape.
 	httpClient, _ := wrapHTTPClientForTokenExchange(p.httpClient, p.config.TokenResponseMapping, nil, client.Endpoint.TokenURL)
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 

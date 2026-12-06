@@ -1180,6 +1180,9 @@ spec:
                   upstreamProviders:
                     items:
                       properties:
+                        displayName:
+                          maxLength: 80
+                          type: string
                         name:
                           maxLength: 63
                           minLength: 1
@@ -4066,6 +4069,19 @@ spec:
                         rule fails admission instead of silently demanding the OAuth2 shape. When
                         adding a new type, extend both this rule and validateUpstreamProvider.
                       properties:
+                        displayName:
+                          description: |-
+                            DisplayName is an optional human-readable label for this upstream, shown to
+                            end users on the consent page ("You will sign in with ... next.") in place
+                            of Name. The page presents it as trusted text, so anyone allowed to edit
+                            this resource controls what users are told about where they sign in.
+                            It is display-only: never compared, used for routing, or persisted by the
+                            auth server, so it can change without invalidating sessions or remembered
+                            consent. The page strips control and format characters and trims
+                            whitespace at render time; when the result is empty, it shows Name.
+                            The maximum length matches the cap the consent page applies.
+                          maxLength: 80
+                          type: string
                         name:
                           description: |-
                             Name uniquely identifies this upstream provider.

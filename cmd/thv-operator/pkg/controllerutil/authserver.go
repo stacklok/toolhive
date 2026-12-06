@@ -1553,8 +1553,9 @@ func buildUpstreamRunConfig(
 ) (*authserver.UpstreamRunConfig, error) {
 	provider := b.Provider
 	config := &authserver.UpstreamRunConfig{
-		Name: provider.Name,
-		Type: authserver.UpstreamProviderType(provider.Type),
+		Name:        provider.Name,
+		DisplayName: provider.DisplayName,
+		Type:        authserver.UpstreamProviderType(provider.Type),
 	}
 
 	switch provider.Type {

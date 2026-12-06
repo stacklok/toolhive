@@ -1819,6 +1819,19 @@ type UpstreamProviderConfig struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`
 	Name string `json:"name"`
 
+	// DisplayName is an optional human-readable label for this upstream, shown to
+	// end users on the consent page ("You will sign in with ... next.") in place
+	// of Name. The page presents it as trusted text, so anyone allowed to edit
+	// this resource controls what users are told about where they sign in.
+	// It is display-only: never compared, used for routing, or persisted by the
+	// auth server, so it can change without invalidating sessions or remembered
+	// consent. The page strips control and format characters and trims
+	// whitespace at render time; when the result is empty, it shows Name.
+	// The maximum length matches the cap the consent page applies.
+	// +kubebuilder:validation:MaxLength=80
+	// +optional
+	DisplayName string `json:"displayName,omitempty"`
+
 	// Type specifies the provider type: "oidc" or "oauth2"
 	// +kubebuilder:validation:Enum=oidc;oauth2
 	// +kubebuilder:validation:Required

@@ -219,6 +219,104 @@ func TestInstallWithExtraction(t *testing.T) {
 		assert.Contains(t, err.Error(), `already installed from "ghcr.io/test/my-skill:v1"`)
 	})
 
+	t.Run("same digest from another OCI repository with a new client conflicts without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		pr.EXPECT().GetSkillPath("opencode", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "b"), nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// No Extract or Update: the record must keep its original source.
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(skillsmocks.NewMockInstaller(ctrl)))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/other/my-skill:v1",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Clients:   []string{"claude-code", "opencode"},
+		})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+		assert.Contains(t, err.Error(), `already installed from "ghcr.io/test/my-skill:v1"`)
+	})
+
+	t.Run("same digest from another OCI repository with metadata refresh conflicts without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// No Update: the record must keep its original source.
+
+		svc := New(store, WithPathResolver(pr))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:            "my-skill",
+			Reference:       "ghcr.io/other/my-skill:v1",
+			LayerData:       layerData,
+			Digest:          "sha256:abc",
+			RefreshMetadata: true,
+		})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	})
+
+	t.Run("same digest from the same OCI repository adds a client", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+		inst := skillsmocks.NewMockInstaller(ctrl)
+
+		dirB := filepath.Join(t.TempDir(), "b")
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		pr.EXPECT().GetSkillPath("opencode", "my-skill", skills.ScopeUser, "").Return(dirB, nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		inst.EXPECT().Extract(layerData, dirB, false).Return(&skills.ExtractResult{SkillDir: dirB, Files: 1}, nil)
+		store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, sk skills.InstalledSkill) error {
+				assert.Equal(t, "ghcr.io/test/my-skill:latest", sk.Reference)
+				assert.ElementsMatch(t, []string{"claude-code", "opencode"}, sk.Clients)
+				return nil
+			})
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(inst))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/test/my-skill:latest",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Clients:   []string{"claude-code", "opencode"},
+		})
+		require.NoError(t, err)
+	})
+
 	t.Run("unmanaged directory refused without force", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

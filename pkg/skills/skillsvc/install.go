@@ -309,12 +309,16 @@ func validateExpectedCanonicalName(opts skills.InstallOptions) error {
 	)
 }
 
-// checkReplaceSource rejects replacing an installed skill's content with
-// content from a different source unless the caller set Force. A digest
-// change counts as an upgrade only when it comes from the source the skill
-// was installed from; otherwise any install that resolves to the same skill
-// name — another git repository, another OCI repository, a dependency —
-// would overwrite that skill's files in every client directory. Lock-driven
+// checkReplaceSource rejects installing over an installed skill from a
+// different source unless the caller set Force. A digest change counts as
+// an upgrade only when it comes from the source the skill was installed
+// from; otherwise any install that resolves to the same skill name — another
+// git repository, another OCI repository, a dependency — would overwrite
+// that skill's files in every client directory. The check applies when the
+// digest is unchanged too: forks share commits and registries share
+// manifests, and accepting the same content from another source would
+// re-point the recorded source, so a later install from it would count as
+// an upgrade. Lock-driven
 // installs (sync, upgrade) are exempt: the lock entry, not the store record,
 // decides where their content comes from, and upgrade applies its own
 // repository-change check. Returns a 409 httperr on a source change.

@@ -53,6 +53,13 @@ func (s *service) dispatchExtraction(
 	clientTypes []string,
 	clientDirs map[string]string,
 ) (*skills.InstallResult, error) {
+	// Checked before the no-op and same-digest paths too: the same digest
+	// from another repository would otherwise re-point the record's source.
+	if storeErr == nil {
+		if err := checkReplaceSource(existing, opts); err != nil {
+			return nil, err
+		}
+	}
 	if !opts.SyncRestore && isExtractionNoOp(existing, storeErr, opts, clientTypes) {
 		if !opts.RefreshMetadata {
 			return &skills.InstallResult{Skill: existing}, nil
@@ -71,9 +78,6 @@ func (s *service) dispatchExtraction(
 	}
 
 	if storeErr == nil {
-		if err := checkReplaceSource(existing, opts); err != nil {
-			return nil, err
-		}
 		return s.installExtractionUpgradeDigest(ctx, opts, scope, existing, clientTypes, clientDirs)
 	}
 

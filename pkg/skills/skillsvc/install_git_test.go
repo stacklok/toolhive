@@ -409,6 +409,92 @@ func TestApplyGitInstallExistingRefreshMetadataPreservesManaged(t *testing.T) {
 	assert.Equal(t, opts.Reference, result.Skill.Reference)
 }
 
+func TestApplyGitInstallExistingSameCommitChecksSource(t *testing.T) {
+	t.Parallel()
+
+	existing := installedGitSkill(testCommitHash)
+	files := gitResolveResult("my-skill", testCommitHash).Files
+
+	tests := []struct {
+		name      string
+		opts      skills.InstallOptions
+		clients   []string
+		wantCode  int
+		wantWrite bool
+	}{
+		{
+			name:     "another repository adding a client conflicts",
+			opts:     skills.InstallOptions{Reference: "git://github.com/other/my-skill@" + testCommitHash, Clients: []string{"claude-code", "opencode"}},
+			clients:  []string{"claude-code", "opencode"},
+			wantCode: http.StatusConflict,
+		},
+		{
+			name:     "another repository refreshing metadata conflicts",
+			opts:     skills.InstallOptions{Reference: "git://github.com/other/my-skill@" + testCommitHash, RefreshMetadata: true},
+			clients:  []string{"claude-code"},
+			wantCode: http.StatusConflict,
+		},
+		{
+			name:     "another repository with every client present conflicts",
+			opts:     skills.InstallOptions{Reference: "git://github.com/other/my-skill@" + testCommitHash},
+			clients:  []string{"claude-code"},
+			wantCode: http.StatusConflict,
+		},
+		{
+			name:      "the same repository adds a client",
+			opts:      skills.InstallOptions{Reference: "git://github.com/test/my-skill@" + testCommitHash, Clients: []string{"claude-code", "opencode"}},
+			clients:   []string{"claude-code", "opencode"},
+			wantWrite: true,
+		},
+		{
+			name:      "another repository adds a client with force",
+			opts:      skills.InstallOptions{Reference: "git://github.com/other/my-skill@" + testCommitHash, Clients: []string{"claude-code", "opencode"}, Force: true},
+			clients:   []string{"claude-code", "opencode"},
+			wantWrite: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			store := storemocks.NewMockSkillStore(ctrl)
+			if tt.wantWrite {
+				store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, sk skills.InstalledSkill) error {
+						assert.Equal(t, tt.opts.Reference, sk.Reference)
+						return nil
+					})
+			}
+			// With no Update expected, any store write fails the test: the
+			// record must keep its original source.
+
+			base := t.TempDir()
+			clientDirs := map[string]string{
+				"claude-code": filepath.Join(base, "claude", "my-skill"),
+				"opencode":    filepath.Join(base, "opencode", "my-skill"),
+			}
+			opts := tt.opts
+			opts.Name = "my-skill"
+			opts.Digest = testCommitHash
+
+			_, err := (&service{store: store}).applyGitInstallExisting(
+				t.Context(), opts, skills.ScopeUser, existing, tt.clients, clientDirs, files,
+			)
+			if tt.wantCode != 0 {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantCode, httperr.Code(err))
+				assert.Contains(t, err.Error(), `already installed from "git://github.com/test/my-skill"`)
+				_, statErr := os.Stat(clientDirs["opencode"])
+				assert.True(t, os.IsNotExist(statErr), "no files may be written for a new client")
+				return
+			}
+			require.NoError(t, err)
+			_, statErr := os.Stat(filepath.Join(clientDirs["opencode"], "SKILL.md"))
+			assert.NoError(t, statErr)
+		})
+	}
+}
+
 func TestInstallFromGitGroupRegistrationRollback(t *testing.T) {
 	t.Parallel()
 

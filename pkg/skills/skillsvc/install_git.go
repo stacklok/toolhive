@@ -180,6 +180,13 @@ func (s *service) applyGitInstallExisting(
 	clientDirs map[string]string,
 	files []gitresolver.FileEntry,
 ) (*skills.InstallResult, error) {
+	// Checked before every branch, not only on a commit change: a fork shares
+	// the original's commits, so the same commit from another repository
+	// would otherwise re-point the record's source while adding clients or
+	// refreshing metadata.
+	if err := checkReplaceSource(existing, opts); err != nil {
+		return nil, err
+	}
 	// SyncRestore forces the same full re-extraction path as a digest
 	// change: sync repairs on-disk drift that happened without the pinned
 	// digest changing, so the "same digest means content is already
@@ -224,8 +231,8 @@ func (s *service) applyGitInstallExisting(
 }
 
 // applyGitInstallUpgrade rewrites an existing git skill in every client
-// directory it is installed in plus the requested ones, after checking that
-// the new content comes from the source the skill was installed from.
+// directory it is installed in plus the requested ones. The caller has
+// already checked that the content comes from the skill's install source.
 func (s *service) applyGitInstallUpgrade(
 	ctx context.Context,
 	opts skills.InstallOptions,
@@ -235,9 +242,6 @@ func (s *service) applyGitInstallUpgrade(
 	clientDirs map[string]string,
 	files []gitresolver.FileEntry,
 ) (*skills.InstallResult, error) {
-	if err := checkReplaceSource(existing, opts); err != nil {
-		return nil, err
-	}
 	allClients, allDirs, err := s.expandToExistingClients(
 		existing.Clients, clientTypes, clientDirs, opts.Name, scope, opts.ProjectRoot)
 	if err != nil {

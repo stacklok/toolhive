@@ -673,6 +673,16 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
+#### Failed Audit Writes
+
+When a tool or workflow audit record cannot be fully written, ToolHive emits
+`failed to write audit event` to stderr and increments the OpenTelemetry
+`stacklok.audit.write.failures` counter (when metrics are collected). The
+failure signal does not include audit data or the writer's error text. Writes
+are not retried, and a failing sink does not change the MCP response or stop
+workflow execution. Monitor stderr or alert on the counter to detect missing
+records.
+
 #### Rotating the Log File
 
 Every auditor in a process whose `logFile` names the same path writes through one shared file handle. Paths are compared as absolute paths, so `/var/log/./audit.log` and `/var/log/audit.log` match, and a relative `logFile` is resolved against the working directory when the auditor is created. Symlinks are not resolved, so use one spelling of the path everywhere. A program that embeds ToolHive, for example one that runs the vMCP in-process, can rotate the file by renaming it and then calling `audit.ReopenLogFile(path)`:

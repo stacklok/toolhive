@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
@@ -15,6 +16,7 @@ import (
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/groups"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 // Client represents a registered ToolHive client.
@@ -39,7 +41,9 @@ type Manager interface {
 	// UnregisterClients unregisters multiple clients from ToolHive for the specified workloads.
 	UnregisterClients(ctx context.Context, clients []Client, workloads []core.Workload) error
 	// AddServerToClients adds an MCP server to the appropriate client configurations.
-	AddServerToClients(ctx context.Context, serverName, serverURL, transportType, group string) error
+	AddServerToClients(
+		ctx context.Context, serverName, serverURL, transportType string, proxyMode types.ProxyMode, group string,
+	) error
 	// RemoveServerFromClients removes an MCP server from the appropriate client configurations.
 	RemoveServerFromClients(ctx context.Context, serverName, group string) error
 }
@@ -167,7 +171,7 @@ func (m *defaultManager) UnregisterClients(_ context.Context, clients []Client, 
 // If the workload belongs to a group, only clients registered with that group are updated.
 // If the workload has no group, all registered clients are updated (backward compatibility).
 func (m *defaultManager) AddServerToClients(
-	ctx context.Context, serverName, serverURL, transportType, group string,
+	ctx context.Context, serverName, serverURL, transportType string, proxyMode types.ProxyMode, group string,
 ) error {
 	targetClients := m.getTargetClients(ctx, serverName, group)
 
@@ -178,7 +182,7 @@ func (m *defaultManager) AddServerToClients(
 
 	// Add the server to each target client
 	for _, clientName := range targetClients {
-		if err := m.updateClientWithServer(clientName, serverName, serverURL, transportType); err != nil {
+		if err := m.updateClientWithServer(ClientApp(clientName), serverName, serverURL, transportType, proxyMode); err != nil {
 			slog.Warn("failed to update client", "client", clientName, "error", err)
 		}
 	}
@@ -217,13 +221,11 @@ func (m *defaultManager) addWorkloadsToClient(clientType ClientApp, workloads []
 	for _, workload := range workloads {
 		// Use the common update function (creates config if needed)
 		err := m.updateClientWithServer(
-			string(clientType), workload.Name, workload.URL, string(workload.TransportType),
+			clientType, workload.Name, workload.URL, string(workload.TransportType), types.ProxyMode(workload.ProxyMode),
 		)
 		if err != nil {
 			return fmt.Errorf("failed to add workload %s to client %s: %w", workload.Name, clientType, err)
 		}
-
-		slog.Debug("added mcp server to client", "server", workload.Name, "client", clientType)
 	}
 
 	return nil
@@ -270,12 +272,27 @@ func (*defaultManager) removeServerFromClient(clientName ClientApp, serverName s
 }
 
 // updateClientWithServer updates a single client with an MCP server configuration, creating config if needed
-func (*defaultManager) updateClientWithServer(clientName, serverName, serverURL, transportType string) error {
-	clientConfig, err := FindClientConfig(ClientApp(clientName))
+func (*defaultManager) updateClientWithServer(
+	clientName ClientApp, serverName, serverURL, transportType string, proxyMode types.ProxyMode,
+) error {
+	manager, err := NewClientManager()
+	if err != nil {
+		return fmt.Errorf("failed to initialize client configuration manager: %w", err)
+	}
+
+	// Eligibility is based on the proxy endpoint, not the backend transport.
+	effectiveMode := types.EffectiveProxyMode(types.TransportType(transportType), proxyMode)
+	if cfg := manager.lookupClientAppConfig(clientName); cfg != nil && slices.Contains(cfg.UnsupportedProxyModes, effectiveMode) {
+		slog.Warn("skipping MCP server registration: client does not support this transport; use Streamable HTTP",
+			"client", clientName, "server", serverName, "transport", effectiveMode)
+		return nil
+	}
+
+	clientConfig, err := manager.FindClientConfig(clientName)
 	if err != nil {
 		if errors.Is(err, ErrConfigFileNotFound) {
 			// Create a new client configuration if it doesn't exist
-			clientConfig, err = CreateClientConfig(ClientApp(clientName))
+			clientConfig, err = manager.CreateClientConfig(clientName)
 			if err != nil {
 				return fmt.Errorf("failed to create client configuration for %s: %w", clientName, err)
 			}
@@ -286,7 +303,7 @@ func (*defaultManager) updateClientWithServer(clientName, serverName, serverURL,
 
 	slog.Debug("updating client configuration", "path", clientConfig.Path)
 
-	if err := Upsert(*clientConfig, serverName, serverURL, transportType); err != nil {
+	if err := manager.Upsert(*clientConfig, serverName, serverURL, transportType); err != nil {
 		return fmt.Errorf("failed to update MCP server configuration in %s: %w", clientConfig.Path, err)
 	}
 

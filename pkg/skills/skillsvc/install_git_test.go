@@ -468,7 +468,7 @@ func TestApplyGitInstallExistingSameCommitChecksSource(t *testing.T) {
 			// With no Update expected, any store write fails the test: the
 			// record must keep its original source.
 
-			base := t.TempDir()
+			base := tempDir(t)
 			clientDirs := map[string]string{
 				"claude-code": filepath.Join(base, "claude", "my-skill"),
 				"opencode":    filepath.Join(base, "opencode", "my-skill"),

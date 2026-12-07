@@ -53,11 +53,6 @@ func BackendInfoFromContext(ctx context.Context) (*BackendInfo, bool) {
 	return info, ok
 }
 
-// NewAuditLogger creates a new structured audit logger that writes to the specified writer.
-func NewAuditLogger(w io.Writer) *slog.Logger {
-	return coreaudit.NewAuditLogger(w)
-}
-
 // Auditor handles audit logging for HTTP requests.
 type Auditor struct {
 	config        *Config

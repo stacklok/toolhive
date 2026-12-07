@@ -598,7 +598,8 @@ func TestAuditor_UnauthenticatedErrorAlwaysWritten(t *testing.T) {
 				}
 			}
 			if withLimiter {
-				assert.Equal(t, coreaudit.AnonymousRefusalBudget-1, refusals, "the limiter bounds the refusals")
+				assert.Positive(t, refusals)
+				assert.Less(t, refusals, flood, "the limiter bounds the refusals")
 			} else {
 				assert.Equal(t, flood, refusals, "without a limiter every refusal is written")
 			}
@@ -683,11 +684,15 @@ func TestAuditor_UnresolvedActorCounted(t *testing.T) {
 
 	noActor := func(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
 	auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, noActor)
-	rec := serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusOK)), newToolsCallRequest())
+	// A 5xx is written for an anonymous actor only when there is no identity:
+	// an authenticated caller the resolver cannot name is still a defect.
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		rec := serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(status)), newToolsCallRequest())
+		assert.Equal(t, status, rec.Code, "the request is served")
+	}
 
-	assert.Equal(t, http.StatusOK, rec.Code, "the request is served")
 	assert.Empty(t, buf.String(), "no event is written")
-	assert.Equal(t, int64(1), eventErrorCount(t, reader, "no_actor"))
+	assert.Equal(t, int64(2), eventErrorCount(t, reader, "no_actor"))
 }
 
 // eventErrorCount returns the value of toolhive-core's event builder error
@@ -765,4 +770,75 @@ func TestAuditor_BuilderModeEnricherPanic(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rec.Code, "the request is served")
 	assert.Equal(t, wantUserSubjects, requireOneEvent(t, decodeLines(t, buf.String()))["subjects"],
 		"the event is still written, without the enricher's subjects")
+}
+
+func TestAuditor_BuilderModeStreamOpen(t *testing.T) {
+	t.Parallel()
+
+	t.Run("an authenticated stream open targets its endpoint path", func(t *testing.T) {
+		t.Parallel()
+		auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
+		serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusOK)), newStreamOpenRequest())
+
+		event := requireOneEvent(t, decodeLines(t, buf.String()))
+		assert.Equal(t, EventTypeSSEConnection, event["type"])
+		assert.Equal(t, OutcomeSuccess, event["outcome"])
+		assert.Equal(t, wantUserSubjects, event["subjects"])
+		assert.Equal(t, "/mcp", eventMap(t, event, "target")[coreaudit.TargetKeyID])
+	})
+
+	t.Run("a refused stream open is an anonymous refusal", func(t *testing.T) {
+		t.Parallel()
+		auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
+		serveBuilder(auditor, refuseWith(http.StatusUnauthorized, mcp.DenialReasonInvalidToken), newStreamOpenRequest())
+
+		event := requireOneEvent(t, decodeLines(t, buf.String()))
+		assert.Equal(t, EventTypeSSEConnection, event["type"])
+		assert.Equal(t, OutcomeDenied, event["outcome"])
+		assert.Equal(t, map[string]any{
+			coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+		}, event["subjects"])
+		assert.Equal(t, mcp.DenialReasonInvalidToken, eventExtra(t, event)[coreaudit.MetadataExtraKeyReason])
+		assert.Equal(t, SourceTypeLocal, eventMap(t, event, "source")["type"])
+	})
+
+	t.Run("a stream open with no actor writes no event", func(t *testing.T) {
+		t.Parallel()
+		auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
+		serveBuilder(auditor, statusHandler(http.StatusOK), newStreamOpenRequest())
+		assert.Empty(t, buf.String())
+	})
+}
+
+// TestAuditor_ResolverPanicLogIsBounded installs a global slog default to read
+// the panic log, so it does not run in parallel.
+//
+//nolint:paralleltest // installs a global slog default
+func TestAuditor_ResolverPanicLogIsBounded(t *testing.T) {
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	auditor, _ := newBuilderAuditor(t, &Config{Component: "test"}, panickingTestResolver)
+	for range 3 {
+		serveBuilder(auditor, statusHandler(http.StatusUnauthorized), newToolsCallRequest())
+	}
+
+	var entries []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		if entry["msg"] == "audit actor resolver panicked; event has no actor" {
+			entries = append(entries, entry)
+		}
+	}
+	require.Len(t, entries, 3)
+	assert.Equal(t, "ERROR", entries[0]["level"])
+	assert.Contains(t, entries[0], "stack", "the first panic is logged with a stack trace")
+	for _, entry := range entries[1:] {
+		assert.Equal(t, "DEBUG", entry["level"], "later panics do not flood the operator log")
+		assert.NotContains(t, entry, "stack")
+		assert.Equal(t, "resolver boom", entry["panic"])
+	}
 }

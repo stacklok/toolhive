@@ -225,8 +225,10 @@ func (*Auditor) isMCPStreamOpenRequest(r *http.Request) bool {
 // (identity attached by an auth middleware running INSIDE audit), an
 // mcp.ParsedRequestHolder (parsed MCP data from a parser running INSIDE
 // audit), and an mcp.AuthzDenialMarker (refusals flagged by a check running
-// INSIDE audit: the authz middleware, or the vMCP's call binding). Each is
-// only injected when absent so nested auditors share carriers.
+// INSIDE audit: the token validator's 401s, the authz middleware's 400 and
+// policy 403s, and the vMCP's authorization gates and call binding; see
+// mcp.AuthzDenialMarker). Each is only injected when absent so nested
+// auditors share carriers.
 func ensureAuditContext(r *http.Request) *http.Request {
 	ctx := r.Context()
 	changed := false
@@ -433,10 +435,12 @@ func (a *Auditor) logAuditEvent(
 // whether a check inside the audit middleware marked it refused, with the
 // reason it gave.
 //
-// A refusal flagged on the marker is a denial whatever its status: the authz
-// middleware's 400 for a request it refuses before message-level
-// authorization could run, which determineOutcome would map to a generic
-// failure, or a vMCP call-binding refusal, which also names its reason.
+// A refusal flagged on the marker is a denial whatever its status: a 401 or
+// 403 from a check inside the auditor (the token validator, an authorization
+// policy, the vMCP's call binding), or the authz middleware's 400 for a
+// request it refuses before message-level authorization could run, which
+// determineOutcome would map to a generic failure. mcp.AuthzDenialMarker lists
+// the checks that mark.
 func (a *Auditor) requestOutcome(
 	r *http.Request, statusCode int, outcomeOverride string,
 ) (outcome string, refused bool, reason string) {
@@ -1047,8 +1051,9 @@ func markedRefusal(r *http.Request) (bool, string) {
 // request has no identity and failed with outcome error, and otherwise for no
 // actor, which the builder refuses and counts as no_actor. Every event but a
 // refusal is written directly to the auditor's logger.
-// A refused build writes nothing: the builder counts it, and logging each
-// would let callers flood the operator log.
+//
+// A build error writes nothing: the builder counts every event it fails to
+// build, and logging each would let callers flood the operator log.
 func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, refused bool, reason string) {
 	identity, hasIdentity := identityFromRequest(r)
 	ctx := eventContext(r.Context(), identity, event.Type)
@@ -1060,7 +1065,7 @@ func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, 
 		}
 		events, err := a.builder.newRefusal(ctx, event, targetID, actor, reason)
 		if err != nil {
-			return
+			return // counted by the builder; see the doc comment
 		}
 		if a.refusalLimiter != nil {
 			a.refusalLimiter.LogEvents(ctx, events)
@@ -1076,7 +1081,7 @@ func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, 
 	}
 	events, err := a.builder.newEvent(ctx, event, targetID, actor)
 	if err != nil {
-		return
+		return // counted by the builder, as no_actor when there is no actor
 	}
 	coreaudit.LogEvents(ctx, a.auditLogger, events)
 }

@@ -377,7 +377,7 @@ func (w *WorkflowAuditor) logEvent(ctx context.Context, event *AuditEvent) {
 		targetID := cmp.Or(event.Target[TargetKeyStepID], event.Target[TargetKeyWorkflowID])
 		events, err := w.builder.newEvent(ctx, event, targetID, actor)
 		if err != nil {
-			return
+			return // counted by the builder, as no_actor when there is no actor
 		}
 		coreaudit.LogEvents(ctx, w.auditLogger, events)
 		return

@@ -5,9 +5,7 @@ package audit
 
 import (
 	"context"
-	"log/slog"
 	"maps"
-	"runtime/debug"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -38,41 +36,31 @@ func ContextActorResolver(ctx context.Context) (coreaudit.Actor, bool) {
 }
 
 // WithActorResolver puts the auditor in builder mode. Without it the auditor
-// is in identity mode and builds its events as it always has: subjects from
-// the request's identity, user "anonymous" when there is none.
+// is in identity mode: subjects come from the request's identity, with user
+// "anonymous" when there is none.
 //
 // In builder mode every event is built with toolhive-core's
-// audit.EventBuilder and the resolver is the only actor source:
-//
-//   - The subjects hold the actor keys of the Actor the resolver returned and
-//     no key derived from the identity. user, client_name and client_version
-//     appear only when the Actor sets them. A subject enricher adds only keys
-//     that are not actor keys.
-//   - The event carries metadata.extra.schema_version, and the target an id:
-//     the MCP resource id when there is one, otherwise the endpoint path, or
-//     the step or workflow id of a workflow event. Every other target,
-//     source and metadata.extra key the auditor writes in identity mode is
-//     kept, except denial_reason.
-//   - A request that a check inside the audit middleware refused and marked
-//     on its mcp.AuthzDenialMarker is a refusal: one event with outcome
-//     denied, the local source, and the marker's reason as
-//     metadata.extra.reason. It is built for the resolved Actor, or for an
-//     anonymous one when there is none. Any other response, a 401 or 403 a
-//     backend returned among them, is recorded every time with the network
-//     source.
-//   - A JSON-RPC error inside a successful response has outcome failure and
-//     reason application_error.
-//   - A request with no authenticated identity whose outcome is error, such
-//     as a 5xx, is built for an anonymous actor.
-//   - Any other request with no actor writes no event. toolhive-core's
-//     stacklok.audit.event.errors counter counts it with reason no_actor, and
-//     nothing is logged per request: an unresolved actor is a defect of the
-//     resolver, which the embedder's own tests should catch.
+// audit.EventBuilder and passes its conformance checks. The resolver is the
+// only actor source: the subjects hold only the actor keys of the Actor it
+// returns, and an Actor the context carries is ignored unless the resolver
+// returns it. A request that a check inside the audit middleware marked on
+// its mcp.AuthzDenialMarker is written as a refusal, for the resolved Actor or
+// an anonymous one. A request with no authenticated identity whose outcome is
+// error is written for an anonymous Actor. Any other request with no valid
+// Actor writes no event; toolhive-core's stacklok.audit.event.errors counter
+// counts it with reason no_actor.
 //
 // An Actor that is not valid (the zero Actor, or a non-anonymous Actor with
 // no user id) counts as no actor, and so does a panic in the resolver, which
-// is recovered and logged at ERROR with a stack trace. The request is served
+// is recovered: the first is logged at ERROR with a stack trace and later ones
+// at DEBUG, so a resolver that panics on every request cannot flood the
+// operator log. An anonymous Actor is valid but fits only a denied or error
+// event: for any other outcome the builder writes nothing and counts it with
+// reason anonymous_invalid_outcome, so a resolver should report no actor
+// rather than return one for a caller it cannot name. The request is served
 // either way. A nil resolver is ignored.
+//
+// docs/middleware.md ("Builder mode") describes the event shape in full.
 func WithActorResolver(resolver ActorResolver) Option {
 	return func(o *options) {
 		if resolver != nil {
@@ -82,18 +70,26 @@ func WithActorResolver(resolver ActorResolver) Option {
 }
 
 // WithRefusalLimiter makes an Auditor in builder mode write its refusals
-// through limiter, toolhive-core's audit.RefusalLimiter, which bounds them: a
-// caller refused again and again on one target within a minute produces one
-// event and, when the minute ends, one summary of the rest, and anonymous
-// refusals share one budget per minute. Without a limiter every refusal is
-// written. Every other event, an anonymous error among them, is written
-// directly to the auditor's logger, every time, so a flood of refusals
-// cannot suppress it.
+// through limiter, toolhive-core's audit.RefusalLimiter, which bounds them.
+// An authenticated refusal is keyed by its actor, event type, reason and
+// target, whose id is the MCP resource id or the endpoint path: the first one
+// for a key in a minute is written, and when the minute ends one summary
+// counts the rest. A caller refused on many targets therefore gets an event
+// per target, and while the limiter holds windows for its maximum number of
+// keys (audit.MaxRefusalKeys), refusals for new keys are written unbounded.
+// Anonymous refusals share one budget per minute; past it they are counted in
+// one overflow summary event. Without a limiter every refusal is written.
+// Every other event, an anonymous error among them, is written directly to
+// the auditor's logger, every time, so a flood of refusals cannot suppress
+// it.
 //
 // The embedder owns the limiter: build one per process with the same logger
-// as WithLogger, since the limiter writes refusals and summaries with its own
-// logger, share it across every Auditor, and close it on shutdown, which
-// writes the pending summaries. Closing the Auditor does not close it.
+// as WithLogger (the limiter writes refusals and summaries with its own
+// logger), with the auditor's component name (Config.Component, or
+// "toolhive-api" when it is empty) and the default source name, the host
+// name, which the auditor's events use too; share it across every Auditor;
+// and close it on shutdown, which writes the pending summaries. Closing the
+// Auditor does not close it.
 //
 // NewAuditorWithTransport rejects a limiter without WithActorResolver, since
 // an Auditor in identity mode writes no refusals. The WorkflowAuditor, whose
@@ -110,6 +106,8 @@ func WithRefusalLimiter(limiter *coreaudit.RefusalLimiter) Option {
 type eventBuilder struct {
 	builder  *coreaudit.EventBuilder
 	resolver ActorResolver
+	// resolverPanics bounds the log of resolver panics.
+	resolverPanics *panicLog
 }
 
 // newEventBuilder returns the builder-mode state for an auditor whose events
@@ -120,11 +118,12 @@ func newEventBuilder(component string, o options) *eventBuilder {
 	}
 	var opts []coreaudit.BuilderOption
 	if o.subjectEnricher != nil {
-		opts = append(opts, coreaudit.WithSubjectEnricher(coreSubjectEnricher(o.subjectEnricher)))
+		opts = append(opts, coreaudit.WithSubjectEnricher(coreSubjectEnricher(o.subjectEnricher, newBoundedPanicLog())))
 	}
 	return &eventBuilder{
-		builder:  coreaudit.NewEventBuilder(component, opts...),
-		resolver: o.actorResolver,
+		builder:        coreaudit.NewEventBuilder(component, opts...),
+		resolver:       o.actorResolver,
+		resolverPanics: newBoundedPanicLog(),
 	}
 }
 
@@ -133,14 +132,10 @@ func newEventBuilder(component string, o options) *eventBuilder {
 type eventTypeContextKey struct{}
 
 // eventContext returns ctx with identity attached, as the resolver and the
-// subject enricher read it, and with eventType for their panic logs. It
-// derives the context directly rather than calling auth.WithIdentity, for the
-// reason applySubjectEnricher gives.
+// subject enricher read it (see withEnricherIdentity), and with eventType for
+// their panic logs.
 func eventContext(ctx context.Context, identity *auth.Identity, eventType string) context.Context {
-	if identity != nil {
-		ctx = context.WithValue(ctx, auth.IdentityContextKey{}, identity)
-	}
-	return context.WithValue(ctx, eventTypeContextKey{}, eventType)
+	return context.WithValue(withEnricherIdentity(ctx, identity), eventTypeContextKey{}, eventType)
 }
 
 // eventTypeFromContext returns the event type eventContext stored in ctx.
@@ -150,13 +145,12 @@ func eventTypeFromContext(ctx context.Context) string {
 }
 
 // actor returns the Actor the resolver maps ctx's caller to, and whether it
-// is a valid one. A panic in the resolver is recovered and logged, and counts
-// as no actor.
+// is a valid one. A panic in the resolver is recovered and logged, bounded by
+// resolverPanics, and counts as no actor.
 func (b *eventBuilder) actor(ctx context.Context) (actor coreaudit.Actor, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			slog.ErrorContext(ctx, "audit actor resolver panicked; event has no actor",
-				"event_type", eventTypeFromContext(ctx), "panic", r, "stack", string(debug.Stack()))
+			b.resolverPanics.log(ctx, "audit actor resolver panicked; event has no actor", eventTypeFromContext(ctx), r)
 			actor, ok = coreaudit.Actor{}, false
 		}
 	}()
@@ -243,25 +237,11 @@ func builderTarget(target map[string]string, id string) coreaudit.Target {
 	}
 }
 
-// coreSubjectEnricher adapts enricher for the builder. Like
-// applySubjectEnricher, it drops empty keys and values, and recovers and logs
-// a panic, so the event is still written without the enricher's subjects.
-// The builder itself drops every actor key the enricher returns.
-func coreSubjectEnricher(enricher SubjectEnricher) coreaudit.SubjectEnricher {
-	return func(ctx context.Context) (subjects map[string]string) {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.ErrorContext(ctx, "audit subject enricher panicked; extra subjects dropped",
-					"event_type", eventTypeFromContext(ctx), "panic", r, "stack", string(debug.Stack()))
-				subjects = nil
-			}
-		}()
-		subjects = make(map[string]string)
-		for key, value := range enricher(ctx) {
-			if key != "" && value != "" {
-				subjects[key] = value
-			}
-		}
-		return subjects
+// coreSubjectEnricher adapts enricher for the builder, through callEnricher,
+// with its panic log bounded by panics. The builder itself drops every actor
+// key the enricher returns.
+func coreSubjectEnricher(enricher SubjectEnricher, panics *panicLog) coreaudit.SubjectEnricher {
+	return func(ctx context.Context) map[string]string {
+		return callEnricher(ctx, enricher, eventTypeFromContext(ctx), panics)
 	}
 }

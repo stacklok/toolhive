@@ -156,7 +156,9 @@ const (
 	// MetadataExtraKeySpanID is the key for the ID of the span active when the event was recorded
 	MetadataExtraKeySpanID = "span_id"
 	// MetadataExtraKeyDenialReason is the key for the reason an inner
-	// middleware gave for a denial, when it gave one
+	// middleware gave for a denial, when it gave one. Identity mode only:
+	// builder mode (see WithActorResolver) writes the reason as
+	// metadata.extra.reason instead
 	MetadataExtraKeyDenialReason = "denial_reason"
 	// MetadataExtraKeyAdmittedAfterExpiry is the key that marks a request whose
 	// access token the validator accepted after it expired, as a message of a

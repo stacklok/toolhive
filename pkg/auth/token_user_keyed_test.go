@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // userSeen is what a storage layer observes about the canonical user while a
@@ -261,6 +262,9 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		keyProvider bool
 		audience    string
 		ctxUser     string
+		// marker, when set, is injected as an audit middleware wrapping the
+		// validator injects it.
+		marker *mcp.AuthzDenialMarker
 	}
 	bound := setup{embedded: true, keyProvider: true, audience: audience}
 
@@ -313,6 +317,9 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+signed)
 		if s.ctxUser != "" {
 			req = req.WithContext(WithPlatformUser(req.Context(), s.ctxUser))
+		}
+		if s.marker != nil {
+			req = req.WithContext(mcp.WithAuthzDenialMarker(req.Context(), s.marker))
 		}
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
@@ -402,9 +409,25 @@ func TestMiddleware_UserKeying(t *testing.T) {
 	t.Run("bound validator: delegated marker with tsid is rejected before the load", func(t *testing.T) {
 		t.Parallel()
 		reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
-		rr, id := run(t, bound, jwt.MapClaims{claimnames.DelegatedAccessKey: true}, reader)
+		s := bound
+		s.marker = &mcp.AuthzDenialMarker{}
+		rr, id := run(t, s, jwt.MapClaims{claimnames.DelegatedAccessKey: true}, reader)
 		require.Equal(t, http.StatusUnauthorized, rr.Code)
 		require.Nil(t, id)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *s.marker,
+			"the 401 is marked for the audit middleware")
+	})
+
+	t.Run("a token whose claims make no identity is refused and marked", func(t *testing.T) {
+		t.Parallel()
+		reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+		s := bound
+		s.marker = &mcp.AuthzDenialMarker{}
+		rr, id := run(t, s, jwt.MapClaims{"sub": nil}, reader)
+		require.Equal(t, http.StatusUnauthorized, rr.Code)
+		require.Contains(t, rr.Body.String(), "Invalid authentication claims")
+		require.Nil(t, id)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *s.marker)
 	})
 
 	t.Run("bound validator: delegated token without tsid reads nothing", func(t *testing.T) {

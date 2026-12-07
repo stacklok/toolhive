@@ -25,6 +25,7 @@ import (
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 	aggmocks "github.com/stacklok/toolhive/pkg/vmcp/aggregator/mocks"
@@ -238,28 +239,89 @@ func TestServer_AuditLoggerWithLogFileRejected(t *testing.T) {
 	assert.ErrorIs(t, statErr, fs.ErrNotExist, "no log file is opened")
 }
 
-// TestServer_AuditRefusalLimiterNeedsActorResolver pins that a server given
-// Config.AuditRefusalLimiter reaches the request auditor with it: without
-// Config.AuditActorResolver the auditor, and so the handler, is refused.
-func TestServer_AuditRefusalLimiterNeedsActorResolver(t *testing.T) {
+// TestServer_AuditRefusalLimiterReachesRequestAuditor pins that
+// Config.AuditRefusalLimiter reaches the request auditor: with a resolver,
+// repeated refusals by one caller go through the limiter, which writes one
+// event and, once closed, a summary; without a resolver the handler is
+// refused.
+func TestServer_AuditRefusalLimiterReachesRequestAuditor(t *testing.T) {
 	t.Parallel()
 
-	ctrl := gomock.NewController(t)
-	limiter := coreaudit.NewRefusalLimiter(slog.New(slog.DiscardHandler), "test")
-	t.Cleanup(func() { _ = limiter.Close() })
+	// refuseAuthenticated stands in for an auth middleware that verifies the
+	// caller and a check inside the auditor that then refuses the request.
+	refuseAuthenticated := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+				Subject: "user-123", Claims: map[string]any{"sub": "user-123"},
+			}}
+			ctx := auth.WithIdentity(r.Context(), identity)
+			mcpparser.MarkDenied(ctx, mcpparser.DenialReasonPolicyDenied)
+			w.WriteHeader(http.StatusForbidden)
+		})
+	}
+	resolver := func(ctx context.Context) (coreaudit.Actor, bool) {
+		identity, ok := auth.IdentityFromContext(ctx)
+		if !ok {
+			return coreaudit.Actor{}, false
+		}
+		return coreaudit.NewUserActor(identity.Subject, "https://issuer.example.com"), true
+	}
 
-	srv, err := New(t.Context(), &Config{
-		Host:                "127.0.0.1",
-		Port:                0,
-		Aggregator:          aggmocks.NewMockAggregator(ctrl),
-		SessionFactory:      sessionmocks.NewMockMultiSessionFactory(ctrl),
-		AuditConfig:         &audit.Config{Component: "test"},
-		AuditRefusalLimiter: limiter,
-	}, routermocks.NewMockRouter(ctrl), vmcpmocks.NewMockBackendClient(ctrl),
-		vmcp.NewImmutableRegistry(nil), nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
+	newServer := func(t *testing.T, resolver audit.ActorResolver) (*Server, *syncBuffer, *coreaudit.RefusalLimiter) {
+		t.Helper()
+		ctrl := gomock.NewController(t)
+		var logBuf syncBuffer
+		logger := slog.New(coreaudit.HandlerMiddleware(coreaudit.WithWriter(&logBuf))(slog.DiscardHandler))
+		limiter := coreaudit.NewRefusalLimiter(logger, "test")
+		t.Cleanup(func() { _ = limiter.Close() })
+		srv, err := New(t.Context(), &Config{
+			Host:                "127.0.0.1",
+			Port:                0,
+			Aggregator:          aggmocks.NewMockAggregator(ctrl),
+			SessionFactory:      sessionmocks.NewMockMultiSessionFactory(ctrl),
+			AuthMiddleware:      refuseAuthenticated,
+			AuditConfig:         &audit.Config{Component: "test"},
+			AuditLogger:         logger,
+			AuditActorResolver:  resolver,
+			AuditRefusalLimiter: limiter,
+		}, routermocks.NewMockRouter(ctrl), vmcpmocks.NewMockBackendClient(ctrl),
+			vmcp.NewImmutableRegistry(nil), nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
+		return srv, &logBuf, limiter
+	}
 
-	_, err = srv.Handler(t.Context())
-	require.ErrorContains(t, err, "WithActorResolver")
+	t.Run("refusals go through the limiter", func(t *testing.T) {
+		t.Parallel()
+		srv, logBuf, limiter := newServer(t, resolver)
+		handler, err := srv.Handler(t.Context())
+		require.NoError(t, err)
+
+		for range 5 {
+			req := httptest.NewRequest(http.MethodPost, "/mcp",
+				strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+			req.Header.Set("Content-Type", "application/json")
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+		}
+		require.Len(t, strings.Split(strings.TrimSpace(logBuf.String()), "\n"), 1,
+			"one caller refused on one target writes one event within the window")
+
+		require.NoError(t, limiter.Close())
+		lines := strings.Split(strings.TrimSpace(logBuf.String()), "\n")
+		require.Len(t, lines, 2, "closing the limiter writes the summary")
+		var summary map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[1]), &summary))
+		metadata, ok := summary["metadata"].(map[string]any)
+		require.True(t, ok)
+		extra, ok := metadata["extra"].(map[string]any)
+		require.True(t, ok)
+		assert.InDelta(t, 4, extra[coreaudit.MetadataExtraKeySuppressed], 0)
+	})
+
+	t.Run("a limiter without a resolver is refused", func(t *testing.T) {
+		t.Parallel()
+		srv, _, _ := newServer(t, nil)
+		_, err := srv.Handler(t.Context())
+		require.ErrorContains(t, err, "WithActorResolver")
+	})
 }

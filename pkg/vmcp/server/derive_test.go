@@ -34,7 +34,8 @@ import (
 // reads set to a distinctive non-zero value, so a dropped or wrong-source mapping
 // surfaces in the assertions below. AuthzMiddleware is set too, to prove derivation
 // retains it on the legacy Config (vestigial) while never projecting it.
-func populatedLegacyConfig() *Config {
+func populatedLegacyConfig(t *testing.T) *Config {
+	t.Helper()
 	passthrough := func(h http.Handler) http.Handler { return h }
 	return &Config{
 		Name:                    "vmcp-name",
@@ -59,7 +60,7 @@ func populatedLegacyConfig() *Config {
 		AuditSubjectEnricher:    stubSubjectEnricher,
 		AuditLogger:             testAuditLogger,
 		AuditActorResolver:      stubActorResolver,
-		AuditRefusalLimiter:     testRefusalLimiter,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
@@ -76,9 +77,14 @@ func stubSubjectEnricher(context.Context) map[string]string { return nil }
 // tests; it is never called here.
 func stubActorResolver(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
 
-// testRefusalLimiter is a non-nil refusal limiter for the field-mapping tests.
-// It is the zero value, never started and never written to here.
-var testRefusalLimiter = &coreaudit.RefusalLimiter{}
+// newTestRefusalLimiter returns a refusal limiter for the field-mapping tests,
+// closed when the test ends. It is never written to here.
+func newTestRefusalLimiter(t *testing.T) *coreaudit.RefusalLimiter {
+	t.Helper()
+	limiter := coreaudit.NewRefusalLimiter(slog.New(slog.DiscardHandler), "test")
+	t.Cleanup(func() { _ = limiter.Close() })
+	return limiter
+}
 
 // testAuditLogger is a non-nil audit logger for the field-mapping tests; it is
 // never written to here.
@@ -87,7 +93,7 @@ var testAuditLogger = slog.New(slog.DiscardHandler)
 func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	t.Parallel()
 
-	cfg := populatedLegacyConfig()
+	cfg := populatedLegacyConfig(t)
 	registry := vmcp.NewImmutableRegistry([]vmcp.Backend{})
 	smCfg := testMinimalSessionManagerConfig()
 
@@ -161,7 +167,7 @@ func TestDeriveServerConfigMapsAllFields(t *testing.T) {
 	t.Parallel()
 
 	got := deriveServerConfig(
-		populatedLegacyConfig(),
+		populatedLegacyConfig(t),
 		vmcp.NewImmutableRegistry([]vmcp.Backend{}),
 		testMinimalSessionManagerConfig(),
 	)

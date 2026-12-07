@@ -256,8 +256,10 @@ type authzDenialMarkerContextKey struct{}
 //   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
 //     after parsing with 401 or 403; it also sets Reason.
 //
-// A response the check did not mark, such as a 401 or 403 a backend returned,
-// is not a refusal: the call reached the backend.
+// A response no check marked is not a refusal: a 401 or 403 a backend returned,
+// whose call reached the backend, and the few refusals deliberately left
+// unmarked, such as the vMCP's loopback Host guard (see loopbackHostGuard in
+// pkg/vmcp/server).
 //
 // It follows the same propagation pattern as ParsedRequestHolder: the audit
 // wrapper injects an empty marker via WithAuthzDenialMarker, the inner
@@ -272,7 +274,8 @@ type AuthzDenialMarker struct {
 	Denied bool
 	// Reason optionally names why the request was refused, as a fixed string
 	// that carries no request data. The audit middleware records it as
-	// denial_reason.
+	// denial_reason, or, with an actor resolver, as metadata.extra.reason when
+	// it is a valid reason token.
 	Reason string
 }
 

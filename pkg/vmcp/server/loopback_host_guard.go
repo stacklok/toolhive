@@ -63,6 +63,11 @@ func truncateForLog(s string) string {
 // plain-text 403 body is deliberate: it matches go-sdk's response.
 // The MCP spec defines no Host check; for the related Origin rejection it
 // requires 403 and makes a JSON-RPC body optional.
+//
+// The 403 deliberately leaves the audit denial marker unset. The guard runs
+// inside authentication, so only an authenticated caller reaches it, and the
+// refusal is about the request's Host, not an authorization decision: the
+// audit records it as a denied request, every time, for the caller.
 func loopbackHostGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		localAddr, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr)

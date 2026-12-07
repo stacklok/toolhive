@@ -28,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/environment"
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
@@ -852,13 +853,14 @@ func LoadState(ctx context.Context, name string) (*RunConfig, error) {
 }
 
 // ToolOverride represents a tool override.
-// Both Name and Description can be overridden independently, but
-// they can't be both empty.
+// Name, description and annotation overrides are independent.
 type ToolOverride struct {
 	// Name is the redefined name of the tool
 	Name string `json:"name,omitempty"`
 	// Description is the redefined description of the tool
 	Description string `json:"description,omitempty"`
+	// Annotations replaces only the specified backend annotation fields.
+	Annotations *mcp.ToolAnnotationsOverride `json:"annotations,omitempty" yaml:"annotations,omitempty"`
 }
 
 // HeaderForwardConfig defines configuration for injecting headers into requests to remote servers.

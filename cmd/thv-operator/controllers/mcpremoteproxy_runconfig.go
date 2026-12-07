@@ -377,18 +377,7 @@ func (r *MCPRemoteProxyReconciler) resolveToolConfig(
 		return nil, nil, nil
 	}
 
-	var toolsOverride map[string]runner.ToolOverride
-	if len(toolConfig.Spec.ToolsOverride) > 0 {
-		toolsOverride = make(map[string]runner.ToolOverride)
-		for toolName, override := range toolConfig.Spec.ToolsOverride {
-			toolsOverride[toolName] = runner.ToolOverride{
-				Name:        override.Name,
-				Description: override.Description,
-			}
-		}
-	}
-
-	return toolConfig.Spec.ToolsFilter, toolsOverride, nil
+	return toolConfig.Spec.ToolsFilter, runnerToolOverrides(toolConfig.Spec.ToolsOverride), nil
 }
 
 // addTelemetryOptions resolves telemetry configuration for the RunConfig.

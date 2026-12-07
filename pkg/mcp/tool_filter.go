@@ -39,6 +39,7 @@ type toolOverrideEntry struct {
 	ActualName          string
 	OverrideName        string
 	OverrideDescription string
+	Annotations         []JSONObjectMember
 }
 
 // toolMiddlewareConfig is a helper struct used to configure the tool middleware,
@@ -147,22 +148,41 @@ func WithToolsFilter(toolsFilter ...string) ToolMiddlewareOption {
 // If an empty string is provided for either overrideName or overrideDescription,
 // that field will be left unchanged. An error is returned if actualName is empty.
 func WithToolsOverride(actualName string, overrideName string, overrideDescription string) ToolMiddlewareOption {
+	return withToolOverride(actualName, ToolOverride{Name: overrideName, Description: overrideDescription})
+}
+
+func withToolOverride(actualName string, override ToolOverride) ToolMiddlewareOption {
 	return func(mw *toolMiddlewareConfig) error {
 		if actualName == "" {
 			return fmt.Errorf("tool name cannot be empty")
 		}
 
-		if overrideName == "" && overrideDescription == "" {
-			return fmt.Errorf("override name and description cannot both be empty")
+		if override.Name == "" && override.Description == "" && override.Annotations == nil {
+			return fmt.Errorf("override name and description cannot both be empty without annotations")
 		}
 
+		// Encode once when building the middleware, not for every tools/list response.
+		var fields []JSONObjectMember
+		if override.Annotations != nil {
+			patch, err := json.Marshal(override.Annotations)
+			if err != nil {
+				return err
+			}
+			fields, err = DecodeJSONObjectMembers(patch)
+			if err != nil {
+				return err
+			}
+		}
 		entry := toolOverrideEntry{
 			ActualName:          actualName,
-			OverrideName:        overrideName,        // empty string means no override
-			OverrideDescription: overrideDescription, // empty string means no override
+			OverrideName:        override.Name,
+			OverrideDescription: override.Description,
+			Annotations:         fields,
 		}
 		mw.actualToUserOverride[actualName] = entry
-		mw.userToActualOverride[overrideName] = entry
+		if override.Name != "" {
+			mw.userToActualOverride[override.Name] = entry
+		}
 
 		return nil
 	}
@@ -1699,9 +1719,10 @@ func processToolsListResponse(
 		if len(processed) == 0 {
 			continue
 		}
-		tool, err := item.withOverride(processed[0])
+		annotations := config.actualToUserOverride[item.name].Annotations
+		tool, err := item.withOverride(processed[0], annotations)
 		if err != nil {
-			return fmt.Errorf("%w: %w", errBug, err)
+			return fmt.Errorf("applying override to tool %q: %w", item.name, err)
 		}
 		tools = append(tools, tool)
 	}

@@ -143,10 +143,7 @@ func PopulateMiddlewareConfigs(config *RunConfig) error {
 		// Prepare overrides map (convert runner.ToolOverride -> mcp.ToolOverride)
 		overrides := make(map[string]mcp.ToolOverride)
 		for actualName, tool := range config.ToolsOverride {
-			overrides[actualName] = mcp.ToolOverride{
-				Name:        tool.Name,
-				Description: tool.Description,
-			}
+			overrides[actualName] = mcp.ToolOverride(tool)
 		}
 
 		// Add tool filter middleware with both filter and overrides

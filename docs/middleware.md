@@ -336,7 +336,7 @@ before any event is sent. See [Authorization framework](authz.md) for the user-f
 This middleware enables two key features for controlling tool visibility and presentation:
 
 1. **Tool Filtering**: Restricts which tools are available to clients, allowing administrators to expose only a subset of tools provided by the MCP server
-2. **Tool Override**: Allows renaming tools and modifying their descriptions as presented to clients, while maintaining correct routing to the actual underlying tools
+2. **Tool Override**: Allows renaming tools and modifying their descriptions and annotations as presented to clients, while maintaining correct routing to the actual underlying tools. For `MCPServer` and `MCPRemoteProxy`, `MCPToolConfig.spec.toolsOverride` can set `annotations` without a rename. Only specified fields replace backend values, including explicit `false`. A `title` override also sets the tool’s top-level `title`, as for vMCP.
 
 **Implementation Notes**:
 

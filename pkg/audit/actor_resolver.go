@@ -81,6 +81,31 @@ func WithActorResolver(resolver ActorResolver) Option {
 	}
 }
 
+// WithRefusalLimiter makes an Auditor in builder mode write its refusals
+// through limiter, toolhive-core's audit.RefusalLimiter, which bounds them: a
+// caller refused again and again on one target within a minute produces one
+// event and, when the minute ends, one summary of the rest, and anonymous
+// refusals share one budget per minute. Without a limiter every refusal is
+// written. Every other event, an anonymous error among them, is written
+// directly to the auditor's logger, every time, so a flood of refusals
+// cannot suppress it.
+//
+// The embedder owns the limiter: build one per process with the same logger
+// as WithLogger, since the limiter writes refusals and summaries with its own
+// logger, share it across every Auditor, and close it on shutdown, which
+// writes the pending summaries. Closing the Auditor does not close it.
+//
+// NewAuditorWithTransport rejects a limiter without WithActorResolver, since
+// an Auditor in identity mode writes no refusals. The WorkflowAuditor, whose
+// events are never refusals, ignores it. A nil limiter is ignored.
+func WithRefusalLimiter(limiter *coreaudit.RefusalLimiter) Option {
+	return func(o *options) {
+		if limiter != nil {
+			o.refusalLimiter = limiter
+		}
+	}
+}
+
 // eventBuilder holds what an auditor in builder mode builds its events with.
 type eventBuilder struct {
 	builder  *coreaudit.EventBuilder

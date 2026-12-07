@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -541,14 +542,25 @@ func TestAuditor_UnauthenticatedRefusalIsAnonymous(t *testing.T) {
 func TestAuditor_BackendForbiddenIsNotARefusal(t *testing.T) {
 	t.Parallel()
 
-	auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
-	for range 3 {
-		req := newToolsCallRequest()
-		req.RemoteAddr = "203.0.113.7:4711"
-		serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusForbidden)), req)
-	}
+	for _, withLimiter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("limiter=%t", withLimiter), func(t *testing.T) {
+			t.Parallel()
 
-	events := decodeLines(t, buf.String())
+			auditor, buf := newBuilderAuditorWithLimiter(t, userResolver, withLimiter)
+			for range 3 {
+				req := newToolsCallRequest()
+				req.RemoteAddr = "203.0.113.7:4711"
+				serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusForbidden)), req)
+			}
+			assertBackendForbiddenEvents(t, decodeLines(t, buf.String()))
+		})
+	}
+}
+
+// assertBackendForbiddenEvents asserts that each of three backend 403s was
+// recorded as a denied call, not a refusal.
+func assertBackendForbiddenEvents(t *testing.T, events []map[string]any) {
+	t.Helper()
 	require.Len(t, events, 3, "a call that reached the backend is recorded every time")
 	for _, event := range events {
 		assert.Equal(t, OutcomeDenied, event["outcome"])
@@ -563,14 +575,99 @@ func TestAuditor_BackendForbiddenIsNotARefusal(t *testing.T) {
 func TestAuditor_UnauthenticatedErrorAlwaysWritten(t *testing.T) {
 	t.Parallel()
 
-	auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
-	serveBuilder(auditor, statusHandler(http.StatusServiceUnavailable), newToolsCallRequest())
+	for _, withLimiter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("limiter=%t", withLimiter), func(t *testing.T) {
+			t.Parallel()
 
-	event := requireOneEvent(t, decodeLines(t, buf.String()))
-	assert.Equal(t, OutcomeError, event["outcome"])
-	assert.Equal(t, map[string]any{
-		coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
-	}, event["subjects"], "the service failed before it could verify the caller")
+			auditor, buf := newBuilderAuditorWithLimiter(t, userResolver, withLimiter)
+			// A flood of unauthenticated refusals spends the limiter's
+			// anonymous budget for the minute.
+			flood := coreaudit.AnonymousRefusalBudget + 20
+			for range flood {
+				serveBuilder(auditor, refuseWith(http.StatusUnauthorized, mcp.DenialReasonInvalidToken), newToolsCallRequest())
+			}
+			serveBuilder(auditor, statusHandler(http.StatusServiceUnavailable), newToolsCallRequest())
+
+			var errors []map[string]any
+			refusals := 0
+			for _, event := range decodeLines(t, buf.String()) {
+				if event["outcome"] == OutcomeError {
+					errors = append(errors, event)
+				} else {
+					refusals++
+				}
+			}
+			if withLimiter {
+				assert.Equal(t, coreaudit.AnonymousRefusalBudget-1, refusals, "the limiter bounds the refusals")
+			} else {
+				assert.Equal(t, flood, refusals, "without a limiter every refusal is written")
+			}
+			event := requireOneEvent(t, errors)
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+			}, event["subjects"], "the service failed before it could verify the caller")
+		})
+	}
+}
+
+func TestAuditor_AuthenticatedRefusalsSummarised(t *testing.T) {
+	t.Parallel()
+
+	logger, buf := newHandlerLogger()
+	limiter := coreaudit.NewRefusalLimiter(logger, "test")
+	closeLimiter := sync.OnceValue(limiter.Close)
+	t.Cleanup(func() { _ = closeLimiter() })
+	auditor, err := NewAuditorWithTransport(&Config{Component: "test"}, "streamable-http",
+		WithLogger(logger), WithActorResolver(userResolver), WithRefusalLimiter(limiter))
+	require.NoError(t, err)
+
+	for range 20 {
+		serveBuilder(auditor, innerAuthAs(builderTestIdentity())(refuseWith(http.StatusForbidden, mcp.DenialReasonPolicyDenied)),
+			newToolsCallRequest())
+	}
+	first := requireOneEvent(t, decodeLines(t, buf.String()))
+	assert.Equal(t, OutcomeDenied, first["outcome"])
+	assert.Equal(t, mcp.DenialReasonPolicyDenied, eventExtra(t, first)[coreaudit.MetadataExtraKeyReason])
+
+	require.NoError(t, closeLimiter())
+	events := decodeLines(t, buf.String())
+	require.Len(t, events, 2, "closing the limiter writes the summary of the open window")
+	summary := events[1]
+	assert.Equal(t, first["type"], summary["type"])
+	assert.Equal(t, wantUserSubjects, summary["subjects"])
+	assert.InDelta(t, 19, eventExtra(t, summary)[coreaudit.MetadataExtraKeySuppressed], 0)
+	newBuilderChecker().AssertConforms(t, []byte(buf.String()))
+}
+
+func TestNewAuditor_RefusalLimiterNeedsActorResolver(t *testing.T) {
+	t.Parallel()
+
+	limiter := coreaudit.NewRefusalLimiter(slog.New(slog.DiscardHandler), "test")
+	t.Cleanup(func() { _ = limiter.Close() })
+
+	_, err := NewAuditorWithTransport(&Config{Component: "test"}, "streamable-http", WithRefusalLimiter(limiter))
+	require.ErrorContains(t, err, "WithActorResolver")
+
+	// The workflow auditor writes no refusals and ignores the limiter.
+	_, err = NewWorkflowAuditor(&Config{}, WithRefusalLimiter(limiter))
+	require.NoError(t, err)
+}
+
+// newBuilderAuditorWithLimiter returns an Auditor in builder mode writing to
+// the returned buffer, with a refusal limiter on the same logger when
+// withLimiter is set. The limiter is closed when the test ends.
+func newBuilderAuditorWithLimiter(t *testing.T, resolver ActorResolver, withLimiter bool) (*Auditor, *syncBuffer) {
+	t.Helper()
+	logger, buf := newHandlerLogger()
+	opts := []Option{WithLogger(logger), WithActorResolver(resolver)}
+	if withLimiter {
+		limiter := coreaudit.NewRefusalLimiter(logger, "test")
+		t.Cleanup(func() { _ = limiter.Close() })
+		opts = append(opts, WithRefusalLimiter(limiter))
+	}
+	auditor, err := NewAuditorWithTransport(&Config{Component: "test"}, "streamable-http", opts...)
+	require.NoError(t, err)
+	return auditor, buf
 }
 
 // TestAuditor_UnresolvedActorCounted swaps the global meter provider, which the

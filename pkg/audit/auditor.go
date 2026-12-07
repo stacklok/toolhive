@@ -79,6 +79,8 @@ type Auditor struct {
 	subjectEnricher SubjectEnricher
 	// builder is set in builder mode and nil in identity mode.
 	builder *eventBuilder
+	// refusalLimiter bounds the refusals of builder mode; nil writes each.
+	refusalLimiter *coreaudit.RefusalLimiter
 }
 
 // NewAuditorWithTransport creates a new Auditor with the given configuration and transport information.
@@ -93,6 +95,9 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 	if config == nil {
 		config = DefaultConfig()
 	}
+	if o.refusalLimiter != nil && o.actorResolver == nil {
+		return nil, errors.New("WithRefusalLimiter needs WithActorResolver: an auditor in identity mode writes no refusals")
+	}
 
 	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
 	if err != nil {
@@ -106,6 +111,7 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
 		builder:         newEventBuilder(cmp.Or(config.Component, ComponentToolHive), o),
+		refusalLimiter:  o.refusalLimiter,
 	}, nil
 }
 
@@ -1036,9 +1042,11 @@ func markedRefusal(r *http.Request) (bool, string) {
 // and reason is the reason it gave.
 //
 // A refusal is built for the resolved actor, or for an anonymous one when
-// there is none. Any other event with no actor is built for an anonymous
-// actor when the request has no identity and failed with outcome error, and
-// otherwise for no actor, which the builder refuses and counts as no_actor.
+// there is none, and written through the refusal limiter when there is one.
+// Any other event with no actor is built for an anonymous actor when the
+// request has no identity and failed with outcome error, and otherwise for no
+// actor, which the builder refuses and counts as no_actor. Every event but a
+// refusal is written directly to the auditor's logger.
 // A refused build writes nothing: the builder counts it, and logging each
 // would let callers flood the operator log.
 func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, refused bool, reason string) {
@@ -1052,6 +1060,10 @@ func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, 
 		}
 		events, err := a.builder.newRefusal(ctx, event, targetID, actor, reason)
 		if err != nil {
+			return
+		}
+		if a.refusalLimiter != nil {
+			a.refusalLimiter.LogEvents(ctx, events)
 			return
 		}
 		coreaudit.LogEvents(ctx, a.auditLogger, events)

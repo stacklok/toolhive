@@ -237,3 +237,29 @@ func TestServer_AuditLoggerWithLogFileRejected(t *testing.T) {
 	_, statErr := os.Stat(path)
 	assert.ErrorIs(t, statErr, fs.ErrNotExist, "no log file is opened")
 }
+
+// TestServer_AuditRefusalLimiterNeedsActorResolver pins that a server given
+// Config.AuditRefusalLimiter reaches the request auditor with it: without
+// Config.AuditActorResolver the auditor, and so the handler, is refused.
+func TestServer_AuditRefusalLimiterNeedsActorResolver(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	limiter := coreaudit.NewRefusalLimiter(slog.New(slog.DiscardHandler), "test")
+	t.Cleanup(func() { _ = limiter.Close() })
+
+	srv, err := New(t.Context(), &Config{
+		Host:                "127.0.0.1",
+		Port:                0,
+		Aggregator:          aggmocks.NewMockAggregator(ctrl),
+		SessionFactory:      sessionmocks.NewMockMultiSessionFactory(ctrl),
+		AuditConfig:         &audit.Config{Component: "test"},
+		AuditRefusalLimiter: limiter,
+	}, routermocks.NewMockRouter(ctrl), vmcpmocks.NewMockBackendClient(ctrl),
+		vmcp.NewImmutableRegistry(nil), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, srv.Stop(context.Background())) })
+
+	_, err = srv.Handler(t.Context())
+	require.ErrorContains(t, err, "WithActorResolver")
+}

@@ -59,6 +59,7 @@ func populatedLegacyConfig() *Config {
 		AuditSubjectEnricher:    stubSubjectEnricher,
 		AuditLogger:             testAuditLogger,
 		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     testRefusalLimiter,
 		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
@@ -74,6 +75,10 @@ func stubSubjectEnricher(context.Context) map[string]string { return nil }
 // stubActorResolver is a non-nil audit.ActorResolver for the field-mapping
 // tests; it is never called here.
 func stubActorResolver(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
+
+// testRefusalLimiter is a non-nil refusal limiter for the field-mapping tests.
+// It is the zero value, never started and never written to here.
+var testRefusalLimiter = &coreaudit.RefusalLimiter{}
 
 // testAuditLogger is a non-nil audit logger for the field-mapping tests; it is
 // never written to here.
@@ -117,6 +122,7 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	assert.NotNil(t, got.AuditSubjectEnricher)
 	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
 	assert.NotNil(t, got.AuditActorResolver)
+	assert.Same(t, cfg.AuditRefusalLimiter, got.AuditRefusalLimiter)
 
 	// Collaborators passed in (not on server.Config) — threaded through, not from cfg.
 	assert.Same(t, registry, got.BackendRegistry)
@@ -139,6 +145,7 @@ func TestDeriveServerConfigPropagatesNilCrossCutting(t *testing.T) {
 	assert.Nil(t, got.AuditSubjectEnricher)
 	assert.Nil(t, got.AuditLogger)
 	assert.Nil(t, got.AuditActorResolver)
+	assert.Nil(t, got.AuditRefusalLimiter)
 	assert.Nil(t, got.BackendRegistry)
 	assert.Nil(t, got.SessionManagerConfig)
 }

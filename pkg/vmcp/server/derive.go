@@ -97,6 +97,7 @@ func deriveServerConfig(
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
 		AuditLogger:          cfg.AuditLogger,
 		AuditActorResolver:   cfg.AuditActorResolver,
+		AuditRefusalLimiter:  cfg.AuditRefusalLimiter,
 		CallBinding:          cfg.CallBinding,
 	}
 }

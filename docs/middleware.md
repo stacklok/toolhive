@@ -1034,6 +1034,28 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
 - The resolver runs once per event, on the request path: it must be fast,
   must not block, and must be safe for concurrent use.
 
+Any caller, an unauthenticated one included, can cause refusals, so an
+embedder can bound them with toolhive-core's `audit.RefusalLimiter`:
+`audit.WithRefusalLimiter(limiter)` on `audit.NewAuditorWithTransport`, or
+`AuditRefusalLimiter` on the vMCP's `server.Config` or `server.ServerConfig`.
+With a limiter, refusals by one actor of one type and reason on one target
+within a minute are written once, followed by one summary whose
+`metadata.extra.suppressed` counts the rest when the minute ends, and
+anonymous refusals share a budget of 100 lines a minute. Without one, every
+refusal is written. Every other event, the anonymous `error` events among
+them, is written directly to the auditor's logger every time, so a flood of
+401s cannot suppress it.
+
+- The embedder builds one limiter per process, on the same logger it passes
+  as the audit logger (the limiter writes refusals and summaries with its own
+  logger), shares it across every auditor, and closes it on shutdown, which
+  writes the pending summaries. Stopping a server or closing an auditor does
+  not close it.
+- The limiter needs an actor resolver: an auditor in identity mode writes no
+  refusals, so `audit.NewAuditorWithTransport`, and the vMCP's handler, refuse
+  a limiter without one. The workflow auditor writes no refusals and ignores
+  it.
+
 #### CLI Usage
 
 **With audit configuration file**:

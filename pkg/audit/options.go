@@ -19,6 +19,7 @@ type options struct {
 	subjectEnricher SubjectEnricher
 	logger          *slog.Logger
 	actorResolver   ActorResolver
+	refusalLimiter  *coreaudit.RefusalLimiter
 }
 
 // WithLogger makes the auditor write every event it logs to logger, at

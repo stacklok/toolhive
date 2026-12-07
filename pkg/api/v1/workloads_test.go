@@ -32,6 +32,7 @@ import (
 	groupsmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
 	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/runner/retriever"
+	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads"
 	workloadsmocks "github.com/stacklok/toolhive/pkg/workloads/mocks"
 	wt "github.com/stacklok/toolhive/pkg/workloads/types"
@@ -197,8 +198,11 @@ func TestExportWorkload_RedactsTokenExchangeClientSecret(t *testing.T) {
 	xdg.Reload()
 
 	const (
-		workloadName = "test-workload-token-exchange"
-		clientSecret = "token-exchange-secret"
+		workloadName       = "test-workload-token-exchange"
+		clientSecret       = "token-exchange-secret"
+		additionalSecret   = "additional-token-exchange-secret"
+		additionalClientID = "additional-client"
+		additionalTokenURL = "https://issuer.example.com/additional-token"
 	)
 	persisted := runner.NewRunConfig()
 	persisted.Name = workloadName
@@ -210,6 +214,18 @@ func TestExportWorkload_RedactsTokenExchangeClientSecret(t *testing.T) {
 		Audience:     "https://backend.example.com",
 	}
 	require.NoError(t, runner.PopulateMiddlewareConfigs(persisted))
+	additionalParams, err := json.Marshal(tokenexchange.MiddlewareParams{
+		TokenExchangeConfig: &tokenexchange.Config{
+			TokenURL:     additionalTokenURL,
+			ClientID:     additionalClientID,
+			ClientSecret: additionalSecret,
+			Audience:     "https://backend.example.com",
+		},
+	})
+	require.NoError(t, err)
+	persisted.AdditionalMiddlewareConfigs = []transporttypes.MiddlewareConfig{
+		{Type: tokenexchange.MiddlewareType, Parameters: additionalParams},
+	}
 	require.NoError(t, persisted.SaveState(context.Background()))
 
 	loadedBeforeExport, err := runner.LoadState(context.Background(), workloadName)
@@ -246,20 +262,43 @@ func TestExportWorkload_RedactsTokenExchangeClientSecret(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.NotContains(t, w.Body.String(), clientSecret)
+	assert.NotContains(t, w.Body.String(), additionalSecret)
 
 	var exported runner.RunConfig
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &exported))
 	require.NotNil(t, exported.TokenExchangeConfig)
 	assert.Empty(t, exported.TokenExchangeConfig.ClientSecret)
+	foundExportedTokenExchangeMiddleware := false
 	for _, middlewareConfig := range exported.MiddlewareConfigs {
 		if middlewareConfig.Type != tokenexchange.MiddlewareType {
 			continue
 		}
+		foundExportedTokenExchangeMiddleware = true
 		var params tokenexchange.MiddlewareParams
 		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
 		require.NotNil(t, params.TokenExchangeConfig)
 		assert.Empty(t, params.TokenExchangeConfig.ClientSecret)
+		assert.Equal(t, "test-client", params.TokenExchangeConfig.ClientID)
+		assert.Equal(t, "https://issuer.example.com/token", params.TokenExchangeConfig.TokenURL)
 	}
+	require.True(t, foundExportedTokenExchangeMiddleware,
+		"expected a token exchange middleware config in the export")
+
+	foundExportedAdditionalTokenExchange := false
+	for _, middlewareConfig := range exported.AdditionalMiddlewareConfigs {
+		if middlewareConfig.Type != tokenexchange.MiddlewareType {
+			continue
+		}
+		foundExportedAdditionalTokenExchange = true
+		var params tokenexchange.MiddlewareParams
+		require.NoError(t, json.Unmarshal(middlewareConfig.Parameters, &params))
+		require.NotNil(t, params.TokenExchangeConfig)
+		assert.Empty(t, params.TokenExchangeConfig.ClientSecret)
+		assert.Equal(t, additionalClientID, params.TokenExchangeConfig.ClientID)
+		assert.Equal(t, additionalTokenURL, params.TokenExchangeConfig.TokenURL)
+	}
+	require.True(t, foundExportedAdditionalTokenExchange,
+		"expected a token exchange entry in additional_middleware_configs in the export")
 
 	loaded, err := runner.LoadState(context.Background(), workloadName)
 	require.NoError(t, err)

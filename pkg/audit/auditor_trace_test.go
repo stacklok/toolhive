@@ -138,7 +138,7 @@ func TestLogSSEConnectionEvent_CarriesTraceID(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/sse", nil)
 	req = req.WithContext(trace.ContextWithSpanContext(req.Context(), remoteSpanContext(t)))
 
-	auditor.logSSEConnectionEvent(req, http.StatusOK)
+	auditor.logSSEConnectionEvent(req, auditor.extractSource(req), http.StatusOK)
 
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)

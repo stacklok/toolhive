@@ -124,6 +124,10 @@ const (
 	// the source extra map. It is the client's claim, kept apart from the
 	// server-side request id under MetadataExtraKeyRequestID.
 	SourceExtraKeyRequestID = coreaudit.SourceExtraKeyRequestID
+	// SourceExtraKeyForwardedFor is the key for the client's X-Forwarded-For
+	// header in the source extra map, capped and kept from its right end. It is
+	// the client's claim; source.value is always the connection address.
+	SourceExtraKeyForwardedFor = "forwarded_for"
 	// SourceExtraKeySessionID is the key for the session ID in the source extra map
 	SourceExtraKeySessionID = coreaudit.SourceExtraKeySessionID
 )

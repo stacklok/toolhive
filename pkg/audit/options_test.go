@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -137,21 +139,28 @@ func TestAuditor_DefaultLoggerStampsAuditMarker(t *testing.T) {
 		assertMarked(t, decodeAuditEvents(t, bytes.NewBuffer(data)))
 	})
 
-	t.Run("stdout: both auditors use stdout and the default logger marks lines", func(t *testing.T) {
+	t.Run("stdout: both auditors write to stdout through the marking handler", func(t *testing.T) {
 		t.Parallel()
 		auditor, err := NewAuditorWithTransport(&Config{Component: "test"}, "streamable-http")
 		require.NoError(t, err)
-		assert.Same(t, os.Stdout, auditor.logWriter)
 		workflowAuditor, err := NewWorkflowAuditor(nil)
 		require.NoError(t, err)
-		assert.Same(t, os.Stdout, workflowAuditor.logWriter)
 
-		// Both are built by newHandlerAuditLogger on that writer; render a
-		// record through it to see the marked line stdout receives.
-		var buf bytes.Buffer
-		NewAuditEvent(EventTypeMCPToolCall, EventSource{}, OutcomeSuccess, nil, "test").
-			LogTo(context.Background(), newHandlerAuditLogger(&buf), LevelAudit)
-		assertMarked(t, decodeAuditEvents(t, &buf))
+		// Stdout cannot be captured here, so check each auditor's own logger
+		// is built on the handler the log-file subtests show marking lines,
+		// not on NewAuditLogger's plain JSON handler.
+		markingHandler := reflect.TypeOf(newHandlerAuditLogger(io.Discard).Handler())
+		require.NotEqual(t, reflect.TypeOf(NewAuditLogger(io.Discard).Handler()), markingHandler)
+		for _, got := range []struct {
+			logger *slog.Logger
+			writer io.Writer
+		}{
+			{auditor.auditLogger, auditor.logWriter},
+			{workflowAuditor.auditLogger, workflowAuditor.logWriter},
+		} {
+			assert.Same(t, os.Stdout, got.writer)
+			assert.Equal(t, markingHandler, reflect.TypeOf(got.logger.Handler()))
+		}
 	})
 }
 
@@ -197,40 +206,71 @@ func TestAuditor_WithLoggerAndLogFileRejected(t *testing.T) {
 func TestWithLogger_NilInputs(t *testing.T) {
 	t.Parallel()
 
-	logger, _ := newCallerLogger()
 	tests := []struct {
-		name       string
-		config     *Config
-		logger     *slog.Logger
-		wantLogger *slog.Logger // nil: the default logger on stdout
+		name   string
+		config *Config
+		// opts builds the options from the test's caller logger.
+		opts       func(logger *slog.Logger) []Option
+		wantCaller bool // false: the default logger on stdout
 	}{
-		{name: "nil logger falls back to the default logger", config: &Config{Component: "test"}, logger: nil},
-		{name: "nil config with a logger uses the logger", config: nil, logger: logger, wantLogger: logger},
+		{
+			name:   "nil logger falls back to the default logger",
+			config: &Config{Component: "test"},
+			opts:   func(*slog.Logger) []Option { return []Option{WithLogger(nil)} },
+		},
+		{
+			name:   "a later nil logger keeps the earlier one",
+			config: &Config{Component: "test"},
+			opts: func(logger *slog.Logger) []Option {
+				return []Option{WithLogger(logger), WithLogger(nil)}
+			},
+			wantCaller: true,
+		},
+		{
+			name:       "nil config with a logger uses the logger and the default config",
+			config:     nil,
+			opts:       func(logger *slog.Logger) []Option { return []Option{WithLogger(logger)} },
+			wantCaller: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			auditor, err := NewAuditorWithTransport(tt.config, "streamable-http", WithLogger(tt.logger))
+			logger, buf := newCallerLogger()
+			auditor, err := NewAuditorWithTransport(tt.config, "streamable-http", tt.opts(logger)...)
 			require.NoError(t, err)
-			workflowAuditor, err := NewWorkflowAuditor(tt.config, WithLogger(tt.logger))
+			workflowAuditor, err := NewWorkflowAuditor(tt.config, tt.opts(logger)...)
 			require.NoError(t, err)
 
 			for _, got := range []struct {
 				logger *slog.Logger
-				writer any
+				writer io.Writer
 			}{
 				{auditor.auditLogger, auditor.logWriter},
 				{workflowAuditor.auditLogger, workflowAuditor.logWriter},
 			} {
-				if tt.wantLogger != nil {
-					assert.Same(t, tt.wantLogger, got.logger)
+				if tt.wantCaller {
+					assert.Same(t, logger, got.logger)
 					assert.Nil(t, got.writer)
 				} else {
 					assert.NotNil(t, got.logger)
 					assert.Same(t, os.Stdout, got.writer)
 				}
 			}
+			if !tt.wantCaller {
+				return
+			}
+
+			// The auditor serves requests: a request and a stream open each
+			// log an event, and a workflow event is logged too.
+			handler := auditor.Middleware(statusHandler(http.StatusOK))
+			handler.ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+			handler.ServeHTTP(httptest.NewRecorder(), newStreamOpenRequest())
+			workflowAuditor.LogWorkflowStarted(context.Background(), "wf-1", "workflow", nil, time.Minute)
+			assert.Equal(t,
+				[]any{EventTypeHTTPRequest, EventTypeSSEConnection, EventTypeWorkflowStarted},
+				eventTypes(decodeAuditEvents(t, buf)))
 		})
 	}
 }

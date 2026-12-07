@@ -1108,6 +1108,7 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("User-Agent", "TestAgent/1.0")
 	req.Header.Set("X-Request-ID", "req-12345")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	req.RemoteAddr = "192.168.1.100:8080"
 
 	source := auditor.extractSource(req)
@@ -1117,6 +1118,8 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	assert.Equal(t, "TestAgent/1.0", source.Extra[SourceExtraKeyUserAgent])
 	assert.Equal(t, "req-12345", source.Extra[SourceExtraKeyRequestID],
 		"the client's X-Request-ID header is recorded as its claim")
+	assert.Equal(t, "203.0.113.9", source.Extra[SourceExtraKeyForwardedFor],
+		"the client's X-Forwarded-For header is recorded as its claim")
 }
 
 func TestErrorDetectionBodyCapture(t *testing.T) {

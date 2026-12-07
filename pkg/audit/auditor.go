@@ -83,6 +83,9 @@ type Auditor struct {
 // goes to the caller's logger, and a config that sets LogFile is rejected.
 func NewAuditorWithTransport(config *Config, transportType string, opts ...Option) (*Auditor, error) {
 	o := buildOptions(opts)
+	if config == nil {
+		config = DefaultConfig()
+	}
 
 	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
 	if err != nil {
@@ -249,13 +252,18 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = ensureAuditContext(r)
 
+		// Read the source now: inner middleware can rewrite the request
+		// headers (header forwarding sets configured ones), and the event must
+		// record what the request arrived with.
+		source := a.extractSource(r)
+
 		// Handle MCP stream opens (SSE endpoint, streamable GET) specially:
 		// these connections are long-lived, so instead of waiting for the
 		// response to complete, the connection event is logged on the FIRST
 		// write. By then any inner auth middleware has run, so the event
 		// carries the authenticated identity (or records the 401/403 denial).
 		if a.isMCPStreamOpenRequest(r) {
-			sw := &streamOpenWriter{ResponseWriter: w, auditor: a, req: r}
+			sw := &streamOpenWriter{ResponseWriter: w, auditor: a, req: r, source: source}
 			// Deferred BEFORE ServeHTTP so a panic in an inner handler still
 			// produces the connection event during unwinding — some chains run
 			// the recovery middleware OUTSIDE audit (e.g. the vMCP Serve path),
@@ -311,10 +319,10 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					outcome = OutcomeFailure
 				}
-				a.logAuditEvent(r, rw, requestData, requestOversized, duration, outcome)
+				a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, outcome)
 				panic(rec)
 			}
-			a.logAuditEvent(r, rw, requestData, requestOversized, duration, "")
+			a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, "")
 		}()
 
 		// Process the request
@@ -325,9 +333,10 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 // logAuditEvent creates and logs an audit event for the HTTP request.
 // When outcomeOverride is non-empty (e.g. a panic or aborted response), it
 // replaces the status-derived outcome so a cut-short 200 response is not
-// recorded as a success.
+// recorded as a success. source is the event source read when the request
+// entered the auditor.
 func (a *Auditor) logAuditEvent(
-	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool,
+	r *http.Request, source EventSource, rw *responseWriter, requestData []byte, requestOversized bool,
 	duration time.Duration, outcomeOverride string,
 ) {
 	// Determine event type based on the request
@@ -360,9 +369,6 @@ func (a *Auditor) logAuditEvent(
 	if !a.config.ShouldAuditEvent(eventType) {
 		return
 	}
-
-	// Extract source information
-	source := a.extractSource(r)
 
 	// Extract subject information
 	subjects := a.extractSubjects(r, eventType)
@@ -542,16 +548,44 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 		source.Extra[SourceExtraKeyRequestID] = requestID
 	}
 
+	// X-Forwarded-For is recorded as the client's claim too, never as
+	// source.value. A reader who knows how many hops their proxies append can
+	// read the client from the right end, so a long value keeps its tail.
+	if forwardedFor := forwardedForClaim(r.Header); forwardedFor != "" {
+		source.Extra[SourceExtraKeyForwardedFor] = forwardedFor
+	}
+
 	return source
+}
+
+// maxForwardedForLength caps the X-Forwarded-For value recorded in
+// source.extra, in bytes.
+const maxForwardedForLength = 512
+
+// forwardedForClaim returns the request's X-Forwarded-For entries, every
+// header line joined with ", ". A value over maxForwardedForLength keeps its
+// last bytes, starting at the first whole entry within them, since the
+// entries a trusted proxy appends are at the end.
+func forwardedForClaim(h http.Header) string {
+	value := strings.Join(h.Values("X-Forwarded-For"), ", ")
+	if len(value) <= maxForwardedForLength {
+		return value
+	}
+	tail := value[len(value)-maxForwardedForLength:]
+	if i := strings.IndexByte(tail, ','); i >= 0 {
+		return strings.TrimLeft(tail[i+1:], " ")
+	}
+	return tail
 }
 
 // getClientIP returns the address of the connection the request arrived on,
 // from RemoteAddr. Behind a proxy that is the proxy's address.
 //
-// X-Forwarded-For and X-Real-IP are never read: a client can set both, so they
-// cannot be trusted as the source of an audit event. To find the original
-// client behind a proxy that sets X-Request-ID, join the event's
-// source.extra.request_id to the proxy's access log.
+// X-Forwarded-For and X-Real-IP are never used here: a client can set both, so
+// they cannot be trusted as the source of an audit event. X-Forwarded-For is
+// recorded as the client's claim in source.extra.forwarded_for instead. To
+// find the original client behind a proxy that sets X-Request-ID, join the
+// event's source.extra.request_id to the proxy's access log.
 func (*Auditor) getClientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -870,7 +904,9 @@ type streamOpenWriter struct {
 	http.ResponseWriter
 	auditor *Auditor
 	req     *http.Request
-	logged  bool
+	// source is the event source read when the request entered the auditor.
+	source EventSource
+	logged bool
 }
 
 func (sw *streamOpenWriter) WriteHeader(statusCode int) {
@@ -913,18 +949,16 @@ func (sw *streamOpenWriter) logOnce(statusCode int) {
 		return
 	}
 	sw.logged = true
-	sw.auditor.logSSEConnectionEvent(sw.req, statusCode)
+	sw.auditor.logSSEConnectionEvent(sw.req, sw.source, statusCode)
 }
 
 // logSSEConnectionEvent logs an audit event for SSE connection initiation.
-func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
+// source is the event source read when the request entered the auditor.
+func (a *Auditor) logSSEConnectionEvent(r *http.Request, source EventSource, statusCode int) {
 	// Honor the configured event-type filter, like logAuditEvent does.
 	if !a.config.ShouldAuditEvent(EventTypeSSEConnection) {
 		return
 	}
-
-	// Extract source information
-	source := a.extractSource(r)
 
 	// Extract subject information
 	subjects := a.extractSubjects(r, EventTypeSSEConnection)

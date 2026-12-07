@@ -5,8 +5,10 @@ package audit
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,6 +55,15 @@ func sourceValue(t *testing.T, event map[string]any) any {
 	return source["value"]
 }
 
+// sourceExtra returns source.extra of a decoded event.
+func sourceExtra(t *testing.T, event map[string]any) map[string]any {
+	t.Helper()
+	source, ok := event["source"].(map[string]any)
+	require.True(t, ok, "event has no source object")
+	extra, _ := source["extra"].(map[string]any)
+	return extra
+}
+
 // metadataRequestID returns metadata.extra.request_id of a decoded event, and
 // whether it is present.
 func metadataRequestID(event map[string]any) (any, bool) {
@@ -84,6 +95,91 @@ func TestAuditor_SourceIgnoresForwardedHeaders(t *testing.T) {
 			event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
 			assert.Equal(t, tt.wantType, event["type"])
 			assert.Equal(t, "192.0.2.7", sourceValue(t, event))
+		})
+	}
+}
+
+func TestAuditor_SourceReadOnEntry(t *testing.T) {
+	t.Parallel()
+
+	for name, newReq := range map[string]func() *http.Request{
+		"request":     newToolsCallRequest,
+		"stream open": newStreamOpenRequest,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			auditor, logBuf := newBufferAuditor(t)
+			// An inner middleware that rewrites headers, as header
+			// forwarding does, does not change what the event records.
+			inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Header.Set("X-Request-ID", "rewritten")
+				r.Header.Set("X-Forwarded-For", "198.51.100.1")
+				r.Header.Set("User-Agent", "rewritten")
+				w.WriteHeader(http.StatusOK)
+			})
+			req := newReq()
+			req.Header.Set("X-Request-ID", "from-ingress")
+			req.Header.Set("X-Forwarded-For", "203.0.113.9")
+			req.Header.Set("User-Agent", "client/1.0")
+			auditor.Middleware(inner).ServeHTTP(httptest.NewRecorder(), req)
+
+			extra := sourceExtra(t, requireOneEvent(t, decodeAuditEvents(t, logBuf)))
+			assert.Equal(t, "from-ingress", extra[SourceExtraKeyRequestID])
+			assert.Equal(t, "203.0.113.9", extra[SourceExtraKeyForwardedFor])
+			assert.Equal(t, "client/1.0", extra[SourceExtraKeyUserAgent])
+		})
+	}
+}
+
+func TestForwardedForClaim(t *testing.T) {
+	t.Parallel()
+
+	// entries returns n distinct "10.0.x.y" entries joined with ", ".
+	entries := func(n int) string {
+		parts := make([]string, n)
+		for i := range parts {
+			parts[i] = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
+		}
+		return strings.Join(parts, ", ")
+	}
+	long := entries(100) // well over maxForwardedForLength
+	longTail := long[len(long)-maxForwardedForLength:]
+
+	tests := []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{name: "absent", values: nil, want: ""},
+		{name: "one header", values: []string{"203.0.113.9, 192.0.2.1"}, want: "203.0.113.9, 192.0.2.1"},
+		{name: "header lines are joined", values: []string{"203.0.113.9", "192.0.2.1"}, want: "203.0.113.9, 192.0.2.1"},
+		{
+			name:   "long value keeps whole entries from the right end",
+			values: []string{long},
+			want:   strings.TrimLeft(longTail[strings.IndexByte(longTail, ',')+1:], " "),
+		},
+		{
+			name:   "long value with no separator keeps its last bytes",
+			values: []string{strings.Repeat("a", maxForwardedForLength+10)},
+			want:   strings.Repeat("a", maxForwardedForLength),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := http.Header{}
+			for _, v := range tt.values {
+				h.Add("X-Forwarded-For", v)
+			}
+			got := forwardedForClaim(h)
+			assert.Equal(t, tt.want, got)
+			assert.LessOrEqual(t, len(got), maxForwardedForLength)
+			if tt.name == "long value keeps whole entries from the right end" {
+				assert.True(t, strings.HasSuffix(got, ", 10.0.0.99"), "the last entry is kept")
+				assert.True(t, strings.HasPrefix(got, "10.0."), "the first kept entry is whole")
+			}
 		})
 	}
 }
@@ -146,9 +242,7 @@ func TestAuditor_ClientRequestIDHeaderStaysInSource(t *testing.T) {
 			auditor.Middleware(statusHandler(http.StatusOK)).ServeHTTP(httptest.NewRecorder(), req)
 
 			event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
-			source, _ := event["source"].(map[string]any)
-			sourceExtra, _ := source["extra"].(map[string]any)
-			assert.Equal(t, "client-chosen", sourceExtra[SourceExtraKeyRequestID])
+			assert.Equal(t, "client-chosen", sourceExtra(t, event)[SourceExtraKeyRequestID])
 			_, ok := metadataRequestID(event)
 			assert.False(t, ok, "a client-sent id is never metadata.extra.request_id")
 		})

@@ -97,9 +97,9 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 			ResourceURL: resource,
 		}
 		gomega.Expect(k8sClient.Create(ctx, server)).To(gomega.Succeed())
-		gomega.Eventually(func() mcpv1beta1.MCPServerPhase {
+		gomega.Eventually(func(g gomega.Gomega) mcpv1beta1.MCPServerPhase {
 			server := &mcpv1beta1.MCPServer{}
-			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: serverName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: serverName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
 			return server.Status.Phase
 		}, timeout, pollInterval).Should(gomega.Equal(mcpv1beta1.MCPServerPhaseReady))
 	})
@@ -122,8 +122,8 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 		}, timeout, pollInterval).Should(gomega.BeTrue())
 	})
 
-	// startProxy port-forwards to the proxy and waits for /mcp so that the
-	// 30 s assertions are not spent on backend warm-up.
+	// startProxy port-forwards to the proxy and waits until it answers on /mcp.
+	// Backend warm-up is covered by the retry around session init.
 	startProxy := func() string {
 		ginkgo.GinkgoHelper()
 		port, cleanup, err := startRateLimitServicePortForward("mcp-"+serverName+"-proxy", 8080)
@@ -269,11 +269,11 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 // wagTestTenant is the tenant value every WAG policy in these specs requires.
 const wagTestTenant = "e2e-tenant"
 
-// tryWAGParams returns mock-issuer params for a WAG: typ oauth-wag+jwt, the
+// wagParams returns mock-issuer params for a WAG: typ oauth-wag+jwt, the
 // given claims object, sub, aud, jti, iat=now and exp=now+30s. The claims gain
-// "tenant": wagTestTenant unless the caller sets "tenant". It returns an
-// error, so it is safe inside Eventually loops.
-func tryWAGParams(subject, audience, jti string, claims map[string]any) (url.Values, error) {
+// "tenant": wagTestTenant unless the caller sets "tenant". It asserts nothing,
+// so it is safe inside Eventually loops.
+func wagParams(subject, audience, jti string, claims map[string]any) url.Values {
 	if _, ok := claims["tenant"]; !ok {
 		withTenant := make(map[string]any, len(claims)+1)
 		for k, v := range claims {
@@ -282,10 +282,8 @@ func tryWAGParams(subject, audience, jti string, claims map[string]any) (url.Val
 		withTenant["tenant"] = wagTestTenant
 		claims = withTenant
 	}
-	claimsJSON, err := json.Marshal(claims)
-	if err != nil {
-		return nil, err
-	}
+	// Callers pass only strings and string slices, which Marshal cannot fail on.
+	claimsJSON, _ := json.Marshal(claims)
 	now := time.Now()
 	return url.Values{
 		"typ":     {"oauth-wag+jwt"},
@@ -295,15 +293,7 @@ func tryWAGParams(subject, audience, jti string, claims map[string]any) (url.Val
 		"iat":     {fmt.Sprintf("%d", now.Unix())},
 		"exp":     {fmt.Sprintf("%d", now.Add(30*time.Second).Unix())},
 		"claims":  {string(claimsJSON)},
-	}, nil
-}
-
-// wagParams is tryWAGParams that fails the spec on error.
-func wagParams(subject, audience, jti string, claims map[string]any) url.Values {
-	ginkgo.GinkgoHelper()
-	params, err := tryWAGParams(subject, audience, jti, claims)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	return params
+	}
 }
 
 // wagEmbeddedAuthServer returns the embedded auth server config shared by the
@@ -365,11 +355,7 @@ func requireWAGSuccessToken(token, agentSub, oidcIssuer, resource string) map[st
 func tryRedeemWAG(
 	oidcLocalPort int, endpoint, resource, subject, audience, jti string, claims map[string]any,
 ) (string, error) {
-	params, err := tryWAGParams(subject, audience, jti, claims)
-	if err != nil {
-		return "", err
-	}
-	assertion, err := tryMintAssertion(oidcLocalPort, params)
+	assertion, err := tryMintAssertion(oidcLocalPort, wagParams(subject, audience, jti, claims))
 	if err != nil {
 		return "", err
 	}

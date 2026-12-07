@@ -63,9 +63,9 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 			v1beta1test.WithMCPPort(8080),
 			v1beta1test.WithMCPGroupRef(groupName),
 		))).To(gomega.Succeed())
-		gomega.Eventually(func() mcpv1beta1.MCPServerPhase {
+		gomega.Eventually(func(g gomega.Gomega) mcpv1beta1.MCPServerPhase {
 			server := &mcpv1beta1.MCPServer{}
-			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backendName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: backendName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
 			return server.Status.Phase
 		}, timeout, pollInterval).Should(gomega.Equal(mcpv1beta1.MCPServerPhaseReady))
 

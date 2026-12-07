@@ -146,9 +146,9 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 			ResourceURL: resource,
 		}
 		gomega.Expect(k8sClient.Create(ctx, server)).To(gomega.Succeed())
-		gomega.Eventually(func() mcpv1beta1.MCPServerPhase {
+		gomega.Eventually(func(g gomega.Gomega) mcpv1beta1.MCPServerPhase {
 			server := &mcpv1beta1.MCPServer{}
-			gomega.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: serverName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
+			g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: serverName, Namespace: defaultNamespace}, server)).To(gomega.Succeed())
 			return server.Status.Phase
 		}, timeout, pollInterval).Should(gomega.Equal(mcpv1beta1.MCPServerPhaseReady))
 	})
@@ -329,20 +329,16 @@ func tokenEndpointAudience(issuer string) string {
 // port-forward fails the attempt instead of hanging it.
 var e2eHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
-func jwtBearerAssertionParams(audience, jti string, issuedAt time.Time) url.Values {
-	return url.Values{
+// tryMintJWTBearerAssertion mints a JWT-bearer assertion from the mock issuer
+// and returns an error on any failure.
+func tryMintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) (string, error) {
+	return tryMintAssertion(oidcLocalPort, url.Values{
 		"subject": {jwtBearerExternalSubject},
 		"aud":     {audience},
 		"jti":     {jti},
 		"iat":     {fmt.Sprintf("%d", issuedAt.Unix())},
 		"exp":     {fmt.Sprintf("%d", issuedAt.Add(30*time.Second).Unix())},
-	}
-}
-
-// tryMintJWTBearerAssertion mints a JWT-bearer assertion from the mock issuer
-// and returns an error on any failure.
-func tryMintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) (string, error) {
-	return tryMintAssertion(oidcLocalPort, jwtBearerAssertionParams(audience, jti, issuedAt))
+	})
 }
 
 func mintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) string {
@@ -406,7 +402,12 @@ func requireRedeemedToken(endpoint, assertion, resource string) string {
 // tryMintAssertion asks the mock issuer for a token with the given
 // parameters, requires a 200 response, and returns the access_token.
 func tryMintAssertion(oidcLocalPort int, params url.Values) (string, error) {
-	status, body, err := tryMintFromMock(oidcLocalPort, params)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		fmt.Sprintf("http://localhost:%d/token?%s", oidcLocalPort, params.Encode()), nil)
+	if err != nil {
+		return "", err
+	}
+	status, body, err := doRaw(req)
 	if err != nil {
 		return "", err
 	}
@@ -431,17 +432,6 @@ func mintAssertion(oidcLocalPort int, params url.Values) string {
 	assertion, err := tryMintAssertion(oidcLocalPort, params)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	return assertion
-}
-
-// tryMintFromMock calls the mock issuer's /token endpoint and returns the raw
-// status and body.
-func tryMintFromMock(oidcLocalPort int, params url.Values) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		fmt.Sprintf("http://localhost:%d/token?%s", oidcLocalPort, params.Encode()), nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	return doRaw(req)
 }
 
 // tryRequestJWTBearerGrant POSTs the jwt-bearer grant to endpoint's
@@ -482,8 +472,10 @@ func doRaw(req *http.Request) (int, []byte, error) {
 	return resp.StatusCode, body, nil
 }
 
-// requireMCPRouteReachable waits until GET endpoint/mcp answers, so that
-// short-lived assertions are not spent on backend warm-up. description is the
+// requireMCPRouteReachable waits until the proxy answers GET endpoint/mcp.
+// Any status counts: an unauthenticated request is refused by the auth
+// middleware before it reaches the backend, so this shows that the proxy and
+// the port-forward are up, not that the backend is ready. description is the
 // failure message.
 func requireMCPRouteReachable(endpoint string, timeout, pollInterval time.Duration, description string) {
 	ginkgo.GinkgoHelper()

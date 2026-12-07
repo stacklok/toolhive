@@ -712,3 +712,57 @@ func eventErrorCount(t *testing.T, reader sdkmetric.Reader, reason string) int64
 	}
 	return 0
 }
+
+func TestAuditor_BuilderModeHandlerPanicWithoutIdentity(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		panicValue  any
+		wantOutcome string // "": no event
+	}{
+		{
+			name:        "a handler panic is an anonymous error: the service failed before it verified the caller",
+			panicValue:  "unexpected boom",
+			wantOutcome: OutcomeError,
+		},
+		{
+			name:       "an aborted response is a failure, which an anonymous actor cannot have",
+			panicValue: http.ErrAbortHandler,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver)
+			handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(tt.panicValue) })
+			assert.PanicsWithValue(t, tt.panicValue, func() {
+				serveBuilder(auditor, handler, newToolsCallRequest())
+			}, "the auditor re-raises the panic after logging")
+
+			if tt.wantOutcome == "" {
+				assert.Empty(t, buf.String())
+				return
+			}
+			event := requireOneEvent(t, decodeLines(t, buf.String()))
+			assert.Equal(t, tt.wantOutcome, event["outcome"])
+			assert.Equal(t, map[string]any{
+				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+			}, event["subjects"])
+		})
+	}
+}
+
+func TestAuditor_BuilderModeEnricherPanic(t *testing.T) {
+	t.Parallel()
+
+	auditor, buf := newBuilderAuditor(t, &Config{Component: "test"}, userResolver,
+		WithSubjectEnricher(panickingTestEnricher))
+	rec := serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusOK)), newToolsCallRequest())
+
+	assert.Equal(t, http.StatusOK, rec.Code, "the request is served")
+	assert.Equal(t, wantUserSubjects, requireOneEvent(t, decodeLines(t, buf.String()))["subjects"],
+		"the event is still written, without the enricher's subjects")
+}

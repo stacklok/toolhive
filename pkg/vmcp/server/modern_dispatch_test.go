@@ -672,10 +672,13 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 			// Check* allows (nil), but the real call denies -- the aggregation
 			// re-run at dispatch time disagrees with the pre-flight check.
 			fc := &modernFakeCore{callToolErr: deny, readResourceErr: deny, getPromptErr: deny}
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusForbidden, rec.Code, "a dispatch-time authz denial must audit as 403/denied")
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+				"a dispatch-time policy denial is marked for the audit middleware")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"],
@@ -701,10 +704,12 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 		t.Run(c.method+"/non-authz error at dispatch time maps to -32603 not 403", func(t *testing.T) {
 			t.Parallel()
 			fc := &modernFakeCore{callToolErr: infra, readResourceErr: infra, getPromptErr: infra}
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.False(t, marker.Denied, "a failed call is not a refusal")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(jsonRPCCodeInternalError), errObj["code"])

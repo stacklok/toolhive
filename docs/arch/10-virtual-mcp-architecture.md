@@ -561,9 +561,13 @@ case-insensitive backend could each read differently. It refuses a value with no
 form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
 from the `data` argument alike, since all of them reach the decorator through the same
 binding. A refused call fails in the script with an error, and the tool is not called.
-Because every number becomes a float64, an integer above 2^53 reaches the backend rounded
-to the nearest float64, as it would over HTTP, so scripts should pass large integer IDs as
-strings. An integer beyond the int64 range is still passed as a string.
+Because every number becomes a float64, an integer above 2^53 reaches the policy and the
+backend rounded to the same float64, as it does for a `tools/call` sent to vMCP, which
+re-encodes arguments for the backend. (A `thv run` proxy forwards the original bytes
+instead, so with authorization enabled it refuses such a number in tool or prompt
+arguments; see
+[Numbers authorization cannot read exactly](../authz.md#numbers-authorization-cannot-read-exactly).)
+Scripts should pass large integer IDs as strings. An integer beyond the int64 range is still passed as a string.
 
 **Implementation**: `pkg/vmcp/codemode/` (decorator, argument normalization, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)

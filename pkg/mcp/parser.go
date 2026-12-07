@@ -244,7 +244,9 @@ type authzDenialMarkerContextKey struct{}
 //   - the authorization middleware (pkg/authz), for a request it refuses with
 //     400 before message-level authorization could run, such as a client
 //     response or a POST reaching authz without parsing middleware; without
-//     the marker that 400 would be audited as a generic failure;
+//     the marker that 400 would be audited as a generic failure; and for a
+//     request it refuses with 400 because the arguments it would authorize
+//     hold a number a float64 round trip changes (ArgumentsHaveInexactNumber);
 //   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
 //     after parsing with 401 or 403; it also sets Reason.
 //

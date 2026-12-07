@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -67,6 +68,9 @@ type refChecker struct {
 	// are installed in subdirectories of skillDir of the same name.
 	embedded map[string]bool
 	md       parser.Parser
+	// rootFS confines the stat and read of link targets to root, so that a
+	// symlinked directory inside the tree cannot lead them outside it.
+	rootFS *os.Root
 
 	visited  map[string]bool
 	queue    []string
@@ -98,6 +102,10 @@ func newRefChecker(skillDir, root string, checkExec bool, embedded map[string]bo
 // checkReferences runs the reference checks starting from SKILL.md, whose
 // body starts on line bodyLine, and returns the findings.
 func (c *refChecker) checkReferences(body []byte, bodyLine int) []Finding {
+	if rootFS, err := os.OpenRoot(c.root); err == nil {
+		c.rootFS = rootFS
+		defer func() { _ = c.rootFS.Close() }() // read-only; a close error changes nothing
+	}
 	skillMD := filepath.Join(c.skillDir, SkillMDFile)
 	c.visited[skillMD] = true
 	c.scan(skillMD, body, bodyLine)
@@ -105,7 +113,7 @@ func (c *refChecker) checkReferences(body []byte, bodyLine int) []Finding {
 	for len(c.queue) > 0 {
 		file := c.queue[0]
 		c.queue = c.queue[1:]
-		content, err := os.ReadFile(file) //#nosec G304 -- file is inside skillDir, checked when queued
+		content, err := c.readFile(file)
 		if err != nil {
 			continue // unreadable files are skipped, as in CheckFilesystem
 		}
@@ -171,7 +179,7 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 			fmt.Sprintf("link %q points outside the %s directory", dest, c.rootLabel))
 		return
 	}
-	info, err := os.Lstat(p)
+	info, err := c.lstat(p)
 	if err != nil {
 		dep, inDep := c.embeddedDependency(p)
 		switch {
@@ -196,6 +204,35 @@ func (c *refChecker) checkLink(file, rel, dest string, line int) {
 	}
 	c.visited[p] = true
 	c.queue = append(c.queue, p)
+}
+
+// lstat returns the FileInfo of p, which must be clean, resolved inside root:
+// a path that leaves root, also through a symlink, is reported as an error.
+func (c *refChecker) lstat(p string) (fs.FileInfo, error) {
+	rel, err := c.rootRel(p)
+	if err != nil {
+		return nil, err
+	}
+	return c.rootFS.Lstat(rel)
+}
+
+// readFile reads p, which must be clean, resolved inside root like lstat.
+func (c *refChecker) readFile(p string) ([]byte, error) {
+	rel, err := c.rootRel(p)
+	if err != nil {
+		return nil, err
+	}
+	return c.rootFS.ReadFile(rel)
+}
+
+// rootRel returns p relative to root, or an error when p is outside root or
+// root could not be opened.
+func (c *refChecker) rootRel(p string) (string, error) {
+	rel, ok := relWithin(c.root, p)
+	if !ok || c.rootFS == nil {
+		return "", fs.ErrNotExist
+	}
+	return rel, nil
 }
 
 // checkCodeSpan checks an inline code span. A span is checked for escaping

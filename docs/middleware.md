@@ -701,7 +701,17 @@ The `obo_token_exchange` events of the On-Behalf-Of middleware and the vMCP
 OBO auth strategy are written by a separate logger: they go to stdout with
 `"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
 logger, and carry no `metadata.extra.request_id`. Select them with
-`level=AUDIT`.
+`type=obo_token_exchange`.
+
+The default logger of the audit middleware and the workflow auditor counts
+every audit line it fails to write, in full or in part, on the `stacklok.audit.write.failures` counter (no attributes;
+Prometheus exports it as `stacklok_audit_write_failures_total`). It is
+registered on the process's global OpenTelemetry meter provider, so `thv`,
+the proxy runner and the vMCP export it whenever telemetry is enabled. A
+failed write is not logged and does not fail the request, so alert on any
+increase of this counter to detect lost audit records. An embedder-supplied
+logger is not counted, unless its handler counts its own failures (see
+[Observability](observability.md#audit-metrics)).
 
 ```json
 {
@@ -715,7 +725,8 @@ logger, and carry no `metadata.extra.request_id`. Select them with
     "value": "192.168.1.100",
     "extra": {
       "user_agent": "mcp-client/1.0",
-      "request_id": "5d2c1a9e3b7f4e8a"
+      "request_id": "5d2c1a9e3b7f4e8a",
+      "forwarded_for": "203.0.113.9"
     }
   },
   "subjects": {
@@ -779,15 +790,31 @@ logger, and carry no `metadata.extra.request_id`. Select them with
   - `type`: Source type (`network` for HTTP requests)
   - `value`: Address of the connection the request arrived on (from the
     connection's remote address). Behind a proxy or load balancer this is the
-    proxy's address. `X-Forwarded-For` and `X-Real-IP` are never read, because
-    a client can set them. Behind a proxy that sets `X-Request-ID` (such as
-    nginx `$request_id` or Envoy), find the original client by joining the
-    event's `source.extra.request_id` to the proxy's access log
-  - `extra`: Additional source metadata, as the client sent it:
+    proxy's address. `X-Forwarded-For` and `X-Real-IP` are never used for it,
+    because a client can set them. To find the original client behind a
+    proxy, either:
+    - join the event's `source.extra.request_id` to the proxy's access log.
+      This works only when the proxy sets `X-Request-ID`, forwards it
+      upstream, and logs it, and keeps its access log as long as the audit
+      log. Envoy does this by default; nginx needs
+      `proxy_set_header X-Request-ID $request_id;` and `$request_id` in its
+      `log_format`. Some load balancers, such as the AWS Application Load
+      Balancer and the Google Cloud load balancers, set no `X-Request-ID`.
+    - or read `source.extra.forwarded_for`. When the proxies in front of
+      ToolHive are known to append one entry each, the client is the entry
+      that many places from the right end
+  - `extra`: Additional source metadata, as the request arrived at the audit
+    middleware (an inner middleware that rewrites these headers, such as
+    header forwarding to a remote server, does not change them):
     - `user_agent`: The `User-Agent` header
     - `request_id`: The `X-Request-ID` header. It is the client's claim: a
       client can set it to any value, unless a proxy in front of ToolHive
       replaces it. It is never used as `metadata.extra.request_id`
+    - `forwarded_for`: The `X-Forwarded-For` header, every header line
+      joined with `, `. It is the client's claim: a client can put any
+      entries in it, and only the entries a trusted proxy appended, at the
+      right end, can be relied on. A value over 512 bytes keeps its last 512
+      bytes, starting at the first whole entry within them
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
   - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
@@ -814,11 +841,17 @@ logger, and carry no `metadata.extra.request_id`. Select them with
     default) and inner hops were dropped; the outermost hops — including
     `chain[0]`, the current actor — are always kept. Always present. The
     default is above ToolHive's own minting cap of 10 hops, so a recorded
-    chain longer than 10 hops was not minted by ToolHive. The CRD default was
-    10 before; the API server writes a CRD default into the object when it is
-    created or updated, so an existing `VirtualMCPServer` with an `audit`
-    block keeps a stored `maxDelegationDepth` of 10 until the field is edited
-    or removed
+    chain longer than 10 hops was not minted by ToolHive. The default was 10
+    before, so with the default `truncated: true` now means more than 16 hops
+    rather than more than 10: an alert on `truncated` as the "longer than
+    ToolHive mints" signal no longer fires for chains of 11 to 16 hops, which
+    are recorded in full; alert on the chain length instead. The CRD default
+    was 10 before too. The API server writes a CRD default into an object
+    when it is created or updated, and fills a missing field with the current
+    default when it reads the object. So an existing `VirtualMCPServer`
+    whose `audit` block was written with the old default keeps a stored
+    `maxDelegationDepth` of 10 until the field is edited or removed, while
+    one whose stored `audit` block has no `maxDelegationDepth` gets 16
   - `omitted`: Number of well-formed hops dropped due to the depth cap.
     Always present; `0` when nothing was dropped
   - `malformed`: `true` when the token's `act` claim violated RFC 8693

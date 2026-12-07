@@ -78,33 +78,8 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 			ObjectMeta: metav1.ObjectMeta{Name: authConfigName, Namespace: defaultNamespace},
 			Spec: mcpv1beta1.MCPExternalAuthConfigSpec{
 				Type: mcpv1beta1.ExternalAuthTypeEmbeddedAuthServer,
-				EmbeddedAuthServer: &mcpv1beta1.EmbeddedAuthServerConfig{
-					Issuer:                        serverIssuer,
-					SigningKeySecretRefs:          []mcpv1beta1.SecretKeyRef{{Name: signingKeySecretName, Key: "private-key"}},
-					HMACSecretRefs:                []mcpv1beta1.SecretKeyRef{{Name: hmacSecretName, Key: "hmac"}},
-					DisableUpstreamTokenInjection: true,
-					TrustedIssuers: []mcpv1beta1.TrustedIssuerConfig{{
-						Name:              "agent-platform",
-						IssuerURL:         oidcIssuer,
-						JWKSURL:           oidcIssuer + "/jwks",
-						InsecureAllowHTTP: true,
-						AllowPrivateIPs:   true,
-					}},
-					InboundGrants: &mcpv1beta1.InboundGrantsConfig{JWTBearer: &mcpv1beta1.JWTBearerInboundGrantConfig{
-						IssuerPolicies: []mcpv1beta1.JWTBearerIssuerPolicyConfig{{
-							IssuerRef: "agent-platform",
-							JWTBearerGrantConfig: mcpv1beta1.JWTBearerGrantConfig{
-								MaxAssertionAge:        &metav1.Duration{Duration: time.Minute},
-								AcceptedAssertionTypes: []mcpv1beta1.JWTBearerAssertionType{mcpv1beta1.JWTBearerAssertionTypeWAG},
-								TenantClaim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "tenant", Value: wagTestTenant},
-								SubjectBindings: []mcpv1beta1.JWTBearerSubjectBinding{{
-									Claim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
-									AllowedResources: []string{resource},
-								}},
-							},
-						}},
-					}},
-				},
+				EmbeddedAuthServer: wagEmbeddedAuthServer(serverIssuer, oidcIssuer,
+					signingKeySecretName, hmacSecretName, resource),
 			},
 		})).To(gomega.Succeed())
 
@@ -155,13 +130,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		ginkgo.DeferCleanup(cleanup)
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
-		gomega.Eventually(func() error {
-			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(endpoint + "/mcp")
-			if err != nil {
-				return err
-			}
-			return resp.Body.Close()
-		}, timeout, pollInterval).Should(gomega.Succeed(), "the proxy's /mcp route must be reachable before minting an assertion")
+		requireMCPRouteReachable(endpoint, timeout, pollInterval, "the proxy's /mcp route must be reachable before minting an assertion")
 		return endpoint
 	}
 
@@ -174,36 +143,30 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 		ginkgo.By("redeeming a WAG for agent a, whose roles claim is an array")
 		assertionA := mintAssertion(oidcLocalPort, wagParams(agentA, serverIssuer, "jti-"+suffix+"-a",
 			map[string]any{"roles": []string{"databases-team"}, "nickname": "agent-a"}))
-		status, body := redeem(endpoint, assertionA)
-		gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
-		var respA struct {
-			AccessToken string `json:"access_token"`
-		}
-		gomega.Expect(json.Unmarshal(body, &respA)).To(gomega.Succeed())
-		claimsA := requireWAGSuccessToken(respA.AccessToken, agentA, oidcIssuer, resource)
+		claimsA := requireWAGSuccessToken(requireRedeemedToken(endpoint, assertionA, resource), agentA, oidcIssuer, resource)
 		gomega.Expect(claimsA).NotTo(gomega.HaveKey("nickname"))
 
 		ginkgo.By("redeeming a WAG for agent b, whose roles claim is a string")
 		assertionB := mintAssertion(oidcLocalPort, wagParams(agentB, serverIssuer, "jti-"+suffix+"-b",
 			map[string]any{"roles": "databases-team"}))
-		status, body = redeem(endpoint, assertionB)
-		gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
-		var respB struct {
-			AccessToken string `json:"access_token"`
-		}
-		gomega.Expect(json.Unmarshal(body, &respB)).To(gomega.Succeed())
-		requireWAGSuccessToken(respB.AccessToken, agentB, oidcIssuer, resource)
+		requireWAGSuccessToken(requireRedeemedToken(endpoint, assertionB, resource), agentB, oidcIssuer, resource)
 
 		ginkgo.By("using fresh agent b WAGs for a real MCP call through the proxy")
 		mcpURL := endpoint + "/mcp"
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		// Each attempt mints and redeems a fresh WAG, because the issued token
+		// expires with its 30 s assertion. A failed mint or redemption returns an
+		// error so the attempt retries instead of failing the spec.
 		var sessionID string
 		attempt := 0
 		gomega.Eventually(func() error {
 			attempt++
-			attemptToken := redeemWAGForToken(oidcLocalPort, endpoint, resource, agentB, serverIssuer,
+			attemptToken, redeemErr := tryRedeemWAG(oidcLocalPort, endpoint, resource, agentB, serverIssuer,
 				fmt.Sprintf("jti-%s-b-call-%d", suffix, attempt), map[string]any{"roles": "databases-team"})
+			if redeemErr != nil {
+				return redeemErr
+			}
 			id, initErr := legacySessionInit(rawClient, mcpURL, "wag-e2e", bearerHeader(attemptToken))
 			if initErr == nil {
 				sessionID = id
@@ -306,11 +269,11 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig WAG grant", ginkgo.Label("wag"), 
 // wagTestTenant is the tenant value every WAG policy in these specs requires.
 const wagTestTenant = "e2e-tenant"
 
-// wagParams returns mock-issuer params for a WAG: typ oauth-wag+jwt, the given
-// claims object, sub, aud, jti, iat=now and exp=now+30s. The claims gain
-// "tenant": wagTestTenant unless the caller sets "tenant".
-func wagParams(subject, audience, jti string, claims map[string]any) url.Values {
-	ginkgo.GinkgoHelper()
+// tryWAGParams returns mock-issuer params for a WAG: typ oauth-wag+jwt, the
+// given claims object, sub, aud, jti, iat=now and exp=now+30s. The claims gain
+// "tenant": wagTestTenant unless the caller sets "tenant". It returns an
+// error, so it is safe inside Eventually loops.
+func tryWAGParams(subject, audience, jti string, claims map[string]any) (url.Values, error) {
 	if _, ok := claims["tenant"]; !ok {
 		withTenant := make(map[string]any, len(claims)+1)
 		for k, v := range claims {
@@ -320,7 +283,9 @@ func wagParams(subject, audience, jti string, claims map[string]any) url.Values 
 		claims = withTenant
 	}
 	claimsJSON, err := json.Marshal(claims)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now()
 	return url.Values{
 		"typ":     {"oauth-wag+jwt"},
@@ -330,6 +295,50 @@ func wagParams(subject, audience, jti string, claims map[string]any) url.Values 
 		"iat":     {fmt.Sprintf("%d", now.Unix())},
 		"exp":     {fmt.Sprintf("%d", now.Add(30*time.Second).Unix())},
 		"claims":  {string(claimsJSON)},
+	}, nil
+}
+
+// wagParams is tryWAGParams that fails the spec on error.
+func wagParams(subject, audience, jti string, claims map[string]any) url.Values {
+	ginkgo.GinkgoHelper()
+	params, err := tryWAGParams(subject, audience, jti, claims)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return params
+}
+
+// wagEmbeddedAuthServer returns the embedded auth server config shared by the
+// MCPServer and vMCP WAG specs: it trusts the mock agent platform and accepts
+// only WAGs of tenant wagTestTenant whose roles claim is databases-team, for
+// resource.
+func wagEmbeddedAuthServer(
+	issuer, oidcIssuer, signingKeySecretName, hmacSecretName, resource string,
+) *mcpv1beta1.EmbeddedAuthServerConfig {
+	return &mcpv1beta1.EmbeddedAuthServerConfig{
+		Issuer:                        issuer,
+		SigningKeySecretRefs:          []mcpv1beta1.SecretKeyRef{{Name: signingKeySecretName, Key: "private-key"}},
+		HMACSecretRefs:                []mcpv1beta1.SecretKeyRef{{Name: hmacSecretName, Key: "hmac"}},
+		DisableUpstreamTokenInjection: true,
+		TrustedIssuers: []mcpv1beta1.TrustedIssuerConfig{{
+			Name:              "agent-platform",
+			IssuerURL:         oidcIssuer,
+			JWKSURL:           oidcIssuer + "/jwks",
+			InsecureAllowHTTP: true,
+			AllowPrivateIPs:   true,
+		}},
+		InboundGrants: &mcpv1beta1.InboundGrantsConfig{JWTBearer: &mcpv1beta1.JWTBearerInboundGrantConfig{
+			IssuerPolicies: []mcpv1beta1.JWTBearerIssuerPolicyConfig{{
+				IssuerRef: "agent-platform",
+				JWTBearerGrantConfig: mcpv1beta1.JWTBearerGrantConfig{
+					MaxAssertionAge:        &metav1.Duration{Duration: time.Minute},
+					AcceptedAssertionTypes: []mcpv1beta1.JWTBearerAssertionType{mcpv1beta1.JWTBearerAssertionTypeWAG},
+					TenantClaim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "tenant", Value: wagTestTenant},
+					SubjectBindings: []mcpv1beta1.JWTBearerSubjectBinding{{
+						Claim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+						AllowedResources: []string{resource},
+					}},
+				},
+			}},
+		}},
 	}
 }
 
@@ -349,23 +358,33 @@ func requireWAGSuccessToken(token, agentSub, oidcIssuer, resource string) map[st
 	return claims
 }
 
-// redeemWAGForToken mints a WAG for subject and redeems it at endpoint for
-// resource, requiring a 200, and returns the issued access token. The issued
+// tryRedeemWAG mints a WAG for subject and redeems it at endpoint for
+// resource, returning the issued access token or the first error. The issued
 // token expires with the 30 s assertion, so callers that retry over minutes
 // call this once per attempt with a fresh jti.
+func tryRedeemWAG(
+	oidcLocalPort int, endpoint, resource, subject, audience, jti string, claims map[string]any,
+) (string, error) {
+	params, err := tryWAGParams(subject, audience, jti, claims)
+	if err != nil {
+		return "", err
+	}
+	assertion, err := tryMintAssertion(oidcLocalPort, params)
+	if err != nil {
+		return "", err
+	}
+	return redeemForToken(endpoint, assertion, resource)
+}
+
+// redeemWAGForToken is tryRedeemWAG that fails the spec on error; use it only
+// outside retry loops.
 func redeemWAGForToken(
 	oidcLocalPort int, endpoint, resource, subject, audience, jti string, claims map[string]any,
 ) string {
 	ginkgo.GinkgoHelper()
-	assertion := mintAssertion(oidcLocalPort, wagParams(subject, audience, jti, claims))
-	status, body := requestJWTBearerGrant(endpoint, assertion, resource)
-	gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
-	var resp struct {
-		AccessToken string `json:"access_token"`
-	}
-	gomega.Expect(json.Unmarshal(body, &resp)).To(gomega.Succeed())
-	gomega.Expect(resp.AccessToken).NotTo(gomega.BeEmpty(), string(body))
-	return resp.AccessToken
+	token, err := tryRedeemWAG(oidcLocalPort, endpoint, resource, subject, audience, jti, claims)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return token
 }
 
 // decodeOAuthErrorDescription extracts the RFC 6749 "error_description" field

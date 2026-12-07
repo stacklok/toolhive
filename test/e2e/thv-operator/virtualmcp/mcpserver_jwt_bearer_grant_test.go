@@ -177,18 +177,12 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 	ginkgo.It("issues an access token bound to the exact subject and resource, usable against the proxy", func() {
 		port, cleanup, err := startRateLimitServicePortForward("mcp-"+serverName+"-proxy", 8080)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		defer cleanup()
+		ginkgo.DeferCleanup(cleanup)
 
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
 
 		ginkgo.By("waiting for the proxy's /mcp route to be reachable before minting a short-lived assertion")
-		gomega.Eventually(func() error {
-			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(endpoint + "/mcp")
-			if err != nil {
-				return err
-			}
-			return resp.Body.Close()
-		}, timeout, pollInterval).Should(gomega.Succeed(),
+		requireMCPRouteReachable(endpoint, timeout, pollInterval,
 			"the proxy's /mcp route must be reachable before minting an assertion — /health readiness alone "+
 				"does not guarantee the backend MCP server behind it has finished registering, and the "+
 				"assertion's short expiry must not be spent waiting on that warm-up")
@@ -228,13 +222,17 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		// The issued token expires with its 30 s assertion, so each attempt
-		// redeems a fresh assertion.
+		// mints and redeems a fresh one; a failed mint or redemption returns an
+		// error so the attempt retries instead of failing the spec.
 		var sessionID string
 		attempt := 0
 		gomega.Eventually(func() error {
 			attempt++
-			retryToken := redeemJWTBearerForToken(oidcLocalPort, endpoint, tokenEndpointAudience(serverIssuer),
+			retryToken, redeemErr := tryRedeemJWTBearer(oidcLocalPort, endpoint, tokenEndpointAudience(serverIssuer),
 				resource, fmt.Sprintf("success-jti-retry-%d", attempt))
+			if redeemErr != nil {
+				return redeemErr
+			}
 			id, initErr := legacySessionInit(rawClient, mcpURL, "jwt-bearer-e2e", bearerHeader(retryToken))
 			if initErr == nil {
 				sessionID = id
@@ -256,7 +254,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 	ginkgo.It("rejects an assertion requesting an unauthorized resource with invalid_target", func() {
 		port, cleanup, err := startRateLimitServicePortForward("mcp-"+serverName+"-proxy", 8080)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		defer cleanup()
+		ginkgo.DeferCleanup(cleanup)
 
 		assertion := mintJWTBearerAssertion(oidcLocalPort, tokenEndpointAudience(serverIssuer), "wrong-resource-jti", time.Now())
 		status, body := requestJWTBearerGrant(fmt.Sprintf("http://localhost:%d", port), assertion, "https://resource.example/forbidden")
@@ -267,7 +265,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 	ginkgo.It("rejects replay of a JWT-bearer assertion with invalid_grant", func() {
 		port, cleanup, err := startRateLimitServicePortForward("mcp-"+serverName+"-proxy", 8080)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		defer cleanup()
+		ginkgo.DeferCleanup(cleanup)
 
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
 		assertion := mintJWTBearerAssertion(oidcLocalPort, tokenEndpointAudience(serverIssuer), "replayed-jti", time.Now())
@@ -323,78 +321,179 @@ func tokenEndpointAudience(issuer string) string {
 	return issuer + "/oauth/token"
 }
 
-func mintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) string {
-	ginkgo.GinkgoHelper()
-	return mintAssertion(oidcLocalPort, url.Values{
+// The try* helpers below, and redeemForToken, return errors instead of
+// asserting, so they are safe inside Eventually loops: a failed global
+// gomega.Expect there fails the whole spec instead of retrying the attempt.
+
+// e2eHTTPClient bounds every mock-issuer and token-endpoint call so a stalled
+// port-forward fails the attempt instead of hanging it.
+var e2eHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+func jwtBearerAssertionParams(audience, jti string, issuedAt time.Time) url.Values {
+	return url.Values{
 		"subject": {jwtBearerExternalSubject},
 		"aud":     {audience},
 		"jti":     {jti},
 		"iat":     {fmt.Sprintf("%d", issuedAt.Unix())},
 		"exp":     {fmt.Sprintf("%d", issuedAt.Add(30*time.Second).Unix())},
-	})
+	}
 }
 
-// redeemJWTBearerForToken mints a JWT-bearer assertion issued now, redeems
-// it at endpoint for resource, requires a 200 with a non-empty access_token,
-// and returns the token.
+// tryMintJWTBearerAssertion mints a JWT-bearer assertion from the mock issuer
+// and returns an error on any failure.
+func tryMintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) (string, error) {
+	return tryMintAssertion(oidcLocalPort, jwtBearerAssertionParams(audience, jti, issuedAt))
+}
+
+func mintJWTBearerAssertion(oidcLocalPort int, audience, jti string, issuedAt time.Time) string {
+	ginkgo.GinkgoHelper()
+	assertion, err := tryMintJWTBearerAssertion(oidcLocalPort, audience, jti, issuedAt)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return assertion
+}
+
+// tryRedeemJWTBearer mints a JWT-bearer assertion issued now and redeems it
+// at endpoint for resource, returning the access token or the first error.
+func tryRedeemJWTBearer(oidcLocalPort int, endpoint, audience, resource, jti string) (string, error) {
+	assertion, err := tryMintJWTBearerAssertion(oidcLocalPort, audience, jti, time.Now())
+	if err != nil {
+		return "", err
+	}
+	return redeemForToken(endpoint, assertion, resource)
+}
+
+// redeemJWTBearerForToken is tryRedeemJWTBearer that fails the spec on error;
+// use it only outside retry loops.
 func redeemJWTBearerForToken(oidcLocalPort int, endpoint, audience, resource, jti string) string {
 	ginkgo.GinkgoHelper()
-	assertion := mintJWTBearerAssertion(oidcLocalPort, audience, jti, time.Now())
-	status, body := requestJWTBearerGrant(endpoint, assertion, resource)
-	gomega.Expect(status).To(gomega.Equal(http.StatusOK), string(body))
+	token, err := tryRedeemJWTBearer(oidcLocalPort, endpoint, audience, resource, jti)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return token
+}
+
+// redeemForToken POSTs the jwt-bearer grant for assertion and resource to
+// endpoint, requires a 200 with a non-empty access_token, and returns it.
+// Errors include the response body.
+func redeemForToken(endpoint, assertion, resource string) (string, error) {
+	status, body, err := tryRequestJWTBearerGrant(endpoint, assertion, resource)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("token endpoint returned status %d: %s", status, body)
+	}
 	var resp struct {
 		AccessToken string `json:"access_token"`
 	}
-	gomega.Expect(json.Unmarshal(body, &resp)).To(gomega.Succeed(), string(body))
-	gomega.Expect(resp.AccessToken).NotTo(gomega.BeEmpty(), string(body))
-	return resp.AccessToken
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return "", fmt.Errorf("decoding token response %q: %w", body, err)
+	}
+	if resp.AccessToken == "" {
+		return "", fmt.Errorf("token response has no access_token: %s", body)
+	}
+	return resp.AccessToken, nil
 }
 
-// mintAssertion asks the mock issuer for a token with the given parameters,
-// requires a 200 response, and returns the access_token.
-func mintAssertion(oidcLocalPort int, params url.Values) string {
+// requireRedeemedToken is redeemForToken that fails the spec on error; use it
+// only outside retry loops.
+func requireRedeemedToken(endpoint, assertion, resource string) string {
 	ginkgo.GinkgoHelper()
-	status, body := mintFromMock(oidcLocalPort, params)
-	gomega.Expect(status).To(gomega.Equal(http.StatusOK), "mock issuer body: %s", body)
+	token, err := redeemForToken(endpoint, assertion, resource)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return token
+}
+
+// tryMintAssertion asks the mock issuer for a token with the given
+// parameters, requires a 200 response, and returns the access_token.
+func tryMintAssertion(oidcLocalPort int, params url.Values) (string, error) {
+	status, body, err := tryMintFromMock(oidcLocalPort, params)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("mock issuer returned status %d: %s", status, body)
+	}
 	var tok struct {
 		AccessToken string `json:"access_token"`
 	}
-	gomega.Expect(json.Unmarshal(body, &tok)).To(gomega.Succeed(), "mock issuer body: %s", body)
-	gomega.Expect(tok.AccessToken).NotTo(gomega.BeEmpty(), "mock issuer body: %s", body)
-	return tok.AccessToken
+	if err := json.Unmarshal(body, &tok); err != nil {
+		return "", fmt.Errorf("decoding mock issuer body %q: %w", body, err)
+	}
+	if tok.AccessToken == "" {
+		return "", fmt.Errorf("mock issuer body has no access_token: %s", body)
+	}
+	return tok.AccessToken, nil
 }
 
-// mintFromMock calls the mock issuer's /token endpoint and returns the raw
-// status and body.
-func mintFromMock(oidcLocalPort int, params url.Values) (int, []byte) {
+// mintAssertion is tryMintAssertion that fails the spec on error.
+func mintAssertion(oidcLocalPort int, params url.Values) string {
 	ginkgo.GinkgoHelper()
+	assertion, err := tryMintAssertion(oidcLocalPort, params)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return assertion
+}
+
+// tryMintFromMock calls the mock issuer's /token endpoint and returns the raw
+// status and body.
+func tryMintFromMock(oidcLocalPort int, params url.Values) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
 		fmt.Sprintf("http://localhost:%d/token?%s", oidcLocalPort, params.Encode()), nil)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	resp, err := http.DefaultClient.Do(req)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	return resp.StatusCode, body
+	if err != nil {
+		return 0, nil, err
+	}
+	return doRaw(req)
 }
 
-func requestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte) {
-	ginkgo.GinkgoHelper()
+// tryRequestJWTBearerGrant POSTs the jwt-bearer grant to endpoint's
+// /oauth/token and returns the raw status and body.
+func tryRequestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte, error) {
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"assertion":  {assertion},
 		"resource":   {resource},
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint+"/oauth/token", strings.NewReader(form.Encode()))
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	if err != nil {
+		return 0, nil, err
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	return doRaw(req)
+}
+
+// requestJWTBearerGrant is tryRequestJWTBearerGrant that fails the spec on a
+// transport error.
+func requestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte) {
+	ginkgo.GinkgoHelper()
+	status, body, err := tryRequestJWTBearerGrant(endpoint, assertion, resource)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return status, body
+}
+
+func doRaw(req *http.Request) (int, []byte, error) {
+	resp, err := e2eHTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	return resp.StatusCode, body
+	if err != nil {
+		return 0, nil, err
+	}
+	return resp.StatusCode, body, nil
+}
+
+// requireMCPRouteReachable waits until GET endpoint/mcp answers, so that
+// short-lived assertions are not spent on backend warm-up. description is the
+// failure message.
+func requireMCPRouteReachable(endpoint string, timeout, pollInterval time.Duration, description string) {
+	ginkgo.GinkgoHelper()
+	gomega.Eventually(func() error {
+		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(endpoint + "/mcp")
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
+	}, timeout, pollInterval).Should(gomega.Succeed(), description)
 }
 
 // createAuthServerKeySecrets creates the RSA signing-key Secret (key

@@ -5,7 +5,6 @@ package virtualmcp
 
 import (
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -82,33 +81,8 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 			v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{Type: "oidc", OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
 				Name: oidcConfigName, Audience: resource, ResourceURL: resource,
 			}}),
-			v1beta1test.WithVMCPAuthServerConfig(&mcpv1beta1.EmbeddedAuthServerConfig{
-				Issuer:                        vmcpIssuer,
-				SigningKeySecretRefs:          []mcpv1beta1.SecretKeyRef{{Name: signingKeySecretName, Key: "private-key"}},
-				HMACSecretRefs:                []mcpv1beta1.SecretKeyRef{{Name: hmacSecretName, Key: "hmac"}},
-				DisableUpstreamTokenInjection: true,
-				TrustedIssuers: []mcpv1beta1.TrustedIssuerConfig{{
-					Name:              "agent-platform",
-					IssuerURL:         oidcIssuer,
-					JWKSURL:           oidcIssuer + "/jwks",
-					InsecureAllowHTTP: true,
-					AllowPrivateIPs:   true,
-				}},
-				InboundGrants: &mcpv1beta1.InboundGrantsConfig{JWTBearer: &mcpv1beta1.JWTBearerInboundGrantConfig{
-					IssuerPolicies: []mcpv1beta1.JWTBearerIssuerPolicyConfig{{
-						IssuerRef: "agent-platform",
-						JWTBearerGrantConfig: mcpv1beta1.JWTBearerGrantConfig{
-							MaxAssertionAge:        &metav1.Duration{Duration: time.Minute},
-							AcceptedAssertionTypes: []mcpv1beta1.JWTBearerAssertionType{mcpv1beta1.JWTBearerAssertionTypeWAG},
-							TenantClaim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "tenant", Value: wagTestTenant},
-							SubjectBindings: []mcpv1beta1.JWTBearerSubjectBinding{{
-								Claim:            &mcpv1beta1.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
-								AllowedResources: []string{resource},
-							}},
-						},
-					}},
-				}},
-			}),
+			v1beta1test.WithVMCPAuthServerConfig(wagEmbeddedAuthServer(vmcpIssuer, oidcIssuer,
+				signingKeySecretName, hmacSecretName, resource)),
 		))).To(gomega.Succeed())
 
 		WaitForVirtualMCPServerReady(ctx, k8sClient, vmcpName, defaultNamespace, timeout, pollInterval)
@@ -137,15 +111,10 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 	ginkgo.It("issues a token to an unseen agent from the vMCP embedded auth server and serves MCP with it", func() {
 		port, cleanup, err := startRateLimitServicePortForward("vmcp-"+vmcpName, 4483)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		defer cleanup()
+		ginkgo.DeferCleanup(cleanup)
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
-		gomega.Eventually(func() error {
-			resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(endpoint + "/mcp")
-			if err != nil {
-				return err
-			}
-			return resp.Body.Close()
-		}, timeout, pollInterval).Should(gomega.Succeed(), "the vMCP's /mcp route must be reachable before minting an assertion")
+		requireMCPRouteReachable(endpoint, timeout, pollInterval,
+			"the vMCP's /mcp route must be reachable before minting an assertion")
 
 		agent := "wag-agent-" + suffix + "-vmcp"
 		initial := redeemWAGForToken(oidcLocalPort, endpoint, resource, agent, vmcpIssuer, "jti-"+suffix+"-vmcp",
@@ -156,12 +125,18 @@ var _ = ginkgo.Describe("VirtualMCPServer WAG grant", ginkgo.Label("wag"), ginkg
 		mcpURL := endpoint + "/mcp"
 		rawClient, err := e2e.NewRawMCPClient(30 * time.Second)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		// Each attempt mints and redeems a fresh WAG, because the issued token
+		// expires with its 30 s assertion. A failed mint or redemption returns an
+		// error so the attempt retries instead of failing the spec.
 		var sessionID string
 		attempt := 0
 		gomega.Eventually(func() error {
 			attempt++
-			attemptToken := redeemWAGForToken(oidcLocalPort, endpoint, resource, agent, vmcpIssuer,
+			attemptToken, redeemErr := tryRedeemWAG(oidcLocalPort, endpoint, resource, agent, vmcpIssuer,
 				fmt.Sprintf("jti-%s-vmcp-session-%d", suffix, attempt), map[string]any{"roles": []string{"databases-team"}})
+			if redeemErr != nil {
+				return redeemErr
+			}
 			id, initErr := legacySessionInit(rawClient, mcpURL, "wag-vmcp-e2e", bearerHeader(attemptToken))
 			if initErr == nil {
 				sessionID = id

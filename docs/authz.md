@@ -95,7 +95,9 @@ Virtual MCP (`vmcp`) enforces the same Cedar policies through its core admission
 seam rather than HTTP middleware, but the client-facing behavior matches a
 single-server `thv run`: a denied `tools/call`, `resources/read`, or `prompts/get`
 is rejected with **HTTP 403** and a JSON-RPC error whose code is `403`, and the
-denied request is audited with outcome `denied`. The denial message is kind-only
+denied request is audited with outcome `denied` and
+`metadata.extra.denial_reason` `policy_denied`, as the single-server
+authorization middleware records its denials. The denial message is kind-only
 (for example, `call denied by authorization policy`) and never reveals the
 capability name or whether it exists, so it cannot be used to enumerate the
 server.

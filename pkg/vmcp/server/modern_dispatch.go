@@ -522,6 +522,9 @@ func gateDenied(ctx context.Context, method string, checkErr error) bool {
 		return false
 	}
 	if errors.Is(checkErr, vmcp.ErrAuthorizationFailed) {
+		// The caller answers 403; mark it as the policy refusal it is, as the
+		// Legacy call gate does.
+		mcpparser.MarkDenied(ctx, mcpparser.DenialReasonPolicyDenied)
 		return true
 	}
 	slog.WarnContext(ctx, "vmcp authz gate: non-authorization error, admitting request",

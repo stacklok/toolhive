@@ -240,13 +240,24 @@ type authzDenialMarkerContextKey struct{}
 
 // AuthzDenialMarker is a mutable carrier that lets a check running INSIDE the
 // audit middleware flag a request it refused, so the audit middleware records
-// it as a denial. Two checks write it:
-//   - the authorization middleware (pkg/authz), for a request it refuses with
-//     400 before message-level authorization could run, such as a client
-//     response or a POST reaching authz without parsing middleware; without
-//     the marker that 400 would be audited as a generic failure;
+// it as a denial, and, with an actor resolver, as a refusal (see
+// audit.WithActorResolver). These checks write it:
+//   - the token validator (pkg/auth), for every 401 it answers, with Reason
+//     DenialReasonInvalidToken;
+//   - the authorization middleware (pkg/authz), for every request its policy
+//     check refuses, with Reason DenialReasonPolicyDenied, and for a request
+//     it refuses with 400 before message-level authorization could run, such
+//     as a client response or a POST reaching authz without parsing
+//     middleware, with no Reason; without the marker that 400 would be
+//     audited as a generic failure;
+//   - the vMCP's authorization gate (pkg/vmcp/server), for a call its policy
+//     refuses, with Reason DenialReasonPolicyDenied, and its scope challenge,
+//     with no Reason;
 //   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
 //     after parsing with 401 or 403; it also sets Reason.
+//
+// A response the check did not mark, such as a 401 or 403 a backend returned,
+// is not a refusal: the call reached the backend.
 //
 // It follows the same propagation pattern as ParsedRequestHolder: the audit
 // wrapper injects an empty marker via WithAuthzDenialMarker, the inner
@@ -263,6 +274,25 @@ type AuthzDenialMarker struct {
 	// that carries no request data. The audit middleware records it as
 	// denial_reason.
 	Reason string
+}
+
+// Reasons the checks set on an AuthzDenialMarker. Each is a fixed, lower
+// snake case token that carries no request data.
+const (
+	// DenialReasonInvalidToken marks a request the token validator refused
+	// with 401: no token, or one it did not accept.
+	DenialReasonInvalidToken = "invalid_token"
+	// DenialReasonPolicyDenied marks a request an authorization policy refused.
+	DenialReasonPolicyDenied = "policy_denied"
+)
+
+// MarkDenied flags the AuthzDenialMarker ctx carries, if any, as refused with
+// reason. It does nothing when no audit middleware injected a marker.
+func MarkDenied(ctx context.Context, reason string) {
+	if marker, ok := AuthzDenialMarkerFromContext(ctx); ok {
+		marker.Denied = true
+		marker.Reason = reason
+	}
 }
 
 // WithAuthzDenialMarker returns a new context carrying the given marker.

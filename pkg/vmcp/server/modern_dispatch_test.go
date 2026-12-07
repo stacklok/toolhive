@@ -651,10 +651,14 @@ func TestDispatchModern_AuthzGate(t *testing.T) {
 		t.Run(c.method+"/denied pre-dispatch returns 403", func(t *testing.T) {
 			t.Parallel()
 			fc := &modernFakeCore{checkToolErr: deny, checkResourceErr: deny, checkPromptErr: deny}
+			// The audit middleware wraps the dispatcher and injects a denial marker.
+			marker := &mcpparser.AuthzDenialMarker{}
 
-			rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+			rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker,
+				"a policy denial is marked for the audit middleware")
 			errObj, ok := body["error"].(map[string]any)
 			require.True(t, ok)
 			assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"])

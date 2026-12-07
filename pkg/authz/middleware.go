@@ -171,7 +171,12 @@ var targetedOperations = map[featureOperation]struct{}{
 // Cedar's evaluation context can embed decoded JWT claim values (see the claim-keys-
 // only rule in authorizers/cedar/core.go), so err must not be surfaced to the client,
 // nor copied into additional log lines or fields beyond the single Warn below.
-func handleUnauthorized(w http.ResponseWriter, msgID interface{}, err error) {
+//
+// It marks r's mcp.AuthzDenialMarker, when an audit middleware wrapping this one
+// injected it, with mcp.DenialReasonPolicyDenied, so the audit records the 403 as
+// a refusal made here rather than an answer from the backend.
+func handleUnauthorized(w http.ResponseWriter, r *http.Request, msgID interface{}, err error) {
+	mcp.MarkDenied(r.Context(), mcp.DenialReasonPolicyDenied)
 	if err != nil {
 		slog.Warn("authorization denied", "error", err)
 	}
@@ -284,7 +289,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 			// operational failure, so it's Debug rather than the Warn
 			// handleUnauthorized logs for an actual authorizer error.
 			slog.Debug("MCP method denied by default", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -300,7 +305,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// (e.g. a permit that does not name the tool, beside a forbid that does).
 		if missingTargetID(featureOp, parsedRequest.ResourceID) {
 			slog.Warn("denied MCP request without a valid target name or URI", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -310,7 +315,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		if err := resourceURIError(featureOp, parsedRequest.ResourceID); err != nil {
 			slog.Warn("denied MCP request with a resource URI not in canonical form",
 				"method", parsedRequest.Method, "rule", authorizers.ResourceURIRule(err))
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -354,7 +359,7 @@ func authorizeListAndServe(
 	if featureOp.Feature != "" && !requiresResponseFiltering(parsedRequest.Method) {
 		slog.Error("protected MCP list method has no response filter; denying request",
 			"method", parsedRequest.Method)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
@@ -494,13 +499,13 @@ func authorizeDerivedAndServe(
 			logArgs = append(logArgs, "rule", rule)
 		}
 		slog.Warn("MCP request denied: no resolvable authorization target", logArgs...)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
 	authorized, err := authorizeChecks(r.Context(), a, checks, MaxDerivedAuthzBudget)
 	if err != nil || !authorized {
-		handleUnauthorized(w, parsedRequest.ID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 
@@ -525,7 +530,7 @@ func authorizeAndServe(
 ) {
 	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, resourceID, args)
 	if err != nil || !authorized {
-		handleUnauthorized(w, msgID, err)
+		handleUnauthorized(w, r, msgID, err)
 		return
 	}
 	next.ServeHTTP(w, r)
@@ -568,7 +573,7 @@ func handleToolsCall(
 			// legitimate invocation is lost.
 			slog.Warn("denying pass-through tool call with undecodable arguments",
 				"tool", parsedRequest.ResourceID, "error", err)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 		if input.ToolName != "" {

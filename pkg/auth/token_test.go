@@ -37,6 +37,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -2809,13 +2810,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusServiceUnavailable, rr.Code)
 		require.False(t, nextCalled)
+		require.False(t, marker.Denied, "a 503 is a service failure, not a refusal")
 	})
 
 	t.Run("returns 401 with WWW-Authenticate when provider refresh failed", func(t *testing.T) {
@@ -2831,7 +2833,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -2840,6 +2842,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		require.False(t, nextCalled)
 		wwwAuth := rr.Header().Get("WWW-Authenticate")
 		require.Contains(t, wwwAuth, `error="invalid_token"`)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 	})
 
 	t.Run("returns 401 when one of multiple providers fails refresh", func(t *testing.T) {
@@ -2902,13 +2905,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 					nextCalled = true
 				}))
 
-				req := httptest.NewRequest("GET", "/", nil)
+				req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 				req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 				rr := httptest.NewRecorder()
 				handler.ServeHTTP(rr, req)
 
 				require.Equal(t, http.StatusUnauthorized, rr.Code)
 				require.False(t, nextCalled, "next must not be called when the session holds no upstream access token")
+				require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 				wwwAuth := rr.Header().Get("WWW-Authenticate")
 				require.Contains(t, wwwAuth, `error="invalid_token"`)
 				require.Contains(t, wwwAuth,

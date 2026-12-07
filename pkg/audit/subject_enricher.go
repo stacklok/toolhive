@@ -27,7 +27,9 @@ import (
 // Returned keys are added to the event's subjects; empty values are dropped,
 // and the keys the auditor itself writes (user, user_id, client_name,
 // client_version) are reserved and never taken from the enricher. A nil or
-// empty map adds nothing.
+// empty map adds nothing. In builder mode (see WithActorResolver) every actor
+// key of toolhive-core's audit contract is reserved, which also takes in
+// principal_kind, issuer, client_id and token_fingerprint.
 //
 // The enricher runs once per audited event, on the request path, so it must be
 // fast, must not block, and must be safe for concurrent use. Workflow step

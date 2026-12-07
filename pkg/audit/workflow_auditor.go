@@ -5,6 +5,7 @@
 package audit
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
@@ -21,6 +23,10 @@ import (
 //
 // Each event carries the request id of the context it is logged with, set
 // with toolhive-core's audit.ContextWithRequestID, as metadata.extra.request_id.
+//
+// It builds its events in identity mode by default, and in builder mode when
+// constructed with WithActorResolver; see WithActorResolver for the
+// difference. Its events are never refusals.
 type WorkflowAuditor struct {
 	auditLogger *slog.Logger
 	config      *Config
@@ -29,12 +35,14 @@ type WorkflowAuditor struct {
 	// subjectEnricher adds embedder-supplied subjects to each event; nil
 	// leaves events unchanged.
 	subjectEnricher SubjectEnricher
+	// builder is set in builder mode and nil in identity mode.
+	builder *eventBuilder
 }
 
 // NewWorkflowAuditor creates a new workflow auditor.
 // If config is nil, creates a default configuration with stdout logging.
 // opts set behavior that is configured from Go rather than the serialized Config,
-// such as WithSubjectEnricher and WithLogger.
+// such as WithSubjectEnricher, WithLogger and WithActorResolver.
 //
 // Without WithLogger the auditor writes to stdout, or to config.LogFile, and
 // every line carries level AUDIT and logger=audit. With WithLogger every event
@@ -63,6 +71,7 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 		component:       component,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
+		builder:         newEventBuilder(component, o),
 	}, nil
 }
 
@@ -340,15 +349,14 @@ func (w *WorkflowAuditor) LogStepSkipped(
 // newEvent creates an audit event of the given type and outcome with the
 // source, subjects, and RFC 8693 delegation chain extracted from the context.
 // Every Log* method MUST build its event through this helper so that the
-// delegation chain cannot be forgotten at any individual call site.
+// delegation chain cannot be forgotten at any individual call site. In
+// builder mode it leaves the subjects out: logEvent takes them from the actor.
 func (w *WorkflowAuditor) newEvent(ctx context.Context, eventType, outcome string) *AuditEvent {
-	event := NewAuditEvent(
-		eventType,
-		w.extractSource(ctx),
-		outcome,
-		w.extractSubjects(ctx, eventType),
-		w.component,
-	)
+	var subjects map[string]string
+	if w.builder == nil {
+		subjects = w.extractSubjects(ctx, eventType)
+	}
+	event := NewAuditEvent(eventType, w.extractSource(ctx), outcome, subjects, w.component)
 	w.attachDelegation(ctx, event)
 	return event
 }
@@ -356,7 +364,24 @@ func (w *WorkflowAuditor) newEvent(ctx context.Context, eventType, outcome strin
 // logEvent stamps the request id ctx carries on event and logs it. Every Log*
 // method MUST log through this helper, after setting its own metadata, so the
 // request id is never overwritten or forgotten.
+//
+// In builder mode it builds the event for the actor the resolver maps ctx's
+// identity to instead, with the step id, or the workflow id, as the target's
+// id. An event with no actor is not written; the builder counts it as
+// no_actor.
 func (w *WorkflowAuditor) logEvent(ctx context.Context, event *AuditEvent) {
+	if w.builder != nil {
+		identity, _ := auth.IdentityFromContext(ctx)
+		ctx = eventContext(ctx, identity, event.Type)
+		actor, _ := w.builder.actor(ctx)
+		targetID := cmp.Or(event.Target[TargetKeyStepID], event.Target[TargetKeyWorkflowID])
+		events, err := w.builder.newEvent(ctx, event, targetID, actor)
+		if err != nil {
+			return
+		}
+		coreaudit.LogEvents(ctx, w.auditLogger, events)
+		return
+	}
 	stampRequestID(ctx, event)
 	event.LogTo(ctx, w.auditLogger, LevelAudit)
 }

@@ -18,6 +18,7 @@ type Option func(*options)
 type options struct {
 	subjectEnricher SubjectEnricher
 	logger          *slog.Logger
+	actorResolver   ActorResolver
 }
 
 // WithLogger makes the auditor write every event it logs to logger, at

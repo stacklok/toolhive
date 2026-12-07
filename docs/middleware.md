@@ -956,6 +956,84 @@ and `core.Config` when it calls `core.New` and `server.Serve` directly.
   given, and no file is opened: the logger decides where events go.
 - On the vMCP it has no effect when `AuditConfig` is nil.
 
+#### Builder mode: embedder-supplied actor
+
+By default the audit middleware and the workflow auditor build their events
+in **identity mode**, as described above: `subjects` come from the request's
+identity, and `user` is `anonymous` when there is none. `thv`, the proxy
+runner, the operator and the vMCP's own entry points always use identity
+mode.
+
+A program that embeds ToolHive can switch an auditor to **builder mode** by
+giving it an actor resolver: `audit.WithActorResolver(resolver)` on
+`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
+vMCP, `AuditActorResolver` on `server.Config`, or on both
+`server.ServerConfig` and `core.Config` when it calls `core.New` and
+`server.Serve` directly. The resolver, an
+`audit.ActorResolver func(ctx context.Context) (coreaudit.Actor, bool)`, maps
+the caller to a toolhive-core audit `Actor`:
+
+```go
+cfg.AuditActorResolver = func(ctx context.Context) (coreaudit.Actor, bool) {
+	id, ok := auth.IdentityFromContext(ctx)
+	if !ok {
+		return coreaudit.Actor{}, false
+	}
+	iss, _ := id.Claims["iss"].(string)
+	return coreaudit.NewUserActor(id.Subject, iss), true
+}
+```
+
+ToolHive does not map identities to an `Actor` itself, because only the
+embedder knows which claim its users are keyed on. The auditor attaches the
+identity it resolved to `ctx` before calling the resolver, so the resolver
+works when the audit middleware wraps the authentication middleware, as in
+the vMCP. There, an `Actor` that the authentication middleware stores in its
+own context never reaches the auditor. An embedder whose authentication
+middleware runs outside the audit middleware and stores the `Actor` with
+toolhive-core's `audit.ContextWithActor` can use `audit.ContextActorResolver`.
+
+In builder mode every event is built with toolhive-core's
+`audit.EventBuilder` and passes toolhive-core's `audittest` conformance
+checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
+`http_request`, `vmcp_workflow_*`) as its shipped legacy types:
+
+- `subjects` hold the actor keys of the resolver's `Actor`
+  (`principal_kind`, `user_id`, `issuer`, and `user`, `client_id`,
+  `client_name`, `client_version` or `token_fingerprint` only when the `Actor`
+  sets them) and nothing taken from the identity. The resolver is the only
+  actor source: an `Actor` the context carries is ignored unless the resolver
+  returns it. A subject enricher adds only keys outside that set.
+- `metadata.extra.schema_version` is `1`, and `target.id` is the MCP resource
+  id when there is one, otherwise the endpoint path, or the step or workflow
+  id of a workflow event. Every other target, source and `metadata.extra` key
+  of identity mode is kept, `trace_id` and `span_id` among them, except
+  `denial_reason`.
+- A request that a check inside the audit middleware refused and marked (the
+  token validator's 401s, `invalid_token`; the authorization middleware's and
+  the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
+  refusals) is a **refusal**: one event with outcome `denied`, the marked
+  reason in `metadata.extra.reason`, and a `local` source, since behind a
+  proxy the connection address does not tell callers apart. It is built for
+  the resolved `Actor`, or for an anonymous one (`principal_kind:
+  anonymous`, no `user_id`) when there is none.
+- A 401 or 403 that a backend returned is not a refusal, since the call ran:
+  it is recorded every time with outcome `denied` and the network source.
+- A JSON-RPC error inside a 2xx response has outcome `failure` and
+  `metadata.extra.reason` `application_error`, since builder mode keeps the
+  outcome set closed. `jsonrpc_error_code` and `jsonrpc_error_message` stay.
+- A request with no authenticated identity that fails with outcome `error`,
+  such as a 5xx, is written for an anonymous actor.
+- Any other request with no valid `Actor` writes **no event**. toolhive-core's
+  `stacklok.audit.event.errors` counter counts it with reason `no_actor`, and
+  nothing is logged per request: an unresolved actor is a resolver defect,
+  which the embedder's own tests should catch. An invalid `Actor` (the zero
+  `Actor`, or a non-anonymous one with no user id) counts as none, and so
+  does a resolver panic, which is recovered and logged at ERROR with the event
+  type and a stack trace. The request is served either way.
+- The resolver runs once per event, on the request path: it must be fast,
+  must not block, and must be safe for concurrent use.
+
 #### CLI Usage
 
 **With audit configuration file**:

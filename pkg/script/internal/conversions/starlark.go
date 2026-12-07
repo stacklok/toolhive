@@ -219,25 +219,35 @@ func encodedTwiceLen(v starlark.Value) int {
 	n := 0
 	for i := 0; i < len(s); {
 		r, size := utf8.DecodeRuneInString(s[i:])
-		switch {
-		case r == utf8.RuneError && size == 1:
-			// Encoded as \ufffd, then the backslash is escaped.
-			n += 7
-		case r == '"' || r == '\\':
-			n += 4
-		case r == '\b' || r == '\f' || r == '\n' || r == '\r' || r == '\t':
-			// \n then \\n. Go before 1.22 wrote \b and \f as \u0008 and \u000c,
-			// which only makes them longer.
-			n += 3
-		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029':
-			// \u00XX, then the backslash is escaped.
-			n += 7
-		default:
-			n += size
-		}
+		n += encodedTwiceRuneLen(r, size)
 		i += size
 	}
 	return n
+}
+
+// encodedTwiceRuneLen returns the bytes the rune r, which took size bytes in
+// the source string, takes once encoded twice as encodedTwiceLen describes.
+func encodedTwiceRuneLen(r rune, size int) int {
+	if r == utf8.RuneError && size == 1 {
+		// Encoded as \ufffd, then the backslash is escaped.
+		return 7
+	}
+	switch r {
+	case '"', '\\':
+		return 4
+	case '\b', '\f', '\n', '\r', '\t':
+		// \n then \\n. Go before 1.22 wrote \b and \f as \u0008 and \u000c,
+		// which only makes them longer.
+		return 3
+	case '<', '>', '&', '\u2028', '\u2029':
+		// \u00XX or \u202X, then the backslash is escaped.
+		return 7
+	}
+	if r < 0x20 {
+		// \u00XX, then the backslash is escaped.
+		return 7
+	}
+	return size
 }
 
 func (c *StarlarkConverter) checkElems(seq starlark.Indexable, depth int) error {

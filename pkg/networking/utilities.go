@@ -291,16 +291,13 @@ func ValidateEndpointURLWithInsecure(endpoint string, insecureAllowHTTP bool) er
 	return validateEndpointURLWithSkip(endpoint, skipValidation || insecureAllowHTTP)
 }
 
-// validateEndpointURLWithSkip validates that an endpoint URL is secure, with an option to skip validation
-func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
-	if skipValidation {
-		return nil // Skip validation
-	}
+// The development opt-out permits remote HTTP, not other schemes or missing hostnames.
+func validateEndpointURLWithSkip(endpoint string, allowHTTP bool) error {
 	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
 		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+	if allowHTTP || u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
 		return nil
 	}
 	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")

@@ -295,9 +295,9 @@ The validated and normalized resource parameter is sent in both:
 ## Security Features
 
 ### HTTPS Enforcement
-- All OAuth endpoints must use HTTPS
-- Exception for localhost/127.0.0.1 for development
-- Validates all discovered URLs
+- OAuth endpoints must have a hostname and use HTTPS by default. HTTP is also accepted on loopback hosts for local development.
+- An explicit development opt-out (such as `INSECURE_DISABLE_URL_VALIDATION=true`) lets endpoint validation accept HTTP on other hosts. It does not permit a missing hostname or a scheme other than HTTP or HTTPS.
+- The same scheme and hostname checks apply before ToolHive opens an authorization link or prints it for headless login.
 
 ### PKCE by Default
 - Automatically enabled for all OAuth flows

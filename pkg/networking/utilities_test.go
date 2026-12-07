@@ -738,18 +738,23 @@ func TestValidateEndpointURL(t *testing.T) {
 			expectError: true,
 		},
 
-		// Skip validation cases (should not error)
+		// The development opt-out relaxes only the HTTPS requirement.
 		{
-			name:           "HTTP URL with validation skipped",
-			endpoint:       "http://example.com",
+			name:           "remote HTTP with opt-out",
+			endpoint:       "http://idp.example.test/authorize",
 			skipValidation: true,
-			expectError:    false,
 		},
 		{
-			name:           "invalid URL with validation skipped",
-			endpoint:       "not-a-url",
+			name:           "non-HTTP scheme with opt-out",
+			endpoint:       "sample://localhost/authorize",
 			skipValidation: true,
-			expectError:    false,
+			expectError:    true,
+		},
+		{
+			name:           "missing hostname with opt-out",
+			endpoint:       "https:///authorize",
+			skipValidation: true,
+			expectError:    true,
 		},
 	}
 

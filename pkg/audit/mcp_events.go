@@ -120,8 +120,14 @@ const (
 const (
 	// SourceExtraKeyUserAgent is the key for the user agent in the source extra map
 	SourceExtraKeyUserAgent = coreaudit.SourceExtraKeyUserAgent
-	// SourceExtraKeyRequestID is the key for the request ID in the source extra map
+	// SourceExtraKeyRequestID is the key for the client's X-Request-ID header in
+	// the source extra map. It is the client's claim, kept apart from the
+	// server-side request id under MetadataExtraKeyRequestID.
 	SourceExtraKeyRequestID = coreaudit.SourceExtraKeyRequestID
+	// SourceExtraKeyForwardedFor is the key for the client's X-Forwarded-For
+	// header in the source extra map, capped and kept from its right end. It is
+	// the client's claim; source.value is always the connection address.
+	SourceExtraKeyForwardedFor = "forwarded_for"
 	// SourceExtraKeySessionID is the key for the session ID in the source extra map
 	SourceExtraKeySessionID = coreaudit.SourceExtraKeySessionID
 )
@@ -142,6 +148,9 @@ const (
 	MetadataExtraKeyStepCount = coreaudit.MetadataExtraKeyStepCount
 	// MetadataExtraKeyTimeout is the key for the workflow timeout in milliseconds
 	MetadataExtraKeyTimeout = coreaudit.MetadataExtraKeyTimeout
+	// MetadataExtraKeyRequestID is the key for the request id the context
+	// carries, set with toolhive-core's audit.ContextWithRequestID
+	MetadataExtraKeyRequestID = coreaudit.MetadataExtraKeyRequestID
 	// MetadataExtraKeyTraceID is the key for the W3C trace ID of the request that produced the event
 	MetadataExtraKeyTraceID = "trace_id"
 	// MetadataExtraKeySpanID is the key for the ID of the span active when the event was recorded

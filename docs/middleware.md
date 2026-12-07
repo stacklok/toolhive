@@ -688,7 +688,30 @@ ToolHive installs no signal handler for this; the embedding program calls `Reope
 
 #### Log Output Format
 
-Audit events are logged as structured JSON objects:
+Audit events are logged as structured JSON objects, one per line. Each line
+the audit middleware and the composite-tool workflow auditor write also
+carries `"level": "AUDIT"`, `"logger": "audit"`, `"msg": "audit_event"` and a
+`time` key, which the example below leaves out; select those records in a log
+pipeline with `logger=audit`. The lines are written by toolhive-core's audit
+handler middleware (`audit.HandlerMiddleware`), unless an embedder routes the
+events through its own logger (see
+[Embedder-supplied logger](#embedder-supplied-logger) below).
+
+The `obo_token_exchange` events of the On-Behalf-Of middleware and the vMCP
+OBO auth strategy are written by a separate logger: they go to stdout with
+`"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
+logger, and carry no `metadata.extra.request_id`. Select them with
+`type=obo_token_exchange`.
+
+The default logger of the audit middleware and the workflow auditor counts
+every audit line it fails to write, in full or in part, on the `stacklok.audit.write.failures` counter (no attributes;
+Prometheus exports it as `stacklok_audit_write_failures_total`). It is
+registered on the process's global OpenTelemetry meter provider, so `thv`,
+the proxy runner and the vMCP export it whenever telemetry is enabled. A
+failed write is not logged and does not fail the request, so alert on any
+increase of this counter to detect lost audit records. An embedder-supplied
+logger is not counted, unless its handler counts its own failures (see
+[Observability](observability.md#audit-metrics)).
 
 ```json
 {
@@ -702,7 +725,8 @@ Audit events are logged as structured JSON objects:
     "value": "192.168.1.100",
     "extra": {
       "user_agent": "mcp-client/1.0",
-      "request_id": "req-12345"
+      "request_id": "5d2c1a9e3b7f4e8a",
+      "forwarded_for": "203.0.113.9"
     }
   },
   "subjects": {
@@ -730,7 +754,8 @@ Audit events are logged as structured JSON objects:
     "extra": {
       "duration_ms": 150,
       "transport": "streamable-http",
-      "response_size_bytes": 1024
+      "response_size_bytes": 1024,
+      "request_id": "0b6f6f0e-8f8e-4c1e-9a43-6a1f6f3c2d7b"
     }
   },
   "data": {
@@ -763,8 +788,33 @@ Audit events are logged as structured JSON objects:
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)
-  - `value`: Source identifier (client IP address)
-  - `extra`: Additional source metadata (user agent, request ID, etc.)
+  - `value`: Address of the connection the request arrived on (from the
+    connection's remote address). Behind a proxy or load balancer this is the
+    proxy's address. `X-Forwarded-For` and `X-Real-IP` are never used for it,
+    because a client can set them. To find the original client behind a
+    proxy, either:
+    - join the event's `source.extra.request_id` to the proxy's access log.
+      This works only when the proxy sets `X-Request-ID`, forwards it
+      upstream, and logs it, and keeps its access log as long as the audit
+      log. Envoy does this by default; nginx needs
+      `proxy_set_header X-Request-ID $request_id;` and `$request_id` in its
+      `log_format`. Some load balancers, such as the AWS Application Load
+      Balancer and the Google Cloud load balancers, set no `X-Request-ID`.
+    - or read `source.extra.forwarded_for`. When the proxies in front of
+      ToolHive are known to append one entry each, the client is the entry
+      that many places from the right end
+  - `extra`: Additional source metadata, as the request arrived at the audit
+    middleware (an inner middleware that rewrites these headers, such as
+    header forwarding to a remote server, does not change them):
+    - `user_agent`: The `User-Agent` header
+    - `request_id`: The `X-Request-ID` header. It is the client's claim: a
+      client can set it to any value, unless a proxy in front of ToolHive
+      replaces it. It is never used as `metadata.extra.request_id`
+    - `forwarded_for`: The `X-Forwarded-For` header, every header line
+      joined with `, `. It is the client's claim: a client can put any
+      entries in it, and only the entries a trusted proxy appended, at the
+      right end, can be relied on. A value over 512 bytes keeps its last 512
+      bytes, starting at the first whole entry within them
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
   - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
@@ -787,9 +837,21 @@ Audit events are logged as structured JSON objects:
       (data minimization per RFC 8693 §6); per OpenID Connect Core §5.7 the
       (`iss`, `sub`) pair is the stable actor identifier
   - `truncated`: `true` when the chain exceeded the configured maximum depth
-    (`maxDelegationDepth` in the audit config, default 10) and inner hops
-    were dropped; the outermost hops — including `chain[0]`, the current
-    actor — are always kept. Always present
+    (`maxDelegationDepth` in the audit config, default 16, toolhive-core's
+    default) and inner hops were dropped; the outermost hops — including
+    `chain[0]`, the current actor — are always kept. Always present. The
+    default is above ToolHive's own minting cap of 10 hops, so a recorded
+    chain longer than 10 hops was not minted by ToolHive. The default was 10
+    before, so with the default `truncated: true` now means more than 16 hops
+    rather than more than 10: an alert on `truncated` as the "longer than
+    ToolHive mints" signal no longer fires for chains of 11 to 16 hops, which
+    are recorded in full; alert on the chain length instead. The CRD default
+    was 10 before too. The API server writes a CRD default into an object
+    when it is created or updated, and fills a missing field with the current
+    default when it reads the object. So an existing `VirtualMCPServer`
+    whose `audit` block was written with the old default keeps a stored
+    `maxDelegationDepth` of 10 until the field is edited or removed, while
+    one whose stored `audit` block has no `maxDelegationDepth` gets 16
   - `omitted`: Number of well-formed hops dropped due to the depth cap.
     Always present; `0` when nothing was dropped
   - `malformed`: `true` when the token's `act` claim violated RFC 8693
@@ -810,6 +872,14 @@ Audit events are logged as structured JSON objects:
   - `duration_ms`: Request duration in milliseconds
   - `transport`: Transport type (`sse`, `streamable-http`, `http`)
   - `response_size_bytes`: Response body size (when capturing response data)
+  - `request_id`: The request id the request context carries, present only
+    when one was set. A program that embeds the audit middleware generates it
+    and stores it with toolhive-core's `audit.ContextWithRequestID` in a
+    middleware that wraps the audit middleware; an id set inside the audit
+    middleware is never seen. Composite-tool workflow and step events carry
+    the request id of the context they are logged with. `thv`, the proxy
+    runner and the vMCP set none, and a client-sent `X-Request-ID` is never
+    used as this id (it is in `source.extra.request_id`)
   - `trace_id`, `span_id`: W3C trace and span IDs of the request (present only when the request carries a valid span context, such as an inbound `traceparent` with tracing enabled)
   - `denial_reason`: Why an inner check refused the request, when it names a reason (for example a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403). A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
@@ -858,6 +928,28 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
   `client_version`) are reserved: the enricher can neither overwrite nor
   supply them.
 - With no enricher set, events are unchanged.
+
+#### Embedder-supplied logger
+
+A program that embeds ToolHive can route the events of the audit middleware
+and the composite-tool workflow auditor through its own `*slog.Logger`, for
+example one whose handler is built with toolhive-core's
+`audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
+the same audit handler. Pass `audit.WithLogger(logger)` to
+`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
+vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
+and `core.Config` when it calls `core.New` and `server.Serve` directly.
+
+- It is set from Go only. It has no key in the audit configuration file.
+- Every event of those auditors, including the `sse_connection` event of a
+  stream and every composite-tool workflow and step event, is logged to it at
+  `audit.LevelAudit`. The `obo_token_exchange` events are not (see
+  [Log Output Format](#log-output-format)). The logger's handler decides where the event is written
+  and how it is marked: ToolHive adds no `logger=audit` key of its own.
+- The auditor then opens no log writer, so closing it releases nothing.
+- An audit configuration that sets `logFile` is rejected when a logger is
+  given, and no file is opened: the logger decides where events go.
+- On the vMCP it has no effect when `AuditConfig` is nil.
 
 #### CLI Usage
 

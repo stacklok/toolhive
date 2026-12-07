@@ -95,6 +95,7 @@ func deriveServerConfig(
 		TelemetryProvider:    cfg.TelemetryProvider,
 		AuditConfig:          cfg.AuditConfig,
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
+		AuditLogger:          cfg.AuditLogger,
 		CallBinding:          cfg.CallBinding,
 	}
 }
@@ -109,9 +110,9 @@ func deriveServerConfig(
 //     legacy HTTP authz path threads through (cli/serve.go passes vmcpCfg.Name). The raw
 //     name is used (not the transport default) so authorization keys on the real
 //     VirtualMCPServer name rather than the synthetic "toolhive-vmcp" fallback.
-//   - TelemetryProvider / AuditConfig / AuditSubjectEnricher — the cross-cutting fields
-//     shared with the transport (R3, not a clean partition); deriveServerConfig copies the
-//     same three.
+//   - TelemetryProvider / AuditConfig / AuditSubjectEnricher / AuditLogger — the cross-cutting
+//     fields shared with the transport (R3, not a clean partition); deriveServerConfig copies
+//     the same four.
 //   - ConnectAnswerer = connectAnswererFor(cfg): the embedder's answerer, else a default
 //     over cfg.AuthServer, else nil.
 //
@@ -146,6 +147,7 @@ func deriveCoreConfig(
 		TelemetryProvider:    cfg.TelemetryProvider,
 		AuditConfig:          cfg.AuditConfig,
 		AuditSubjectEnricher: cfg.AuditSubjectEnricher,
+		AuditLogger:          cfg.AuditLogger,
 		HealthMonitorConfig:  cfg.HealthMonitorConfig,
 		Elicitation:          elicitation,
 		ConnectAnswerer:      connectAnswererFor(cfg),

@@ -1246,7 +1246,8 @@ delegate_clients:
    those; nesting a bare `{iss: <external-issuer>}` there would misrepresent
    the issuer as a prior actor to any RFC-8693-aware consumer walking the
    chain, including this codebase's own audit tooling (`pkg/audit`'s
-   `DelegationChain`, documented as "the full chain of acting parties").
+   `DelegationChain`, which records the chain of acting parties up to the
+   configured depth).
    The external issuer is instead always recorded as its own top-level
    `external_issuer` claim — set whenever `ValidatedClaims.ExternalIssuer`
    is non-empty, regardless of whether an actor was also nested under

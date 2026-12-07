@@ -765,7 +765,9 @@ logger is not counted, unless its handler counts its own failures (see
 }
 ```
 
-**Field Descriptions**:
+**Field Descriptions** (identity mode, the default; an auditor in builder
+mode writes the differences described in
+[Builder mode](#builder-mode-embedder-supplied-actor)):
 
 - `audit_id`: Unique identifier for the audit event (UUID format)
 - `type`: Event type (one of the event types listed above)
@@ -883,10 +885,10 @@ logger is not counted, unless its handler counts its own failures (see
   - `trace_id`, `span_id`: W3C trace and span IDs of the request (present only when the request carries a valid span context, such as an inbound `traceparent` with tracing enabled)
   - `denial_reason`: Why an inner check refused the request, when it names a reason. A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET. The values are:
     - `invalid_token`: the token validator answered 401, for a missing token, a token it did not accept, or a token session whose upstream credentials are unusable. Recorded when the audit middleware wraps the authentication middleware, as in the vMCP
-    - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400 because it carries no parsed MCP message is denied with no reason
+    - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400 because it carries no parsed MCP message is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
     - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
 
-    A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
+    A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend. Neither does the vMCP loopback Host guard's 403, which is deliberately not marked: only an authenticated caller reaches it, and it refuses the request's Host, not an authorization decision.
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
   - `operation_id`: on an `admitted_after_expiry` event, the operation ID from the token's `mcp_tool_call` entry, which names the call the message belongs to
 - `data`: Captured request/response data (only present if enabled)
@@ -1012,8 +1014,9 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
 - A request that a check inside the audit middleware refused and marked (the
   token validator's 401s, `invalid_token`; the authorization middleware's and
   the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
-  refusals) is a **refusal**: one event with outcome `denied`, the marked
-  reason in `metadata.extra.reason`, and a `local` source, since behind a
+  refusals; the vMCP scope challenge, with no reason) is a **refusal**: one
+  event with outcome `denied`, the marked reason in `metadata.extra.reason`
+  (absent for a refusal with no reason), and a `local` source, since behind a
   proxy the connection address does not tell callers apart. It is built for
   the resolved `Actor`, or for an anonymous one (`principal_kind:
   anonymous`, no `user_id`) when there is none.
@@ -1029,8 +1032,19 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
   nothing is logged per request: an unresolved actor is a resolver defect,
   which the embedder's own tests should catch. An invalid `Actor` (the zero
   `Actor`, or a non-anonymous one with no user id) counts as none, and so
-  does a resolver panic, which is recovered and logged at ERROR with the event
-  type and a stack trace. The request is served either way.
+  does a resolver panic, which is recovered: the first is logged at ERROR with
+  the event type and a stack trace, and later ones at DEBUG, so a resolver
+  that always panics cannot flood the operator log. A resolver that returns an
+  anonymous `Actor` gets events only for denied and error outcomes; any other
+  event is not written and is counted with reason
+  `anonymous_invalid_outcome`, so a resolver should report no actor for a
+  caller it cannot name. The request is served either way.
+- Besides the identity-mode keys, `metadata.extra` can carry `schema_version`
+  (always), `reason`, `request_id` (from the context, as in identity mode),
+  and on refusal summaries `suppressed` and `suppressed_by_type` (see the
+  limiter below). An event toolhive-core splits because its delegation chain
+  does not fit in one line also carries `part`, `parts`, `cause` and
+  `hop_offset`.
 - The resolver runs once per event, on the request path: it must be fast,
   must not block, and must be safe for concurrent use.
 
@@ -1038,19 +1052,34 @@ Any caller, an unauthenticated one included, can cause refusals, so an
 embedder can bound them with toolhive-core's `audit.RefusalLimiter`:
 `audit.WithRefusalLimiter(limiter)` on `audit.NewAuditorWithTransport`, or
 `AuditRefusalLimiter` on the vMCP's `server.Config` or `server.ServerConfig`.
-With a limiter, refusals by one actor of one type and reason on one target
-within a minute are written once, followed by one summary whose
-`metadata.extra.suppressed` counts the rest when the minute ends, and
-anonymous refusals share a budget of 100 lines a minute. Without one, every
-refusal is written. Every other event, the anonymous `error` events among
+With a limiter:
+
+- Refusals by one actor of one type and reason on one target (its type and
+  `id`, the MCP resource id or the endpoint path) within a minute are written
+  once, followed, when the minute ends, by one summary of the same type whose
+  `metadata.extra.suppressed` counts the rest. A caller refused on many
+  targets, such as many endpoint paths, gets one event per target: an
+  authenticated caller is accountable, so every target appears. The limiter
+  holds windows for at most 10,000 keys (`audit.MaxRefusalKeys`); while it
+  holds that many, refusals for new keys are written with no bound.
+- Anonymous refusals share one budget of 100 lines a minute. The events past
+  it are counted in one overflow summary, type
+  `audit.anonymous_refusal.overflow`, outcome `denied`, anonymous, with
+  `metadata.extra.suppressed` (the total) and `suppressed_by_type` (the count
+  per event type).
+
+Without a limiter, every refusal is written. Every other event, the anonymous `error` events among
 them, is written directly to the auditor's logger every time, so a flood of
 401s cannot suppress it.
 
 - The embedder builds one limiter per process, on the same logger it passes
   as the audit logger (the limiter writes refusals and summaries with its own
-  logger), shares it across every auditor, and closes it on shutdown, which
-  writes the pending summaries. Stopping a server or closing an auditor does
-  not close it.
+  logger), with the auditor's component name (the audit config's
+  `component`, or `toolhive-api` when it is empty) and the default source
+  name, the host name, which the auditor's own events use, so the summaries
+  carry the same values. It shares the limiter across every auditor and
+  closes it on shutdown, which writes the pending summaries. Stopping a
+  server or closing an auditor does not close it.
 - The limiter needs an actor resolver: an auditor in identity mode writes no
   refusals, so `audit.NewAuditorWithTransport`, and the vMCP's handler, refuse
   a limiter without one. The workflow auditor writes no refusals and ignores

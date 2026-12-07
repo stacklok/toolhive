@@ -540,9 +540,12 @@ func gateDenied(ctx context.Context, method string, checkErr error) bool {
 // mcpparser.DenialReasonPolicyDenied when err is an authorization denial,
 // which writeModernDispatchError and writeModernDenied answer with 403, so the
 // audit middleware records the refusal as made here rather than by a backend.
-// It does nothing for any other error.
+// It does nothing for any other error, nor for an insufficient-scope refusal,
+// which writeScopeChallenge marks itself, without a reason, wherever it is
+// found.
 func markAuthorizationDenial(ctx context.Context, err error) {
-	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+	var scope *vmcp.InsufficientScopeError
+	if errors.Is(err, vmcp.ErrAuthorizationFailed) && !errors.As(err, &scope) {
 		mcpparser.MarkDenied(ctx, mcpparser.DenialReasonPolicyDenied)
 	}
 }

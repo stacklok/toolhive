@@ -538,10 +538,12 @@ func TestDispatchModern_Complete(t *testing.T) {
 
 		parsed := &mcpparser.ParsedMCPRequest{Method: "completion/complete", IsRequest: true, ID: "1", Params: validPromptRef}
 		fc := &modernFakeCore{completeErr: fmt.Errorf("%w: denied", vmcp.ErrAuthorizationFailed)}
+		marker := &mcpparser.AuthzDenialMarker{}
 
-		rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+		rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker)
 		errObj, ok := body["error"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, float64(mcpparser.JSONRPCCodeDenied), errObj["code"])
@@ -553,10 +555,12 @@ func TestDispatchModern_Complete(t *testing.T) {
 
 		parsed := &mcpparser.ParsedMCPRequest{Method: "completion/complete", IsRequest: true, ID: "1", Params: validResourceRef}
 		fc := &modernFakeCore{completeErr: fmt.Errorf("%w: denied", vmcp.ErrAuthorizationFailed)}
+		marker := &mcpparser.AuthzDenialMarker{}
 
-		rec, body := dispatchModernTest(t.Context(), t, fc, true, parsed)
+		rec, body := dispatchModernTest(mcpparser.WithAuthzDenialMarker(t.Context(), marker), t, fc, true, parsed)
 
 		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker)
 		errObj, ok := body["error"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, vmcp.DenyMessageResourceRead, errObj["message"])
@@ -1047,4 +1051,37 @@ func TestDispatchModern_NoBackendIDSkipsAuditLabel(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, rec.Code)
 	assert.Empty(t, bi.BackendName, "an empty BackendID must leave the audit label untouched")
+}
+
+// TestMarkAuthorizationDenial pins which dispatch errors mark the request as a
+// policy refusal for the audit middleware.
+func TestMarkAuthorizationDenial(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want mcpparser.AuthzDenialMarker
+	}{
+		{
+			name: "authorization denial",
+			err:  fmt.Errorf("%w: policy said no", vmcp.ErrAuthorizationFailed),
+			want: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied},
+		},
+		{
+			// writeScopeChallenge marks it, without a reason, wherever it is found.
+			name: "insufficient scope",
+			err:  fmt.Errorf("dispatch: %w", &vmcp.InsufficientScopeError{RequiredScopes: []string{"write"}}),
+		},
+		{name: "infrastructure error", err: errors.New("aggregation exploded")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			marker := &mcpparser.AuthzDenialMarker{}
+			markAuthorizationDenial(mcpparser.WithAuthzDenialMarker(t.Context(), marker), tt.err)
+			assert.Equal(t, tt.want, *marker)
+		})
+	}
 }

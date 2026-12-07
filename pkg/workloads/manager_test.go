@@ -2164,8 +2164,9 @@ func TestMapWorkloadStatusToVMCPHealth(t *testing.T) {
 // TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll verifies the
 // visibility-by-default filter for the remote-workload path. Remote workloads
 // in AuthRetrying or Unhealthy are still self-recovering and must be surfaced
-// in default `thv list` (listAll=false), while Unauthenticated remote workloads
-// must remain hidden.
+// in default `thv list` (listAll=false). Unauthenticated remote workloads keep
+// their proxy running and stay registered in MCP clients, so they must be
+// surfaced too — the user can only re-authenticate a workload they can see.
 //
 //nolint:paralleltest // t.Setenv is incompatible with t.Parallel
 func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.T) {
@@ -2254,14 +2255,16 @@ func TestGetRemoteWorkloadsFromState_SelfRecoveringVisibleWithoutAll(t *testing.
 				"remote-unhealthy workload should carry its status context")
 		case "remote-dead":
 			sawDead = true
+			assert.Equal(t, runtime.WorkloadStatusUnauthenticated, w.Status,
+				"remote-dead workload should carry Unauthenticated status")
 		}
 	}
 	assert.True(t, sawRetrying,
 		"remote workload in AuthRetrying should be visible in default thv list (listAll=false)")
 	assert.True(t, sawUnhealthy,
 		"remote workload in Unhealthy should be visible in default thv list (listAll=false)")
-	assert.False(t, sawDead,
-		"remote workload in Unauthenticated should remain hidden in default thv list (listAll=false)")
+	assert.True(t, sawDead,
+		"remote workload in Unauthenticated should be visible in default thv list (listAll=false)")
 }
 
 // startKillableProcess starts a real, long-lived child process and returns its

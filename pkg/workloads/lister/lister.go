@@ -68,8 +68,8 @@ func NewFromStatusManager(statusManager statuses.StatusManager, opts ...Option) 
 
 // ListWorkloads lists container workloads and remote workloads from the state
 // store. Unless listAll is set, it only returns running workloads, and remote
-// workloads that are retrying authentication or unhealthy. labelFilters use
-// the key=value format.
+// workloads that are retrying authentication, unauthenticated, or unhealthy.
+// labelFilters use the key=value format.
 func (l *Lister) ListWorkloads(
 	ctx context.Context,
 	listAll bool,
@@ -125,12 +125,17 @@ func (l *Lister) listRemoteWorkloads(
 			continue
 		}
 
-		// AuthRetrying and Unhealthy remote workloads recover without user
-		// intervention, unlike local ones whose proxy stops when unhealthy.
+		// AuthRetrying, Unhealthy, and Unauthenticated remote workloads keep
+		// their proxy running and stay registered in MCP clients, so they are
+		// surfaced in default `thv list` (listAll=false) to match what clients
+		// still target. Unhealthy remote workloads recover without user
+		// intervention; unauthenticated ones need re-authentication, which the
+		// user can only do if the workload is visible.
 		if !listAll &&
 			workloadStatus.Status != rt.WorkloadStatusRunning &&
 			workloadStatus.Status != rt.WorkloadStatusAuthRetrying &&
-			workloadStatus.Status != rt.WorkloadStatusUnhealthy {
+			workloadStatus.Status != rt.WorkloadStatusUnhealthy &&
+			workloadStatus.Status != rt.WorkloadStatusUnauthenticated {
 			continue
 		}
 

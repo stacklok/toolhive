@@ -56,7 +56,10 @@ A local workload whose health checks fail has its proxy stopped, so
 running and checking, and returns the workload to `running` when the remote
 server passes a health check again, so default `thv list` shows unhealthy
 remote workloads with the status context "Remote server failed health checks".
-Stopping a remote workload whose proxy is still running, whether it is
+A remote workload whose token refresh gives up is marked `unauthenticated` but
+its proxy keeps serving and rejecting requests, so default `thv list` shows it
+too — the user can only re-authenticate a workload they can see. Stopping a
+remote workload whose proxy is still running, whether it is
 `starting`, `running`, `unhealthy`, `auth_retrying` or `unauthenticated`, stops
 the proxy, removes its client configuration and marks it `stopped`. A health
 check failing during shutdown or after removal leaves `stopping`, `stopped`,

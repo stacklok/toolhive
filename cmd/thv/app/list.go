@@ -54,7 +54,7 @@ var (
 
 func init() {
 	AddAllFlag(listCmd, &listAll, true,
-		"Show all workloads (default shows running and auth_retrying, plus unhealthy remote workloads)")
+		"Show all workloads (default shows running, auth_retrying, and unauthenticated, plus unhealthy remote workloads)")
 	AddFormatFlag(listCmd, &listFormat, FormatJSON, FormatText, "mcpservers")
 	listCmd.Flags().StringArrayVarP(&listLabelFilter, "label", "l", []string{}, "Filter workloads by labels (format: key=value)")
 	AddGroupFlag(listCmd, &listGroupFilter, false)

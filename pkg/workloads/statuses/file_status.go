@@ -317,12 +317,15 @@ func (f *fileStatusManager) ListWorkloads(ctx context.Context, listAll bool, lab
 	for _, workload := range workloadMap {
 		// Apply listAll filter. AuthRetrying is intentionally surfaced
 		// alongside Running because the workload is still self-recovering
-		// without user intervention on a longer cadence — every other
+		// without user intervention on a longer cadence. Unauthenticated is
+		// surfaced too: its proxy keeps running and MCP clients keep targeting
+		// it, so the user needs to see it to re-authenticate. Every other
 		// non-Running status is terminal until external intervention,
 		// and is hidden.
 		if !listAll &&
 			workload.Status != rt.WorkloadStatusRunning &&
-			workload.Status != rt.WorkloadStatusAuthRetrying {
+			workload.Status != rt.WorkloadStatusAuthRetrying &&
+			workload.Status != rt.WorkloadStatusUnauthenticated {
 			continue
 		}
 

@@ -697,20 +697,21 @@ func TestFileStatusManager_ListWorkloads(t *testing.T) {
 			expectedCount: 2,
 		},
 		{
-			name: "auth_retrying workload is visible with listAll=false",
+			name: "auth_retrying and unauthenticated workloads are visible with listAll=false",
 			setup: func(f *fileStatusManager) error {
 				ctx := context.Background()
 				// Workloads in the AuthRetrying state are still functional
 				// and self-recovering, so default `thv list` should surface
-				// them alongside Running. Other non-Running statuses
-				// (Unhealthy, Unauthenticated, etc.) remain hidden.
+				// them alongside Running. Unauthenticated workloads keep
+				// their proxy running and MCP clients keep targeting them,
+				// so they are surfaced too — the user can only re-authenticate
+				// a workload they can see.
 				if err := f.SetWorkloadStatus(ctx, "retrying-workload", rt.WorkloadStatusStarting, ""); err != nil {
 					return err
 				}
 				if err := f.SetWorkloadStatus(ctx, "retrying-workload", rt.WorkloadStatusAuthRetrying, "transient refresh failing"); err != nil {
 					return err
 				}
-				// Also seed an Unauthenticated workload to confirm it stays hidden.
 				if err := f.SetWorkloadStatus(ctx, "dead-workload", rt.WorkloadStatusStarting, ""); err != nil {
 					return err
 				}
@@ -720,10 +721,14 @@ func TestFileStatusManager_ListWorkloads(t *testing.T) {
 			setupRuntimeMock: func(m *rtmocks.MockRuntime) {
 				m.EXPECT().ListWorkloads(gomock.Any()).Return([]rt.ContainerInfo{}, nil)
 			},
-			expectedCount: 1,
+			expectedCount: 2,
 			checkWorkloads: func(workloads []core.Workload) {
-				assert.Equal(t, "retrying-workload", workloads[0].Name)
-				assert.Equal(t, rt.WorkloadStatusAuthRetrying, workloads[0].Status)
+				statuses := map[string]rt.WorkloadStatus{}
+				for _, w := range workloads {
+					statuses[w.Name] = w.Status
+				}
+				assert.Equal(t, rt.WorkloadStatusAuthRetrying, statuses["retrying-workload"])
+				assert.Equal(t, rt.WorkloadStatusUnauthenticated, statuses["dead-workload"])
 			},
 		},
 		{

@@ -240,7 +240,7 @@ func encodedTwiceRuneLen(r rune, size int) int {
 		// which only makes them longer.
 		return 3
 	case '<', '>', '&', '\u2028', '\u2029':
-		// \u00XX or \u202X, then the backslash is escaped.
+		// Encoded as a \uXXXX escape, then the backslash is escaped.
 		return 7
 	}
 	if r < 0x20 {

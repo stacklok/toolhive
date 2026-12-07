@@ -151,7 +151,8 @@ func New(cfg *Config) (VMCP, error) {
 		workflowAuditor, err = audit.NewWorkflowAuditor(
 			cfg.AuditConfig,
 			audit.WithSubjectEnricher(cfg.AuditSubjectEnricher),
-			audit.WithLogger(cfg.AuditLogger))
+			audit.WithLogger(cfg.AuditLogger),
+			audit.WithActorResolver(cfg.AuditActorResolver))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create workflow auditor: %w", err)
 		}

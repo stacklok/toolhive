@@ -248,6 +248,16 @@ type Config struct {
 	// audit.WithLogger.
 	AuditLogger *slog.Logger
 
+	// AuditActorResolver optionally puts both auditors, the per-request MCP
+	// auditor and the composite-tool workflow auditor, in builder mode: each
+	// event is built for the toolhive-core audit Actor the resolver maps the
+	// caller's identity to. The audit middleware wraps the auth middleware, so
+	// an Actor the auth middleware stores in its own context never reaches the
+	// auditor; the resolver, called with the identity attached, is how the
+	// Actor reaches it. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver audit.ActorResolver
+
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
 	HealthMonitorConfig *health.MonitorConfig
@@ -873,6 +883,7 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 			"streamable-http", // vMCP uses streamable HTTP transport
 			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
 			audit.WithLogger(s.config.AuditLogger),
+			audit.WithActorResolver(s.config.AuditActorResolver),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)

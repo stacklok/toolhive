@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -57,6 +58,7 @@ func populatedLegacyConfig() *Config {
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
 		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
 		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
@@ -68,6 +70,10 @@ func populatedLegacyConfig() *Config {
 // stubSubjectEnricher is a non-nil audit.SubjectEnricher for the field-mapping
 // tests; its output is never inspected here.
 func stubSubjectEnricher(context.Context) map[string]string { return nil }
+
+// stubActorResolver is a non-nil audit.ActorResolver for the field-mapping
+// tests; it is never called here.
+func stubActorResolver(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
 
 // testAuditLogger is a non-nil audit logger for the field-mapping tests; it is
 // never written to here.
@@ -110,6 +116,7 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
 	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
+	assert.NotNil(t, got.AuditActorResolver)
 
 	// Collaborators passed in (not on server.Config) — threaded through, not from cfg.
 	assert.Same(t, registry, got.BackendRegistry)
@@ -131,6 +138,7 @@ func TestDeriveServerConfigPropagatesNilCrossCutting(t *testing.T) {
 	assert.Nil(t, got.AuditConfig)
 	assert.Nil(t, got.AuditSubjectEnricher)
 	assert.Nil(t, got.AuditLogger)
+	assert.Nil(t, got.AuditActorResolver)
 	assert.Nil(t, got.BackendRegistry)
 	assert.Nil(t, got.SessionManagerConfig)
 }
@@ -165,6 +173,7 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
 		AuditLogger:          testAuditLogger,
+		AuditActorResolver:   stubActorResolver,
 		HealthMonitorConfig:  &health.MonitorConfig{},
 	}
 	agg := aggmocks.NewMockAggregator(ctrl)
@@ -196,6 +205,7 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
 	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
+	assert.NotNil(t, got.AuditActorResolver)
 }
 
 func TestDeriveCoreConfigCopiesConnectAnswerer(t *testing.T) {
@@ -264,6 +274,7 @@ func TestDeriveCoreConfigMapsAllFields(t *testing.T) {
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
 		AuditLogger:          testAuditLogger,
+		AuditActorResolver:   stubActorResolver,
 		HealthMonitorConfig:  &health.MonitorConfig{},
 		ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
 			return nil, nil

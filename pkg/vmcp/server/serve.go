@@ -172,6 +172,12 @@ type ServerConfig struct {
 	// AuditConfig.LogFile. See audit.WithLogger.
 	AuditLogger *slog.Logger
 
+	// AuditActorResolver optionally puts the per-request MCP auditor in
+	// builder mode. Set the same resolver on core.Config.AuditActorResolver so
+	// composite-tool workflow events are built for the same actor. It has no
+	// effect when AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver audit.ActorResolver
+
 	// CallBinding is the enforcement of access tokens bound to one MCP call.
 	// The vMCP always enforces a token that carries an authorization_details
 	// entry of type https://toolhive.dev/mcp_tool_call: with a tool-call entry
@@ -524,6 +530,7 @@ func buildServeConfig(cfg *ServerConfig) *Config {
 		AuditConfig:             cfg.AuditConfig,
 		AuditSubjectEnricher:    cfg.AuditSubjectEnricher,
 		AuditLogger:             cfg.AuditLogger,
+		AuditActorResolver:      cfg.AuditActorResolver,
 		StatusReportingInterval: cfg.StatusReportingInterval,
 		Watcher:                 cfg.Watcher,
 		SessionStorage:          cfg.SessionStorage,

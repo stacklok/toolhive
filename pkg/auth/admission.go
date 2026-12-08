@@ -112,12 +112,13 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 //
 // Each input is an assertion by the caller. Claims must be the claims of a
 // token whose signature, expiry (expiry excepted when AdmittedAfterExpiry is
-// set), issuer, audience and any subject restriction the caller verified. KeySource says which key verified the signature; only
-// KeySourceEmbedded can yield a route, and KeySourceNone (the zero value) can
-// yield neither a route nor a SessionlessGrant. The policy's EmbeddedIssuer and
-// Audience must be set only when the caller's verifier enforces them. Raw is
-// stored as Identity.Token. AdmittedAfterExpiry must be zero unless the caller
-// admitted an expired token; otherwise it must equal the time.Time that
+// set), issuer, audience and any subject restriction the caller verified.
+// KeySource says which key verified the signature; only KeySourceEmbedded can
+// yield a route, and KeySourceNone (the zero value) can yield neither a route
+// nor a SessionlessGrant. The policy's EmbeddedIssuer and Audience must be set
+// only when the caller's verifier enforces them. Raw is stored as
+// Identity.Token. AdmittedAfterExpiry must be zero unless the caller admitted
+// an expired token; otherwise it must equal the time.Time that
 // jwt.MapClaims.GetExpirationTime returns for the claims and not be in the
 // future, or Identity returns ErrAdmittedAfterExpiryMismatch. A missing or
 // empty sub claim is an error that matches ErrMissingSubject.
@@ -150,8 +151,7 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // SessionlessGrant deliberately needs only a verified signature (any key
 // source other than KeySourceNone), a bound issuer that matches the iss claim,
 // a matching aud when the policy has an audience, and proof of a session-less
-// mint. It needs neither the in-process key nor an audience, which is how
-// TokenValidator behaves today.
+// mint. It needs neither the in-process key nor an audience.
 func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	claims := jwt.MapClaims(t.Claims)
 

@@ -20,8 +20,7 @@ import (
 
 // ErrUpstreamStorageUnavailable is matched (errors.Is) by the error
 // AdmissionPolicy.LoadUpstreamTokens returns when the reader fails. The reader's
-// own error is wrapped too. TokenValidator answers HTTP 503. The text is kept so
-// the existing log line is unchanged.
+// own error is wrapped too. TokenValidator answers HTTP 503.
 var ErrUpstreamStorageUnavailable = errors.New("load upstream credentials")
 
 // ErrUpstreamReauthRequired is matched (errors.Is) by the *UpstreamReauthRequiredError
@@ -67,21 +66,23 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // verified claims, because Identity.Claims has it stripped. A nil reader makes
 // the function do nothing and return nil.
 //
-// The reader is keyed on identity.PlatformUserID, never on the sub claim. When
+// The reader is keyed on identity.PlatformUserID rather than the sub claim. When
 // the policy is bound to the embedded issuer (its trimmed EmbeddedIssuer is not
 // empty) and the identity's route is AdmissionRouteInteractive, the canonical
 // user in the reader's context is PlatformUserID. On a bound policy with any
 // other route it is the empty string, so user-keyed storage never reads a row
 // for a token that did not sign in through the embedded server. On an unbound
-// policy the context is left alone, and CanonicalUserFromContext falls back to
-// the identity, which is in the reader's context through WithIdentity.
+// policy the context is left alone: a canonical user that ctx already carries
+// wins, and otherwise CanonicalUserFromContext falls back to the identity's
+// PlatformUserID, which is in the reader's context through WithIdentity.
 //
-// It returns nil on success, including when nothing was loaded: the token has no
-// usable tsid, the reader returned no credentials, AdmittedAfterExpiry is set (such an identity may only continue a
-// call already running and needs no new credential), or a bound policy's
-// non-interactive route got upstreamtoken.ErrNoCanonicalUser from the reader,
-// which there means "no session of the embedded server". On any other route or
-// policy ErrNoCanonicalUser is a storage failure.
+// It returns nil on success, including when nothing was loaded: the token has
+// no usable tsid, the reader returned no credentials, AdmittedAfterExpiry is
+// set (such an identity may only continue a call already running and needs no
+// new credential), or a bound policy's non-interactive route got
+// upstreamtoken.ErrNoCanonicalUser from the reader, which there means "no
+// session of the embedded server". On any other route or policy
+// ErrNoCanonicalUser is a storage failure.
 //
 // It returns an error that matches ErrUpstreamStorageUnavailable when the reader
 // fails; TokenValidator answers 503. It returns an *UpstreamReauthRequiredError,

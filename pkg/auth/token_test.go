@@ -4380,11 +4380,11 @@ func TestClassifyRoute(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		validator  *TokenValidator
-		claims     jwt.MapClaims
-		want       AdmissionRoute
-		provenance *tokenProvenance // nil means provenanceSignedEmbeddedKey
+		name      string
+		validator *TokenValidator
+		claims    jwt.MapClaims
+		want      AdmissionRoute
+		keySource *KeySource // nil means KeySourceEmbedded
 	}{
 		{name: "tsid only", validator: bound("aud"), claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteInteractive},
 		{name: "tsid without audience is unspecified", validator: bound(""),
@@ -4419,13 +4419,13 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified},
 
 		{name: "introspected claims with tsid", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, provenance: new(provenanceUnverified)},
+			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceNone)},
 		{name: "introspected claims with marker", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, provenance: new(provenanceUnverified)},
+			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, keySource: new(KeySourceNone)},
 		{name: "signed with another key set, tsid", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, provenance: new(provenanceSignedOther)},
+			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceOther)},
 		{name: "signed with another key set, marker and audience", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, provenance: new(provenanceSignedOther)},
+			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, keySource: new(KeySourceOther)},
 		{name: "unbound: no embedded issuer", validator: &TokenValidator{issuer: issuer, audience: "aud"},
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
 		{name: "unbound: embedded issuer != issuer",
@@ -4442,14 +4442,21 @@ func TestClassifyRoute(t *testing.T) {
 
 			claims := maps.Clone(tt.claims)
 			claims["sub"] = "test-user"
-			identity, err := claimsToIdentity(claims, "token")
-			require.NoError(t, err)
+			claims["iss"] = issuer
+			claims["aud"] = []string{tt.validator.audience}
 
-			provenance := provenanceSignedEmbeddedKey
-			if tt.provenance != nil {
-				provenance = *tt.provenance
+			keySource := KeySourceEmbedded
+			if tt.keySource != nil {
+				keySource = *tt.keySource
 			}
-			require.Equal(t, tt.want, tt.validator.classifyRoute(identity, claims, provenance))
+			identity, err := tt.validator.admissionPolicy().Identity(
+				VerifiedToken{Raw: "token", Claims: claims, KeySource: keySource})
+			if errors.Is(err, ErrUndelegatedMarker) {
+				require.Equal(t, AdmissionRouteUnspecified, tt.want)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, identity.AdmissionRoute)
 		})
 	}
 }

@@ -201,7 +201,7 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 	}
 }
 
-func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
+func TestSessionlessGrant_TokenSessionID(t *testing.T) {
 	t.Parallel()
 
 	const issuer = "https://as.example.com"
@@ -224,14 +224,18 @@ func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
 			if tt.hasReader {
 				v.upstreamTokenReader = upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
 			}
-			claims := jwt.MapClaims{"iss": issuer, claimnames.NoUpstreamSessionKey: true}
+			claims := jwt.MapClaims{"sub": "user", "iss": issuer, claimnames.NoUpstreamSessionKey: true}
 			if tt.tsid != nil {
 				claims[claimnames.TokenSessionIDKey] = tt.tsid
 			}
 
-			got := v.isSessionlessGrant(&Identity{}, claims, provenanceSignedEmbeddedKey)
+			identity, err := v.admissionPolicy().Identity(VerifiedToken{
+				Raw: "token", Claims: claims, KeySource: KeySourceEmbedded,
+			})
+			require.NoError(t, err)
+			v.applySessionlessBackstop(identity, claims)
 
-			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.want, identity.SessionlessGrant)
 		})
 	}
 }

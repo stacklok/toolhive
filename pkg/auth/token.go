@@ -1377,33 +1377,11 @@ func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) 
 	return claims, err
 }
 
-// tokenProvenance records how much a validator can vouch for the claims it
-// returned.
-type tokenProvenance int
-
-const (
-	// provenanceUnverified marks claims from an introspection response: the
-	// introspection endpoint's word, not a token this validator saw signed.
-	provenanceUnverified tokenProvenance = iota
-	// provenanceSignedOther marks a JWT whose signature was verified with a key
-	// from the HTTP JWKS (for example an operator-configured jwksUrl).
-	provenanceSignedOther
-	// provenanceSignedEmbeddedKey marks a JWT whose signature was verified with a
-	// key from the in-process key provider, so the embedded authorization server
-	// signed it.
-	provenanceSignedEmbeddedKey
-)
-
-// signed reports whether the claims come from a JWT whose signature was verified.
-func (p tokenProvenance) signed() bool {
-	return p != provenanceUnverified
-}
-
-// validateToken validates a token and reports its provenance. Callers must not
-// derive admission provenance from introspected claims, and a route requires the
+// validateToken validates a token and reports which key verified it. Callers must not
+// derive admission from introspected claims, and a route requires the
 // embedded server's own key.
 func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) (
-	claims jwt.MapClaims, provenance tokenProvenance, err error,
+	claims jwt.MapClaims, keySource KeySource, err error,
 ) {
 	// Ensure OIDC discovery is complete (lazy discovery with retry).
 	// When a local key provider is configured (embedded auth server),
@@ -1412,7 +1390,7 @@ func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) 
 	// the cluster. Mark discovery as done to avoid per-request retries.
 	if err := v.ensureOIDCDiscovered(ctx); err != nil {
 		if v.keyProvider == nil {
-			return nil, provenanceUnverified, fmt.Errorf("OIDC discovery failed: %w", err)
+			return nil, KeySourceNone, fmt.Errorf("OIDC discovery failed: %w", err)
 		}
 		slog.Warn("OIDC discovery failed, proceeding with local key provider",
 			"issuer", v.issuer, "error", err)
@@ -1436,34 +1414,34 @@ func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) 
 			// check against introspection endpoint if available
 			claims, err := v.introspectOpaqueToken(ctx, tokenString)
 			if err != nil {
-				return nil, provenanceUnverified, fmt.Errorf("failed to introspect opaque token: %w", err)
+				return nil, KeySourceNone, fmt.Errorf("failed to introspect opaque token: %w", err)
 			}
-			return claims, provenanceUnverified, nil
+			return claims, KeySourceNone, nil
 		}
-		return nil, provenanceUnverified, fmt.Errorf("failed to parse token: %w", err)
+		return nil, KeySourceNone, fmt.Errorf("failed to parse token: %w", err)
 	}
 
 	// it is a jwt token
 	// Check if the token is valid
 	if !token.Valid {
-		return nil, provenanceUnverified, ErrInvalidToken
+		return nil, KeySourceNone, ErrInvalidToken
 	}
 
 	// Get the claims
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok {
-		return nil, provenanceUnverified, fmt.Errorf("failed to get claims from token")
+		return nil, KeySourceNone, fmt.Errorf("failed to get claims from token")
 	}
 
 	// Validate the claims
 	if err := v.validateClaims(claims); err != nil {
-		return nil, provenanceUnverified, err
+		return nil, KeySourceNone, err
 	}
 
 	if keyFromLocalProvider {
-		return claims, provenanceSignedEmbeddedKey, nil
+		return claims, KeySourceEmbedded, nil
 	}
-	return claims, provenanceSignedOther, nil
+	return claims, KeySourceOther, nil
 }
 
 // validateOrAdmit validates the token. A JWT refused for its exp alone may
@@ -1471,31 +1449,31 @@ func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) 
 // expiredAt. Otherwise expiredAt is zero, and a refused token returns
 // validateToken's error.
 func (v *TokenValidator) validateOrAdmit(r *http.Request, tokenString string) (
-	claims jwt.MapClaims, provenance tokenProvenance, expiredAt time.Time, err error,
+	claims jwt.MapClaims, keySource KeySource, expiredAt time.Time, err error,
 ) {
-	claims, provenance, err = v.validateToken(r.Context(), tokenString)
+	claims, keySource, err = v.validateToken(r.Context(), tokenString)
 	if err == nil || v.expiredAdmission == nil || !errors.Is(err, jwt.ErrTokenExpired) {
-		return claims, provenance, time.Time{}, err
+		return claims, keySource, time.Time{}, err
 	}
-	admittedClaims, admittedProvenance, expiredAt, admitted := v.admitExpiredToken(r, tokenString)
+	admittedClaims, admittedKeySource, expiredAt, admitted := v.admitExpiredToken(r, tokenString)
 	if !admitted {
-		return nil, provenanceUnverified, time.Time{}, err
+		return nil, KeySourceNone, time.Time{}, err
 	}
-	return admittedClaims, admittedProvenance, expiredAt, nil
+	return admittedClaims, admittedKeySource, expiredAt, nil
 }
 
 // admitExpiredToken handles a JWT that validateToken refused for its exp, when
 // WithExpiredTokenAdmission is set. It validates the token again with every
 // check but exp, requires exp to be present and less than the maximum age in
-// the past, and asks the admitter. It returns the token's claims, provenance
+// the past, and asks the admitter. It returns the token's claims, key source
 // and exp, and true only when the admitter accepts r. Why it refused is logged
 // at DEBUG: a caller can trigger a refusal at request rate.
 func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) (
-	jwt.MapClaims, tokenProvenance, time.Time, bool,
+	jwt.MapClaims, KeySource, time.Time, bool,
 ) {
-	refused := func(reason string) (jwt.MapClaims, tokenProvenance, time.Time, bool) {
+	refused := func(reason string) (jwt.MapClaims, KeySource, time.Time, bool) {
 		slog.DebugContext(r.Context(), "expired token not admitted", "reason", reason)
-		return nil, provenanceUnverified, time.Time{}, false
+		return nil, KeySourceNone, time.Time{}, false
 	}
 	var keyFromLocalProvider bool
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
@@ -1529,11 +1507,11 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 	if !v.expiredAdmission.admit(r, ExpiredToken{Claims: claims, ExpiredAt: exp.Time}) {
 		return refused("admitter")
 	}
-	provenance := provenanceSignedOther
+	keySource := KeySourceOther
 	if keyFromLocalProvider {
-		provenance = provenanceSignedEmbeddedKey
+		keySource = KeySourceEmbedded
 	}
-	return claims, provenance, exp.Time, true
+	return claims, keySource, exp.Time, true
 }
 
 // buildWWWAuthenticate builds a RFC 6750 / RFC 9728 compliant value for the
@@ -1754,44 +1732,6 @@ func (v *TokenValidator) loadUpstreamTokens(
 	return creds, failed, nil
 }
 
-// isSessionlessGrant reports whether a validated token from the configured
-// embedded authorization server affirmatively proves it was minted without an
-// upstream session. A nil upstream-token map alone is never sufficient. Claims
-// that did not come from a verified JWT (provenanceUnverified, e.g. an introspection
-// response) never qualify, whatever they assert.
-//
-// The gate requires the validator's own issuer to be the embedded authorization
-// server's, rather than trusting the token's "iss" claim on its own. validateClaims
-// only verifies "iss" when v.issuer is set, so on a JWKS-only configuration the
-// claim is unverified beyond the signature and would be a self-assertion. Binding
-// to v.issuer makes "validated for the configured embedded authorization-server
-// issuer" true by construction instead of by deployment convention, and leaves the
-// claim comparison below as a redundant restatement of what validateClaims proved.
-//
-// With an upstream token reader configured, a token carrying a non-empty string
-// "tsid" is never sessionless, even with a proof. The load then ran for that
-// session and either filled UpstreamTokens or ended the request with a 401 or
-// 503, except when a non-interactive load on a bound validator tolerated
-// ErrNoCanonicalUser and left UpstreamTokens nil. Without this rule, a token with both a tsid and a proof
-// (which the embedded server never mints) would pass that case as sessionless.
-// Without a reader no load is attempted, so the rule does not apply.
-func (v *TokenValidator) isSessionlessGrant(identity *Identity, claims jwt.MapClaims, provenance tokenProvenance) bool {
-	if !provenance.signed() || !v.boundToEmbeddedIssuer() {
-		return false
-	}
-	if identity.UpstreamTokens != nil {
-		return false
-	}
-	if tsid, ok := claims[claimnames.TokenSessionIDKey].(string); ok && tsid != "" && v.upstreamTokenReader != nil {
-		return false
-	}
-	issuer, ok := claims["iss"].(string)
-	if !ok || strings.TrimSpace(issuer) != strings.TrimSpace(v.embeddedAuthServerIssuer) {
-		return false
-	}
-	return sessionlessProof(identity, claims)
-}
-
 // boundToEmbeddedIssuer reports whether the validator's own issuer is the
 // embedded authorization server's.
 func (v *TokenValidator) boundToEmbeddedIssuer() bool {
@@ -1802,62 +1742,37 @@ func (v *TokenValidator) boundToEmbeddedIssuer() bool {
 	return embeddedIssuer != "" && strings.TrimSpace(v.issuer) == embeddedIssuer
 }
 
-// sessionlessProof reports whether the token affirmatively proves it was minted
-// without an upstream session: a well-formed act chain or the
-// no-upstream-session marker.
-func sessionlessProof(identity *Identity, claims jwt.MapClaims) bool {
-	if chain := identity.DelegationChain; chain != nil && !chain.Malformed && len(chain.Chain) > 0 {
-		return true
+// admissionPolicy is the policy AdmissionPolicy.Identity applies for this
+// validator. The embedded issuer is set only when the validator is bound to it,
+// so the validator's own issuer check is what makes it true by construction.
+// Within TokenValidator the builder's iss and aud checks repeat what
+// validateClaims already enforces. Both stay on purpose: validateClaims gates
+// admission, and the builder re-checks for external callers.
+func (v *TokenValidator) admissionPolicy() AdmissionPolicy {
+	policy := AdmissionPolicy{Audience: v.audience}
+	if v.boundToEmbeddedIssuer() {
+		policy.EmbeddedIssuer = v.embeddedAuthServerIssuer
 	}
-	marker, ok := claims[claimnames.NoUpstreamSessionKey].(bool)
-	return ok && marker
+	return policy
 }
 
-// classifyRoute derives the admission route from the raw validated claims.
+// applySessionlessBackstop clears SessionlessGrant where the builder cannot
+// know the upstream-token state. It runs after the upstream-token load, and
+// also applies when the load was skipped after expiry.
 //
-// A token gets a route only when the validator is bound to the embedded
-// authorization server and the JWT was verified with the in-process key
-// provider (provenanceSignedEmbeddedKey). Introspected claims, and a JWT whose
-// key came only from the HTTP JWKS fallback, are not proof this server minted
-// the token. A validator bound without WithKeyProvider therefore never assigns
-// a route. Both routes also require a configured audience: validateClaims checks
-// "aud" only when one is set, so without it a token minted for another resource
-// on the same authorization server would be admitted. Every token that is neither
-// interactive nor delegated, including one carrying both a tsid and the
-// delegated-access marker, is left unspecified; Middleware then rejects such a
-// marked token on a bound validator.
-func (v *TokenValidator) classifyRoute(identity *Identity, claims jwt.MapClaims, provenance tokenProvenance) AdmissionRoute {
-	if provenance != provenanceSignedEmbeddedKey || !v.boundToEmbeddedIssuer() {
-		return AdmissionRouteUnspecified
+// UpstreamTokens != nil is a backstop: a token that filled upstream credentials
+// is never session-less. With an upstream token reader configured, a token
+// carrying a usable tsid is never session-less either, even with a proof. The
+// load then ran for that session and either filled UpstreamTokens or ended the
+// request with a 401 or 503, except when a non-interactive load on a bound
+// validator tolerated ErrNoCanonicalUser and left UpstreamTokens nil. Without
+// this rule, a token with both a tsid and a proof (which the embedded server
+// never mints) would pass that case as session-less. Without a reader no load
+// is attempted, so the tsid rule does not apply.
+func (v *TokenValidator) applySessionlessBackstop(identity *Identity, claims jwt.MapClaims) {
+	if identity.UpstreamTokens != nil || (v.upstreamTokenReader != nil && hasUsableTSID(claims)) {
+		identity.SessionlessGrant = false
 	}
-	if strings.TrimSpace(v.audience) == "" {
-		return AdmissionRouteUnspecified
-	}
-	_, markerPresent := claims[claimnames.DelegatedAccessKey]
-	hasTSID := hasUsableTSID(claims)
-
-	if isInteractiveToken(identity, claims, hasTSID, markerPresent) {
-		return AdmissionRouteInteractive
-	}
-	if markerPresent && !hasTSID {
-		return AdmissionRouteDelegated
-	}
-	return AdmissionRouteUnspecified
-}
-
-// hasUsableTSID reports whether the claims carry a non-empty string tsid, the
-// same predicate loadUpstreamTokens uses to decide whether to load credentials.
-func hasUsableTSID(claims jwt.MapClaims) bool {
-	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
-	return ok && tsid != ""
-}
-
-// isInteractiveToken reports whether a token that classifyRoute has already
-// gated (bound validator, configured audience, verified claims) came from an
-// interactive login: it has a usable tsid, no delegated-access marker, and no
-// proof of a session-less mint.
-func isInteractiveToken(identity *Identity, claims jwt.MapClaims, hasTSID, markerPresent bool) bool {
-	return hasTSID && !markerPresent && !sessionlessProof(identity, claims)
 }
 
 // loadsUpstreamTokens reports whether Middleware loads upstream tokens for an
@@ -1887,7 +1802,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 
 		// Validate the token. expiredAt is the exp of a token admitted after
 		// it expired, and zero otherwise.
-		claims, provenance, expiredAt, err := v.validateOrAdmit(r, tokenString)
+		claims, keySource, expiredAt, err := v.validateOrAdmit(r, tokenString)
 		if err != nil {
 			markInvalidToken(r)
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
@@ -1895,28 +1810,36 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Convert claims to Identity
-		identity, err := claimsToIdentity(claims, tokenString)
+		// Convert claims to Identity, with the admission route and the
+		// session-less grant the claims alone support.
+		identity, err := v.admissionPolicy().Identity(VerifiedToken{
+			Raw:                 tokenString,
+			Claims:              claims,
+			KeySource:           keySource,
+			AdmittedAfterExpiry: expiredAt,
+		})
 		if err != nil {
-			slog.Error("failed to convert claims to identity", "error", err)
-			markInvalidToken(r)
-			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
-			writeOAuthError(w, OAuthErrInvalidToken, "Invalid authentication claims")
-			return
-		}
-
-		identity.AdmissionRoute = v.classifyRoute(identity, claims, provenance)
-		identity.AdmittedAfterExpiry = expiredAt
-
-		// A marked token must not fall back to ordinary admission when the
-		// validator is bound to the embedded issuer.
-		if _, marked := claims[claimnames.DelegatedAccessKey]; marked &&
-			v.boundToEmbeddedIssuer() && identity.AdmissionRoute != AdmissionRouteDelegated {
-			slog.WarnContext(r.Context(), "delegated-access marker present without delegated admission",
-				"reason", undelegatedMarkerReason(provenance, v.audience, claims))
-			markInvalidToken(r)
-			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
-			writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
+			var markerErr *UndelegatedMarkerError
+			switch {
+			case errors.As(err, &markerErr):
+				// A marked token must not fall back to ordinary admission when
+				// the validator is bound to the embedded issuer.
+				slog.WarnContext(r.Context(), "delegated-access marker present without delegated admission",
+					"reason", markerErr.Reason)
+				markInvalidToken(r)
+				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
+				writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
+			case errors.Is(err, ErrAdmittedAfterExpiryMismatch):
+				slog.ErrorContext(r.Context(), "expired-token admission did not match the token", "error", err)
+				markInvalidToken(r)
+				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
+				writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
+			default:
+				slog.Error("failed to convert claims to identity", "error", err)
+				markInvalidToken(r)
+				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
+				writeOAuthError(w, OAuthErrInvalidToken, "Invalid authentication claims")
+			}
 			return
 		}
 
@@ -2000,7 +1923,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			}
 		}
 
-		identity.SessionlessGrant = v.isSessionlessGrant(identity, claims, provenance)
+		v.applySessionlessBackstop(identity, claims)
 
 		// Add the fully-populated Identity to the request context and serve.
 		ctx := WithIdentity(r.Context(), identity)
@@ -2069,21 +1992,4 @@ func NewAuthInfoHandler(issuer, resourceURL string, scopes []string) http.Handle
 			return
 		}
 	})
-}
-
-// undelegatedMarkerReason names why a marked token on a validator bound to the
-// embedded issuer was not admitted as delegated, mirroring the checks in
-// classifyRoute. It returns "unclassified" for a cause it does not know, so a
-// new classifyRoute condition cannot be misreported as an existing one.
-func undelegatedMarkerReason(provenance tokenProvenance, audience string, claims jwt.MapClaims) string {
-	switch {
-	case provenance != provenanceSignedEmbeddedKey:
-		return "not_verified_with_in_process_key"
-	case strings.TrimSpace(audience) == "":
-		return "no_audience"
-	case hasUsableTSID(claims):
-		return "token_session_present"
-	default:
-		return "unclassified"
-	}
 }

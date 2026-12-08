@@ -32,11 +32,10 @@ import (
 // operator-actionable diagnostics (path names, type descriptions) without
 // re-reading the response body.
 //
-// When strictMapping is set, every mapped field comes only from its mapped
-// path: a response that has nothing at mapping.AccessTokenPath fails the round
-// trip, and a refresh token, expiry or scope missing at its path is dropped
-// rather than taken from the top level of the response. The authorization code
-// exchange sets it; refresh leaves it unset.
+// When strictMapping is set, the response must be a 200 JSON body with an
+// access token at mapping.AccessTokenPath (or a top-level "error" member);
+// anything else fails the round trip. The authorization code exchange sets it;
+// refresh leaves it unset.
 //
 // Single-use contract: each instance handles exactly one token exchange and
 // must not be shared across goroutines or reused for multiple exchanges. The
@@ -70,6 +69,13 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 	// Only rewrite responses from the token endpoint
 	if req.URL.String() != t.tokenURL {
 		return resp, nil
+	}
+
+	// A mapped code exchange reads tokens only from a 200 JSON body; any other
+	// success status could only carry a top-level token.
+	if t.strictMapping && resp.StatusCode != http.StatusOK && resp.StatusCode/100 == 2 {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("token response has unexpected status %d; expected 200", resp.StatusCode)
 	}
 
 	// Only rewrite successful responses (errors should pass through for proper error handling)
@@ -119,27 +125,47 @@ func (t *tokenResponseRewriter) RoundTrip(req *http.Request) (*http.Response, er
 // rewriteTokenResponse extracts fields from the raw JSON using gjson paths
 // and produces a new JSON object with standard OAuth 2.0 top-level field names.
 // Fields that already exist at the top level and aren't overridden by the
-// mapping are preserved.
+// mapping are preserved. A body with a top-level "error" member is returned
+// unchanged so the oauth2 library reports the provider's error.
 //
 // An unset refresh token, expiry or scope path defaults to the field next to
 // the access token (see mappedFieldPath).
 //
-// When strict is true, the mapped fields come only from their paths: nothing
-// at mapping.AccessTokenPath is an error, and a refresh token, expiry or scope
-// missing at a path other than its top-level name is removed rather than kept.
-// A provider such as Slack puts a different credential at the top level (the
-// app's bot token and its refresh token) next to the mapped one (the user's).
+// The shape is decided by the access token. When it is found at
+// mapping.AccessTokenPath, the refresh token comes only from its mapped path
+// and is left unset when nothing is there: a provider such as Slack puts a
+// different credential at the top level (the app's bot token and its refresh
+// token) next to the mapped one (the user's). When the access token is not
+// found, strict returns an error; otherwise the top-level access and refresh
+// tokens are used as they are. Expiry and scope fall back to their top-level
+// fields when their paths do not resolve. When strict is true, a body that is
+// not a JSON object is an error.
 func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping, strict bool) ([]byte, error) {
 	// Start with the original response to preserve any extra fields
 	var original map[string]any
 	if err := json.Unmarshal(body, &original); err != nil {
+		if strict {
+			return nil, fmt.Errorf("token response is not a JSON object; cannot read the configured path %q",
+				mapping.AccessTokenPath)
+		}
 		// If we can't parse, return as-is and let oauth2 library handle the error
+		return body, nil
+	}
+
+	// Same check as the oauth2 library, which turns a non-empty "error" into a
+	// RetrieveError carrying the provider's error code.
+	if errCode, _ := original["error"].(string); errCode != "" {
 		return body, nil
 	}
 
 	// Extract and set mapped fields at the top level
 	if v := gjson.GetBytes(body, mapping.AccessTokenPath); v.Exists() {
 		original["access_token"] = v.String()
+		delete(original, "refresh_token")
+		refreshPath := mappedFieldPath(mapping.RefreshTokenPath, mapping.AccessTokenPath, "refresh_token")
+		if v := gjson.GetBytes(body, refreshPath); v.Exists() {
+			original["refresh_token"] = v.String()
+		}
 	} else if strict {
 		return nil, fmt.Errorf("token response has no access token at the configured path %q", mapping.AccessTokenPath)
 	}
@@ -150,33 +176,14 @@ func rewriteTokenResponse(body []byte, mapping *TokenResponseMapping, strict boo
 	// the original token_type value is not meaningful for standard validation.
 	original["token_type"] = "Bearer"
 
-	// dropUnmapped removes a top-level field the mapping did not resolve, so a
-	// strict exchange never keeps another credential's value for it.
-	dropUnmapped := func(field, path string) {
-		if strict && path != field {
-			delete(original, field)
-		}
-	}
-
-	refreshPath := mappedFieldPath(mapping.RefreshTokenPath, mapping.AccessTokenPath, "refresh_token")
-	if v := gjson.GetBytes(body, refreshPath); v.Exists() {
-		original["refresh_token"] = v.String()
-	} else {
-		dropUnmapped("refresh_token", refreshPath)
-	}
-
 	expiresPath := mappedFieldPath(mapping.ExpiresInPath, mapping.AccessTokenPath, "expires_in")
 	if v := gjson.GetBytes(body, expiresPath); v.Exists() && v.Int() > 0 {
 		original["expires_in"] = v.Int()
-	} else {
-		dropUnmapped("expires_in", expiresPath)
 	}
 
 	scopePath := mappedFieldPath(mapping.ScopePath, mapping.AccessTokenPath, "scope")
 	if v := gjson.GetBytes(body, scopePath); v.Exists() {
 		original["scope"] = v.String()
-	} else {
-		dropUnmapped("scope", scopePath)
 	}
 
 	rewritten, err := json.Marshal(original)

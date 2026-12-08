@@ -2252,7 +2252,8 @@ type TokenResponseMapping struct {
 	// AccessTokenPath is the dot-notation path to the access token in the response.
 	// Example: "authed_user.access_token"
 	// Sign-in fails when the authorization code response has nothing at this path;
-	// a refresh response without it falls back to the top-level access_token.
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	AccessTokenPath string `json:"accessTokenPath"`
@@ -2260,19 +2261,21 @@ type TokenResponseMapping struct {
 	// ScopePath is the dot-notation path to the scope string in the response.
 	// If not specified, defaults to "scope" next to the access token (for
 	// accessTokenPath "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	// +optional
 	ScopePath string `json:"scopePath,omitempty"`
 
 	// RefreshTokenPath is the dot-notation path to the refresh token in the response.
 	// If not specified, defaults to "refresh_token" next to the access token (for
 	// accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
-	// At sign-in, a refresh token, expiry or scope missing at its path is left
-	// unset rather than taken from the top level of the response.
+	// When the access token is found at its path, a refresh token missing at this
+	// path is left unset rather than taken from the top level of the response.
 	// +optional
 	RefreshTokenPath string `json:"refreshTokenPath,omitempty"`
 
 	// ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
 	// If not specified, defaults to "expires_in" next to the access token.
+	// When nothing is at the path, the top-level expires_in is used.
 	// +optional
 	ExpiresInPath string `json:"expiresInPath,omitempty"`
 }

@@ -4755,10 +4755,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `accessTokenPath` _string_ | AccessTokenPath is the dot-notation path to the access token in the response.<br />Example: "authed_user.access_token"<br />Sign-in fails when the authorization code response has nothing at this path;<br />a refresh response without it falls back to the top-level access_token. |  | MinLength: 1 <br />Required: \{\} <br /> |
-| `scopePath` _string_ | ScopePath is the dot-notation path to the scope string in the response.<br />If not specified, defaults to "scope" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.scope"). |  | Optional: \{\} <br /> |
-| `refreshTokenPath` _string_ | RefreshTokenPath is the dot-notation path to the refresh token in the response.<br />If not specified, defaults to "refresh_token" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.refresh_token").<br />At sign-in, a refresh token, expiry or scope missing at its path is left<br />unset rather than taken from the top level of the response. |  | Optional: \{\} <br /> |
-| `expiresInPath` _string_ | ExpiresInPath is the dot-notation path to the expires_in value (in seconds).<br />If not specified, defaults to "expires_in" next to the access token. |  | Optional: \{\} <br /> |
+| `accessTokenPath` _string_ | AccessTokenPath is the dot-notation path to the access token in the response.<br />Example: "authed_user.access_token"<br />Sign-in fails when the authorization code response has nothing at this path;<br />a refresh response without it is read from its top-level access_token and<br />refresh_token. |  | MinLength: 1 <br />Required: \{\} <br /> |
+| `scopePath` _string_ | ScopePath is the dot-notation path to the scope string in the response.<br />If not specified, defaults to "scope" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.scope").<br />When nothing is at the path, the top-level scope is used. |  | Optional: \{\} <br /> |
+| `refreshTokenPath` _string_ | RefreshTokenPath is the dot-notation path to the refresh token in the response.<br />If not specified, defaults to "refresh_token" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.refresh_token").<br />When the access token is found at its path, a refresh token missing at this<br />path is left unset rather than taken from the top level of the response. |  | Optional: \{\} <br /> |
+| `expiresInPath` _string_ | ExpiresInPath is the dot-notation path to the expires_in value (in seconds).<br />If not specified, defaults to "expires_in" next to the access token.<br />When nothing is at the path, the top-level expires_in is used. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.ToolAnnotationsOverride

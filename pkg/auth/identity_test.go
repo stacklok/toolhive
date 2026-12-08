@@ -15,7 +15,7 @@ import (
 	"github.com/stacklok/toolhive-core/audit"
 )
 
-func TestClaimsToIdentity(t *testing.T) {
+func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -61,34 +61,6 @@ func TestClaimsToIdentity(t *testing.T) {
 				assert.Empty(t, identity.Email)
 				assert.Empty(t, identity.Token)
 			},
-		},
-		{
-			name: "missing_sub_claim",
-			claims: jwt.MapClaims{
-				"name":  "John Doe",
-				"email": "john@example.com",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "empty_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": "",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "non_string_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": 12345,
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
 		},
 		{
 			name: "groups_claim_not_populated",

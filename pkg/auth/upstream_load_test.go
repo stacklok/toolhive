@@ -204,3 +204,81 @@ func TestLoadUpstreamTokens_PrefilledUpstreamTokensClearGrant(t *testing.T) {
 		VerifiedToken{Claims: map[string]any{"sub": "alice"}}, identity))
 	require.False(t, identity.SessionlessGrant)
 }
+
+func TestLoadUpstreamTokens_PlatformUserOnContext(t *testing.T) {
+	t.Parallel()
+
+	const tsid = "session-abc"
+	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+	token := VerifiedToken{Claims: map[string]any{"sub": "alice", claimnames.TokenSessionIDKey: tsid}}
+
+	tests := []struct {
+		name       string
+		userID     string
+		wantErr    error
+		wantReader string
+	}{
+		{name: "empty user fails closed despite inherited user", userID: "", wantErr: ErrNoPlatformUser},
+		{name: "whitespace user is read as given", userID: "  ", wantReader: "  "},
+		{name: "mapped user wins over inherited user", userID: "platform-alice", wantReader: "platform-alice"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+			if tt.wantErr == nil {
+				reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), tsid).DoAndReturn(
+					func(ctx context.Context, _ string) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
+						user, ok := PlatformUserFromContext(ctx)
+						require.True(t, ok)
+						require.Equal(t, tt.wantReader, user)
+						return nil, nil, nil
+					})
+			}
+			identity := &Identity{
+				PrincipalInfo:  PrincipalInfo{Subject: "alice", PlatformUserID: tt.userID},
+				AdmissionRoute: AdmissionRouteInteractive,
+			}
+			ctx := WithPlatformUser(context.Background(), "bob")
+
+			err := bound.LoadUpstreamTokens(ctx, reader, token, identity)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				require.NotErrorIs(t, err, ErrUpstreamStorageUnavailable)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Nil(t, identity.UpstreamTokens)
+			require.Nil(t, identity.UpstreamIDTokens)
+		})
+	}
+}
+
+func TestLoadUpstreamTokens_DoesNotPublishToAuditHolder(t *testing.T) {
+	t.Parallel()
+
+	const tsid = "session-abc"
+	original := &Identity{PrincipalInfo: PrincipalInfo{Subject: "original"}}
+	holder := &IdentityHolder{Identity: original}
+	ctx := WithIdentityHolder(context.Background(), holder)
+	identity := &Identity{
+		PrincipalInfo:  PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+		AdmissionRoute: AdmissionRouteInteractive,
+	}
+	reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+	reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), tsid).DoAndReturn(
+		func(ctx context.Context, _ string) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
+			got, ok := IdentityFromContext(ctx)
+			require.True(t, ok)
+			require.Same(t, identity, got)
+			return nil, nil, errors.New("redis down")
+		})
+	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+
+	err := bound.LoadUpstreamTokens(ctx, reader,
+		VerifiedToken{Claims: map[string]any{"sub": "alice", claimnames.TokenSessionIDKey: tsid}}, identity)
+
+	require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
+	require.Same(t, original, holder.Identity)
+}

@@ -23,6 +23,18 @@ import (
 // own error is wrapped too. TokenValidator answers HTTP 503.
 var ErrUpstreamStorageUnavailable = errors.New("load upstream credentials")
 
+// ErrNoPlatformUser is matched (errors.Is) by the error
+// AdmissionPolicy.LoadUpstreamTokens returns, without calling the reader, when
+// the policy is bound to the embedded issuer, the identity's route is
+// AdmissionRouteInteractive and identity.PlatformUserID is empty. Reading for
+// no user could fall back to a user the context already carries, so the load
+// fails closed. It does not wrap ErrUpstreamStorageUnavailable: storage is not
+// at fault. TokenValidator never returns it, because there PlatformUserID is
+// the required non-empty sub claim. For any other caller it is a bug, a missing
+// user mapping, so answer with a server error rather than asking the client to
+// sign in again.
+var ErrNoPlatformUser = errors.New("interactive route has no platform user")
+
 // ErrUpstreamReauthRequired is matched (errors.Is) by the *UpstreamReauthRequiredError
 // that AdmissionPolicy.LoadUpstreamTokens returns when the token session has no
 // usable upstream credential. TokenValidator answers HTTP 401 with an
@@ -66,25 +78,43 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // verified claims, because Identity.Claims has it stripped. A nil reader makes
 // the function do nothing and return nil.
 //
-// The reader is keyed on identity.PlatformUserID rather than the sub claim. When
-// the policy is bound to the embedded issuer (its trimmed EmbeddedIssuer is not
-// empty) and the identity's route is AdmissionRouteInteractive, the canonical
-// user in the reader's context is PlatformUserID. On a bound policy with any
-// other route it is the empty string, so user-keyed storage never reads a row
-// for a token that did not sign in through the embedded server. On an unbound
-// policy the context is left alone: a canonical user that ctx already carries
-// wins, and otherwise CanonicalUserFromContext falls back to the identity's
-// PlatformUserID, which is in the reader's context through WithIdentity.
+// The reader always receives the tsid; user-keyed storage resolves the user
+// from the reader's context. Three cases decide that user:
+//   - The policy is bound to the embedded issuer (its trimmed EmbeddedIssuer is
+//     not empty) and the route is AdmissionRouteInteractive: the user is
+//     identity.PlatformUserID, set on the context directly so no user already
+//     on ctx can win. PlatformUserID must be non-empty;
+//     otherwise the function returns ErrNoPlatformUser without calling the
+//     reader.
+//   - The policy is bound and the route is any other: the context carries no
+//     user, so user-keyed storage never reads a row for a token that did not
+//     sign in through the embedded server.
+//   - The policy is unbound: the context is left alone. A canonical user that
+//     ctx already carries wins. A reader that resolves the user with
+//     CanonicalUserFromContext falls back to the identity's PlatformUserID,
+//     while the embedded server's user-keyed storage sees no user and returns
+//     upstreamtoken.ErrNoCanonicalUser.
+//
+// The identity is attached to the reader's context only. The function never
+// publishes it to an IdentityHolder, so audit is not told about it; publishing
+// is the caller's job (see WithIdentity).
 //
 // It returns nil on success, including when nothing was loaded: the token has
-// no usable tsid, the reader returned no credentials, AdmittedAfterExpiry is
+// no usable tsid, the reader returned a nil credentials map, AdmittedAfterExpiry is
 // set (such an identity may only continue a call already running and needs no
 // new credential), or a bound policy's non-interactive route got
 // upstreamtoken.ErrNoCanonicalUser from the reader, which there means "no
 // session of the embedded server". On any other route or policy
 // ErrNoCanonicalUser is a storage failure.
 //
-// It returns an error that matches ErrUpstreamStorageUnavailable when the reader
+// A non-nil credentials map with no usable access token, an empty map included,
+// is an *UpstreamReauthRequiredError, not success.
+//
+// AdmittedAfterExpiry is read from t as given. A verifier that admits an expired
+// token must set it to the token's exact exp; Identity does not infer it.
+//
+// It returns an error that matches ErrNoPlatformUser in the case described
+// above. It returns an error that matches ErrUpstreamStorageUnavailable when the reader
 // fails; TokenValidator answers 503. It returns an *UpstreamReauthRequiredError,
 // which matches ErrUpstreamReauthRequired, when any provider failed to refresh,
 // or when the session holds no usable access token for any provider;
@@ -134,14 +164,11 @@ func (p AdmissionPolicy) loadUpstreamCredentials(
 	bound := strings.TrimSpace(p.EmbeddedIssuer) != ""
 	interactive := identity.AdmissionRoute == AdmissionRouteInteractive
 
-	loadCtx := WithIdentity(ctx, identity)
-	if bound {
-		if interactive {
-			loadCtx = WithPlatformUser(loadCtx, identity.PlatformUserID)
-		} else {
-			loadCtx = context.WithValue(loadCtx, PlatformUserContextKey{}, "")
-		}
+	if bound && interactive && identity.PlatformUserID == "" {
+		return ErrNoPlatformUser
 	}
+
+	loadCtx := readerContext(ctx, identity, bound, interactive)
 
 	creds, failed, err := reader.GetAllUpstreamCredentials(loadCtx, tsid)
 	if err != nil {
@@ -165,17 +192,7 @@ func (p AdmissionPolicy) loadUpstreamCredentials(
 		return nil
 	}
 
-	accessTokens := make(map[string]string, len(creds))
-	idTokens := make(map[string]string, len(creds))
-	for provider, cred := range creds {
-		// A provider may carry an ID token but no access token, or the reverse.
-		if cred.AccessToken != "" {
-			accessTokens[provider] = cred.AccessToken
-		}
-		if cred.IDToken != "" {
-			idTokens[provider] = cred.IDToken
-		}
-	}
+	accessTokens, idTokens := splitCredentials(creds)
 	// A session with no usable access token for any provider is in the same
 	// state as one whose refresh was refused: consumers can only deny it, and a
 	// denial does not make the client sign in again.
@@ -185,4 +202,37 @@ func (p AdmissionPolicy) loadUpstreamCredentials(
 	identity.UpstreamTokens = accessTokens
 	identity.UpstreamIDTokens = idTokens
 	return nil
+}
+
+// readerContext attaches the identity to ctx without publishing it to an audit
+// IdentityHolder, which WithIdentity would do. On a bound policy it also sets the
+// canonical user key directly, so a user already on ctx never wins.
+func readerContext(ctx context.Context, identity *Identity, bound, interactive bool) context.Context {
+	loadCtx := context.WithValue(ctx, IdentityContextKey{}, identity)
+	if !bound {
+		return loadCtx
+	}
+	user := ""
+	if interactive {
+		user = identity.PlatformUserID
+	}
+	return context.WithValue(loadCtx, PlatformUserContextKey{}, user)
+}
+
+// splitCredentials projects creds into the providers with an access token and
+// the providers with an ID token. A provider may carry either one alone.
+func splitCredentials(
+	creds map[string]upstreamtoken.UpstreamCredential,
+) (accessTokens, idTokens map[string]string) {
+	accessTokens = make(map[string]string, len(creds))
+	idTokens = make(map[string]string, len(creds))
+	for provider, cred := range creds {
+		if cred.AccessToken != "" {
+			accessTokens[provider] = cred.AccessToken
+		}
+		if cred.IDToken != "" {
+			idTokens[provider] = cred.IDToken
+		}
+	}
+	return accessTokens, idTokens
 }

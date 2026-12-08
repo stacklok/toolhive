@@ -120,7 +120,8 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // Identity.Token. AdmittedAfterExpiry must be zero unless the caller admitted
 // an expired token; otherwise it must equal the time.Time that
 // jwt.MapClaims.GetExpirationTime returns for the claims and not be in the
-// future, or Identity returns ErrAdmittedAfterExpiryMismatch. A missing or
+// future, or Identity returns ErrAdmittedAfterExpiryMismatch. Identity does not
+// infer it from the claims. A missing or
 // empty sub claim is an error that matches ErrMissingSubject.
 //
 // Identity does not load credentials and leaves UpstreamTokens and

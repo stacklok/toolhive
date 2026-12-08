@@ -3783,15 +3783,42 @@ reader. Call it on the same policy value and the same `VerifiedToken` given to
 `Identity`; the identity must be the non-nil one `Identity` returned, with only
 `PlatformUserID` changed, because the function reads `AdmissionRoute` as is. The
 function reads the credentials for the token's `tsid` (taken from the raw
-verified claims) and keys the read on `PlatformUserID`, not on `sub`. It fills
-`UpstreamTokens` and `UpstreamIDTokens`. With a reader, `SessionlessGrant` is
+verified claims) and fills `UpstreamTokens` and `UpstreamIDTokens`. The reader
+always receives the `tsid`; user-keyed storage resolves the user from the
+reader's context, and that user is chosen in one of three ways:
+
+- A policy bound to the embedded issuer and an interactive route: the user is
+  `PlatformUserID`, not `sub`. It must be non-empty; otherwise the function
+  returns `ErrNoPlatformUser` and does not call the reader. That error is a
+  caller bug (a missing user mapping), so answer with a server error rather
+  than asking the client to sign in again. A user already on
+  the context never wins here.
+- A policy bound to the embedded issuer and any other route: the read has no
+  user. If the reader reports `upstreamtoken.ErrNoCanonicalUser`, that is
+  tolerated: nothing is loaded and the function returns nil. On any other
+  route or policy, `ErrNoCanonicalUser` is a storage error.
+- An unbound policy: the context is left alone. A canonical user the context
+  already carries wins. A reader that resolves the user with
+  `auth.CanonicalUserFromContext` falls back to the identity's
+  `PlatformUserID`, while the embedded server's user-keyed storage sees no user
+  and returns `ErrNoCanonicalUser`.
+
+The refusal of a delegated-access-marked token applies only when the policy is
+bound to the embedded issuer. A verifier that admits an expired token must pass
+the token's exact `exp` in `VerifiedToken.AdmittedAfterExpiry`; `Identity` does
+not infer it. When the reader returns a nil map, the function succeeds and
+loads nothing. When it returns a non-nil map (an empty one included) with no
+usable access token, the function returns an `*UpstreamReauthRequiredError`.
+With a reader, `SessionlessGrant` is
 final when the function returns, whatever the error: it is cleared for a filled
 `UpstreamTokens` and for any token with a usable `tsid` (a non-empty string
 `tsid` in the raw verified claims), even when the load is skipped after an
 expired admission. A caller that loads credentials another way must clear
 `SessionlessGrant` in those cases itself. A caller without a reader skips the
 function, and the `SessionlessGrant` from `Identity` stands. The function never
-writes a response. It returns an error that matches
+writes a response. It attaches the identity to the reader's context only and
+never publishes it for audit; publishing is the caller's job. It returns an
+error that matches `ErrNoPlatformUser` in the case above, one that matches
 `ErrUpstreamStorageUnavailable` when the reader fails (`TokenValidator` answers
 503), or an `*UpstreamReauthRequiredError`, which matches
 `ErrUpstreamReauthRequired`, when a provider failed to refresh or the session

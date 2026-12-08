@@ -478,6 +478,38 @@ a script makes goes back through the inner core's `CallTool`, so it is authorize
 real name (see the code mode carve-out under
 [Authorization Enforcement](#authorization-enforcement-core-admission-seam--pre-dispatch-gate)).
 
+**Tool functions.** Each tool is a script global named after its sanitized name: every
+character outside `[a-zA-Z0-9_]` becomes `_` and a leading digit gets a `_` prefix
+(`create-issue` is called as `create_issue(...)`). Tool names come from backends, so a
+global is bound only when it belongs to one tool and replaces nothing
+(`builtins.Build` in `pkg/script/internal/builtins`):
+
+- A name that would shadow a Starlark builtin or constant (`len`, `print`, `str`,
+  `True`, `None`, everything in `starlark.Universe`) or the engine's own `call_tool` and
+  `parallel` is not bound; the builtin keeps working. `set` is the exception: scripts
+  are compiled with Starlark's `set` builtin disabled, so a script cannot use it and a
+  tool named `set` is bound as usual.
+- An identifier that two tools sanitize to (`create-issue` and `create_issue`) is bound
+  to neither tool. Calling it fails with `ambiguous: create_issue matches 2 tools; use
+  call_tool("create-issue") or call_tool("create_issue")` rather than reaching
+  whichever tool sorts first. Neither sort order, nor "the name equal to the
+  identifier", nor priority picks a winner, and no tool is dropped from `tools/list` or
+  routing over it: the ambiguity exists only inside a script, and direct calls and
+  `call_tool` use exact names.
+
+Every tool stays callable by its exact name through `call_tool("create-issue", ...)`.
+The `execute_tool_script` description marks each tool without a function of its own as
+`[call_tool only: call_tool("<name>", ...)]`, and only then says in its header that marked
+tools are the exception, so the model is not told to call `type(...)` and silently get
+the builtin. A script that called a tool named like a builtin as a bare
+function (a tool named `list`, `type`, `str` or `fail`) now gets the builtin, and calls
+the tool with `call_tool("list", ...)`. The code mode decorator logs each such identifier
+in vMCP's own log (not the sandbox child's, whose output is dropped on success): at
+`WARN` the first time it is seen, with the reason (`builtin` or `collision`), the tool
+count and the first three names, and at `DEBUG` on every later script run. A tool named
+after a Starlark keyword (`for`, `lambda`) is bound but cannot be named by a script,
+which parses the keyword first; it too is called through `call_tool`.
+
 **Resource limits.** A script is bounded by a step budget (`stepLimit`, shared by the
 callables it runs under `parallel()`), a one-minute deadline, a per-call timeout
 (`toolCallTimeout`) and `parallelMaxConcurrency`. Starlark checks the step budget and

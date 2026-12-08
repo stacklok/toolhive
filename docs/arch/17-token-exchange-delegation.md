@@ -3748,9 +3748,9 @@ ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
 **Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. Only the token validator sets it. It is
-internal provenance and is left out of `PrincipalInfo` and the JSON form of the
-identity.
+token in `Identity.AdmissionRoute`. `auth.AdmissionPolicy.Identity` sets it, and
+the token validator calls that method. It is internal provenance and is left out
+of `PrincipalInfo` and the JSON form of the identity.
 
 | Value | Meaning |
 | --- | --- |
@@ -3761,7 +3761,8 @@ identity.
 The validator classifies a route only when all of these hold:
 
 - It is bound to the embedded authorization server, meaning its own issuer is
-  the embedded server's issuer.
+  the embedded server's issuer, and the token's `iss` and `aud` match the
+  issuer and audience the policy names.
 - The JWT was verified with the embedded server's in-process signing keys. A
   key found only through the HTTP JWKS fallback, or an introspection response,
   gets no route. A validator bound to the embedded server but given no
@@ -3771,9 +3772,23 @@ The validator classifies a route only when all of these hold:
   for another resource on the same authorization server would otherwise be
   given a route.
 
-`SessionlessGrant` is looser on one point: any verified JWT signature counts,
-but claims from an introspection response never do, because they are the
-introspection endpoint's word, not a signature this validator checked.
+An external verifier can apply the same rules by calling
+`auth.AdmissionPolicy.Identity` with the verified claims, the key source and the
+issuer and audience it enforces. The method sets the route, `SessionlessGrant`
+and `AdmittedAfterExpiry`, and refuses a delegated-access-marked token that is
+not admitted as delegated. It sets `PlatformUserID` to the `sub` claim and does
+not load upstream credentials. The caller maps the user if it needs a different
+ID, loads its own credentials, and clears `SessionlessGrant` when it fills
+`UpstreamTokens`. A caller that has an upstream token reader must also clear
+`SessionlessGrant` for a token with a usable `tsid` (a non-empty string `tsid` in
+the raw verified claims), even when it skips the load. A token whose `iss` or
+`aud` does not match the policy gets no route and no `SessionlessGrant`.
+
+`SessionlessGrant` needs a verified JWT signature from any key (never an
+introspection response), a bound issuer that matches `iss`, a matching `aud`
+when an audience is configured, and proof of a session-less mint (a well-formed
+`act` chain or `no_upstream_session: true`). Unlike a route, it needs neither
+the in-process key nor a configured audience.
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a

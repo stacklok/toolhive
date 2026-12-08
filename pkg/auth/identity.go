@@ -28,7 +28,7 @@ type PrincipalInfo struct {
 
 	// PlatformUserID is the platform's canonical user identifier.
 	//
-	// It defaults to the sub claim (see claimsToIdentity). That default is
+	// It defaults to the sub claim (see AdmissionPolicy.Identity). That default is
 	// correct for standalone OSS use (where sub IS the canonical local User.ID)
 	// and for AS-bearer paths under an enterprise directory binding (where the
 	// AS-minted sub equals the directory user_id). It is INCORRECT for any
@@ -41,7 +41,7 @@ type PrincipalInfo struct {
 	// platform-user key is set); an unresolved PlatformUserID from a corporate-IdP
 	// bearer will silently mis-key writes.
 	//
-	// Only claimsToIdentity populates this field today. Other Identity
+	// Only AdmissionPolicy.Identity populates this field today. Other Identity
 	// constructors in this repo (local.go, anonymous.go) intentionally leave it
 	// unset for now: standalone OSS keys upstream-token storage on the session,
 	// not PlatformUserID, so those paths have no canonical-user reader to
@@ -74,8 +74,8 @@ type PrincipalInfo struct {
 	DelegationChain *audit.DelegationChain `json:"delegation,omitempty"`
 }
 
-// AdmissionRoute identifies how TokenValidator admitted a token minted by the
-// embedded authorization server.
+// AdmissionRoute identifies how a token minted by the embedded authorization
+// server was admitted (see AdmissionPolicy.Identity).
 type AdmissionRoute string
 
 const (
@@ -126,20 +126,27 @@ type Identity struct {
 	// Metadata stores additional identity information.
 	Metadata map[string]string
 
-	// SessionlessGrant is true only when TokenValidator validated this token as a
-	// signed JWT (never an introspection response) for the configured embedded
-	// authorization-server issuer, no upstream session credentials were loaded,
-	// and the token affirmatively proves that it was minted by a session-less
-	// grant. It is internal runtime provenance and is intentionally not included
-	// in PrincipalInfo or MarshalJSON.
+	// SessionlessGrant is set by AdmissionPolicy.Identity (which TokenValidator
+	// uses). It is true only when the token was verified as a signed JWT (never
+	// an introspection response), the policy is bound to the embedded
+	// authorization-server issuer and the token's iss claim matches it, the aud
+	// claim matches the policy's audience when the policy has one, and the token
+	// affirmatively proves that it was minted by a session-less grant. Whoever
+	// loads upstream credentials into UpstreamTokens must clear it. A caller
+	// that has an upstream token reader must also clear it for a token with a
+	// usable tsid (a non-empty string tsid in the raw verified claims, not in
+	// Identity.Claims), even when it skips the load. It is
+	// internal runtime provenance and is intentionally not included in
+	// PrincipalInfo or MarshalJSON.
 	SessionlessGrant bool
 
-	// AdmissionRoute records how TokenValidator admitted this token. It is set
-	// only by TokenValidator, and only when the validator is bound to the
-	// embedded authorization server and the JWT was verified with the
-	// in-process key provider (WithKeyProvider). A key found only through the
-	// HTTP JWKS fallback, or an introspection response, gets no route, so a
-	// validator bound without WithKeyProvider never assigns one.
+	// AdmissionRoute records how the token was admitted. It is set by
+	// AdmissionPolicy.Identity (which TokenValidator uses), and only when the
+	// policy is bound to the embedded authorization server, the token's iss and
+	// aud claims match the policy, and the JWT was verified with the in-process
+	// key (KeySourceEmbedded; TokenValidator needs WithKeyProvider for this). A
+	// key found only through the HTTP JWKS fallback, or an introspection
+	// response, gets no route.
 	// Both routes also require a configured audience. It is internal
 	// provenance and is intentionally not included in PrincipalInfo,
 	// SafeIdentity, or MarshalJSON. Consumers that grant anything must compare
@@ -147,10 +154,12 @@ type Identity struct {
 	// never with != AdmissionRouteUnspecified.
 	AdmissionRoute AdmissionRoute
 
-	// AdmittedAfterExpiry is the exp of a token that TokenValidator accepted
-	// after it expired, through WithExpiredTokenAdmission; it is zero for every
-	// other identity. Such an identity has no upstream tokens, and consumers
-	// must not let it start anything new. It is internal provenance and is
+	// AdmittedAfterExpiry is the exp of a token that the verifier accepted
+	// after it expired (TokenValidator does so through WithExpiredTokenAdmission;
+	// an external verifier passes it in VerifiedToken); AdmissionPolicy.Identity
+	// copies it here. It is zero for every other identity. A caller must not
+	// load upstream tokens for such an identity, and consumers must not let it
+	// start anything new. It is internal provenance and is
 	// intentionally not included in PrincipalInfo, SafeIdentity, or
 	// MarshalJSON.
 	AdmittedAfterExpiry time.Time
@@ -178,8 +187,11 @@ type Identity struct {
 	//
 	// A nil map therefore says only that no credential was loaded, never why.
 	// Authorization code must use SessionlessGrant or AdmissionRoute, which
-	// TokenValidator sets only for a signed embedded-auth-server token, from the
-	// claims it carries.
+	// AdmissionPolicy.Identity sets only for a signed embedded-auth-server
+	// token, from the claims it carries. Whoever loads credentials into this
+	// map (TokenValidator, or a caller that loads its own) must clear
+	// SessionlessGrant when it does. A caller with an upstream token reader must
+	// also clear it for a token with a usable tsid, even when it skips the load.
 	//
 	// MUST NOT be mutated after the Identity is placed in the publicly-reachable
 	// request context. It MAY be mutated while the Identity is reachable only via

@@ -328,6 +328,10 @@ func TestInstallProjectScope_DependencySourceChange(t *testing.T) {
 			if tt.wantCode != 0 {
 				require.Error(t, err)
 				assert.Equal(t, tt.wantCode, httperr.Code(err))
+				// Force on the parent does not reach the dependency, so the
+				// message points at installing the dependency on its own.
+				assert.Contains(t, err.Error(), `dependency "shared-dep" of "parent-skill"`)
+				assert.Contains(t, err.Error(), "install \""+depRef+"\" on its own with force")
 				assert.Equal(t, installed.Digest, dep.Digest, "the installed dependency must keep its pin")
 				assert.Equal(t, installedRef, dep.ResolvedReference)
 				assert.Equal(t, gitSkill("shared-dep"), onDisk, "the installed files must not be replaced")
@@ -339,6 +343,34 @@ func TestInstallProjectScope_DependencySourceChange(t *testing.T) {
 			assert.Equal(t, gitSkillVersion("shared-dep"), onDisk)
 		})
 	}
+}
+
+// TestInstallProjectScope_SharedDependencyFromAnotherSource covers two
+// parents in one traversal that require the same skill name from different
+// repositories: only the first is installed, so the second must conflict
+// rather than be recorded as satisfied.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestInstallProjectScope_SharedDependencyFromAnotherSource(t *testing.T) {
+	gr, fx := newGitResolverMock(t)
+	depRef, depURL := gitRef("shared-dep")
+	otherDepRef := strings.Replace(depRef, "/test/", "/other/", 1)
+	fx.register("shared-dep", gitSkill("shared-dep"))
+	fx.skills[strings.Replace(depURL, "/test/", "/other/", 1)] = gitFixture{name: "shared-dep", content: gitSkill("shared-dep")}
+	fx.register("parent-a", gitSkill("parent-a", depRef))
+	fx.register("parent-b", gitSkill("parent-b", otherDepRef))
+	parentA, _ := gitRef("parent-a")
+	parentB, _ := gitRef("parent-b")
+	fx.register("root-skill", gitSkill("root-skill", parentA, parentB))
+	svc, projectRoot := newLockTestService(t, gr)
+
+	rootRef, _ := gitRef("root-skill")
+	_, err := svc.Install(t.Context(), skills.InstallOptions{
+		Name: rootRef, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"claude-code"},
+	})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `dependency "shared-dep" of "parent-b" is already installed from "`+depRef+`"`)
 }
 
 //nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel

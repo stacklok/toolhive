@@ -326,11 +326,29 @@ func checkReplaceSource(existing skills.InstalledSkill, opts skills.InstallOptio
 	if opts.Force || lockDrivenInstall(opts) || sameInstallSource(existing.Reference, opts.Reference) {
 		return nil
 	}
+	if opts.RequiredByParent != "" {
+		// Force on the parent install does not carry over to its
+		// dependencies, so point at installing the dependency on its own.
+		return httperr.WithCode(
+			fmt.Errorf("dependency %q of %q is already installed from %q; to replace it, "+
+				"install %q on its own with force, then retry",
+				opts.Name, opts.RequiredByParent, existing.Reference, opts.Reference),
+			http.StatusConflict,
+		)
+	}
 	return httperr.WithCode(
 		fmt.Errorf("skill %q is already installed from %q; use force to replace it with %q",
 			opts.Name, existing.Reference, opts.Reference),
 		http.StatusConflict,
 	)
+}
+
+// forcedSourceChange reports whether force accepted content from a source
+// other than the one the existing skill was installed from. Such an install
+// must rewrite the skill even when the digest is unchanged, or the old
+// source would stay recorded.
+func forcedSourceChange(existing skills.InstalledSkill, opts skills.InstallOptions) bool {
+	return opts.Force && !sameInstallSource(existing.Reference, opts.Reference)
 }
 
 // sameInstallSource reports whether two install references name the same
@@ -378,6 +396,12 @@ func (s *service) mergeRequiredByOnly(
 ) (*skills.InstallResult, error) {
 	existing, err := s.store.Get(ctx, skillName, scope, opts.ProjectRoot)
 	if err != nil {
+		return nil, err
+	}
+	// Another parent in this traversal may require the same name from a
+	// different source; only the first source is installed, so refuse rather
+	// than record the second requirement as satisfied.
+	if err := checkReplaceSource(existing, opts); err != nil {
 		return nil, err
 	}
 	if opts.RequiredByParent == "" || scope != skills.ScopeProject {

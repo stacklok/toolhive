@@ -43,6 +43,10 @@ type sourceOps[T any] struct {
 // plain skill names. Every consumer (Install, Upgrade) goes through this
 // function so routing cannot diverge.
 //
+// The fallback never runs after a 409 Conflict from the direct operation: the
+// reference resolved, and retrying against the catalogue could install from
+// a different source.
+//
 // Fallback error precedence: when the direct local/OCI operation fails and the
 // registry lookup itself errors, the registry error wins (it is the more
 // actionable signal); when the registry simply has no match, the original
@@ -83,8 +87,10 @@ func dispatchSource[T any](ctx context.Context, s *service, source string, ops s
 		// Direct local/OCI resolution failed — an ambiguous tag-less
 		// "namespace/name" (e.g. "io.github.stacklok/skill" or "myorg/skill")
 		// may be a registry catalogue name. References with an explicit tag,
-		// digest, or more than one '/' never trigger a registry search.
-		if !isAmbiguousCatalogCandidate(ref) {
+		// digest, or more than one '/' never trigger a registry search. A
+		// conflict means the reference resolved and the install was refused,
+		// so it is returned as is rather than retried against the catalogue.
+		if !isAmbiguousCatalogCandidate(ref) || httperr.Code(directErr) == http.StatusConflict {
 			return zero, directErr
 		}
 		resolved, regErr := s.resolveFromRegistry(source)

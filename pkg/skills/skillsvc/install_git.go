@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/skills"
@@ -81,9 +82,9 @@ func (s *service) installFromGit(
 			http.StatusUnprocessableEntity,
 		)
 	}
-	if err := validateGitSkillName(resolved.SkillConfig.Name, gitRef, catalogName, *opts); err != nil {
-		return nil, err
-	}
+	// Checked only when replacing a skill record (see applyGitInstall), so a
+	// repository whose SKILL.md name differs from its own name still installs.
+	nameErr := validateGitSkillName(resolved.SkillConfig.Name, gitRef, catalogName, *opts)
 
 	// Hydrate install options from the git result.
 	opts.Name = resolved.SkillConfig.Name
@@ -132,7 +133,7 @@ func (s *service) installFromGit(
 		return nil, err
 	}
 
-	result, err := s.applyGitInstall(ctx, *opts, scope, clientTypes, clientDirs, resolved.Files)
+	result, err := s.applyGitInstall(ctx, *opts, scope, clientTypes, clientDirs, resolved.Files, nameErr)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +144,10 @@ func (s *service) installFromGit(
 
 // applyGitInstall handles the create/upgrade/no-op logic for a git-based skill
 // install. It checks the store for an existing record, writes files, and
-// persists the result.
+// persists the result. nameErr is the result of validateGitSkillName; it is
+// returned only when the install would replace a record that has no recorded
+// source, since checkReplaceSource has no source to compare such a record
+// against and accepts any reference for it.
 func (s *service) applyGitInstall(
 	ctx context.Context,
 	opts skills.InstallOptions,
@@ -151,6 +155,7 @@ func (s *service) applyGitInstall(
 	clientTypes []string,
 	clientDirs map[string]string,
 	files []gitresolver.FileEntry,
+	nameErr error,
 ) (*skills.InstallResult, error) {
 	existing, storeErr := s.store.Get(ctx, opts.Name, scope, opts.ProjectRoot)
 	isNotFound := errors.Is(storeErr, storage.ErrNotFound)
@@ -158,6 +163,9 @@ func (s *service) applyGitInstall(
 		return nil, fmt.Errorf("checking existing skill: %w", storeErr)
 	}
 	if !isNotFound {
+		if nameErr != nil && existing.Reference == "" && !opts.Force {
+			return nil, nameErr
+		}
 		result, err := s.applyGitInstallExisting(ctx, opts, scope, existing, clientTypes, clientDirs, files)
 		if err == nil {
 			// Preserve the pre-install record so a later rollback (e.g. a
@@ -187,11 +195,7 @@ func (s *service) applyGitInstallExisting(
 	if err := checkReplaceSource(existing, opts); err != nil {
 		return nil, err
 	}
-	// SyncRestore forces the same full re-extraction path as a digest
-	// change: sync repairs on-disk drift that happened without the pinned
-	// digest changing, so the "same digest means content is already
-	// correct" no-op/skip branches below must not apply.
-	if existing.Digest != opts.Digest || opts.SyncRestore {
+	if gitRewriteAll(existing, opts) {
 		return s.applyGitInstallUpgrade(ctx, opts, scope, existing, clientTypes, clientDirs, files)
 	}
 	clientsExplicit := len(opts.Clients) > 0
@@ -230,9 +234,20 @@ func (s *service) applyGitInstallExisting(
 		dirsToWrite, existing.Clients, true, false)
 }
 
+// gitRewriteAll reports whether an existing git skill must be rewritten in
+// every client directory rather than take the no-op or add-clients paths:
+// on a commit change; on SyncRestore, which repairs on-disk drift that
+// happened without the pinned commit changing; and when force accepted a
+// different source, so the record and every client directory move to the
+// new source even at the same commit.
+func gitRewriteAll(existing skills.InstalledSkill, opts skills.InstallOptions) bool {
+	return existing.Digest != opts.Digest || opts.SyncRestore || forcedSourceChange(existing, opts)
+}
+
 // applyGitInstallUpgrade rewrites an existing git skill in every client
 // directory it is installed in plus the requested ones. The caller has
-// already checked that the content comes from the skill's install source.
+// already checked that the content comes from the skill's install source,
+// or that force accepted a different one.
 func (s *service) applyGitInstallUpgrade(
 	ctx context.Context,
 	opts skills.InstallOptions,
@@ -325,16 +340,15 @@ func (s *service) gitWriteMultiAndPersist(
 	return &skills.InstallResult{Skill: sk, RestoreFiles: restore}, nil
 }
 
-// validateGitSkillName requires the SKILL.md name to match the name the git
-// install was requested under, mirroring the OCI check that an artifact's
-// name matches its repository: the catalog entry's name for a
+// validateGitSkillName reports whether the SKILL.md name matches the name the
+// git install was requested under: the catalog entry's name for a
 // registry-resolved install (its repository may be named differently), else
 // the name implied by the git reference — the last segment of #path when
-// present, otherwise the repository name. Without this check a repository
-// could install under, and replace, any other skill's name. A lock-driven
-// install (sync, upgrade) is checked against its lock entry's name by
-// validateExpectedCanonicalName instead, because its pinned reference may
-// come from a catalog entry. Returns a 422 httperr on mismatch.
+// present, otherwise the repository name — compared case-insensitively, as
+// SKILL.md names are lowercase. A lock-driven install (sync, upgrade) is
+// checked against its lock entry's name by validateExpectedCanonicalName
+// instead, because its pinned reference may come from a catalog entry.
+// Returns a 422 httperr on mismatch.
 func validateGitSkillName(
 	skillName string, gitRef *gitresolver.GitReference, catalogName string, opts skills.InstallOptions,
 ) error {
@@ -343,7 +357,7 @@ func validateGitSkillName(
 	}
 	expected, source := catalogName, "registry entry"
 	if expected == "" {
-		expected, source = gitRef.SkillName(), "git reference"
+		expected, source = strings.ToLower(gitRef.SkillName()), "git reference"
 	}
 	if skillName == expected {
 		return nil

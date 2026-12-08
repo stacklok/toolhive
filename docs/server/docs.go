@@ -8811,7 +8811,17 @@ const docTemplate = `{
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {

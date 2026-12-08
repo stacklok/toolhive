@@ -280,6 +280,45 @@ func TestInstallWithExtraction(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, httperr.Code(err))
 	})
 
+	t.Run("same digest from another OCI repository is rewritten with force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+		inst := skillsmocks.NewMockInstaller(ctrl)
+
+		dirA := filepath.Join(t.TempDir(), "a")
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(dirA, nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// Every client is already present, yet the content is written again
+		// and the record moves to the new source.
+		inst.EXPECT().Extract(layerData, dirA, true).Return(&skills.ExtractResult{SkillDir: dirA, Files: 1}, nil)
+		store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, sk skills.InstalledSkill) error {
+				assert.Equal(t, "ghcr.io/other/my-skill:v1", sk.Reference)
+				return nil
+			})
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(inst))
+		result, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/other/my-skill:v1",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Force:     true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ghcr.io/other/my-skill:v1", result.Skill.Reference)
+	})
+
 	t.Run("same digest from the same OCI repository adds a client", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)

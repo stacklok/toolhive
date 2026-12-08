@@ -160,19 +160,16 @@ func startDumbGitHTTPServer(bareRepoDir string) *httptest.Server {
 }
 
 // gitReference builds a git:// reference for a local test server.
-// Format: git://host:port/test/repo[@ref][#path]
-//
-// The skill name in SKILL.md must match the last segment of path when it is
-// set, otherwise repo, so tests name repo after the skill they install.
+// Format: git://host:port/owner/repo[@ref][#path]
 //
 // This relies on TOOLHIVE_DEV=true (set by the E2E test server) which causes
 // ParseGitReference to emit http:// URLs and allows localhost in the SSRF check.
-func gitReference(server *httptest.Server, repo, ref, skillPath string) string {
+func gitReference(server *httptest.Server, ref, skillPath string) string {
 	// Extract host:port from the server URL (http://127.0.0.1:PORT)
 	addr := strings.TrimPrefix(server.URL, "http://")
 
-	// owner/repo must have at least one slash — use "test/<repo>".
-	result := fmt.Sprintf("git://%s/test/%s", addr, repo)
+	// owner/repo must have at least one slash — use "test/repo".
+	result := fmt.Sprintf("git://%s/test/repo", addr)
 	if ref != "" {
 		result += "@" + ref
 	}
@@ -205,7 +202,7 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			DeferCleanup(gitServer.Close)
 
 			By("Installing the skill via git:// reference")
-			gitRef := gitReference(gitServer, skillName, "", "")
+			gitRef := gitReference(gitServer, "", "")
 			installResp := installSkill(apiServer, installSkillRequest{Name: gitRef})
 			defer installResp.Body.Close()
 			Expect(installResp.StatusCode).To(Equal(http.StatusCreated))
@@ -249,7 +246,7 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			DeferCleanup(gitServer.Close)
 
 			By("Installing the skill via git:// reference with tag")
-			gitRef := gitReference(gitServer, skillName, "v1.0.0", "")
+			gitRef := gitReference(gitServer, "v1.0.0", "")
 			installResp := installSkill(apiServer, installSkillRequest{Name: gitRef})
 			defer installResp.Body.Close()
 			Expect(installResp.StatusCode).To(Equal(http.StatusCreated))
@@ -269,14 +266,14 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			skillName := "git-subdir-skill"
 
 			By("Creating a bare git repo with skill in a subdirectory")
-			bareRepo := createBareGitRepoWithSkill(skillName, "A subdir git skill", "skills/"+skillName)
+			bareRepo := createBareGitRepoWithSkill(skillName, "A subdir git skill", "skills/my-skill")
 
 			By("Starting a local git HTTP server")
 			gitServer := startDumbGitHTTPServer(bareRepo)
 			DeferCleanup(gitServer.Close)
 
 			By("Installing via git:// reference with path fragment")
-			gitRef := gitReference(gitServer, "repo", "", "skills/"+skillName)
+			gitRef := gitReference(gitServer, "", "skills/my-skill")
 			installResp := installSkill(apiServer, installSkillRequest{Name: gitRef})
 			defer installResp.Body.Close()
 			Expect(installResp.StatusCode).To(Equal(http.StatusCreated))
@@ -300,7 +297,7 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			DeferCleanup(gitServer.Close)
 
 			By("Installing")
-			gitRef := gitReference(gitServer, skillName, "", "")
+			gitRef := gitReference(gitServer, "", "")
 			installResp := installSkill(apiServer, installSkillRequest{Name: gitRef})
 			defer installResp.Body.Close()
 			Expect(installResp.StatusCode).To(Equal(http.StatusCreated))
@@ -328,7 +325,7 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			gitServer := startDumbGitHTTPServer(bareRepo)
 			DeferCleanup(gitServer.Close)
 
-			gitRef := gitReference(gitServer, skillName, "", "")
+			gitRef := gitReference(gitServer, "", "")
 
 			By("Installing the first time")
 			resp1 := installSkill(apiServer, installSkillRequest{Name: gitRef})
@@ -372,7 +369,7 @@ var _ = Describe("Git-based skill installation", Label("api", "skills", "git", "
 			emptyServer := httptest.NewServer(http.NotFoundHandler())
 			DeferCleanup(emptyServer.Close)
 
-			gitRef := gitReference(emptyServer, "repo", "", "")
+			gitRef := gitReference(emptyServer, "", "")
 			resp := installSkill(apiServer, installSkillRequest{Name: gitRef})
 			defer resp.Body.Close()
 			// Should be 502 (bad gateway) since the upstream repo failed

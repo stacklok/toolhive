@@ -6159,6 +6159,10 @@ type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
 
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
+
 // Instructions sets the instructions clients receive in the server's
 // initialize and server/discover results.
 // Ref: #/components/schemas/InstructionsConfig

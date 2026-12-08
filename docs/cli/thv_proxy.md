@@ -118,7 +118,7 @@ thv proxy [flags] SERVER_NAME
       --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
       --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
       --remote-auth-issuer string                   OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
-      --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707)
+      --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707); not sent unless set explicitly (or derived from the remote URL via --resource-url)
       --remote-auth-scope-param-name string         Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)
       --remote-auth-scopes strings                  OAuth scopes to request for remote server authentication (defaults: OIDC uses 'openid,profile,email')
       --remote-auth-skip-browser[=true|false]       Skip opening browser for remote server OAuth flow (default false)
@@ -126,7 +126,7 @@ thv proxy [flags] SERVER_NAME
       --remote-auth-token-url string                OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)
       --remote-forward-headers stringArray          Headers to inject into requests to remote server (format: Name=Value, can be repeated)
       --remote-forward-headers-secret stringArray   Headers with secret values from ToolHive secrets manager (format: Name=secret-name, can be repeated)
-      --resource-url string                         Explicit resource URL for OAuth discovery endpoint (RFC 9728)
+      --resource-url string                         Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the OAuth resource indicator (RFC 8707)
       --target-uri string                           URI for the target MCP server (e.g., http://localhost:8080) (required)
       --token-exchange-audience string              Target audience for exchanged tokens
       --token-exchange-client-id string             OAuth client ID for token exchange operations

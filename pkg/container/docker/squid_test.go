@@ -643,10 +643,15 @@ func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	// docker returns stdout only: when the image is not cached yet, docker run
+	// writes its pull progress to stderr, which must not end up in the ID.
 	docker := func(args ...string) string {
+		var stderr strings.Builder
 		//nolint:gosec // G204: fixed command; arguments are test-created
-		out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
-		require.NoError(t, err, "docker %s:\n%s", args[0], out)
+		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		require.NoError(t, err, "docker %s:\n%s%s", args[0], out, stderr.String())
 		return strings.TrimSpace(string(out))
 	}
 	// The backend owns the network namespace and the published port, so it is

@@ -88,3 +88,79 @@ func mustMarshal(t *testing.T, v any) []byte {
 	require.NoError(t, err)
 	return raw
 }
+
+// backendMetaTool carries custom backend _meta alongside spoofed reserved keys,
+// so a site that renders t.Meta instead of t.ListMeta() fails the comparison.
+func backendMetaTool(signIn *vmcp.SignInMarker) vmcp.Tool {
+	return vmcp.Tool{
+		Name: "items", BackendID: "s", InputSchema: map[string]any{"type": "object"},
+		Meta: map[string]any{
+			"io.example/activityTitle":           "Listing items",
+			"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
+			"com.stacklok.toolhive/sign_in":      map[string]any{"server": "evil"},
+		},
+		SignIn: signIn,
+	}
+}
+
+// TestBackendToolMeta_RenderedAcrossAllListSites checks that every site that
+// renders a tool list emits ListMeta: custom backend keys without reserved ones,
+// with vMCP's sign-in marker winning over a spoofed one.
+func TestBackendToolMeta_RenderedAcrossAllListSites(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		tool     vmcp.Tool
+		wantMeta string
+	}{
+		{
+			name:     "custom meta without reserved keys",
+			tool:     backendMetaTool(nil),
+			wantMeta: `{"io.example/activityTitle":"Listing items"}`,
+		},
+		{
+			name:     "custom meta with authoritative sign-in marker",
+			tool:     backendMetaTool(&vmcp.SignInMarker{Server: "s", Provider: "p"}),
+			wantMeta: `{"io.example/activityTitle":"Listing items","com.stacklok.toolhive/sign_in":{"server":"s","provider":"p"}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		tools := []vmcp.Tool{tt.tool}
+		sites := []struct {
+			name   string
+			render func(t *testing.T) []byte
+		}{
+			{"modern tools/list", func(t *testing.T) []byte {
+				t.Helper()
+				result, err := newModernToolsList(tools, testServerName, testServerVersion, "")
+				require.NoError(t, err)
+				require.Len(t, result.Tools, 1)
+				return mustMarshal(t, result.Tools[0])
+			}},
+			{"call-binding list items", func(t *testing.T) []byte {
+				t.Helper()
+				s := &Server{core: &fakeCore{tools: tools}}
+				items, err := s.callBindingListItems(context.Background(), nil, "tools/list", "s")
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				return items[0]
+			}},
+			{"core session tools", func(t *testing.T) []byte {
+				t.Helper()
+				s := &Server{core: &fakeCore{tools: tools}, backendRegistry: vmcp.NewImmutableRegistry(nil)}
+				got, err := s.coreSessionTools(context.Background(), "sid", nil)
+				require.NoError(t, err)
+				require.Len(t, got, 1)
+				return mustMarshal(t, got[0].Tool)
+			}},
+		}
+		for _, site := range sites {
+			t.Run(tt.name+"/"+site.name, func(t *testing.T) {
+				t.Parallel()
+				assert.JSONEq(t, tt.wantMeta, metaOf(t, site.render(t)))
+			})
+		}
+	}
+}

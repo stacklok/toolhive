@@ -216,6 +216,7 @@ func (h *Handler) buildOAuthFlowConfig(
 	// Derived after the override above so the flag describes the URL that will
 	// actually be dialed, not the one the operator may have been overridden out of.
 	flowConfig.TokenEndpointTrusted = h.tokenEndpointTrusted(flowConfig.TokenURL)
+	flowConfig.ResponseIssuer, flowConfig.ResponseIssuerRequired = h.responseIssuer(authServerInfo)
 
 	return flowConfig
 }
@@ -236,6 +237,40 @@ func (h *Handler) checkStaticClientSecretDestination() error {
 		"(--remote-auth-token-url; oauth_config.token_url) of the authorization server the client is " +
 		"registered with. Flags cannot be added to an existing workload: remove it and run it again with " +
 		"one of them, or edit it through the API")
+}
+
+// responseIssuer returns the issuer that the flow's authorization responses
+// must name in their RFC 9207 iss parameter, and whether iss is required.
+//
+// With discovered endpoints it is the issuer of the metadata they came from.
+// Metadata fetched from an operator-configured issuer may name its issuer
+// freely; metadata a remote MCP server pointed at is limited to
+// AuthServerInfo.ResponseIssuer. That also holds when the operator pinned only
+// one endpoint and no issuer, because the other one is the server's choice;
+// the pinned endpoint itself may be on any host. With pinned endpoints next to an operator-configured issuer,
+// iss is compared but never required, since the pins may front another
+// authorization server. With both endpoints pinned and no issuer there is no
+// authorization server the remote MCP server could have substituted, and
+// nothing to compare against.
+func (h *Handler) responseIssuer(authServerInfo *discovery.AuthServerInfo) (string, bool) {
+	anyPinned := h.config.AuthorizeURL != "" || h.config.TokenURL != ""
+	bothPinned := h.config.AuthorizeURL != "" && h.config.TokenURL != ""
+	switch {
+	case anyPinned && h.config.Issuer != "":
+		if authServerInfo != nil && authServerInfo.Issuer != "" {
+			return authServerInfo.Issuer, false
+		}
+		return h.config.Issuer, false
+	case bothPinned || authServerInfo == nil:
+		// With nothing discovered yet, endpoints are discovered later from the
+		// issuer itself, and the verified discovery document supplies the
+		// issuer (see discovery.PerformOAuthFlow).
+		return "", false
+	case h.config.Issuer != "":
+		return authServerInfo.Issuer, authServerInfo.AuthorizationResponseIssParameterSupported
+	default:
+		return authServerInfo.ResponseIssuer, authServerInfo.AuthorizationResponseIssParameterSupported
+	}
 }
 
 // tokenEndpointTrusted reports whether tokenURL's authority was supplied by the
@@ -598,7 +633,7 @@ func (h *Handler) discoverIssuerAndScopes(
 	// issuer is pre-configured, so CIMD detection works on this path.
 	if h.config.Issuer != "" {
 		slog.Debug("Using configured issuer", "issuer", h.config.Issuer)
-		authServerInfo, _ := discovery.ValidateAndDiscoverAuthServer(ctx, h.config.Issuer, false)
+		authServerInfo, _ := discovery.DiscoverConfiguredAuthServer(ctx, h.config.Issuer)
 		return h.config.Issuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
 	}
 

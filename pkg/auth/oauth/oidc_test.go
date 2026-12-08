@@ -1171,6 +1171,7 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 				JWKSURI:                       server.URL + "/jwks",
 				UserinfoEndpoint:              server.URL + "/userinfo",
 				CodeChallengeMethodsSupported: []string{"S256", "plain"},
+				AuthorizationResponseIssParameterSupported: true,
 			},
 		}
 
@@ -1204,6 +1205,9 @@ func TestCreateOAuthConfigFromOIDC_Production(t *testing.T) {
 				assert.Equal(t, "test-secret", config.ClientSecret)
 				assert.Equal(t, server.URL+"/auth", config.AuthURL)
 				assert.Equal(t, server.URL+"/token", config.TokenURL)
+				// The verified issuer and its RFC 9207 flag reach the callback check.
+				assert.Equal(t, server.URL, config.Issuer)
+				assert.True(t, config.RequireIssParameter)
 				assert.Equal(t, []string{"openid", "profile", "email"}, config.Scopes)
 				assert.True(t, config.UsePKCE) // Should be enabled due to server support
 			},
@@ -1341,6 +1345,59 @@ func TestCreateOAuthConfigFromOIDC_PrivateIPPolicy(t *testing.T) {
 			assert.Equal(t, server.URL+"/authorize", config.AuthURL)
 			assert.Equal(t, server.URL+"/token", config.TokenURL)
 			assert.Equal(t, int32(1), hits.Load())
+		})
+	}
+}
+
+// TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag pins that the RFC 9207
+// flag is taken from the same-issuer OAuth metadata when the OIDC document has
+// no registration_endpoint and does not advertise it, so the flow requires iss.
+func TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		oauthIssuer  func(issuer string) string
+		wantRequired bool
+	}{
+		{name: "same issuer", oauthIssuer: func(issuer string) string { return issuer }, wantRequired: true},
+		{name: "other issuer is not merged",
+			oauthIssuer: func(string) string { return "https://other.example.com" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				metadata := oauthproto.AuthorizationServerMetadata{
+					Issuer:                server.URL,
+					AuthorizationEndpoint: server.URL + "/authorize",
+					TokenEndpoint:         server.URL + "/token",
+					JWKSURI:               server.URL + "/jwks",
+				}
+				switch r.URL.Path {
+				case oauthproto.WellKnownOIDCPath:
+				case oauthproto.WellKnownOAuthServerPath:
+					metadata.Issuer = tt.oauthIssuer(server.URL)
+					metadata.RegistrationEndpoint = server.URL + "/register"
+					metadata.AuthorizationResponseIssParameterSupported = true
+				default:
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.OIDCDiscoveryDocument{AuthorizationServerMetadata: metadata})
+			}))
+			t.Cleanup(server.Close)
+
+			config, err := CreateOAuthConfigFromOIDC(
+				context.Background(), server.URL, "test-client", "", nil, true, 0, "", false,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, server.URL, config.Issuer)
+			assert.Equal(t, tt.wantRequired, config.RequireIssParameter)
 		})
 	}
 }

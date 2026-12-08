@@ -1578,6 +1578,23 @@ func TestCreateOAuthConfig_ValidatesLonePinnedEndpoint(t *testing.T) {
 	}
 }
 
+// TestCreateOAuthConfig_CarriesResponseIssuer pins that the issuer resolved
+// for already-known endpoints reaches the flow's RFC 9207 callback check.
+func TestCreateOAuthConfig_CarriesResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := createOAuthConfig(context.Background(), "https://as.example.com", &OAuthFlowConfig{
+		ClientID:               "test-client",
+		AuthorizeURL:           "https://as.example.com/authorize",
+		TokenURL:               "https://as.example.com/token",
+		ResponseIssuer:         "https://as.example.com",
+		ResponseIssuerRequired: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "https://as.example.com", cfg.Issuer)
+	assert.True(t, cfg.RequireIssParameter)
+}
+
 // TestNewDetectionClient_BoundsIdleConnectionPool pins that the auth-detection
 // client bounds its idle-connection pool. This is one of the exact sites #6483
 // names; a zero IdleConnTimeout would pin a socket and its goroutine pair for
@@ -1675,4 +1692,32 @@ func TestDetectAuthenticationFromServer_RecordsPrivatePeer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, authInfo)
 	assert.False(t, authInfo.ReachedPublicAddress)
+}
+
+// TestCreateOAuthConfig_LonePinnedTokenURLOffIssuerHost pins that a token URL
+// pinned on another host than the issuer, as with a Google-style static client
+// (issuer accounts.google.com, token endpoint oauth2.googleapis.com), is not
+// refused, whether the issuer is server-supplied or operator-configured. The
+// authorization response is still checked against the discovered issuer.
+func TestCreateOAuthConfig_LonePinnedTokenURLOffIssuerHost(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	issuerURL := startIssuerServer(t, func(issuer string) string { return issuer + "/token" }, &hits)
+
+	for _, issuerTrusted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("issuerTrusted=%v", issuerTrusted), func(t *testing.T) {
+			t.Parallel()
+			cfg, err := createOAuthConfig(context.Background(), issuerURL, &OAuthFlowConfig{
+				ClientID:        "test-client",
+				ClientSecret:    "static-secret",
+				TokenURL:        "https://oauth2.googleapis.com/token",
+				IssuerTrusted:   issuerTrusted,
+				AllowPrivateIPs: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "https://oauth2.googleapis.com/token", cfg.TokenURL)
+			assert.Equal(t, issuerURL, cfg.Issuer)
+		})
+	}
 }

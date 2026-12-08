@@ -564,10 +564,17 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 		Scopes:          []string{"openid", "profile"},
 		CallbackPort:    callbackPort,
 		AllowPrivateIPs: true, // loopback test server; guard would otherwise refuse to dial it
+		// Left by earlier, unverified discovery; replaced with the endpoints.
+		ResponseIssuer:         "https://metadata-host.example",
+		ResponseIssuerRequired: true,
 	}
 
 	err := handleDynamicRegistration(context.Background(), server.URL, config)
 	require.NoError(t, err)
+	assert.Equal(t, server.URL, config.ResponseIssuer,
+		"endpoints taken from the issuer's verified metadata must be checked against that issuer (RFC 9207)")
+	assert.False(t, config.ResponseIssuerRequired,
+		"the verified metadata does not advertise authorization_response_iss_parameter_supported")
 	assert.Equal(t, "cli-registered-client", config.ClientID,
 		"handleDynamicRegistration must populate OAuthFlowConfig.ClientID")
 	assert.Equal(t, server.URL+"/authorize", config.AuthorizeURL,

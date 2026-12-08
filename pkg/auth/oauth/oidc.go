@@ -171,6 +171,11 @@ func discoverOIDCEndpointsWithClientAndValidation(
 					if oauthDoc.ClientIDMetadataDocumentSupported {
 						doc.ClientIDMetadataDocumentSupported = true
 					}
+					// Likewise for the RFC 9207 flag, so a server that only
+					// advertises it there still has iss required.
+					if oauthDoc.AuthorizationResponseIssParameterSupported {
+						doc.AuthorizationResponseIssParameterSupported = true
+					}
 				} else {
 					slog.Warn("Issuer mismatch between OIDC and OAuth discovery documents, not merging registration_endpoint",
 						"oidc_issuer", doc.Issuer, "oauth_issuer", oauthDoc.Issuer)
@@ -295,10 +300,15 @@ func createOAuthConfigFromOIDCWithClient(
 		AuthURL:               doc.AuthorizationEndpoint,
 		IntrospectionEndpoint: doc.IntrospectionEndpoint,
 		TokenURL:              doc.TokenEndpoint,
-		Scopes:                scopes,
-		UsePKCE:               usePKCE,
-		CallbackPort:          callbackPort,
-		Resource:              resource,
+		// doc.Issuer was verified against issuer by the discovery above
+		// (RFC 8414 section 3.3), so it is what authorization responses from
+		// these endpoints must name in iss (RFC 9207).
+		Issuer:              doc.Issuer,
+		RequireIssParameter: doc.AuthorizationResponseIssParameterSupported,
+		Scopes:              scopes,
+		UsePKCE:             usePKCE,
+		CallbackPort:        callbackPort,
+		Resource:            resource,
 	}, nil
 }
 

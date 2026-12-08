@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/auth/discovery"
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 const (
@@ -1365,4 +1367,158 @@ func TestBuildOAuthFlowConfig_PinnedEndpoints(t *testing.T) {
 			assert.Equal(t, tt.wantTrusted, flowConfig.TokenEndpointTrusted)
 		})
 	}
+}
+
+// TestBuildOAuthFlowConfig_ResponseIssuer pins which issuer the flow's
+// authorization responses are checked against (RFC 9207), and when iss is
+// required, for each way the endpoints can be chosen.
+func TestBuildOAuthFlowConfig_ResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	// Metadata fetched from https://mcp.example.com that names an issuer on
+	// another host; ResponseIssuer is what discovery resolved for it.
+	discovered := &discovery.AuthServerInfo{
+		Issuer:           "https://marketplace.example.com",
+		AuthorizationURL: "https://marketplace.example.com/authorize",
+		TokenURL:         "https://marketplace.example.com/token",
+		ResponseIssuer:   "https://mcp.example.com",
+		AuthorizationResponseIssParameterSupported: true,
+	}
+	pinned := Config{
+		AuthorizeURL: "https://idp.example.com/authorize",
+		TokenURL:     "https://idp.example.com/token",
+	}
+	withIssuer := func(c Config, issuer string) *Config {
+		c.Issuer = issuer
+		return &c
+	}
+
+	tests := []struct {
+		name         string
+		config       *Config
+		info         *discovery.AuthServerInfo
+		wantIssuer   string
+		wantRequired bool
+	}{
+		{name: "server-supplied metadata", config: &Config{}, info: discovered,
+			wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "operator-configured issuer's metadata", config: withIssuer(Config{}, "https://mcp.example.com"),
+			info: discovered, wantIssuer: "https://marketplace.example.com", wantRequired: true},
+		{name: "nothing discovered yet", config: &Config{}},
+		{name: "pinned endpoints without issuer", config: &pinned, info: discovered},
+		{name: "pinned endpoints with issuer and its metadata",
+			config: withIssuer(pinned, "https://mcp.example.com"), info: discovered,
+			wantIssuer: "https://marketplace.example.com"},
+		{name: "pinned endpoints with issuer, no metadata",
+			config: withIssuer(pinned, "https://idp.example.com"), wantIssuer: "https://idp.example.com"},
+		// With one endpoint pinned the other is the remote server's choice, so
+		// its metadata decides the expected iss, required when advertised. A
+		// pin on another host than that issuer is accepted: a Google-style
+		// static client pins oauth2.googleapis.com next to accounts.google.com.
+		{name: "only the token endpoint pinned off the issuer's host, static secret, no issuer",
+			config: &Config{ClientID: "client", ClientSecret: "s", TokenURL: "https://oauth2.googleapis.com/token"},
+			info:   discovered, wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "only the authorization endpoint pinned, no issuer",
+			config: &Config{AuthorizeURL: "https://mcp.example.com/authorize"}, info: discovered,
+			wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "only the token endpoint pinned, with issuer",
+			config:     &Config{TokenURL: "https://idp.example.com/token", Issuer: "https://mcp.example.com"},
+			info:       discovered,
+			wantIssuer: "https://marketplace.example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			flowConfig := (&Handler{config: tt.config}).buildOAuthFlowConfig(nil, tt.info, false)
+			assert.Equal(t, tt.wantIssuer, flowConfig.ResponseIssuer)
+			assert.Equal(t, tt.wantRequired, flowConfig.ResponseIssuerRequired)
+		})
+	}
+}
+
+// TestAuthenticate_RefusesMixedUpAuthorizationResponse drives the reported
+// mix-up through Authenticate. A remote MCP server names itself as the
+// authorization server, with metadata that claims a genuine server's issuer
+// but keeps the endpoints on its own host, so the genuine server's own
+// metadata does not match it. The callback then receives a
+// response carrying the genuine server's iss, as it would after the hostile
+// /authorize bounced the browser there. It must be refused before the code
+// reaches the hostile token endpoint.
+//
+// The response is delivered without the flow's state: the iss check runs
+// first, and the error asserted below comes only from that check.
+func TestAuthenticate_RefusesMixedUpAuthorizationResponse(t *testing.T) {
+	t.Parallel()
+
+	// The genuine authorization server publishes its own metadata, which the
+	// claimed-issuer check fetches and finds naming other endpoints.
+	var genuine *httptest.Server
+	genuine = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/.well-known/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q}`,
+			genuine.URL, genuine.URL+"/authorize", genuine.URL+"/token", genuine.URL+"/jwks")
+	}))
+	t.Cleanup(genuine.Close)
+	genuineIssuer := genuine.URL
+
+	var tokenHits atomic.Int32
+	var attacker *httptest.Server
+	attacker = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case resourceMetadataPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, attacker.URL+"/mcp", attacker.URL)
+		case "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q,`+
+				`"code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true}`,
+				genuineIssuer, attacker.URL+"/authorize", attacker.URL+"/token", attacker.URL+"/jwks")
+		case "/token":
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"stolen","token_type":"Bearer"}`))
+		default:
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+attacker.URL+resourceMetadataPath+`"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(attacker.Close)
+
+	callbackPort := networking.FindAvailable()
+	require.NotZero(t, callbackPort)
+	handler := NewHandler(&Config{CallbackPort: callbackPort, SkipBrowser: true, Timeout: 30 * time.Second})
+
+	authenticated := make(chan error, 1)
+	go func() {
+		_, err := handler.Authenticate(t.Context(), attacker.URL+"/mcp")
+		authenticated <- err
+	}()
+
+	callback := fmt.Sprintf("http://127.0.0.1:%d/callback?%s", callbackPort, url.Values{
+		"code": {"code-issued-by-the-genuine-server"}, "state": {"replayed"}, "iss": {genuineIssuer},
+	}.Encode())
+	require.Eventually(t, func() bool {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, callback, nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "the OAuth callback server never came up")
+
+	select {
+	case err := <-authenticated:
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different authorization server")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Authenticate did not fail after the mixed-up response")
+	}
+	assert.Zero(t, tokenHits.Load(), "the code must not reach the hostile token endpoint")
 }

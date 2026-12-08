@@ -423,6 +423,24 @@ change.
 - Required for public clients (no client_secret)
 - Provides protection against authorization code interception
 
+### Authorization Server Mix-Up Defense (RFC 9207)
+
+A remote MCP server picks the authorization server, and with a client ID metadata document ToolHive presents the same `client_id` and redirect URI to every one of them. A hostile server could therefore name itself as the authorization server, send the browser on to a different, genuine authorization server with ToolHive's own request, and receive that server's authorization code and PKCE verifier at its token endpoint. To prevent this, the OAuth callback checks the `iss` parameter (RFC 9207) of every authorization response, error responses included, before it acts on it.
+
+Which issuer a response must name:
+
+- **Endpoints discovered from metadata the remote MCP server pointed at.** The expected issuer is the metadata's `issuer` when that issuer is the URL the metadata was discovered at, so the document came from the issuer's own well-known location. When the metadata names another issuer, ToolHive fetches that issuer's own metadata, which must name the same issuer (RFC 8414 section 3.3), and expects the claimed issuer only if that document lists exactly the same authorization and token endpoints. This is the case for servers that republish their authorization server's metadata on their own origin. Otherwise, or if that fetch fails, the expected issuer is the URL the metadata was discovered at. The extra fetch follows the same HTTPS, redirect and private-address rules as the rest of discovery.
+- **Metadata of a `--remote-auth-issuer` you configured.** The metadata's `issuer`, as published. No other server is contacted to check it.
+- **Only one of `--remote-auth-authorize-url` and `--remote-auth-token-url` set, without `--remote-auth-issuer`.** The other endpoint is discovered from the metadata of the issuer the remote server names, fetched from that issuer and required to name it, and responses are checked against that issuer. The configured endpoint may be on another host than that issuer (for example a token endpoint on `oauth2.googleapis.com` next to the issuer `accounts.google.com`). When the configured endpoint is the authorization endpoint, `iss` is not required, because it may front another server.
+- **Both endpoints configured.** `iss` is compared only when `--remote-auth-issuer` is set as well. Otherwise it is not checked.
+
+How the response is checked:
+
+- If `iss` is present it must equal the expected issuer. Comparison is exact, except that an issuer with no path may differ by a trailing slash. Otherwise the sign-in fails, the code is not sent anywhere, the browser shows a generic error, and ToolHive logs a warning naming the expected issuer. The received value is not logged.
+- If the metadata advertises `authorization_response_iss_parameter_supported: true`, a response without `iss` is refused too. With both endpoints configured, `iss` is never required.
+
+Limits: the `iss` check only detects a mix-up when the authorization server sends `iss`. ToolHive cannot tell which server answered when a server omits it. Many widely used authorization servers do not send it, so for them this is a partial mitigation. Metadata that names another issuer whose own metadata cannot be fetched or lists different endpoints still works with a server that omits `iss`, but fails with one that sends it. The same applies to metadata that claims a genuine server's issuer and points at that server's real endpoints with extra request parameters (such as `resource`) in their query: it does not match the issuer's own metadata, so it is refused only when that server sends `iss`. Configure `--remote-auth-issuer` for servers you rely on.
+
 ### Token Handling
 - Secure token storage in memory
 - Automatic token refresh support

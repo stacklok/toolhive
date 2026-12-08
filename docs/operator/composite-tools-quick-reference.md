@@ -295,6 +295,7 @@ steps:
 - ✅ All `dependsOn` step IDs must exist
 - ✅ No circular dependencies
 - ✅ Tool format: `workload_id.tool_name`
+- ✅ Elicitation `schema`: a flat `type: object` whose properties are primitives (`string`, `number`, `integer`, `boolean`, string enums, multi-select string enums), at most 100 KiB. `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` compositions and nested objects are rejected. See the [composite tool guide](virtualmcpcompositetooldefinition-guide.md#elicitation-phase-2)
 - ✅ Max retry count: 10 (runtime capped - values > 10 are silently reduced with warning)
 - ✅ Max workflow steps: 100 (runtime enforced - workflows > 100 steps fail validation)
 - ✅ forEach maxIterations: 1000 (hard cap), defaults to 100

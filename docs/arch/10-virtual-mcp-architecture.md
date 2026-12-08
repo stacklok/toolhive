@@ -1577,6 +1577,16 @@ While a backend `tools/call` (or other request) is in flight, the backend may is
 
 **Implementation**: `pkg/vmcp/forwarding.go`, `pkg/vmcp/client/forwarding.go`, `pkg/vmcp/server/serve_handlers.go`
 
+**Elicitation schema subset**: every elicitation vMCP sends to a client, whether forwarded from a backend or issued by a composite tool's elicitation step, must pass `vmcp.ValidateElicitationSchema` first. The `requestedSchema` must be the flat object the MCP specification allows. The root may only carry `type: object`, `properties`, `required`, `title`, `description`, `$schema`, `$comment` and a boolean `additionalProperties`. Each property must be a primitive schema:
+
+- a `string`, with optional `format`, `pattern`, `minLength` and `maxLength`
+- a `number` or `integer`, with optional `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf`
+- a `boolean`
+- a single-select enum: a `string` with `enum` (and optional `enumNames`), or with `oneOf` options of `{const, title}`
+- a multi-select enum: an `array` with `minItems`/`maxItems` whose `items` is a string `enum` or `anyOf` options of `{const, title}`
+
+Properties may also carry `title`, `description`, `default`, `examples`, `deprecated` and `$comment`. None of these keywords holds a schema or a reference. Any other keyword is refused, including `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` outside the enum forms above, nested objects, and non-string arrays. The schema may be at most 100 KiB, and its `pattern` values at most 1 KiB combined, because the go-sdk compiles each pattern when it checks an answer and a counted repetition such as `{999}` compiles to a large program. The go-sdk validates an accepted answer against the schema with google/jsonschema-go, which recurses without bound on a schema that refers to itself and overflows the stack, a fatal error that would kill vMCP. A backend whose request breaks these rules gets a JSON-RPC InvalidParams (-32602) error for its `elicitation/create`, as the go-sdk returns for a schema it rejects, and vMCP logs a WARN naming the backend and the cause. A composite elicitation step that breaks them fails the step, and the composite tool configuration is rejected when it is loaded: the subset check runs before the general JSON Schema check, so such a schema never reaches the JSON Schema library. Only elicitation steps are held to the subset; other step types ignore a `schema` field.
+
 **Known limitation (Modern clients)**: everything in this section describes a
 **Legacy (2025-11-25) client session**. For Modern (2026-07-28) clients there
 is no session and no server-initiated request channel, so none of this

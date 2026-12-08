@@ -15,6 +15,7 @@ import (
 
 	thvjson "github.com/stacklok/toolhive/pkg/json"
 	"github.com/stacklok/toolhive/pkg/templates"
+	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 // Constants for workflow step types
@@ -421,6 +422,15 @@ func ValidateStepTemplates(pathPrefix string, index int, step *WorkflowStepConfi
 		schemaBytes, err := step.Schema.MarshalJSON()
 		if err != nil {
 			return fmt.Errorf("%s[%d].schema: failed to marshal: %w", pathPrefix, index, err)
+		}
+		// An elicitation schema must be in the MCP elicitation subset, which the
+		// runtime also enforces before sending it. Check that first, so a schema
+		// outside it, such as one with a cyclic $ref, never reaches the JSON
+		// Schema library. Other step types ignore the field at runtime.
+		if step.Type == WorkflowStepTypeElicitation {
+			if err := vmcp.ValidateElicitationSchema(json.RawMessage(schemaBytes)); err != nil {
+				return fmt.Errorf("%s[%d].schema: %w", pathPrefix, index, err)
+			}
 		}
 		if err := ValidateJSONSchema(schemaBytes); err != nil {
 			return fmt.Errorf("%s[%d].schema: invalid JSON Schema: %w", pathPrefix, index, err)

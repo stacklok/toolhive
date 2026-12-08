@@ -1,0 +1,206 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package auth
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	upstreamtokenmocks "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/mocks"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
+)
+
+func TestLoadUpstreamTokens_Outcomes(t *testing.T) {
+	t.Parallel()
+
+	const tsid = "session-abc"
+	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+	github := upstreamtoken.UpstreamCredential{AccessToken: "gh-token", IDToken: "gh-id"}
+
+	tests := []struct {
+		name         string
+		creds        map[string]upstreamtoken.UpstreamCredential
+		failed       map[string]error
+		readerErr    error
+		wantStorage  bool
+		wantReauth   bool
+		wantFailed   []string
+		wantStored   []string
+		wantTokens   map[string]string
+		wantIDTokens map[string]string
+	}{
+		{
+			name:         "credentials are projected",
+			creds:        map[string]upstreamtoken.UpstreamCredential{"github": github, "atlassian": {AccessToken: "atl"}},
+			wantTokens:   map[string]string{"github": "gh-token", "atlassian": "atl"},
+			wantIDTokens: map[string]string{"github": "gh-id"},
+		},
+		{
+			name:         "access-only provider leaves a non-nil empty ID token map",
+			creds:        map[string]upstreamtoken.UpstreamCredential{"atlassian": {AccessToken: "atl"}},
+			wantTokens:   map[string]string{"atlassian": "atl"},
+			wantIDTokens: map[string]string{},
+		},
+		{
+			name:       "failed providers are reported sorted",
+			creds:      map[string]upstreamtoken.UpstreamCredential{"github": github},
+			failed:     map[string]error{"zeta": upstreamtoken.ErrRefreshFailed, "alpha": upstreamtoken.ErrRefreshFailed},
+			wantReauth: true,
+			wantFailed: []string{"alpha", "zeta"},
+		},
+		{
+			name:       "no usable access token reports the stored providers",
+			creds:      map[string]upstreamtoken.UpstreamCredential{"b": {IDToken: "id"}, "a": {}},
+			wantReauth: true,
+			wantStored: []string{"a", "b"},
+		},
+		{
+			name:       "empty credentials map is a reauth with no stored providers",
+			creds:      map[string]upstreamtoken.UpstreamCredential{},
+			wantReauth: true,
+		},
+		{
+			name:        "reader failure wraps the storage sentinel",
+			readerErr:   errors.New("redis down"),
+			wantStorage: true,
+		},
+		{name: "nil credentials load nothing"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+			reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), tsid).Return(tt.creds, tt.failed, tt.readerErr)
+			identity := &Identity{
+				PrincipalInfo:    PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+				AdmissionRoute:   AdmissionRouteInteractive,
+				SessionlessGrant: true,
+			}
+			token := VerifiedToken{Claims: map[string]any{"sub": "alice", claimnames.TokenSessionIDKey: tsid}}
+
+			err := bound.LoadUpstreamTokens(context.Background(), reader, token, identity)
+
+			var reauth *UpstreamReauthRequiredError
+			switch {
+			case tt.wantStorage:
+				require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
+				require.ErrorIs(t, err, tt.readerErr)
+				require.NotContains(t, err.Error(), tsid)
+			case tt.wantReauth:
+				require.ErrorIs(t, err, ErrUpstreamReauthRequired)
+				require.ErrorAs(t, err, &reauth)
+				require.Equal(t, tt.wantFailed, reauth.FailedProviders)
+				require.Equal(t, tt.wantStored, reauth.StoredProviders)
+				require.NotContains(t, err.Error(), tsid)
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantTokens, identity.UpstreamTokens)
+			require.Equal(t, tt.wantIDTokens, identity.UpstreamIDTokens)
+			require.False(t, identity.SessionlessGrant, "final whatever the outcome")
+		})
+	}
+}
+
+func TestLoadUpstreamTokens_SkipsAndSessionlessGrant(t *testing.T) {
+	t.Parallel()
+
+	expired := time.Now().Add(-time.Hour).Truncate(time.Second)
+	tests := []struct {
+		name       string
+		nilReader  bool
+		tsid       any // nil means absent
+		admittedAt time.Time
+		wantRead   bool
+		wantGrant  bool
+		wantTokens bool
+	}{
+		{name: "nil reader changes nothing", nilReader: true, tsid: "t", wantGrant: true},
+		{name: "no tsid reads nothing and keeps the grant", wantGrant: true},
+		{name: "empty tsid reads nothing and keeps the grant", tsid: "", wantGrant: true},
+		{name: "non-string tsid reads nothing and keeps the grant", tsid: 42, wantGrant: true},
+		{name: "usable tsid loads and clears the grant", tsid: "t", wantRead: true, wantTokens: true},
+		{name: "expired admission skips the load but still clears the grant", tsid: "t", admittedAt: expired},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			claims := jwt.MapClaims{"sub": "alice", "exp": time.Now().Add(time.Hour).Unix()}
+			if !tt.admittedAt.IsZero() {
+				claims["exp"] = expired.Unix()
+			}
+			if tt.tsid != nil {
+				claims[claimnames.TokenSessionIDKey] = tt.tsid
+			}
+			identity := &Identity{
+				PrincipalInfo:    PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+				SessionlessGrant: true,
+			}
+			var reader upstreamtoken.TokenReader
+			if !tt.nilReader {
+				mock := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+				if tt.wantRead {
+					mock.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "t").
+						Return(map[string]upstreamtoken.UpstreamCredential{"github": {AccessToken: "x"}}, nil, nil)
+				}
+				reader = mock
+			}
+
+			err := AdmissionPolicy{}.LoadUpstreamTokens(context.Background(), reader,
+				VerifiedToken{Claims: claims, AdmittedAfterExpiry: tt.admittedAt}, identity)
+
+			require.NoError(t, err)
+			require.Equal(t, tt.wantGrant, identity.SessionlessGrant)
+			require.Equal(t, tt.wantTokens, identity.UpstreamTokens != nil)
+		})
+	}
+}
+
+func TestLoadUpstreamTokens_ReadsTSIDFromRawClaims(t *testing.T) {
+	t.Parallel()
+
+	policy := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+	token := VerifiedToken{
+		Raw: "token",
+		Claims: map[string]any{
+			"sub": "alice", "iss": admissionIssuer, "aud": admissionAudience,
+			claimnames.TokenSessionIDKey: "raw-tsid", claimnames.NoUpstreamSessionKey: true,
+		},
+		KeySource: KeySourceEmbedded,
+	}
+	identity, err := policy.Identity(token)
+	require.NoError(t, err)
+	require.NotContains(t, identity.Claims, claimnames.TokenSessionIDKey)
+	require.True(t, identity.SessionlessGrant)
+
+	reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+	reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "raw-tsid").
+		Return(map[string]upstreamtoken.UpstreamCredential{"github": {AccessToken: "x"}}, nil, nil)
+
+	require.NoError(t, policy.LoadUpstreamTokens(context.Background(), reader, token, identity))
+	require.Equal(t, map[string]string{"github": "x"}, identity.UpstreamTokens)
+	require.False(t, identity.SessionlessGrant)
+}
+
+func TestLoadUpstreamTokens_PrefilledUpstreamTokensClearGrant(t *testing.T) {
+	t.Parallel()
+
+	identity := &Identity{
+		PrincipalInfo:    PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+		UpstreamTokens:   map[string]string{"github": "x"},
+		SessionlessGrant: true,
+	}
+	reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+
+	require.NoError(t, AdmissionPolicy{}.LoadUpstreamTokens(context.Background(), reader,
+		VerifiedToken{Claims: map[string]any{"sub": "alice"}}, identity))
+	require.False(t, identity.SessionlessGrant)
+}

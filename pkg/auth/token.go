@@ -11,10 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1678,60 +1676,6 @@ func (v *TokenValidator) writeUpstreamReauthRequired(w http.ResponseWriter) {
 	writeOAuthError(w, OAuthErrInvalidToken, upstreamReauthRequired)
 }
 
-// loadUpstreamTokens extracts the token session ID from claims and loads
-// all upstream provider credentials (access + ID tokens) for that session.
-// Returns (nil, nil, nil) if no tsid claim exists. Returns a non-nil error
-// when a tsid claim is present but token loading fails due to an infrastructure
-// error (storage unavailable). A non-empty failed map means one or more
-// providers' tokens could not be refreshed; the caller should return HTTP 401
-// to trigger re-authentication.
-//
-// On a validator bound to the embedded authorization server the canonical-user
-// key of ctx is set from "sub" for an interactive route and shadowed with ""
-// for any other, so user-keyed storage never reads a row on behalf of a token
-// that did not log in through the embedded server. On a non-interactive route a
-// storage ErrNoCanonicalUser then means "no session of the embedded server" and
-// is not an error; on the interactive route it is one.
-//
-// An unbound validator leaves ctx untouched, so CanonicalUserFromContext keeps
-// falling back to the Identity in ctx. ErrNoCanonicalUser is an error there like
-// any other reader error: the fallback means it can only come from storage that
-// reads just the authorization server's own key (the in-tree user-keyed wrapper)
-// behind a validator not bound to the embedded issuer, a misconfiguration that
-// must surface as a 503 rather than as "no upstream tokens".
-func (v *TokenValidator) loadUpstreamTokens(
-	ctx context.Context, claims jwt.MapClaims, route AdmissionRoute,
-) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
-	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
-	if !ok || tsid == "" {
-		return nil, nil, nil
-	}
-
-	interactive := route == AdmissionRouteInteractive
-	if v.boundToEmbeddedIssuer() {
-		if interactive {
-			sub, _ := claims["sub"].(string)
-			ctx = WithPlatformUser(ctx, sub)
-		} else {
-			ctx = context.WithValue(ctx, PlatformUserContextKey{}, "")
-		}
-	}
-
-	creds, failed, err := v.upstreamTokenReader.GetAllUpstreamCredentials(ctx, tsid)
-	if err != nil {
-		if !interactive && v.boundToEmbeddedIssuer() && errors.Is(err, upstreamtoken.ErrNoCanonicalUser) {
-			slog.DebugContext(ctx, "no upstream credentials loaded on a non-interactive route",
-				"route", route)
-			return nil, nil, nil
-		}
-		// Log tsid at DEBUG only — it is credential-adjacent and must not
-		// leak into WARN-level logs or returned error strings.
-		slog.DebugContext(ctx, "load upstream credentials failed", "tsid", tsid, "error", err)
-		return nil, nil, fmt.Errorf("load upstream credentials: %w", err)
-	}
-	return creds, failed, nil
-}
-
 // boundToEmbeddedIssuer reports whether the validator's own issuer is the
 // embedded authorization server's.
 func (v *TokenValidator) boundToEmbeddedIssuer() bool {
@@ -1754,34 +1698,6 @@ func (v *TokenValidator) admissionPolicy() AdmissionPolicy {
 		policy.EmbeddedIssuer = v.embeddedAuthServerIssuer
 	}
 	return policy
-}
-
-// applySessionlessBackstop clears SessionlessGrant where the builder cannot
-// know the upstream-token state. It runs after the upstream-token load, and
-// also applies when the load was skipped after expiry.
-//
-// UpstreamTokens != nil is a backstop: a token that filled upstream credentials
-// is never session-less. With an upstream token reader configured, a token
-// carrying a usable tsid is never session-less either, even with a proof. The
-// load then ran for that session and either filled UpstreamTokens or ended the
-// request with a 401 or 503, except when a non-interactive load on a bound
-// validator tolerated ErrNoCanonicalUser and left UpstreamTokens nil. Without
-// this rule, a token with both a tsid and a proof (which the embedded server
-// never mints) would pass that case as session-less. Without a reader no load
-// is attempted, so the tsid rule does not apply.
-func (v *TokenValidator) applySessionlessBackstop(identity *Identity, claims jwt.MapClaims) {
-	if identity.UpstreamTokens != nil || (v.upstreamTokenReader != nil && hasUsableTSID(claims)) {
-		identity.SessionlessGrant = false
-	}
-}
-
-// loadsUpstreamTokens reports whether Middleware loads upstream tokens for an
-// identity whose token expired at expiredAt (zero for a valid token): only with
-// an upstream token reader, and never for an identity admitted after its token
-// expired, which may only send messages that belong to a call already running
-// and so needs no new upstream credential.
-func (v *TokenValidator) loadsUpstreamTokens(expiredAt time.Time) bool {
-	return v.upstreamTokenReader != nil && expiredAt.IsZero()
 }
 
 // Middleware creates an HTTP middleware that validates JWT tokens and creates Identity.
@@ -1845,85 +1761,50 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 
 		// Enrich Identity with upstream provider tokens when an embedded auth
 		// server is active (reader configured via WithUpstreamTokenReader). The
-		// load runs against a temporary load-scoped context carrying the Identity,
-		// so storage layers invoked during the load can resolve the canonical user
-		// from context. On a validator not bound to the embedded issuer,
-		// CanonicalUserFromContext falls back to the Identity's PlatformUserID; a
-		// bound validator sets the key explicitly in loadUpstreamTokens (sub for
-		// an interactive session, empty otherwise), which wins. The in-place
-		// UpstreamTokens mutation completes here, before the publicly-reachable
-		// context is built below — so the Identity placed in the served context is
-		// never mutated afterwards (see the UpstreamTokens doc comment in identity.go).
-		if v.loadsUpstreamTokens(expiredAt) {
-			loadCtx := WithIdentity(r.Context(), identity)
-			creds, failed, loadErr := v.loadUpstreamTokens(loadCtx, claims, identity.AdmissionRoute)
-			if loadErr != nil {
-				slog.WarnContext(loadCtx, "upstream token storage unavailable",
+		// in-place mutation completes here, before the publicly-reachable context
+		// is built below, so the Identity placed in the served context is never
+		// mutated afterwards (see the UpstreamTokens doc comment in identity.go).
+		// LoadUpstreamTokens also clears SessionlessGrant where it must.
+		if v.upstreamTokenReader != nil {
+			logCtx := WithIdentity(r.Context(), identity)
+			loadErr := v.admissionPolicy().LoadUpstreamTokens(r.Context(), v.upstreamTokenReader, VerifiedToken{
+				Raw:                 tokenString,
+				Claims:              claims,
+				KeySource:           keySource,
+				AdmittedAfterExpiry: expiredAt,
+			}, identity)
+			var reauthErr *UpstreamReauthRequiredError
+			switch {
+			case errors.Is(loadErr, ErrUpstreamStorageUnavailable):
+				slog.WarnContext(logCtx, "upstream token storage unavailable",
 					"error", loadErr,
 				)
 				http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
 				return
-			}
-			// Conservative policy: any provider refresh failure rejects the entire
-			// request. In vMCP multi-provider sessions this may block requests that
-			// could partially succeed if only some backends need the failing provider.
-			// A per-backend provider check would require routing context not available
-			// at this layer; this is the correct tradeoff for now.
-			if len(failed) > 0 {
-				slog.WarnContext(loadCtx, "upstream token refresh failed; returning 401",
-					"providers", slices.Sorted(maps.Keys(failed)))
+			case errors.As(loadErr, &reauthErr):
+				if len(reauthErr.FailedProviders) > 0 {
+					slog.WarnContext(logCtx, "upstream token refresh failed; returning 401",
+						"providers", reauthErr.FailedProviders)
+				} else {
+					// Debug, unlike the refresh-failure WARN above: an expired row
+					// is ordinary lifecycle rather than an upstream fault, a client
+					// retrying on a stale token sets the rate, and the audit
+					// middleware records the 401. The tsid stays at Debug.
+					tsid, _ := claims[claimnames.TokenSessionIDKey].(string)
+					slog.DebugContext(logCtx, "token session holds no upstream access token; returning 401",
+						"tsid", tsid, "stored_providers", reauthErr.StoredProviders)
+				}
 				markInvalidToken(r)
 				v.writeUpstreamReauthRequired(w)
 				return
-			}
-			// Project the per-provider credential bundle onto the two
-			// consumer-facing Identity fields. creds is nil without a tsid claim,
-			// and also when a non-interactive load on a bound validator tolerated
-			// ErrNoCanonicalUser; then both fields stay nil.
-			if creds != nil {
-				accessTokens := make(map[string]string, len(creds))
-				idTokens := make(map[string]string, len(creds))
-				for provider, cred := range creds {
-					// Omit providers with no usable access token (mirrors the ID-token
-					// filter below); a provider may carry an ID token but no access token.
-					if cred.AccessToken != "" {
-						accessTokens[provider] = cred.AccessToken
-					}
-					// Omit providers whose upstream login did not yield an
-					// ID token so consumers see the same map shape as before
-					// (keyed only on providers with a usable ID token).
-					if cred.IDToken != "" {
-						idTokens[provider] = cred.IDToken
-					}
-				}
-				// A token session that holds no usable access token for any
-				// provider (every stored row has expired or been deleted, or
-				// none carried an access token) is in the same state as one
-				// whose refresh was refused: consumers of UpstreamTokens can
-				// only deny it, and a denial does not make the client sign in
-				// again. Answer the same 401 challenge here, before any
-				// consumer runs.
-				//
-				// Debug, unlike the refresh-failure WARN above: an expired row
-				// is ordinary lifecycle rather than an upstream fault, a client
-				// retrying on a stale token sets the rate, and the audit
-				// middleware records the 401. The line names the session (tsid
-				// stays at Debug, as in loadUpstreamTokens) and the providers
-				// whose rows were still stored without an access token.
-				if len(accessTokens) == 0 {
-					tsid, _ := claims[claimnames.TokenSessionIDKey].(string)
-					slog.DebugContext(loadCtx, "token session holds no upstream access token; returning 401",
-						"tsid", tsid, "stored_providers", slices.Sorted(maps.Keys(creds)))
-					markInvalidToken(r)
-					v.writeUpstreamReauthRequired(w)
-					return
-				}
-				identity.UpstreamTokens = accessTokens
-				identity.UpstreamIDTokens = idTokens
+			case loadErr != nil:
+				// Not reachable today; an error of an unknown kind must never
+				// serve the request.
+				slog.WarnContext(logCtx, "upstream token load failed", "error", loadErr)
+				http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
+				return
 			}
 		}
-
-		v.applySessionlessBackstop(identity, claims)
 
 		// Add the fully-populated Identity to the request context and serve.
 		ctx := WithIdentity(r.Context(), identity)

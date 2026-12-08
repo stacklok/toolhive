@@ -132,10 +132,12 @@ type Identity struct {
 	// authorization-server issuer and the token's iss claim matches it, the aud
 	// claim matches the policy's audience when the policy has one, and the token
 	// affirmatively proves that it was minted by a session-less grant. Whoever
-	// loads upstream credentials into UpstreamTokens must clear it. A caller
-	// that has an upstream token reader must also clear it for a token with a
-	// usable tsid (a non-empty string tsid in the raw verified claims, not in
-	// Identity.Claims), even when it skips the load. It is
+	// loads upstream credentials into UpstreamTokens must clear it.
+	// With a reader, AdmissionPolicy.LoadUpstreamTokens clears it for a
+	// filled UpstreamTokens and for a token with a usable tsid (a non-empty string
+	// tsid in the raw verified claims, not in Identity.Claims), even when it skips
+	// the load, and it is final when the function returns, whatever the error. A
+	// caller that loads credentials another way must do both itself. It is
 	// internal runtime provenance and is intentionally not included in
 	// PrincipalInfo or MarshalJSON.
 	SessionlessGrant bool
@@ -157,9 +159,9 @@ type Identity struct {
 	// AdmittedAfterExpiry is the exp of a token that the verifier accepted
 	// after it expired (TokenValidator does so through WithExpiredTokenAdmission;
 	// an external verifier passes it in VerifiedToken); AdmissionPolicy.Identity
-	// copies it here. It is zero for every other identity. A caller must not
-	// load upstream tokens for such an identity, and consumers must not let it
-	// start anything new. It is internal provenance and is
+	// copies it here. It is zero for every other identity.
+	// LoadUpstreamTokens skips the load for such an identity, and consumers must
+	// not let it start anything new. It is internal provenance and is
 	// intentionally not included in PrincipalInfo, SafeIdentity, or
 	// MarshalJSON.
 	AdmittedAfterExpiry time.Time
@@ -173,12 +175,15 @@ type Identity struct {
 	//   - nil            — no upstream credentials were loaded for this identity.
 	//                      Either the incoming JWT carried no tsid claim, the
 	//                      token was accepted after it expired (see
-	//                      AdmittedAfterExpiry), or the Identity came from a
+	//                      AdmittedAfterExpiry), no upstream token reader was
+	//                      configured, a bound non-interactive route got
+	//                      ErrNoCanonicalUser from the reader (no session of the
+	//                      embedded server), or the Identity came from a
 	//                      constructor that has no upstream session at all:
 	//                      local.go, anonymous.go, or middleware validating a JWT
 	//                      from an IdP other than the embedded auth server (see
 	//                      the PlatformUserID note above).
-	//   - empty map      — never produced by TokenValidator, which answers 401
+	//   - empty map      — never produced by LoadUpstreamTokens, which fails with a reauth error
 	//                      when a tsid session holds no usable access token;
 	//                      a consumer that meets one denies it like a session
 	//                      lacking the pinned provider's credential.
@@ -189,9 +194,10 @@ type Identity struct {
 	// Authorization code must use SessionlessGrant or AdmissionRoute, which
 	// AdmissionPolicy.Identity sets only for a signed embedded-auth-server
 	// token, from the claims it carries. Whoever loads credentials into this
-	// map (TokenValidator, or a caller that loads its own) must clear
-	// SessionlessGrant when it does. A caller with an upstream token reader must
-	// also clear it for a token with a usable tsid, even when it skips the load.
+	// map must clear SessionlessGrant when it does, and also for a token with a
+	// usable tsid even when it skips the load. With a reader,
+	// AdmissionPolicy.LoadUpstreamTokens does both; a caller that loads
+	// credentials another way must do them itself.
 	//
 	// MUST NOT be mutated after the Identity is placed in the publicly-reachable
 	// request context. It MAY be mutated while the Identity is reachable only via

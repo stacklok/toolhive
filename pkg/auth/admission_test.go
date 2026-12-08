@@ -19,7 +19,6 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive-core/authn"
-	upstreamtokenmocks "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
@@ -556,45 +555,6 @@ func TestAdmissionPolicyIdentity_SessionlessGrantGate(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantGrant, id.SessionlessGrant)
 			assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
-		})
-	}
-}
-
-func TestApplySessionlessBackstop(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name           string
-		withReader     bool
-		upstreamTokens map[string]string
-		tsid           any // nil means absent
-		wantGrant      bool
-	}{
-		{"nothing to clear", false, nil, nil, true},
-		{"upstream tokens present", false, map[string]string{"github": "x"}, nil, false},
-		{"empty non-nil upstream tokens", false, map[string]string{}, nil, false},
-		{"reader and usable tsid", true, nil, "tsid-1", false},
-		{"reader and empty tsid", true, nil, "", true},
-		{"reader and non-string tsid", true, nil, 42, true},
-		{"reader and no tsid", true, nil, nil, true},
-		{"no reader and usable tsid", false, nil, "tsid-1", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			v := &TokenValidator{}
-			if tt.withReader {
-				v.upstreamTokenReader = upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
-			}
-			claims := jwt.MapClaims{"sub": "alice"}
-			if tt.tsid != nil {
-				claims[claimnames.TokenSessionIDKey] = tt.tsid
-			}
-			identity := &Identity{SessionlessGrant: true, UpstreamTokens: tt.upstreamTokens}
-
-			v.applySessionlessBackstop(identity, claims)
-
-			assert.Equal(t, tt.wantGrant, identity.SessionlessGrant)
 		})
 	}
 }

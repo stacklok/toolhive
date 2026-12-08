@@ -2436,127 +2436,6 @@ func TestMiddleware_RFC6750JSONErrorResponse(t *testing.T) {
 	}
 }
 
-func TestLoadUpstreamTokens(t *testing.T) {
-	t.Parallel()
-
-	t.Run("loads credentials when tsid present", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{
-				"github":    {AccessToken: "gh-token", IDToken: "gh-id-token"},
-				"atlassian": {AccessToken: "atl-token"},
-			}, map[string]error(nil), nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, failed)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{
-			"github":    {AccessToken: "gh-token", IDToken: "gh-id-token"},
-			"atlassian": {AccessToken: "atl-token"},
-		}, creds)
-	})
-
-	t.Run("returns nil when no tsid claim", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		// No EXPECT — reader should not be called
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{"sub": "user123"}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns nil when tsid is empty string", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns nil when tsid is non-string type", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: 12345,
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns error when reader fails", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(nil, nil, errors.New("storage unavailable"))
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.Error(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns failed providers from reader", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{}, map[string]error{"github": upstreamtoken.ErrRefreshFailed}, nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{}, creds)
-		require.Equal(t, map[string]error{"github": upstreamtoken.ErrRefreshFailed}, failed)
-	})
-
-	t.Run("returns empty map from reader", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{}, map[string]error(nil), nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{}, creds)
-		require.Nil(t, failed)
-	})
-}
-
 func TestWithUpstreamTokenReader(t *testing.T) {
 	t.Parallel()
 
@@ -2763,8 +2642,8 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 
-		// loadUpstreamTokens forwards its context straight to the reader, so the
-		// context the reader receives IS the one loadUpstreamTokens ran with.
+		// LoadUpstreamTokens forwards its context to the reader, so the
+		// context the reader receives is the one the load ran with.
 		// Capture it to assert the middleware enriched the context with the identity
 		// BEFORE performing the load.
 		var loadCtxIdentity *Identity
@@ -2983,7 +2862,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			name                 string
 			embeddedIssuer       string
 			claims               jwt.MapClaims
-			loadUpstreamTokens   bool
+			withReader           bool
 			noAudience           bool
 			wantInvalidToken     bool
 			wantSessionlessGrant bool
@@ -3030,21 +2909,21 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				wantRoute: AdmissionRouteUnspecified,
 			},
 			{
-				name:               "upstream credentials loaded",
-				embeddedIssuer:     "test-issuer",
-				loadUpstreamTokens: true,
+				name:           "upstream credentials loaded",
+				embeddedIssuer: "test-issuer",
+				withReader:     true,
 				claims: jwt.MapClaims{
 					claimnames.NoUpstreamSessionKey: true,
 				},
 				wantRoute: AdmissionRouteUnspecified,
 			},
 			{
-				name:               "tsid token without audience is served with no route and the reader called",
-				embeddedIssuer:     "test-issuer",
-				loadUpstreamTokens: true,
-				claims:             jwt.MapClaims{},
-				noAudience:         true,
-				wantRoute:          AdmissionRouteUnspecified,
+				name:           "tsid token without audience is served with no route and the reader called",
+				embeddedIssuer: "test-issuer",
+				withReader:     true,
+				claims:         jwt.MapClaims{},
+				noAudience:     true,
+				wantRoute:      AdmissionRouteUnspecified,
 			},
 			{
 				name:           "marked token with audience is delegated",
@@ -3088,7 +2967,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				claims["exp"] = time.Now().Add(time.Hour).Unix()
 
 				var opts []TokenValidatorOption
-				if tt.loadUpstreamTokens {
+				if tt.withReader {
 					ctrl := gomock.NewController(t)
 					reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 					claims[claimnames.TokenSessionIDKey] = "session-xyz"
@@ -3114,7 +2993,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				require.Equal(t, tt.wantSessionlessGrant, captured.SessionlessGrant)
 				require.Equal(t, tt.wantRoute, captured.AdmissionRoute)
 				require.NotContains(t, captured.Claims, claimnames.DelegatedAccessKey)
-				if tt.loadUpstreamTokens {
+				if tt.withReader {
 					require.NotNil(t, captured.UpstreamTokens)
 				} else {
 					require.Nil(t, captured.UpstreamTokens)

@@ -3778,11 +3778,31 @@ issuer and audience it enforces. The method sets the route, `SessionlessGrant`
 and `AdmittedAfterExpiry`, and refuses a delegated-access-marked token that is
 not admitted as delegated. It sets `PlatformUserID` to the `sub` claim and does
 not load upstream credentials. The caller maps the user if it needs a different
-ID, loads its own credentials, and clears `SessionlessGrant` when it fills
-`UpstreamTokens`. A caller that has an upstream token reader must also clear
-`SessionlessGrant` for a token with a usable `tsid` (a non-empty string `tsid` in
-the raw verified claims), even when it skips the load. A token whose `iss` or
-`aud` does not match the policy gets no route and no `SessionlessGrant`.
+ID, then calls `AdmissionPolicy.LoadUpstreamTokens` with its upstream token
+reader. Call it on the same policy value and the same `VerifiedToken` given to
+`Identity`; the identity must be the non-nil one `Identity` returned, with only
+`PlatformUserID` changed, because the function reads `AdmissionRoute` as is. The
+function reads the credentials for the token's `tsid` (taken from the raw
+verified claims) and keys the read on `PlatformUserID`, not on `sub`. It fills
+`UpstreamTokens` and `UpstreamIDTokens`. With a reader, `SessionlessGrant` is
+final when the function returns, whatever the error: it is cleared for a filled
+`UpstreamTokens` and for any token with a usable `tsid` (a non-empty string
+`tsid` in the raw verified claims), even when the load is skipped after an
+expired admission. A caller that loads credentials another way must clear
+`SessionlessGrant` in those cases itself. A caller without a reader skips the
+function, and the `SessionlessGrant` from `Identity` stands. The function never
+writes a response. It returns an error that matches
+`ErrUpstreamStorageUnavailable` when the reader fails (`TokenValidator` answers
+503), or an `*UpstreamReauthRequiredError`, which matches
+`ErrUpstreamReauthRequired`, when a provider failed to refresh or the session
+holds no usable access token (`TokenValidator` answers 401 with its
+`invalid_token` challenge; the caller chooses its own challenge). It changes the
+identity in place, so call it before the identity is put in a request context.
+It does not cover the delegated route, whose credentials are read per request,
+or loading by user with no session.
+
+A token whose `iss` or `aud` does not match the policy gets no route and no
+`SessionlessGrant`.
 
 `SessionlessGrant` needs a verified JWT signature from any key (never an
 introspection response), a bound issuer that matches `iss`, a matching `aud`

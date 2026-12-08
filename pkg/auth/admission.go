@@ -124,14 +124,16 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 //
 // Identity does not load credentials and leaves UpstreamTokens and
 // UpstreamIDTokens nil. It sets PlatformUserID to the sub claim; a caller that
-// maps users differently must overwrite it. A caller that fills UpstreamTokens
-// must then clear SessionlessGrant. A caller that has an upstream token reader
-// must also clear it for a token with a usable tsid claim, even when it skips
-// the load (for example after expiry), because a session-less proof next to a
-// tsid is never one the embedded server mints. A usable tsid is a non-empty
-// string under claimnames.TokenSessionIDKey in VerifiedToken.Claims, the raw
-// claims. Identity.Claims has the tsid stripped, so a caller must not look for
-// it there.
+// maps users differently must overwrite it. A caller that has an upstream token
+// reader then calls LoadUpstreamTokens, which loads the credentials and clears
+// SessionlessGrant for a filled UpstreamTokens or a token with a usable tsid
+// (a non-empty string under claimnames.TokenSessionIDKey in
+// VerifiedToken.Claims, the raw claims; Identity.Claims has the tsid stripped).
+// A caller that loads credentials another way must clear SessionlessGrant
+// itself in those cases, even when it skips the load (for example after
+// expiry), because a session-less proof next to a tsid is never one the
+// embedded server mints. A caller without a reader keeps the SessionlessGrant
+// that Identity set.
 //
 // A token whose iss claim is not the policy's EmbeddedIssuer, or whose aud
 // claim does not contain the policy's Audience, gets no route and no
@@ -289,7 +291,7 @@ func undelegatedMarkerReason(
 }
 
 // hasUsableTSID reports whether the claims carry a non-empty string tsid, the
-// same predicate loadUpstreamTokens uses to decide whether to load credentials.
+// same predicate LoadUpstreamTokens uses to decide whether to load credentials.
 func hasUsableTSID(claims jwt.MapClaims) bool {
 	tsid, ok := claims[claimnames.TokenSessionIDKey].(string)
 	return ok && tsid != ""

@@ -59,10 +59,10 @@ func (s *service) dispatchExtraction(
 	// so the record and every client directory move to the new source.
 	sourceChange := false
 	if storeErr == nil {
-		if err := checkReplaceSource(existing, opts); err != nil {
+		if err := s.checkReplaceSource(ctx, existing, opts); err != nil {
 			return nil, err
 		}
-		sourceChange = forcedSourceChange(existing, opts)
+		sourceChange = s.forcedSourceChange(ctx, existing, opts)
 	}
 	if !opts.SyncRestore && !sourceChange && isExtractionNoOp(existing, storeErr, opts, clientTypes) {
 		if !opts.RefreshMetadata {

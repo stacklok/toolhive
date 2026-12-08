@@ -192,10 +192,10 @@ func (s *service) applyGitInstallExisting(
 	// the original's commits, so the same commit from another repository
 	// would otherwise re-point the record's source while adding clients or
 	// refreshing metadata.
-	if err := checkReplaceSource(existing, opts); err != nil {
+	if err := s.checkReplaceSource(ctx, existing, opts); err != nil {
 		return nil, err
 	}
-	if gitRewriteAll(existing, opts) {
+	if s.gitRewriteAll(ctx, existing, opts) {
 		return s.applyGitInstallUpgrade(ctx, opts, scope, existing, clientTypes, clientDirs, files)
 	}
 	clientsExplicit := len(opts.Clients) > 0
@@ -240,8 +240,10 @@ func (s *service) applyGitInstallExisting(
 // happened without the pinned commit changing; and when force accepted a
 // different source, so the record and every client directory move to the
 // new source even at the same commit.
-func gitRewriteAll(existing skills.InstalledSkill, opts skills.InstallOptions) bool {
-	return existing.Digest != opts.Digest || opts.SyncRestore || forcedSourceChange(existing, opts)
+func (s *service) gitRewriteAll(
+	ctx context.Context, existing skills.InstalledSkill, opts skills.InstallOptions,
+) bool {
+	return existing.Digest != opts.Digest || opts.SyncRestore || s.forcedSourceChange(ctx, existing, opts)
 }
 
 // applyGitInstallUpgrade rewrites an existing git skill in every client

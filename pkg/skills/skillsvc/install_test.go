@@ -20,6 +20,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/groups"
 	groupmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -926,13 +927,24 @@ func TestSameInstallSource(t *testing.T) {
 		{"OCI different registry", "ghcr.io/test/my-skill:v1", "quay.io/test/my-skill:v1", false},
 		{"local builds with different tags", "my-skill:v1", "my-skill:dev", true},
 		{"local build and registry OCI", "my-skill:v1", "ghcr.io/test/my-skill:v1", false},
+		{"registry-qualified local build and local build", "ghcr.io/me/my-skill:v1", "my-skill:latest", true},
+		{"local build and registry-qualified local build", "my-skill:latest", "ghcr.io/me/my-skill:v1", true},
+		{"registry-qualified local build and remote OCI", "ghcr.io/me/my-skill:v1", "ghcr.io/test/my-skill:v1", false},
+		{"git trailing slash", "git://github.com/org/repo/", "git://github.com/org/repo", true},
+		{"git host and owner case", "git://GitHub.com/Org/Repo#v1", "git://github.com/org/repo#v2", true},
+		{"git case differs on unknown host", "git://git.example.com/Org/repo", "git://git.example.com/org/repo", false},
 		{"unknown existing reference", "", "ghcr.io/test/my-skill:v1", true},
 		{"unknown new reference", "ghcr.io/test/my-skill:v1", "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, sameInstallSource(tt.existingRef, tt.newRef))
+			// A tag the store marks as a local build counts as local even
+			// when it is registry-qualified.
+			isLocal := func(ref string) bool {
+				return !oci.IsRegistryReference(ref) || ref == "ghcr.io/me/my-skill:v1"
+			}
+			assert.Equal(t, tt.want, sameInstallSourceWith(tt.existingRef, tt.newRef, isLocal))
 		})
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 	"time"
@@ -322,8 +323,10 @@ func validateExpectedCanonicalName(opts skills.InstallOptions) error {
 // installs (sync, upgrade) are exempt: the lock entry, not the store record,
 // decides where their content comes from, and upgrade applies its own
 // repository-change check. Returns a 409 httperr on a source change.
-func checkReplaceSource(existing skills.InstalledSkill, opts skills.InstallOptions) error {
-	if opts.Force || lockDrivenInstall(opts) || sameInstallSource(existing.Reference, opts.Reference) {
+func (s *service) checkReplaceSource(
+	ctx context.Context, existing skills.InstalledSkill, opts skills.InstallOptions,
+) error {
+	if opts.Force || lockDrivenInstall(opts) || s.sameInstallSource(ctx, existing.Reference, opts.Reference) {
 		return nil
 	}
 	if opts.RequiredByParent != "" {
@@ -347,18 +350,28 @@ func checkReplaceSource(existing skills.InstalledSkill, opts skills.InstallOptio
 // other than the one the existing skill was installed from. Such an install
 // must rewrite the skill even when the digest is unchanged, or the old
 // source would stay recorded.
-func forcedSourceChange(existing skills.InstalledSkill, opts skills.InstallOptions) bool {
-	return opts.Force && !sameInstallSource(existing.Reference, opts.Reference)
+func (s *service) forcedSourceChange(
+	ctx context.Context, existing skills.InstalledSkill, opts skills.InstallOptions,
+) bool {
+	return opts.Force && !s.sameInstallSource(ctx, existing.Reference, opts.Reference)
 }
 
 // sameInstallSource reports whether two install references name the same
 // source: the same repository and path for git references, the same registry
 // and repository for registry-qualified OCI references (tags and digests
 // differ between versions), and the local OCI store for any registry-less
-// reference, since local builds are tagged freely. An empty reference — a
+// reference or any tag the store marks as a local build, since local builds are
+// tagged freely and may carry a registry-qualified tag so they can be pushed.
+// An empty reference — a
 // record written before references were stored, or content supplied directly
 // by the caller — matches anything, as there is no source to compare.
-func sameInstallSource(existingRef, newRef string) bool {
+func (s *service) sameInstallSource(ctx context.Context, existingRef, newRef string) bool {
+	return sameInstallSourceWith(existingRef, newRef, func(ref string) bool { return s.isLocalOCIRef(ctx, ref) })
+}
+
+// sameInstallSourceWith is sameInstallSource with the local-store test for an
+// OCI reference supplied by the caller.
+func sameInstallSourceWith(existingRef, newRef string, isLocal func(string) bool) bool {
 	if existingRef == "" || newRef == "" || existingRef == newRef {
 		return true
 	}
@@ -366,9 +379,9 @@ func sameInstallSource(existingRef, newRef string) bool {
 	if existingGit || newGit {
 		return existingGit && newGit && sameGitSource(existingRef, newRef)
 	}
-	existingRemote, newRemote := oci.IsRegistryReference(existingRef), oci.IsRegistryReference(newRef)
-	if !existingRemote || !newRemote {
-		return existingRemote == newRemote
+	existingLocal, newLocal := isLocal(existingRef), isLocal(newRef)
+	if existingLocal || newLocal {
+		return existingLocal && newLocal
 	}
 	return !repositoryMoved(existingRef, newRef)
 }
@@ -381,8 +394,42 @@ func sameGitSource(a, b string) bool {
 	if errA != nil || errB != nil {
 		return false
 	}
-	return strings.TrimSuffix(refA.URL, ".git") == strings.TrimSuffix(refB.URL, ".git") &&
+	return normalizeGitURL(refA.URL) == normalizeGitURL(refB.URL) &&
 		path.Clean(refA.Path) == path.Clean(refB.Path)
+}
+
+// normalizeGitURL reduces a clone URL to the form used to compare
+// repositories: no userinfo, a lowercase host, no trailing slash or ".git"
+// suffix, and, on hosts known to treat owner and repository names
+// case-insensitively, a lowercase path. Other hosts keep the path's case.
+func normalizeGitURL(raw string) string {
+	trimmed := strings.TrimSuffix(strings.TrimRight(raw, "/"), ".git")
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return trimmed
+	}
+	host := strings.ToLower(u.Hostname())
+	repoPath := strings.TrimRight(u.Path, "/")
+	switch host {
+	case "github.com", "gitlab.com", "bitbucket.org":
+		repoPath = strings.ToLower(repoPath)
+	}
+	return u.Scheme + "://" + host + repoPath
+}
+
+// isLocalOCIRef reports whether an OCI reference names the local store: a
+// registry-less reference, or a tag the store marks as a local build. A local
+// build may carry a registry-qualified tag so it can be pushed, so the
+// spelling alone does not tell a local build from a pulled remote artifact.
+func (s *service) isLocalOCIRef(ctx context.Context, ref string) bool {
+	if !oci.IsRegistryReference(ref) {
+		return true
+	}
+	if s.ociStore == nil {
+		return false
+	}
+	local, err := oci.IsLocalBuild(ctx, s.ociStore, ref)
+	return err == nil && local
 }
 
 // mergeRequiredByOnly updates the lock entry so RequiredBy includes the
@@ -401,7 +448,7 @@ func (s *service) mergeRequiredByOnly(
 	// Another parent in this traversal may require the same name from a
 	// different source; only the first source is installed, so refuse rather
 	// than record the second requirement as satisfied.
-	if err := checkReplaceSource(existing, opts); err != nil {
+	if err := s.checkReplaceSource(ctx, existing, opts); err != nil {
 		return nil, err
 	}
 	if opts.RequiredByParent == "" || scope != skills.ScopeProject {

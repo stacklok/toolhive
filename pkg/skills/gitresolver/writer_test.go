@@ -171,3 +171,32 @@ func TestWriteFiles(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteFiles_ForceDoesNotRemoveThroughSymlinkedParent covers a symlink
+// committed to a project in place of a directory on the install path. A
+// forced write must fail before removing anything or creating the lock file,
+// rather than acting on the symlink's target.
+func TestWriteFiles_ForceDoesNotRemoveThroughSymlinkedParent(t *testing.T) {
+	t.Parallel()
+	base := resolvedTempDir(t)
+
+	outside := filepath.Join(base, "outside")
+	victim := filepath.Join(outside, "my-skill", "keep.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(victim), 0o750))
+	require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o600))
+
+	project := filepath.Join(base, "project")
+	require.NoError(t, os.MkdirAll(filepath.Join(project, ".claude"), 0o750))
+	require.NoError(t, os.Symlink(outside, filepath.Join(project, ".claude", "skills")))
+
+	err := WriteFiles([]FileEntry{
+		{Path: "SKILL.md", Content: []byte("# Skill"), Mode: 0o644},
+	}, filepath.Join(project, ".claude", "skills", "my-skill"), true)
+	require.ErrorContains(t, err, "symlink")
+
+	content, err := os.ReadFile(victim)
+	require.NoError(t, err, "a file outside the project must not be removed")
+	assert.Equal(t, "keep", string(content))
+	_, err = os.Lstat(filepath.Join(outside, "my-skill.lock"))
+	assert.True(t, os.IsNotExist(err), "no lock file may be created through the symlink")
+}

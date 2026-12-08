@@ -540,6 +540,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("failed to set up workload: %w", err)
 		}
 		setupResult = result
+		transportConfig.IngressToken = setupResult.IngressToken
 
 		// Configure the transport with the setup results using options
 		transportOpts = append(transportOpts, transport.WithContainerName(setupResult.ContainerName))

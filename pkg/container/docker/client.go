@@ -128,6 +128,7 @@ type deployOps interface {
 	) error
 	getContainerNetworkIP(ctx context.Context, containerName, networkName string) (string, error)
 	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error)
+	networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error)
 	// cleanupFailedIsolation best-effort removes the given sidecars and the
 	// internal network of a workload whose setup failed.
 	cleanupFailedIsolation(ctx context.Context, name, networkName string, sidecars []string)
@@ -205,12 +206,19 @@ func (c *Client) DeployWorkload(
 	var ignoreConfig *ignore.Config
 	if options != nil {
 		ignoreConfig = options.IgnoreConfig
+		// Set below only when this deployment creates an ingress, so options
+		// reused from an earlier deployment cannot make the proxy runner send
+		// an old token straight to an MCP server.
+		options.IngressToken = ""
 	}
 	permissionConfig, err := c.getPermissionConfigFromProfile(permissionProfile, transportType, ignoreConfig)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get permission config: %w", err)
 	}
 	permissionConfig.ReadOnlyRootfs = options != nil && options.ReadOnlyRootfs
+	if err := c.validateNetworkMode(ctx, permissionConfig.NetworkMode); err != nil {
+		return 0, err
+	}
 
 	// Determine if we should attach stdio
 	attachStdio := options == nil || options.AttachStdio
@@ -261,6 +269,9 @@ func (c *Client) DeployWorkload(
 		if err != nil {
 			return 0, err // extractFirstPort already wraps the error with context.
 		}
+		// The ingress admits only requests that carry this token, which the
+		// caller, the proxy runner, gets back in options.
+		options.IngressToken = newIngressToken()
 	}
 
 	networkIsolation := false
@@ -334,11 +345,19 @@ func (c *Client) DeployWorkload(
 		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
 		gatewayIPs = slices.Compact(gatewayIPs)
 
+		// The running DNS sidecar pins the internal network.
+		internalSubnets, err := c.ops.networkSubnets(ctx, networkName)
+		if err != nil {
+			return 0, fmt.Errorf("failed to inspect internal network: %w", err)
+		}
+
 		pspec = proxySpec{
 			WorkloadName:       name,
 			Permissions:        permissionProfile.Network,
 			AllowDockerGateway: options != nil && options.AllowDockerGateway,
 			GatewayIPs:         gatewayIPs,
+			InternalSubnets:    internalSubnets,
+			IngressToken:       options.IngressToken,
 			TransportType:      transportType,
 			UpstreamPort:       upstreamPort,
 			AttachStdio:        attachStdio,
@@ -1351,12 +1370,9 @@ func (c *Client) getContainerNetworkIP(ctx context.Context, containerName, netwo
 // network. Networks are inspected by immutable ID; a concurrent deletion causes
 // one bounded relist before failing closed.
 func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error) {
-	api := c.bridgeAPI
-	if api == nil {
-		if c.client == nil {
-			return nil, errors.New("docker client is unavailable")
-		}
-		api = c.client
+	api, err := c.bridgeNetworkAPI()
+	if err != nil {
+		return nil, err
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -1965,8 +1981,7 @@ func mergeEnvVars(base, extra map[string]string) map[string]string {
 // setupIngressContainer creates the ingress Squid reverse-proxy container for
 // the workload and returns the host-side port it is bound on.
 func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstreamHost string, upstreamPort int,
-	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings,
-	networkPermissions *permissions.NetworkPermissions) (int, error) {
+	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings, ingressToken string) (int, error) {
 	// A random port avoids every same-image workload racing to bind the same
 	// preferred port when starting concurrently (see #6063).
 	squidPort, err := networking.FindOrUsePort(0)
@@ -1997,7 +2012,7 @@ func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstr
 		squidExposedPorts,
 		externalEndpointsConfig,
 		squidPortBindings,
-		networkPermissions,
+		ingressToken,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create ingress container: %w", err)

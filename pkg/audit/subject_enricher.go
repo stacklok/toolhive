@@ -5,8 +5,10 @@ package audit
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"sync/atomic"
 
 	"github.com/stacklok/toolhive/pkg/auth"
 )
@@ -27,7 +29,9 @@ import (
 // Returned keys are added to the event's subjects; empty values are dropped,
 // and the keys the auditor itself writes (user, user_id, client_name,
 // client_version) are reserved and never taken from the enricher. A nil or
-// empty map adds nothing.
+// empty map adds nothing. In builder mode (see WithActorResolver) every actor
+// key of toolhive-core's audit contract is reserved, which also takes in
+// principal_kind, issuer, client_id and token_fingerprint.
 //
 // The enricher runs once per audited event, on the request path, so it must be
 // fast, must not block, and must be safe for concurrent use. Workflow step
@@ -56,21 +60,12 @@ var reservedSubjectKeys = map[string]struct{}{
 // applySubjectEnricher adds the enricher's subjects to subjects, skipping
 // reserved keys and empty values. It is a no-op when enricher is nil.
 //
-// identity is the caller the auditor resolved, or nil. When set, it is
-// attached to the enricher's context, because the HTTP auditor may have found
-// it through an auth.IdentityHolder that auth.IdentityFromContext does not
-// read. The attach derives the context directly rather than calling
-// auth.WithIdentity, which would also write any IdentityHolder in ctx; workflow
-// step events run here from parallel goroutines that share the request
-// context, so that write would race.
-//
-// eventType names the event being built, for the panic log.
-//
-// A panic in the enricher is recovered and logged with eventType and a stack
-// trace (the enricher is embedder code, so the stack is how an operator finds
-// the failing line), and no enricher subjects are added: an embedder bug must not crash a workflow step goroutine (which
-// has no net/http recovery) or drop the audit event. The panic happens in the
-// enricher call, before any key is merged, so subjects is never half-updated.
+// identity is the caller the auditor resolved, or nil; it is attached to the
+// enricher's context (see withEnricherIdentity). eventType names the event
+// being built, for the panic log. A panic is handled as callEnricher
+// describes, logged at ERROR each time, and adds no subjects: it happens in
+// the enricher call, before any key is merged, so subjects is never
+// half-updated.
 func applySubjectEnricher(
 	ctx context.Context,
 	enricher SubjectEnricher,
@@ -81,22 +76,82 @@ func applySubjectEnricher(
 	if enricher == nil {
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			slog.ErrorContext(ctx, "audit subject enricher panicked; extra subjects dropped",
-				"event_type", eventType, "panic", r, "stack", string(debug.Stack()))
-		}
-	}()
-	if identity != nil {
-		ctx = context.WithValue(ctx, auth.IdentityContextKey{}, identity)
-	}
-	for key, value := range enricher(ctx) {
-		if key == "" || value == "" {
-			continue
-		}
+	for key, value := range callEnricher(withEnricherIdentity(ctx, identity), enricher, eventType, nil) {
 		if _, reserved := reservedSubjectKeys[key]; reserved {
 			continue
 		}
 		subjects[key] = value
 	}
+}
+
+// withEnricherIdentity returns ctx with identity attached for the subject
+// enricher and the actor resolver, or ctx unchanged when identity is nil. The
+// HTTP auditor may have found the identity through an auth.IdentityHolder that
+// auth.IdentityFromContext does not read. The attach derives the context
+// directly rather than calling auth.WithIdentity, which would also write any
+// IdentityHolder in ctx; workflow step events run from parallel goroutines
+// that share the request context, so that write would race.
+func withEnricherIdentity(ctx context.Context, identity *auth.Identity) context.Context {
+	if identity == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, auth.IdentityContextKey{}, identity)
+}
+
+// callEnricher runs enricher on ctx and returns its subjects with empty keys
+// and values dropped. A panic is recovered and logged through panics with
+// eventType and a stack trace (the enricher is embedder code, so the stack is
+// how an operator finds the failing line), and no subjects are returned: an
+// embedder bug must not crash a workflow step goroutine, which has no
+// net/http recovery, or drop the audit event. A nil panics logs every panic at
+// ERROR.
+func callEnricher(
+	ctx context.Context, enricher SubjectEnricher, eventType string, panics *panicLog,
+) (subjects map[string]string) {
+	defer func() {
+		if r := recover(); r != nil {
+			panics.log(ctx, "audit subject enricher panicked; extra subjects dropped", eventType, r)
+			subjects = nil
+		}
+	}()
+	subjects = make(map[string]string)
+	for key, value := range enricher(ctx) {
+		if key != "" && value != "" {
+			subjects[key] = value
+		}
+	}
+	return subjects
+}
+
+// maxPanicValueBytes caps the panic value a panic log records, which can
+// carry text derived from the caller's claims.
+const maxPanicValueBytes = 256
+
+// panicLog logs panics recovered from an embedder callback. A bounded log
+// writes the first at ERROR with a stack trace and every later one at DEBUG
+// without one: in builder mode the callback runs for every request,
+// unauthenticated ones included, so a callback that always panics would
+// otherwise write a multi-kilobyte ERROR line per request. A nil *panicLog
+// logs every panic at ERROR with a stack trace, as identity mode always has.
+type panicLog struct {
+	logged atomic.Bool
+}
+
+// newBoundedPanicLog returns a bounded panicLog.
+func newBoundedPanicLog() *panicLog {
+	return &panicLog{}
+}
+
+// log records the panic value r, recovered while building an event of
+// eventType, under msg.
+func (p *panicLog) log(ctx context.Context, msg, eventType string, r any) {
+	value := fmt.Sprint(r)
+	if len(value) > maxPanicValueBytes {
+		value = value[:maxPanicValueBytes]
+	}
+	if p != nil && p.logged.Swap(true) {
+		slog.DebugContext(ctx, msg, "event_type", eventType, "panic", value)
+		return
+	}
+	slog.ErrorContext(ctx, msg, "event_type", eventType, "panic", value, "stack", string(debug.Stack()))
 }

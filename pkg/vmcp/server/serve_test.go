@@ -435,6 +435,8 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
 		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 	}
 

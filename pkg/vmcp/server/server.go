@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -247,6 +248,24 @@ type Config struct {
 	// strategy are written by their own logger and do not reach it. See
 	// audit.WithLogger.
 	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts both auditors, the per-request MCP
+	// auditor and the composite-tool workflow auditor, in builder mode: each
+	// event is built for the toolhive-core audit Actor the resolver maps the
+	// caller's identity to. The audit middleware wraps the auth middleware, so
+	// an Actor the auth middleware stores in its own context never reaches the
+	// auditor; the resolver, called with the identity attached, is how the
+	// Actor reaches it. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. The embedder builds one limiter per
+	// process, on the same logger as AuditLogger, shares it across every
+	// server, and closes it on shutdown; Stop does not close it. It is set from
+	// Go only, has no effect when AuditConfig is nil, and needs
+	// AuditActorResolver. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
@@ -873,6 +892,8 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 			"streamable-http", // vMCP uses streamable HTTP transport
 			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
 			audit.WithLogger(s.config.AuditLogger),
+			audit.WithActorResolver(s.config.AuditActorResolver),
+			audit.WithRefusalLimiter(s.config.AuditRefusalLimiter),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -171,6 +172,17 @@ type ServerConfig struct {
 	// It has no effect when AuditConfig is nil, and is rejected together with
 	// AuditConfig.LogFile. See audit.WithLogger.
 	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts the per-request MCP auditor in
+	// builder mode. Set the same resolver on core.Config.AuditActorResolver so
+	// composite-tool workflow events are built for the same actor. It has no
+	// effect when AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. It needs AuditActorResolver and has no
+	// effect when AuditConfig is nil. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// CallBinding is the enforcement of access tokens bound to one MCP call.
 	// The vMCP always enforces a token that carries an authorization_details
@@ -524,6 +536,8 @@ func buildServeConfig(cfg *ServerConfig) *Config {
 		AuditConfig:             cfg.AuditConfig,
 		AuditSubjectEnricher:    cfg.AuditSubjectEnricher,
 		AuditLogger:             cfg.AuditLogger,
+		AuditActorResolver:      cfg.AuditActorResolver,
+		AuditRefusalLimiter:     cfg.AuditRefusalLimiter,
 		StatusReportingInterval: cfg.StatusReportingInterval,
 		Watcher:                 cfg.Watcher,
 		SessionStorage:          cfg.SessionStorage,

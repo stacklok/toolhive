@@ -2055,7 +2055,11 @@ policies are configured:
   loopback Host guard and a call-binding refusal (see
   [Call-bound access tokens](#call-bound-access-tokens)) come before it.
 - It sits **inside the audit middleware**, so a denied call is audited with outcome
-  `denied` (403 → `OutcomeDenied`) with no audit-layer changes.
+  `denied` (403 → `OutcomeDenied`). The gate also marks the request's
+  `mcp.AuthzDenialMarker` with reason `policy_denied`, as the Modern dispatcher's gate
+  does, so the event carries `metadata.extra.denial_reason: policy_denied` and an
+  auditor with an actor resolver records the denial as a refusal rather than a backend
+  answer.
 - An authorizer error fails **closed** (treated as a denial); a non-authorization
   (infrastructure) error admits, so the call path surfaces it through existing mapping —
   the gate never converts a plumbing fault into a 403.
@@ -2373,8 +2377,10 @@ where HTTP headers can still be written. Modern calls use the same renderer afte
 protocol and argument validation. The standard response is HTTP 403 with the full
 scope requirement and gateway protected-resource metadata. The forced
 `tool-result` mode returns HTTP 200 with an error result and authentication
-metadata. It sets the existing denial marker so that the audit outcome remains
-`denied`.
+metadata. Both encodings set the existing denial marker, with no reason, before
+the rendering is chosen, so the audit outcome is `denied` with no
+`denial_reason`, and an auditor with an actor resolver records the request as a
+refusal.
 
 Opt-in `auto` selects tool-result encoding for exact configured client name/version
 profiles and HTTP 403 for everything else. Legacy initialization captures bounded

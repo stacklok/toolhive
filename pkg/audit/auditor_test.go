@@ -1693,6 +1693,45 @@ func TestMiddlewareAuditsInnerChainOutcomes(t *testing.T) {
 		assert.Equal(t, "token_expired", extra[MetadataExtraKeyDenialReason])
 	})
 
+	t.Run("the token validator's 401 is recorded with denial_reason invalid_token", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+		validator, err := auth.NewTokenValidator(t.Context(), auth.TokenValidatorConfig{
+			Issuer:  "https://issuer.example.com",
+			JWKSURL: "https://issuer.example.com/jwks", // never fetched: the request has no token
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		auditor.Middleware(validator.Middleware(statusHandler(http.StatusOK))).ServeHTTP(rec, newToolsCallRequest())
+
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+		event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+		assert.Equal(t, OutcomeDenied, event["outcome"])
+		assert.Equal(t, map[string]any{SubjectKeyUser: "anonymous"}, event["subjects"])
+		extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+		assert.Equal(t, mcp.DenialReasonInvalidToken, extra[MetadataExtraKeyDenialReason])
+	})
+
+	t.Run("a policy denial is recorded with denial_reason policy_denied", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		// pkg/authz cannot be imported here (it depends on this package), so
+		// mark the request as its handleUnauthorized does.
+		refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mcp.MarkDenied(r.Context(), mcp.DenialReasonPolicyDenied)
+			http.Error(w, "Unauthorized", http.StatusForbidden)
+		})
+		auditor.Middleware(innerAuth(refuse)).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+		event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+		assert.Equal(t, OutcomeDenied, event["outcome"])
+		assert.Equal(t, "user-123", event["subjects"].(map[string]any)[SubjectKeyUserID])
+		extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+		assert.Equal(t, mcp.DenialReasonPolicyDenied, extra[MetadataExtraKeyDenialReason])
+	})
+
 	t.Run("a denial without a reason records none", func(t *testing.T) {
 		t.Parallel()
 		auditor, logBuf := newBufferAuditor(t)

@@ -32,6 +32,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -1869,11 +1870,16 @@ func (v *TokenValidator) loadsUpstreamTokens(expiredAt time.Time) bool {
 }
 
 // Middleware creates an HTTP middleware that validates JWT tokens and creates Identity.
+//
+// Every 401 it answers marks the request's mcp.AuthzDenialMarker, when an audit
+// middleware wrapping it injected one, with mcp.DenialReasonInvalidToken, so
+// the audit records the refusal as made here rather than by a backend.
 func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Extract the token from the configured header (Authorization by default)
 		tokenString, err := ExtractTokenFromHeader(r, v.tokenHeader)
 		if err != nil {
+			markInvalidToken(r)
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidRequest, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidRequest, err.Error())
 			return
@@ -1883,6 +1889,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 		// it expired, and zero otherwise.
 		claims, provenance, expiredAt, err := v.validateOrAdmit(r, tokenString)
 		if err != nil {
+			markInvalidToken(r)
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidToken, fmt.Sprintf("Invalid token: %v", err))
 			return
@@ -1892,6 +1899,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 		identity, err := claimsToIdentity(claims, tokenString)
 		if err != nil {
 			slog.Error("failed to convert claims to identity", "error", err)
+			markInvalidToken(r)
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
 			writeOAuthError(w, OAuthErrInvalidToken, "Invalid authentication claims")
 			return
@@ -1906,6 +1914,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			v.boundToEmbeddedIssuer() && identity.AdmissionRoute != AdmissionRouteDelegated {
 			slog.WarnContext(r.Context(), "delegated-access marker present without delegated admission",
 				"reason", undelegatedMarkerReason(provenance, v.audience, claims))
+			markInvalidToken(r)
 			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
 			writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
 			return
@@ -1940,6 +1949,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			if len(failed) > 0 {
 				slog.WarnContext(loadCtx, "upstream token refresh failed; returning 401",
 					"providers", slices.Sorted(maps.Keys(failed)))
+				markInvalidToken(r)
 				v.writeUpstreamReauthRequired(w)
 				return
 			}
@@ -1981,6 +1991,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 					tsid, _ := claims[claimnames.TokenSessionIDKey].(string)
 					slog.DebugContext(loadCtx, "token session holds no upstream access token; returning 401",
 						"tsid", tsid, "stored_providers", slices.Sorted(maps.Keys(creds)))
+					markInvalidToken(r)
 					v.writeUpstreamReauthRequired(w)
 					return
 				}
@@ -1995,6 +2006,12 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 		ctx := WithIdentity(r.Context(), identity)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// markInvalidToken marks r as refused with mcp.DenialReasonInvalidToken on the
+// mcp.AuthzDenialMarker an audit middleware wrapping the validator injected.
+func markInvalidToken(r *http.Request) {
+	mcp.MarkDenied(r.Context(), mcp.DenialReasonInvalidToken)
 }
 
 // RFC9728AuthInfo is oauthproto.RFC9728AuthInfo.

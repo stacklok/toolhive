@@ -134,7 +134,9 @@ Virtual MCP (`vmcp`) enforces the same Cedar policies through its core admission
 seam rather than HTTP middleware, but the client-facing behavior matches a
 single-server `thv run`: a denied `tools/call`, `resources/read`, or `prompts/get`
 is rejected with **HTTP 403** and a JSON-RPC error whose code is `403`, and the
-denied request is audited with outcome `denied`. The denial message is kind-only
+denied request is audited with outcome `denied` and
+`metadata.extra.denial_reason` `policy_denied`, as the single-server
+authorization middleware records its denials. The denial message is kind-only
 (for example, `call denied by authorization policy`) and never reveals the
 capability name or whether it exists, so it cannot be used to enumerate the
 server.
@@ -341,7 +343,7 @@ Client metadata is self-reported. The [MCP schema](https://raw.githubusercontent
 discourages changing behavior based on it; `auto` is an explicit compatibility
 exception that changes only refusal encoding. It cannot distinguish clients that
 provide no usable identifying information. Both refusal encodings audit as
-`denied`, and the gateway never retries a denied tool call automatically.
+`denied`, with no `denial_reason`, and the gateway never retries a denied tool call automatically.
 
 Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
 every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)

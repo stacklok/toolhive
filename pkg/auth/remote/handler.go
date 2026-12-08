@@ -86,6 +86,15 @@ func (h *Handler) Authenticate(ctx context.Context, remoteURL string) (oauth2.To
 		return nil, nil
 	}
 
+	// Checked before discovery and before either credential path below, so it
+	// covers every place the static secret could be sent: the cached-token
+	// refresh (resolveClientCredentials falls back to the static secret even
+	// with a cached DCR client ID), the fresh flow including its OIDC fallback,
+	// and the CIMD-to-DCR retry (CIMD and DCR only run without a secret).
+	if err := h.checkStaticClientSecretDestination(); err != nil {
+		return nil, err
+	}
+
 	// Discover OAuth endpoints once (used by both cached token restore and fresh OAuth)
 	issuer, scopes, authServerInfo, allowPrivateIPs, err := h.discoverIssuerAndScopes(ctx, authInfo, remoteURL)
 	if err != nil {
@@ -191,7 +200,9 @@ func (h *Handler) buildOAuthFlowConfig(
 	}
 
 	// If we have discovered endpoints from the authorization server metadata,
-	// use them instead of trying to discover them again
+	// use them instead of trying to discover them again. When the operator
+	// pinned one endpoint, the flow discovers the other from the issuer and
+	// keeps the pinned one (see discovery.PerformOAuthFlow).
 	if authServerInfo != nil && h.config.AuthorizeURL == "" && h.config.TokenURL == "" {
 		flowConfig.AuthorizeURL = authServerInfo.AuthorizationURL
 		flowConfig.TokenURL = authServerInfo.TokenURL
@@ -207,6 +218,24 @@ func (h *Handler) buildOAuthFlowConfig(
 	flowConfig.TokenEndpointTrusted = h.tokenEndpointTrusted(flowConfig.TokenURL)
 
 	return flowConfig
+}
+
+// checkStaticClientSecretDestination refuses a statically configured client
+// secret unless the operator also chose where it is sent: an issuer, whose own
+// metadata names the token endpoint, or the token endpoint itself. Without
+// either, the token endpoint comes from discovery that the remote MCP server
+// controls, and the flow would post the secret (and the authorization code
+// and PKCE verifier) to wherever the server pointed it.
+func (h *Handler) checkStaticClientSecretDestination() error {
+	if h.config.clientSecret() == "" || h.config.Issuer != "" || h.config.TokenURL != "" {
+		return nil
+	}
+	return errors.New("a remote auth client secret is configured without an issuer or token URL; " +
+		"ToolHive does not send a client secret to a token endpoint chosen by the remote server. " +
+		"Set the issuer (--remote-auth-issuer; oauth_config.issuer in the API and registry) or the token URL " +
+		"(--remote-auth-token-url; oauth_config.token_url) of the authorization server the client is " +
+		"registered with. Flags cannot be added to an existing workload: remove it and run it again with " +
+		"one of them, or edit it through the API")
 }
 
 // tokenEndpointTrusted reports whether tokenURL's authority was supplied by the

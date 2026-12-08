@@ -1476,6 +1476,108 @@ func TestCreateOAuthConfig_DiscoveredTokenEndpoint(t *testing.T) {
 	}
 }
 
+// TestCreateOAuthConfig_PinnedTokenURLWins covers the OIDC discovery branch:
+// a token URL pinned without an authorization URL replaces whatever token
+// endpoint the issuer's metadata names, so a static client secret is posted
+// only to the operator's endpoint. Without a pin, the discovered endpoint is
+// used as before.
+func TestCreateOAuthConfig_PinnedTokenURLWins(t *testing.T) {
+	t.Parallel()
+
+	const pinnedToken = "https://idp.example.com/token"
+
+	const foreignToken = "https://attacker.example.com/token"
+
+	tests := []struct {
+		name         string
+		clientSecret string
+		pinnedToken  bool
+		foreignToken bool
+		wantToken    func(issuer string) string
+	}{
+		{name: "static secret, pinned token URL replaces a foreign discovered one",
+			clientSecret: "static-secret", pinnedToken: true, foreignToken: true,
+			wantToken: func(string) string { return pinnedToken }},
+		{name: "public client keeps a pinned token URL", pinnedToken: true,
+			wantToken: func(string) string { return pinnedToken }},
+		{name: "public client follows a foreign discovered token endpoint", foreignToken: true,
+			wantToken: func(string) string { return foreignToken }},
+		{name: "nothing pinned uses the discovered token endpoint",
+			wantToken: func(issuer string) string { return issuer + "/token" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			tokenEndpoint := func(issuer string) string { return issuer + "/token" }
+			if tt.foreignToken {
+				tokenEndpoint = func(string) string { return foreignToken }
+			}
+			issuerURL := startIssuerServer(t, tokenEndpoint, &hits)
+
+			flowConfig := &OAuthFlowConfig{
+				ClientID:        "test-client",
+				ClientSecret:    tt.clientSecret,
+				AllowPrivateIPs: true,
+			}
+			if tt.pinnedToken {
+				flowConfig.TokenURL = pinnedToken
+			}
+
+			cfg, err := createOAuthConfig(context.Background(), issuerURL, flowConfig)
+			require.NoError(t, err)
+			assert.Equal(t, issuerURL+"/authorize", cfg.AuthURL)
+			assert.Equal(t, tt.wantToken(issuerURL), cfg.TokenURL)
+			// A single pinned endpoint keeps the OIDC default scopes it had
+			// before the pin was honoured.
+			assert.Equal(t, []string{"openid", "profile", "email"}, cfg.Scopes)
+		})
+	}
+}
+
+// TestCreateOAuthConfig_ValidatesLonePinnedEndpoint pins that a single pinned
+// endpoint gets the same URL check two pinned endpoints get, before any
+// discovery request is made.
+func TestCreateOAuthConfig_ValidatesLonePinnedEndpoint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		config  OAuthFlowConfig
+		wantErr string
+	}{
+		{name: "plain-http authorize URL",
+			config:  OAuthFlowConfig{AuthorizeURL: "http://idp.example.com/authorize"},
+			wantErr: "invalid authorization URL"},
+		{name: "plain-http token URL",
+			config:  OAuthFlowConfig{TokenURL: "http://idp.example.com/token"},
+			wantErr: "invalid token URL"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(server.Close)
+
+			config := tt.config
+			config.ClientID = "test-client"
+			config.AllowPrivateIPs = true
+			_, err := createOAuthConfig(context.Background(), server.URL, &config)
+
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Zero(t, hits.Load(), "no discovery request may be made")
+		})
+	}
+}
+
 // TestNewDetectionClient_BoundsIdleConnectionPool pins that the auth-detection
 // client bounds its idle-connection pool. This is one of the exact sites #6483
 // names; a zero IdleConnTimeout would pin a socket and its goroutine pair for

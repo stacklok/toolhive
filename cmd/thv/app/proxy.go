@@ -61,6 +61,12 @@ OAuth client secrets can be provided via (in order of precedence):
 2. --remote-auth-client-secret-file flag (secure file-based approach)
 3. ` + envOAuthClientSecret + ` environment variable
 
+A client secret is only sent to a token endpoint the operator chose. With
+auto-detection the authorization server comes from the remote server, so the
+proxy refuses to start the OAuth flow with a client secret unless
+--remote-auth-token-url is set. Use --remote-auth with --remote-auth-issuer
+(or both endpoint URLs) instead.
+
 #### Dynamic client registration
 
 When no client credentials are provided, the proxy automatically registers an OAuth client
@@ -431,6 +437,10 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 	if authInfo != nil {
 		slog.Debug(fmt.Sprintf("Detected authentication requirement from server: %s", authInfo.Realm))
 
+		if err := checkAutoDetectClientSecret(clientSecret, remoteAuthFlags.RemoteAuthTokenURL); err != nil {
+			return nil, err
+		}
+
 		// Perform OAuth flow with discovered configuration
 		// The issuer here is the server-supplied realm, so no operator issuer is passed.
 		flowConfig := buildRemoteAuthFlowConfig(
@@ -445,6 +455,20 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 	}
 
 	return nil, nil // No authentication required
+}
+
+// checkAutoDetectClientSecret refuses a client secret on the auto-detection
+// path unless the operator pinned the token endpoint. Auto-detection takes the
+// issuer from the remote server's WWW-Authenticate realm, so without a pinned
+// token URL the secret would be posted to a token endpoint the server chose.
+func checkAutoDetectClientSecret(clientSecret, tokenURL string) error {
+	if clientSecret == "" || tokenURL != "" {
+		return nil
+	}
+	return fmt.Errorf("a remote auth client secret is configured, but the server's authorization server was " +
+		"auto-detected; ToolHive does not send a client secret to a token endpoint chosen by the remote server. " +
+		"Use --remote-auth with --remote-auth-issuer (or with both --remote-auth-authorize-url and " +
+		"--remote-auth-token-url)")
 }
 
 // buildRemoteAuthFlowConfig assembles the OAuth flow config for the proxy's

@@ -493,6 +493,8 @@ Remote MCP servers can require OAuth 2.0 authentication. The architecture uses:
 4. **Token injection middleware** - Bearer token added to Authorization header
 5. **Client credentials storage** - Only OAuth client secrets stored in secrets provider (not access tokens)
 
+**Endpoint trust:** the remote MCP server drives discovery, so `pkg/auth/remote` and `pkg/auth/discovery` do not let its metadata choose where a static client secret goes. A static client secret is only used when the operator configured the issuer or the token URL. Operator-pinned endpoints are never replaced by discovered ones. Public clients (no secret, DCR, CIMD) follow discovered endpoints unchanged. See [Remote MCP Authentication](../remote-mcp-authentication.md#trust-in-discovered-endpoints-and-client-secrets).
+
 **Implementation:**
 - `pkg/runner/config.go` - `RemoteAuthConfig` struct
 - `pkg/transport/http.go` - `SetTokenSource` method

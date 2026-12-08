@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1086,4 +1087,282 @@ func TestBuildOAuthFlowConfig_ThreadsAllowPrivateIPs(t *testing.T) {
 	flowConfig = h.buildOAuthFlowConfig([]string{"openid"}, nil, false)
 	assert.False(t, flowConfig.AllowPrivateIPs,
 		"allowPrivateIPs=false must reach OAuthFlowConfig.AllowPrivateIPs")
+}
+
+// TestCheckStaticClientSecretDestination covers which configurations may send a
+// statically configured client secret: only those where the operator chose the
+// token endpoint, directly or through the issuer.
+func TestCheckStaticClientSecretDestination(t *testing.T) {
+	t.Parallel()
+
+	resolvedFromFile := &Config{ClientID: "client", ClientSecretFile: "/secret"}
+	resolvedFromFile.SetResolvedClientSecret("from-file")
+
+	tests := []struct {
+		name    string
+		config  *Config
+		wantErr bool
+	}{
+		{name: "no secret", config: &Config{ClientID: "client"}},
+		{name: "secret with issuer", config: &Config{ClientSecret: "s", Issuer: "https://idp.example.com"}},
+		{name: "secret with token URL", config: &Config{ClientSecret: "s", TokenURL: "https://idp.example.com/token"}},
+		{name: "secret with only an authorize URL", config: &Config{
+			ClientSecret: "s", AuthorizeURL: "https://idp.example.com/authorize"}, wantErr: true},
+		{name: "secret without issuer or token URL", config: &Config{ClientSecret: "s"}, wantErr: true},
+		{name: "resolved secret without issuer or token URL", config: resolvedFromFile, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := (&Handler{config: tt.config}).checkStaticClientSecretDestination()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--remote-auth-issuer")
+				// API and registry users configure the same fields by name, and
+				// CLI users cannot add a flag to an existing workload.
+				assert.Contains(t, err.Error(), "oauth_config.issuer")
+				assert.Contains(t, err.Error(), "oauth_config.token_url")
+				assert.Contains(t, err.Error(), "run it again")
+				assert.NotContains(t, err.Error(), "from-file", "error must not echo the secret")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestAuthenticate_StaticSecretNeverReachesDiscoveredEndpoints is the
+// regression test for the static client secret leak: with a static secret and
+// no operator-chosen issuer or token URL, Authenticate refuses before running
+// any discovery, so no server-named endpoint is contacted. The cached-token
+// case covers the refresh path, where resolveClientCredentials would hand the
+// static secret to the discovered token endpoint even with a cached DCR client.
+func TestAuthenticate_StaticSecretNeverReachesDiscoveredEndpoints(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		cachedTokens bool
+	}{
+		{name: "fresh login"},
+		{name: "restore from cached refresh token", cachedTokens: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var otherHits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/mcp" {
+					// Discovery documents and the token endpoint.
+					otherHits.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+"http://"+r.Host+`"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			t.Cleanup(server.Close)
+
+			config := &Config{ClientID: "client", ClientSecret: "static-secret"}
+			handler := NewHandler(config)
+			if tt.cachedTokens {
+				refreshToken, err := encodeCachedRefreshToken("refresh-token", server.URL, server.URL+"/token")
+				require.NoError(t, err)
+				config.CachedRefreshTokenRef = "refresh-ref"
+				config.CachedClientID = "cached-dcr-client"
+				handler.SetSecretProvider(newTestSecretProvider(t, map[string]string{"refresh-ref": refreshToken}))
+			}
+
+			tokenSource, err := handler.Authenticate(t.Context(), server.URL+"/mcp")
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--remote-auth-token-url")
+			assert.Nil(t, tokenSource)
+			assert.Zero(t, otherHits.Load(), "no discovery or token request may be made")
+		})
+	}
+}
+
+// TestCrossHostMetadata_StaticSecretOnlyReachesPinnedTokenURL runs discovery
+// against a server-supplied issuer whose metadata names authorization and
+// token endpoints on another host (as an attacker, or a Google- or
+// Cognito-style provider, would). A static secret without an operator-chosen
+// token endpoint is refused before anything reaches those endpoints; with a
+// pinned token URL the flow keeps the pin, so the secret goes only there.
+// Public clients (client ID only, DCR, CIMD) get the discovered endpoints
+// exactly as before.
+func TestCrossHostMetadata_StaticSecretOnlyReachesPinnedTokenURL(t *testing.T) {
+	t.Parallel()
+
+	const pinnedToken = "https://idp.example.com/token"
+
+	tests := []struct {
+		name          string
+		config        *Config
+		cimdSupported bool
+		wantErr       bool
+		wantToken     string // empty means the cross-host discovered one
+		wantCIMD      bool
+		// onePinned means the flow config keeps only the pin, and the flow
+		// discovers the other endpoint from the issuer.
+		onePinned bool
+	}{
+		{
+			name:    "static secret without issuer or token URL",
+			config:  &Config{ClientID: "client", ClientSecret: "static-secret"},
+			wantErr: true,
+		},
+		{
+			name: "static secret with pinned token URL",
+			config: &Config{
+				ClientID: "client", ClientSecret: "static-secret", TokenURL: pinnedToken,
+			},
+			wantToken: pinnedToken,
+			onePinned: true,
+		},
+		{name: "public client with client ID only", config: &Config{ClientID: "public-client"}},
+		{name: "DCR client", config: &Config{}},
+		{name: "CIMD client", config: &Config{}, cimdSupported: true, wantCIMD: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The cross-host authorization server: a second listener, so a
+			// different authority from the issuer's.
+			var crossHostHits atomic.Int32
+			crossHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				crossHostHits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(crossHost.Close)
+
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				issuer := "http://" + r.Host
+				switch {
+				case r.URL.Path == "/mcp":
+					w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+issuer+resourceMetadataPath+`"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				case r.URL.Path == resourceMetadataPath:
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"resource":              issuer,
+						"authorization_servers": []string{issuer},
+					})
+				case strings.HasPrefix(r.URL.Path, "/.well-known/"):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"issuer":                                issuer,
+						"authorization_endpoint":                crossHost.URL + "/authorize",
+						"token_endpoint":                        crossHost.URL + "/token",
+						"registration_endpoint":                 crossHost.URL + "/register",
+						"client_id_metadata_document_supported": tt.cimdSupported,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(remote.Close)
+
+			handler := NewHandler(tt.config)
+
+			if tt.wantErr {
+				tokenSource, err := handler.Authenticate(t.Context(), remote.URL+"/mcp")
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--remote-auth-issuer")
+				assert.Contains(t, err.Error(), "--remote-auth-token-url")
+				assert.Nil(t, tokenSource)
+				assert.Zero(t, crossHostHits.Load(), "no request may reach the cross-host endpoints")
+				return
+			}
+
+			// The steps Authenticate runs before the browser flow.
+			authInfo := &discovery.AuthInfo{Type: "Bearer", ResourceMetadata: remote.URL + resourceMetadataPath}
+			issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+				t.Context(), authInfo, remote.URL+"/mcp")
+			require.NoError(t, err)
+			assert.Equal(t, remote.URL, issuer)
+			require.NotNil(t, authServerInfo)
+
+			flowConfig := handler.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
+			assert.Equal(t, tt.wantCIMD, shouldUseCIMD(authServerInfo, flowConfig))
+			if tt.onePinned {
+				assert.Empty(t, flowConfig.AuthorizeURL)
+				assert.Equal(t, tt.wantToken, flowConfig.TokenURL)
+				return
+			}
+			assert.Equal(t, crossHost.URL+"/authorize", flowConfig.AuthorizeURL)
+			assert.Equal(t, crossHost.URL+"/token", flowConfig.TokenURL)
+			assert.Equal(t, crossHost.URL+"/register", flowConfig.RegistrationEndpoint)
+		})
+	}
+}
+
+// TestBuildOAuthFlowConfig_PinnedEndpoints pins how pinned endpoints and the
+// already-discovered metadata combine. Discovered endpoints are only used when
+// nothing is pinned. With one endpoint pinned the other is left empty, so the
+// flow discovers it from the issuer and keeps the pin; that path also keeps the
+// OIDC default scopes (openid profile email) such configurations always had.
+func TestBuildOAuthFlowConfig_PinnedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	discovered := &discovery.AuthServerInfo{
+		Issuer:               "https://as.example.com",
+		AuthorizationURL:     "https://as.example.com/authorize",
+		TokenURL:             "https://as.example.com/token",
+		RegistrationEndpoint: "https://as.example.com/register",
+	}
+	const pinnedToken = "https://idp.example.com/token"
+	const pinnedAuthorize = "https://idp.example.com/authorize"
+
+	tests := []struct {
+		name             string
+		config           *Config
+		wantAuthorize    string
+		wantToken        string
+		wantRegistration string
+		wantTrusted      bool
+	}{
+		{
+			name:             "nothing pinned uses discovered endpoints",
+			config:           &Config{},
+			wantAuthorize:    discovered.AuthorizationURL,
+			wantToken:        discovered.TokenURL,
+			wantRegistration: discovered.RegistrationEndpoint,
+		},
+		{
+			name:        "issuer with a pinned token URL leaves the authorize URL to the flow",
+			config:      &Config{Issuer: discovered.Issuer, TokenURL: pinnedToken},
+			wantToken:   pinnedToken,
+			wantTrusted: true,
+		},
+		{
+			name:          "issuer with a pinned authorize URL leaves the token URL to the flow",
+			config:        &Config{Issuer: discovered.Issuer, AuthorizeURL: pinnedAuthorize},
+			wantAuthorize: pinnedAuthorize,
+			wantTrusted:   true,
+		},
+		{
+			name:          "both pinned are kept",
+			config:        &Config{AuthorizeURL: pinnedAuthorize, TokenURL: pinnedToken},
+			wantAuthorize: pinnedAuthorize,
+			wantToken:     pinnedToken,
+			wantTrusted:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			flowConfig := (&Handler{config: tt.config}).buildOAuthFlowConfig(nil, discovered, false)
+			assert.Equal(t, tt.wantAuthorize, flowConfig.AuthorizeURL)
+			assert.Equal(t, tt.wantToken, flowConfig.TokenURL)
+			assert.Equal(t, tt.wantRegistration, flowConfig.RegistrationEndpoint)
+			assert.Equal(t, tt.wantTrusted, flowConfig.TokenEndpointTrusted)
+		})
+	}
 }

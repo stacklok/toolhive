@@ -955,10 +955,29 @@ func getDiscoveryDocument(
 	// Fall back to discovering endpoints. This fetch precedes the DCR
 	// registration this function's callers are about to perform, so it shares
 	// the same private-IP policy (CWE-918) rather than defaulting to unguarded.
-	return oauth.DiscoverOIDCEndpoints(ctx, issuer, !config.AllowPrivateIPs)
+	doc, err := oauth.DiscoverOIDCEndpoints(ctx, issuer, !config.AllowPrivateIPs)
+	if err != nil {
+		return nil, err
+	}
+	// As on the pre-discovered path above, endpoints already in the flow config
+	// are kept and discovery only supplies the missing ones. The resolver hands
+	// these back and handleDynamicRegistration writes them over the flow
+	// config, so without this a pinned endpoint would be replaced here.
+	if config.AuthorizeURL != "" {
+		doc.AuthorizationEndpoint = config.AuthorizeURL
+	}
+	if config.TokenURL != "" {
+		doc.TokenEndpoint = config.TokenURL
+	}
+	return doc, nil
 }
 
-// createOAuthConfig creates the OAuth configuration based on available endpoints
+// createOAuthConfig creates the OAuth configuration based on available endpoints.
+//
+// An endpoint the operator pinned (AuthorizeURL or TokenURL) is always used as
+// is. When only one of them is pinned the other is discovered from the issuer,
+// and the pinned one still replaces whatever discovery returned for it; that
+// case keeps the OIDC branch's default scopes when none are configured.
 func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConfig) (*oauth.Config, error) {
 	// Check if we have OAuth endpoints configured
 	if config.AuthorizeURL != "" && config.TokenURL != "" {
@@ -985,6 +1004,19 @@ func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConf
 		return cfg, nil
 	}
 
+	// A lone pinned endpoint gets the same URL check as two pinned ones get in
+	// CreateOAuthConfigManual above.
+	if config.AuthorizeURL != "" {
+		if err := networking.ValidateEndpointURL(config.AuthorizeURL); err != nil {
+			return nil, fmt.Errorf("invalid authorization URL: %w", err)
+		}
+	}
+	if config.TokenURL != "" {
+		if err := networking.ValidateEndpointURL(config.TokenURL); err != nil {
+			return nil, fmt.Errorf("invalid token URL: %w", err)
+		}
+	}
+
 	// Fall back to OIDC discovery
 	slog.Debug("Using OIDC discovery")
 	cfg, err := oauth.CreateOAuthConfigFromOIDC(
@@ -1001,10 +1033,20 @@ func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConf
 	if err != nil {
 		return nil, err
 	}
+
+	// A pinned endpoint wins over the discovered one. Before this, a token URL
+	// pinned without an authorization URL was silently replaced by discovery.
+	if config.AuthorizeURL != "" {
+		cfg.AuthURL = config.AuthorizeURL
+	}
+	if config.TokenURL != "" {
+		cfg.TokenURL = config.TokenURL
+	}
+
 	cfg.ScopeParamName = config.ScopeParamName
-	// cfg.TokenURL came out of the issuer's discovery document. The issuer naming
-	// its own authority stays within the operator's decision to configure it;
-	// naming any other authority does not (CWE-918).
+	// Unless pinned, cfg.TokenURL came out of the issuer's discovery document.
+	// The issuer naming its own authority stays within the operator's decision
+	// to configure it; naming any other authority does not (CWE-918).
 	cfg.TokenEndpointTrusted = config.TokenEndpointTrusted &&
 		networking.AuthorityMatchesAny(cfg.TokenURL, config.TokenURL, issuer)
 	return cfg, nil

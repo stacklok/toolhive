@@ -104,3 +104,33 @@ func TestBuildRemoteAuthFlowConfig_Trust(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckAutoDetectClientSecret(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		clientSecret string
+		tokenURL     string
+		wantErr      bool
+	}{
+		{name: "no secret"},
+		{name: "secret with pinned token URL", clientSecret: "s", tokenURL: "https://idp.example.com/token"},
+		{name: "secret without pinned token URL", clientSecret: "s", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := checkAutoDetectClientSecret(tt.clientSecret, tt.tokenURL)
+			if tt.wantErr {
+				require.Error(t, err)
+				// The advice must work when the challenge carries only
+				// resource_metadata, which the auto-detect path cannot follow.
+				assert.Contains(t, err.Error(), "--remote-auth with --remote-auth-issuer")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

@@ -580,3 +580,66 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 	assert.Equal(t, "none", config.TokenEndpointAuthMethod)
 	assert.Equal(t, callbackPort, config.RegisteredCallbackPort)
 }
+
+// TestHandleDynamicRegistration_KeepsPinnedEndpoints pins that registering a
+// client never replaces an endpoint the operator pinned. Without a
+// pre-discovered registration endpoint the flow re-discovers the issuer's
+// metadata, and the resolver's endpoints are written back over the flow config.
+func TestHandleDynamicRegistration_KeepsPinnedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		pinnedAuthorize = "https://idp.example.com/authorize"
+		pinnedToken     = "https://idp.example.com/token"
+	)
+
+	tests := []struct {
+		name          string
+		authorizeURL  string
+		tokenURL      string
+		wantAuthorize func(issuer string) string
+		wantToken     func(issuer string) string
+	}{
+		{
+			name:          "pinned token URL",
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(issuer string) string { return issuer + "/authorize" },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+		{
+			name:          "pinned authorize URL",
+			authorizeURL:  pinnedAuthorize,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(issuer string) string { return issuer + "/token" },
+		},
+		{
+			name:          "both pinned",
+			authorizeURL:  pinnedAuthorize,
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newDCRDiscoveryServer(t, dcrTestServerConfig{
+				codeChallengeMethodsSupported: []string{"S256"},
+			})
+			config := &OAuthFlowConfig{
+				AuthorizeURL:    tt.authorizeURL,
+				TokenURL:        tt.tokenURL,
+				CallbackPort:    8765,
+				AllowPrivateIPs: true, // loopback test server
+			}
+
+			err := handleDynamicRegistration(context.Background(), server.URL, config)
+			require.NoError(t, err)
+			assert.Equal(t, "cli-registered-client", config.ClientID)
+			assert.Equal(t, tt.wantAuthorize(server.URL), config.AuthorizeURL)
+			assert.Equal(t, tt.wantToken(server.URL), config.TokenURL)
+		})
+	}
+}

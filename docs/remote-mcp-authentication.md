@@ -294,6 +294,63 @@ The validated and normalized resource parameter is sent in both:
 
 ## Security Features
 
+### Private Network Targets
+
+Discovery fetches named by the remote server (the realm issuer,
+`resource_metadata`, `authorization_servers`, well-known metadata, dynamic
+client registration) and RFC 7592 client secret renewal refuse to connect to
+private, loopback and link-local addresses, unless the operator pointed
+ToolHive at an internal server. ToolHive treats the remote server as internal
+when:
+
+- the remote URL's host is `localhost` or a private, loopback or link-local IP
+  literal, or
+- the host name resolves only to such addresses, and the detection request
+  that received the `401` also connected to one. A name that resolves to any
+  public address, or a server that answered from a public address, does not
+  count, so a public server cannot opt in through its own DNS records.
+  This includes dual-stack hosts: an internal name with a private `A` record
+  and a global `AAAA` record is treated as public.
+
+Teredo addresses (`2001::/32`) and NAT64 local-use addresses outside
+`64:ff9b:1::/96` never make a remote internal. ToolHive cannot tell which IPv4
+address they stand for, so it refuses to dial them as private but does not
+trust them as internal either.
+
+**Internal identity providers need `--remote-auth-issuer`.** The exception
+above covers discovery, registration and renewal, but not the token
+exchange and refresh. Those requests may reach a private, loopback or
+link-local token endpoint only when the operator named its host, through
+`--remote-auth-issuer` (or the registry `oauth_config.issuer`) or
+`--remote-auth-token-url`. An internal MCP server whose internal identity
+provider is only auto-discovered therefore gets through discovery and the
+browser login, then fails at the code exchange. Set `--remote-auth-issuer`
+to that identity provider's issuer.
+
+An internal remote that no longer counts as internal under the rules above (a
+name with any public address, including a global `AAAA` record) needs one of
+these workarounds:
+
+- With `thv run`, set `--remote-auth-issuer` as above: the
+  operator-configured issuer's metadata discovery and token exchange are not
+  guarded. Dynamic client registration against an issuer on a private (not
+  loopback) address still follows the remote's classification, so in that
+  case also configure a pre-registered client with `--remote-auth-client-id`.
+- With `thv proxy --remote-auth`, the issuer's metadata discovery follows the
+  remote's classification, so `--remote-auth-issuer` does not help. Pin both
+  `--remote-auth-authorize-url` and `--remote-auth-token-url` instead, with a
+  pre-registered `--remote-auth-client-id`; no discovery runs then.
+- With either command, use the remote's private IP address as the remote URL.
+
+Secret renewal is also allowed to reach a private address when the operator
+configured an issuer (`--remote-auth-issuer` or the registry
+`oauth_config.issuer`) that is itself internal. The issuer named in discovered
+metadata is never used for this decision. Renewal sends the registration
+access token only to a `registration_client_uri` on the host of the
+authorization server the session is bound to (or of the operator-configured
+issuer). If the stored URI is on another host, renewal fails, and once the
+secret has expired ToolHive starts a new login.
+
 ### HTTPS Enforcement
 - All OAuth endpoints must use HTTPS
 - Exception for localhost/127.0.0.1 for development

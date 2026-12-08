@@ -18,10 +18,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -49,6 +52,15 @@ type AuthInfo struct {
 	ResourceMetadata string
 	Error            string
 	ErrorDescription string
+
+	// ReachedPublicAddress reports that a connection made while detecting
+	// these requirements went to an address that is not private, loopback or
+	// link-local. Only DetectAuthenticationFromServer sets it. Callers that
+	// relax the private-IP guard because networking.TargetIsPrivate classified
+	// the configured host as internal must refuse to when this is true: that
+	// classification comes from a separate DNS lookup whose answer the owner of
+	// the name can change between the two lookups.
+	ReachedPublicAddress bool
 }
 
 // AuthServerInfo contains information about a validated authorization server
@@ -106,6 +118,42 @@ func DetectAuthenticationFromServer(ctx context.Context, targetURI string, confi
 	detectCtx, cancel := context.WithTimeout(ctx, config.Timeout)
 	defer cancel()
 
+	// Record where the detection requests actually connected; see
+	// AuthInfo.ReachedPublicAddress.
+	var peers peerRecorder
+	detectCtx = httptrace.WithClientTrace(detectCtx, &httptrace.ClientTrace{GotConn: peers.gotConn})
+
+	authInfo, err := detectAuthentication(detectCtx, targetURI, config)
+	if authInfo != nil {
+		authInfo.ReachedPublicAddress = peers.reachedPublic.Load()
+	}
+	return authInfo, err
+}
+
+// peerRecorder notes whether any connection it is told about went to an
+// address that is not private. Its gotConn method is an httptrace GotConn
+// hook; the detection requests may run on several connections.
+type peerRecorder struct {
+	reachedPublic atomic.Bool
+}
+
+func (p *peerRecorder) gotConn(info httptrace.GotConnInfo) {
+	if !remoteAddrIsPrivate(info.Conn) {
+		p.reachedPublic.Store(true)
+	}
+}
+
+// remoteAddrIsPrivate reports whether conn's peer is an internal TCP address
+// (networking.IsInternalIP). Anything else, including a non-TCP peer, counts as
+// public so the private-IP exception is not granted on an unknown address.
+// newDetectionClient sets no HTTP proxy, so the peer is the target itself.
+func remoteAddrIsPrivate(conn net.Conn) bool {
+	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && networking.IsInternalIP(addr.IP)
+}
+
+// detectAuthentication probes targetURI for authentication requirements.
+func detectAuthentication(detectCtx context.Context, targetURI string, config *Config) (*AuthInfo, error) {
 	// Make a test request to the target server to see if it returns WWW-Authenticate.
 	client := newDetectionClient(config)
 
@@ -531,11 +579,12 @@ type OAuthFlowConfig struct {
 	// AllowPrivateIPs permits the Dynamic Client Registration calls (discovery
 	// fetch and registration POST) to reach private/loopback/link-local
 	// addresses. Callers set it from networking.TargetIsPrivate on the remote
-	// target: when ToolHive is pointed at a private remote the upstream IdP may
-	// legitimately be private too, so its DCR calls must be allowed; otherwise
-	// they are guarded to contain SSRF (CWE-918). This mirrors the
-	// blockPrivateIPs decision the flow already applies to its other discovery
-	// fetches. Defaults to false (guarded).
+	// target, and clear it when detection reached a public address
+	// (AuthInfo.ReachedPublicAddress). When ToolHive is pointed at a private
+	// remote the upstream IdP may legitimately be private too, so its DCR
+	// calls must be allowed; otherwise they are guarded to contain SSRF
+	// (CWE-918). This mirrors the blockPrivateIPs decision the flow already
+	// applies to its other discovery fetches. Defaults to false (guarded).
 	AllowPrivateIPs bool
 
 	// TokenEndpointTrusted reports that the token endpoint's authority was

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -1506,4 +1507,70 @@ func TestNewResourceMetadataTransport_BoundsIdleConnectionPool(t *testing.T) {
 		assert.Equal(t, blockPrivateIPs, transport.DisableKeepAlives,
 			"blockPrivateIPs must disable keep-alive so pooling cannot skip the per-dial SSRF check")
 	}
+}
+
+// fixedPeerConn is a net.Conn whose only behaviour is reporting a peer address.
+type fixedPeerConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c fixedPeerConn) RemoteAddr() net.Addr { return c.remote }
+
+// TestPeerRecorder drives the GotConn hook DetectAuthenticationFromServer
+// installs with the peers a real detection could see, including a public one
+// after a private one, as a DNS answer that changes mid-detection would give.
+// An end-to-end public peer is not reachable from a unit test: the detection
+// client has no dial seam, and test hosts have no bindable public address.
+func TestPeerRecorder(t *testing.T) {
+	t.Parallel()
+
+	loopback := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 443}
+	rfc1918 := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 443}
+	public := &net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 443}
+	teredo := &net.TCPAddr{IP: net.ParseIP("2001:0:4136:e378:8000:63bf:3fff:fdd2"), Port: 443}
+	unix := &net.UnixAddr{Name: "/tmp/sock", Net: "unix"}
+
+	tests := []struct {
+		name              string
+		peers             []net.Addr
+		wantReachedPublic bool
+	}{
+		{name: "no connection"},
+		{name: "loopback only", peers: []net.Addr{loopback}},
+		{name: "private only", peers: []net.Addr{rfc1918, loopback}},
+		{name: "public peer", peers: []net.Addr{public}, wantReachedPublic: true},
+		{name: "private then public", peers: []net.Addr{rfc1918, public}, wantReachedPublic: true},
+		{name: "non-TCP peer counts as public", peers: []net.Addr{unix}, wantReachedPublic: true},
+		// Refused as a dial target, but it may front any public host.
+		{name: "Teredo peer counts as public", peers: []net.Addr{teredo}, wantReachedPublic: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var recorder peerRecorder
+			for _, peer := range tt.peers {
+				recorder.gotConn(httptrace.GotConnInfo{Conn: fixedPeerConn{remote: peer}})
+			}
+			assert.Equal(t, tt.wantReachedPublic, recorder.reachedPublic.Load())
+		})
+	}
+}
+
+// TestDetectAuthenticationFromServer_RecordsPrivatePeer pins that detection
+// against a server it reached on a private (here loopback) address does not
+// report a public peer, so callers may keep the private-IP exception.
+func TestDetectAuthenticationFromServer_RecordsPrivatePeer(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="https://auth.example.com"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	authInfo, err := DetectAuthenticationFromServer(context.Background(), server.URL, nil)
+	require.NoError(t, err)
+	require.NotNil(t, authInfo)
+	assert.False(t, authInfo.ReachedPublicAddress)
 }

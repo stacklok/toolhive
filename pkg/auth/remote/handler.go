@@ -94,7 +94,7 @@ func (h *Handler) Authenticate(ctx context.Context, remoteURL string) (oauth2.To
 
 	// Priority 2: Try to use cached OAuth tokens (if available)
 	if h.config.HasValidCachedTokens() {
-		tokenSource, err := h.tryRestoreFromCachedTokens(ctx, issuer, scopes, authServerInfo)
+		tokenSource, err := h.tryRestoreFromCachedTokens(ctx, issuer, scopes, authServerInfo, allowPrivateIPs)
 		if err != nil {
 			slog.Warn("Failed to restore from cached tokens, will perform fresh OAuth flow", "error", err)
 			h.clearCachedSessionMetadata()
@@ -351,6 +351,15 @@ func (h *Handler) restoreCachedRefreshToken(
 		// operator-configured issuer when authServerInfo is unavailable, and
 		// to the issuer validated against the operator-configured metadata
 		// URL otherwise — never to a bare-token-time guess.
+		//
+		// With only TokenURL pinned, effectiveIssuer does come from discovery
+		// the remote server controls. That is still safe: tokenURL is the
+		// pinned one, so the refresh token (and the client credentials) are
+		// only ever sent to the operator's endpoint. The issuer is recorded in
+		// the bound envelope as a label, and every later restore must match
+		// both envelope.Issuer and envelope.TokenURL (checked below), so a
+		// server that changes its advertised issuer afterwards only forces a
+		// fresh login; it cannot move where the token goes.
 		if h.config.Issuer != "" || h.config.TokenURL != "" {
 			return refreshTokenValue, effectiveIssuer, tokenURL, true, nil
 		}
@@ -404,12 +413,15 @@ func (h *Handler) resolveClientCredentials(ctx context.Context) (clientID, clien
 	return clientID, clientSecret
 }
 
-// tryRestoreFromCachedTokens attempts to create a TokenSource from cached tokens
+// tryRestoreFromCachedTokens attempts to create a TokenSource from cached tokens.
+// targetPrivate is the remote target's private-IP decision made once in
+// discoverIssuerAndScopes; it feeds the guard on client secret renewal.
 func (h *Handler) tryRestoreFromCachedTokens(
 	ctx context.Context,
 	issuer string,
 	scopes []string,
 	authServerInfo *discovery.AuthServerInfo,
+	targetPrivate bool,
 ) (oauth2.TokenSource, error) {
 	// Resolve the refresh token from the secret manager
 	if h.secretProvider == nil {
@@ -428,7 +440,8 @@ func (h *Handler) tryRestoreFromCachedTokens(
 	if h.isSecretExpiredOrExpiringSoon() {
 		slog.Debug("Cached client secret is expiring or expired; attempting renewal before token restore",
 			"expiry", h.config.CachedSecretExpiry)
-		if renewErr := h.renewClientSecret(ctx, effectiveIssuer); renewErr != nil {
+		allowPrivateIPs := h.renewalMayReachPrivate(ctx, targetPrivate)
+		if renewErr := h.renewClientSecret(ctx, effectiveIssuer, allowPrivateIPs); renewErr != nil {
 			slog.Warn("Client secret renewal failed", "error", renewErr)
 			// Hard-fail only when the secret is already past its expiry.
 			// If we are still in the buffer window the existing secret may work.
@@ -545,8 +558,10 @@ func (h *Handler) discoverIssuerAndScopes(
 	// Callers also thread this decision into the DCR flow (see performOAuthFlow),
 	// so it's computed exactly once per Authenticate call rather than being
 	// re-derived from a second, later TargetIsPrivate DNS lookup that could
-	// disagree with this one.
-	allowPrivateIPs := networking.TargetIsPrivate(ctx, remoteURL)
+	// disagree with this one. TargetIsPrivate's own DNS lookup is separate from
+	// the connection that returned authInfo, so a target that actually answered
+	// from a public address never gets the exception, whatever its DNS says now.
+	allowPrivateIPs := !authInfo.ReachedPublicAddress && networking.TargetIsPrivate(ctx, remoteURL)
 	blockPrivateIPs := !allowPrivateIPs
 
 	// Priority 1: Use configured issuer if available. Fetch discovery to populate

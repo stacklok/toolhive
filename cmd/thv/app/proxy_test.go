@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,6 +36,21 @@ func TestValidateProxyMaxRequestBodySize(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+		})
+	}
+}
+
+// TestBuildRemoteAuthFlowConfig_PrivateTarget pins that an internal target
+// keeps the private-IP exception unless detection reached a public address.
+func TestBuildRemoteAuthFlowConfig_PrivateTarget(t *testing.T) {
+	t.Parallel()
+
+	for _, reachedPublic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reachedPublicAddress=%t", reachedPublic), func(t *testing.T) {
+			t.Parallel()
+			flags := RemoteAuthFlags{RemoteAuthClientID: "client"}
+			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", "http://10.0.0.5/mcp", "", reachedPublic)
+			assert.Equal(t, !reachedPublic, cfg.AllowPrivateIPs)
 		})
 	}
 }
@@ -78,7 +94,7 @@ func TestBuildRemoteAuthFlowConfig_Trust(t *testing.T) {
 			t.Parallel()
 
 			flags := tt.flags
-			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", tt.targetURI, tt.operatorIssuer)
+			cfg := buildRemoteAuthFlowConfig(context.Background(), &flags, "", tt.targetURI, tt.operatorIssuer, false)
 
 			assert.Equal(t, tt.wantIssuerTrusted, cfg.IssuerTrusted)
 			assert.Equal(t, tt.wantTokenEndpointTrusted, cfg.TokenEndpointTrusted)

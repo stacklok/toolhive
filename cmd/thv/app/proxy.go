@@ -403,8 +403,14 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 			return nil, fmt.Errorf("cannot specify both OIDC issuer and manual OAuth endpoints - choose one approach")
 		}
 
+		// No detection request runs on this path, so there is no peer address to
+		// veto with (reachedPublicAddress=false) and the private-IP decision
+		// rests on TargetIsPrivate's DNS check alone. That is acceptable here:
+		// the issuer and endpoints are operator input (and DCR uses what the
+		// operator's issuer advertises), not URLs the remote server supplied,
+		// so the remote's DNS cannot steer where they point.
 		flowConfig := buildRemoteAuthFlowConfig(
-			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, remoteAuthFlags.RemoteAuthIssuer,
+			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, remoteAuthFlags.RemoteAuthIssuer, false,
 		)
 
 		result, err := discovery.PerformOAuthFlow(ctx, remoteAuthFlags.RemoteAuthIssuer, flowConfig)
@@ -427,7 +433,8 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 
 		// Perform OAuth flow with discovered configuration
 		// The issuer here is the server-supplied realm, so no operator issuer is passed.
-		flowConfig := buildRemoteAuthFlowConfig(ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, "")
+		flowConfig := buildRemoteAuthFlowConfig(
+			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, "", authInfo.ReachedPublicAddress)
 
 		result, err := discovery.PerformOAuthFlow(ctx, authInfo.Realm, flowConfig)
 		if err != nil {
@@ -453,10 +460,16 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 // from the issuer instead, discovery narrows that trust back down by comparing
 // the discovered authority against the issuer's (CWE-918). A token endpoint the
 // remote server named reaches neither, so it stays guarded.
+//
+// reachedPublicAddress is discovery.AuthInfo.ReachedPublicAddress from
+// auto-detection (false when nothing was detected). A target that answered
+// from a public address is not internal, whatever a later DNS lookup of its
+// name returns, so it never gets the private-IP exception.
 func buildRemoteAuthFlowConfig(
 	ctx context.Context,
 	flags *RemoteAuthFlags,
 	clientSecret, targetURI, operatorIssuer string,
+	reachedPublicAddress bool,
 ) *discovery.OAuthFlowConfig {
 	return &discovery.OAuthFlowConfig{
 		ClientID:             flags.RemoteAuthClientID,
@@ -468,7 +481,7 @@ func buildRemoteAuthFlowConfig(
 		Timeout:              flags.RemoteAuthTimeout,
 		SkipBrowser:          flags.RemoteAuthSkipBrowser,
 		ScopeParamName:       flags.RemoteAuthScopeParamName,
-		AllowPrivateIPs:      networking.TargetIsPrivate(ctx, targetURI),
+		AllowPrivateIPs:      !reachedPublicAddress && networking.TargetIsPrivate(ctx, targetURI),
 		IssuerTrusted:        operatorIssuer != "",
 		TokenEndpointTrusted: flags.RemoteAuthTokenURL != "" || operatorIssuer != "",
 	}

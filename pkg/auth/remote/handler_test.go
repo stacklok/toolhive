@@ -1035,6 +1035,38 @@ func TestResolveClientCredentials(t *testing.T) {
 	}
 }
 
+// TestDiscoverIssuerAndScopes_PublicPeerVetoesPrivateTarget pins that a target
+// which answered detection from a public address never gets the private-IP
+// exception, even when its name now classifies as private. This closes the
+// window where DNS answers differ between detection and classification.
+func TestDiscoverIssuerAndScopes_PublicPeerVetoesPrivateTarget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		reachedPublicAddress bool
+		want                 bool
+	}{
+		{name: "private target reached on a private address", want: true},
+		{name: "private target reached on a public address", reachedPublicAddress: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			authInfo := &discovery.AuthInfo{
+				Type:                 "OAuth",
+				ReachedPublicAddress: tt.reachedPublicAddress,
+			}
+			// An IP literal target classifies as private without DNS; nothing
+			// listens on port 1, so discovery falls through to the derived issuer.
+			_, _, _, allowPrivateIPs, err := (&Handler{config: &Config{}}).discoverIssuerAndScopes(
+				t.Context(), authInfo, "http://127.0.0.1:1/mcp")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, allowPrivateIPs)
+		})
+	}
+}
+
 // TestBuildOAuthFlowConfig_ThreadsAllowPrivateIPs pins that performOAuthFlow's
 // allowPrivateIPs parameter reaches the built OAuthFlowConfig. Without this,
 // a future refactor could silently drop the SSRF-guard decision computed in

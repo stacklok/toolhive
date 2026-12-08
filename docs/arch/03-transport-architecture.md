@@ -498,6 +498,8 @@ Remote MCP servers can require OAuth 2.0 authentication. The architecture uses:
 - `pkg/transport/http.go` - `SetTokenSource` method
 - `pkg/auth/oauth/flow.go` - OAuth flow and TokenSource creation
 
+**Private targets:** discovery and renewal requests whose URLs the remote server supplies are refused on private addresses unless the configured remote is internal: an IP literal or `localhost`, or a name whose every DNS answer is private and whose detection request was answered from a private address (`networking.TargetIsPrivate`, `discovery.AuthInfo.ReachedPublicAddress`). See [Remote MCP Authentication](../remote-mcp-authentication.md#private-network-targets).
+
 ### TLS and CA trust
 
 Outgoing HTTPS clients can use either a **pinned** or an **additive** CA bundle:

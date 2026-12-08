@@ -56,10 +56,6 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event.workflow_run.conclusion == 'success'
-    env:
-      # Mapped to a job-level env var so the Slack step can gate on it: the
-      # `secrets` context is not available in step-level `if:` conditions.
-      SLACK_WEBHOOK: ${{ secrets.SLACK_TOOLHIVE_RELEASE_WEBHOOK_URL }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -143,16 +139,18 @@ jobs:
               assembled in Phase 4) in the `release_notes` field of your
               structured output. That field is the only deliverable; the
               workflow writes it to disk.
-          # Tools: gh/git for read-only data gathering, Task for the expert
-          # subagents (kubernetes-expert, mcp-protocol-expert, oauth-expert,
-          # toolhive-expert, site-reliability-engineer), file tools for reading
-          # the skill and writing the output, WebFetch/context7 for the specs
-          # those experts consult. The extra Bash(...) entries cover the
-          # local code-exploration commands those experts actually run
-          # (grep/find/cat/ls/go doc) without opening up network or
-          # write-capable commands (curl, go get/install, etc.) — this job
-          # runs unattended over PR/issue content it doesn't control, so
-          # Bash stays scoped rather than fully unrestricted.
+          # Tools: only the read-only gh and git subcommands the skill uses,
+          # Task for the expert subagents (kubernetes-expert,
+          # mcp-protocol-expert, oauth-expert, toolhive-expert,
+          # site-reliability-engineer), file tools for reading the skill and
+          # the code, and context7 plus WebFetch limited to spec sites for the
+          # specs those experts consult. The extra Bash(...) entries cover the
+          # local code-exploration commands those experts run
+          # (grep/rg/ls/head/tail/go doc). This job runs
+          # unattended over PR and issue text it doesn't control, and GH_TOKEN
+          # can write pull requests, so there is no general `gh`/`git`, no
+          # WebFetch to arbitrary hosts and no network or write-capable command
+          # (curl, gh api -X, go get/install, etc.).
           #
           # The notes come back through --json-schema structured output rather
           # than a file the model writes. Relying on the model to call Write
@@ -161,7 +159,7 @@ jobs:
           # with the notes only in chat. With a schema, the action fails the
           # step outright if the notes are not returned.
           claude_args: |
-            --allowedTools "Bash(gh *),Bash(git *),Bash(grep *),Bash(rg *),Bash(find *),Bash(cat *),Bash(ls *),Bash(head *),Bash(tail *),Bash(go doc *),Task,Read,Write,Edit,Glob,Grep,TodoWrite,WebFetch,mcp__context7__resolve-library-id,mcp__context7__get-library-docs"
+            --allowedTools "Bash(gh release view *),Bash(gh pr view *),Bash(gh pr list *),Bash(gh pr diff *),Bash(gh issue view *),Bash(gh api repos/stacklok/toolhive/compare/*),Bash(git log *),Bash(git tag *),Bash(git show *),Bash(git diff *),Bash(grep *),Bash(rg *),Bash(ls *),Bash(head *),Bash(tail *),Bash(go doc *),Task,Read,Write,Edit,Glob,Grep,TodoWrite,WebFetch(domain:modelcontextprotocol.io),WebFetch(domain:raw.githubusercontent.com),WebFetch(domain:datatracker.ietf.org),WebFetch(domain:www.rfc-editor.org),WebFetch(domain:openid.net),WebFetch(domain:kubernetes.io),mcp__context7__resolve-library-id,mcp__context7__get-library-docs"
             --max-turns 60
             --json-schema '{"type":"object","properties":{"release_notes":{"type":"string","minLength":1,"description":"The complete final release notes markdown, starting with the H1 title"}},"required":["release_notes"]}'
 
@@ -263,6 +261,18 @@ jobs:
           gh pr comment "$PR" --body-file /tmp/comment.md
           echo "Posted release notes to PR #${PR}"
 
+      - name: Check for a Slack webhook
+        # The `secrets` context is not available in step-level `if:` conditions.
+        # Check the secret here and gate the Slack step on this output, so the
+        # webhook is only in the environment of the steps that use it.
+        id: slack
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_TOOLHIVE_RELEASE_WEBHOOK_URL }}
+        run: |
+          if [ -n "$SLACK_WEBHOOK" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Announce release in Slack
         # Single channel message (no thread): header + the skill's theme summary +
         # a link to the full GitHub release notes. Uses the same incoming-webhook
@@ -271,10 +281,10 @@ jobs:
         # NOTE: SLACK_TOOLHIVE_RELEASE_WEBHOOK_URL currently backs the
         # release-failure alert. If it does not target #toolhive, point this at a
         # #toolhive-specific incoming webhook secret instead.
-        if: ${{ env.SLACK_WEBHOOK != '' }}
+        if: ${{ steps.slack.outputs.configured == 'true' }}
         uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
-          webhook: ${{ env.SLACK_WEBHOOK }}
+          webhook: ${{ secrets.SLACK_TOOLHIVE_RELEASE_WEBHOOK_URL }}
           webhook-type: incoming-webhook
           payload: |
             {

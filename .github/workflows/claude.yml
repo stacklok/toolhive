@@ -80,9 +80,14 @@ jobs:
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         env:
           ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+          # Keep the API key and GitHub tokens out of the environment of the
+          # commands the agent runs (best effort, per the action's docs).
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
           anthropic_api_key: ${{ secrets.STACKLOK_GATEWAY_KEY_CLAUDE_TAG }}
           # Limit preapproved tools; these commands can execute repository code
-          # and are not a sandbox against prompt injection.
+          # and are not a sandbox against prompt injection. The agent reads
+          # issue and pull request text written by anyone, so its GitHub tools
+          # are read-only; it publishes work by pushing commits with git.
           claude_args: >-
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__*"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__issue_read,mcp__github__pull_request_read,mcp__github__get_issue,mcp__github__get_issue_comments,mcp__github__get_pull_request,mcp__github__get_pull_request_files,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_comments,mcp__github__get_pull_request_reviews,mcp__github__get_pull_request_status,mcp__github__get_commit,mcp__github__get_file_contents,mcp__github__list_commits,mcp__github__search_code,mcp__github__search_issues,mcp__github__search_pull_requests"

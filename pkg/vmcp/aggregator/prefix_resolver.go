@@ -66,6 +66,7 @@ func (r *PrefixConflictResolver) ResolveToolConflicts(
 				InputSchema:               tool.InputSchema,
 				OutputSchema:              tool.OutputSchema,
 				Annotations:               tool.Annotations,
+				Meta:                      tool.Meta,
 				BackendID:                 backendID,
 				ConflictResolutionApplied: vmcp.ConflictStrategyPrefix,
 			}

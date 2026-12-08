@@ -401,14 +401,21 @@ type Tool struct {
 	// Per MCP specification, these include readOnlyHint, destructiveHint, etc.
 	Annotations *ToolAnnotations
 
+	// Meta holds non-reserved backend metadata from the tool's _meta field
+	// (optional; nil when absent or when only reserved keys were supplied).
+	// Reserved io.modelcontextprotocol/* and com.stacklok.toolhive/* keys are
+	// stripped at ingestion and again in ListMeta. Treat this map and any
+	// nested values as read-only: cached AggregatedCapabilities views share
+	// Tool values across concurrent requests.
+	Meta map[string]any
+
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
 
 	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
 	// connected. Set only by vMCP itself, never from backend data. It is
-	// rendered only on list items, under SignInMetaKey. If backend tool _meta
-	// is ever passed through to list items, the com.stacklok.toolhive/ keys
-	// must be stripped from it first.
+	// rendered only on list items, under SignInMetaKey, after reserved
+	// com.stacklok.toolhive/* keys have been stripped from Meta.
 	SignIn *SignInMarker
 }
 
@@ -423,16 +430,26 @@ type SignInMarker struct {
 	Provider string
 }
 
-// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
-// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+// ListMeta returns the _meta a list item for t carries: a copy of t.Meta with
+// reserved io.modelcontextprotocol/* and com.stacklok.toolhive/* keys stripped
+// via mcp.StripReservedMeta, overlaid with vMCP's authoritative SignInMetaKey
+// entry as {"server": ..., "provider": ...} when t.SignIn is set.
+//
+// Returns nil when neither yields any entries so wire serializers omit _meta.
+// t.Meta is never mutated.
 func (t Tool) ListMeta() map[string]any {
+	meta := mcp.StripReservedMeta(t.Meta)
 	if t.SignIn == nil {
-		return nil
+		return meta
 	}
-	return map[string]any{SignInMetaKey: map[string]any{
+	if meta == nil {
+		meta = make(map[string]any, 1)
+	}
+	meta[SignInMetaKey] = map[string]any{
 		"server":   t.SignIn.Server,
 		"provider": t.SignIn.Provider,
-	}}
+	}
+	return meta
 }
 
 // ToolAnnotations describes behavioral hints for a tool.

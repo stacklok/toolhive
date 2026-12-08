@@ -189,7 +189,14 @@ func (s *Server) callBindingListItems(
 		if s.optimizerFactory != nil {
 			return []json.RawMessage{}, nil
 		}
-		return renderListItems(caps.Tools, modernToolFromDomain)
+		return renderListItems(caps.Tools, func(t vmcp.Tool) (any, error) {
+			wireTool, err := modernToolFromDomain(t)
+			if err != nil {
+				return nil, err
+			}
+			s.annotateScopeTool(&wireTool)
+			return wireTool, nil
+		})
 	case "prompts/list":
 		return renderListItems(caps.Prompts, func(p vmcp.Prompt) (any, error) {
 			return modernPromptFromDomain(p), nil

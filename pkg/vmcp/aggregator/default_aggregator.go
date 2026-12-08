@@ -392,6 +392,7 @@ func (a *defaultAggregator) resolveConflicts(
 					InputSchema:  tool.InputSchema,
 					OutputSchema: tool.OutputSchema,
 					Annotations:  tool.Annotations,
+					Meta:         tool.Meta,
 					BackendID:    backendID,
 				}
 			}
@@ -489,6 +490,7 @@ func (a *defaultAggregator) MergeCapabilities(
 				InputSchema:  resolvedTool.InputSchema,
 				OutputSchema: resolvedTool.OutputSchema,
 				Annotations:  resolvedTool.Annotations,
+				Meta:         resolvedTool.Meta,
 				BackendID:    resolvedTool.BackendID,
 				SignIn:       resolvedTool.SignIn,
 			})

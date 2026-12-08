@@ -414,10 +414,18 @@ func TestInitAndQueryCapabilities_RecoversFromMethodNotFound(t *testing.T) {
 			fb: &fakeBackend{
 				advertiseTools:     true,
 				advertiseResources: true,
-				tools:              []mcp.Tool{helloTool},
-				resources:          []mcp.Resource{greetResource},
+				tools: []mcp.Tool{
+					{
+						Name: "hello",
+						Meta: mcp.NewMetaFromMap(map[string]any{
+							"io.example/activityTitle": "Listing items",
+						}),
+					},
+					{Name: "plain"},
+				},
+				resources: []mcp.Resource{greetResource},
 			},
-			wantTools:        1,
+			wantTools:        2,
 			wantResources:    1,
 			wantPrompts:      0,
 			wantToolsCalls:   1,
@@ -431,6 +439,13 @@ func TestInitAndQueryCapabilities_RecoversFromMethodNotFound(t *testing.T) {
 				assert.Equal(t, greetResource.Description, got.Description)
 				assert.Equal(t, greetResource.MIMEType, got.MimeType)
 				assert.Equal(t, "fake-backend", got.BackendID)
+
+				byName := map[string]vmcp.Tool{}
+				for _, tool := range caps.Tools {
+					byName[tool.Name] = tool
+				}
+				assert.Equal(t, map[string]any{"io.example/activityTitle": "Listing items"}, byName["hello"].Meta)
+				assert.Nil(t, byName["plain"].Meta)
 			},
 		},
 		{

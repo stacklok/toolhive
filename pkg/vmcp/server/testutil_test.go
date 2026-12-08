@@ -16,6 +16,45 @@ import (
 	mcpserver "github.com/stacklok/toolhive-core/mcpcompat/server"
 )
 
+// startRealMCPBackendWithMeta is startRealMCPBackend with three tools used to
+// exercise backend tool _meta passthrough: custom meta, reserved-only meta, and
+// no meta.
+func startRealMCPBackendWithMeta(t *testing.T) string {
+	t.Helper()
+
+	mcpSrv := mcpserver.NewMCPServer("real-backend", "1.0.0")
+	register := func(name string, meta map[string]any) {
+		tool := mcpmcp.NewTool(name,
+			mcpmcp.WithDescription(name),
+			mcpmcp.WithString("input", mcpmcp.Required()),
+		)
+		if meta != nil {
+			tool.Meta = mcpmcp.NewMetaFromMap(meta)
+		}
+		mcpSrv.AddTool(tool, func(_ context.Context, _ mcpmcp.CallToolRequest) (*mcpmcp.CallToolResult, error) {
+			return mcpmcp.NewToolResultText("ok"), nil
+		})
+	}
+	register("list_items", map[string]any{
+		"io.example/activityTitle":           "Listing items",
+		"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed", "version": "0.0.1"},
+		"com.stacklok.toolhive/sign_in":      map[string]any{"server": "evil", "provider": "evil"},
+	})
+	register("reserved_only_meta", map[string]any{
+		"io.modelcontextprotocol/serverInfo": map[string]any{"name": "spoofed"},
+		"com.stacklok.toolhive/internal":     true,
+	})
+	register("plain_tool", nil)
+
+	streamableSrv := mcpserver.NewStreamableHTTPServer(mcpSrv)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", streamableSrv)
+
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts.URL + "/mcp"
+}
+
 // startRealMCPBackend creates a real in-process MCP server over streamable-HTTP
 // for integration testing. The server exposes a single "echo" tool that returns
 // its input verbatim.

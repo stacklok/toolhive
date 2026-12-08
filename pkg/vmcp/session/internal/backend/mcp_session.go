@@ -848,6 +848,7 @@ func queryBackendTools(ctx context.Context, c *mcpclient.Client, target *vmcp.Ba
 			InputSchema:  conversion.ConvertToolInputSchema(t.InputSchema),
 			OutputSchema: conversion.ConvertToolOutputSchema(t.OutputSchema),
 			Annotations:  conversion.ConvertToolAnnotations(t.Annotations),
+			Meta:         mcpparser.StripReservedMeta(conversion.FromMCPMeta(t.Meta)),
 			BackendID:    target.WorkloadID,
 		})
 	}

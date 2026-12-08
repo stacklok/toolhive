@@ -23,6 +23,7 @@ import (
 	"errors"
 	"log/slog"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -432,7 +433,7 @@ type Config struct {
 	// CallTool to. Set the same resolver on the transport's ServerConfig so
 	// per-request MCP events are built for it too. It has no effect when
 	// AuditConfig is nil. See audit.WithActorResolver.
-	AuditActorResolver audit.ActorResolver
+	AuditActorResolver coreaudit.ActorResolver
 
 	// HealthMonitorConfig configures backend health monitoring. The core builds, starts, and
 	// (via Close) stops the monitor from it, filters capabilities with it, and exposes it via

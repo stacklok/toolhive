@@ -975,9 +975,9 @@ giving it an actor resolver: `audit.WithActorResolver(resolver)` on
 `audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
 vMCP, `AuditActorResolver` on `server.Config`, or on both
 `server.ServerConfig` and `core.Config` when it calls `core.New` and
-`server.Serve` directly. The resolver, an
-`audit.ActorResolver func(ctx context.Context) (coreaudit.Actor, bool)`, maps
-the caller to a toolhive-core audit `Actor`:
+`server.Serve` directly. The resolver, toolhive-core's
+`coreaudit.ActorResolver func(ctx context.Context) (coreaudit.Actor, bool)`,
+maps the caller to a toolhive-core audit `Actor`:
 
 ```go
 cfg.AuditActorResolver = func(ctx context.Context) (coreaudit.Actor, bool) {
@@ -997,7 +997,8 @@ works when the audit middleware wraps the authentication middleware, as in
 the vMCP. There, an `Actor` that the authentication middleware stores in its
 own context never reaches the auditor. An embedder whose authentication
 middleware runs outside the audit middleware and stores the `Actor` with
-toolhive-core's `audit.ContextWithActor` can use `audit.ContextActorResolver`.
+toolhive-core's `coreaudit.ContextWithActor` can use toolhive-core's
+`coreaudit.ContextActorResolver`.
 
 In builder mode every event is built with toolhive-core's
 `audit.EventBuilder` and passes toolhive-core's `audittest` conformance
@@ -1035,8 +1036,9 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
 - Any other request with no valid `Actor` writes **no event**. toolhive-core's
   `stacklok.audit.event.errors` counter counts it with reason `no_actor`, and
   nothing is logged per request: an unresolved actor is a resolver defect,
-  which the embedder's own tests should catch. An invalid `Actor` (the zero
-  `Actor`, or a non-anonymous one with no user id) counts as none, and so
+  which the embedder's own tests should catch. An `Actor` for which toolhive-core's
+  `Actor.Valid` reports false (the zero `Actor`, or a non-anonymous one with
+  no user id) counts as none, and so
   does a resolver panic, which is recovered: the first is logged at ERROR with
   the event type and a stack trace, and later ones at DEBUG, so a resolver
   that always panics cannot flood the operator log. A resolver that returns an

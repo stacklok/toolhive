@@ -177,7 +177,7 @@ type ServerConfig struct {
 	// builder mode. Set the same resolver on core.Config.AuditActorResolver so
 	// composite-tool workflow events are built for the same actor. It has no
 	// effect when AuditConfig is nil. See audit.WithActorResolver.
-	AuditActorResolver audit.ActorResolver
+	AuditActorResolver coreaudit.ActorResolver
 
 	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
 	// auditor writes in builder mode. It needs AuditActorResolver and has no

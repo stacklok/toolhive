@@ -73,7 +73,7 @@ func populatedLegacyConfig(t *testing.T) *Config {
 // tests; its output is never inspected here.
 func stubSubjectEnricher(context.Context) map[string]string { return nil }
 
-// stubActorResolver is a non-nil audit.ActorResolver for the field-mapping
+// stubActorResolver is a non-nil coreaudit.ActorResolver for the field-mapping
 // tests; it is never called here.
 func stubActorResolver(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
 

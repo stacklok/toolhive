@@ -18,7 +18,7 @@ type Option func(*options)
 type options struct {
 	subjectEnricher SubjectEnricher
 	logger          *slog.Logger
-	actorResolver   ActorResolver
+	actorResolver   coreaudit.ActorResolver
 	refusalLimiter  *coreaudit.RefusalLimiter
 }
 

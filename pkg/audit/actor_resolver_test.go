@@ -107,7 +107,7 @@ func newHandlerLogger() (*slog.Logger, *syncBuffer) {
 
 // newBuilderAuditor returns an Auditor in builder mode with resolver, writing
 // to the returned buffer.
-func newBuilderAuditor(t *testing.T, cfg *Config, resolver ActorResolver, opts ...Option) (*Auditor, *syncBuffer) {
+func newBuilderAuditor(t *testing.T, cfg *Config, resolver coreaudit.ActorResolver, opts ...Option) (*Auditor, *syncBuffer) {
 	t.Helper()
 	logger, buf := newHandlerLogger()
 	opts = append([]Option{WithLogger(logger), WithActorResolver(resolver)}, opts...)
@@ -187,7 +187,7 @@ func TestAuditor_ResolverIsOnlyActorSource(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		resolver     ActorResolver
+		resolver     coreaudit.ActorResolver
 		wantSubjects map[string]any // nil: no event
 	}{
 		{
@@ -200,8 +200,8 @@ func TestAuditor_ResolverIsOnlyActorSource(t *testing.T) {
 			resolver: func(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false },
 		},
 		{
-			name:     "ContextActorResolver returns the context's actor",
-			resolver: ContextActorResolver,
+			name:     "coreaudit.ContextActorResolver returns the context's actor",
+			resolver: coreaudit.ContextActorResolver,
 			wantSubjects: map[string]any{
 				coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser),
 				SubjectKeyUserID:                  "outer-user",
@@ -246,7 +246,7 @@ func TestAuditor_ActorResolverPanicOrInvalidActor(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		resolver  ActorResolver
+		resolver  coreaudit.ActorResolver
 		wantPanic bool
 	}{
 		{name: "resolver panics", resolver: panickingTestResolver, wantPanic: true},
@@ -658,7 +658,7 @@ func TestNewAuditor_RefusalLimiterNeedsActorResolver(t *testing.T) {
 // newBuilderAuditorWithLimiter returns an Auditor in builder mode writing to
 // the returned buffer, with a refusal limiter on the same logger when
 // withLimiter is set. The limiter is closed when the test ends.
-func newBuilderAuditorWithLimiter(t *testing.T, resolver ActorResolver, withLimiter bool) (*Auditor, *syncBuffer) {
+func newBuilderAuditorWithLimiter(t *testing.T, resolver coreaudit.ActorResolver, withLimiter bool) (*Auditor, *syncBuffer) {
 	t.Helper()
 	logger, buf := newHandlerLogger()
 	opts := []Option{WithLogger(logger), WithActorResolver(resolver)}

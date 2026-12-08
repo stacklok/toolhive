@@ -267,7 +267,7 @@ func TestServer_AuditRefusalLimiterReachesRequestAuditor(t *testing.T) {
 		return coreaudit.NewUserActor(identity.Subject, "https://issuer.example.com"), true
 	}
 
-	newServer := func(t *testing.T, resolver audit.ActorResolver) (*Server, *syncBuffer, *coreaudit.RefusalLimiter) {
+	newServer := func(t *testing.T, resolver coreaudit.ActorResolver) (*Server, *syncBuffer, *coreaudit.RefusalLimiter) {
 		t.Helper()
 		ctrl := gomock.NewController(t)
 		var logBuf syncBuffer

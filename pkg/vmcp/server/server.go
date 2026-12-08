@@ -257,7 +257,7 @@ type Config struct {
 	// auditor; the resolver, called with the identity attached, is how the
 	// Actor reaches it. It is set from Go only and has no effect when
 	// AuditConfig is nil. See audit.WithActorResolver.
-	AuditActorResolver audit.ActorResolver
+	AuditActorResolver coreaudit.ActorResolver
 
 	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
 	// auditor writes in builder mode. The embedder builds one limiter per

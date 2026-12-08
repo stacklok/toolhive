@@ -11,33 +11,21 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
-// ActorResolver maps the caller of an audited request to the toolhive-core
-// audit Actor its events are written for, and reports false when there is
-// none. Set it with WithActorResolver, which describes how the auditor uses
-// it.
+// WithActorResolver puts the auditor in builder mode, with resolver, a
+// toolhive-core audit.ActorResolver, as the source of each event's Actor.
+// Without it the auditor is in identity mode: subjects come from the
+// request's identity, with user "anonymous" when there is none.
 //
-// The resolver reads the authenticated caller with auth.IdentityFromContext.
-// The auditor attaches the identity it resolved to ctx before the call, so
-// this holds when the audit middleware wraps the auth middleware.
-//
-// It runs once per audited event, on the request path, so it must be fast,
-// must not block, and must be safe for concurrent use: workflow step events
-// call it from parallel goroutines.
-type ActorResolver func(ctx context.Context) (coreaudit.Actor, bool)
-
-// ContextActorResolver is an ActorResolver that returns the Actor stored in
-// the context with toolhive-core's audit.ContextWithActor. It suits an
-// embedder whose authentication middleware stores the Actor and runs outside
-// the audit middleware. When the audit middleware wraps the authentication
-// middleware, as in the vMCP, an Actor stored inside it never reaches the
-// auditor's context; map the identity to an Actor in a resolver instead.
-func ContextActorResolver(ctx context.Context) (coreaudit.Actor, bool) {
-	return coreaudit.ActorFromContext(ctx)
-}
-
-// WithActorResolver puts the auditor in builder mode. Without it the auditor
-// is in identity mode: subjects come from the request's identity, with user
-// "anonymous" when there is none.
+// The resolver reads the authenticated caller with auth.IdentityFromContext:
+// the auditor attaches the identity it resolved to ctx before the call, so
+// this holds when the audit middleware wraps the auth middleware. When it
+// does, as in the vMCP, an Actor the auth middleware stores with
+// toolhive-core's audit.ContextWithActor never reaches the auditor's context,
+// so toolhive-core's audit.ContextActorResolver suits only an embedder whose
+// authentication runs outside the audit middleware. The resolver runs once
+// per audited event, on the request path, so it must be fast, must not
+// block, and must be safe for concurrent use: workflow step events call it
+// from parallel goroutines.
 //
 // In builder mode every event is built with toolhive-core's
 // audit.EventBuilder and passes its conformance checks. The resolver is the
@@ -50,10 +38,10 @@ func ContextActorResolver(ctx context.Context) (coreaudit.Actor, bool) {
 // Actor writes no event; toolhive-core's stacklok.audit.event.errors counter
 // counts it with reason no_actor.
 //
-// An Actor that is not valid (the zero Actor, or a non-anonymous Actor with
-// no user id) counts as no actor, and so does a panic in the resolver, which
-// is recovered: the first is logged at ERROR with a stack trace and later ones
-// at DEBUG, so a resolver that panics on every request cannot flood the
+// An Actor that is not valid by Actor.Valid (the zero Actor, or a
+// non-anonymous Actor with no user id) counts as no actor, and so does a
+// panic in the resolver, which is recovered: the first is logged at ERROR
+// with a stack trace and later ones at DEBUG, so a resolver that panics on every request cannot flood the
 // operator log. An anonymous Actor is valid but fits only a denied or error
 // event: for any other outcome the builder writes nothing and counts it with
 // reason anonymous_invalid_outcome, so a resolver should report no actor
@@ -61,7 +49,7 @@ func ContextActorResolver(ctx context.Context) (coreaudit.Actor, bool) {
 // either way. A nil resolver is ignored.
 //
 // docs/middleware.md ("Builder mode") describes the event shape in full.
-func WithActorResolver(resolver ActorResolver) Option {
+func WithActorResolver(resolver coreaudit.ActorResolver) Option {
 	return func(o *options) {
 		if resolver != nil {
 			o.actorResolver = resolver
@@ -105,7 +93,7 @@ func WithRefusalLimiter(limiter *coreaudit.RefusalLimiter) Option {
 // eventBuilder holds what an auditor in builder mode builds its events with.
 type eventBuilder struct {
 	builder  *coreaudit.EventBuilder
-	resolver ActorResolver
+	resolver coreaudit.ActorResolver
 	// resolverPanics bounds the log of resolver panics.
 	resolverPanics *panicLog
 }
@@ -155,12 +143,7 @@ func (b *eventBuilder) actor(ctx context.Context) (actor coreaudit.Actor, ok boo
 		}
 	}()
 	actor, ok = b.resolver(ctx)
-	if !ok {
-		return coreaudit.Actor{}, false
-	}
-	// ActorFromContext applies toolhive-core's validity rule, which the
-	// Actor type does not export on its own.
-	if _, valid := coreaudit.ActorFromContext(coreaudit.ContextWithActor(context.Background(), actor)); !valid {
+	if !ok || !actor.Valid() {
 		return coreaudit.Actor{}, false
 	}
 	return actor, true

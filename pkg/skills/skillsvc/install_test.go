@@ -931,7 +931,7 @@ func TestSameInstallSource(t *testing.T) {
 		{"local build and registry-qualified local build", "my-skill:latest", "ghcr.io/me/my-skill:v1", true},
 		{"registry-qualified local build and remote OCI", "ghcr.io/me/my-skill:v1", "ghcr.io/test/my-skill:v1", false},
 		{"git trailing slash", "git://github.com/org/repo/", "git://github.com/org/repo", true},
-		{"git host and owner case", "git://GitHub.com/Org/Repo#v1", "git://github.com/org/repo#v2", true},
+		{"git host and owner case", "git://GitHub.com/Org/Repo@v1", "git://github.com/org/repo@v2", true},
 		{"git case differs on unknown host", "git://git.example.com/Org/repo", "git://git.example.com/org/repo", false},
 		{"unknown existing reference", "", "ghcr.io/test/my-skill:v1", true},
 		{"unknown new reference", "ghcr.io/test/my-skill:v1", "", true},

@@ -671,10 +671,10 @@ github.com/spiffe/go-spiffe/v2 v2.10.0 h1:NtsyMvT62Gfw4ROT4hGQU8fnH4H7m8DA4MKzu6
 github.com/spiffe/go-spiffe/v2 v2.10.0/go.mod h1:I6aOFf4fUqV35U4zIpJxEqTcvbkeY/yjGP+l+tpmXbo=
 github.com/stacklok/toolhive-catalog v0.20261123.0 h1:awQVTw13u0iMjf4WGMdujj5Lb4BKPO5qB5kbUEYWw/E=
 github.com/stacklok/toolhive-catalog v0.20261123.0/go.mod h1:vYx6nGD2lmcm38P0p9JEh4T6DNRN76Dd8fErfHLpQhk=
-github.com/stacklok/toolhive-core v0.0.65-0.20261208172125-a306407807b1 h1:quIgCBhBLWvH87YXxS9FlPd7IyPm59c3PPQDakxWGOo=
-github.com/stacklok/toolhive-core v0.0.65-0.20261208172125-a306407807b1/go.mod h1:Qp6UhodFK4qwBaUKnuUsElsXXxZb8Lk7vYTOUMe8Kj0=
-github.com/stacklok/toolhive-core/redisconn v0.0.64 h1:9fPHCNDZEYhgSlDhsLQdtvoQM54VYfYll1pb+qZK43U=
-github.com/stacklok/toolhive-core/redisconn v0.0.64/go.mod h1:HGcr8rCS3a8O4VCnFuWbQOQws5Iq9JEGOkU/H7TRpC0=
+github.com/stacklok/toolhive-core v0.0.65 h1:aT8INRfSpzz6uA6nW1g6fy/oj2gJ+uhiTegz5BPSybQ=
+github.com/stacklok/toolhive-core v0.0.65/go.mod h1:Qp6UhodFK4qwBaUKnuUsElsXXxZb8Lk7vYTOUMe8Kj0=
+github.com/stacklok/toolhive-core/redisconn v0.0.65 h1:GHc1TZ2XYZnXJS1baq6LAzxR0nygZPiI1AfTZwwHPdg=
+github.com/stacklok/toolhive-core/redisconn v0.0.65/go.mod h1:HGcr8rCS3a8O4VCnFuWbQOQws5Iq9JEGOkU/H7TRpC0=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
 github.com/stretchr/objx v0.5.3 h1:jmXUvGomnU1o3W/V5h2VEradbpJDwGrzugQQvL0POH4=
 github.com/stretchr/objx v0.5.3/go.mod h1:rDQraq+vQZU7Fde9LOZLr8Tax6zZvy4kuNKF+QYS+U0=

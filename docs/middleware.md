@@ -888,7 +888,7 @@ mode writes the differences described in
     - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400 because it carries no parsed MCP message is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
     - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
 
-    A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend. Neither does the vMCP loopback Host guard's 403, which is deliberately not marked: only an authenticated caller reaches it, and it refuses the request's Host, not an authorization decision.
+    The vMCP loopback Host guard's 403 is denied with no reason too. A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
   - `operation_id`: on an `admitted_after_expiry` event, the operation ID from the token's `mcp_tool_call` entry, which names the call the message belongs to
 - `data`: Captured request/response data (only present if enabled)
@@ -928,8 +928,12 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
   different one.
 - It must be fast, must not block, and must be safe for concurrent use:
   composite-tool workflow steps call it from parallel goroutines. A panic is
-  recovered and logged at ERROR with the event type and a stack trace, and
-  the event is still written without the enricher's subjects.
+  recovered, and the event is still written without the enricher's subjects.
+  In identity mode every panic is logged at ERROR with the event type and a
+  stack trace. In [builder mode](#builder-mode-embedder-supplied-actor) the
+  first panic of each auditor is logged that way and later ones at DEBUG,
+  bounded separately from the actor resolver's panics. The logged panic value
+  is cut to 256 bytes.
 - Returned keys are added to `subjects`. Empty keys and values are dropped.
   The keys the auditor writes itself (`user`, `user_id`, `client_name`,
   `client_version`) are reserved: the enricher can neither overwrite nor
@@ -1014,7 +1018,8 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
 - A request that a check inside the audit middleware refused and marked (the
   token validator's 401s, `invalid_token`; the authorization middleware's and
   the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
-  refusals; the vMCP scope challenge, with no reason) is a **refusal**: one
+  refusals; the vMCP scope challenge and loopback Host guard, with no reason)
+  is a **refusal**: one
   event with outcome `denied`, the marked reason in `metadata.extra.reason`
   (absent for a refusal with no reason), and a `local` source, since behind a
   proxy the connection address does not tell callers apart. It is built for
@@ -1041,10 +1046,13 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
   caller it cannot name. The request is served either way.
 - Besides the identity-mode keys, `metadata.extra` can carry `schema_version`
   (always), `reason`, `request_id` (from the context, as in identity mode),
-  and on refusal summaries `suppressed` and `suppressed_by_type` (see the
-  limiter below). An event toolhive-core splits because its delegation chain
-  does not fit in one line also carries `part`, `parts`, `cause` and
-  `hop_offset`.
+  `truncated` (each value toolhive-core's builder cut or dropped to keep the
+  line within its size limit, with its field and original length), and on
+  refusal summaries `suppressed` and `suppressed_by_type` (see the limiter
+  below). A non-refusal event that toolhive-core splits because its
+  delegation chain does not fit in one line carries `part`, `parts` and
+  `hop_offset` on every event of the set, and `cause`, the first event's
+  audit id, on each continuation. A refusal is never split.
 - The resolver runs once per event, on the request path: it must be fast,
   must not block, and must be safe for concurrent use.
 
@@ -1052,6 +1060,10 @@ Any caller, an unauthenticated one included, can cause refusals, so an
 embedder can bound them with toolhive-core's `audit.RefusalLimiter`:
 `audit.WithRefusalLimiter(limiter)` on `audit.NewAuditorWithTransport`, or
 `AuditRefusalLimiter` on the vMCP's `server.Config` or `server.ServerConfig`.
+Without a limiter, every refusal is written. Either way every other event,
+the anonymous `error` events among them, is written directly to the
+auditor's logger every time, so a flood of 401s cannot suppress it.
+
 With a limiter:
 
 - Refusals by one actor of one type and reason on one target (its type and
@@ -1062,15 +1074,14 @@ With a limiter:
   authenticated caller is accountable, so every target appears. The limiter
   holds windows for at most 10,000 keys (`audit.MaxRefusalKeys`); while it
   holds that many, refusals for new keys are written with no bound.
-- Anonymous refusals share one budget of 100 lines a minute. The events past
-  it are counted in one overflow summary, type
-  `audit.anonymous_refusal.overflow`, outcome `denied`, anonymous, with
-  `metadata.extra.suppressed` (the total) and `suppressed_by_type` (the count
-  per event type).
+- Anonymous refusals share one budget of 100 lines a minute: at most 99
+  refusal events, then one overflow summary when the minute ends that counts
+  the rest. The summary has type `audit.anonymous_refusal.overflow`, outcome
+  `denied` and an anonymous actor, with `metadata.extra.suppressed` (the
+  total) and `suppressed_by_type` (the count per event type, naming at most
+  32 types and counting the rest under `other`).
 
-Without a limiter, every refusal is written. Every other event, the anonymous `error` events among
-them, is written directly to the auditor's logger every time, so a flood of
-401s cannot suppress it.
+Setting up the limiter:
 
 - The embedder builds one limiter per process, on the same logger it passes
   as the audit logger (the limiter writes refusals and summaries with its own

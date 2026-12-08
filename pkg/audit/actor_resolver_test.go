@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -810,35 +811,80 @@ func TestAuditor_BuilderModeStreamOpen(t *testing.T) {
 	})
 }
 
-// TestAuditor_ResolverPanicLogIsBounded installs a global slog default to read
-// the panic log, so it does not run in parallel.
+// TestAuditor_CallbackPanicLogsAreBounded installs a global slog default to
+// read the panic logs, so it does not run in parallel.
 //
 //nolint:paralleltest // installs a global slog default
-func TestAuditor_ResolverPanicLogIsBounded(t *testing.T) {
+func TestAuditor_CallbackPanicLogsAreBounded(t *testing.T) {
 	var logs syncBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	auditor, _ := newBuilderAuditor(t, &Config{Component: "test"}, panickingTestResolver)
-	for range 3 {
+	// The resolver panics for a request with no identity; for an
+	// authenticated one it returns an actor and the enricher panics.
+	resolver := func(ctx context.Context) (coreaudit.Actor, bool) {
+		if _, ok := auth.IdentityFromContext(ctx); !ok {
+			panic("resolver boom")
+		}
+		return userResolver(ctx)
+	}
+	auditor, _ := newBuilderAuditor(t, &Config{Component: "test"}, resolver, WithSubjectEnricher(panickingTestEnricher))
+	for range 2 {
 		serveBuilder(auditor, statusHandler(http.StatusUnauthorized), newToolsCallRequest())
 	}
+	for range 3 {
+		serveBuilder(auditor, innerAuthAs(builderTestIdentity())(statusHandler(http.StatusOK)), newToolsCallRequest())
+	}
 
-	var entries []map[string]any
+	entries := map[any][]map[string]any{}
 	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
 		var entry map[string]any
 		require.NoError(t, json.Unmarshal([]byte(line), &entry))
-		if entry["msg"] == "audit actor resolver panicked; event has no actor" {
-			entries = append(entries, entry)
+		entries[entry["msg"]] = append(entries[entry["msg"]], entry)
+	}
+	for msg, want := range map[string]struct {
+		count int
+		panic string
+	}{
+		"audit actor resolver panicked; event has no actor":       {2, "resolver boom"},
+		"audit subject enricher panicked; extra subjects dropped": {3, "boom"},
+	} {
+		got := entries[msg]
+		require.Len(t, got, want.count, msg)
+		assert.Equal(t, "ERROR", got[0]["level"], "%s: the first panic of each callback is an ERROR", msg)
+		assert.Contains(t, got[0], "stack", "%s: the first panic is logged with a stack trace", msg)
+		for _, entry := range got[1:] {
+			assert.Equal(t, "DEBUG", entry["level"], "%s: later panics do not flood the operator log", msg)
+			assert.NotContains(t, entry, "stack")
+		}
+		for _, entry := range got {
+			assert.Equal(t, want.panic, entry["panic"])
 		}
 	}
-	require.Len(t, entries, 3)
-	assert.Equal(t, "ERROR", entries[0]["level"])
-	assert.Contains(t, entries[0], "stack", "the first panic is logged with a stack trace")
-	for _, entry := range entries[1:] {
-		assert.Equal(t, "DEBUG", entry["level"], "later panics do not flood the operator log")
-		assert.NotContains(t, entry, "stack")
-		assert.Equal(t, "resolver boom", entry["panic"])
+}
+
+// TestPanicLog_CapsValue installs a global slog default to read the log, so
+// it does not run in parallel.
+//
+//nolint:paralleltest // installs a global slog default
+func TestPanicLog_CapsValue(t *testing.T) {
+	var logs syncBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	long := strings.Repeat("x", maxPanicValueBytes+44)
+	for _, value := range []any{long, errors.New("callback failed"), "short"} {
+		(*panicLog)(nil).log(t.Context(), "panic", EventTypeHTTPRequest, value)
 	}
+
+	var got []any
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		got = append(got, entry["panic"])
+	}
+	assert.Equal(t, []any{long[:maxPanicValueBytes], "callback failed", "short"}, got,
+		"a long value is cut, an error logs its message, a short value is unchanged")
 }

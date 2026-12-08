@@ -262,8 +262,9 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		keyProvider bool
 		audience    string
 		ctxUser     string
-		// marker, when set, is injected as an audit middleware wrapping the
-		// validator injects it.
+		// marker, when set, is placed in the request context as the audit
+		// middleware wrapping the validator would, so the test can read back
+		// the refusal mark.
 		marker *mcp.AuthzDenialMarker
 	}
 	bound := setup{embedded: true, keyProvider: true, audience: audience}

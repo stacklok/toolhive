@@ -2327,8 +2327,10 @@ where HTTP headers can still be written. Modern calls use the same renderer afte
 protocol and argument validation. The standard response is HTTP 403 with the full
 scope requirement and gateway protected-resource metadata. The forced
 `tool-result` mode returns HTTP 200 with an error result and authentication
-metadata. It sets the existing denial marker so that the audit outcome remains
-`denied`.
+metadata. Both encodings set the existing denial marker, with no reason, before
+the rendering is chosen, so the audit outcome is `denied` with no
+`denial_reason`, and an auditor with an actor resolver records the request as a
+refusal.
 
 Opt-in `auto` selects tool-result encoding for exact configured client name/version
 profiles and HTTP 403 for everything else. Legacy initialization captures bounded

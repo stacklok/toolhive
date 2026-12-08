@@ -245,11 +245,13 @@ type authzDenialMarkerContextKey struct{}
 //   - the token validator (pkg/auth), for every 401 it answers, with Reason
 //     DenialReasonInvalidToken;
 //   - the authorization middleware (pkg/authz), for every request its policy
-//     check refuses, with Reason DenialReasonPolicyDenied, and for a request
-//     it refuses with 400 before message-level authorization could run, such
-//     as a client response or a POST reaching authz without parsing
-//     middleware, with no Reason; without the marker that 400 would be
-//     audited as a generic failure;
+//     check refuses, with Reason DenialReasonPolicyDenied, and, with no
+//     Reason, for a request it refuses with 400 before message-level
+//     authorization could run, such as a client response or a POST reaching
+//     authz without parsing middleware (without the marker that 400 would be
+//     audited as a generic failure), and for a request it refuses with 400
+//     because the arguments it would authorize hold a number a float64 round
+//     trip changes (ArgumentsHaveInexactNumber);
 //   - the vMCP's authorization gate (pkg/vmcp/server), for a call its policy
 //     refuses, with Reason DenialReasonPolicyDenied, and its scope challenge,
 //     with no Reason;

@@ -89,6 +89,45 @@ and the user guide's
 an agent to a subset of its own user's objects needs narrower credentials from
 the backend itself, such as a token scoped to one repository.
 
+### Numbers authorization cannot read exactly
+
+Authorizers read every JSON number in a request's arguments as a 64-bit
+floating-point value: Cedar converts that value to a `decimal`, and the HTTP
+PDP authorizer (`httpv1`) re-encodes it in the PORC it sends. The MCP server,
+however, receives the request's original bytes. For a number that does not
+survive that reading, such as the integer 9007199254740993 (above 2^53, read as
+9007199254740992) or 0.10000000000000000001 (read as 0.1), a policy would
+decide on one value while a backend that parses numbers exactly executes
+another.
+
+When authorization is enabled, the authorization middleware therefore refuses
+a request that hands its arguments to the authorizer (`tools/call`, including
+the tool a `call_tool` meta-tool names, and `prompts/get`) when a number in its
+`params.arguments` is changed by that reading. This holds even when no policy
+reads that argument: a `tools/call` carrying a 64-bit ID such as a snowflake ID,
+or a nanosecond timestamp, as a JSON number is refused. Numbers elsewhere in
+`params`, such as a numeric `_meta.progressToken`, are not checked, and neither
+are requests that hand the authorizer no arguments: `resources/read`,
+`resources/subscribe`, `skills/get`, `completion/complete`, list operations,
+`find_tool`, and protocol messages such as `ping` and notifications. The
+refusal is HTTP 400 with JSON-RPC error `-32600` (`Invalid Request`) and the
+request's id, before any authorizer or the backend sees the request, and it is
+recorded by the audit middleware as a denial. ToolHive logs one warning,
+`rejected invalid MCP JSON-RPC message` with `reason=inexact_number` and the
+method; the number itself is not logged. It applies to Cedar and `httpv1`
+alike. A number whose shortest decimal form reads back unchanged, such as
+`0.1`, `1e2`, `1.0` or `9007199254740992`, is not affected. A number literal
+longer than 1 KiB is refused without being compared; no number that reads back
+unchanged needs that many characters. Without authorization, nothing is checked
+and such a request is forwarded unchanged.
+
+Virtual MCP does not refuse these requests: it decodes each request and
+re-encodes the arguments it sends to the backend, so its Cedar policies and the
+backend act on the same rounded value.
+
+Clients should send large integer IDs, and any value that needs more than about
+15 significant digits, as JSON strings.
+
 ### Virtual MCP parity
 
 Virtual MCP (`vmcp`) enforces the same Cedar policies through its core admission
@@ -1460,8 +1499,12 @@ JSON numbers become Cedar `decimal` values, so compare them with the decimal
 methods (`greaterThan`, `lessThanOrEqual`, and so on) and `decimal("...")`
 literals. The `<`, `<=`, `>` and `>=` operators do not accept decimals and raise
 an error on one. ToolHive reads every JSON number as a 64-bit floating-point
-value first, so a number with more than about 15 significant digits may be
-rounded, and the rules below apply to the rounded value.
+value first, and the rules below apply to that value. A request to a `thv run`
+proxy whose arguments hold a number that this reading would change, such as the
+integer 9007199254740993 (above 2^53, read as 9007199254740992) or
+0.10000000000000000001 (read as 0.1), is refused before any policy runs; see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly).
+Numbers such as `0.1`, `1e2` and `1.0` are not affected.
 
 A tool call made from a vMCP code-mode script (`execute_tool_script`) follows
 the same rules. Before the call is authorized, its arguments are encoded as
@@ -1477,8 +1520,11 @@ invalid byte with U+FFFD, so the policy and the backend both see the replaced
 value.
 
 Because a script's integers become JSON numbers, an integer above 2^53 reaches
-the policy and the backend rounded to the nearest 64-bit float, exactly as it
-does over HTTP. Pass large integer IDs from a script as strings. An integer
+the policy and the backend rounded to the nearest 64-bit float, so both act on
+the same rounded value. A `thv run` proxy instead forwards the original bytes
+to the backend, so it refuses such a request (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)).
+Pass large integer IDs from a script as strings. An integer
 beyond the 64-bit integer range is passed as a string, so a decimal method or
 `<` comparison on it is an evaluation error, and the request is denied.
 
@@ -1912,6 +1958,16 @@ Otherwise, those fields will not be present in the PORC, which may cause:
 Each PDP implementation handles missing context fields differently. Consult your
 PDP's documentation to understand how it treats missing fields in authorization
 decisions.
+
+**Numeric precision**: Numbers in `context.mcp.args` are 64-bit floating-point
+values re-encoded by ToolHive, not the client's original text. A request whose
+arguments hold a number that this would change, such as an integer above 2^53,
+is refused with `-32600` before the PDP is called (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)),
+so a PDP never decides on a rounded value the backend would read differently.
+The refusal applies whether or not `include_args` is set.
+Clients that need large integer IDs or high-precision decimals should send them
+as JSON strings, and PDP policies should compare them as strings.
 
 **Recommendation**: Start with both options disabled (the default) and only enable
 them when your policies explicitly require those fields. This minimizes the data

@@ -205,6 +205,27 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 	http.Error(w, "Invalid or malformed MCP request", http.StatusBadRequest)
 }
 
+// rejectInexactNumber refuses a request whose arguments hold a number a
+// float64 round trip changes, with the -32600 Invalid Request and HTTP 400 the
+// parser answers an ambiguous member with. The number is caller-chosen and is
+// not logged; the warning names the cause so an operator can tell a client to
+// send such values as JSON strings.
+func rejectInexactNumber(w http.ResponseWriter, r *http.Request, parsedRequest *mcp.ParsedMCPRequest) {
+	slog.WarnContext(r.Context(), "rejected invalid MCP JSON-RPC message",
+		"reason", "inexact_number", "method", parsedRequest.Method)
+	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok {
+		marker.Denied = true
+	}
+	id, err := mcp.ConvertToJSONRPC2ID(parsedRequest.ID)
+	if err != nil {
+		id = jsonrpc2.ID{}
+	}
+	_ = mcp.WriteJSONRPCError(w, http.StatusBadRequest, &jsonrpc2.Response{
+		ID:    id,
+		Error: jsonrpc2.NewError(mcp.CodeInvalidRequest, "Invalid Request"),
+	})
+}
+
 // Middleware creates an HTTP middleware that authorizes MCP requests.
 // This middleware extracts the MCP message from the request, determines the feature,
 // operation, and resource ID, and authorizes the request using the configured authorizer.
@@ -335,8 +356,8 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// For non-list, non-tool operations, perform authorization using parsed data.
 		// These carry no tool annotations.
 		authorizeAndServe(w, r, a,
-			featureOp.Feature, featureOp.Operation,
-			parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+			parsedRequest, featureOp.Feature, featureOp.Operation,
+			parsedRequest.ResourceID, parsedRequest.Arguments, next)
 	})
 }
 
@@ -517,20 +538,31 @@ func authorizeDerivedAndServe(
 // for tools/call before calling it. It handles both the unauthorized response and
 // the successful serve path, so callers do not need to do either after calling
 // this.
+//
+// args, taken from params.arguments, are the only request numbers an authorizer
+// reads, and it reads each as a float64 while the backend parses the original
+// bytes. A number a float64 round trip changes (an integer above 2^53, say)
+// would be authorized as one value and executed as another, so a request whose
+// arguments hold one is refused before the authorizer runs. Requests that hand
+// the authorizer no arguments are not scanned.
 func authorizeAndServe(
 	w http.ResponseWriter,
 	r *http.Request,
 	a authorizers.Authorizer,
+	parsedRequest *mcp.ParsedMCPRequest,
 	feature authorizers.MCPFeature,
 	operation authorizers.MCPOperation,
-	msgID interface{},
 	resourceID string,
 	args map[string]interface{},
 	next http.Handler,
 ) {
+	if args != nil && mcp.ArgumentsHaveInexactNumber(parsedRequest.Params) {
+		rejectInexactNumber(w, r, parsedRequest)
+		return
+	}
 	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, resourceID, args)
 	if err != nil || !authorized {
-		handleUnauthorized(w, r, msgID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 	next.ServeHTTP(w, r)
@@ -579,8 +611,8 @@ func handleToolsCall(
 		if input.ToolName != "" {
 			// call_tool: authorize the real backend tool name, with its annotations.
 			authorizeAndServe(w, withToolCallAnnotations(r, annotations, input.ToolName), a,
-				featureOp.Feature, featureOp.Operation,
-				parsedRequest.ID, input.ToolName, input.Parameters, next)
+				parsedRequest, featureOp.Feature, featureOp.Operation,
+				input.ToolName, input.Parameters, next)
 			return
 		}
 		// find_tool: allow through but filter the tools list in the response so
@@ -601,8 +633,8 @@ func handleToolsCall(
 
 	// Normal tool: inject annotations and authorize.
 	authorizeAndServe(w, withToolCallAnnotations(r, annotations, parsedRequest.ResourceID), a,
-		featureOp.Feature, featureOp.Operation,
-		parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+		parsedRequest, featureOp.Feature, featureOp.Operation,
+		parsedRequest.ResourceID, parsedRequest.Arguments, next)
 }
 
 // Factory middleware type constant

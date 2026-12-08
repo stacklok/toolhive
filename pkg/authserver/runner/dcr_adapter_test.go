@@ -171,7 +171,7 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 		ClientSecret:            "dcr-issued-secret",
 		TokenEndpointAuthMethod: "client_secret_basic",
 	}
-	out := applyResolutionToOAuth2Config(cfg, res)
+	out := applyResolutionToOAuth2Config(cfg, &dcr.Request{}, res)
 	assert.Equal(t, "dcr-issued-secret", out.ClientSecret)
 	// The negotiated auth method must be carried through so newBaseOAuth2Provider
 	// presents credentials the way the upstream registered the client (issue #5865).
@@ -180,8 +180,57 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 	assert.Equal(t, "", cfg.TokenEndpointAuthMethod, "caller's cfg must not be mutated")
 
 	// nil resolution is a no-op rather than a crash.
-	unchanged := applyResolutionToOAuth2Config(cfg, nil)
+	unchanged := applyResolutionToOAuth2Config(cfg, nil, nil)
 	assert.Equal(t, cfg, unchanged)
+}
+
+// TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied pins that a
+// token endpoint left to discovery keeps the operator-configured dial policy
+// only when it shares an authority with the request's DiscoveryURL or
+// RegistrationEndpoint, the test dcr.verifyViaTokenEndpoint applies. A token
+// endpoint the operator configured is never marked.
+func TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	const discoveryURL = "http://127.0.0.1:18001/.well-known/oauth-authorization-server"
+	tests := map[string]struct {
+		req          *dcr.Request
+		endpoint     string
+		wantSupplied bool
+	}{
+		"discovered on another loopback authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18002/token", wantSupplied: true,
+		},
+		"discovered on the discovery authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18001/token",
+		},
+		"discovered on the registration endpoint authority": {
+			req:      &dcr.Request{RegistrationEndpoint: "https://idp.example.com/register"},
+			endpoint: "https://idp.example.com/token",
+		},
+		"discovered on another public authority": {
+			req:      &dcr.Request{DiscoveryURL: "https://idp.example.com/.well-known/oauth-authorization-server"},
+			endpoint: "https://tokens.example.com/token", wantSupplied: true,
+		},
+		"configured by the operator": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL, TokenEndpoint: "http://127.0.0.1:18002/token"},
+			endpoint: "http://127.0.0.1:18002/token",
+		},
+		"nil request": {
+			endpoint: "http://127.0.0.1:18001/token", wantSupplied: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := upstream.OAuth2Config{TokenEndpoint: tc.endpoint}
+			out := applyResolutionToOAuth2Config(cfg, tc.req, &dcr.Resolution{ClientID: "c", TokenEndpoint: tc.endpoint})
+			assert.Equal(t, tc.wantSupplied, out.TokenEndpointServerSupplied)
+			assert.False(t, cfg.TokenEndpointServerSupplied, "caller's cfg must not be mutated")
+		})
+	}
 }
 
 // TestDCRResolution_PreservesOmitScopeOnRefresh pins that a DCR-registered
@@ -219,7 +268,7 @@ func TestDCRResolution_PreservesOmitScopeOnRefresh(t *testing.T) {
 	}, false)
 	require.NoError(t, err)
 
-	out := applyResolutionToOAuth2Config(*cfg, res)
+	out := applyResolutionToOAuth2Config(*cfg, &dcr.Request{}, res)
 	assert.True(t, out.OmitScopeOnRefresh)
 	assert.Equal(t, "dcr-issued-secret", out.ClientSecret,
 		"sanity: the resolution was applied")

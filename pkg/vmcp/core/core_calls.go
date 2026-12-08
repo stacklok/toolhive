@@ -106,7 +106,7 @@ func (c *coreVMCP) CallTool(
 	// advertised includes accessible composites, so an advertised workflow still
 	// resolves here and falls through to the composite branch below. Note this
 	// also rejects RouteTool's "{workloadID}.{toolName}" alias
-	// (router/session_router.go:105) for a direct call: an alias is never an
+	// (router.ResolveToolRef) for a direct call: an alias is never an
 	// advertised name. That alias exists for workflow step definitions and keeps
 	// working there, inside the composer.
 	if tool == nil {
@@ -129,7 +129,7 @@ func (c *coreVMCP) CallTool(
 		return executeComposite(ctx, identity, engine, def, argsCopy)
 	}
 
-	// Backend tool: route through a session router bound to the fresh table. The
+	// Backend tool: route by the fresh table's entry for the advertised name. The
 	// backend client translates the advertised name to the backend's capability
 	// name internally (client.go:772), mirroring the legacy tool handler.
 	// The sign-in tool is not in the routing table and never reaches its backend:
@@ -147,12 +147,16 @@ func (c *coreVMCP) CallTool(
 		}
 		return result, nil
 	}
-	target, err := router.NewSessionRouter(agg.RoutingTable).RouteTool(ctx, name)
-	if err != nil {
-		if errors.Is(err, router.ErrToolNotFound) {
-			return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
-		}
-		return nil, fmt.Errorf("routing tool %q: %w", name, err)
+	// An exact lookup, not RouteTool: name was authorized as the advertised
+	// tool of tool.BackendID, and RouteTool reads a dotted name as a step
+	// reference, so an advertised "stripe.charge" of backend notes would be
+	// routed to backend stripe's "charge" past that authorization.
+	var target *vmcp.BackendTarget
+	if agg.RoutingTable != nil {
+		target = agg.RoutingTable.Tools[name]
+	}
+	if target == nil {
+		return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
 	}
 	if err := checkCallBinding(ctx, identity, name, target); err != nil {
 		return nil, err

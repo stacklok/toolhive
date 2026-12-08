@@ -5,6 +5,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,8 @@ import (
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	clientmocks "github.com/stacklok/toolhive/pkg/vmcp/client/mocks"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
+	discoverymocks "github.com/stacklok/toolhive/pkg/vmcp/discovery/mocks"
 	vmcpmocks "github.com/stacklok/toolhive/pkg/vmcp/mocks"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
 )
@@ -596,12 +599,35 @@ backends:
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 
-	backends, client, registry, err := discoverBackends(t.Context(), cfg)
+	backends, unregistered, client, registry, err := discoverBackends(t.Context(), cfg)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 	assert.NotNil(t, registry)
-	// Static mode: one backend discovered.
+	// Static mode: one backend discovered, and every configured backend is registered.
 	assert.Len(t, backends, 1)
+	assert.Empty(t, unregistered)
+}
+
+// TestUnregisteredMembers covers the group members dynamic discovery left out
+// (no URL, conversion failed), which Serve reserves in the registry so a
+// composite step naming one is never resolved to another backend's tool.
+func TestUnregisteredMembers(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	members := discoverymocks.NewMockDiscoverer(ctrl)
+	members.EXPECT().ListWorkloadsInGroup(gomock.Any(), "g").Return([]discovery.TypedWorkload{
+		{Name: "notes"}, {Name: "stripe"},
+	}, nil)
+
+	got, err := unregisteredMembers(t.Context(), members, "g", []vmcp.Backend{{ID: "notes"}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"stripe"}, got)
+
+	failing := discoverymocks.NewMockDiscoverer(ctrl)
+	failing.EXPECT().ListWorkloadsInGroup(gomock.Any(), "g").Return(nil, errors.New("boom"))
+	_, err = unregisteredMembers(t.Context(), failing, "g", nil)
+	require.ErrorContains(t, err, "boom")
 }
 
 // TestRunDiscovery_KubernetesGroupNotFound exercises the Kubernetes-specific branch

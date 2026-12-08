@@ -120,6 +120,13 @@ spec:
 #### tool (Phase 1)
 Execute a backend tool. The `tool` field must be in format `workload.tool_name`.
 
+When `workload` is a workload in the group, the step only ever calls a tool of
+that workload, even when that workload is unavailable or still coming up: a tool
+that another workload advertises under the literal name `workload.tool_name` is
+never used. If the workload has no such tool, the composite tool is left out of
+`tools/list`. When another workload advertises the literal name, vMCP logs a
+warning once, naming the composite, the step and that workload.
+
 ```yaml
 - id: deploy
   type: tool

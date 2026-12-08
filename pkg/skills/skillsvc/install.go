@@ -357,21 +357,25 @@ func (s *service) forcedSourceChange(
 }
 
 // sameInstallSource reports whether two install references name the same
-// source: the same repository and path for git references, the same registry
-// and repository for registry-qualified OCI references (tags and digests
-// differ between versions), and the local OCI store for any registry-less
-// reference or any tag the store marks as a local build, since local builds are
-// tagged freely and may carry a registry-qualified tag so they can be pushed.
-// An empty reference — a
-// record written before references were stored, or content supplied directly
-// by the caller — matches anything, as there is no source to compare.
+// source: the same repository and path for git references, and the same
+// registry and repository for registry-qualified OCI references (tags and
+// digests differ between versions). A new reference that names the local OCI
+// store — registry-less, or a tag the store marks as a local build, which may
+// be registry-qualified so it can be pushed — counts as the same source as
+// any installed OCI skill, since its content is the user's own build. The
+// installed record is classified by its reference alone, because the store's
+// local-build markers change after install (a build is deleted, or a tag is
+// pulled or rebuilt over): a registry-less installed reference is a local
+// build, and only a local build replaces it. An empty reference — a record
+// written before references were stored, or content supplied directly by the
+// caller — matches anything, as there is no source to compare.
 func (s *service) sameInstallSource(ctx context.Context, existingRef, newRef string) bool {
 	return sameInstallSourceWith(existingRef, newRef, func(ref string) bool { return s.isLocalOCIRef(ctx, ref) })
 }
 
-// sameInstallSourceWith is sameInstallSource with the local-store test for an
-// OCI reference supplied by the caller.
-func sameInstallSourceWith(existingRef, newRef string, isLocal func(string) bool) bool {
+// sameInstallSourceWith is sameInstallSource with the local-store test for the
+// new OCI reference supplied by the caller.
+func sameInstallSourceWith(existingRef, newRef string, isLocalNew func(string) bool) bool {
 	if existingRef == "" || newRef == "" || existingRef == newRef {
 		return true
 	}
@@ -379,9 +383,11 @@ func sameInstallSourceWith(existingRef, newRef string, isLocal func(string) bool
 	if existingGit || newGit {
 		return existingGit && newGit && sameGitSource(existingRef, newRef)
 	}
-	existingLocal, newLocal := isLocal(existingRef), isLocal(newRef)
-	if existingLocal || newLocal {
-		return existingLocal && newLocal
+	if isLocalNew(newRef) {
+		return true
+	}
+	if !oci.IsRegistryReference(existingRef) {
+		return false
 	}
 	return !repositoryMoved(existingRef, newRef)
 }
@@ -399,18 +405,23 @@ func sameGitSource(a, b string) bool {
 }
 
 // normalizeGitURL reduces a clone URL to the form used to compare
-// repositories: no userinfo, a lowercase host, no trailing slash or ".git"
-// suffix, and, on hosts known to treat owner and repository names
-// case-insensitively, a lowercase path. Other hosts keep the path's case.
+// repositories: no userinfo, a lowercase host that keeps a non-default port,
+// no trailing slash or ".git" suffix, and, on hosts known to treat owner and
+// repository names case-insensitively, a lowercase path. Other hosts keep the
+// path's case.
 func normalizeGitURL(raw string) string {
 	trimmed := strings.TrimSuffix(strings.TrimRight(raw, "/"), ".git")
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
 		return trimmed
 	}
-	host := strings.ToLower(u.Hostname())
+	hostname := strings.ToLower(u.Hostname())
+	host := hostname
+	if port := u.Port(); port != "" && (u.Scheme != "https" || port != "443") && (u.Scheme != "http" || port != "80") {
+		host += ":" + port
+	}
 	repoPath := strings.TrimRight(u.Path, "/")
-	switch host {
+	switch hostname {
 	case "github.com", "gitlab.com", "bitbucket.org":
 		repoPath = strings.ToLower(repoPath)
 	}

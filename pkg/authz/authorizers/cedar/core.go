@@ -601,7 +601,9 @@ func (a *Authorizer) GetEntityFactory() *EntityFactory {
 // default group entity type — see ConfigOptions.GroupEntityType) require that
 // group parent entities are included in the entity map. See #4768 for the group
 // parent wiring that will set these up via CreatePrincipalEntity.
-// - entities: Optional Cedar entity map with attributes
+// - entities: Optional Cedar entity map with attributes. It is merged with the
+// configured entities: for a UID present in both, the parents are unioned and
+// a configured attribute or tag wins over a request one with the same key.
 func (a *Authorizer) IsAuthorized(
 	principal, action, resource string,
 	contextMap map[string]interface{},
@@ -670,21 +672,13 @@ func (a *Authorizer) evaluate(
 		Context:   contextRecord,
 	}
 
-	// Use the provided entities if available, otherwise use the default entities
+	// Use the provided entities if available, otherwise use the default entities.
+	// Request entities are merged into the configured ones (see mergeEntities), so
+	// an entity defined in entities_json keeps its attributes and parents when the
+	// request builds an entity with the same UID.
 	entityMap := a.entities
 	if len(entities) > 0 && entities[0] != nil {
-		// Merge the request entities with the default entities
-		// This allows policies to reference both the request-specific entities
-		// and any global entities defined in the authorizer
-		mergedEntities := make(cedar.EntityMap)
-		for k, v := range a.entities {
-			mergedEntities[k] = v
-		}
-		for k, v := range entities[0] {
-			mergedEntities[k] = v
-		}
-
-		entityMap = mergedEntities
+		entityMap = mergeEntities(a.entities, entities[0])
 	}
 
 	// Debug logging for authorization
@@ -1592,7 +1586,9 @@ func (a *Authorizer) toolRequest(
 	// Read tool annotations from context and include in resource attributes.
 	// Annotations are merged first so that the standard attributes ("name",
 	// "operation", "feature") always take precedence and cannot be overwritten
-	// by annotation keys — intentionally or accidentally.
+	// by annotation keys — intentionally or accidentally. An attribute declared
+	// for this Tool in entities_json still wins over all of them (see
+	// mergeEntities).
 	resourceMetadata, _ := authorizers.ResourceMetadataFromContext(ctx)
 	annotationAttrs := authorizers.AnnotationsToMap(resourceMetadata.Annotations)
 

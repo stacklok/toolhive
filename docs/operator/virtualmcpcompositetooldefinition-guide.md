@@ -120,6 +120,13 @@ spec:
 #### tool (Phase 1)
 Execute a backend tool. The `tool` field must be in format `workload.tool_name`.
 
+When `workload` is a workload in the group, the step only ever calls a tool of
+that workload, even when that workload is unavailable or still coming up: a tool
+that another workload advertises under the literal name `workload.tool_name` is
+never used. If the workload has no such tool, the composite tool is left out of
+`tools/list`. When another workload advertises the literal name, vMCP logs a
+warning once, naming the composite, the step and that workload.
+
 ```yaml
 - id: deploy
   type: tool
@@ -136,10 +143,15 @@ Request user input during workflow execution.
   type: elicitation
   message: "Deploy to production? This will affect live users."
   schema:
-    type: boolean
+    type: object
+    properties:
+      proceed:
+        type: boolean
+    required: [proceed]
   timeout: 5m
-  defaultResponse: false
 ```
+
+**Schema**: `schema` must be the flat object the MCP specification allows for elicitation: `type: object` with `properties` (plus optional `required`, `title`, `description`, `$schema`, `$comment` and a boolean `additionalProperties`). Each property is a primitive: a `string` (optional `format`, `pattern`, `minLength`, `maxLength`), a `number` or `integer` (optional `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`), a `boolean`, a string `enum` (optional `enumNames`, or `oneOf` options of `{const, title}`), or an `array` whose `items` is a string `enum` or `anyOf` options of `{const, title}`. Properties may carry `title`, `description`, `default`, `examples`, `deprecated` and `$comment`. `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` outside those enum forms, and nested objects are rejected, and the schema may be at most 100 KiB, with at most 1 KiB of `pattern` values in total. A schema that breaks these rules fails validation when the configuration is loaded, which fails the whole VirtualMCPServer or composite tool definition, not just that step. To fix one, inline any `$ref` and flatten nested objects into top-level primitive properties.
 
 **Handling decline, cancel and timeout**: Use `onDecline` and `onCancel` to choose what happens when the user does not accept. Each takes an `action` of `abort`, `skip_remaining` or `continue`. The default is `abort`. When the step's own `timeout` expires, `onCancel` applies. If the workflow timeout or the client's request deadline ends while the step waits, the workflow is reported as a timeout or failure instead.
 
@@ -920,7 +932,7 @@ The CRD includes comprehensive validation:
 - Required type field
 
 ### Duration Validation
-- Pattern: `^([0-9]+(\.[0-9]+)?(ms|s|m|h))+$`
+- Pattern: `^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`, plus a CEL `duration()` check that rejects values beyond Go's range
 - Examples: `30s`, `5m`, `1h30m`
 
 ## Best Practices

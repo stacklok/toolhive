@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/auth/discovery"
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 const (
@@ -1035,6 +1038,38 @@ func TestResolveClientCredentials(t *testing.T) {
 	}
 }
 
+// TestDiscoverIssuerAndScopes_PublicPeerVetoesPrivateTarget pins that a target
+// which answered detection from a public address never gets the private-IP
+// exception, even when its name now classifies as private. This closes the
+// window where DNS answers differ between detection and classification.
+func TestDiscoverIssuerAndScopes_PublicPeerVetoesPrivateTarget(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		reachedPublicAddress bool
+		want                 bool
+	}{
+		{name: "private target reached on a private address", want: true},
+		{name: "private target reached on a public address", reachedPublicAddress: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			authInfo := &discovery.AuthInfo{
+				Type:                 "OAuth",
+				ReachedPublicAddress: tt.reachedPublicAddress,
+			}
+			// An IP literal target classifies as private without DNS; nothing
+			// listens on port 1, so discovery falls through to the derived issuer.
+			_, _, _, allowPrivateIPs, err := (&Handler{config: &Config{}}).discoverIssuerAndScopes(
+				t.Context(), authInfo, "http://127.0.0.1:1/mcp")
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, allowPrivateIPs)
+		})
+	}
+}
+
 // TestBuildOAuthFlowConfig_ThreadsAllowPrivateIPs pins that performOAuthFlow's
 // allowPrivateIPs parameter reaches the built OAuthFlowConfig. Without this,
 // a future refactor could silently drop the SSRF-guard decision computed in
@@ -1054,4 +1089,436 @@ func TestBuildOAuthFlowConfig_ThreadsAllowPrivateIPs(t *testing.T) {
 	flowConfig = h.buildOAuthFlowConfig([]string{"openid"}, nil, false)
 	assert.False(t, flowConfig.AllowPrivateIPs,
 		"allowPrivateIPs=false must reach OAuthFlowConfig.AllowPrivateIPs")
+}
+
+// TestCheckStaticClientSecretDestination covers which configurations may send a
+// statically configured client secret: only those where the operator chose the
+// token endpoint, directly or through the issuer.
+func TestCheckStaticClientSecretDestination(t *testing.T) {
+	t.Parallel()
+
+	resolvedFromFile := &Config{ClientID: "client", ClientSecretFile: "/secret"}
+	resolvedFromFile.SetResolvedClientSecret("from-file")
+
+	tests := []struct {
+		name    string
+		config  *Config
+		wantErr bool
+	}{
+		{name: "no secret", config: &Config{ClientID: "client"}},
+		{name: "secret with issuer", config: &Config{ClientSecret: "s", Issuer: "https://idp.example.com"}},
+		{name: "secret with token URL", config: &Config{ClientSecret: "s", TokenURL: "https://idp.example.com/token"}},
+		{name: "secret with only an authorize URL", config: &Config{
+			ClientSecret: "s", AuthorizeURL: "https://idp.example.com/authorize"}, wantErr: true},
+		{name: "secret without issuer or token URL", config: &Config{ClientSecret: "s"}, wantErr: true},
+		{name: "resolved secret without issuer or token URL", config: resolvedFromFile, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := (&Handler{config: tt.config}).checkStaticClientSecretDestination()
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--remote-auth-issuer")
+				// API and registry users configure the same fields by name, and
+				// CLI users cannot add a flag to an existing workload.
+				assert.Contains(t, err.Error(), "oauth_config.issuer")
+				assert.Contains(t, err.Error(), "oauth_config.token_url")
+				assert.Contains(t, err.Error(), "run it again")
+				assert.NotContains(t, err.Error(), "from-file", "error must not echo the secret")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestAuthenticate_StaticSecretNeverReachesDiscoveredEndpoints is the
+// regression test for the static client secret leak: with a static secret and
+// no operator-chosen issuer or token URL, Authenticate refuses before running
+// any discovery, so no server-named endpoint is contacted. The cached-token
+// case covers the refresh path, where resolveClientCredentials would hand the
+// static secret to the discovered token endpoint even with a cached DCR client.
+func TestAuthenticate_StaticSecretNeverReachesDiscoveredEndpoints(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		cachedTokens bool
+	}{
+		{name: "fresh login"},
+		{name: "restore from cached refresh token", cachedTokens: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var otherHits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/mcp" {
+					// Discovery documents and the token endpoint.
+					otherHits.Add(1)
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+"http://"+r.Host+`"`)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			t.Cleanup(server.Close)
+
+			config := &Config{ClientID: "client", ClientSecret: "static-secret"}
+			handler := NewHandler(config)
+			if tt.cachedTokens {
+				refreshToken, err := encodeCachedRefreshToken("refresh-token", server.URL, server.URL+"/token")
+				require.NoError(t, err)
+				config.CachedRefreshTokenRef = "refresh-ref"
+				config.CachedClientID = "cached-dcr-client"
+				handler.SetSecretProvider(newTestSecretProvider(t, map[string]string{"refresh-ref": refreshToken}))
+			}
+
+			tokenSource, err := handler.Authenticate(t.Context(), server.URL+"/mcp")
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "--remote-auth-token-url")
+			assert.Nil(t, tokenSource)
+			assert.Zero(t, otherHits.Load(), "no discovery or token request may be made")
+		})
+	}
+}
+
+// TestCrossHostMetadata_StaticSecretOnlyReachesPinnedTokenURL runs discovery
+// against a server-supplied issuer whose metadata names authorization and
+// token endpoints on another host (as an attacker, or a Google- or
+// Cognito-style provider, would). A static secret without an operator-chosen
+// token endpoint is refused before anything reaches those endpoints; with a
+// pinned token URL the flow keeps the pin, so the secret goes only there.
+// Public clients (client ID only, DCR, CIMD) get the discovered endpoints
+// exactly as before.
+func TestCrossHostMetadata_StaticSecretOnlyReachesPinnedTokenURL(t *testing.T) {
+	t.Parallel()
+
+	const pinnedToken = "https://idp.example.com/token"
+
+	tests := []struct {
+		name          string
+		config        *Config
+		cimdSupported bool
+		wantErr       bool
+		wantToken     string // empty means the cross-host discovered one
+		wantCIMD      bool
+		// onePinned means the flow config keeps only the pin, and the flow
+		// discovers the other endpoint from the issuer.
+		onePinned bool
+	}{
+		{
+			name:    "static secret without issuer or token URL",
+			config:  &Config{ClientID: "client", ClientSecret: "static-secret"},
+			wantErr: true,
+		},
+		{
+			name: "static secret with pinned token URL",
+			config: &Config{
+				ClientID: "client", ClientSecret: "static-secret", TokenURL: pinnedToken,
+			},
+			wantToken: pinnedToken,
+			onePinned: true,
+		},
+		{name: "public client with client ID only", config: &Config{ClientID: "public-client"}},
+		{name: "DCR client", config: &Config{}},
+		{name: "CIMD client", config: &Config{}, cimdSupported: true, wantCIMD: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The cross-host authorization server: a second listener, so a
+			// different authority from the issuer's.
+			var crossHostHits atomic.Int32
+			crossHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				crossHostHits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(crossHost.Close)
+
+			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				issuer := "http://" + r.Host
+				switch {
+				case r.URL.Path == "/mcp":
+					w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+issuer+resourceMetadataPath+`"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				case r.URL.Path == resourceMetadataPath:
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"resource":              issuer,
+						"authorization_servers": []string{issuer},
+					})
+				case strings.HasPrefix(r.URL.Path, "/.well-known/"):
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"issuer":                                issuer,
+						"authorization_endpoint":                crossHost.URL + "/authorize",
+						"token_endpoint":                        crossHost.URL + "/token",
+						"registration_endpoint":                 crossHost.URL + "/register",
+						"client_id_metadata_document_supported": tt.cimdSupported,
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(remote.Close)
+
+			handler := NewHandler(tt.config)
+
+			if tt.wantErr {
+				tokenSource, err := handler.Authenticate(t.Context(), remote.URL+"/mcp")
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "--remote-auth-issuer")
+				assert.Contains(t, err.Error(), "--remote-auth-token-url")
+				assert.Nil(t, tokenSource)
+				assert.Zero(t, crossHostHits.Load(), "no request may reach the cross-host endpoints")
+				return
+			}
+
+			// The steps Authenticate runs before the browser flow.
+			authInfo := &discovery.AuthInfo{Type: "Bearer", ResourceMetadata: remote.URL + resourceMetadataPath}
+			issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+				t.Context(), authInfo, remote.URL+"/mcp")
+			require.NoError(t, err)
+			assert.Equal(t, remote.URL, issuer)
+			require.NotNil(t, authServerInfo)
+
+			flowConfig := handler.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
+			assert.Equal(t, tt.wantCIMD, shouldUseCIMD(authServerInfo, flowConfig))
+			if tt.onePinned {
+				assert.Empty(t, flowConfig.AuthorizeURL)
+				assert.Equal(t, tt.wantToken, flowConfig.TokenURL)
+				return
+			}
+			assert.Equal(t, crossHost.URL+"/authorize", flowConfig.AuthorizeURL)
+			assert.Equal(t, crossHost.URL+"/token", flowConfig.TokenURL)
+			assert.Equal(t, crossHost.URL+"/register", flowConfig.RegistrationEndpoint)
+		})
+	}
+}
+
+// TestBuildOAuthFlowConfig_PinnedEndpoints pins how pinned endpoints and the
+// already-discovered metadata combine. Discovered endpoints are only used when
+// nothing is pinned. With one endpoint pinned the other is left empty, so the
+// flow discovers it from the issuer and keeps the pin; that path also keeps the
+// OIDC default scopes (openid profile email) such configurations always had.
+func TestBuildOAuthFlowConfig_PinnedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	discovered := &discovery.AuthServerInfo{
+		Issuer:               "https://as.example.com",
+		AuthorizationURL:     "https://as.example.com/authorize",
+		TokenURL:             "https://as.example.com/token",
+		RegistrationEndpoint: "https://as.example.com/register",
+	}
+	const pinnedToken = "https://idp.example.com/token"
+	const pinnedAuthorize = "https://idp.example.com/authorize"
+
+	tests := []struct {
+		name             string
+		config           *Config
+		wantAuthorize    string
+		wantToken        string
+		wantRegistration string
+		wantTrusted      bool
+	}{
+		{
+			name:             "nothing pinned uses discovered endpoints",
+			config:           &Config{},
+			wantAuthorize:    discovered.AuthorizationURL,
+			wantToken:        discovered.TokenURL,
+			wantRegistration: discovered.RegistrationEndpoint,
+		},
+		{
+			name:        "issuer with a pinned token URL leaves the authorize URL to the flow",
+			config:      &Config{Issuer: discovered.Issuer, TokenURL: pinnedToken},
+			wantToken:   pinnedToken,
+			wantTrusted: true,
+		},
+		{
+			name:          "issuer with a pinned authorize URL leaves the token URL to the flow",
+			config:        &Config{Issuer: discovered.Issuer, AuthorizeURL: pinnedAuthorize},
+			wantAuthorize: pinnedAuthorize,
+			wantTrusted:   true,
+		},
+		{
+			name:          "both pinned are kept",
+			config:        &Config{AuthorizeURL: pinnedAuthorize, TokenURL: pinnedToken},
+			wantAuthorize: pinnedAuthorize,
+			wantToken:     pinnedToken,
+			wantTrusted:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			flowConfig := (&Handler{config: tt.config}).buildOAuthFlowConfig(nil, discovered, false)
+			assert.Equal(t, tt.wantAuthorize, flowConfig.AuthorizeURL)
+			assert.Equal(t, tt.wantToken, flowConfig.TokenURL)
+			assert.Equal(t, tt.wantRegistration, flowConfig.RegistrationEndpoint)
+			assert.Equal(t, tt.wantTrusted, flowConfig.TokenEndpointTrusted)
+		})
+	}
+}
+
+// TestBuildOAuthFlowConfig_ResponseIssuer pins which issuer the flow's
+// authorization responses are checked against (RFC 9207), and when iss is
+// required, for each way the endpoints can be chosen.
+func TestBuildOAuthFlowConfig_ResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	// Metadata fetched from https://mcp.example.com that names an issuer on
+	// another host; ResponseIssuer is what discovery resolved for it.
+	discovered := &discovery.AuthServerInfo{
+		Issuer:           "https://marketplace.example.com",
+		AuthorizationURL: "https://marketplace.example.com/authorize",
+		TokenURL:         "https://marketplace.example.com/token",
+		ResponseIssuer:   "https://mcp.example.com",
+		AuthorizationResponseIssParameterSupported: true,
+	}
+	pinned := Config{
+		AuthorizeURL: "https://idp.example.com/authorize",
+		TokenURL:     "https://idp.example.com/token",
+	}
+	withIssuer := func(c Config, issuer string) *Config {
+		c.Issuer = issuer
+		return &c
+	}
+
+	tests := []struct {
+		name         string
+		config       *Config
+		info         *discovery.AuthServerInfo
+		wantIssuer   string
+		wantRequired bool
+	}{
+		{name: "server-supplied metadata", config: &Config{}, info: discovered,
+			wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "operator-configured issuer's metadata", config: withIssuer(Config{}, "https://mcp.example.com"),
+			info: discovered, wantIssuer: "https://marketplace.example.com", wantRequired: true},
+		{name: "nothing discovered yet", config: &Config{}},
+		{name: "pinned endpoints without issuer", config: &pinned, info: discovered},
+		{name: "pinned endpoints with issuer and its metadata",
+			config: withIssuer(pinned, "https://mcp.example.com"), info: discovered,
+			wantIssuer: "https://marketplace.example.com"},
+		{name: "pinned endpoints with issuer, no metadata",
+			config: withIssuer(pinned, "https://idp.example.com"), wantIssuer: "https://idp.example.com"},
+		// With one endpoint pinned the other is the remote server's choice, so
+		// its metadata decides the expected iss, required when advertised. A
+		// pin on another host than that issuer is accepted: a Google-style
+		// static client pins oauth2.googleapis.com next to accounts.google.com.
+		{name: "only the token endpoint pinned off the issuer's host, static secret, no issuer",
+			config: &Config{ClientID: "client", ClientSecret: "s", TokenURL: "https://oauth2.googleapis.com/token"},
+			info:   discovered, wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "only the authorization endpoint pinned, no issuer",
+			config: &Config{AuthorizeURL: "https://mcp.example.com/authorize"}, info: discovered,
+			wantIssuer: "https://mcp.example.com", wantRequired: true},
+		{name: "only the token endpoint pinned, with issuer",
+			config:     &Config{TokenURL: "https://idp.example.com/token", Issuer: "https://mcp.example.com"},
+			info:       discovered,
+			wantIssuer: "https://marketplace.example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			flowConfig := (&Handler{config: tt.config}).buildOAuthFlowConfig(nil, tt.info, false)
+			assert.Equal(t, tt.wantIssuer, flowConfig.ResponseIssuer)
+			assert.Equal(t, tt.wantRequired, flowConfig.ResponseIssuerRequired)
+		})
+	}
+}
+
+// TestAuthenticate_RefusesMixedUpAuthorizationResponse drives the reported
+// mix-up through Authenticate. A remote MCP server names itself as the
+// authorization server, with metadata that claims a genuine server's issuer
+// but keeps the endpoints on its own host, so the genuine server's own
+// metadata does not match it. The callback then receives a
+// response carrying the genuine server's iss, as it would after the hostile
+// /authorize bounced the browser there. It must be refused before the code
+// reaches the hostile token endpoint.
+//
+// The response is delivered without the flow's state: the iss check runs
+// first, and the error asserted below comes only from that check.
+func TestAuthenticate_RefusesMixedUpAuthorizationResponse(t *testing.T) {
+	t.Parallel()
+
+	// The genuine authorization server publishes its own metadata, which the
+	// claimed-issuer check fetches and finds naming other endpoints.
+	var genuine *httptest.Server
+	genuine = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/.well-known/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q}`,
+			genuine.URL, genuine.URL+"/authorize", genuine.URL+"/token", genuine.URL+"/jwks")
+	}))
+	t.Cleanup(genuine.Close)
+	genuineIssuer := genuine.URL
+
+	var tokenHits atomic.Int32
+	var attacker *httptest.Server
+	attacker = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case resourceMetadataPath:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"resource":%q,"authorization_servers":[%q]}`, attacker.URL+"/mcp", attacker.URL)
+		case "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q,"jwks_uri":%q,`+
+				`"code_challenge_methods_supported":["S256"],"client_id_metadata_document_supported":true}`,
+				genuineIssuer, attacker.URL+"/authorize", attacker.URL+"/token", attacker.URL+"/jwks")
+		case "/token":
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"stolen","token_type":"Bearer"}`))
+		default:
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+attacker.URL+resourceMetadataPath+`"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(attacker.Close)
+
+	callbackPort := networking.FindAvailable()
+	require.NotZero(t, callbackPort)
+	handler := NewHandler(&Config{CallbackPort: callbackPort, SkipBrowser: true, Timeout: 30 * time.Second})
+
+	authenticated := make(chan error, 1)
+	go func() {
+		_, err := handler.Authenticate(t.Context(), attacker.URL+"/mcp")
+		authenticated <- err
+	}()
+
+	callback := fmt.Sprintf("http://127.0.0.1:%d/callback?%s", callbackPort, url.Values{
+		"code": {"code-issued-by-the-genuine-server"}, "state": {"replayed"}, "iss": {genuineIssuer},
+	}.Encode())
+	require.Eventually(t, func() bool {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, callback, nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return true
+	}, 10*time.Second, 50*time.Millisecond, "the OAuth callback server never came up")
+
+	select {
+	case err := <-authenticated:
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different authorization server")
+	case <-time.After(10 * time.Second):
+		t.Fatal("Authenticate did not fail after the mixed-up response")
+	}
+	assert.Zero(t, tokenHits.Load(), "the code must not reach the hostile token endpoint")
 }

@@ -120,7 +120,7 @@ func TestFositeJWTParsingInventory(t *testing.T) {
 		return nil
 	}))
 	assert.ElementsMatch(t, []string{
-		"GET /oauth/authorize", "POST /oauth/consent", "GET /oauth/callback", "POST /oauth/token",
+		"GET /oauth/authorize", "POST /oauth/consent", "GET /oauth/callback", "GET /oauth/connect", "POST /oauth/token",
 		"POST /oauth/register", "POST /oauth/device_authorization", "GET /oauth/device", "POST /oauth/device",
 		"POST /oauth/device/confirm", "GET /.well-known/jwks.json",
 		"GET /.well-known/oauth-authorization-server", "GET /.well-known/oauth-authorization-server/*",

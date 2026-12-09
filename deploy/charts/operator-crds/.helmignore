@@ -28,3 +28,5 @@ tests/
 # Documentation
 CLAUDE.md
 CONTRIBUTING.md
+# Maintainer scripts
+hack/

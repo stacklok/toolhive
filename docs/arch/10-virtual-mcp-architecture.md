@@ -196,7 +196,9 @@ pending backend. Passing a nil `name` uses the default naming. See
 - The title is `Connect <backend ID>`. The description is built only from the
   operator-set backend ID, never from anything the backend reports.
 - The input schema is `{"type":"object","additionalProperties":false}`. The tool
-  has no annotations, so policies that admit tools by annotation do not match it.
+  declares no annotations, so policies that admit tools by annotation do not list
+  it, and a call to it is admitted with the MCP default hints (destructive,
+  open-world), which a hint-based `forbid` refuses.
 - The tool is added after conflict resolution and is not removed by tool
   filters, `excludeAll`, or the default tool visibility. Authorization still
   applies to it like to any tool.
@@ -229,9 +231,14 @@ nothing admitted on the backend gets the unknown-tool answer unless a policy
 refuses the call.
 
 1. The sign-in tool of a backend that is still pending returns the backend's
-   delegated authorization error without contacting the backend. A client
-   renders it as the sign-in prompt, or as an error result that names the
-   provider.
+   delegated authorization error without contacting the backend. When a
+   connect answerer returns an answer, it renders as the URL elicitation
+   carrying the connect link (see
+   [Answering an authorization-required call with a connect link](#answering-an-authorization-required-call-with-a-connect-link)
+   and
+   [Connecting one provider](11-auth-server-storage.md#connecting-one-provider-oauthconnect)).
+   Otherwise a client renders it as the sign-in prompt, or as an error result
+   that names the provider.
 2. The sign-in name of a backend that is no longer pending returns a text
    result: "No sign-in is pending for <backend ID>. ...". Only a caller without
    a call-bound token gets this, and for any backend it is admitted to. (A
@@ -454,6 +461,10 @@ Steps can be of three types:
   - If the workflow timeout expires or the request is cancelled while the step waits, the workflow is still reported as a timeout or failure.
 - **forEach**: Iterate over a collection from a previous step, executing an inner tool step per item with bounded parallelism
 
+**Step tool references** (`router.ResolveToolRef`, shared by step routing, composite accessibility filtering and annotation derivation). A step's `tool` is checked for the `{workloadID}.{toolName}` form first: each part before a dot is looked up among the known workloads, and the longest match is the named workload. Every dot is tried, because CLI workload names may contain dots. The known workloads are `RoutingTable.WorkloadIDs` plus the workload of every routing target; the core fills `WorkloadIDs` with every registry backend, healthy or not, and every configured group member the registry holds as reserved (`ReservingRegistry.Reserve`, read through the optional `ReservedIDLister`, so a registry without it has no reserved members: a Kubernetes member whose pod has no URL yet or whose conversion failed, or a CLI group member that discovery left out at startup). A reserved member has no routing entries, so it is never routed to. The step resolves only to the named workload's tools: an exact routing key owned by it (for example `github.create_issue` under `prefixFormat: "{workload}."`), or else the one tool of that workload whose backend name is `toolName`. With workloads `my` and `my.server`, `my.server.charge` always means `my.server`'s `charge`, whatever `my.server`'s health, and is refused while `my.server` has no routing entries. A routing key owned by any other backend is never used, even when the named workload is unhealthy or reserved, and a reference that matches two tools is refused. So under `priority` or `manual`, where a backend tool keeps its own name, a tool literally named `stripe.charge` on backend `notes` never receives a step written for backend `stripe`. The core logs such a passed-over key at `WARN` once per composite, step and key owner, since the composite may drop out of `tools/list` over it. A reference with no known workload must be an exact routing key, such as the prefixed `github_create_issue` or a literally dotted `files.read` on backend `fs` when there is no workload `files`.
+
+A direct `tools/call` does not use this resolution: it routes the advertised name by its exact routing key, so a call to `stripe.charge` reaches the backend whose tool was advertised (and authorized) under that name. Such tools stay advertised and directly callable.
+
 **Tool annotations**: Composite tools advertise MCP tool annotations computed at advertise time via a derive-then-merge ordering. First, a safety floor is derived from the annotations of the step tools (including `forEach` inner steps): `readOnlyHint` is the AND across steps, `destructiveHint` and `openWorldHint` are the OR across steps (unknown steps taint conservatively), and `idempotentHint` is never derived. Then any explicit `annotations` declared on the composite tool definition are merged over the floor, with explicitly set fields winning. An explicit hint may be more conservative than the floor, but if it would make the tool look safer than its steps allow (e.g. `readOnlyHint: true` when a step is not read-only), the composite tool is dropped from `tools/list` with a warning rather than advertised misleadingly.
 
 **Implementation**: `pkg/vmcp/composer/` (execution), `pkg/vmcp/internal/compositetools/` (advertised tool conversion and annotation derivation)
@@ -466,6 +477,38 @@ and returns one aggregated result. The codemode decorator wraps the core; every 
 a script makes goes back through the inner core's `CallTool`, so it is authorized by its
 real name (see the code mode carve-out under
 [Authorization Enforcement](#authorization-enforcement-core-admission-seam--pre-dispatch-gate)).
+
+**Tool functions.** Each tool is a script global named after its sanitized name: every
+character outside `[a-zA-Z0-9_]` becomes `_` and a leading digit gets a `_` prefix
+(`create-issue` is called as `create_issue(...)`). Tool names come from backends, so a
+global is bound only when it belongs to one tool and replaces nothing
+(`builtins.Build` in `pkg/script/internal/builtins`):
+
+- A name that would shadow a Starlark builtin or constant (`len`, `print`, `str`,
+  `True`, `None`, everything in `starlark.Universe`) or the engine's own `call_tool` and
+  `parallel` is not bound; the builtin keeps working. `set` is the exception: scripts
+  are compiled with Starlark's `set` builtin disabled, so a script cannot use it and a
+  tool named `set` is bound as usual.
+- An identifier that two tools sanitize to (`create-issue` and `create_issue`) is bound
+  to neither tool. Calling it fails with `ambiguous: create_issue matches 2 tools; use
+  call_tool("create-issue") or call_tool("create_issue")` rather than reaching
+  whichever tool sorts first. Neither sort order, nor "the name equal to the
+  identifier", nor priority picks a winner, and no tool is dropped from `tools/list` or
+  routing over it: the ambiguity exists only inside a script, and direct calls and
+  `call_tool` use exact names.
+
+Every tool stays callable by its exact name through `call_tool("create-issue", ...)`.
+The `execute_tool_script` description marks each tool without a function of its own as
+`[call_tool only: call_tool("<name>", ...)]`, and only then says in its header that marked
+tools are the exception, so the model is not told to call `type(...)` and silently get
+the builtin. A script that called a tool named like a builtin as a bare
+function (a tool named `list`, `type`, `str` or `fail`) now gets the builtin, and calls
+the tool with `call_tool("list", ...)`. The code mode decorator logs each such identifier
+in vMCP's own log (not the sandbox child's, whose output is dropped on success): at
+`WARN` the first time it is seen, with the reason (`builtin` or `collision`), the tool
+count and the first three names, and at `DEBUG` on every later script run. A tool named
+after a Starlark keyword (`for`, `lambda`) is bound but cannot be named by a script,
+which parses the keyword first; it too is called through `call_tool`.
 
 **Resource limits.** A script is bounded by a step budget (`stepLimit`, shared by the
 callables it runs under `parallel()`), a one-minute deadline, a per-call timeout
@@ -483,7 +526,8 @@ bounded by running every script in a **sandbox process**:
   tool result, or the script's result). The parent makes the call through the decorator's
   normal path (admission, per-call timeout, telemetry, counters), so the caller's identity
   and credentials never enter the child. Integer and float arguments keep their Go types
-  across the boundary, which Cedar argument policies rely on (Long versus Decimal).
+  across the boundary, so a call reaches the decorator with the same arguments with or
+  without the sandbox.
 - The parent treats the child as untrusted: it answers only calls to the tools the script
   was given, at most `parallelMaxConcurrency` at a time and holding at most 8 MiB of their
   encoded arguments, recovers a tool call that panics, caps every message, and kills the
@@ -516,7 +560,52 @@ the limit, so scripts fail sooner. On macOS and Windows
 (for example `thv vmcp serve` on a laptop) a script still runs in its own process, so a
 crash cannot take vMCP down, but its memory is not limited.
 
-**Implementation**: `pkg/vmcp/codemode/` (decorator, outcomes, telemetry), `pkg/script/`
+**Values leaving a script.** The script's result and the arguments of each tool call it
+makes are converted from Starlark values to JSON-shaped Go values. Within the default step
+limit a script can build a list or dict that contains itself, nest values thousands of
+levels deep, or reuse one list so often (`a = [a, a]`, 40 times) that it expands to 2^40
+values. So the conversion refuses:
+- a value that contains itself;
+- a value nested more than 9984 levels deep. That is 16 below encoding/json's decode
+  limit, which leaves room for the sandbox message and the JSON-RPC request the value is
+  sent in;
+- a value made of more than 262,144 values, counting nested ones and dict keys.
+  Converting costs up to about 150 bytes per value, so a value at the limit stays far
+  below the sandbox's 128 MiB memory limit;
+- a value whose JSON would be larger than 8 MiB, estimated as two bytes per value plus
+  the length of each string. The estimate never exceeds the real size, so it refuses only
+  values that could not fit in one sandbox message.
+
+The value is checked before any of it is converted, and for a tool call the limits cover
+all its arguments together.
+
+The script then fails with an error such as `script result: value contains itself` or
+`argument items: value contains itself`, and the tool is not called. The limits are the
+same in the sandbox and with `sandbox: false`.
+
+**Tool-call arguments.** Before the decorator passes a call to the inner core's
+`CallTool`, which authorizes it and forwards the arguments to the backend, it encodes
+the arguments as JSON and decodes them the way the MCP parser decodes `tools/call`
+params (`normalizeArguments` in `pkg/vmcp/codemode/arguments.go`). Authorization and
+the backend get that decoded value, so a script's call is decided and executed as the
+same call sent over HTTP would be: every number is a float64, which Cedar reads as a
+decimal (a script integer would otherwise be a Long, which never equals the
+`decimal("...")` a policy compares a JSON number with). Like the HTTP parser, and with
+the same checker (`pkg/mcp.HasAmbiguousJSONMembers`), the decorator refuses two member
+names in one object, at any depth, that are equal ignoring letter case, which Cedar and a
+case-insensitive backend could each read differently. It refuses a value with no JSON
+form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
+from the `data` argument alike, since all of them reach the decorator through the same
+binding. A refused call fails in the script with an error, and the tool is not called.
+Because every number becomes a float64, an integer above 2^53 reaches the policy and the
+backend rounded to the same float64, as it does for a `tools/call` sent to vMCP, which
+re-encodes arguments for the backend. (A `thv run` proxy forwards the original bytes
+instead, so with authorization enabled it refuses such a number in tool or prompt
+arguments; see
+[Numbers authorization cannot read exactly](../authz.md#numbers-authorization-cannot-read-exactly).)
+Scripts should pass large integer IDs as strings. An integer beyond the int64 range is still passed as a string.
+
+**Implementation**: `pkg/vmcp/codemode/` (decorator, argument normalization, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
 
 ## Backend MCP Revision Classification
@@ -771,9 +860,9 @@ capabilities. Callers get no capability query (vmcp-anti-patterns #1 and #8).
 |---|---|---|
 | Modern (2026-07-28) | `elicitation.url` | `resultType: "input_required"` at HTTP 200, `inputRequests` keyed by elicitation ID, each `{method: "elicitation/create", params: {mode: "url", message, url}}`. No `requestState`, no `elicitationId` in params |
 | Modern | Anything, on a retry whose `inputResponses` decline or cancel any elicitation | Complete `isError` tool result at HTTP 200 whose text is the elicitation message. No URL, and never the fallback text. Checked before the rows above and below |
-| Modern | `elicitation: {}`, only `form`, no elicitation, or no client capabilities in the request | `-32021` at HTTP 400, `data.requiredCapabilities: {elicitation: {url: {}}}`, a message carrying the elicitation message and telling the client to declare `elicitation.url` and retry. No URL. When the answer was built with `WithFallback`, an `isError` tool result at HTTP 200 carrying that text instead. `WithLegacyFallback` alone does not change this row |
+| Modern | `elicitation: {}`, only `form`, no elicitation, or no client capabilities in the request | `-32021` at HTTP 400, `data.requiredCapabilities: {elicitation: {url: {}}}`, a message carrying the elicitation message and telling the client to declare `elicitation.url` and retry. No URL. When the answer was built with `WithFallback` (the default answerer does), an `isError` tool result at HTTP 200 carrying that text instead. `WithLegacyFallback` alone does not change this row |
 | Legacy (2025-11-25) | `elicitation.url`, on a session whose `initialize` this replica saw | JSON-RPC error `-32042` (`URLElicitationRequiredError`), message `URL elicitation required`, `data.elicitations` listing every elicitation in order as `{mode: "url", elicitationId, url, message}`. Same through a direct `tools/call` and through the optimizer's `call_tool` |
-| Legacy | `elicitation: {}`, only `form`, or no elicitation; or a revision older than 2025-11-25; or capabilities unknown (a rehydrated session) | `isError` tool result whose text is `LegacyFallback()`: the elicitation message, or the answer's text when it set one with `WithLegacyFallback` or `WithFallback`. Same through a direct `tools/call` and through the optimizer's `call_tool`. No elicitation URL |
+| Legacy | `elicitation: {}`, only `form`, or no elicitation; or a revision older than 2025-11-25; or capabilities unknown (a rehydrated session) | `isError` tool result whose text is `LegacyFallback()`: the elicitation message, or the answer's text when it set one with `WithLegacyFallback` or `WithFallback` (the default answerer does). Same through a direct `tools/call` and through the optimizer's `call_tool`. No elicitation URL |
 
 The renderers are `writeModernToolCallFailure` for Modern (`pkg/vmcp/server`;
 it hands the answer to `writeModernURLElicitationAnswer`, which writes the
@@ -813,9 +902,9 @@ the data of a wrapped one. Both build and find it through
 Properties worth knowing:
 
 - **No vMCP state.** The retry is an ordinary `tools/call` carrying the
-  client's `inputResponses`, served by any replica. The decorator decides
-  again whether to answer; vMCP does not pass `inputResponses` to it yet
-  (#6059 slice 2).
+  client's `inputResponses`, served by any replica. The decorator or the
+  connect answerer decides again whether to answer; vMCP does not pass
+  `inputResponses` to either (#6059 slice 2).
 - **Decline and cancel end the loop.** When the decorator answers the retry
   again and the retry's `inputResponses` decline or cancel any elicitation,
   vMCP returns the `isError` result above instead of asking again, as the
@@ -873,20 +962,23 @@ Properties worth knowing:
   `vmcp.InputRequiredError` that renders as `-32603`. Whether the future
   backend relay passes URL mode through is #6059's call.
 - **Scope.** `tools/call` only; on `resources/read` and `prompts/get` the
-  answer renders as the generic `-32603`.
+  answer renders as the generic `-32603`. See
+  [Answering an authorization-required call with a connect link](#answering-an-authorization-required-call-with-a-connect-link)
+  for what vMCP itself converts.
   `notifications/elicitation/complete` is not sent, so a Legacy client learns
   the user finished only by retrying.
 - **Audit outcome.** An `input_required` answer is an HTTP 200 JSON-RPC
   result, so the audit log records it with outcome `success`. So do the
   Legacy fallback, the Modern `WithFallback` result and the Modern decline
   result, which are `isError` tool results inside a successful response. The
-  undeclared `-32021` is HTTP 400 and records as `failure`. The Legacy
-  `-32042` is a JSON-RPC
-  error inside an HTTP 200 response: it records as `application_error` when
-  the response is a single JSON body whose `error` key and the opening `{` of
-  its object fall within the first 512 bytes, which application-error
-  detection parses (detection is on by default). The rest of the body may be cut off, so a large answer
-  (several elicitations, or URLs with long query strings) is still detected.
+  undeclared `-32021` is HTTP 400 and records as `failure`. The default
+  answerer never produces it, because it sets a fallback. The Legacy `-32042`
+  is a JSON-RPC error inside an HTTP 200 response: it records as
+  `application_error` when the response is a single JSON body whose `error`
+  key and the opening `{` of its object fall within the first 512 bytes,
+  which application-error detection parses (detection is on by default). The
+  rest of the body may be cut off, so a large answer (several elicitations,
+  or URLs with long query strings) is still detected.
   An answer on an SSE stream records as `success`, since detection does not
   inspect it. To count "needs the user to visit a URL" separately, count
   answers in the decorator that returns them.
@@ -906,6 +998,112 @@ Properties worth knowing:
 
 Embedder obligations for the connect page are in
 [vmcp-library.md](vmcp-library.md#answering-a-call-with-a-url-elicitation).
+
+### Answering an authorization-required call with a connect link
+
+A `tools/call` can fail because the user has not connected the upstream
+provider (`DelegatedAuthRequiredError`, see
+[error handling](../error-handling.md#vmcp-delegated-credential-failures)).
+Without anything else vMCP answers with an `isError` result that names the
+provider. The user has nothing to follow. When a **connect answerer** is
+configured, the core asks it for a URL elicitation answer and returns that
+instead, so the renderers above send the link to the user.
+
+**Who produces the answer.**
+
+- `ConnectAnswerer` is a function in `core.Config` and `server.Config`. It is an
+  embedder option with no YAML or CRD field. It receives a `ConnectRequest`:
+  the caller's identity, the provider, the backend ID and the tool name. It
+  returns the answer, or nil to keep the plain `isError`.
+- When `server.Config.AuthServer` is set and no `ConnectAnswerer` is, `server.New`
+  installs a default. It answers only for a caller whose token the embedded
+  auth server issued (the `iss` claim equals the auth server's issuer). It
+  builds one URL elicitation with the auth server's fixed link for the
+  provider, `/oauth/connect?provider=<name>` under the authorization base URL
+  or the issuer, an ID of the form `connect-<provider>-<random>`, and the
+  message "Connect your <provider> account to use the <backend> server.". It
+  also sets a fallback text, with no link, that names the provider and the
+  backend; clients that did not declare URL mode get it on both versions.
+- The default returns nil, so the call keeps the plain `isError`, when the auth
+  server cannot connect the provider: no user-keyed storage, the connect entry
+  point not enabled (`runner.WithConnectEntryPoint`), an unknown provider, or
+  the identity provider itself. A token from another issuer also
+  keeps the `isError`.
+- An explicit `ConnectAnswerer` replaces the default. To keep the plain
+  `isError` when `AuthServer` is set, set one that returns `nil, nil`. A core built with
+  `core.New` and no answerer gets none. The answer replaces the error
+  unwrapped, and `URLElicitationRequiredError` has no `Unwrap`, so when an
+  answerer is set, a `VMCP` decorator that inspects the core's error for
+  `DelegatedAuthRequiredError` no longer finds it. Only a decorator that
+  answers before, or instead of, calling the core still wins.
+
+The link is the same for every user and carries only the provider name. The
+auth server side, including who gets connected, is described in
+[Connecting one provider](11-auth-server-storage.md#connecting-one-provider-oauthconnect).
+
+**What is converted.**
+
+- A call to a listed sign-in tool (see
+  [Sign-in tools for pending backends](#sign-in-tools-for-pending-backends)).
+- A call to a real tool whose credential read says the user must authorize the
+  provider. This includes the Legacy optimizer's `call_tool`.
+
+A tool call made from a code-mode script (`execute_tool_script`) goes through
+the core too, so the answerer runs. A script cannot carry an elicitation. When
+the answerer returns an answer, the script receives only its `Error()` text,
+`URL elicitation required: <messages>` (with the default answerer, "URL
+elicitation required: Connect your X account to use the Y server."), never the
+URL and never a fallback. Otherwise it receives `provider "X" requires
+upstream authorization`, as before.
+
+**What is not converted.**
+
+- Composite tools. A retry after the connect would re-run the whole workflow
+  and repeat steps that already had side effects. A step's error keeps the
+  `isError` result.
+- An error that already carries a denial (`vmcp.ErrAuthorizationFailed`) or a
+  URL elicitation answer. The core leaves it as it is and does not call the
+  answerer.
+- `resources/read` and `prompts/get`: no URL elicitation exists there.
+- An unavailable credential stays `-32603` with its fixed message.
+
+A nil answer, an answer the renderers would ignore, or an answerer error
+keeps the original error. The reason is logged at `DEBUG`, without the
+identity.
+
+**What the client sees**, once an answerer returns an answer:
+
+| Client | Before | After | Audit outcome |
+|---|---|---|---|
+| Modern, declared `elicitation.url` | `isError`, HTTP 200 | `input_required`, HTTP 200 | `success` to `success` |
+| Modern, no `elicitation.url`, the default answerer (sets a fallback) | `isError`, HTTP 200 | `isError` with the fallback text | `success` to `success` |
+| Modern, no `elicitation.url`, an embedder answer with no fallback | `isError`, HTTP 200 | `-32021`, HTTP 400 | `success` to `failure` |
+| Legacy, declared URL mode (on the replica that saw `initialize`; a rehydrated session gets the fallback, see [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation)) | `isError` | `-32042` | `success` to `application_error` |
+| Legacy, no URL mode | `isError` naming the provider | `isError` with the elicitation message (the fallback text, if the answer sets one) | `success` to `success` |
+
+The default answerer sets a plain-text fallback that names the provider and
+the backend and tells the user to connect from a client that can open the
+connect page or to ask an administrator. It has no link, so a client that did
+not declare URL mode gets a readable result on both versions and not a
+protocol error. An embedder answer that sets no fallback gets `-32021` on a
+Modern client without URL mode, which tells it to declare `elicitation.url`.
+An embedder can set its own fallback text; the caution in the "embedder
+may replace the fallback text" bullet applies: a link in that text reaches the
+model. Through the optimizer's `call_tool`, a `-32042` is left
+out of the `call_tool` errors counter and the span's `outcome` attribute is
+`url_elicitation_required`; see the Optimizer telemetry bullet in
+[Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
+
+After the user connects, the client retries. A retried real-tool call
+succeeds with the new credential. A retried sign-in call from a caller
+without a call-bound token returns the "No sign-in is pending" text. A
+call-bound token gets 403 `tool_not_found` and should list tools again (see
+[Sign-in tools for pending backends](#sign-in-tools-for-pending-backends)). The
+answer carries no `requestState`, and no `notifications/elicitation/complete`
+is sent.
+
+The answer carries only the provider name and the operator-set backend ID. It
+holds no token, upstream error text, user ID or email.
 
 ## Served MCP Capabilities
 
@@ -1337,6 +1535,35 @@ if the relocated backend serves a different tool set, existing sessions pick
 it up via the backend's own `list_changed` or on reconnect, matching the
 agreed membership-only scope.
 
+**Embedder-triggered resync**: an embedder that wraps the core with a
+per-identity view (for example, one that hides a backend whose credential a
+user has lost) has a change that neither a backend `list_changed` nor a health
+flip reports. `Server.ResyncTools(match)` lets it trigger the same registered
+workers for the sessions whose registration-time identity satisfies `match`
+(nil selects all); `Server.ResyncToolsForIdentity(issuer, subject)` selects the
+sessions whose identity carries those `iss` and `sub` claims, whatever the
+admission route (so every delegated session of that principal matches, for any
+client or actor; an empty key or an anonymous session selects nothing).
+
+- **Cache**: it purges the capability cache once per call, like the health
+  fan-out, and the purge is global (every identity). It purges nothing when no
+  session matches. A session whose worker is already mid-run has its queued
+  follow-up purge again, so it cannot serve an entry the in-flight run cached
+  from before the change.
+- **Reach**: only registered sessions on this replica, so the same
+  health-monitoring requirement applies. With monitoring disabled, or in
+  optimizer mode, the call returns 0 and logs the reason at debug level. The
+  optimizer's per-session index is not rebuilt, a known limitation shared with
+  the health fan-out. An embedder running several replicas must call it on each;
+  vMCP does not fan it out.
+- **Notifications**: a resync replaces the session's tool store without
+  comparing sets, so the SDK can send `notifications/tools/list_changed` even
+  when the set did not change. There is no rate limit; callers bound their own
+  rate.
+- **Return value**: an upper bound on sessions resynced, not clients notified.
+  The re-derivation uses the registration-time identity, so claims that change
+  later (groups, roles) are not seen by it.
+
 **Implementation**: `pkg/vmcp/health/change_notifier.go` (`ChangeListener`,
 debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 `pkg/vmcp/health/status.go` (advertisability-transition detection),
@@ -1349,6 +1576,16 @@ debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 While a backend `tools/call` (or other request) is in flight, the backend may issue **server-initiated** requests and notifications back toward the client: elicitation, sampling, progress, and logging. vMCP forwards these mid-call in both directions through a per-call forwarder that bridges the backend connection to the originating client session, so a backend that needs user input (elicitation) or model completions (sampling), or that emits progress/log notifications, reaches the real client transparently. This is distinct from composite-tool elicitation (which the composer drives during a workflow); the mid-call forwarder handles the general request-scoped case for a single backend call.
 
 **Implementation**: `pkg/vmcp/forwarding.go`, `pkg/vmcp/client/forwarding.go`, `pkg/vmcp/server/serve_handlers.go`
+
+**Elicitation schema subset**: every elicitation vMCP sends to a client, whether forwarded from a backend or issued by a composite tool's elicitation step, must pass `vmcp.ValidateElicitationSchema` first. The `requestedSchema` must be the flat object the MCP specification allows. The root may only carry `type: object`, `properties`, `required`, `title`, `description`, `$schema`, `$comment` and a boolean `additionalProperties`. Each property must be a primitive schema:
+
+- a `string`, with optional `format`, `pattern`, `minLength` and `maxLength`
+- a `number` or `integer`, with optional `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf`
+- a `boolean`
+- a single-select enum: a `string` with `enum` (and optional `enumNames`), or with `oneOf` options of `{const, title}`
+- a multi-select enum: an `array` with `minItems`/`maxItems` whose `items` is a string `enum` or `anyOf` options of `{const, title}`
+
+Properties may also carry `title`, `description`, `default`, `examples`, `deprecated` and `$comment`. None of these keywords holds a schema or a reference. Any other keyword is refused, including `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` outside the enum forms above, nested objects, and non-string arrays. The schema may be at most 100 KiB, and its `pattern` values at most 1 KiB combined, because the go-sdk compiles each pattern when it checks an answer and a counted repetition such as `{999}` compiles to a large program. The go-sdk validates an accepted answer against the schema with google/jsonschema-go, which recurses without bound on a schema that refers to itself and overflows the stack, a fatal error that would kill vMCP. A backend whose request breaks these rules gets a JSON-RPC InvalidParams (-32602) error for its `elicitation/create`, as the go-sdk returns for a schema it rejects, and vMCP logs a WARN naming the backend and the cause. A composite elicitation step that breaks them fails the step, and the composite tool configuration is rejected when it is loaded: the subset check runs before the general JSON Schema check, so such a schema never reaches the JSON Schema library. Only elicitation steps are held to the subset; other step types ignore a `schema` field.
 
 **Known limitation (Modern clients)**: everything in this section describes a
 **Legacy (2025-11-25) client session**. For Modern (2026-07-28) clients there
@@ -1409,6 +1646,8 @@ graph LR
 ### Incoming Authentication
 
 Validates clients connecting to vMCP using OIDC token validation or anonymous access.
+
+Behind an identity-aware proxy (Cloudflare Access, Google IAP, Pomerium), `incomingAuth.oidc.tokenHeader` (on a VirtualMCPServer, `oidcConfigRef.tokenHeader`) names the header the proxy forwards its signed JWT in, and vMCP validates that JWT instead of asking the client for a second OAuth sign-in. With it set, `Authorization` is ignored, a missing header gets 401 `invalid_request`, `/.well-known/oauth-protected-resource` is not served (404), and the 401 challenge carries neither `realm` nor `resource_metadata`. vMCP refuses at startup to list that header in `passthroughHeaders`, since it carries the caller's credential, to combine it with token introspection, and to combine it with the embedded auth server, whose clients send tokens in `Authorization`; the operator applies the same checks when it reconciles a VirtualMCPServer and reports a failure as `AuthConfigured=False`. A request that sends the header more than once gets 401 `invalid_request`. MCPServer and MCPRemoteProxy reject `oidcConfigRef.tokenHeader` for now. Cloudflare Access service-token JWTs, which have an empty `sub`, get 401. See [Reading tokens from a proxy header](../middleware.md#1-authentication-middleware).
 
 ### Outgoing Authentication
 
@@ -1522,6 +1761,51 @@ authorise backends or tools — Cedar remains the authorization boundary.
 
 **Implementation**: `pkg/authserver/upstreamfilter/`,
 `pkg/authserver/server/handlers.UpstreamFilter`.
+
+### Optional Upstreams at Startup
+
+By default every upstream must be constructed while the vMCP starts, and an
+OIDC upstream performs discovery during construction. One unreachable issuer
+therefore fails startup for the whole vMCP, even when the upstream filter
+sends only a few users through it.
+
+An upstream can opt out with `required: false` in the auth server run config
+(`authserver-config.yaml`). Only an `oidc` upstream with a pre-provisioned
+`client_id` may do this; the first upstream, which leads every authorization
+chain, an `oauth2` upstream (which contacts nothing at construction), and an
+upstream using `dcr_config` stay required. For an optional upstream:
+
+- Startup makes one construction attempt per optional upstream, bounded to
+  10 seconds each. If it fails, the vMCP logs a warning naming the upstream
+  and starts without it.
+- The upstream keeps its place in the chain behind a placeholder that refuses
+  every call, so no authorization can complete through it. Discovery is
+  retried in the background, first after 5 seconds and then with exponential
+  backoff up to 5 minutes (with jitter), until it succeeds or the vMCP shuts
+  down; the provider is then swapped in without a restart. A failure that
+  persists is logged as a warning at most every 5 minutes, and recovery is
+  logged once at info level.
+- A user whose chain reaches the upstream while it is unavailable is
+  redirected back to the client with `error=temporarily_unavailable` and an
+  `error_description` naming the upstream. The same applies when the
+  upstream's callback reaches a replica that has not resolved the upstream
+  yet, although another replica already sent the user there. Tokens already collected for the
+  earlier upstreams of that session are kept, as on any other failure to
+  start a later leg. Users whose filter excludes the upstream are unaffected.
+- `/readyz` does not consult the auth server, so the pod stays ready.
+- The vMCP reports a runtime condition `UpstreamDiscoveryFailed`: `True` with
+  the names of the unavailable upstreams while any is being retried, `False`
+  once all optional upstreams are available. Without optional upstreams the
+  condition is not reported, and the operator removes it from the
+  VirtualMCPServer status. Each replica retries its upstreams on its own, so
+  the condition shows the state of whichever replica reported last; while
+  the replicas disagree it can change between reports.
+
+What a partly completed chain means for the session is out of scope here; see
+the multi-upstream degradation work in #5162.
+
+**Implementation**: `pkg/authserver/optional_upstream.go`,
+`pkg/vmcp/server/status_reporting.go`.
 
 ## Request Flow
 
@@ -1771,7 +2055,11 @@ policies are configured:
   loopback Host guard and a call-binding refusal (see
   [Call-bound access tokens](#call-bound-access-tokens)) come before it.
 - It sits **inside the audit middleware**, so a denied call is audited with outcome
-  `denied` (403 → `OutcomeDenied`) with no audit-layer changes.
+  `denied` (403 → `OutcomeDenied`). The gate also marks the request's
+  `mcp.AuthzDenialMarker` with reason `policy_denied`, as the Modern dispatcher's gate
+  does, so the event carries `metadata.extra.denial_reason: policy_denied` and an
+  auditor with an actor resolver records the denial as a refusal rather than a backend
+  answer.
 - An authorizer error fails **closed** (treated as a denial); a non-authorization
   (infrastructure) error admits, so the call path surfaces it through existing mapping —
   the gate never converts a plumbing fault into a 403.
@@ -2109,8 +2397,10 @@ where HTTP headers can still be written. Modern calls use the same renderer afte
 protocol and argument validation. The standard response is HTTP 403 with the full
 scope requirement and gateway protected-resource metadata. The forced
 `tool-result` mode returns HTTP 200 with an error result and authentication
-metadata. It sets the existing denial marker so that the audit outcome remains
-`denied`.
+metadata. Both encodings set the existing denial marker, with no reason, before
+the rendering is chosen, so the audit outcome is `denied` with no
+`denial_reason`, and an auditor with an actor resolver records the request as a
+refusal.
 
 Opt-in `auto` selects tool-result encoding for exact configured client name/version
 profiles and HTTP 403 for everything else. Legacy initialization captures bounded
@@ -2187,7 +2477,7 @@ Status reporting enables vMCP runtime to report operational status directly inst
 
 ### Key Concepts
 
-- `Reporter` interface (`pkg/vmcp/status/reporter.go`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
+- `vmcp.StatusReporter` interface (`pkg/vmcp/status_reporter.go`, aliased as `status.Reporter`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
 - Status model (`pkg/vmcp/types.go`):
   - Phase: Pending, Ready, Degraded, Failed
   - Conditions: `metav1.Condition` (ready, backends discovered, auth configured) using shared constants

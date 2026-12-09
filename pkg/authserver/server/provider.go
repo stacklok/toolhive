@@ -245,6 +245,12 @@ type AuthorizationServerConfig struct {
 	// only when this is true, mirroring how the grant itself is only
 	// registered with fosite when true (see buildProvider).
 	JWTBearerGrantEnabled bool
+	// AuthorizationGrantProfiles lists the JWT authorization grant profile URNs
+	// computed from the trusted issuers' accepted assertion types. Discovery
+	// copies it into authorization_grant_profiles_supported. Every profile is
+	// redeemed through the JWT-bearer grant, so NewAuthorizationServerConfig
+	// rejects a non-empty list unless JWTBearerGrantEnabled is true.
+	AuthorizationGrantProfiles []string
 	// DeviceFlowEnabled indicates that the RFC 8628 device authorization
 	// grant is registered and advertised. Discovery advertises
 	// urn:ietf:params:oauth:grant-type:device_code in grant_types_supported,
@@ -385,6 +391,9 @@ type AuthorizationServerParams struct {
 	// RFC 7523 JWT-bearer grant configured. See AuthorizationServerConfig's
 	// field of the same name.
 	JWTBearerGrantEnabled bool
+	// AuthorizationGrantProfiles is the metadata list described on
+	// AuthorizationServerConfig's field of the same name.
+	AuthorizationGrantProfiles []string
 	// DeviceFlowEnabled indicates that the RFC 8628 device authorization
 	// grant should be registered and advertised. See AuthorizationServerConfig's
 	// field of the same name.
@@ -580,6 +589,18 @@ func validateParams(cfg *AuthorizationServerParams) error {
 	); err != nil {
 		return err
 	}
+	return validateAdvertisedMetadata(cfg)
+}
+
+// validateAdvertisedMetadata checks that what discovery advertises agrees with
+// what the server grants.
+func validateAdvertisedMetadata(cfg *AuthorizationServerParams) error {
+	// Every grant profile is redeemed through the JWT-bearer grant, so
+	// advertising one without that grant would send clients to a grant the
+	// token endpoint refuses with unsupported_grant_type.
+	if len(cfg.AuthorizationGrantProfiles) > 0 && !cfg.JWTBearerGrantEnabled {
+		return fmt.Errorf("authorization grant profiles %v require JWTBearerGrantEnabled", cfg.AuthorizationGrantProfiles)
+	}
 	// Defense-in-depth: re-check the baseline-⊆-scopes_supported invariant.
 	// RunConfig.Validate performs the same check at the operator-supplied
 	// wire-format boundary; this gate covers callers that construct
@@ -691,6 +712,7 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 		ForceConfidentialRedirectURIs:             cfg.ForceConfidentialRedirectURIs,
 		TokenExchangeEnabled:                      !cfg.DisableTokenExchange,
 		JWTBearerGrantEnabled:                     cfg.JWTBearerGrantEnabled,
+		AuthorizationGrantProfiles:                slices.Clone(cfg.AuthorizationGrantProfiles),
 		DeviceFlowEnabled:                         cfg.DeviceFlowEnabled,
 		NonFatalSecondaryLegs:                     cfg.NonFatalSecondaryLegs,
 		DeviceCodeInterval:                        cfg.DeviceCodeInterval,

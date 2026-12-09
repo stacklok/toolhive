@@ -14,11 +14,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"strings"
 
 	mcpclient "github.com/stacklok/toolhive-core/mcpcompat/client"
+	mcptransport "github.com/stacklok/toolhive-core/mcpcompat/client/transport"
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/ssecommon"
 	"github.com/stacklok/toolhive/pkg/transport/streamable"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -107,19 +110,34 @@ func Connect(ctx context.Context, serverURL, transport, clientName string) (*mcp
 	return c, nil
 }
 
+// newHTTPClient returns an HTTP client that refuses cross-host redirects and
+// HTTPS-to-HTTP downgrades. No Timeout is set because SSE streams are
+// long-lived and per-operation deadlines come from the caller's context.
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		CheckRedirect: networking.SameHostRedirectPolicy(),
+	}
+}
+
 // newClient constructs an MCP SDK client for the given serverURL and explicit
 // transport type. The client is not yet started or initialized.
 func newClient(serverURL, transport string) (*mcpclient.Client, error) {
 	tt := resolveTransport(serverURL, transport)
 	switch tt {
 	case types.TransportTypeSSE:
-		c, err := mcpclient.NewSSEMCPClient(serverURL)
+		c, err := mcpclient.NewSSEMCPClient(
+			serverURL,
+			mcptransport.WithHTTPClient(newHTTPClient()),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("create SSE MCP client: %w", err)
 		}
 		return c, nil
 	case types.TransportTypeStreamableHTTP:
-		c, err := mcpclient.NewStreamableHttpClient(serverURL)
+		c, err := mcpclient.NewStreamableHttpClient(
+			serverURL,
+			mcptransport.WithHTTPBasicClient(newHTTPClient()),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("create streamable-http MCP client: %w", err)
 		}
@@ -137,7 +155,10 @@ func newClient(serverURL, transport string) (*mcpclient.Client, error) {
 // The returned client is fully initialized.
 func connectWithAutoDetect(ctx context.Context, serverURL, clientName string) (*mcpclient.Client, error) {
 	slog.Debug("trying streamable-http transport", "url", serverURL)
-	streamableClient, err := mcpclient.NewStreamableHttpClient(serverURL)
+	streamableClient, err := mcpclient.NewStreamableHttpClient(
+		serverURL,
+		mcptransport.WithHTTPBasicClient(newHTTPClient()),
+	)
 	if err == nil {
 		if err := startAndInitialize(ctx, streamableClient, clientName); err == nil {
 			slog.Debug("connected using streamable-http transport")
@@ -148,7 +169,10 @@ func connectWithAutoDetect(ctx context.Context, serverURL, clientName string) (*
 	}
 
 	slog.Debug("trying SSE transport", "url", serverURL)
-	sseClient, err := mcpclient.NewSSEMCPClient(serverURL)
+	sseClient, err := mcpclient.NewSSEMCPClient(
+		serverURL,
+		mcptransport.WithHTTPClient(newHTTPClient()),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("create MCP client (tried streamable-http and SSE): %w", err)
 	}

@@ -101,7 +101,7 @@ type stubWatcher struct{}
 
 func (stubWatcher) WaitForCacheSync(context.Context) bool { return true }
 
-// stubServeReporter is a non-nil vmcpstatus.Reporter for the drift-guard test.
+// stubServeReporter is a non-nil vmcp.StatusReporter for the drift-guard test.
 type stubServeReporter struct{}
 
 func (stubServeReporter) ReportStatus(context.Context, *vmcp.Status) error { return nil }
@@ -400,6 +400,7 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		"Aggregator":          {}, // core collaborator: fed to core.New via deriveCoreConfig, not the transport
 		"Authz":               {}, // core collaborator: fed to the core admission seam via deriveCoreConfig
 		"capabilityCacheTTL":  {}, // read by New when building the caching aggregator; only export_test.go sets it
+		"ConnectAnswerer":     {}, // core option: fed to core.New via deriveCoreConfig, not the transport
 		"CallBinding":         {}, // Serve builds the enforcement from ServerConfig.CallBinding; Config.CallBinding is only read by New
 	}
 
@@ -433,6 +434,9 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		UsageMetricsMiddleware:  func(h http.Handler) http.Handler { return h },
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
+		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 	}
 

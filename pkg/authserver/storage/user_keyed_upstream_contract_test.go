@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/identity"
+	"github.com/stacklok/toolhive/pkg/authserver/storage/internal/logtest"
 )
 
 // userKeyedFactory returns the wrapper under test, the store beneath it, and a
@@ -139,7 +140,7 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 	t.Run("bulk read skips foreign and ownerless rows with one ERROR each", func(t *testing.T) {
 		t.Parallel()
 		dec, base, _ := newStore(t)
-		rec := &capturedLogs{}
+		rec := &logtest.Logs{}
 		dec.logger = slog.New(rec)
 		ctx := ukCtx(ukOwner)
 		sid := userRowSessionID(ukOwner)
@@ -153,7 +154,7 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 		assert.Len(t, all, 1)
 		assert.Contains(t, all, "mine")
 
-		logged := rec.recordsAt(slog.LevelError)
+		logged := rec.RecordsAt(slog.LevelError)
 		require.Len(t, logged, 2)
 		byProvider := map[string]map[string]any{}
 		for _, l := range logged {
@@ -405,7 +406,7 @@ func TestRedisStorage_UserKeyedUpstreamContract(t *testing.T) {
 			mr.Close()
 		})
 		ttl := func(userID, provider string) (time.Duration, bool) {
-			d := mr.TTL(redisUpstreamKey(s.keyPrefix, userRowSessionID(userID), provider))
+			d := mr.TTL(RedisTestPrefix + KeyTypeUpstream + ":" + userRowSessionID(userID) + ":" + provider)
 			return d, d > 0
 		}
 		dec, err := NewUserKeyedUpstreamStorage(s)
@@ -426,8 +427,8 @@ func TestRedisStorage_UserKeyedUpstreamKeys(t *testing.T) {
 		ctx := ukCtx("a:b")
 
 		require.NoError(t, dec.StoreUpstreamTokens(ctx, "tsid", "p1", ukRow("a:b", time.Now().Add(time.Hour))))
-		assert.True(t, mr.Exists(s.keyPrefix+"upstream:user:a%3Ab:p1"))
-		idx := s.keyPrefix + "upstream:idx:user:a%3Ab"
+		assert.True(t, mr.Exists(RedisTestPrefix+"upstream:user:a%3Ab:p1"))
+		idx := RedisTestPrefix + "upstream:idx:user:a%3Ab"
 		assert.True(t, mr.Exists(idx))
 		assert.Greater(t, mr.TTL(idx), time.Duration(0))
 
@@ -450,14 +451,14 @@ func TestRedisStorage_UserKeyedUpstreamKeys(t *testing.T) {
 		ctx := ukCtx(u)
 		require.NoError(t, dec.CreateUser(context.Background(), &User{ID: u}))
 		require.NoError(t, dec.StoreUpstreamTokens(ctx, "s", "p1", ukRow(u, time.Time{})))
-		require.True(t, mr.Exists(s.keyPrefix+"upstream:idx:user:"+escaped))
-		require.True(t, mr.Exists(redisSetKey(s.keyPrefix, KeyTypeUserUpstream, u)))
+		require.True(t, mr.Exists(RedisTestPrefix+"upstream:idx:user:"+escaped))
+		require.True(t, mr.Exists(redisTestKey(KeyTypeUserUpstream, u)))
 
 		require.NoError(t, dec.DeleteUser(context.Background(), u))
 
-		assert.False(t, mr.Exists(s.keyPrefix+"upstream:idx:user:"+escaped))
-		assert.False(t, mr.Exists(redisSetKey(s.keyPrefix, KeyTypeUserUpstream, u)))
-		assert.False(t, mr.Exists(s.keyPrefix+"upstream:user:"+escaped+":p1"))
+		assert.False(t, mr.Exists(RedisTestPrefix+"upstream:idx:user:"+escaped))
+		assert.False(t, mr.Exists(redisTestKey(KeyTypeUserUpstream, u)))
+		assert.False(t, mr.Exists(RedisTestPrefix+"upstream:user:"+escaped+":p1"))
 	})
 
 	t.Run("legacy migration leaves user rows alone", func(t *testing.T) {
@@ -469,7 +470,11 @@ func TestRedisStorage_UserKeyedUpstreamKeys(t *testing.T) {
 		ctx := ukCtx("u")
 		require.NoError(t, dec.StoreUpstreamTokens(ctx, "s", "p", ukRow("u", time.Now().Add(time.Hour))))
 
-		require.NoError(t, s.MigrateLegacyUpstreamData(context.Background(), "default", "oidc"))
+		migrator, ok := s.(interface {
+			MigrateLegacyUpstreamData(ctx context.Context, providerName, legacyProviderID string) error
+		})
+		require.True(t, ok)
+		require.NoError(t, migrator.MigrateLegacyUpstreamData(context.Background(), "default", "oidc"))
 
 		got, err := dec.GetUpstreamTokens(ctx, "s", "p")
 		require.NoError(t, err)
@@ -558,12 +563,12 @@ func TestUserKeyedUpstreamStorage_DeleteUserCleanupFailureIsLoggedNotReturned(t 
 	require.NoError(t, m.CreateUser(context.Background(), &User{ID: "u"}))
 	dec, err := NewUserKeyedUpstreamStorage(failingDeleteAllStorage{Storage: m, err: errors.New("redis unavailable")})
 	require.NoError(t, err)
-	rec := &capturedLogs{}
+	rec := &logtest.Logs{}
 	dec.logger = slog.New(rec)
 
 	require.NoError(t, dec.DeleteUser(context.Background(), "u"))
 
-	assert.Len(t, rec.recordsAt(slog.LevelWarn), 1)
+	assert.Len(t, rec.RecordsAt(slog.LevelWarn), 1)
 	_, err = m.GetUser(context.Background(), "u")
 	assert.ErrorIs(t, err, ErrNotFound)
 }

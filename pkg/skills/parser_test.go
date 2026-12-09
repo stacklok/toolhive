@@ -455,3 +455,28 @@ func TestParseSkillMD_MergeKeysStillWork(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{"author": "x", "team": "z"}, result.Metadata)
 }
+
+func TestParseSkillMD_RequiresMode(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		line string
+		want RequiresMode
+	}{
+		{name: "absent defaults to sibling", line: "", want: RequiresModeSibling},
+		{name: "explicit sibling", line: "toolhive.requires-mode: sibling\n", want: RequiresModeSibling},
+		{name: "embedded", line: "toolhive.requires-mode: embedded\n", want: RequiresModeEmbedded},
+		// A mode this release does not know installs as separate skills.
+		{name: "unknown value", line: "toolhive.requires-mode: nested\n", want: RequiresModeSibling},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			content := "---\nname: my-skill\ndescription: A test skill\n" + tt.line + "---\n# My Skill\n"
+			result, err := ParseSkillMD([]byte(content))
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, result.RequiresMode)
+		})
+	}
+}

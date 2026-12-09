@@ -63,6 +63,13 @@ func TestAdmissionParserEnvelopes(t *testing.T) {
 		{name: "alias_missing", body: `{"jsonrpc":"2.0","id":1,"Method":"tools/call"}`, code: -32600},
 		{name: "malformed_batch", body: `[{"jsonrpc":"2.0","id":1,"method":"tools/call"`, contentType: "application/json", code: -32700},
 		{name: "batch_plain", body: `[{"jsonrpc":"2.0","id":1,"method":"tools/call"}]`, contentType: "text/plain", code: -32600},
+		// Ill-formed UTF-8 is a parse error: Go reads each byte as U+FFFD, but
+		// a parser that decodes overlong forms reads C1 A1 as "a" and C1 A5 as
+		// "e", so these members would alias "name" and "method".
+		{name: "overlong_utf8_param_name", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"n\xC1\xA1me\":\"other\"}}", code: -32700},
+		{name: "overlong_utf8_envelope_member", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"m\xC1\xA5thod\":\"tools/call\"}", code: -32700},
+		{name: "invalid_utf8_in_string", body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ec\xFFho\"}}", code: -32700},
+		{name: "non_ascii_utf8", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"écho"}}`, method: "tools/call", id: int64(1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -229,6 +236,89 @@ func TestAdmissionDecodeMessageLogs(t *testing.T) {
 			delete(entry, "time")
 			assert.Equal(t, map[string]any{
 				"level": "WARN", "msg": "rejected invalid MCP JSON-RPC message", "reason": tc.reason,
+			}, entry)
+		})
+	}
+}
+
+// TestAdmissionParserRejectsUnreadableEncodings checks that a POST whose
+// headers declare its body in an encoding other than UTF-8, which a backend
+// that decodes by the declared encoding reads as a different message, is
+// refused before it is read, and that UTF-8 and US-ASCII bodies pass however
+// the label is spelled.
+//
+//nolint:paralleltest // captures the process-global slog logger
+func TestAdmissionParserRejectsUnreadableEncodings(t *testing.T) {
+	// Read as UTF-8 this is a ping; read as UTF-7, "+ACI-" is a double quote
+	// and the body gains a second method and params.
+	const body = `{"jsonrpc":"2.0","id":2,"method":"ping","params":{"x":"+ACI-},+ACI-method+ACI-:+ACI-tools/call+ACI-,+ACI-params+ACI-:{+ACI-name+ACI-:+ACI-secret+ACI-,+ACI-x+ACI-:+ACI-"}}`
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		reason  string
+	}{
+		{name: "no content type"},
+		{name: "no charset", headers: http.Header{"Content-Type": {"application/json"}}},
+		{name: "text/plain without charset", headers: http.Header{"Content-Type": {"text/plain"}}},
+		{name: "utf-8", headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}}},
+		{name: "upper-case utf-8", headers: http.Header{"Content-Type": {"Application/JSON; CHARSET=UTF-8"}}},
+		{name: "quoted utf-8", headers: http.Header{"Content-Type": {`application/json; charset="utf-8"`}}},
+		{name: "utf-8 without whitespace", headers: http.Header{"Content-Type": {"application/json;charset=utf-8"}}},
+		{name: "utf-8 with extra whitespace", headers: http.Header{"Content-Type": {"application/json ;\tcharset=utf-8 "}}},
+		{name: "utf8 alias", headers: http.Header{"Content-Type": {"application/json; charset=utf8"}}},
+		{name: "us-ascii", headers: http.Header{"Content-Type": {"application/json; charset=us-ascii"}}},
+		{name: "identity coding", headers: http.Header{"Content-Encoding": {"identity"}}},
+		{name: "utf-7", headers: http.Header{"Content-Type": {"application/json; charset=utf-7"}}, reason: "charset"},
+		{name: "quoted upper-case utf-7", headers: http.Header{"Content-Type": {`application/json; charset="UTF-7"`}}, reason: "charset"},
+		{name: "utf-16", headers: http.Header{"Content-Type": {"application/json; charset=utf-16"}}, reason: "charset"},
+		{name: "utf-16le", headers: http.Header{"Content-Type": {"text/plain; charset=utf-16le"}}, reason: "charset"},
+		{name: "unknown charset", headers: http.Header{"Content-Type": {"application/json; charset=x-unknown"}}, reason: "charset"},
+		{name: "utf-7 in a second header", headers: http.Header{"Content-Type": {"application/json", "application/json; charset=utf-7"}}, reason: "charset"},
+		{name: "two charsets", headers: http.Header{"Content-Type": {"application/json; charset=utf-8; charset=utf-7"}}, reason: "charset"},
+		{name: "malformed charset", headers: http.Header{"Content-Type": {"application/json; charset="}}, reason: "charset"},
+		{name: "empty charset", headers: http.Header{"Content-Type": {`application/json; charset=""`}}, reason: "charset"},
+		{name: "empty charset before utf-7", headers: http.Header{"Content-Type": {`application/json; charset=""`, "application/json; charset=utf-7"}}, reason: "charset"},
+		{name: "extended utf-8 beside a plain utf-7", headers: http.Header{"Content-Type": {"application/json; charset=utf-7; charset*=utf-8''utf-8"}}, reason: "charset"},
+		{name: "charset continuation", headers: http.Header{"Content-Type": {"application/json; charset*0=utf-; charset*1=7"}}, reason: "charset"},
+		{name: "gzip coding", headers: http.Header{"Content-Encoding": {"gzip"}}, reason: "content_coding"},
+		{name: "coding list", headers: http.Header{"Content-Encoding": {"identity, br"}}, reason: "content_coding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+			for name, values := range tc.headers {
+				req.Header[name] = values
+			}
+			calls := 0
+			rec := httptest.NewRecorder()
+			ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				parsed := GetParsedMCPRequest(r.Context())
+				require.NotNil(t, parsed)
+				assert.Equal(t, "ping", parsed.Method)
+				w.WriteHeader(http.StatusNoContent)
+			})).ServeHTTP(rec, req)
+
+			if tc.reason == "" {
+				assert.Equal(t, http.StatusNoContent, rec.Code)
+				assert.Equal(t, 1, calls)
+				assert.Empty(t, logs.String())
+				return
+			}
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Zero(t, calls)
+			rpc := ParseMCPResponse(rec.Body.Bytes())
+			assert.True(t, rpc.HasError)
+			assert.Equal(t, -32600, rpc.ErrorCode)
+			var entry map[string]any
+			require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
+			delete(entry, "time")
+			assert.Equal(t, map[string]any{
+				"level": "WARN", "msg": "rejected unreadable MCP request body", "reason": tc.reason,
 			}, entry)
 		})
 	}

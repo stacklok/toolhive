@@ -4,14 +4,15 @@
 package kubernetes
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v7"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 )
@@ -52,7 +53,7 @@ type DefaultPlatformDetector struct {
 
 // extra kinds
 const (
-	// defaultRetries is the number of times a resource discovery is retried
+	// defaultRetries is the maximum number of resource discovery attempts
 	defaultRetries = 10
 
 	// defaultRetryInterval is the maximum interval between retries for resource discovery (used as cap in exponential backoff)
@@ -82,30 +83,22 @@ func (d *DefaultPlatformDetector) DetectPlatform(config *rest.Config) (Platform,
 			return
 		}
 
-		var isOpenShiftResourcePresent bool
-		err = wait.ExponentialBackoff(wait.Backoff{
-			Duration: time.Second,          // Initial delay
-			Factor:   2.0,                  // Backoff factor
-			Jitter:   0.1,                  // Add some randomness
-			Steps:    defaultRetries,       // Maximum number of retries
-			Cap:      defaultRetryInterval, // Maximum delay between retries
-		}, func() (bool, error) {
-			isOpenShiftResourcePresent, err = discovery.IsResourceEnabled(discoveryClient,
+		// wait.Backoff is not used here: it stops retrying as soon as the delay
+		// reaches its Cap, which ends discovery long before defaultRetries.
+		expBackoff := backoff.NewExponentialBackOff()
+		expBackoff.InitialInterval = time.Second
+		expBackoff.Multiplier = 2.0
+		expBackoff.RandomizationFactor = 0.1
+		expBackoff.MaxInterval = defaultRetryInterval
+
+		isOpenShiftResourcePresent, err := backoff.Retry(context.Background(), func() (bool, error) {
+			return discovery.IsResourceEnabled(discoveryClient,
 				schema.GroupVersionResource{
 					Group:    "route.openshift.io",
 					Version:  "v1",
 					Resource: "routes",
 				})
-
-			if err != nil {
-				// Return false to continue retrying, don't return the error yet
-				return false, nil
-			}
-
-			// Success - stop retrying
-			return true, nil
-		})
-
+		}, backoff.WithBackOff(expBackoff), backoff.WithMaxTries(defaultRetries))
 		if err != nil {
 			d.err = err
 			return

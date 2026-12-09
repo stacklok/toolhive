@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math/big"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -37,12 +39,14 @@ type jsonAmbiguityScanner struct {
 	rootComplete bool
 }
 
-// hasAmbiguousJSONMembers reports whether a syntactically valid JSON value has
+// HasAmbiguousJSONMembers reports whether a syntactically valid JSON value has
 // duplicate or case-fold-equivalent member names in any object. JSON permits
 // case-distinct names, but ToolHive rejects them deliberately because downstream
 // decoders may merge them and act on a value different from the one authorized.
-// Syntax errors and trailing values are left to the request parser.
-func hasAmbiguousJSONMembers(body []byte) bool {
+// Syntax errors and trailing values are left to the request parser. It is
+// exported so tool arguments that do not arrive as a JSON-RPC message (vMCP code
+// mode builds them from a script) are held to the rule the parser applies.
+func HasAmbiguousJSONMembers(body []byte) bool {
 	body = bytes.TrimPrefix(body, UTF8BOM)
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -62,6 +66,29 @@ func hasAmbiguousJSONMembers(body []byte) bool {
 			return false
 		}
 	}
+}
+
+// ArgumentsHaveInexactNumber reports whether params.arguments holds a number
+// that does not survive a float64 round trip: a literal numerically different
+// from the shortest decimal of the float64 it parses to, such as
+// 9007199254740993 (read as 9007199254740992) or 0.10000000000000000001 (read
+// as 0.1). Literals such as 0.1, 1e2 and 1.0 survive. Authorizers read the
+// parsed arguments as float64, and an HTTP PDP receives that float64
+// re-encoded, while the backend receives the original bytes, so for such a
+// number the policy and the backend could act on different values.
+//
+// Only params.arguments is scanned: it is the only part of params an
+// authorizer reads numbers from. params must already have been admitted by the
+// request parser, which rejects syntax errors and duplicate or case-variant
+// member names, so the member read here is the one the parser read. A literal
+// longer than maxExactNumberLiteral is reported as inexact without being
+// compared, which bounds the cost of the scan to one linear pass.
+func ArgumentsHaveInexactNumber(params json.RawMessage) bool {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(params, &members) != nil {
+		return false
+	}
+	return hasInexactJSONNumbers(members["arguments"])
 }
 
 func (s *jsonAmbiguityScanner) isAmbiguous() bool {
@@ -167,4 +194,64 @@ func foldJSONMemberName(name string) string {
 		folded.WriteRune(canonical)
 	}
 	return folded.String()
+}
+
+// maxExactNumberLiteral is the longest number literal exactFloat64 compares.
+// A longer one is reported as inexact before it is parsed, because
+// big.Rat.SetString is roughly quadratic in the literal's length and a request
+// body can hold megabytes of digits (a single million-digit fraction cost
+// seconds of CPU). Nothing that reads back unchanged needs to be that long:
+// the shortest decimal of a float64 has at most 17 significant digits, and
+// written out without an exponent it adds at most 308 zeros before the point
+// (1.7976931348623157e308) or 323 after it (5e-324), under 350 bytes in all.
+// 1 KiB leaves room for redundant zeros beyond that.
+const maxExactNumberLiteral = 1024
+
+// exactFloat64 reports whether the JSON number literal is numerically equal
+// to the shortest decimal that encodes the float64 it parses to, which is what
+// encoding/json writes for that float64. A literal outside float64 range, or
+// longer than maxExactNumberLiteral, is not exact.
+func exactFloat64(literal string) bool {
+	if len(literal) > maxExactNumberLiteral {
+		return false
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil {
+		return false
+	}
+	if f == 0 {
+		// Decided without big.Rat: a literal such as 1e-999999999 underflows to
+		// zero, and its exponent would make an exact rational costly to build.
+		// A zero float64 is exact only for a literal whose digits are all zero.
+		mantissa := literal
+		if i := strings.IndexAny(literal, "eE"); i >= 0 {
+			mantissa = literal[:i]
+		}
+		return !strings.ContainsAny(mantissa, "123456789")
+	}
+	// A non-zero finite float64 and the length bound above keep the literal's
+	// explicit exponent within about 1,350, so the rational is cheap to build.
+	exact, ok := new(big.Rat).SetString(literal)
+	if !ok {
+		return false
+	}
+	shortest, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+	return ok && exact.Cmp(shortest) == 0
+}
+
+// hasInexactJSONNumbers reports whether a JSON value holds a number that
+// exactFloat64 rejects (see ArgumentsHaveInexactNumber). Syntax errors are left
+// to the request parser, which has already admitted the value.
+func hasInexactJSONNumbers(raw []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if number, ok := token.(json.Number); ok && !exactFloat64(string(number)) {
+			return true
+		}
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -117,6 +118,8 @@ type Client struct {
 	namespaceFunc func() string
 	// exitFunc is used for testing to override os.Exit behavior
 	exitFunc func(code int)
+	// newAttachExecutor is used for testing to override the SPDY executor used by AttachToWorkload
+	newAttachExecutor func(config *rest.Config, method string, u *url.URL) (remotecommand.Executor, error)
 }
 
 // NewClient creates a new container client
@@ -220,7 +223,11 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			// This is critical because the SPDY connection state becomes corrupted
 			// after certain failures (e.g., EOF from idle timeout), and reusing
 			// a stale executor prevents recovery.
-			exec, execErr := remotecommand.NewSPDYExecutor(c.config, "POST", attachURL)
+			newExecutor := c.newAttachExecutor
+			if newExecutor == nil {
+				newExecutor = remotecommand.NewSPDYExecutor
+			}
+			exec, execErr := newExecutor(c.config, "POST", attachURL)
 			if execErr != nil {
 				return nil, fmt.Errorf("failed to create SPDY executor: %w", execErr)
 			}
@@ -228,7 +235,12 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			return nil, exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 				Stdin:  stdinReader,
 				Stdout: stdoutWriter,
-				Stderr: stdoutWriter,
+				// stderr is the MCP server's log stream, not part of the protocol.
+				// Everything written to stdoutWriter is parsed as JSON-RPC from the
+				// server, so merging stderr into it would let logged client input
+				// be forwarded as server messages. It remains available through the
+				// pod's logs, and the Docker runtime discards it the same way.
+				Stderr: io.Discard,
 				Tty:    false,
 			})
 		},

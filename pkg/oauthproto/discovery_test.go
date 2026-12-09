@@ -746,10 +746,13 @@ func TestIssuersEqual(t *testing.T) {
 		{name: "slash on expected", expected: "https://host.example.com/", got: "https://host.example.com", want: true},
 		{name: "different host", expected: "https://host.example.com", got: "https://evil.example.com/", want: false},
 		{name: "different scheme", expected: "https://host.example.com", got: "http://host.example.com/", want: false},
+		{name: "case-different host", expected: "https://host.example.com", got: "https://Host.example.com/", want: false},
 		{name: "different port", expected: "https://host.example.com", got: "https://host.example.com:8443/", want: false},
+		{name: "explicit default port", expected: "https://host.example.com", got: "https://host.example.com:443/", want: false},
 		{name: "path issuer exact", expected: "https://host.example.com/tenant", got: "https://host.example.com/tenant", want: true},
 		{name: "path issuer, slash on got", expected: "https://host.example.com/tenant", got: "https://host.example.com/tenant/", want: false},
 		{name: "path issuer, slash on expected", expected: "https://host.example.com/tenant/", got: "https://host.example.com/tenant", want: false},
+		{name: "double slash path", expected: "https://host.example.com", got: "https://host.example.com//", want: false},
 		{name: "query on got", expected: "https://host.example.com", got: "https://host.example.com/?a=b", want: false},
 		{name: "empty query marker on got", expected: "https://host.example.com", got: "https://host.example.com/?", want: false},
 		{name: "fragment on got", expected: "https://host.example.com", got: "https://host.example.com/#frag", want: false},
@@ -761,7 +764,7 @@ func TestIssuersEqual(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, issuersEqual(tt.expected, tt.got))
+			assert.Equal(t, tt.want, IssuersEqual(tt.expected, tt.got))
 		})
 	}
 }

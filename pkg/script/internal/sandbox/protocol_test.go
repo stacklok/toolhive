@@ -19,8 +19,7 @@ import (
 )
 
 // TestValueRoundTrip pins that a value keeps its Go type across the process
-// boundary. Cedar maps int64 to Long and float64 to Decimal, so a whole float
-// that came back as an int64 would change what an argument policy sees.
+// boundary, so a tool gets the same arguments with or without the sandbox.
 func TestValueRoundTrip(t *testing.T) {
 	t.Parallel()
 

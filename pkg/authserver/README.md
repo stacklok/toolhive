@@ -209,9 +209,15 @@ Interactive flows support both **OIDC** (discovery, ID token and nonce
 validation) and plain **OAuth 2.0** (explicit endpoints, userinfo or
 token-response identity extraction), plus optional upstream Dynamic Client
 Registration. Multiple upstreams can be chained in order under one user
-session, narrowed per user with an optional `UpstreamFilter`. A built-in
-consent page supports remembered consent and pre-authorized consent-exempt
-clients (pre-registered clients only, not dynamically registered ones).
+session, narrowed per user with an optional `UpstreamFilter`. An `oidc`
+upstream other than the first can opt out of the startup requirement
+(`Required: false`): if its discovery fails, the server starts with a
+placeholder that refuses that upstream's leg with
+`upstream.ErrUpstreamUnavailable` (`temporarily_unavailable` to the client,
+or a skipped leg under `Config.NonFatalSecondaryLegs`), retries discovery in the background, and reports the state through
+`OptionalUpstreams`. A built-in consent page supports remembered consent and
+pre-authorized consent-exempt clients (pre-registered clients only, not
+dynamically registered ones).
 
 By default any failed leg ends the authorization. An embedder can opt in to
 skipping a failed leg after the first: through the runner, pass
@@ -313,12 +319,15 @@ All Internet-Drafts listed above are works in progress, not RFCs.
 | `GET /oauth/authorize` | Start an interactive authorization request. |
 | `POST /oauth/consent` | Submit the user consent decision. |
 | `GET /oauth/callback` | Handle the upstream IdP callback. |
+| `GET /oauth/connect?provider=<name>` | Connect one configured upstream provider for whoever signs in at the identity provider. Needs `ConnectEntryPoint` and user-keyed upstream storage; otherwise it answers 404. |
 | `POST /oauth/token` | Issue tokens for enabled grants. |
 | `POST /oauth/register` | Dynamic client registration. |
 | `POST /oauth/device_authorization`, `GET/POST /oauth/device`, `POST /oauth/device/confirm` | Device authorization and browser verification (when enabled). |
 | `GET /.well-known/oauth-authorization-server` | OAuth authorization-server metadata (plus path-based issuer variants). |
 | `GET /.well-known/openid-configuration` | Discovery metadata alias (plus path-based issuer variants). |
 | `GET /.well-known/jwks.json` | Public JWT signing keys. |
+
+`/oauth/connect` is off by default. It is served only when `Config.ConnectEntryPoint` (runner `WithConnectEntryPoint()`) and user-keyed upstream storage are both on. Upgrade every replica that serves callbacks before handing out connect links: a replica from before this route refuses a connect callback with a plain 400, and answers the link itself with 404. See [Connecting one provider](../../docs/arch/11-auth-server-storage.md#connecting-one-provider-oauthconnect).
 
 ## Further reading
 

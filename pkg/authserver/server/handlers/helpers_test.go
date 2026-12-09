@@ -124,6 +124,7 @@ type testStorageState struct {
 	getAllUpstreamCtx    []context.Context
 	getLatestUpstreamCtx []context.Context
 	storeUpstreamCtx     []context.Context
+	casUpstreamCtx       []context.Context
 	deleteUpstreamCtx    []context.Context
 	deleteForProviderCtx []context.Context
 	// afterGetUpstream, when set, runs after every GetUpstreamTokens read so a
@@ -532,8 +533,9 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 		// Same contract as the real backends: write only when the stored refresh
 		// token equals expected ("" also matches an absent row).
 		stor.EXPECT().CompareAndSwapUpstreamTokens(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, sessionID, providerName, expected string, tokens *storage.UpstreamTokens) error {
+			func(ctx context.Context, sessionID, providerName, expected string, tokens *storage.UpstreamTokens) error {
 				storState.casCalls++
+				storState.casUpstreamCtx = append(storState.casUpstreamCtx, ctx)
 				if afterCAS := storState.afterCASCalls[storState.casCalls]; afterCAS != nil {
 					defer afterCAS()
 				}
@@ -789,6 +791,17 @@ func bindPending(t *testing.T, storState *testStorageState, state string, pendin
 	pending.ConsentStage = storage.ConsentStageApproved
 	storState.pendingAuths[state] = pending
 	return &http.Cookie{Name: browserBindingCookieName(state, testBindingSecure()), Value: binding.value}
+}
+
+// bindConnectPending is bindPending for a connect record, which has no client
+// and so no consent stage.
+func bindConnectPending(
+	t *testing.T, storState *testStorageState, state string, pending *storage.PendingAuthorization,
+) *http.Cookie {
+	t.Helper()
+	cookie := bindPending(t, storState, state, pending)
+	pending.ConsentStage = ""
+	return cookie
 }
 
 // newCallbackRequest builds GET /oauth/callback?<query> carrying cookies.

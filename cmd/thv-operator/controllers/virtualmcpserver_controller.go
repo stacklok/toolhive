@@ -1198,11 +1198,17 @@ func (r *VirtualMCPServerReconciler) validateCompositeToolRefs(
 			return err
 		}
 
-		// Check that the composite tool definition is validated and valid
-		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid {
+		// Check that the composite tool definition is validated and valid. Nested
+		// output properties that did not decode are checked here too: the error is
+		// lost when the spec is copied into the vMCP config, which would ship the
+		// tool with those properties silently dropped.
+		decodeErr := vmcpconfig.ValidateOutputDecoded("spec", compositeToolDef.Spec.Output)
+		if compositeToolDef.Status.ValidationStatus == mcpv1beta1.ValidationStatusInvalid || decodeErr != nil {
 			message := fmt.Sprintf("Referenced VirtualMCPCompositeToolDefinition %s is invalid", ref.Name)
 			if len(compositeToolDef.Status.ValidationErrors) > 0 {
 				message = fmt.Sprintf("%s: %s", message, strings.Join(compositeToolDef.Status.ValidationErrors, "; "))
+			} else if decodeErr != nil {
+				message = fmt.Sprintf("%s: %s", message, decodeErr)
 			}
 			statusManager.SetObservedGeneration(vmcp.Generation)
 			statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)

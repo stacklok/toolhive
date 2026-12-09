@@ -305,6 +305,8 @@ spec:
               readyReplicas:
                 description: ReadyReplicas is the number of ready registry API replicas
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               url:
                 description: URL is the URL where the registry API can be accessed
@@ -600,6 +602,8 @@ spec:
               readyReplicas:
                 description: ReadyReplicas is the number of ready registry API replicas
                 format: int32
+                maximum: 2147483647
+                minimum: -2147483648
                 type: integer
               url:
                 description: URL is the URL where the registry API can be accessed

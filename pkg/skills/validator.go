@@ -13,7 +13,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	nameref "github.com/google/go-containerregistry/pkg/name"
 )
+
+// gitReferenceScheme is the prefix of a git:// skill reference.
+const gitReferenceScheme = "git://"
 
 // skillNameRegex validates skill names: 2-64 chars, lowercase alphanumeric and hyphens,
 // must start and end with alphanumeric.
@@ -43,6 +48,8 @@ type validateConfig struct {
 //   - references are contained by the plugin directory instead of the skill
 //     directory, so "../shared/x.md" inside the plugin is not reported;
 //   - the script-direct-exec check is disabled;
+//   - links into embedded dependencies get no allowance, since a plugin
+//     install ignores a bundled skill's toolhive.requires;
 //   - Finding.File is relative to pluginDir instead of the skill directory.
 func WithPluginRoot(pluginDir string) ValidateOption {
 	return func(c *validateConfig) { c.pluginRoot = pluginDir }
@@ -89,8 +96,10 @@ func ValidateSkillDir(path string, opts ...ValidateOption) (*ValidationResult, e
 }
 
 // validateSkillDir runs every check on the skill at path, with references
-// contained by root. Finding.File is relative to path.
-func validateSkillDir(path, root string, checkExec bool) (*ValidationResult, error) {
+// contained by root. Finding.File is relative to path. standalone is false
+// for a skill bundled in a plugin, even one whose directory is the plugin
+// root.
+func validateSkillDir(path, root string, standalone bool) (*ValidationResult, error) {
 	res := &ValidationResult{}
 
 	// Check SKILL.md exists
@@ -120,12 +129,71 @@ func validateSkillDir(path, root string, checkExec bool) (*ValidationResult, err
 	for _, f := range collectWarnings(result, content) {
 		res.AddFinding(f)
 	}
-	for _, f := range newRefChecker(path, root, checkExec).checkReferences(result.Body, result.bodyLine) {
+	// Only a standalone install embeds dependencies; a plugin install ignores
+	// a bundled skill's toolhive.requires.
+	embedded := func() map[string]bool {
+		if !standalone || result.RequiresMode != RequiresModeEmbedded {
+			return nil
+		}
+		return embeddedDependencyNames(result.Requires)
+	}()
+	for _, f := range newRefChecker(path, root, standalone, embedded).checkReferences(result.Body, result.bodyLine) {
 		res.AddFinding(f)
 	}
 
 	res.Valid = len(res.Errors) == 0
 	return res, nil
+}
+
+// embeddedDependencyNames returns the names of the directories that deps are
+// installed in when embedded, as far as they can be told from the references
+// alone. References that install refuses to embed or that cannot be parsed
+// are left out.
+func embeddedDependencyNames(deps []Dependency) map[string]bool {
+	names := make(map[string]bool, len(deps))
+	for _, dep := range deps {
+		if name, ok := embeddedDependencyName(dep.Reference); ok {
+			names[name] = true
+		}
+	}
+	return names
+}
+
+// embeddedDependencyName returns the name an embedded dependency is installed
+// under. For an OCI reference it is the last segment of the repository, which
+// install requires the skill's name to match. For a git:// reference it is the
+// last segment of the in-repo skill path, or else the repository name, as in
+// gitresolver.GitReference.SkillName; install takes the name from the fetched
+// SKILL.md, which conventionally matches. That function cannot be called from
+// here because gitresolver imports this package. A bare name is refused by
+// install in embedded mode and yields no name.
+func embeddedDependencyName(reference string) (string, bool) {
+	name := func() string {
+		if rest, ok := strings.CutPrefix(reference, gitReferenceScheme); ok {
+			rest, skillPath, _ := strings.Cut(rest, "#")
+			rest, _, _ = strings.Cut(rest, "@")
+			host, repoPath, ok := strings.Cut(rest, "/")
+			if !ok || host == "" || !strings.Contains(repoPath, "/") {
+				return ""
+			}
+			if skillPath != "" {
+				return pathpkg.Base(skillPath)
+			}
+			return pathpkg.Base(strings.TrimSuffix(repoPath, ".git"))
+		}
+		if !strings.Contains(reference, "/") {
+			return ""
+		}
+		ref, err := nameref.ParseReference(reference)
+		if err != nil {
+			return ""
+		}
+		return pathpkg.Base(ref.Context().RepositoryStr())
+	}()
+	if ValidateSkillName(name) != nil {
+		return "", false
+	}
+	return name, true
 }
 
 // FilesystemError is returned by CheckFilesystem for a symlink or path
@@ -205,6 +273,12 @@ func collectWarnings(result *ParseResult, content []byte) []Finding {
 		add(RuleAllowedToolsComma,
 			"allowed-tools uses comma-delimited format, which is a ToolHive extension; "+
 				"the Agent Skills spec defines space-delimited as the canonical format")
+	}
+	if fm, _, _, err := extractFrontmatter(content); err == nil && fm.RequiresMode != "" &&
+		RequiresMode(fm.RequiresMode) != RequiresModeSibling && RequiresMode(fm.RequiresMode) != RequiresModeEmbedded {
+		add(RuleUnknownRequiresMode,
+			fmt.Sprintf("toolhive.requires-mode %q is not recognized; dependencies install as separate skills",
+				fm.RequiresMode))
 	}
 	lineCount := bytes.Count(content, []byte("\n")) + 1
 	if lineCount > RecommendedMaxSkillMDLines {

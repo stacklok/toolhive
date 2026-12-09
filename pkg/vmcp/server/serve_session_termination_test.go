@@ -17,7 +17,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive-core/redisconn"
-	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
@@ -120,7 +120,7 @@ func TestRegression_OriginPod_RejectsRequestAfterCrossPodTermination(t *testing.
 	// in-process forgetSession bookkeeping -- it only mutates the shared
 	// store, exactly like a DELETE served by a different replica.
 	terminatorFactory := sessionfactorymocks.NewMockMultiSessionFactory(ctrl)
-	terminatorStorage, err := transportsession.NewRedisSessionDataStorage(
+	terminatorStorage, err := sessionredis.NewRedisSessionDataStorage(
 		context.Background(),
 		redisconn.Config{Addr: mr.Addr()},
 		sharedRedisSessionKeyPrefix,

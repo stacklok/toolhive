@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
 	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/yamlutil"
 )
 
 const (
@@ -268,7 +269,7 @@ func LoadAuthzConfigFromConfigMap(
 	// YAML unmarshal also handles JSON; the explicit JSON fallback gives a clearer error
 	// message when both parsers reject the payload.
 	var cfg authz.Config
-	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+	if err := unmarshalAuthzYAML([]byte(raw), &cfg); err != nil {
 		if err2 := json.Unmarshal([]byte(raw), &cfg); err2 != nil {
 			return nil, fmt.Errorf("failed to parse authz config from ConfigMap %s/%s key %q: %w; json fallback error: %w",
 				namespace, authzRef.ConfigMap.Name, key, err, err2)
@@ -413,4 +414,24 @@ func hasClaimMappingOverrides(authzRef *mcpv1beta1.AuthzConfigRef) bool {
 		authzRef.RoleClaimName != "" ||
 		authzRef.GroupEntityType != "" ||
 		len(authzRef.MultiValuedClaims) > 0)
+}
+
+// maxAuthzConfigExpandedSize bounds the weight (see yamlutil.CheckExpandedSize)
+// of a ConfigMap-sourced authz config with its YAML aliases expanded. The
+// operator writes the decoded config into a ConfigMap of its own, which the API
+// server limits to 1 MiB, and the JSON or YAML it writes is usually larger than
+// the weight, so in practice a config this bound rejects could not have been
+// stored anyway.
+const maxAuthzConfigExpandedSize = 1 << 20
+
+// unmarshalAuthzYAML decodes a tenant-supplied authz config with yaml.Unmarshal,
+// after rejecting a document that would expand past maxAuthzConfigExpandedSize.
+// yaml.Unmarshal converts YAML to JSON and writes out a full copy of the
+// anchored node for every alias, so without the bound a ConfigMap of about
+// 100 KiB expands to hundreds of megabytes inside the cluster-wide operator.
+func unmarshalAuthzYAML(data []byte, cfg *authz.Config) error {
+	if err := yamlutil.CheckExpandedSize(data, maxAuthzConfigExpandedSize); err != nil {
+		return err
+	}
+	return yaml.Unmarshal(data, cfg)
 }

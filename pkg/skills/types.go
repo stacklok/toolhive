@@ -102,9 +102,36 @@ type SkillFrontmatter struct {
 	Version       string            `yaml:"version,omitempty"`
 	AllowedTools  StringOrSlice     `yaml:"allowed-tools,omitempty"`
 	Requires      StringOrSlice     `yaml:"toolhive.requires,omitempty"`
+	RequiresMode  string            `yaml:"toolhive.requires-mode,omitempty"`
 	License       string            `yaml:"license,omitempty"`
 	Compatibility string            `yaml:"compatibility,omitempty"`
 	Metadata      map[string]string `yaml:"metadata,omitempty"`
+}
+
+// RequiresMode is the value of the toolhive.requires-mode frontmatter key.
+type RequiresMode string
+
+const (
+	// RequiresModeSibling installs each toolhive.requires dependency as a
+	// separate skill next to the one that requires it. It is the default.
+	RequiresModeSibling RequiresMode = "sibling"
+	// RequiresModeEmbedded installs each toolhive.requires dependency inside
+	// the requiring skill's directory, so clients discover only the
+	// requiring skill. Its SKILL.md is renamed to EmbeddedSkillMDFileName.
+	RequiresModeEmbedded RequiresMode = "embedded"
+)
+
+// EmbeddedSkillMDFileName is the name an embedded dependency's SKILL.md is
+// written under. Some clients discover a SKILL.md at any depth below their
+// skills directory; a different name keeps the dependency a resource of the
+// requiring skill rather than a second skill.
+const EmbeddedSkillMDFileName = "SKILL.embedded.md"
+
+// EmbeddedTrust is the trust state recorded for one embedded dependency.
+type EmbeddedTrust struct {
+	Name       string
+	Provenance *ProvenanceInfo
+	Unsigned   bool
 }
 
 // Dependency represents an external skill dependency (OCI reference).
@@ -127,7 +154,10 @@ type ParseResult struct {
 	Compatibility string
 	Metadata      map[string]string
 	Requires      []Dependency
-	Body          []byte
+	// RequiresMode says how Requires are installed: as separate skills
+	// (sibling, the default) or inside this skill's directory (embedded).
+	RequiresMode RequiresMode
+	Body         []byte
 	// bodyLine is the 1-based line of the original content on which Body
 	// starts, used to report file-absolute line numbers.
 	bodyLine int

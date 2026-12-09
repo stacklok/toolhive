@@ -208,8 +208,9 @@ type OAuth2Config struct {
 	// CAFilePath is the path to a PEM CA bundle added to the system roots.
 	CAFilePath string `json:"ca_file_path,omitempty" yaml:"ca_file_path,omitempty"`
 
-	// InsecureAllowHTTP permits http:// authorization_endpoint and token_endpoint
-	// URLs for non-localhost hosts. Set only for trusted in-cluster deployments.
+	// InsecureAllowHTTP permits http:// authorization_endpoint, token_endpoint
+	// and userinfo endpoint_url URLs for non-localhost hosts. Set only for
+	// trusted in-cluster deployments.
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
@@ -218,6 +219,15 @@ type OAuth2Config struct {
 	// restrictions are unchanged — HTTPS is still required for non-localhost hosts.
 	// Defaults to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
+
+	// TokenEndpointServerSupplied reports that TokenEndpoint was read out of
+	// the upstream's metadata during Dynamic Client Registration and is on an
+	// authority the operator did not configure. The provider then dials it
+	// with networking.NewServerSuppliedHostClientBuilder, where a loopback
+	// host does not by itself permit loopback or private dialing; only
+	// AllowPrivateIPs does. Set at runtime by the embedded auth server, never
+	// read from configuration.
+	TokenEndpointServerSupplied bool `json:"-" yaml:"-"`
 }
 
 // TokenResponseMapping configures extraction of token fields from non-standard
@@ -258,7 +268,7 @@ func (c *OAuth2Config) ValidateWithInsecure(insecureAllowHTTP bool) error {
 		return fmt.Errorf("invalid token_endpoint: %w", err)
 	}
 	if c.UserInfo != nil {
-		if err := c.UserInfo.Validate(); err != nil {
+		if err := c.UserInfo.ValidateWithInsecure(insecureAllowHTTP); err != nil {
 			return fmt.Errorf("invalid userinfo config: %w", err)
 		}
 	}
@@ -360,6 +370,12 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 // resolves the race once the winner's write has landed, but not before.
 var ErrGrantRejected = errors.New("invalid_grant")
 
+// ErrUpstreamUnavailable is returned by a provider that cannot serve requests
+// yet: an optional upstream whose OIDC discovery failed at startup and is still
+// being retried in the background. Callers can map it to a transient error with
+// errors.Is instead of treating it as a configuration or protocol failure.
+var ErrUpstreamUnavailable = errors.New("upstream identity provider is unavailable")
+
 // IdleConnectionCloser is an optional capability an OAuth2Provider may implement
 // to release the idle keep-alive connections held by its HTTP client. It is the
 // provider-level analogue of networking.IdleConnectionCloser, and is optional
@@ -423,7 +439,11 @@ func newBaseOAuth2Provider(
 	}
 
 	if p.httpClient == nil {
-		httpClient, err := newHTTPClientForHost(
+		newClient := newHTTPClientForHost
+		if config.TokenEndpointServerSupplied {
+			newClient = newHTTPClientForServerSuppliedHost
+		}
+		httpClient, err := newClient(
 			hostForClient, config.AllowPrivateIPs, config.InsecureAllowHTTP, config.CAFilePath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP client: %w", err)
@@ -1220,6 +1240,23 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 // JWKS, userinfo and the token endpoint are all served by the same IdP.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
+		WithResponseHeaderTimeout(0)
+	if caFilePath != "" {
+		builder.WithSystemRootsPlusCABundle(caFilePath)
+	}
+	return builder.Build()
+}
+
+// newHTTPClientForServerSuppliedHost is newHTTPClientForHost for a token
+// endpoint the upstream's metadata named on an authority the operator did not
+// configure (see OAuth2Config.TokenEndpointServerSupplied). Only
+// allowPrivateIPs permits private, loopback or link-local dialing, and the
+// check runs on every dial, so a redirect cannot carry the request to such an
+// address either.
+func newHTTPClientForServerSuppliedHost(
+	host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string,
+) (*http.Client, error) {
+	builder := networking.NewServerSuppliedHostClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
 		WithResponseHeaderTimeout(0)
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)

@@ -57,10 +57,16 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 	}
 
 	// Reject invalid OIDC file paths (for example a relative jwksAuthTokenPath
-	// from an inline MCPOIDCConfig) before they reach the ConfigMap. vMCP also
-	// checks them at startup, but a failure there shows up only as a crash loop.
+	// from an inline MCPOIDCConfig) and unusable proxy token header settings
+	// before they reach the ConfigMap. vMCP also checks them at startup, but a
+	// failure there shows up only as a crash loop.
 	if config.IncomingAuth != nil {
-		if err := vmcpconfig.ValidateOIDCFilePaths(config.IncomingAuth.OIDC); err != nil {
+		if err := func() error {
+			if err := vmcpconfig.ValidateOIDCFilePaths(config.IncomingAuth.OIDC); err != nil {
+				return err
+			}
+			return vmcpconfig.ValidateProxyTokenHeader(config)
+		}(); err != nil {
 			message := fmt.Sprintf("invalid incoming OIDC configuration: %v", err)
 			statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
 			statusManager.SetMessage(message)

@@ -29,7 +29,7 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: v4.3.2
+          version: v4.3.3
 
       # chart-testing-action installs cosign, then downloads ct with its
       # certificate and signature from GitHub Releases and runs
@@ -85,6 +85,10 @@ jobs:
             git diff
             exit 1
           fi
+
+      - name: Check operator-crds release size
+        # Helm stores a release in a Secret limited to 1 MiB; fails above 90%.
+        run: deploy/charts/operator-crds/hack/check-release-size.sh
 
       - name: Run chart-testing (lint)
         run: ct lint --config ct.yaml

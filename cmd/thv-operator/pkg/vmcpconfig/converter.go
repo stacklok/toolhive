@@ -515,6 +515,7 @@ func mapResolvedOIDCToVmcpConfigFromRef(
 		Scopes:                          resolved.Scopes,
 		CABundlePath:                    resolved.ThvCABundlePath,
 		JWKSAuthTokenPath:               resolved.JWKSAuthTokenPath,
+		TokenHeader:                     resolved.TokenHeader,
 	}
 
 	// MCPOIDCConfig inline type may have a client secret

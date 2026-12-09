@@ -41,6 +41,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/test/integration/authserver/helpers"
@@ -142,6 +143,7 @@ var removedClientExemptRoutes = map[string]string{
 	"GET /.well-known/openid-configuration":         "discovery: no client",
 	"GET /.well-known/openid-configuration/*":       "discovery: no client",
 	"GET /oauth/device":                             "verification form: only renders the form, resolves no client",
+	"GET /oauth/connect":                            "connect entry point: stores a pending record with no client",
 }
 
 var removalProbes = []removalProbe{
@@ -487,7 +489,7 @@ func removedClientConfig(t *testing.T) (authserver.Config, storage.Storage) {
 // upstream) plus the currently running server.
 type removedClientWorld struct {
 	mr        *miniredis.Miniredis
-	base      *storage.RedisStorage
+	base      *storageredis.RedisStorage
 	upstream  *helpers.MockUpstreamIDP
 	baseURL   string
 	exchanges atomic.Int32
@@ -502,7 +504,7 @@ func newRemovedClientWorld(t *testing.T) *removedClientWorld {
 	t.Cleanup(func() { _ = rc.Close() })
 	w := &removedClientWorld{
 		mr:   mr,
-		base: storage.NewRedisStorageWithClient(rc, removedClientKeyPrefix),
+		base: storageredis.NewRedisStorageWithClient(rc, removedClientKeyPrefix),
 		http: &http.Client{
 			Timeout:       10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

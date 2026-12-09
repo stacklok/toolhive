@@ -171,7 +171,12 @@ var targetedOperations = map[featureOperation]struct{}{
 // Cedar's evaluation context can embed decoded JWT claim values (see the claim-keys-
 // only rule in authorizers/cedar/core.go), so err must not be surfaced to the client,
 // nor copied into additional log lines or fields beyond the single Warn below.
-func handleUnauthorized(w http.ResponseWriter, msgID interface{}, err error) {
+//
+// It marks r's mcp.AuthzDenialMarker, when an audit middleware wrapping this one
+// injected it, with mcp.DenialReasonPolicyDenied, so the audit records the 403 as
+// a refusal made here rather than an answer from the backend.
+func handleUnauthorized(w http.ResponseWriter, r *http.Request, msgID interface{}, err error) {
+	mcp.MarkDenied(r.Context(), mcp.DenialReasonPolicyDenied)
 	if err != nil {
 		slog.Warn("authorization denied", "error", err)
 	}
@@ -200,6 +205,27 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 	http.Error(w, "Invalid or malformed MCP request", http.StatusBadRequest)
 }
 
+// rejectInexactNumber refuses a request whose arguments hold a number a
+// float64 round trip changes, with the -32600 Invalid Request and HTTP 400 the
+// parser answers an ambiguous member with. The number is caller-chosen and is
+// not logged; the warning names the cause so an operator can tell a client to
+// send such values as JSON strings.
+func rejectInexactNumber(w http.ResponseWriter, r *http.Request, parsedRequest *mcp.ParsedMCPRequest) {
+	slog.WarnContext(r.Context(), "rejected invalid MCP JSON-RPC message",
+		"reason", "inexact_number", "method", parsedRequest.Method)
+	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok {
+		marker.Denied = true
+	}
+	id, err := mcp.ConvertToJSONRPC2ID(parsedRequest.ID)
+	if err != nil {
+		id = jsonrpc2.ID{}
+	}
+	_ = mcp.WriteJSONRPCError(w, http.StatusBadRequest, &jsonrpc2.Response{
+		ID:    id,
+		Error: jsonrpc2.NewError(mcp.CodeInvalidRequest, "Invalid Request"),
+	})
+}
+
 // Middleware creates an HTTP middleware that authorizes MCP requests.
 // This middleware extracts the MCP message from the request, determines the feature,
 // operation, and resource ID, and authorizes the request using the configured authorizer.
@@ -211,10 +237,13 @@ func rejectInvalidMCPRequest(w http.ResponseWriter) {
 // policies. In particular, skills/list entries are filtered individually by
 // get_skill authorization.
 //
-// An in-memory annotation cache is maintained per middleware instance. When a
-// tools/list response passes through, tool annotations are captured. When a
-// subsequent tools/call request arrives, the cached annotations are injected into
-// the request context so that authorizers can use them for policy decisions.
+// Tool annotations are learned per MCP session: the caller's session binding
+// plus the Mcp-Session-Id header or the legacy SSE session query parameter.
+// Hints in a tools/list response are recorded for its session. A tools/call gets
+// its own session's hints, with the MCP default for every hint the tool does not
+// declare, injected into the request context for the authorizer. A tool its
+// session has not listed, and every tool called without a session or in the
+// stateless 2026-07-28 revision, gets all four defaults (see sessionAnnotations).
 //
 // The authorizer parameter should implement the authorizers.Authorizer interface,
 // which can be created using authz.CreateMiddlewareFromConfig() or directly
@@ -224,9 +253,8 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 	// check below, including the tools/list filter. tool:call checks pass straight through.
 	a = authorizers.WithToolCallImpliesRead(a)
 
-	// Cache is shared across requests for the same proxy.
-	// Populated from tools/list responses, read during tools/call.
-	annotationCache := NewAnnotationCache()
+	// Hints per MCP session, written from tools/list responses, read during tools/call.
+	annotations := newSessionAnnotations(maxAnnotationSessions)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A GET opens the server-to-client event stream. Its list answers are
@@ -234,7 +262,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// is wrapped, because the legacy SSE client may not send Accept:
 		// text/event-stream, so the Accept header cannot mark the stream.
 		if r.Method == http.MethodGet {
-			stream := newSSEStreamFilterWriter(w, a, r, annotationCache, passThroughTools)
+			stream := newSSEStreamFilterWriter(w, a, r, annotations, passThroughTools)
 			// The filter cannot parse a content-coded body, so ask the backend for an identity body.
 			next.ServeHTTP(stream, mcp.WithoutAcceptEncoding(r))
 			stream.finish()
@@ -282,7 +310,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 			// operational failure, so it's Debug rather than the Warn
 			// handleUnauthorized logs for an actual authorizer error.
 			slog.Debug("MCP method denied by default", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -298,7 +326,7 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		// (e.g. a permit that does not name the tool, beside a forbid that does).
 		if missingTargetID(featureOp, parsedRequest.ResourceID) {
 			slog.Warn("denied MCP request without a valid target name or URI", "method", parsedRequest.Method)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
@@ -308,27 +336,28 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 		if err := resourceURIError(featureOp, parsedRequest.ResourceID); err != nil {
 			slog.Warn("denied MCP request with a resource URI not in canonical form",
 				"method", parsedRequest.Method, "rule", authorizers.ResourceURIRule(err))
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 
 		// Handle list operations differently: protected methods require a registered
 		// response filter, while protocol-only methods pass through unchanged.
 		if featureOp.Operation == authorizers.MCPOperationList {
-			authorizeListAndServe(w, r, a, parsedRequest, featureOp, annotationCache, passThroughTools, next)
+			authorizeListAndServe(w, r, a, parsedRequest, featureOp, annotations, passThroughTools, next)
 			return
 		}
 
 		// For tools/call, look up annotations and handle pass-through meta-tools.
 		if featureOp.Feature == authorizers.MCPFeatureTool && featureOp.Operation == authorizers.MCPOperationCall {
-			handleToolsCall(w, r, a, parsedRequest, featureOp, annotationCache, passThroughTools, next)
+			handleToolsCall(w, r, a, parsedRequest, featureOp, annotations, passThroughTools, next)
 			return
 		}
 
 		// For non-list, non-tool operations, perform authorization using parsed data.
-		authorizeAndServe(w, r, a, annotationCache,
-			featureOp.Feature, featureOp.Operation,
-			parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+		// These carry no tool annotations.
+		authorizeAndServe(w, r, a,
+			parsedRequest, featureOp.Feature, featureOp.Operation,
+			parsedRequest.ResourceID, parsedRequest.Arguments, next)
 	})
 }
 
@@ -341,7 +370,7 @@ func authorizeListAndServe(
 	a authorizers.Authorizer,
 	parsedRequest *mcp.ParsedMCPRequest,
 	featureOp featureOperation,
-	annotationCache *AnnotationCache,
+	annotations *sessionAnnotations,
 	passThroughTools map[string]struct{},
 	next http.Handler,
 ) {
@@ -351,12 +380,19 @@ func authorizeListAndServe(
 	if featureOp.Feature != "" && !requiresResponseFiltering(parsedRequest.Method) {
 		slog.Error("protected MCP list method has no response filter; denying request",
 			"method", parsedRequest.Method)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
+	// Only a tools list answer records hints, into the session of the request.
+	recorder := func() toolsListRecorder {
+		if responseFilterForMethod(parsedRequest.Method) == responseFilterTools {
+			return annotations.listingRecorder(r)
+		}
+		return nil
+	}()
 	filteringWriter := NewResponseFilteringWriter(
-		w, a, r, parsedRequest.Method, annotationCache, passThroughTools,
+		w, a, r, parsedRequest.Method, recorder, passThroughTools,
 	)
 	// Own the encoding negotiation so the backend's reply is decodable here, but
 	// only for the methods whose response is actually filtered. Others reach this
@@ -484,40 +520,49 @@ func authorizeDerivedAndServe(
 			logArgs = append(logArgs, "rule", rule)
 		}
 		slog.Warn("MCP request denied: no resolvable authorization target", logArgs...)
-		handleUnauthorized(w, parsedRequest.ID, nil)
+		handleUnauthorized(w, r, parsedRequest.ID, nil)
 		return
 	}
 
 	authorized, err := authorizeChecks(r.Context(), a, checks, MaxDerivedAuthzBudget)
 	if err != nil || !authorized {
-		handleUnauthorized(w, parsedRequest.ID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 
 	next.ServeHTTP(w, r)
 }
 
-// authorizeAndServe injects tool annotations from the cache, authorizes the request,
-// and calls next if authorized. It handles both the unauthorized response and the
-// successful serve path, so callers do not need to do either after calling this.
+// authorizeAndServe authorizes the request with the context r carries and calls
+// next if authorized. It adds no tool annotations; handleToolsCall injects them
+// for tools/call before calling it. It handles both the unauthorized response and
+// the successful serve path, so callers do not need to do either after calling
+// this.
+//
+// args, taken from params.arguments, are the only request numbers an authorizer
+// reads, and it reads each as a float64 while the backend parses the original
+// bytes. A number a float64 round trip changes (an integer above 2^53, say)
+// would be authorized as one value and executed as another, so a request whose
+// arguments hold one is refused before the authorizer runs. Requests that hand
+// the authorizer no arguments are not scanned.
 func authorizeAndServe(
 	w http.ResponseWriter,
 	r *http.Request,
 	a authorizers.Authorizer,
-	annotationCache *AnnotationCache,
+	parsedRequest *mcp.ParsedMCPRequest,
 	feature authorizers.MCPFeature,
 	operation authorizers.MCPOperation,
-	msgID interface{},
-	toolName string,
+	resourceID string,
 	args map[string]interface{},
 	next http.Handler,
 ) {
-	if ann := annotationCache.Get(toolName); ann != nil {
-		r = r.WithContext(authorizers.WithToolAnnotations(r.Context(), ann))
+	if args != nil && mcp.ArgumentsHaveInexactNumber(parsedRequest.Params) {
+		rejectInexactNumber(w, r, parsedRequest)
+		return
 	}
-	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, toolName, args)
+	authorized, err := a.AuthorizeWithJWTClaims(r.Context(), feature, operation, resourceID, args)
 	if err != nil || !authorized {
-		handleUnauthorized(w, msgID, err)
+		handleUnauthorized(w, r, parsedRequest.ID, err)
 		return
 	}
 	next.ServeHTTP(w, r)
@@ -533,14 +578,15 @@ func authorizeAndServe(
 //   - find_tool (and other pass-through tools without a tool_name): allowed through
 //     as a discovery operation with no policy check.
 //
-// For normal tools: injects annotations from the cache and authorizes before serving.
+// For normal tools, and for the inner tool of call_tool, the tool's annotations are
+// injected (see withToolCallAnnotations) and the call is authorized before serving.
 func handleToolsCall(
 	w http.ResponseWriter,
 	r *http.Request,
 	a authorizers.Authorizer,
 	parsedRequest *mcp.ParsedMCPRequest,
 	featureOp featureOperation,
-	annotationCache *AnnotationCache,
+	annotations *sessionAnnotations,
 	passThroughTools map[string]struct{},
 	next http.Handler,
 ) {
@@ -559,20 +605,21 @@ func handleToolsCall(
 			// legitimate invocation is lost.
 			slog.Warn("denying pass-through tool call with undecodable arguments",
 				"tool", parsedRequest.ResourceID, "error", err)
-			handleUnauthorized(w, parsedRequest.ID, nil)
+			handleUnauthorized(w, r, parsedRequest.ID, nil)
 			return
 		}
 		if input.ToolName != "" {
-			// call_tool: authorize the real backend tool name.
-			authorizeAndServe(w, r, a, annotationCache,
-				featureOp.Feature, featureOp.Operation,
-				parsedRequest.ID, input.ToolName, input.Parameters, next)
+			// call_tool: authorize the real backend tool name, with its annotations.
+			authorizeAndServe(w, withToolCallAnnotations(r, annotations, input.ToolName), a,
+				parsedRequest, featureOp.Feature, featureOp.Operation,
+				input.ToolName, input.Parameters, next)
 			return
 		}
 		// find_tool: allow through but filter the tools list in the response so
 		// callers cannot discover tools they are not authorized to read.
 		if parsedRequest.ResourceID == optimizerdec.FindToolName {
-			filteringWriter := NewResponseFilteringWriter(w, a, r, optimizerdec.FindToolName, annotationCache, passThroughTools)
+			filteringWriter := NewResponseFilteringWriter(
+				w, a, r, optimizerdec.FindToolName, annotations.listingRecorder(r), passThroughTools)
 			next.ServeHTTP(filteringWriter, mcp.WithoutAcceptEncoding(r))
 			if err := filteringWriter.FlushAndFilter(); err != nil {
 				slog.Warn("error filtering find_tool response", "error", err)
@@ -585,9 +632,9 @@ func handleToolsCall(
 	}
 
 	// Normal tool: inject annotations and authorize.
-	authorizeAndServe(w, r, a, annotationCache,
-		featureOp.Feature, featureOp.Operation,
-		parsedRequest.ID, parsedRequest.ResourceID, parsedRequest.Arguments, next)
+	authorizeAndServe(w, withToolCallAnnotations(r, annotations, parsedRequest.ResourceID), a,
+		parsedRequest, featureOp.Feature, featureOp.Operation,
+		parsedRequest.ResourceID, parsedRequest.Arguments, next)
 }
 
 // Factory middleware type constant
@@ -649,4 +696,18 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 	authzMw := &FactoryMiddleware{middleware: middleware}
 	runner.AddMiddleware(config.Type, authzMw)
 	return nil
+}
+
+// withToolCallAnnotations returns r with the annotations a tools/call for toolName
+// is authorized against: the hints the tool declared in a tools/list response in
+// r's MCP session, with the MCP default for every hint it did not declare. A tool
+// that session has not listed, or any tool when r has no session, gets all four
+// defaults. The cached value is not modified.
+func withToolCallAnnotations(r *http.Request, annotations *sessionAnnotations, toolName string) *http.Request {
+	ann, listed := annotations.callCache(r).Lookup(toolName)
+	if !listed {
+		slog.Debug("tool not seen in a tools/list in this MCP session; applying MCP default annotations",
+			"tool", toolName)
+	}
+	return r.WithContext(authorizers.WithToolAnnotations(r.Context(), authorizers.WithMCPDefaults(ann)))
 }

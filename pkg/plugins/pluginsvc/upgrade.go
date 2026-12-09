@@ -13,9 +13,8 @@ import (
 	"strings"
 	"time"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
-
 	"github.com/stacklok/toolhive-core/httperr"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	"github.com/stacklok/toolhive/pkg/projecttxn"
 	"github.com/stacklok/toolhive/pkg/skills"
@@ -1100,19 +1099,40 @@ func (s *service) resolveLatestState(ctx context.Context, source string) (resolv
 		return s.resolveGitLatest(ctx, source)
 	}
 
-	ref, isOCI, parseErr := parseOCIReference(source)
-	if parseErr != nil {
-		return resolvedLatest{}, httperr.WithCode(
-			fmt.Errorf("invalid OCI reference %q: %w", source, parseErr),
-			http.StatusBadRequest,
-		)
-	}
-	if isOCI {
+	if strings.ContainsAny(source, "/:@") {
+		ref, parseErr := oci.ParseRef(source)
+		if parseErr != nil {
+			return resolvedLatest{}, httperr.WithCode(
+				fmt.Errorf("invalid OCI reference %q: %w", source, parseErr),
+				http.StatusBadRequest,
+			)
+		}
+		if ref.IsLocal() {
+			return s.resolveLocalRefLatest(ctx, ref)
+		}
 		resolvedRef, digest, err := s.resolveOCILatest(ctx, ref)
 		return resolvedLatest{ref: resolvedRef, digest: digest}, err
 	}
 
 	return s.resolvePlainNameLatest(ctx, source)
+}
+
+// resolveLocalRefLatest resolves a registry-less local reference from the
+// local OCI store for upgrade, returning its extracted layer so apply
+// installs the local build directly instead of hitting a remote registry.
+func (s *service) resolveLocalRefLatest(ctx context.Context, ref oci.Reference) (resolvedLatest, error) {
+	if s.ociStore == nil {
+		return resolvedLatest{}, localBuildNotFoundError(ref.Raw)
+	}
+	matchedTag, d, found := s.resolveLocalBuildRef(ctx, ref)
+	if !found {
+		return resolvedLatest{}, localBuildNotFoundError(ref.Raw)
+	}
+	layerData, _, err := s.extractPluginOCIContent(ctx, d)
+	if err != nil {
+		return resolvedLatest{}, err
+	}
+	return resolvedLatest{ref: matchedTag, digest: d.String(), layerData: layerData}, nil
 }
 
 // resolvePlainNameLatest mirrors installByName: local OCI store first, then
@@ -1168,22 +1188,23 @@ func (s *service) resolveGitLatest(ctx context.Context, gitURL string) (resolved
 	}, nil
 }
 
-func (s *service) resolveOCILatest(ctx context.Context, ref nameref.Reference) (string, string, error) {
+func (s *service) resolveOCILatest(ctx context.Context, ref oci.Reference) (string, string, error) {
 	if s.registry == nil || s.ociStore == nil {
 		return "", "", httperr.WithCode(errors.New("OCI registry is not configured"), http.StatusInternalServerError)
 	}
-	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref.NameRef()); err != nil {
 		return "", "", err
 	}
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
 	defer cancel()
 
-	d, err := s.registry.Pull(pullCtx, s.ociStore, qualifiedOCIRef(ref))
+	qualified := ref.String()
+	d, err := s.registry.Pull(pullCtx, s.ociStore, qualified)
 	if err != nil {
-		return "", "", httperr.WithCode(fmt.Errorf("pulling %q: %w", ref.String(), err), classifyPullError(err))
+		return "", "", httperr.WithCode(fmt.Errorf("pulling %q: %w", qualified, err), classifyPullError(err))
 	}
-	return qualifiedOCIRef(ref), d.String(), nil
+	return qualified, d.String(), nil
 }
 
 func (s *service) resolveRegistryNameLatest(ctx context.Context, source string) (string, string, error) {
@@ -1228,14 +1249,14 @@ func (s *service) resolveRegistryNameLatest(ctx context.Context, source string) 
 	if pkgErr != nil {
 		return "", "", pkgErr
 	}
-	ref, isOCIRef, parseErr := parseOCIReference(pkg.Reference)
+	ref, parseErr := oci.ParseRef(pkg.Reference)
 	if parseErr != nil {
 		return "", "", httperr.WithCode(
 			fmt.Errorf("registry returned invalid OCI reference %q: %w", pkg.Reference, parseErr),
 			http.StatusUnprocessableEntity,
 		)
 	}
-	if !isOCIRef || ref == nil {
+	if !ref.HasRegistry() {
 		return "", "", httperr.WithCode(
 			fmt.Errorf("registry returned invalid OCI reference %q", pkg.Reference),
 			http.StatusUnprocessableEntity,

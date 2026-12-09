@@ -11,7 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
 	httpval "github.com/stacklok/toolhive-core/validation/http"
+	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/vmcp"
@@ -57,6 +60,12 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 		errors = append(errors, err.Error())
 	}
 
+	// The proxy token header rules also read passthroughHeaders, so they take
+	// the whole config.
+	if err := ValidateProxyTokenHeader(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
+
 	// Validate outgoing authentication
 	if err := v.validateOutgoingAuth(cfg.OutgoingAuth); err != nil {
 		errors = append(errors, err.Error())
@@ -72,8 +81,9 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 		errors = append(errors, err.Error())
 	}
 
-	if cfg.SessionStorage != nil && cfg.SessionStorage.TLS != nil && cfg.SessionStorage.Provider != "redis" {
-		errors = append(errors, "session storage TLS requires provider redis")
+	// Validate session storage
+	if err := v.validateSessionStorage(cfg.SessionStorage); err != nil {
+		errors = append(errors, err.Error())
 	}
 
 	// Validate static backends
@@ -479,6 +489,14 @@ func (*DefaultValidator) validateToolOverrides(overrides map[string]*ToolOverrid
 	return nil
 }
 
+// validateSessionStorage checks that TLS is only configured for the redis provider.
+func (*DefaultValidator) validateSessionStorage(storage *SessionStorageConfig) error {
+	if storage != nil && storage.TLS != nil && storage.Provider != "redis" {
+		return fmt.Errorf("session storage TLS requires provider redis")
+	}
+	return nil
+}
+
 func (v *DefaultValidator) validateOperational(ops *OperationalConfig) error {
 	if ops == nil {
 		return nil // Operational config is optional (defaults apply)
@@ -660,6 +678,42 @@ func (*DefaultValidator) validatePassthroughHeaders(cfg *Config) error {
 	return nil
 }
 
+// ValidateProxyTokenHeader refuses incomingAuth.oidc.tokenHeader settings that
+// cannot work: an invalid header name, token introspection (the proxy forwards
+// a signed JWT that is validated locally), and listing the header in
+// passthroughHeaders (it carries the caller's credential, like Authorization
+// does by default). The operator also runs it before writing the ConfigMap,
+// because a failure at vMCP startup shows up only as a crash loop.
+func ValidateProxyTokenHeader(cfg *Config) error {
+	tokenHeader := proxyTokenHeader(cfg)
+	if tokenHeader == "" {
+		return nil
+	}
+	if !httpguts.ValidHeaderFieldName(tokenHeader) {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q is not a valid HTTP header name", tokenHeader)
+	}
+	if cfg.IncomingAuth.OIDC.IntrospectionURL != "" {
+		return fmt.Errorf("incomingAuth.oidc.introspectionUrl cannot be used with tokenHeader %q: "+
+			"the proxy forwards a signed JWT, which is validated locally", tokenHeader)
+	}
+	for i, name := range cfg.PassthroughHeaders {
+		if http.CanonicalHeaderKey(name) == http.CanonicalHeaderKey(tokenHeader) {
+			return fmt.Errorf("passthroughHeaders[%d]: %q is incomingAuth.oidc.tokenHeader, which carries the caller's "+
+				"credential, and cannot be forwarded", i, http.CanonicalHeaderKey(name))
+		}
+	}
+	return nil
+}
+
+// proxyTokenHeader returns incomingAuth.oidc.tokenHeader when OIDC incoming
+// auth reads tokens from a header other than Authorization, and "" otherwise.
+func proxyTokenHeader(cfg *Config) string {
+	if !hasOIDCIncoming(cfg) || pkgauth.IsAuthorizationHeader(cfg.IncomingAuth.OIDC.TokenHeader) {
+		return ""
+	}
+	return cfg.IncomingAuth.OIDC.TokenHeader
+}
+
 // Note: Workflow step validation is now handled by the shared ValidateWorkflowSteps function
 // in composite_validation.go, which is called by ValidateCompositeToolConfig.
 
@@ -688,6 +742,12 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 
 	// Auth server requires OIDC incoming auth to validate issued tokens.
 	if err := validateAuthServerRequiresOIDC(cfg); err != nil {
+		return err
+	}
+
+	// Clients send the auth server's tokens in Authorization, which a proxy
+	// token header makes the middleware ignore.
+	if err := ValidateAuthServerTokenHeader(cfg, rc); err != nil {
 		return err
 	}
 
@@ -798,6 +858,22 @@ func validateAuthServerIncomingAuthConsistency(cfg *Config, rc *authserver.RunCo
 		)
 	}
 
+	return nil
+}
+
+// ValidateAuthServerTokenHeader refuses incomingAuth.oidc.tokenHeader together
+// with the embedded auth server. Clients send the tokens the auth server issues
+// in Authorization, but with a proxy token header the OIDC middleware reads
+// only that header, so every request would be refused. Standalone vmcp serve
+// calls it directly because it does not run ValidateAuthServerIntegration.
+func ValidateAuthServerTokenHeader(cfg *Config, rc *authserver.RunConfig) error {
+	if rc == nil {
+		return nil
+	}
+	if tokenHeader := proxyTokenHeader(cfg); tokenHeader != "" {
+		return fmt.Errorf("incomingAuth.oidc.tokenHeader %q cannot be used with the embedded auth server: "+
+			"its clients send tokens in Authorization, which tokenHeader makes vMCP ignore", tokenHeader)
+	}
 	return nil
 }
 

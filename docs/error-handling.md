@@ -62,7 +62,7 @@ Error types with HTTP status codes are defined in:
 - [`toolhive-core/httperr`](https://github.com/stacklok/toolhive-core/tree/main/httperr) - Core error utilities (`WithCode`, `Code`, `CodedError`)
 - `pkg/groups/errors.go` - Group-related errors
 - `pkg/container/runtime/types.go` - Runtime errors (`ErrWorkloadNotFound`)
-- `pkg/workloads/types/validate.go` - Workload validation errors
+- `pkg/workloads/naming/naming.go` - Workload validation errors
 - `pkg/secrets/factory.go` - Secrets provider errors
 - `pkg/transport/session/errors.go` - Transport session errors
 - `pkg/vmcp/errors.go` - Virtual MCP Server domain errors
@@ -78,16 +78,32 @@ differently:
 - **The user must authorize the provider.** `tools/call` returns an `isError`
   tool result that names the provider, for example
   `provider "github" requires upstream authorization`, or
-  `upstream authorization required` if no provider is named.
+  `upstream authorization required` if no provider is named. When a connect
+  answerer returns an answer (an embedder's, or the default when the embedded
+  auth server is configured), a call to a listed sign-in tool or to a real tool
+  returns a URL elicitation with a connect link instead: `input_required` for
+  a Modern client that declared `elicitation.url`, `-32042` for a Legacy one
+  that did, and for any other client the fallbacks in the
+  [render table](arch/10-virtual-mcp-architecture.md#answering-a-call-with-a-url-elicitation)
+  (a readable `isError` result with no link for a client without URL mode,
+  from the default answerer; `-32021` for a Modern client when the embedder's
+  answer sets no fallback). Composite tools, `resources/read` and
+  `prompts/get` keep the `isError` or error described here. If the answerer
+  gives no link, the `isError` stays. The default needs user-keyed upstream
+  storage and the connect entry point (`runner.WithUserKeyedUpstreamStorage`
+  and `runner.WithConnectEntryPoint`), embedder options that the CLI and
+  operator do not enable, so a stock deployment keeps the `isError`. See
+  [the connect link](arch/10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
 - **The credential is unavailable.** `tools/call` returns JSON-RPC `-32603`
   with the fixed message `upstream credential unavailable`. Causes include a
   missing reader, a reader that does not read user-keyed storage, and storage
   or refresh failures.
 
-Both revisions (Legacy 2025-11-25 and Modern 2026-07-28) answer the same way,
-for a direct call, through the Legacy optimizer's `call_tool`, and for a
-composite tool whose step fails on the credential. The response never carries
-the backend address, transport errors, or the workflow and step names.
+Without a connect answer, both revisions (Legacy 2025-11-25 and Modern
+2026-07-28) answer the same way, for a direct call, through the Legacy
+optimizer's `call_tool`, and for a composite tool whose step fails on the
+credential. The response never carries the backend address, transport errors,
+or the workflow and step names.
 
 `resources/read` and `prompts/get` have no `isError` result. For them, an
 unavailable credential returns `-32603` with the same fixed message on both
@@ -163,7 +179,8 @@ provider does not trigger one.
 
 An embedder can turn on sign-in tools (`aggregator.WithSignInTools`). Then the
 backend lists a sign-in tool, and a call to it gets the delegated authorization
-error that names the provider. A call to one of the backend's other tools is
+error that names the provider, or the connect link when a connect answerer
+returns one. A call to one of the backend's other tools is
 still an unknown tool, and for a call-bound token it is a 403 `tool_not_found`
 (`error.data.reason`), after which the client should list tools again. A view
 with a pending backend is not cached, so the next request sees a new connection.
@@ -173,10 +190,13 @@ session's tools, so the next list shows the real tools. See
 [Sign-in tools for pending backends](arch/10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
 
 In code mode, a script's tool call (`execute_tool_script`) does not go through
-these renderers. The script receives the error text, which is the same text
-named above and carries no backend or transport detail, and the outer call
-answers with an ordinary tool result. A URL elicitation answer cannot reach the
-client through a script.
+these renderers. The script receives the error text and carries no backend or
+transport detail, and the outer call answers with an ordinary tool result. A
+URL elicitation answer cannot reach the client through a script. When a
+connect answerer returns an answer, the script receives the answer's text,
+`URL elicitation required: <messages>` (with the default answerer, "URL
+elicitation required: Connect your X account to use the Y server."), never the
+URL. Otherwise the text names the provider.
 
 These rules do not change how a missing token on the non-delegated path is
 classified, and do not enable delegated credential reads by themselves.

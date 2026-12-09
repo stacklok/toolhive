@@ -74,10 +74,14 @@ const (
 // browser never visited /oauth/authorize, is unaffected.
 //
 // The bool return is false whenever a response has already been written
-// (either the device-login completion, a storage error, a browser-binding
-// failure, a not-found/corrupted error, or a failed lookup of the pending
-// authorization's client) and the caller must return immediately without doing
-// anything further.
+// (either the connect callback, the device-login completion, a storage error,
+// a browser-binding failure, a not-found/corrupted error, or a failed lookup of
+// the pending authorization's client) and the caller must return immediately
+// without doing anything further.
+//
+// A connect record (pending.Connect != nil) has no client and no consent stage.
+// It is checked for binding and deadline, consumed, and handed to
+// connectCallback here, before any client-facing code runs.
 func (h *Handler) loadPendingOrCompleteDeviceLogin(
 	ctx context.Context, w http.ResponseWriter, req *http.Request, internalState, code string,
 ) (*storage.PendingAuthorization, fosite.AuthorizeRequester, bool) {
@@ -99,6 +103,16 @@ func (h *Handler) loadPendingOrCompleteDeviceLogin(
 			http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
 			return nil, nil, false
 		}
+	}
+
+	if pending.Connect != nil {
+		// A connect record has no client and no consent stage: keep the binding,
+		// deadline and single-use checks, then hand it to connectCallback, which
+		// writes the response. Nothing client-facing runs for it.
+		if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+			h.connectCallback(ctx, w, req, pending, code)
+		}
+		return nil, nil, false
 	}
 
 	if !h.validateAndConsumePending(ctx, w, req, internalState, pending, storage.ConsentStageApproved) {
@@ -128,9 +142,23 @@ func (h *Handler) validateAndConsumePending(
 		http.Error(w, "authorization request not found or expired", http.StatusBadRequest)
 		return false
 	}
+	return h.consumeBoundPending(ctx, w, req, state, pending)
+}
+
+// consumeBoundPending checks browser binding and the absolute deadline, then
+// consumes the pending record exactly once. It does not look at the consent
+// stage; validateAndConsumePending checks that first.
+func (h *Handler) consumeBoundPending(
+	ctx context.Context, w http.ResponseWriter, req *http.Request, state string, pending *storage.PendingAuthorization,
+) bool {
 	if bindErr := h.verifyBrowserBinding(req, state, pending.BrowserBindingHash); bindErr != nil {
 		writeUnboundCallbackRejection(w, bindErr,
-			"flow", "authorization_code",
+			"flow", func() string {
+				if pending.Connect != nil {
+					return "connect"
+				}
+				return "authorization_code"
+			}(),
 			"client_id", pending.ClientID,
 			"upstream_provider", pending.UpstreamProviderName,
 		)
@@ -175,6 +203,8 @@ func writeUnboundCallbackRejection(w http.ResponseWriter, bindErr error, attrs .
 // It exchanges the upstream authorization code and issues our own authorization
 // code. The request must carry the browser-binding cookie set when the flow
 // started; see loadPendingOrCompleteDeviceLogin and browser_binding.go.
+// A connect record is handed to connectCallback there and never reaches the
+// code below.
 func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	ctx := req.Context()
 
@@ -228,19 +258,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This ensures OIDC nonce validation cannot be accidentally skipped.
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
-		if h.canSkipCallbackLeg(pending) {
-			// The detail may echo the upstream's response, so it stays at DEBUG; the
-			// skip itself is the operator-visible WARN, and its failure class says
-			// whether the token request or the identity check failed.
-			slog.Debug("skippable chain leg failed to exchange code or resolve identity",
-				"provider", pending.UpstreamProviderName, "error", err)
-			h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
-			return
-		}
-		slog.Error("failed to exchange code or resolve identity",
-			"error", err,
-		)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
+		h.handleExchangeFailure(ctx, w, req, ar, pending, err)
 		return
 	}
 
@@ -291,8 +309,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		subject = pending.ResolvedUserID
 		userName = pending.ResolvedUserName
 		userEmail = pending.ResolvedUserEmail
-		if !result.Synthetic {
-			h.userResolver.UpdateLastAuthenticated(ctx, providerID, providerSubject)
+		if !h.acceptCarriedUserLogin(ctx, w, ar, providerID, result, subject) {
+			return
 		}
 	}
 
@@ -329,7 +347,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if err := h.storeWithCarryForward(
-		ctx, sessionID, storageTokens, subject, providerSubject, providerID, result.Synthetic,
+		ctx, sessionID, storageTokens, subject, providerSubject, providerID, result.Synthetic, nil,
 	); err != nil {
 		logStoreFailure("failed to store upstream tokens", err)
 		// Do NOT clean up upstream tokens here: the store for this attempt just failed, so
@@ -356,6 +374,44 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	}
 
 	h.continueChainOrComplete(ctx, w, req, ar, pending, sessionID, principal, nil)
+}
+
+// acceptCarriedUserLogin checks a later leg's login before any token write and,
+// when it is accepted, updates the login's last-authenticated time. A synthetic
+// login has no linked account and is accepted as is.
+//
+// nextMissingUpstream sends the browser back to the first upstream when its
+// stored token expired and could not be refreshed. That leg carries the user
+// the first leg resolved, so the account that signed in there must be linked to
+// that user. Only the first upstream links accounts to users, so logins at other
+// upstreams are not checked. The lookup never creates or replaces a user or a
+// link. On refusal it has already answered the request: access_denied for an
+// unlinked account or one linked to another user, server_error for a storage
+// failure.
+func (h *Handler) acceptCarriedUserLogin(ctx context.Context, w http.ResponseWriter,
+	ar fosite.AuthorizeRequester, providerID string, result *upstream.Identity, subject string) bool {
+	if result.Synthetic {
+		return true
+	}
+	if providerID == h.upstreams[0].Name {
+		user, err := h.userResolver.LookupUser(ctx, providerID, result.Subject)
+		switch {
+		case err == nil && user.ID == subject:
+			// The carried user's own account.
+		case err == nil || errors.Is(err, ErrNoLinkedUser):
+			slog.Warn("refused chain leg: the account at the first upstream is not linked to the carried user",
+				"provider_id", providerID)
+			h.provider.WriteAuthorizeError(ctx, w, ar,
+				fosite.ErrAccessDenied.WithHint("signed in with a different account than the one this authorization started with"))
+			return false
+		default:
+			slog.Error("failed to look up the linked user for a chain leg", "error", err)
+			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+			return false
+		}
+	}
+	h.userResolver.UpdateLastAuthenticated(ctx, providerID, result.Subject)
+	return true
 }
 
 // resolveRememberedUser handles a remembered approval before any token write. It
@@ -471,12 +527,22 @@ func (h *Handler) maybeCarryForwardRefreshToken(
 // login of a different upstream account of the same user.
 var errUpstreamAccountConflict = errors.New("a concurrent login stored a different upstream account")
 
+// errConnectLostWrite marks a connect that lost a second concurrent write.
+var errConnectLostWrite = errors.New("a concurrent write won twice")
+
 // logStoreFailure logs a failed upstream token write at ERROR, except an
-// account conflict, which storeWithCarryForward already logged at WARN.
+// account conflict or a connect's lost write, which storeWithCarryForward
+// already logged at WARN.
 func logStoreFailure(msg string, err error) {
-	if !errors.Is(err, errUpstreamAccountConflict) {
+	if !isUpstreamWriteConflict(err) {
 		slog.Error(msg, "error", err)
 	}
+}
+
+// isUpstreamWriteConflict reports whether a failed write lost to a concurrent
+// one, as opposed to failing in storage.
+func isUpstreamWriteConflict(err error) bool {
+	return errors.Is(err, errUpstreamAccountConflict) || errors.Is(err, errConnectLostWrite)
 }
 
 // priorMatches reports whether prior may donate its refresh token: the
@@ -484,6 +550,31 @@ func logStoreFailure(msg string, err error) {
 // maybeCarryForwardRefreshToken).
 func priorMatches(prior *storage.UpstreamTokens, providerSubject string, synthetic bool) bool {
 	return synthetic || prior.UpstreamSubject == providerSubject
+}
+
+// connectWrite marks a storeWithCarryForward call as the connect entry point's
+// write and reports whether it kept the stored refresh token. A nil
+// *connectWrite is a sign-in or device login, which keeps priorMatches' rules.
+// A connect differs in two ways. A synthetic subject is never an account to
+// carry a refresh token for, since its subject changes every flow: only two
+// equal stable subjects match, and any other prior row is replaced. And a write
+// that loses a compare-and-swap twice fails, because the connect has not stored
+// the provider's tokens.
+type connectWrite struct {
+	carried bool
+}
+
+func (c *connectWrite) priorMatches(prior *storage.UpstreamTokens, providerSubject string, synthetic bool) bool {
+	if c == nil {
+		return priorMatches(prior, providerSubject, synthetic)
+	}
+	return !synthetic && prior.UpstreamSubject == providerSubject
+}
+
+func (c *connectWrite) markCarried() {
+	if c != nil {
+		c.carried = true
+	}
 }
 
 // storeWithCarryForward writes storageTokens for the login, first preserving a
@@ -505,8 +596,9 @@ func priorMatches(prior *storage.UpstreamTokens, providerSubject string, synthet
 // winner of the same account is merged: the login's access token, ID token and
 // expiry are written with the winner's refresh token in one more
 // compare-and-swap, and if that also loses the winner is kept and the login
-// succeeds. A winner of a different account (a concurrent login of the same
-// user connected another upstream account) is kept, but the login fails with
+// succeeds (a connect fails with errConnectLostWrite instead). A winner of a
+// different account (a concurrent login of the same user connected another
+// upstream account) is kept, but the login fails with
 // errUpstreamAccountConflict, logged once at WARN, so it does not report
 // success while requests use the other account; a retry then replaces the
 // row. A winner that cannot be read also fails the login, since the stored
@@ -516,12 +608,17 @@ func priorMatches(prior *storage.UpstreamTokens, providerSubject string, synthet
 // A prior row that cannot be read (a storage error) is treated like a prior
 // row without a refresh token. Without user-keyed storage the behavior is
 // unchanged: latest row for the user, unconditional store.
+//
+// connect is nil for a sign-in or device login. For the connect entry point it
+// changes the matching rule and the second lost write, as connectWrite
+// describes, and reports whether the stored refresh token was kept.
 func (h *Handler) storeWithCarryForward(
 	ctx context.Context,
 	sessionID string,
 	storageTokens *storage.UpstreamTokens,
 	subject, providerSubject, providerID string,
 	synthetic bool,
+	connect *connectWrite,
 ) error {
 	if !h.userKeyedUpstreamStorage {
 		h.maybeCarryForwardRefreshToken(ctx, storageTokens, subject, providerSubject, providerID, synthetic)
@@ -537,7 +634,7 @@ func (h *Handler) storeWithCarryForward(
 		// An expired access token does not make the refresh token useless.
 	case errors.Is(err, storage.ErrNotFound):
 		return h.storeOverRowWithoutRefreshToken(
-			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic, connect,
 		)
 	case errors.Is(err, storage.ErrInvalidBinding):
 		// Practically unreachable: the wrapper writes the row with the user in ctx.
@@ -548,33 +645,39 @@ func (h *Handler) storeWithCarryForward(
 			"error", err, "user_id", subject, "provider_id", providerID,
 		)
 		return h.storeOverRowWithoutRefreshToken(
-			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic, connect,
 		)
 	}
 	if prior == nil || prior.RefreshToken == "" {
 		return h.storeOverRowWithoutRefreshToken(
-			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic, connect,
 		)
 	}
 
 	tokens := storageTokens
-	if priorMatches(prior, providerSubject, synthetic) {
+	carry := connect.priorMatches(prior, providerSubject, synthetic)
+	if carry {
 		carried := *storageTokens
 		carried.RefreshToken = prior.RefreshToken
 		tokens = &carried
 	}
 	err = h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, prior.RefreshToken, tokens)
 	if !errors.Is(err, storage.ErrConcurrentRefresh) {
+		if err == nil && carry {
+			connect.markCarried()
+		}
 		return err
 	}
 	// The row moved past the token we read.
 	winner, getErr := h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
 	if errors.Is(getErr, storage.ErrNotFound) {
 		return h.storeOverRowWithoutRefreshToken(
-			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic,
+			ctx, sessionID, storageTokens, subject, providerSubject, providerID, synthetic, connect,
 		)
 	}
-	return h.resolveLostWrite(ctx, sessionID, storageTokens, winner, getErr, subject, providerSubject, providerID, synthetic)
+	return h.resolveLostWrite(
+		ctx, sessionID, storageTokens, winner, getErr, subject, providerSubject, providerID, synthetic, connect,
+	)
 }
 
 // storeOverRowWithoutRefreshToken writes tokens, which carry no refresh token,
@@ -584,7 +687,7 @@ func (h *Handler) storeWithCarryForward(
 // result follows resolveLostWrite.
 func (h *Handler) storeOverRowWithoutRefreshToken(
 	ctx context.Context, sessionID string, tokens *storage.UpstreamTokens,
-	subject, providerSubject, providerID string, synthetic bool,
+	subject, providerSubject, providerID string, synthetic bool, connect *connectWrite,
 ) error {
 	err := h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, "", tokens)
 	if !errors.Is(err, storage.ErrConcurrentRefresh) {
@@ -598,7 +701,9 @@ func (h *Handler) storeOverRowWithoutRefreshToken(
 		}
 		winner, getErr = h.storage.GetUpstreamTokens(ctx, sessionID, providerID)
 	}
-	return h.resolveLostWrite(ctx, sessionID, tokens, winner, getErr, subject, providerSubject, providerID, synthetic)
+	return h.resolveLostWrite(
+		ctx, sessionID, tokens, winner, getErr, subject, providerSubject, providerID, synthetic, connect,
+	)
 }
 
 // resolveLostWrite decides a sign-in that lost a compare-and-swap, given the
@@ -607,10 +712,13 @@ func (h *Handler) storeOverRowWithoutRefreshToken(
 // the login fails with errUpstreamAccountConflict. A winner of the same
 // account is kept, with the login's access token, ID token and expiry merged
 // in by one compare-and-swap on the winner's refresh token; if that swap
-// loses too, the newer winner stays and the login succeeds.
+// loses too, the newer winner stays and the login succeeds; a connect fails
+// with errConnectLostWrite, logged once at WARN. A connect for a synthetic
+// subject cannot tell whether the winner is the same account, so any lost write
+// fails it the same way, without the merge.
 func (h *Handler) resolveLostWrite(
 	ctx context.Context, sessionID string, tokens, winner *storage.UpstreamTokens, getErr error,
-	subject, providerSubject, providerID string, synthetic bool,
+	subject, providerSubject, providerID string, synthetic bool, connect *connectWrite,
 ) error {
 	if getErr != nil && !errors.Is(getErr, storage.ErrExpired) {
 		return fmt.Errorf("re-reading upstream tokens after a lost write: %w", getErr)
@@ -618,7 +726,11 @@ func (h *Handler) resolveLostWrite(
 	if winner == nil {
 		return errors.New("re-reading upstream tokens after a lost write: no row returned")
 	}
-	if !priorMatches(winner, providerSubject, synthetic) {
+	if connect != nil && synthetic {
+		slog.Warn("connect lost a concurrent write and kept the stored row", "provider_id", providerID)
+		return fmt.Errorf("%w for provider %q", errConnectLostWrite, providerID)
+	}
+	if !connect.priorMatches(winner, providerSubject, synthetic) {
 		slog.Warn("kept upstream row of a different account over a login that lost a concurrent write",
 			"provider_id", providerID,
 		)
@@ -630,6 +742,13 @@ func (h *Handler) resolveLostWrite(
 	err := h.storage.CompareAndSwapUpstreamTokens(ctx, sessionID, providerID, winner.RefreshToken, &merged)
 	if err != nil && !errors.Is(err, storage.ErrConcurrentRefresh) {
 		return err
+	}
+	if connect != nil && errors.Is(err, storage.ErrConcurrentRefresh) {
+		slog.Warn("connect lost a second concurrent write and kept the stored row", "provider_id", providerID)
+		return fmt.Errorf("%w for provider %q", errConnectLostWrite, providerID)
+	}
+	if winner.RefreshToken != "" {
+		connect.markCarried()
 	}
 	slog.Debug("merged login tokens into concurrently written upstream row",
 		"user_id", subject, "provider_id", providerID, "merged", err == nil,
@@ -960,6 +1079,14 @@ func (h *Handler) handleUpstreamError(
 	if internalState != "" {
 		pending, err := h.storage.LoadPendingAuthorization(ctx, internalState)
 		switch {
+		case err == nil && pending.Connect != nil:
+			// A connect ends on its own page, whatever the upstream said. Stored
+			// tokens stay untouched, as for any other record.
+			if h.consumeBoundPending(ctx, w, req, internalState, pending) {
+				slog.Debug("connect: upstream returned an error")
+				h.endConnect(w, req, false)
+			}
+			return
 		case err == nil:
 			// Delete only the single-use pending authorization. Deliberately do NOT touch
 			// upstream tokens: the upstream IdP errored before this attempt exchanged a
@@ -1289,10 +1416,10 @@ func (h *Handler) redirectToNextLeg(
 				"provider", next.provider, "error", err)
 			return false
 		}
-		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
-		// not invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
+		// not invalidate the credentials collected so far, also when the next upstream is
+		// an optional one that is still unavailable. Fail authorization without deleting.
+		h.provider.WriteAuthorizeError(ctx, w, ar, authorizationURLError(next.provider, err))
 		return true
 	}
 
@@ -1326,6 +1453,39 @@ func exchangeFailureClass(err error) string {
 		return legFailureIdentityResolution
 	}
 	return legFailureCodeExchange
+}
+
+// handleExchangeFailure answers a failed ExchangeCodeForIdentity on the
+// callback for pending's leg: it skips the leg when canSkipCallbackLeg allows
+// it, answers temporarily_unavailable when the leg's upstream is an optional
+// one this replica has not resolved yet, and server_error otherwise.
+func (h *Handler) handleExchangeFailure(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	err error,
+) {
+	if h.canSkipCallbackLeg(pending) {
+		// The detail may echo the upstream's response, so it stays at DEBUG; the
+		// skip itself is the operator-visible WARN, and its failure class says
+		// whether the token request or the identity check failed.
+		slog.Debug("skippable chain leg failed to exchange code or resolve identity",
+			"provider", pending.UpstreamProviderName, "error", err)
+		h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
+		return
+	}
+	// With shared storage, another replica may have sent the user to an
+	// optional upstream that this replica has not resolved yet.
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		h.provider.WriteAuthorizeError(ctx, w, ar, unavailableUpstreamError(pending.UpstreamProviderName))
+		return
+	}
+	slog.Error("failed to exchange code or resolve identity",
+		"error", err,
+	)
+	h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
 }
 
 // canSkipLeg reports whether a failure of provider may be skipped in the walk

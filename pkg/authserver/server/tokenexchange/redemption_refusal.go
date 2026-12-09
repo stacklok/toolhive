@@ -22,7 +22,7 @@ const (
 	// reasonSubjectUnknown marks a valid ID-JAG whose subject is not allowed
 	// here.
 	reasonSubjectUnknown = "subject_unknown"
-	// reasonResourceDenied marks a valid ID-JAG whose subject may not obtain a
+	// reasonResourceDenied marks a valid ID-JAG or WAG that may not obtain a
 	// token for the requested resource.
 	reasonResourceDenied = "resource_denied"
 	// reasonActorDenied marks a valid ID-JAG whose actor is not allowed here.
@@ -41,6 +41,11 @@ const (
 // that carries authorization_details is refused at redemption. It is not sent
 // to the client, which sees invalid_assertion.
 const reasonAuthorizationDetailsAssertion = "authorization_details_assertion"
+
+// reasonTenantMismatch is the logged reason where a WAG from an enabled issuer
+// does not carry the policy's tenant claim. It is not sent to the client, which
+// sees the refusal for an issuer that is not enabled.
+const reasonTenantMismatch = "tenant_mismatch"
 
 const hintAssertionValidationFailed = "The assertion could not be validated."
 

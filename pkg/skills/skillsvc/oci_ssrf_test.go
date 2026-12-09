@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"testing"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -15,6 +14,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
 	ocimocks "github.com/stacklok/toolhive-core/oci/skills/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -91,9 +91,31 @@ func TestResolveOCILatestRejectsPrivateRegistryHost(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			svc := newOCIUpgradeService(t, ocimocks.NewMockRegistryClient(ctrl), nil)
 
-			ref, err := nameref.ParseReference(tt.ref)
+			ref, err := oci.ParseRef(tt.ref)
 			require.NoError(t, err)
 			_, _, err = svc.resolveOCILatest(t.Context(), ref)
+			assertSSRFRejection(t, err)
+		})
+	}
+}
+
+// An embedded toolhive.requires entry is pulled by the server like any other
+// OCI install, so it gets the same registry host check.
+func TestFetchEmbeddedOCIRejectsPrivateRegistryHost(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range privateRegistryRefs {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			ociStore, err := ociskills.NewStore(tempDir(t))
+			require.NoError(t, err)
+
+			svc := New(&storage.NoopSkillStore{},
+				WithOCIStore(ociStore),
+				WithRegistryClient(ocimocks.NewMockRegistryClient(ctrl)),
+			).(*service) //nolint:forcetypeassert // white-box test in the same package
+			_, err = svc.fetchEmbedded(t.Context(), embedRequest{fetch: tt.ref})
 			assertSSRFRejection(t, err)
 		})
 	}

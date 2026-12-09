@@ -150,6 +150,24 @@ func TestDefaultElicitationHandler_RequestElicitation(t *testing.T) {
 			wantContent: nil,
 		},
 		{
+			// Sent and accepted, a cyclic schema makes the go-sdk's result
+			// validation overflow the stack, so the requester is never called.
+			// pkg/vmcp's ValidateElicitationSchema tests cover the full subset.
+			name: "cyclic_ref_schema",
+			config: &ElicitationConfig{
+				Message: "Confirm?",
+				Schema: map[string]any{
+					"type":  "object",
+					"allOf": []any{map[string]any{"$ref": "#"}},
+				},
+			},
+			mockSetup:   func(_ *mocks.MockElicitationRequester) {},
+			wantErr:     true,
+			errType:     vmcp.ErrInvalidElicitationSchema,
+			errContains: "step step-1",
+		},
+		{
+			// Callers matching the deprecated ErrSchemaTooLarge keep working.
 			name: "schema_too_large",
 			config: &ElicitationConfig{
 				Message: "Confirm?",
@@ -167,6 +185,25 @@ func TestDefaultElicitationHandler_RequestElicitation(t *testing.T) {
 			wantErr:     true,
 			errType:     ErrSchemaTooLarge,
 			errContains: "schema too large",
+		},
+		{
+			// Callers matching ErrSchemaTooDeep for a deeply nested schema
+			// keep working; the error also wraps the subset error.
+			name: "schema_too_deep",
+			config: &ElicitationConfig{
+				Message: "Confirm?",
+				Schema: func() map[string]any {
+					s := map[string]any{"type": "string"}
+					for range 20 { // 20 levels > 10 max
+						s = map[string]any{"type": "object", "properties": map[string]any{"nested": s}}
+					}
+					return s
+				}(),
+			},
+			mockSetup:   func(_ *mocks.MockElicitationRequester) {},
+			wantErr:     true,
+			errType:     ErrSchemaTooDeep,
+			errContains: "outside the MCP elicitation subset",
 		},
 		{
 			name: "content_too_large",
@@ -269,76 +306,6 @@ func TestDefaultElicitationHandler_NilRequester(t *testing.T) {
 	assert.Nil(t, resp)
 	assert.ErrorIs(t, err, ErrElicitationNotConfigured)
 	assert.Contains(t, err.Error(), "step-1")
-}
-
-func TestValidateSchemaSize(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		schema  map[string]any
-		wantErr bool
-		errType error
-	}{
-		{
-			name: "valid_simple_schema",
-			schema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"name": map[string]any{"type": "string"},
-				},
-			},
-			wantErr: false,
-		},
-		{
-			name: "schema_too_large",
-			schema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"huge": map[string]any{
-						"type":        "string",
-						"description": strings.Repeat("A", 200*1024),
-					},
-				},
-			},
-			wantErr: true,
-			errType: ErrSchemaTooLarge,
-		},
-		{
-			name: "schema_too_deep",
-			schema: func() map[string]any {
-				// Create deeply nested schema (20 levels > 10 max)
-				s := map[string]any{"type": "string"}
-				for i := 0; i < 20; i++ {
-					s = map[string]any{
-						"properties": map[string]any{
-							"nested": s,
-						},
-					}
-				}
-				return s
-			}(),
-			wantErr: true,
-			errType: ErrSchemaTooDeep,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			err := validateSchemaSize(tt.schema)
-
-			if tt.wantErr {
-				require.Error(t, err)
-				if tt.errType != nil {
-					assert.ErrorIs(t, err, tt.errType)
-				}
-			} else {
-				require.NoError(t, err)
-			}
-		})
-	}
 }
 
 func TestValidateContentSize(t *testing.T) {

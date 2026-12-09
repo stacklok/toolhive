@@ -23,6 +23,17 @@ import (
 
 The `pkg/vmcp/` root package (`github.com/stacklok/toolhive/pkg/vmcp`) contains only shared domain types (`types.go`, `errors.go`) and is always safe to import.
 
+### Backends linked by import
+
+Kubernetes-, Redis- and SQLite-backed implementations live in their own packages, so an embedder that keeps state in memory compiles none of them. Import the package (a blank import is enough) to use the backend; without it, the constructor returns an error naming the package.
+
+| Backend | Import |
+|---------|--------|
+| Redis session storage (`sessionStorage.provider: redis`) and Redis-shared optimizer embeddings | `pkg/vmcp/server/redisstorage` |
+| Optimizer tool store (`optimizer.NewOptimizerFactory`) | `pkg/vmcp/optimizer/sqlitestore` |
+| Runtime workload discovery (`aggregator.NewBackendDiscoverer`) | `pkg/vmcp/discovery/environment` |
+| Redis auth server storage (storage type `redis`) | `pkg/authserver/storage/redisstore` |
+
 ### Reference Implementation: brood-box
 
 [`github.com/stacklok/brood-box`](https://github.com/stacklok/brood-box) embeds `pkg/vmcp/` under `internal/infra/mcp/`. It demonstrates the recommended pattern:
@@ -213,8 +224,14 @@ aggregator.WithSignInTools(func(backendID string) string {
 
 A call to a sign-in tool returns the backend's delegated authorization error
 from `VMCP.CallTool` while the backend is pending, and never reaches a
-`BackendClient`. To answer it with your own link, decorate `VMCP.CallTool` as
-described in [Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation).
+`BackendClient`. The exception is a connect answerer that returns an answer:
+then `CallTool` returns the URL elicitation answer, and a decorator no longer
+sees `DelegatedAuthRequiredError`. The simpler way to answer with your own link
+is to set a `ConnectAnswerer`; see
+[Letting vMCP produce the answer](#letting-vmcp-produce-the-answer). You can
+also decorate `VMCP.CallTool` as described in
+[Answering a call with a URL elicitation](#answering-a-call-with-a-url-elicitation),
+but a decorator that wants to win must answer before calling the core.
 For the name reservation, caching, the marker on list items, and what happens
 after a connect, see
 [Sign-in tools for pending backends](10-virtual-mcp-architecture.md#sign-in-tools-for-pending-backends).
@@ -239,15 +256,19 @@ The table below maps every sub-package to its stability level per RFC THV-0059. 
 | `pkg/vmcp/auth` | Stable | Incoming/outgoing auth interfaces; `IncomingAuthenticator`, `OutgoingAuthRegistry` |
 | `pkg/vmcp/client` | Stable | Backend HTTP client; used for all backend MCP calls |
 | `pkg/vmcp/health` | Stable | Health monitor; `HealthMonitor` interface and implementations |
-| `pkg/vmcp/status` | Stable | `StatusReporter` interface; CLI and K8s reporter implementations |
+| `pkg/vmcp/status` | Stable | `Reporter` (alias of `vmcp.StatusReporter`); CLI and K8s reporter implementations |
 | `pkg/vmcp/optimizer` | Experimental | Optimizer interface and TEI integration; tier API may evolve |
+| `pkg/vmcp/optimizer/sqlitestore` | Experimental | Links the SQLite tool store into `NewOptimizerFactory`; `WithSharedEmbeddings` |
 | `pkg/vmcp/cli` | Experimental | New in Phase 4; `Serve`, `Init`, `Validate` entry points may change before stabilisation |
 | `pkg/vmcp/callbinding` | Experimental | Call-bound access tokens: `Config`, `New` and `Binding` (shared by the server and the token validator through `Binding.TokenValidatorOption`), `ExpiredTokenAdmission` and `ValidateExpiredTokenAdmission` (admission after `exp`, off by default and set only in Go), the `Record` interface and `MemoryRecord`, `FromClaims` and `Token`, `ReadListResponse`, `ListResponse` and `ListParamsCarryCursor`, the refusal reasons. `ArgumentsSHA256` is a wire contract shared with the clients that request these tokens: it changes only with a new entry type |
 | `pkg/vmcp/composer` | Experimental | Composite tool DAG executor; workflow API not yet stable |
+| `pkg/vmcp/discovery` | Experimental | Workload `Discoverer` contract and the runtime discoverer registry |
+| `pkg/vmcp/discovery/environment` | Experimental | Links runtime workload discovery: Kubernetes workloads or the local workload manager |
+| `pkg/vmcp/server/redisstorage` | Experimental | Links Redis session storage and Redis-shared optimizer embeddings into the server |
 | `pkg/vmcp/conversion` | Internal | CRD-to-config conversion; K8s-specific, not for local embedding |
 | `pkg/vmcp/headerforward` | Internal | Per-backend HTTP header-forwarding round-tripper; the root `headerforward` package only; `pkg/vmcp/headerforward/wirefmt` is a separate wire-format helper used by aggregator/workloads/cli/operator |
 | `pkg/vmcp/k8s` | Internal | Kubernetes-specific discovery; not for local embedding |
-| `pkg/vmcp/workloads` | Internal | Backend workload helpers for K8s mode; not for local embedding |
+| `pkg/vmcp/workloads` | Internal | Kubernetes workload discoverer; aliases the `pkg/vmcp/discovery` contract; not for local embedding |
 | `pkg/vmcp/schema` | Internal | MCP schema parsing; subject to change |
 
 ## Stability Declaration Convention
@@ -364,9 +385,9 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
   vMCP ends the loop with an `isError` result carrying your message instead
   of asking again, even if your elicitation ID changed between the two
   calls. If it answers again after an accept, the user is asked again, until
-  the client's retry cap. Keep the elicitation ID the same for the same
-  pending page (for example, derive it from the user and what the page
-  connects) and let only the URL change between calls.
+  the client's retry cap. The elicitation ID must be unique within the answer;
+  any unique value works, and a per-call random ID is fine. vMCP does not
+  compare IDs across calls and never sends `notifications/elicitation/complete`.
 - **Verify who opens the page.** The page must check that the user who opens
   it is the same vMCP-authenticated subject the answer was issued to (for
   example, by requiring the same sign-in and comparing the issuer and
@@ -387,11 +408,76 @@ credential store; vMCP owns only the protocol rendering. Your obligations:
   telemetry nothing is recorded. Count answers in your decorator if you need
   a dedicated metric.
 
-vMCP meets the spec's requirement to bind the elicitation to the requesting
-user by rendering it in-band, on the same authenticated request, and holding
-no state: there is no elicitation ID to look up later and nothing a different
-caller can resume. The retry is an ordinary `tools/call`, which your decorator
-answers again from its own state.
+#### Letting vMCP produce the answer
+
+Instead of a decorator, you can set a `ConnectAnswerer` on `server.Config` or
+`core.Config`. When a `tools/call` fails because the user has not connected
+the provider (a listed sign-in tool, or a real tool whose credential read
+needs authorization), the core calls it and returns the answer it gives:
+
+```go
+cfg.ConnectAnswerer = func(ctx context.Context, req vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+	e, err := vmcp.NewURLElicitation("connect-"+req.Provider+"-"+newID(),
+		"https://connect.example.com/"+req.Provider,
+		"Connect your "+req.Provider+" account to use the "+req.BackendID+" server.")
+	if err != nil {
+		return nil, err
+	}
+	return vmcp.NewURLElicitationRequiredError(e)
+}
+```
+
+`ConnectRequest` has the caller's `Identity` (nil for an anonymous caller),
+the `Provider`, the `BackendID` and the `ToolName`. Treat the identity as
+read-only and do not log it. The function runs on every call that needs a
+connect, so it must be safe for concurrent use. Return nil to keep the plain
+"requires upstream authorization" result. An error is treated like nil and
+logged at `DEBUG`. Put nothing sensitive in the URL, as above.
+
+- **The default.** When `server.Config.AuthServer` is set and `ConnectAnswerer`
+  is nil, `server.New` answers with the embedded auth server's fixed
+  `/oauth/connect?provider=<name>` link, only for tokens that auth server
+  issued, when the auth server was built with `runner.WithUserKeyedUpstreamStorage`
+  and `runner.WithConnectEntryPoint`; otherwise it gives no answer. It sets a
+  plain-text fallback that names the provider and the
+  backend and says how to connect without giving a link, so clients
+  without URL mode get a readable `isError` result and not a protocol error.
+  An explicit `ConnectAnswerer` always wins. To keep the plain `isError` when
+  `AuthServer` is set, set a `ConnectAnswerer` that returns `nil, nil`. The
+  default link's auth server stores the row under whoever signs in at the
+  identity provider, without checking that this is the user whose call was
+  answered. That is the accepted trade-off described in
+  [Who gets connected](11-auth-server-storage.md#who-gets-connected).
+- **No default with `core.New`.** An embedder that builds the core with
+  `core.New` and serves it with `Serve` gets no default answerer. Set
+  `core.Config.ConnectAnswerer` if you want one.
+- **Decorators.** The core's answer replaces the error unwrapped, and
+  `URLElicitationRequiredError` has no `Unwrap`. So when an answerer is set, a
+  `VMCP` decorator that inspects the core's error for
+  `DelegatedAuthRequiredError` no longer finds it. Only a decorator that
+  answers before, or instead of, calling the core still wins. A
+  `BackendClient` decorator sits below the conversion, so an answer it returns
+  is not passed to the connect answerer.
+- **Code mode.** A script's tool call goes through the core, so the answerer
+  runs, but a script cannot carry an elicitation. When the answerer returns an
+  answer, the script receives its `Error()` text, `URL elicitation required:
+  <messages>` (with the default answerer, "URL elicitation required: Connect
+  your X account to use the Y server."), never the URL. Otherwise it receives
+  the provider-named error.
+- **Not converted.** Composite tools, `resources/read`, `prompts/get` and an
+  unavailable credential (`-32603`) keep their current answers. See
+  [the architecture page](10-virtual-mcp-architecture.md#answering-an-authorization-required-call-with-a-connect-link).
+
+vMCP delivers the answer in-band, on the same authenticated request, and keeps
+no state to resume: there is no elicitation ID to look up later and nothing a
+different caller can resume. That is delivery, not binding. Binding who
+completes the page is the page's job: the "Verify who opens the page"
+obligation above applies to the answers you write. The default answerer's link
+deliberately does not check it. That is an accepted deviation from the MCP
+spec's requirement that the user who completes the flow is the user who
+started it, until the binding follow-up. The retry is an ordinary
+`tools/call`, which your decorator or answerer answers again from its own
+state.
 
 ### Writing a `VMCP` decorator
 

@@ -18,15 +18,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/auth/oauth"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -50,6 +52,15 @@ type AuthInfo struct {
 	ResourceMetadata string
 	Error            string
 	ErrorDescription string
+
+	// ReachedPublicAddress reports that a connection made while detecting
+	// these requirements went to an address that is not private, loopback or
+	// link-local. Only DetectAuthenticationFromServer sets it. Callers that
+	// relax the private-IP guard because networking.TargetIsPrivate classified
+	// the configured host as internal must refuse to when this is true: that
+	// classification comes from a separate DNS lookup whose answer the owner of
+	// the name can change between the two lookups.
+	ReachedPublicAddress bool
 }
 
 // AuthServerInfo contains information about a validated authorization server
@@ -59,6 +70,16 @@ type AuthServerInfo struct {
 	TokenURL                          string
 	RegistrationEndpoint              string
 	ClientIDMetadataDocumentSupported bool
+
+	// ResponseIssuer is the issuer that authorization responses from
+	// AuthorizationURL must name in their RFC 9207 iss parameter. It is Issuer
+	// whenever this document may speak for Issuer (see responseIssuer), and
+	// otherwise the URL the document was fetched from.
+	ResponseIssuer string
+
+	// AuthorizationResponseIssParameterSupported is the RFC 9207 metadata
+	// flag: the server sends iss in every authorization response.
+	AuthorizationResponseIssParameterSupported bool
 }
 
 // Config holds configuration for authentication discovery
@@ -107,6 +128,42 @@ func DetectAuthenticationFromServer(ctx context.Context, targetURI string, confi
 	detectCtx, cancel := context.WithTimeout(ctx, config.Timeout)
 	defer cancel()
 
+	// Record where the detection requests actually connected; see
+	// AuthInfo.ReachedPublicAddress.
+	var peers peerRecorder
+	detectCtx = httptrace.WithClientTrace(detectCtx, &httptrace.ClientTrace{GotConn: peers.gotConn})
+
+	authInfo, err := detectAuthentication(detectCtx, targetURI, config)
+	if authInfo != nil {
+		authInfo.ReachedPublicAddress = peers.reachedPublic.Load()
+	}
+	return authInfo, err
+}
+
+// peerRecorder notes whether any connection it is told about went to an
+// address that is not private. Its gotConn method is an httptrace GotConn
+// hook; the detection requests may run on several connections.
+type peerRecorder struct {
+	reachedPublic atomic.Bool
+}
+
+func (p *peerRecorder) gotConn(info httptrace.GotConnInfo) {
+	if !remoteAddrIsPrivate(info.Conn) {
+		p.reachedPublic.Store(true)
+	}
+}
+
+// remoteAddrIsPrivate reports whether conn's peer is an internal TCP address
+// (networking.IsInternalIP). Anything else, including a non-TCP peer, counts as
+// public so the private-IP exception is not granted on an unknown address.
+// newDetectionClient sets no HTTP proxy, so the peer is the target itself.
+func remoteAddrIsPrivate(conn net.Conn) bool {
+	addr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && networking.IsInternalIP(addr.IP)
+}
+
+// detectAuthentication probes targetURI for authentication requirements.
+func detectAuthentication(detectCtx context.Context, targetURI string, config *Config) (*AuthInfo, error) {
 	// Make a test request to the target server to see if it returns WWW-Authenticate.
 	client := newDetectionClient(config)
 
@@ -532,11 +589,12 @@ type OAuthFlowConfig struct {
 	// AllowPrivateIPs permits the Dynamic Client Registration calls (discovery
 	// fetch and registration POST) to reach private/loopback/link-local
 	// addresses. Callers set it from networking.TargetIsPrivate on the remote
-	// target: when ToolHive is pointed at a private remote the upstream IdP may
-	// legitimately be private too, so its DCR calls must be allowed; otherwise
-	// they are guarded to contain SSRF (CWE-918). This mirrors the
-	// blockPrivateIPs decision the flow already applies to its other discovery
-	// fetches. Defaults to false (guarded).
+	// target, and clear it when detection reached a public address
+	// (AuthInfo.ReachedPublicAddress). When ToolHive is pointed at a private
+	// remote the upstream IdP may legitimately be private too, so its DCR
+	// calls must be allowed; otherwise they are guarded to contain SSRF
+	// (CWE-918). This mirrors the blockPrivateIPs decision the flow already
+	// applies to its other discovery fetches. Defaults to false (guarded).
 	AllowPrivateIPs bool
 
 	// TokenEndpointTrusted reports that the token endpoint's authority was
@@ -551,6 +609,19 @@ type OAuthFlowConfig struct {
 	// configuration rather than from the remote MCP server's WWW-Authenticate
 	// realm / resource metadata.
 	IssuerTrusted bool
+
+	// ResponseIssuer is the issuer that authorization responses from
+	// AuthorizeURL must name in their RFC 9207 iss parameter, so that a code
+	// another authorization server issued is never sent to TokenURL. Empty
+	// disables the check (operator-pinned endpoints without an issuer). When
+	// the flow's endpoints are instead discovered from the issuer, the verified
+	// discovery document supplies it.
+	ResponseIssuer string
+
+	// ResponseIssuerRequired refuses an authorization response without iss.
+	// Set it when ResponseIssuer's metadata advertises
+	// authorization_response_iss_parameter_supported.
+	ResponseIssuerRequired bool
 
 	// DCR renewal metadata — populated by handleDynamicRegistration and threaded
 	// into OAuthFlowResult so callers can persist the data for RFC 7592 operations.
@@ -907,10 +978,39 @@ func getDiscoveryDocument(
 	// Fall back to discovering endpoints. This fetch precedes the DCR
 	// registration this function's callers are about to perform, so it shares
 	// the same private-IP policy (CWE-918) rather than defaulting to unguarded.
-	return oauth.DiscoverOIDCEndpoints(ctx, issuer, !config.AllowPrivateIPs)
+	doc, err := oauth.DiscoverOIDCEndpoints(ctx, issuer, !config.AllowPrivateIPs)
+	if err != nil {
+		return nil, err
+	}
+	// This fetch verified that issuer publishes doc (RFC 8414 section 3.3), so
+	// its issuer is the one authorization responses must name (RFC 9207) for
+	// the endpoints it supplies below. When the flow config already holds both
+	// endpoints, the expectation set for them is kept. A pinned authorization
+	// endpoint may front the issuer, so its advertisement does not make iss
+	// required there (as in createOAuthConfig).
+	if config.AuthorizeURL == "" || config.TokenURL == "" {
+		config.ResponseIssuer = doc.Issuer
+		config.ResponseIssuerRequired = doc.AuthorizationResponseIssParameterSupported && config.AuthorizeURL == ""
+	}
+	// As on the pre-discovered path above, endpoints already in the flow config
+	// are kept and discovery only supplies the missing ones. The resolver hands
+	// these back and handleDynamicRegistration writes them over the flow
+	// config, so without this a pinned endpoint would be replaced here.
+	if config.AuthorizeURL != "" {
+		doc.AuthorizationEndpoint = config.AuthorizeURL
+	}
+	if config.TokenURL != "" {
+		doc.TokenEndpoint = config.TokenURL
+	}
+	return doc, nil
 }
 
-// createOAuthConfig creates the OAuth configuration based on available endpoints
+// createOAuthConfig creates the OAuth configuration based on available endpoints.
+//
+// An endpoint the operator pinned (AuthorizeURL or TokenURL) is always used as
+// is. When only one of them is pinned the other is discovered from the issuer,
+// and the pinned one still replaces whatever discovery returned for it; that
+// case keeps the OIDC branch's default scopes when none are configured.
 func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConfig) (*oauth.Config, error) {
 	// Check if we have OAuth endpoints configured
 	if config.AuthorizeURL != "" && config.TokenURL != "" {
@@ -934,7 +1034,22 @@ func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConf
 		}
 		// The token URL here is the operator's own, so the flag carries over as-is.
 		cfg.TokenEndpointTrusted = config.TokenEndpointTrusted
+		cfg.Issuer = config.ResponseIssuer
+		cfg.RequireIssParameter = config.ResponseIssuerRequired
 		return cfg, nil
+	}
+
+	// A lone pinned endpoint gets the same URL check as two pinned ones get in
+	// CreateOAuthConfigManual above.
+	if config.AuthorizeURL != "" {
+		if err := networking.ValidateEndpointURL(config.AuthorizeURL); err != nil {
+			return nil, fmt.Errorf("invalid authorization URL: %w", err)
+		}
+	}
+	if config.TokenURL != "" {
+		if err := networking.ValidateEndpointURL(config.TokenURL); err != nil {
+			return nil, fmt.Errorf("invalid token URL: %w", err)
+		}
 	}
 
 	// Fall back to OIDC discovery
@@ -953,10 +1068,25 @@ func createOAuthConfig(ctx context.Context, issuer string, config *OAuthFlowConf
 	if err != nil {
 		return nil, err
 	}
+
+	// A pinned endpoint wins over the discovered one. Before this, a token URL
+	// pinned without an authorization URL was silently replaced by discovery.
+	// The code still goes to the issuer's token endpoint (unless that is pinned
+	// too), so iss is compared against the issuer. A pinned authorization
+	// endpoint may front the issuer, though, so the issuer's advertisement
+	// does not make iss required there.
+	if config.AuthorizeURL != "" {
+		cfg.AuthURL = config.AuthorizeURL
+		cfg.RequireIssParameter = false
+	}
+	if config.TokenURL != "" {
+		cfg.TokenURL = config.TokenURL
+	}
+
 	cfg.ScopeParamName = config.ScopeParamName
-	// cfg.TokenURL came out of the issuer's discovery document. The issuer naming
-	// its own authority stays within the operator's decision to configure it;
-	// naming any other authority does not (CWE-918).
+	// Unless pinned, cfg.TokenURL came out of the issuer's discovery document.
+	// The issuer naming its own authority stays within the operator's decision
+	// to configure it; naming any other authority does not (CWE-918).
 	cfg.TokenEndpointTrusted = config.TokenEndpointTrusted &&
 		networking.AuthorityMatchesAny(cfg.TokenURL, config.TokenURL, issuer)
 	return cfg, nil
@@ -1055,7 +1185,7 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 // every hop. Callers set blockPrivateIPs when the operator-configured target is
 // public; when the operator deliberately targets an internal network it is
 // false so legitimately-internal auth metadata stays reachable.
-func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivateIPs bool) (*auth.RFC9728AuthInfo, error) {
+func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivateIPs bool) (*oauthproto.RFC9728AuthInfo, error) {
 	if metadataURL == "" {
 		return nil, fmt.Errorf("metadata URL is empty")
 	}
@@ -1109,7 +1239,7 @@ func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivate
 
 	// Parse the metadata
 	const maxResponseSize = 1024 * 1024 // 1MB limit
-	var metadata auth.RFC9728AuthInfo
+	var metadata oauthproto.RFC9728AuthInfo
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseSize)).Decode(&metadata); err != nil {
 		return nil, fmt.Errorf("failed to parse metadata: %w", err)
 	}
@@ -1128,11 +1258,39 @@ func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivate
 // This handles the case where the URL used to fetch metadata differs from the actual issuer
 // (e.g., Stripe's case where https://mcp.stripe.com hosts metadata for https://marketplace.stripe.com)
 //
-// When blockPrivateIPs is true the underlying discovery refuses to dial
-// private/loopback/link-local addresses (SSRF guard for server-supplied issuer
-// URLs); callers pass false when the issuer is operator-configured or the
-// configured target is itself internal.
+// potentialIssuer is server-supplied, so the issuer its metadata claims is
+// checked before authorization responses are expected to name it (see
+// responseIssuer). When blockPrivateIPs is true the underlying discovery, and
+// that check, refuse to dial private/loopback/link-local addresses (SSRF guard
+// for server-supplied issuer URLs); callers pass false when the configured
+// target is itself internal. For an operator-configured issuer use
+// DiscoverConfiguredAuthServer.
 func ValidateAndDiscoverAuthServer(ctx context.Context, potentialIssuer string, blockPrivateIPs bool) (*AuthServerInfo, error) {
+	return discoverAuthServer(ctx, potentialIssuer, blockPrivateIPs,
+		func(ctx context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error) {
+			// The same discovery client and private-address policy as the
+			// fetch of potentialIssuer's metadata; this one also requires the
+			// document to name issuer (RFC 8414 section 3.3).
+			return oauth.DiscoverOIDCEndpoints(ctx, issuer, blockPrivateIPs)
+		})
+}
+
+// DiscoverConfiguredAuthServer fetches the metadata of an operator-configured
+// issuer. The operator chose that URL, so the issuer its metadata names is
+// taken as published, and no other server is contacted.
+func DiscoverConfiguredAuthServer(ctx context.Context, issuer string) (*AuthServerInfo, error) {
+	return discoverAuthServer(ctx, issuer, false, nil)
+}
+
+// discoverAuthServer fetches the metadata at potentialIssuer's well-known
+// locations without checking its issuer claim. fetchClaimed is passed to
+// responseIssuer; nil takes the claim as published.
+func discoverAuthServer(
+	ctx context.Context,
+	potentialIssuer string,
+	blockPrivateIPs bool,
+	fetchClaimed claimedIssuerFetcher,
+) (*AuthServerInfo, error) {
 	// Use DiscoverActualIssuer which doesn't validate issuer match
 	// This allows us to discover the real issuer even when it differs from the metadata URL
 	doc, err := oauth.DiscoverActualIssuer(ctx, potentialIssuer, blockPrivateIPs)
@@ -1150,9 +1308,50 @@ func ValidateAndDiscoverAuthServer(ctx context.Context, potentialIssuer string, 
 			TokenURL:                          doc.TokenEndpoint,
 			RegistrationEndpoint:              doc.RegistrationEndpoint,
 			ClientIDMetadataDocumentSupported: doc.ClientIDMetadataDocumentSupported,
+			ResponseIssuer:                    responseIssuer(ctx, potentialIssuer, doc, fetchClaimed),
+			AuthorizationResponseIssParameterSupported: doc.AuthorizationResponseIssParameterSupported,
 		}, nil
 	}
 
 	// If that fails, the URL might not be a valid authorization server
 	return nil, fmt.Errorf("could not validate %s as an authorization server: %w", potentialIssuer, err)
+}
+
+// claimedIssuerFetcher fetches the metadata issuer publishes at its own
+// well-known locations, refusing a document that names another issuer.
+type claimedIssuerFetcher func(ctx context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error)
+
+// responseIssuer returns the issuer that authorization responses from doc's
+// endpoints must name in iss (RFC 9207), for a document fetched from the
+// well-known locations of metadataURL without checking its issuer claim.
+//
+// The claim doc.Issuer is believed when it is metadataURL itself
+// (oauthproto.IssuersEqual), so that the document came from that issuer's own
+// well-known location. Otherwise it is believed only when the claimed issuer's
+// own metadata, fetched with fetchClaimed, names exactly the same authorization
+// and token endpoints, so the document is a copy of it (servers that republish
+// their authorization server's metadata on their own origin). Without that,
+// any server could name another authorization server as its issuer, keep a
+// token endpoint of its own (on its host, or under another path of the
+// issuer's host), and receive the codes that server issues; responses must
+// then name metadataURL instead. A nil fetchClaimed takes the claim as
+// published (operator-configured issuer).
+func responseIssuer(
+	ctx context.Context,
+	metadataURL string,
+	doc *oauthproto.OIDCDiscoveryDocument,
+	fetchClaimed claimedIssuerFetcher,
+) string {
+	if fetchClaimed == nil || oauthproto.IssuersEqual(metadataURL, doc.Issuer) {
+		return doc.Issuer
+	}
+	own, err := fetchClaimed(ctx, doc.Issuer)
+	if err == nil && own.AuthorizationEndpoint == doc.AuthorizationEndpoint && own.TokenEndpoint == doc.TokenEndpoint {
+		return doc.Issuer
+	}
+	slog.Debug("Authorization server metadata names another issuer than the URL it was discovered at, "+
+		"and that issuer's own metadata does not name the same endpoints; "+
+		"authorization responses must name the metadata URL instead",
+		"metadata_url", metadataURL, "issuer", doc.Issuer, "error", err)
+	return metadataURL
 }

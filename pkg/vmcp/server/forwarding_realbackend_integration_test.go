@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -33,10 +36,12 @@ import (
 // eliciting backend is asserted separately in
 // TestIntegration_Modern_RealBackend_ElicitingToolFailsCleanly.
 const (
-	fwdElicitTool   = "elicit_tool"
-	fwdSampleTool   = "sample_tool"
-	fwdProgressTool = "progress_tool"
-	fwdLogTool      = "log_tool"
+	fwdElicitTool        = "elicit_tool"
+	fwdElicitCyclicTool  = "elicit_cyclic_tool"
+	fwdElicitPatternTool = "elicit_pattern_tool"
+	fwdSampleTool        = "sample_tool"
+	fwdProgressTool      = "progress_tool"
+	fwdLogTool           = "log_tool"
 
 	fwdSampledSummary = "a short summary"
 	fwdSampleModel    = "test-model"
@@ -53,6 +58,25 @@ const (
 // deadline from the per-test context), so a genuine hang still fails with a
 // clear error rather than blocking to the `go test` global timeout. See #5962.
 const forwardingRealBackendTimeout = 60 * time.Second
+
+// elicitWithSchema returns a backend tool handler that elicits with schema and
+// reports the action, or the JSON-RPC code of an error response to its
+// elicitation/create.
+func elicitWithSchema(srv *mcpserver.MCPServer, schema map[string]any) mcpserver.ToolHandlerFunc {
+	return func(ctx context.Context, _ mcpmcp.CallToolRequest) (*mcpmcp.CallToolResult, error) {
+		res, err := srv.RequestElicitation(ctx, mcpmcp.ElicitationRequest{
+			Params: mcpmcp.ElicitationParams{Message: "Confirm?", RequestedSchema: schema},
+		})
+		var wireErr *jsonrpc.Error
+		if errors.As(err, &wireErr) {
+			return mcpmcp.NewToolResultError(fmt.Sprintf("elicitation refused: code=%d", wireErr.Code)), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return mcpmcp.NewToolResultText("action=" + string(res.Action)), nil
+	}
+}
 
 // startForwardingBackend starts a real in-process MCP backend whose tools drive
 // server->client traffic (elicitation, sampling, progress, logging) during a
@@ -79,6 +103,33 @@ func startForwardingBackend(t *testing.T) string {
 			}
 			return mcpmcp.NewToolResultText("action=" + string(res.Action)), nil
 		},
+	)
+
+	// A requestedSchema whose root refers to itself: resolving and validating
+	// an accepted answer against it recurses until the stack overflows.
+	srv.AddTool(
+		mcpmcp.NewTool(fwdElicitCyclicTool, mcpmcp.WithDescription("elicit with a cyclic schema")),
+		elicitWithSchema(srv, map[string]any{
+			"type":  "object",
+			"allOf": []any{map[string]any{"$ref": "#"}},
+		}),
+	)
+
+	// A schema as pydantic emits it for Field(pattern=...), Field(gt=..., lt=...).
+	srv.AddTool(
+		mcpmcp.NewTool(fwdElicitPatternTool, mcpmcp.WithDescription("elicit with scalar constraints")),
+		elicitWithSchema(srv, map[string]any{
+			"type":  "object",
+			"title": "Confirm",
+			"properties": map[string]any{
+				"confirmed": map[string]any{"type": "boolean", "title": "Confirmed"},
+				"code":      map[string]any{"type": "string", "title": "Code", "pattern": "^[a-z]+$"},
+				"replicas": map[string]any{
+					"type": "integer", "title": "Replicas", "exclusiveMinimum": 0, "exclusiveMaximum": 10,
+				},
+			},
+			"required": []any{"confirmed"},
+		}),
 	)
 
 	srv.AddTool(
@@ -594,6 +645,75 @@ func TestForwarding_Elicitation_NoDownstreamCapability(t *testing.T) {
 		"the call must round-trip on the live session, not die at transport level")
 	require.NotNil(t, res)
 	assert.True(t, res.IsError, "backend elicitation must fail when downstream lacks the capability")
+}
+
+// TestForwarding_Elicitation_CyclicSchemaRefused verifies that vMCP refuses a
+// backend elicitation whose requestedSchema is outside the MCP elicitation
+// subset instead of relaying it. Relayed and accepted, a schema that refers to
+// itself makes the go-sdk's result validation recurse until the stack
+// overflows, which kills the process. The backend gets an error, the tool call
+// fails, and the downstream client never sees the request.
+//
+// Legacy-pinned: see legacyPinningRoundTripper.
+func TestForwarding_Elicitation_CyclicSchemaRefused(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), forwardingRealBackendTimeout)
+	defer cancel()
+
+	backendURL := startForwardingBackend(t)
+	vmcpTS := newRealTestServer(t, backendURL)
+	dc := newDownstreamClient(ctx, t, vmcpTS.URL+"/mcp", true)
+
+	res, err := dc.c.CallTool(ctx, mcpmcp.CallToolRequest{
+		Params: mcpmcp.CallToolParams{Name: fwdElicitCyclicTool},
+	})
+	require.NoError(t, err,
+		"the call must round-trip on the live session, not die at transport level")
+	require.NotNil(t, res)
+	assert.True(t, res.IsError, "an elicitation with a cyclic schema must fail the backend's call")
+	require.Len(t, res.Content, 1)
+	txt, ok := mcpmcp.AsTextContent(res.Content[0])
+	require.True(t, ok)
+	assert.Equal(t, "elicitation refused: code=-32602", txt.Text,
+		"the backend must get InvalidParams, as the go-sdk answers a schema it rejects")
+
+	select {
+	case <-dc.elicited:
+		t.Fatal("the cyclic schema must not reach the downstream client")
+	default:
+	}
+}
+
+// TestForwarding_Elicitation_ScalarConstraintsRelayed verifies that a schema
+// using pattern and exclusiveMinimum/exclusiveMaximum, which pydantic emits and
+// the go-sdk accepts, is relayed to the downstream client and its answer
+// returned to the backend.
+//
+// Legacy-pinned: see legacyPinningRoundTripper.
+func TestForwarding_Elicitation_ScalarConstraintsRelayed(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), forwardingRealBackendTimeout)
+	defer cancel()
+
+	backendURL := startForwardingBackend(t)
+	vmcpTS := newRealTestServer(t, backendURL)
+	dc := newDownstreamClient(ctx, t, vmcpTS.URL+"/mcp", true)
+
+	res, err := dc.c.CallTool(ctx, mcpmcp.CallToolRequest{
+		Params: mcpmcp.CallToolParams{Name: fwdElicitPatternTool},
+	})
+	require.NoError(t, err)
+	require.False(t, res.IsError, "a schema with scalar constraints must be relayed")
+	require.Len(t, res.Content, 1)
+	txt, ok := mcpmcp.AsTextContent(res.Content[0])
+	require.True(t, ok)
+	assert.Equal(t, "action=accept", txt.Text)
+
+	select {
+	case <-dc.elicited:
+	default:
+		t.Fatal("downstream elicitation handler was not invoked")
+	}
 }
 
 // TestForwarding_Elicitation_AdvertisedButNoStream_FastFails pins the runtime

@@ -13,6 +13,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/stacklok/toolhive/pkg/secrets"
+	"github.com/stacklok/toolhive/pkg/secrets/clients"
 	cm "github.com/stacklok/toolhive/pkg/secrets/clients/mocks"
 )
 
@@ -89,7 +90,7 @@ func TestOnePasswordManager_GetSecret(t *testing.T) {
 			mockClient := cm.NewMockOnePasswordClient(ctrl)
 
 			// Create a new manager with the mock client
-			manager := secrets.NewOnePasswordManagerWithClient(mockClient)
+			manager := secrets.NewOnePasswordManagerWithClient(clients.AsOnePasswordService(mockClient))
 
 			// Setup expectations
 			tt.setupMock(mockClient)
@@ -310,7 +311,7 @@ func TestOnePasswordManager_ListSecrets(t *testing.T) {
 			mockClient := cm.NewMockOnePasswordClient(ctrl)
 
 			// Create a new manager with the mock client
-			manager := secrets.NewOnePasswordManagerWithClient(mockClient)
+			manager := secrets.NewOnePasswordManagerWithClient(clients.AsOnePasswordService(mockClient))
 
 			// Setup expectations
 			tt.setupMock(mockClient)
@@ -340,7 +341,7 @@ func TestOnePasswordManager_UnsupportedOperations(t *testing.T) {
 
 	// Create mock client
 	mockClient := cm.NewMockOnePasswordClient(ctrl)
-	manager := secrets.NewOnePasswordManagerWithClient(mockClient)
+	manager := secrets.NewOnePasswordManagerWithClient(clients.AsOnePasswordService(mockClient))
 
 	t.Run("SetSecret", func(t *testing.T) {
 		t.Parallel()

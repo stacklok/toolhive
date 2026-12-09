@@ -19,10 +19,17 @@ type TokenExchangeInboundGrantRunConfig struct {
 
 // TokenExchangeIssuerPolicyRunConfig binds RFC 8693 policy to a trusted issuer declaration.
 type TokenExchangeIssuerPolicyRunConfig struct {
-	IssuerRef              string   `json:"issuer_ref" yaml:"issuer_ref"`
-	ExpectedAudience       string   `json:"expected_audience" yaml:"expected_audience"`
-	ActorClaim             string   `json:"actor_claim,omitempty" yaml:"actor_claim,omitempty"`
-	AllowedActors          []string `json:"allowed_actors,omitempty" yaml:"allowed_actors,omitempty"`
+	IssuerRef        string   `json:"issuer_ref" yaml:"issuer_ref"`
+	ExpectedAudience string   `json:"expected_audience" yaml:"expected_audience"`
+	ActorClaim       string   `json:"actor_claim,omitempty" yaml:"actor_claim,omitempty"`
+	AllowedActors    []string `json:"allowed_actors,omitempty" yaml:"allowed_actors,omitempty"`
+	// ActorMatcher is a CEL expression over the subject token's verified
+	// claims map (bound as "claims") that authorizes a class of external
+	// actors alongside allowed_actors. An expression that does not compile,
+	// or falls outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep), fails validation.
 	ActorMatcher           string   `json:"actor_matcher,omitempty" yaml:"actor_matcher,omitempty"`
 	AllowedDelegateClients []string `json:"allowed_delegate_clients" yaml:"allowed_delegate_clients"`
 	AllowMayAct            bool     `json:"allow_may_act,omitempty" yaml:"allow_may_act,omitempty"`
@@ -40,8 +47,14 @@ type JWTBearerIssuerPolicyRunConfig struct {
 	SubjectBindings   []tx.JWTBearerSubjectBinding `json:"subject_bindings" yaml:"subject_bindings"`
 	AcceptedAudiences []string                     `json:"accepted_audiences,omitempty" yaml:"accepted_audiences,omitempty"`
 	// AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-	// for the canonical config path; unset accepts both jwt_bearer and id_jag.
+	// for the canonical config path; unset accepts both jwt_bearer and id_jag,
+	// and wag only when listed.
 	AcceptedAssertionTypes []tx.JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty"` //nolint:lll // struct tag cannot be wrapped
+
+	// TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+	// of the same names for the canonical config path.
+	TenantClaim        *tx.JWTBearerClaimMatch `json:"tenant_claim,omitempty" yaml:"tenant_claim,omitempty"`
+	SingleTenantIssuer bool                    `json:"single_tenant_issuer,omitempty" yaml:"single_tenant_issuer,omitempty"`
 
 	// SubjectMode and ActorIssuers mirror the JWTBearerGrantPolicy fields of the
 	// same names for the canonical config path. They are Go-only: set only from
@@ -215,9 +228,19 @@ func applyJWTBearerPolicies(
 			AcceptedAssertionTypes: slices.Clone(policy.AcceptedAssertionTypes),
 			SubjectMode:            policy.SubjectMode,
 			ActorIssuers:           slices.Clone(policy.ActorIssuers),
+			TenantClaim:            cloneTenantClaim(policy.TenantClaim),
+			SingleTenantIssuer:     policy.SingleTenantIssuer,
 		}
 	}
 	return nil
+}
+
+func cloneTenantClaim(claim *tx.JWTBearerClaimMatch) *tx.JWTBearerClaimMatch {
+	if claim == nil {
+		return nil
+	}
+	clone := *claim
+	return &clone
 }
 
 func resolveIssuerRef(byName map[string]int, seen map[string]int, ref, path string) (int, error) {
@@ -262,6 +285,7 @@ func cloneTrustedIssuers(issuers []tx.TrustedIssuer) []tx.TrustedIssuer {
 			policy.AcceptedAudiences = slices.Clone(policy.AcceptedAudiences)
 			policy.AcceptedAssertionTypes = slices.Clone(policy.AcceptedAssertionTypes)
 			policy.ActorIssuers = slices.Clone(policy.ActorIssuers)
+			policy.TenantClaim = cloneTenantClaim(policy.TenantClaim)
 			cloned[i].JWTBearerGrant = &policy
 		}
 	}

@@ -3,7 +3,11 @@
 
 package authorizers
 
-import "context"
+import (
+	"context"
+
+	"k8s.io/utils/ptr"
+)
 
 // ToolAnnotations holds MCP tool annotation hints that inform authorization
 // decisions. The fields match the MCP specification's tool annotation schema.
@@ -30,6 +34,33 @@ type ToolAnnotations struct {
 	DestructiveHint *bool `json:"destructiveHint,omitempty"`
 	IdempotentHint  *bool `json:"idempotentHint,omitempty"`
 	OpenWorldHint   *bool `json:"openWorldHint,omitempty"`
+}
+
+// WithMCPDefaults returns a new ToolAnnotations in which every hint that ann
+// does not set takes its MCP default: readOnlyHint false, destructiveHint true,
+// idempotentHint false and openWorldHint true. These defaults are the same in
+// every MCP specification version that has tool annotations, and they describe
+// the riskiest kind of tool. A nil ann yields all four defaults.
+//
+// One exception: a tool that declares readOnlyHint true and omits
+// destructiveHint gets destructiveHint false. The specification gives
+// destructiveHint meaning only when readOnlyHint is false, and a tool that does
+// not modify its environment cannot destroy anything in it. An explicit
+// destructiveHint is always kept.
+//
+// The result never shares pointers with ann or with an earlier result, so
+// callers may keep or modify it. ann is not modified.
+func WithMCPDefaults(ann *ToolAnnotations) *ToolAnnotations {
+	if ann == nil {
+		ann = &ToolAnnotations{}
+	}
+	readOnly := ann.ReadOnlyHint != nil && *ann.ReadOnlyHint
+	return &ToolAnnotations{
+		ReadOnlyHint:    hintOrDefault(ann.ReadOnlyHint, false),
+		DestructiveHint: hintOrDefault(ann.DestructiveHint, !readOnly),
+		IdempotentHint:  hintOrDefault(ann.IdempotentHint, false),
+		OpenWorldHint:   hintOrDefault(ann.OpenWorldHint, true),
+	}
 }
 
 // toolAnnotationsKey is the unexported context key used by
@@ -82,4 +113,12 @@ func AnnotationsToMap(annotations *ToolAnnotations) map[string]interface{} {
 		m["openWorldHint"] = *annotations.OpenWorldHint
 	}
 	return m
+}
+
+// hintOrDefault returns a fresh pointer to *hint, or to def when hint is nil.
+func hintOrDefault(hint *bool, def bool) *bool {
+	if hint != nil {
+		return ptr.To(*hint)
+	}
+	return ptr.To(def)
 }

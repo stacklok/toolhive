@@ -35,6 +35,7 @@ For information on the ToolHive Operator, see the
 - **[Observability](observability.md)** - OpenTelemetry instrumentation and monitoring patterns
 - **[Authorization](authz.md)** - Cedar policy-based authorization system
 - **[Middleware](middleware.md)** - HTTP middleware patterns for auth, authz, and telemetry
+- **[Network Isolation](network-isolation.md)** - What clients see from network-isolated workloads: 403s, refused network modes, upgrading
 - **[Runtime Implementation Guide](runtime-implementation-guide.md)** - Guide for implementing new container runtime support
 - **[Runtime Version Customization](runtime-version-customization.md)** - Customizing base images and packages for protocol-scheme builds
 - **[Remote MCP Authentication](remote-mcp-authentication.md)** - How ToolHive authenticates to remote MCP servers

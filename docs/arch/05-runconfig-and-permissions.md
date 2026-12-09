@@ -47,7 +47,7 @@ The complete `RunConfig` struct is defined in `pkg/runner/config.go`.
 
 **Name sanitization**: Special characters replaced with `-`, reserved words handled
 
-**Implementation**: `pkg/workloads/types/validate.go`
+**Implementation**: `pkg/workloads/naming/naming.go`
 
 #### What to Run
 
@@ -498,6 +498,11 @@ Three formats supported:
 }
 ```
 
+Entries match the host the workload asks the egress proxy for, as text. A
+request for an IP address matches only if that address is itself listed; the
+proxy does not look up the address's reverse DNS name to match it against a
+host-name entry. Both the Squid and Envoy backends behave this way.
+
 **Whitelist ports:**
 ```json
 {
@@ -525,18 +530,13 @@ Three formats supported:
 
 #### Inbound Connections
 
-**Whitelist sources:**
-```json
-{
-  "network": {
-    "inbound": {
-      "allow_host": ["192.168.1.0/24", "10.0.0.100"]
-    }
-  }
-}
-```
-
-**Note**: Inbound restrictions currently have limited implementation.
+`network.inbound.allow_host` has no effect. It used to be a `Host` header
+allowlist on the Squid ingress of a network-isolated workload, which let other
+containers call the MCP server directly by a listed name. Both ingress proxies
+now admit only the workload's own proxy runner, by its ingress token, and check
+no `Host` header (see [Ingress token](#ingress-token)). Clients reach the MCP
+server through the proxy runner's URL (`thv list`). Profiles that still set
+`allow_host` are accepted; the field is ignored.
 
 **Implementation**: `github.com/stacklok/toolhive-core/permissions`
 
@@ -640,6 +640,137 @@ isolated workloads after changing runtime host mappings, rootless network
 configuration, or bridge networks. Restarting an existing container alone does
 not refresh policy. Docker retains its bridge-discovery path without the hosts
 archive read; Kubernetes uses its separate network policy path.
+
+##### Ingress token
+
+The DNS, egress and ingress sidecars of every isolated workload join one bridge
+network, `toolhive-external`, which gives them a route out. Workloads without
+network isolation join it too, and on it they can open connections to each
+other. The ingress publishes its port on `127.0.0.1` only, but that limits who
+reaches it from the host, not from other containers. Other clients can also
+reach the published port the way the host does:
+
+- Containers on `toolhive-external`, directly or through their own egress
+  proxy, by the ingress container's name or address.
+- Containers on other bridge networks, where the runtime forwards traffic to
+  published ports (observed on Docker Desktop 29.9.3; netavark on Podman),
+  including containers ToolHive does not manage.
+- On Docker Desktop, Podman machine and Colima/Lima, the host aliases
+  (`host.docker.internal`, `host.containers.internal`) forward to the host's
+  loopback, where the ingress port is published. Workloads without isolation,
+  and isolated workloads run with `--allow-docker-gateway`, can use them.
+- Containers in host network mode, and local processes, which reach the
+  loopback port directly.
+
+Any of them could call the MCP server without passing its proxy runner, and so
+without its authentication, authorization, tool filter and audit.
+
+Every time the runtime deploys a network-isolated HTTP workload with an ingress
+proxy, it generates a random token (256 bits from `crypto/rand`, hex-encoded)
+and returns it to the proxy runner in `DeployWorkloadOptions.IngressToken`. The
+ingress requires it in the `X-ToolHive-Ingress-Token` header of every request
+and removes the header before the request reaches
+the MCP server: Squid with a `req_header` ACL and
+`request_header_access ... deny all`, Envoy with an RBAC header match and
+`request_headers_to_remove`. A request without the token gets `403 Forbidden`.
+The proxy runner sends the token on every request to the ingress, including
+health checks and session re-initialization, and overwrites any value a client
+supplies. Only the proxy runner knows the token, so this closes every path
+above, whatever address the request arrives from.
+
+Neither ingress checks the `Host` header, so the proxy runner is admitted
+whatever `--target-host` it uses, and `inbound.allow_host` has no effect. A
+`Host` check cannot keep other clients out, since a client chooses the header;
+Squid's former allowlist also admitted `127.0.0.1` by resolved address, which
+let a DNS-rebinding page send a `Host` such as `127.0.0.1.nip.io`. The token
+refuses such requests, as it refuses every request that does not come from the
+proxy runner.
+
+The ingress also keeps the token from leaking back out:
+
+- Squid's packaged error templates print the request, headers included, for
+  some errors (`%R` in `ERR_INVALID_REQ` and `ERR_INVALID_RESP`, and `%W` with
+  `email_err_data`). The proxy runner passes error bodies through to the MCP
+  client, so a client of the proxy runner could read the token from an error
+  page. The ingress therefore sets `email_err_data off`, points
+  `error_directory` at the packaged templates' path, and mounts an empty
+  read-only tmpfs there, so every error gets Squid's built-in static page
+  (`Internal Error: Missing Template ERR_...`) with the status code unchanged.
+  Envoy's local replies (`RBAC: access denied`, `upstream connect error ...`) do
+  not include request headers.
+- CONNECT is refused, since header stripping does not apply inside a tunnel.
+  Squid's accelerator port already rejects it (405); an explicit
+  `http_access deny` rule backs that up. Envoy has no CONNECT route (404).
+- TRACE is refused on Squid (`http_access deny`, before the token rule): Squid
+  answers a TRACE with `Max-Forwards: 0` itself and echoes the request headers.
+  The proxy runner does not forward TRACE either.
+
+The token lives only in the proxy runner's memory and in the ingress proxy's
+configuration file (Squid config or Envoy bootstrap). ToolHive writes that file
+into a new directory under the OS temp directory on every deployment
+(`toolhive-ingress-*`, mode `0700`) and bind-mounts the file into the
+container. The file itself is `0644` so that the proxy user in the container can
+read it through the mount, but other local users cannot reach it through the
+private directory. Processes running as the same user, and workloads whose
+permission profile mounts that directory or one of its parents, can still read
+the token and so reach the ingress without the proxy runner. The new path on
+every deployment makes ToolHive recreate the proxy rather than reuse one with an
+old token. As with the configuration files before, a file is removed only when
+its proxy fails to start; a leftover file holds the token of an ingress that no
+longer runs.
+
+The token is not stored in the run configuration, labels or any state store,
+and it is never logged. No restart path needs it back: every start of the proxy
+runner deploys the workload again, which writes a new configuration and
+recreates the ingress with a new token. If the ingress container restarts on
+its own, it keeps its configuration and token, and the running proxy runner
+keeps working. The runtime sets the token only when it creates an ingress proxy,
+so the proxy runner never sends it to an MCP server directly; `DeployWorkload`
+clears any token left in reused options first, and both ingress proxies refuse
+to start with a token that is not 64 hex characters, since an empty one would
+admit a request with an empty header.
+
+The token protects the ingress only. The egress proxy and network-mode rules
+below close the paths to the MCP container that do not pass the ingress. The
+container port of a workload without network isolation, which has no ingress,
+stays reachable from other containers on `toolhive-external`.
+
+These rules apply when ToolHive deploys the workload. A workload started by an
+earlier version keeps its old proxies until it is stopped and started again
+(`thv stop <name>`, then `thv start <name>`); `thv restart` does nothing to a
+workload that is still running.
+
+##### Egress clients and network modes
+
+**Clients.** The egress proxy admits only clients on the workload's internal
+network, where the workload reaches it (Squid `src` ACL, Envoy RBAC on
+`direct_remote_ip`, before any other rule). The egress proxy also sits on that
+internal network, next to the MCP container. Without this rule, any container on
+`toolhive-external` could send `GET http://<mcp-container>:<port>/` through
+another workload's egress proxy and reach that MCP server directly, without its
+ingress or proxy runner, or use the other workload's egress policy as its own.
+ToolHive reads the internal network's subnets once the DNS sidecar is running
+and fails the deployment if the network reports no subnet.
+
+**Network modes.** ToolHive also refuses network modes that reach into its own
+containers or networks: `container:<name>` naming a container ToolHive manages
+(for example another workload's ingress, which sits on that workload's internal
+network, or the MCP container of a workload without isolation), and a mode
+naming a network ToolHive manages (by name, any name starting with `toolhive-`
+even if ToolHive did not create it, label or ID). The check runs for every
+Docker deployment, with or without network isolation, so a saved run
+configuration with such a mode fails on its next start. Other custom modes are
+allowed.
+
+**Changes for existing workloads** (after `thv stop` and `thv start`):
+
+- Requests to the ingress port that do not come through the workload's proxy
+  runner get `403 Forbidden`.
+- Containers other than the workload can no longer use its egress proxy.
+- Workloads whose network mode names a ToolHive container or network fail to
+  deploy, with or without network isolation.
+- `inbound.allow_host` no longer lets other containers call the MCP server
+  through the ingress.
 
 ##### Network isolation requires bridge networking
 

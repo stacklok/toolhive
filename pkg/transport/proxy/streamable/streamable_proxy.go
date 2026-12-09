@@ -420,8 +420,8 @@ func (p *HTTPProxy) handleStreamableRequest(w http.ResponseWriter, r *http.Reque
 // handleGet serves a standalone GET SSE stream for unsolicited server->client
 // notifications (progress, resources/updated, */list_changed, logging/message).
 // It is enabled by default; WithStandaloneSSE(false) restores the prior 405
-// behavior. The caller MUST provide a known Mcp-Session-Id header: an empty
-// header is rejected with 400, and an unknown one with 404 (mirroring
+// behavior. The caller MUST name a known session (sessionbinding.ResolveRequestID):
+// a request naming none is rejected with 400, and an unknown one with 404 (mirroring
 // handleDelete). A session's stream is one-per-session: a second GET for the
 // same session evicts the first (see serverStreamRegistry.register). Per the
 // locked product decision, a notification dispatched while no GET stream is
@@ -439,7 +439,7 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, nil, carrierErr)
 		return
@@ -461,7 +461,17 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 	// Send headers immediately so the client knows the stream is open.
 	flusher.Flush()
 
-	keepAliveTicker := time.NewTicker(sseKeepAliveInterval)
+	p.serveStream(w, r, flusher, sessID, s)
+}
+
+// serveStream writes s's notifications to the standalone GET stream for
+// sessID until the client disconnects, the stream is evicted or closed, the
+// proxy shuts down, or the session record is gone (see
+// keepStreamSessionAlive).
+func (p *HTTPProxy) serveStream(
+	w http.ResponseWriter, r *http.Request, flusher http.Flusher, sessID string, s *serverStream,
+) {
+	keepAliveTicker := time.NewTicker(p.streamKeepAliveInterval())
 	defer keepAliveTicker.Stop()
 
 	for {
@@ -478,6 +488,9 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-keepAliveTicker.C:
+			if !p.keepStreamSessionAlive(sessID) {
+				return
+			}
 			if err := writeSSEKeepAlive(w, flusher); err != nil {
 				slog.Debug("failed to write keep-alive", "error", err)
 				return
@@ -493,8 +506,38 @@ func (p *HTTPProxy) handleGet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// streamKeepAliveInterval is how often handleGet writes a keep-alive and
+// checks its session: sseKeepAliveInterval, or half the session TTL when that
+// is shorter, so an open stream refreshes its session before it can expire.
+func (p *HTTPProxy) streamKeepAliveInterval() time.Duration {
+	return min(sseKeepAliveInterval, p.sessionTTL/2)
+}
+
+// keepStreamSessionAlive refreshes the TTL of the session behind an open
+// standalone GET stream, as the HTTP+SSE proxy does on its keep-alive, so a
+// client that only listens keeps its session. It reports false once the
+// session record is gone (expired, deleted on another replica, or evicted
+// from shared storage): the session's routing state is then dropped, as
+// handleDelete does, and the caller ends the stream, so the stream stops
+// receiving broadcasts and subscription notifications within one interval
+// instead of waiting for reapRoutingState. A storage error is not proof the
+// session is gone, so the stream stays open and the next tick checks again.
+func (p *HTTPProxy) keepStreamSessionAlive(sessID string) bool {
+	_, err := p.sessionManager.GetWithError(sessID)
+	if err == nil {
+		return true
+	}
+	if !errors.Is(err, session.ErrSessionNotFound) {
+		slog.Debug("could not refresh session for standalone GET stream", "error", err)
+		return true
+	}
+	p.routing.purgeSession(sessID)
+	slog.Debug("ending standalone GET stream: session no longer exists")
+	return false
+}
+
 func (p *HTTPProxy) handleDelete(w http.ResponseWriter, r *http.Request) {
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, nil, carrierErr)
 		return
@@ -585,7 +628,7 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 	// Notifications and client responses are Legacy session-bearing traffic.
 	// Id-bearing Modern requests are classified below and intentionally ignore SID.
 	if req, ok := msg.(*jsonrpc2.Request); !ok || !req.ID.IsValid() {
-		sid, err := sessionbinding.RequestID(r, "")
+		sid, err := sessionbinding.ResolveRequestID(r)
 		if err != nil {
 			sessionbinding.WriteOwnershipError(w, nil, err)
 			return
@@ -649,6 +692,10 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 		writeInterceptedResponse(w, r, interceptedMsg, sessID, setSessionHeader)
 		return
 	}
+	if req.Method == string(sdkmcp.MethodInitialize) {
+		p.rejectUnservedInitialize(w, req, sessID, setSessionHeader)
+		return
+	}
 
 	// If client accepts SSE, stream the response on an SSE stream for this request
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
@@ -658,6 +705,32 @@ func (p *HTTPProxy) handlePostMessage(w http.ResponseWriter, r *http.Request, ms
 
 	// Request/response path with correlation (JSON response)
 	p.handleSingleRequest(ctx, w, sessID, req, setSessionHeader)
+}
+
+// rejectUnservedInitialize answers an initialize that
+// interceptSessionScopedRequest did not serve. initialize always names a real
+// session there (one just minted, or the caller's own that
+// resolveSessionForRequest checked), so this happens only when Manager.Get
+// missed it afterwards. It is never forwarded: the stdio backend accepts a
+// single initialize, which is why interceptInitialize serves repeats from its
+// cache. A session that expired after the check gets 404; a storage failure
+// gets 503, as on the other session paths, so the client backs off instead of
+// dropping its session. A session minted for this request is deleted on that
+// path, since its ID is never returned to the client.
+func (p *HTTPProxy) rejectUnservedInitialize(
+	w http.ResponseWriter, req *jsonrpc2.Request, sessID string, minted bool,
+) {
+	_, err := p.sessionManager.GetWithError(sessID)
+	if errors.Is(err, session.ErrSessionNotFound) {
+		session.WriteNotFound(w, req.ID.Raw())
+		return
+	}
+	if minted {
+		if err := p.sessionManager.Delete(sessID); err != nil {
+			slog.Debug("could not delete session minted for an unserved initialize", "error", err)
+		}
+	}
+	http.Error(w, "Session store unavailable", http.StatusServiceUnavailable)
 }
 
 // handleSingleRequest handles a single JSON-RPC request message end-to-end.
@@ -1077,10 +1150,9 @@ func (p *HTTPProxy) applyMiddlewares(handler http.Handler) http.Handler {
 	return handler
 }
 
+// ensureSession binds a new session under id, which the proxy itself minted
+// (see resolveSessionForRequest), to the caller and publishes it.
 func (p *HTTPProxy) ensureSession(r *http.Request, id string) error {
-	if _, err := uuid.Parse(id); err != nil {
-		return sessionbinding.ErrNotFound
-	}
 	return sessionbinding.AddOwnedSession(r.Context(), p.sessionManager, session.NewProxySession(id))
 }
 
@@ -1093,7 +1165,8 @@ func (p *HTTPProxy) ensureSession(r *http.Request, id string) error {
 // Mcp-Session-Id header it carries (see the confidentiality note below). A
 // Legacy request falls through to the existing session rules: on initialize,
 // assigns a new session ID if none is provided and returns setSessionHeader=true;
-// a provided but unknown session ID returns 404.
+// a provided session ID, on initialize or any other method, must name the
+// caller's own live session, and a missing or foreign one returns 404.
 //
 // Sessionless requests (both the Modern branch and Legacy's sessionless
 // non-initialize branch) receive a per-request UUID used solely as an
@@ -1146,13 +1219,22 @@ func (p *HTTPProxy) resolveSessionForRequest(
 		return token.String(), false, nil
 	}
 
-	var setSessionHeader bool
-	sessID, carrierErr := sessionbinding.RequestID(r, "")
+	// Read every carrier the authz middleware scopes tool hints by, not just the
+	// header: a query session id answered here as sessionless would let a caller
+	// record hints under any number of made-up sessions and evict real ones.
+	sessID, carrierErr := sessionbinding.ResolveRequestID(r)
 	if carrierErr != nil {
 		sessionbinding.WriteOwnershipError(w, req.ID.Raw(), carrierErr)
 		return "", false, carrierErr
 	}
 
+	// Session IDs are server-minted. An initialize without an ID starts a new
+	// session; one carrying an ID falls through to the ownership check below,
+	// so it may only repeat initialize on the caller's own live session and
+	// never creates one. Routing state (subscriptions, standalone GET streams)
+	// is keyed by session ID alone and reaped on its own ticker, so it can
+	// outlive the session record; a session started under a reused ID would
+	// pick that state up.
 	if req.Method == "initialize" {
 		if sessID == "" {
 			newID, err := uuid.NewRandom()
@@ -1160,14 +1242,12 @@ func (p *HTTPProxy) resolveSessionForRequest(
 				writeHTTPError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate session ID: %v", err))
 				return "", false, fmt.Errorf("generate session ID: %w", err)
 			}
-			sessID = newID.String()
-			setSessionHeader = true
+			if err := p.ensureSession(r, newID.String()); err != nil {
+				sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
+				return "", false, err
+			}
+			return newID.String(), true, nil
 		}
-		if err := p.ensureSession(r, sessID); err != nil {
-			sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
-			return "", false, err
-		}
-		return sessID, setSessionHeader, nil
 	}
 
 	// Sessionless non-initialize: generate a per-request routing token.
@@ -1183,6 +1263,11 @@ func (p *HTTPProxy) resolveSessionForRequest(
 	}
 
 	if err := sessionbinding.Check(r, sessID, p.sessionManager.LookupOwner); err != nil {
+		if req.Method == "initialize" && errors.Is(err, sessionbinding.ErrNotFound) {
+			// The ID is deliberately not logged: a caller may send any value.
+			slog.Debug("rejected initialize carrying an Mcp-Session-Id that is not the caller's live session; " +
+				"the client must initialize without the header")
+		}
 		sessionbinding.WriteOwnershipError(w, req.ID.Raw(), err)
 		return "", false, err
 	}

@@ -5,6 +5,7 @@
 package audit
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,12 +13,20 @@ import (
 	"log/slog"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 )
 
 // WorkflowAuditor provides audit logging for workflow execution.
 // This struct abstracts workflow-specific audit operations from the
 // HTTP middleware-based Auditor.
+//
+// Each event carries the request id of the context it is logged with, set
+// with toolhive-core's audit.ContextWithRequestID, as metadata.extra.request_id.
+//
+// It builds its events in identity mode by default, and in builder mode when
+// constructed with WithActorResolver; see WithActorResolver for the
+// difference. Its events are never refusals.
 type WorkflowAuditor struct {
 	auditLogger *slog.Logger
 	config      *Config
@@ -26,20 +35,28 @@ type WorkflowAuditor struct {
 	// subjectEnricher adds embedder-supplied subjects to each event; nil
 	// leaves events unchanged.
 	subjectEnricher SubjectEnricher
+	// builder is set in builder mode and nil in identity mode.
+	builder *eventBuilder
 }
 
 // NewWorkflowAuditor creates a new workflow auditor.
 // If config is nil, creates a default configuration with stdout logging.
 // opts set behavior that is configured from Go rather than the serialized Config,
-// such as WithSubjectEnricher.
+// such as WithSubjectEnricher, WithLogger and WithActorResolver.
+//
+// Without WithLogger the auditor writes to stdout, or to config.LogFile, and
+// every line carries level AUDIT and logger=audit. With WithLogger every event
+// goes to the caller's logger, and a config that sets LogFile is rejected.
 func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error) {
 	if config == nil {
 		config = DefaultConfig()
 	}
 
-	logWriter, err := config.GetLogWriter()
+	o := buildOptions(opts)
+
+	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create log writer: %w", err)
+		return nil, fmt.Errorf("failed to create audit logger: %w", err)
 	}
 
 	// Use configured component or default to vmcp-composer
@@ -48,18 +65,20 @@ func NewWorkflowAuditor(config *Config, opts ...Option) (*WorkflowAuditor, error
 		component = "vmcp-composer"
 	}
 
-	o := buildOptions(opts)
-
 	return &WorkflowAuditor{
-		auditLogger:     NewAuditLogger(logWriter),
+		auditLogger:     auditLogger,
 		config:          config,
 		component:       component,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
+		builder:         newEventBuilder(component, o),
 	}, nil
 }
 
-// Close closes the underlying log writer if it owns a closeable resource.
+// Close releases the underlying log writer if it owns a closeable resource.
+// For a log file this releases the auditor's handle; the file itself closes
+// when the last auditor writing to that path is closed. A workflow auditor
+// built with WithLogger owns no writer, so Close releases nothing.
 // This should be called when the workflow auditor is no longer needed.
 func (w *WorkflowAuditor) Close() error {
 	return closeLogWriter(w.logWriter)
@@ -103,7 +122,7 @@ func (w *WorkflowAuditor) LogWorkflowStarted(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowCompleted logs successful workflow completion.
@@ -146,7 +165,7 @@ func (w *WorkflowAuditor) LogWorkflowCompleted(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowFailed logs workflow failure.
@@ -177,7 +196,7 @@ func (w *WorkflowAuditor) LogWorkflowFailed(
 		MetadataExtraKeyStepCount: stepCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogWorkflowTimedOut logs workflow timeout.
@@ -207,7 +226,7 @@ func (w *WorkflowAuditor) LogWorkflowTimedOut(
 		MetadataExtraKeyStepCount: stepCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepStarted logs the start of step execution.
@@ -235,7 +254,7 @@ func (w *WorkflowAuditor) LogStepStarted(
 	}
 	event.WithTarget(target)
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepCompleted logs successful step completion.
@@ -264,7 +283,7 @@ func (w *WorkflowAuditor) LogStepCompleted(
 		MetadataExtraKeyRetryCount: retryCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepFailed logs step failure.
@@ -294,7 +313,7 @@ func (w *WorkflowAuditor) LogStepFailed(
 		MetadataExtraKeyRetryCount: retryCount,
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // LogStepSkipped logs conditional step skip.
@@ -324,23 +343,47 @@ func (w *WorkflowAuditor) LogStepSkipped(
 		}
 	}
 
-	event.LogTo(ctx, w.auditLogger, LevelAudit)
+	w.logEvent(ctx, event)
 }
 
 // newEvent creates an audit event of the given type and outcome with the
 // source, subjects, and RFC 8693 delegation chain extracted from the context.
 // Every Log* method MUST build its event through this helper so that the
-// delegation chain cannot be forgotten at any individual call site.
+// delegation chain cannot be forgotten at any individual call site. In
+// builder mode it leaves the subjects out: logEvent takes them from the actor.
 func (w *WorkflowAuditor) newEvent(ctx context.Context, eventType, outcome string) *AuditEvent {
-	event := NewAuditEvent(
-		eventType,
-		w.extractSource(ctx),
-		outcome,
-		w.extractSubjects(ctx, eventType),
-		w.component,
-	)
+	var subjects map[string]string
+	if w.builder == nil {
+		subjects = w.extractSubjects(ctx, eventType)
+	}
+	event := NewAuditEvent(eventType, w.extractSource(ctx), outcome, subjects, w.component)
 	w.attachDelegation(ctx, event)
 	return event
+}
+
+// logEvent stamps the request id ctx carries on event and logs it. Every Log*
+// method MUST log through this helper, after setting its own metadata, so the
+// request id is never overwritten or forgotten.
+//
+// In builder mode it builds the event for the actor the resolver maps ctx's
+// identity to instead, with the step id, or the workflow id, as the target's
+// id. An event with no actor is not written; the builder counts it as
+// no_actor.
+func (w *WorkflowAuditor) logEvent(ctx context.Context, event *AuditEvent) {
+	if w.builder != nil {
+		identity, _ := auth.IdentityFromContext(ctx)
+		ctx = eventContext(ctx, identity, event.Type)
+		actor, _ := w.builder.actor(ctx)
+		targetID := cmp.Or(event.Target[TargetKeyStepID], event.Target[TargetKeyWorkflowID])
+		events, err := w.builder.newEvent(ctx, event, targetID, actor)
+		if err != nil {
+			return // counted by the builder, as no_actor when there is no actor
+		}
+		coreaudit.LogEvents(ctx, w.auditLogger, events)
+		return
+	}
+	stampRequestID(ctx, event)
+	event.LogTo(ctx, w.auditLogger, LevelAudit)
 }
 
 // extractSource extracts source information from context.

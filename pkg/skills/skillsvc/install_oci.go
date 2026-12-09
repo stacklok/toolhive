@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
-	nameref "github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
 
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 )
 
@@ -45,7 +45,7 @@ func (s *service) installFromOCI(
 	originalName string,
 	deps *depState,
 	alreadyLocked bool,
-	ref nameref.Reference,
+	ref oci.Reference,
 	constraints *installConstraints,
 ) (*skills.InstallResult, error) {
 	if s.registry == nil || s.ociStore == nil {
@@ -61,11 +61,11 @@ func (s *service) installFromOCI(
 		)
 	}
 
-	if err := skills.ValidateOCIRegistryHost(ref); err != nil {
+	if err := skills.ValidateOCIRegistryHost(ref.NameRef()); err != nil {
 		return nil, err
 	}
 
-	ociRef := qualifiedOCIRef(ref)
+	ociRef := ref.String()
 
 	pullCtx, cancel := context.WithTimeout(ctx, ociPullTimeout)
 	defer cancel()
@@ -101,10 +101,7 @@ func (s *service) installFromOCI(
 	// match the repository name in the OCI reference. A mismatch could
 	// indicate a supply chain attack (e.g., a trusted reference pointing to
 	// an artifact that overwrites a different skill).
-	repo := ref.Context().RepositoryStr()
-	if idx := strings.LastIndex(repo, "/"); idx >= 0 {
-		repo = repo[idx+1:]
-	}
+	repo := ref.RepoBasename()
 	if repo != skillConfig.Name {
 		return nil, httperr.WithCode(
 			fmt.Errorf(
@@ -145,8 +142,8 @@ func (s *service) installFromOCI(
 		defer unlock()
 	}
 
-	// Verify the artifact signature before anything is extracted or
-	// recorded; the decision (verified identity or explicit unsigned
+	// Project-scope installs verify the artifact's signature and record a
+	// trust anchor before touching disk or DB. The outcome (provenance or
 	// exception) travels on opts into the DB record and lock entry. This
 	// runs under the held lock so concurrent first installs cannot both
 	// read an absent lock entry and race their TOFU anchors.
@@ -162,6 +159,8 @@ func (s *service) installFromOCI(
 		}
 		applyDecisionToOpts(opts, decision)
 	}
+	// Read after the signature check, which a project-scope install runs first.
+	opts.RequiresMode = skills.RequiresModeFromLayer(layerData)
 
 	result, err := s.installWithExtraction(ctx, *opts, scope)
 	if err != nil {
@@ -172,16 +171,121 @@ func (s *service) installFromOCI(
 	)
 }
 
-// resolveFromLocalStore attempts to resolve a skill name against the local
-// OCI store. It first tries a direct tag lookup (the common "build then
-// install by skill name" case). When that misses, or when the direct match's
-// declared version does not satisfy opts.Version, it falls back to scanning
-// local-build-marked tags for one whose declared skill name matches opts.Name
-// (so users can install a build that was tagged with something other than
-// the skill name, e.g. `--tag v0.0.1`). Returns (true, nil) when resolved
-// (opts is hydrated with layer data, digest, reference, and version),
-// (false, nil) when no match is found, or (false, err) on validation,
-// extraction, or ambiguity failures.
+// installFromLocalRef installs a locally built skill referenced by a
+// registry-less OCI reference such as "my-skill:v0.1.0", "org/my-skill:v0.1.0",
+// or "org/my-skill" (normalized to "org/my-skill:latest" with legacy fallback).
+// Only tags marked with LocalBuildAnnotation are matched; remote pulls are
+// never attempted. Explicit local aliases (where the local repo basename
+// differs from skillConfig.Name) are allowed and installed under
+// skillConfig.Name.
+//
+//nolint:gocyclo // resolve/hydrate/lock/persist form one transactional path
+func (s *service) installFromLocalRef(
+	ctx context.Context,
+	opts *skills.InstallOptions,
+	scope skills.Scope,
+	originalName string,
+	deps *depState,
+	alreadyLocked bool,
+	ref oci.Reference,
+	constraints *installConstraints,
+) (*skills.InstallResult, error) {
+	if s.ociStore == nil {
+		return nil, localBuildNotFoundError(ref.Raw)
+	}
+	if s.pathResolver == nil {
+		return nil, httperr.WithCode(
+			errors.New("path resolver is required for OCI installs"),
+			http.StatusInternalServerError,
+		)
+	}
+
+	matchedTag, d, found := s.resolveLocalBuildRef(ctx, ref)
+	if !found {
+		return nil, localBuildNotFoundError(ref.Raw)
+	}
+
+	layerData, skillConfig, err := s.extractOCIContent(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := skills.ValidateSkillName(skillConfig.Name); err != nil {
+		return nil, httperr.WithCode(
+			fmt.Errorf("local artifact contains invalid skill name: %w", err),
+			http.StatusUnprocessableEntity,
+		)
+	}
+
+	opts.Name = skillConfig.Name
+	hydrateOptsFromLocalBuild(opts, layerData, d, skillConfig, matchedTag)
+
+	if err := validateExpectedCanonicalName(*opts); err != nil {
+		return nil, err
+	}
+
+	if deps != nil {
+		if deps.alreadyDone(opts.Name) {
+			return s.mergeRequiredByOnly(ctx, *opts, opts.Name, scope)
+		}
+		if err := deps.enter(opts.Name); err != nil {
+			return nil, err
+		}
+		defer deps.leave(opts.Name)
+	}
+
+	if !alreadyLocked {
+		unlock := s.locks.lock(opts.Name, scope, opts.ProjectRoot)
+		defer unlock()
+	}
+
+	if shouldVerifyInstall(*opts, scope) {
+		decision, verifyErr := verifyLocalInstall(*opts, opts.Name)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+		applyDecisionToOpts(opts, decision)
+	}
+
+	result, err := s.installWithExtraction(ctx, *opts, scope)
+	if err != nil {
+		return nil, err
+	}
+	return s.installAndRegister(
+		ctx, *opts, originalName, result, opts.Group, result.Skill.Metadata.Name, scope, deps, constraints,
+	)
+}
+
+// resolveLocalBuildRef resolves a registry-less local reference against the
+// local OCI store, checking the normalized form first (e.g. "org/skill:latest")
+// and falling back to the raw tag for legacy tag-less entries. Only entries
+// carrying LocalBuildAnnotation match.
+func (s *service) resolveLocalBuildRef(ctx context.Context, ref oci.Reference) (string, digest.Digest, bool) {
+	candidates := []string{ref.String()}
+	if !ref.HasExplicitTag && !ref.IsDigest() && ref.Raw != ref.String() {
+		candidates = append(candidates, ref.Raw)
+	}
+	for _, candidate := range candidates {
+		d, err := s.ociStore.Resolve(ctx, candidate)
+		if err != nil {
+			continue
+		}
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, candidate)
+		if markerErr != nil || !local {
+			continue
+		}
+		return candidate, d, true
+	}
+	return "", "", false
+}
+
+// resolveFromLocalStore attempts to resolve a plain skill name against the
+// local OCI store. It first tries direct scoped/legacy tag lookups (e.g.
+// "<name>:latest", "<name>:<version>", or legacy bare "<name>"). When those
+// miss or do not satisfy opts.Version, it falls back to scanning
+// local-build-marked tags for one whose declared skill name matches opts.Name.
+// Returns (true, nil) when resolved, (false, nil) when no match is found, or
+// (false, err) on validation, extraction, or ambiguity failures.
 func (s *service) resolveFromLocalStore(ctx context.Context, opts *skills.InstallOptions) (bool, error) {
 	resolved, err := s.tryDirectLocalTag(ctx, opts)
 	if err != nil || resolved {
@@ -190,63 +294,75 @@ func (s *service) resolveFromLocalStore(ctx context.Context, opts *skills.Instal
 	return s.tryLocalBuildScan(ctx, opts)
 }
 
-// tryDirectLocalTag attempts to resolve opts.Name as a literal tag in the
-// local OCI store and verifies the artifact's declared skill name matches.
-// Returns (true, nil) when the tag resolves and both name and (if specified)
-// version match. Returns (false, err) on supply-chain mismatch or extraction
-// failure. Returns (false, nil) when no such tag exists OR when name matches
-// but a caller-supplied version does not — letting the caller scan for a
-// better match instead of erroring.
+// tryDirectLocalTag checks direct scoped and legacy local-build tags for a
+// plain skill name (e.g. "<name>:latest", "<name>:<version>", exact full-tag
+// version strings such as "<name>:<tag>" from Desktop, and legacy bare
+// "<name>"). Only tags carrying LocalBuildAnnotation are considered.
 func (s *service) tryDirectLocalTag(
 	ctx context.Context,
 	opts *skills.InstallOptions,
 ) (bool, error) {
-	d, err := s.ociStore.Resolve(ctx, opts.Name)
-	if err != nil {
-		// Tag not found in the local store — not an error, just unresolved.
-		return false, nil
-	}
+	candidates := directLocalTagCandidates(opts.Name, opts.Version)
+	for _, candidate := range candidates {
+		d, err := s.ociStore.Resolve(ctx, candidate)
+		if err != nil {
+			continue
+		}
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, candidate)
+		if markerErr != nil || !local {
+			continue
+		}
 
-	layerData, skillConfig, err := s.extractOCIContent(ctx, d)
-	if err != nil {
-		return false, err
-	}
+		layerData, skillConfig, err := s.extractOCIContent(ctx, d)
+		if err != nil {
+			return false, err
+		}
 
-	if err := skills.ValidateSkillName(skillConfig.Name); err != nil {
-		return false, httperr.WithCode(
-			fmt.Errorf("local artifact contains invalid skill name: %w", err),
-			http.StatusUnprocessableEntity,
-		)
-	}
+		if err := skills.ValidateSkillName(skillConfig.Name); err != nil {
+			return false, httperr.WithCode(
+				fmt.Errorf("local artifact contains invalid skill name: %w", err),
+				http.StatusUnprocessableEntity,
+			)
+		}
 
-	// Supply-chain defense: the skill name declared inside the artifact must
-	// match the tag used to install it. A mismatch could indicate a
-	// tampered or mis-tagged artifact.
-	if skillConfig.Name != opts.Name {
-		return false, httperr.WithCode(
-			fmt.Errorf(
-				"skill name %q in local artifact does not match install name %q",
-				skillConfig.Name, opts.Name,
-			),
-			http.StatusUnprocessableEntity,
-		)
-	}
+		// Supply-chain defense: the skill name declared inside the artifact must
+		// match the install name used to look it up.
+		if skillConfig.Name != opts.Name {
+			return false, httperr.WithCode(
+				fmt.Errorf(
+					"skill name %q in local artifact does not match install name %q",
+					skillConfig.Name, opts.Name,
+				),
+				http.StatusUnprocessableEntity,
+			)
+		}
 
-	// Version constraint: when the caller specifies a version, the direct
-	// match must agree. If not, fall through to the scan so a sibling build
-	// with the requested version can win.
-	if opts.Version != "" && skillConfig.Version != opts.Version {
-		return false, nil
-	}
+		if !matchesLocalBuildVersion(candidate, skillConfig, opts.Version) {
+			continue
+		}
 
-	hydrateOptsFromLocalBuild(opts, layerData, d, skillConfig, opts.Name)
-	return true, nil
+		hydrateOptsFromLocalBuild(opts, layerData, d, skillConfig, candidate)
+		return true, nil
+	}
+	return false, nil
+}
+
+// directLocalTagCandidates returns the ordered list of local OCI store tags to
+// probe directly for a plain-name install before falling back to a full scan.
+func directLocalTagCandidates(name, version string) []string {
+	if version == "" {
+		return []string{name + ":" + oci.DefaultTag, name}
+	}
+	if strings.ContainsAny(version, "/:@") {
+		return []string{version, name + ":" + oci.DefaultTag, name}
+	}
+	return []string{name + ":" + version, name}
 }
 
 // tryLocalBuildScan walks local-build-marked tags for a skill artifact whose
 // declared name (and version, when specified) matches opts. With one match
-// it hydrates opts; with multiple, it applies the tag-equals-name tie-breaker
-// before surfacing a 409 ambiguity error.
+// it hydrates opts; with multiple, it applies the "<name>:latest" -> legacy
+// "<name>" tie-breaker before surfacing a 409 ambiguity error.
 func (s *service) tryLocalBuildScan(
 	ctx context.Context,
 	opts *skills.InstallOptions,
@@ -279,11 +395,10 @@ type localBuildMatch struct {
 }
 
 // findLocalBuildsByName scans local-build-marked tags for skill artifacts
-// whose declared name matches `name`. When version is non-empty, it also
-// filters by the artifact's declared version. Tags without the local-build
-// marker (e.g. install/content caches) and non-skill artifacts are skipped,
-// mirroring ListBuilds. Per-tag inspection errors are logged and the tag is
-// skipped, so a single corrupt entry does not poison the whole lookup.
+// whose declared name matches `name`. When version is non-empty, it matches
+// against the artifact's declared version, the full stored tag, the tag suffix
+// after ':', or a legacy bare tag. Tags without the local-build marker and
+// non-skill artifacts are skipped, mirroring ListBuilds.
 func (s *service) findLocalBuildsByName(
 	ctx context.Context,
 	name, version string,
@@ -295,7 +410,7 @@ func (s *service) findLocalBuildsByName(
 
 	var matches []localBuildMatch
 	for _, tag := range tags {
-		local, markerErr := isLocalBuild(ctx, s.ociStore, tag)
+		local, markerErr := oci.IsLocalBuild(ctx, s.ociStore, tag)
 		if markerErr != nil {
 			slog.Debug("failed to read local-build marker", "tag", tag, "error", markerErr)
 			continue
@@ -327,15 +442,7 @@ func (s *service) findLocalBuildsByName(
 		if cfg == nil || cfg.Name != name {
 			continue
 		}
-		// Match `version` against either the artifact's declared version
-		// (cfg.Version, populated from SKILL.md frontmatter) or the OCI tag
-		// in the local store. SKILL.md frontmatter often omits the version
-		// while the build tag carries it (e.g. `thv skill build --tag v0.0.1`),
-		// and callers seeing `{tag: "v0.0.1"}` in GET /skills/builds naturally
-		// pass that string as `version`. This also matches the OCI-name path,
-		// which already treats `version` as the tag (see the splice in
-		// install.go).
-		if version != "" && cfg.Version != version && tag != version {
+		if !matchesLocalBuildVersion(tag, cfg, version) {
 			continue
 		}
 
@@ -349,14 +456,40 @@ func (s *service) findLocalBuildsByName(
 	return matches, nil
 }
 
+// matchesLocalBuildVersion reports whether a local build satisfies the
+// caller's version filter. An empty version matches everything. Otherwise it
+// matches cfg.Version (from SKILL.md), the full stored tag (e.g. Desktop
+// passing LocalBuild.Tag "my-skill:v0.1.0"), the tag suffix after ':' (e.g.
+// "v0.1.0" matching "my-skill:v0.1.0"), or a legacy bare tag ("v0.1.0").
+func matchesLocalBuildVersion(tag string, cfg *ociskills.SkillConfig, version string) bool {
+	if version == "" {
+		return true
+	}
+	if cfg != nil && cfg.Version == version {
+		return true
+	}
+	if tag == version {
+		return true
+	}
+	if parsed, err := oci.ParseRef(tag); err == nil && !parsed.IsDigest() && parsed.Tag == version {
+		return true
+	}
+	return false
+}
+
 // pickLocalBuildMatch selects a single match among scan results. With one
-// match it returns it directly; with multiple, it prefers the match whose
-// tag exactly equals name (the "tagged with skill name" case). When more
-// than one match remains and none has Tag == name, returns nil to signal
-// the caller to surface an ambiguity error.
+// match it returns it directly; with multiple, it prefers "<name>:latest"
+// first, then legacy bare "<name>". When neither is present, returns nil so
+// the caller surfaces a 409 ambiguity error.
 func pickLocalBuildMatch(matches []localBuildMatch, name string) *localBuildMatch {
 	if len(matches) == 1 {
 		return &matches[0]
+	}
+	defaultTag := name + ":" + oci.DefaultTag
+	for i := range matches {
+		if matches[i].Tag == defaultTag {
+			return &matches[i]
+		}
 	}
 	for i := range matches {
 		if matches[i].Tag == name {
@@ -367,8 +500,7 @@ func pickLocalBuildMatch(matches []localBuildMatch, name string) *localBuildMatc
 }
 
 // ambiguousLocalBuildError builds a 409 error listing each ambiguous match's
-// tag and version so the caller knows which builds collide. Returned only
-// when the tag-equals-name tie-breaker fails to resolve a unique winner.
+// tag and version so the caller knows which builds collide.
 func ambiguousLocalBuildError(name string, matches []localBuildMatch) error {
 	lines := make([]string, 0, len(matches))
 	for _, m := range matches {

@@ -94,7 +94,7 @@ func newCredentialFixture(t *testing.T, o credentialFixtureOpts) *credentialFixt
 		readerStore = &credentialReadFault{UpstreamTokenStorage: stor, provider: credentialProvider, cause: o.fault}
 	}
 	reader := upstreamtoken.NewInProcessService(readerStore, as.UpstreamTokenRefresher())
-	incoming := credentialIncoming(t, as, reader, credentialIssuer)
+	incoming := credentialIncoming(t, as, reader, credentialIssuer, credentialIssuer)
 	strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
 
 	var view aggregator.Aggregator

@@ -13,13 +13,14 @@ import (
 
 	"github.com/stacklok/toolhive-core/httperr"
 	regtypes "github.com/stacklok/toolhive-core/registry/types"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills/gitresolver"
 )
 
 // registryResolveResult holds the outcome of a registry skill name lookup.
 // Exactly one of OCIRef or GitURL will be set.
 type registryResolveResult struct {
-	OCIRef nameref.Reference
+	OCIRef *oci.Reference
 	GitURL string // raw git:// URL for installFromGit
 	// Provenance is the expected signer identity the catalog entry declares
 	// for this skill, if any (RFC THV-0080 follow-up #6310). nil when the
@@ -223,15 +224,18 @@ func resolveRegistryPackages(name string, sk regtypes.Skill) (*registryResolveRe
 	// Try OCI packages first (preferred).
 	for _, pkg := range sk.Packages {
 		if pkg.RegistryType == "oci" && pkg.Identifier != "" {
-			ref, parseErr := nameref.ParseReference(pkg.Identifier)
-			if parseErr != nil {
+			ref, parseErr := oci.ParseRef(pkg.Identifier)
+			if parseErr != nil || !ref.HasRegistry() {
 				id := truncate(pkg.Identifier, 256)
+				if parseErr == nil {
+					parseErr = fmt.Errorf("missing explicit registry host")
+				}
 				return nil, httperr.WithCode(
 					fmt.Errorf("registry skill %q has invalid OCI identifier %q: %w", name, id, parseErr),
 					http.StatusUnprocessableEntity,
 				)
 			}
-			return &registryResolveResult{OCIRef: ref, Provenance: sk.Provenance}, nil
+			return &registryResolveResult{OCIRef: &ref, Provenance: sk.Provenance}, nil
 		}
 	}
 

@@ -6,6 +6,7 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 func TestFetchResourceMetadata(t *testing.T) {
@@ -187,6 +189,10 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 		contentType    string
 		expectedIssuer string
 		expectedError  bool
+		// expectedIssParam is the RFC 9207 flag. In both successful cases the
+		// claimed issuer publishes the same document itself, so the response
+		// issuer is the metadata issuer (see TestResponseIssuer).
+		expectedIssParam bool
 	}{
 		{
 			name:       "valid authorization server with matching issuer",
@@ -209,11 +215,13 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				"authorization_endpoint": "https://marketplace.stripe.com/oauth/v2/authorize",
 				"token_endpoint":         "https://marketplace.stripe.com/oauth/v2/token",
 				"registration_endpoint":  "https://marketplace.stripe.com/oauth/v2/register",
+				"authorization_response_iss_parameter_supported": true,
 			},
-			serverStatus:   http.StatusOK,
-			contentType:    "application/json",
-			expectedIssuer: "https://marketplace.stripe.com",
-			expectedError:  false,
+			serverStatus:     http.StatusOK,
+			contentType:      "application/json",
+			expectedIssuer:   "https://marketplace.stripe.com",
+			expectedError:    false,
+			expectedIssParam: true,
 		},
 		{
 			name:           "server returns 404",
@@ -266,7 +274,18 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			authInfo, err := ValidateAndDiscoverAuthServer(ctx, testURL, false)
+			// The claimed issuer serves this same document itself. A stub
+			// keeps the test off the network; the real fetch is covered by
+			// TestValidateAndDiscoverAuthServer_ClaimedIssuer.
+			fetchClaimed := func(_ context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error) {
+				raw, err := json.Marshal(tt.serverResponse)
+				require.NoError(t, err)
+				var own oauthproto.OIDCDiscoveryDocument
+				require.NoError(t, json.Unmarshal(raw, &own))
+				require.Equal(t, own.Issuer, issuer)
+				return &own, nil
+			}
+			authInfo, err := discoverAuthServer(ctx, testURL, false, fetchClaimed)
 
 			if tt.expectedError {
 				assert.Error(t, err)
@@ -274,10 +293,247 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				require.NoError(t, err)
 				if authInfo != nil {
 					assert.Equal(t, tt.expectedIssuer, authInfo.Issuer)
+					assert.Equal(t, tt.expectedIssuer, authInfo.ResponseIssuer)
+					assert.Equal(t, tt.expectedIssParam, authInfo.AuthorizationResponseIssParameterSupported)
 				}
 			}
 		})
 	}
+}
+
+// TestResponseIssuer pins which issuer authorization responses are checked
+// against (RFC 9207) for metadata whose issuer claim was not verified. A
+// document may name another issuer than the URL it was discovered at (the
+// Stripe, Apify and Figma cases) only if that issuer's own metadata names the
+// same endpoints; otherwise any server could name another authorization
+// server's issuer and receive the codes it issues at its own token endpoint.
+func TestResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	const metadataURL = "https://mcp.example.com"
+	// published is what each claimed issuer serves at its own well-known
+	// location, already checked to name that issuer.
+	published := map[string]*oauthproto.OIDCDiscoveryDocument{
+		"https://console-backend.example": metadataDoc("https://console-backend.example",
+			"https://console.example/authorize", "https://console-backend.example/oauth/token"),
+		"https://login.notes.example": metadataDoc("https://login.notes.example",
+			"https://login.notes.example/authorize", "https://login.notes.example/token"),
+		"https://kc.example/realms/victim": metadataDoc("https://kc.example/realms/victim",
+			"https://kc.example/realms/victim/protocol/openid-connect/auth",
+			"https://kc.example/realms/victim/protocol/openid-connect/token"),
+	}
+	fetch := func(_ context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error) {
+		if doc, ok := published[issuer]; ok {
+			return doc, nil
+		}
+		return nil, errors.New("no metadata")
+	}
+
+	tests := []struct {
+		name string
+		// metadata overrides metadataURL, the URL the document was discovered at.
+		metadata      string
+		issuer        string
+		authorization string
+		token         string
+		// operator means the issuer was operator-configured (nil fetcher).
+		operator bool
+		want     string
+	}{
+		{name: "issuer is the metadata URL, endpoints split across hosts", issuer: metadataURL,
+			authorization: "https://login.example.net/authorize", token: "https://tokens.example.net/token",
+			want: metadataURL},
+		{name: "issuer is the metadata URL with a trailing slash", issuer: metadataURL + "/",
+			authorization: "https://login.example.net/authorize", token: "https://tokens.example.net/token",
+			want: metadataURL + "/"},
+		{name: "copy of the claimed issuer's metadata, authorization endpoint on another host (Apify)",
+			issuer: "https://console-backend.example", authorization: "https://console.example/authorize",
+			token: "https://console-backend.example/oauth/token", want: "https://console-backend.example"},
+		{name: "copy of the claimed issuer's metadata, endpoints on its host (Stripe)",
+			issuer: "https://login.notes.example", authorization: "https://login.notes.example/authorize",
+			token: "https://login.notes.example/token", want: "https://login.notes.example"},
+		{name: "copy of a realm's metadata", issuer: "https://kc.example/realms/victim",
+			authorization: "https://kc.example/realms/victim/protocol/openid-connect/auth",
+			token:         "https://kc.example/realms/victim/protocol/openid-connect/token",
+			want:          "https://kc.example/realms/victim"},
+		{name: "a realm's issuer with a token endpoint under another realm of the same host",
+			issuer:        "https://kc.example/realms/victim",
+			authorization: "https://kc.example/realms/victim/protocol/openid-connect/auth",
+			token:         "https://kc.example/realms/mallory/protocol/openid-connect/token",
+			want:          metadataURL},
+		{name: "metadata under a path of a genuine host claims that host's issuer, token endpoint elsewhere",
+			metadata: "https://login.notes.example/users/mallory", issuer: "https://login.notes.example",
+			authorization: "https://login.notes.example/authorize", token: "https://attacker.example/token",
+			want: "https://login.notes.example/users/mallory"},
+		{name: "another server's issuer, token endpoint on the metadata host", issuer: "https://login.notes.example",
+			authorization: "https://login.notes.example/authorize", token: metadataURL + "/token",
+			want: metadataURL},
+		{name: "another server's issuer, authorization endpoint on the metadata host", issuer: "https://login.notes.example",
+			authorization: metadataURL + "/authorize", token: "https://login.notes.example/token",
+			want: metadataURL},
+		{name: "claimed issuer publishes no metadata", issuer: "https://marketplace.example",
+			authorization: "https://marketplace.example/authorize", token: "https://marketplace.example/token",
+			want: metadataURL},
+		{name: "operator-configured issuer's metadata is taken as published", operator: true,
+			issuer: "https://login.notes.example", authorization: metadataURL + "/authorize",
+			token: metadataURL + "/token", want: "https://login.notes.example"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			metadata := tt.metadata
+			if metadata == "" {
+				metadata = metadataURL
+			}
+			var fetchClaimed claimedIssuerFetcher
+			if !tt.operator {
+				fetchClaimed = fetch
+			}
+			doc := metadataDoc(tt.issuer, tt.authorization, tt.token)
+			assert.Equal(t, tt.want, responseIssuer(context.Background(), metadata, doc, fetchClaimed))
+		})
+	}
+}
+
+func metadataDoc(issuer, authorization, token string) *oauthproto.OIDCDiscoveryDocument {
+	return &oauthproto.OIDCDiscoveryDocument{AuthorizationServerMetadata: oauthproto.AuthorizationServerMetadata{
+		Issuer:                issuer,
+		AuthorizationEndpoint: authorization,
+		TokenEndpoint:         token,
+	}}
+}
+
+// TestValidateAndDiscoverAuthServer_ClaimedIssuer runs the claimed-issuer check
+// end to end. A remote MCP server's well-known metadata names another issuer,
+// and ResponseIssuer follows that claim only when the issuer's own metadata,
+// fetched from it and naming it, lists the same endpoints.
+func TestValidateAndDiscoverAuthServer_ClaimedIssuer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// claimed is what the claimed issuer publishes itself, given its own
+		// URL; copied is what the remote server publishes, given the claimed
+		// issuer's URL. Both are served at every well-known location.
+		claimed func(self string) wellKnownEndpoints
+		copied  func(claimed string) wellKnownEndpoints
+		// prefix is the claimed issuer's path on its host.
+		prefix        string
+		wantRemoteURL bool // ResponseIssuer is the remote server's URL
+	}{
+		{
+			// mcp.apify.com republishes console-backend.apify.com's metadata,
+			// whose authorization endpoint is on console.apify.com.
+			name: "copied metadata, authorization endpoint off the issuer's host (Apify)",
+			claimed: func(self string) wellKnownEndpoints {
+				return wellKnownEndpoints{self, "https://console.apify.example/authorize", self + "/oauth/token"}
+			},
+			copied: func(claimed string) wellKnownEndpoints {
+				return wellKnownEndpoints{claimed, "https://console.apify.example/authorize", claimed + "/oauth/token"}
+			},
+		},
+		{
+			// mcp.figma.com republishes www.figma.com's metadata, whose token
+			// endpoint is on api.figma.com (as with Google's on googleapis.com).
+			name: "copied metadata, token endpoint off the issuer's host (Figma)",
+			claimed: func(self string) wellKnownEndpoints {
+				return wellKnownEndpoints{self, self + "/oauth/mcp", "https://api.figma.example/v1/oauth/token"}
+			},
+			copied: func(claimed string) wellKnownEndpoints {
+				return wellKnownEndpoints{claimed, claimed + "/oauth/mcp", "https://api.figma.example/v1/oauth/token"}
+			},
+		},
+		{
+			name:   "copied metadata of a realm on a shared host",
+			prefix: "/realms/victim",
+			claimed: func(self string) wellKnownEndpoints {
+				return wellKnownEndpoints{self, self + "/protocol/openid-connect/auth", self + "/protocol/openid-connect/token"}
+			},
+			copied: func(claimed string) wellKnownEndpoints {
+				return wellKnownEndpoints{claimed, claimed + "/protocol/openid-connect/auth", claimed + "/protocol/openid-connect/token"}
+			},
+		},
+		{
+			// The hostile metadata claims the victim realm and its real
+			// authorization endpoint, but sends the code to another path on
+			// the same host.
+			name:   "a realm's issuer with the token endpoint under another realm",
+			prefix: "/realms/victim",
+			claimed: func(self string) wellKnownEndpoints {
+				return wellKnownEndpoints{self, self + "/protocol/openid-connect/auth", self + "/protocol/openid-connect/token"}
+			},
+			copied: func(claimed string) wellKnownEndpoints {
+				host := strings.TrimSuffix(claimed, "/realms/victim")
+				return wellKnownEndpoints{claimed, claimed + "/protocol/openid-connect/auth",
+					host + "/realms/mallory/protocol/openid-connect/token"}
+			},
+			wantRemoteURL: true,
+		},
+		{
+			// RFC 8414 section 3.3: a document that names another issuer does
+			// not speak for the issuer it was fetched from.
+			name: "the claimed issuer's metadata names yet another issuer",
+			claimed: func(self string) wellKnownEndpoints {
+				return wellKnownEndpoints{"https://elsewhere.example", self + "/authorize", self + "/token"}
+			},
+			copied: func(claimed string) wellKnownEndpoints {
+				return wellKnownEndpoints{claimed, claimed + "/authorize", claimed + "/token"}
+			},
+			wantRemoteURL: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			claimedServer := serveWellKnownMetadata(t, func(self string) wellKnownEndpoints { return tt.claimed(self + tt.prefix) })
+			claimedIssuer := claimedServer.URL + tt.prefix
+			remote := serveWellKnownMetadata(t, func(string) wellKnownEndpoints { return tt.copied(claimedIssuer) })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			info, err := ValidateAndDiscoverAuthServer(ctx, remote.URL, false)
+			require.NoError(t, err)
+			assert.Equal(t, claimedIssuer, info.Issuer)
+			want := claimedIssuer
+			if tt.wantRemoteURL {
+				want = remote.URL
+			}
+			assert.Equal(t, want, info.ResponseIssuer)
+			assert.True(t, info.AuthorizationResponseIssParameterSupported)
+		})
+	}
+}
+
+// wellKnownEndpoints is the part of an authorization server metadata document
+// that serveWellKnownMetadata varies.
+type wellKnownEndpoints struct{ issuer, authorization, token string }
+
+// serveWellKnownMetadata starts a server that answers every well-known
+// metadata location with the document meta describes, given the server's URL.
+// The document advertises authorization_response_iss_parameter_supported.
+func serveWellKnownMetadata(t *testing.T, meta func(self string) wellKnownEndpoints) *httptest.Server {
+	t.Helper()
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/.well-known/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		e := meta(server.URL)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 e.issuer,
+			"authorization_endpoint": e.authorization,
+			"token_endpoint":         e.token,
+			"jwks_uri":               server.URL + "/jwks",
+			"authorization_response_iss_parameter_supported": true,
+		})
+	}))
+	t.Cleanup(server.Close)
+	return server
 }
 
 func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {

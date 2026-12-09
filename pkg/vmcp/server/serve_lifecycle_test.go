@@ -72,7 +72,7 @@ func startServeInBackground(t *testing.T, srv *Server) (stop func() error) {
 	return stop
 }
 
-// recordingReporter is a vmcpstatus.Reporter that records whether Start and its returned
+// recordingReporter is a vmcp.StatusReporter that records whether Start and its returned
 // shutdown func ran and counts ReportStatus calls, so the status-reporter lifecycle can
 // be asserted on the Serve path.
 type recordingReporter struct {

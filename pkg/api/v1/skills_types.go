@@ -72,8 +72,10 @@ type validateSkillRequest struct {
 type buildSkillRequest struct {
 	// Path to the skill definition directory
 	Path string `json:"path"`
-	// OCI tag for the built artifact
+	// Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>)
 	Tag string `json:"tag,omitempty"`
+	// Force overwrites an existing local tag even if it points to a different skill or non-local artifact
+	Force bool `json:"force,omitempty"`
 }
 
 // pushSkillRequest represents the request to push a skill.

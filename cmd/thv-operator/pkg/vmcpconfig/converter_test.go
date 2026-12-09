@@ -266,6 +266,23 @@ func TestConverter_OIDCResolution(t *testing.T) {
 			},
 		},
 		{
+			name: "resolved TokenHeader maps to TokenHeader",
+			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+				Name: oidcConfigName, Audience: "test-audience", TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+			oidcConfig: newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),
+			mockReturn: &oidc.OIDCConfig{
+				Issuer:      "https://issuer.example.com",
+				TokenHeader: "Cf-Access-Jwt-Assertion",
+			},
+			validate: func(t *testing.T, config *vmcpconfig.Config, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				require.NotNil(t, config.IncomingAuth.OIDC)
+				assert.Equal(t, "Cf-Access-Jwt-Assertion", config.IncomingAuth.OIDC.TokenHeader)
+			},
+		},
+		{
 			name:          "empty ThvCABundlePath results in empty CABundlePath",
 			oidcConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: oidcConfigName, Audience: "test-audience"},
 			oidcConfig:    newTestMCPOIDCConfig(mcpv1beta1.MCPOIDCConfigTypeInline),

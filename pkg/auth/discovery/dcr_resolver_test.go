@@ -564,10 +564,17 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 		Scopes:          []string{"openid", "profile"},
 		CallbackPort:    callbackPort,
 		AllowPrivateIPs: true, // loopback test server; guard would otherwise refuse to dial it
+		// Left by earlier, unverified discovery; replaced with the endpoints.
+		ResponseIssuer:         "https://metadata-host.example",
+		ResponseIssuerRequired: true,
 	}
 
 	err := handleDynamicRegistration(context.Background(), server.URL, config)
 	require.NoError(t, err)
+	assert.Equal(t, server.URL, config.ResponseIssuer,
+		"endpoints taken from the issuer's verified metadata must be checked against that issuer (RFC 9207)")
+	assert.False(t, config.ResponseIssuerRequired,
+		"the verified metadata does not advertise authorization_response_iss_parameter_supported")
 	assert.Equal(t, "cli-registered-client", config.ClientID,
 		"handleDynamicRegistration must populate OAuthFlowConfig.ClientID")
 	assert.Equal(t, server.URL+"/authorize", config.AuthorizeURL,
@@ -579,4 +586,67 @@ func TestHandleDynamicRegistration_PopulatesEndpointsAndRenewalMetadata(t *testi
 	assert.Equal(t, registrationClientURI, config.RegistrationClientURI)
 	assert.Equal(t, "none", config.TokenEndpointAuthMethod)
 	assert.Equal(t, callbackPort, config.RegisteredCallbackPort)
+}
+
+// TestHandleDynamicRegistration_KeepsPinnedEndpoints pins that registering a
+// client never replaces an endpoint the operator pinned. Without a
+// pre-discovered registration endpoint the flow re-discovers the issuer's
+// metadata, and the resolver's endpoints are written back over the flow config.
+func TestHandleDynamicRegistration_KeepsPinnedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	const (
+		pinnedAuthorize = "https://idp.example.com/authorize"
+		pinnedToken     = "https://idp.example.com/token"
+	)
+
+	tests := []struct {
+		name          string
+		authorizeURL  string
+		tokenURL      string
+		wantAuthorize func(issuer string) string
+		wantToken     func(issuer string) string
+	}{
+		{
+			name:          "pinned token URL",
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(issuer string) string { return issuer + "/authorize" },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+		{
+			name:          "pinned authorize URL",
+			authorizeURL:  pinnedAuthorize,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(issuer string) string { return issuer + "/token" },
+		},
+		{
+			name:          "both pinned",
+			authorizeURL:  pinnedAuthorize,
+			tokenURL:      pinnedToken,
+			wantAuthorize: func(string) string { return pinnedAuthorize },
+			wantToken:     func(string) string { return pinnedToken },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := newDCRDiscoveryServer(t, dcrTestServerConfig{
+				codeChallengeMethodsSupported: []string{"S256"},
+			})
+			config := &OAuthFlowConfig{
+				AuthorizeURL:    tt.authorizeURL,
+				TokenURL:        tt.tokenURL,
+				CallbackPort:    8765,
+				AllowPrivateIPs: true, // loopback test server
+			}
+
+			err := handleDynamicRegistration(context.Background(), server.URL, config)
+			require.NoError(t, err)
+			assert.Equal(t, "cli-registered-client", config.ClientID)
+			assert.Equal(t, tt.wantAuthorize(server.URL), config.AuthorizeURL)
+			assert.Equal(t, tt.wantToken(server.URL), config.TokenURL)
+		})
+	}
 }

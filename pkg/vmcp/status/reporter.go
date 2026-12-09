@@ -12,35 +12,7 @@
 // vMCP runtime to discover backends and report the results back.
 package status
 
-import (
-	"context"
+import vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 
-	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
-)
-
-// Reporter provides a platform-agnostic interface for vMCP runtime to report status.
-//
-// Implementations:
-//   - K8sReporter: Updates VirtualMCPServer.Status in Kubernetes cluster (requires RBAC)
-//   - LoggingReporter: Logs status at debug level for CLI mode (no persistent status)
-//
-// The reporter is designed to be called by vMCP runtime during:
-//   - Backend discovery (report discovered backends)
-//   - Health checks (update backend health status)
-//   - Lifecycle events (server starting, ready, degraded, failed)
-type Reporter interface {
-	// ReportStatus updates the complete status atomically.
-	// This is the primary method for status reporting.
-	ReportStatus(ctx context.Context, status *vmcptypes.Status) error
-
-	// Start initializes the reporter.
-	//
-	// Returns:
-	//   - shutdown: Function to stop the reporter and cleanup resources.
-	//               Call this when shutting down (e.g., in server.Stop()).
-	//               Blocks until all pending status updates are flushed.
-	//               Safe to call multiple times (idempotent).
-	//   - err:      Non-nil if initialization fails.
-	//               When err != nil, shutdown will be nil.
-	Start(ctx context.Context) (shutdown func(context.Context) error, err error)
-}
+// Reporter is an alias of vmcp.StatusReporter.
+type Reporter = vmcptypes.StatusReporter

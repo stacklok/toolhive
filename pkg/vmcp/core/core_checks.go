@@ -75,11 +75,12 @@ func (c *coreVMCP) CheckPromptGet(ctx context.Context, identity *auth.Identity, 
 //
 // tool is nil when name is absent from the advertised set and no sign-in answer
 // is possible for it; the decision then runs against a bare stub carrying only
-// the name, so an annotation-gated policy evaluates with no hints (and may
-// deny). For the sign-in name of a backend that is no longer pending
-// (toolForAuthorization), tool is a stub that carries that backend, and the
-// scope check runs as for an advertised tool. CallTool rejects an absent name outright
-// but only AFTER this call: the denial must win over not-found (see CallTool).
+// the name, which admission evaluates with the MCP default hints, so a
+// hint-based forbid applies to it. For the sign-in name of a backend that is no
+// longer pending (toolForAuthorization), tool is a stub that carries that
+// backend, and the scope check runs as for an advertised tool. CallTool rejects
+// an absent name outright but only AFTER this call: the denial must win over
+// not-found (see CallTool).
 func (c *coreVMCP) authorizeToolCall(
 	ctx context.Context,
 	identity *auth.Identity,

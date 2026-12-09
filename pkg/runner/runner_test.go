@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
@@ -223,6 +226,27 @@ func TestRunner_RunRejectsPrePopulatedChainWithoutCredentialStrip(t *testing.T) 
 	require.ErrorContains(t, err, "credential stripping requires strip-auth middleware")
 }
 
+func TestRunner_RunReleasesMiddlewaresOnStartupFailure(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "audit.log")
+	auditConfig, err := types.NewMiddlewareConfig(audit.MiddlewareType, audit.MiddlewareParams{
+		ConfigData: &audit.Config{LogFile: path},
+	})
+	require.NoError(t, err)
+
+	config := NewRunConfig()
+	// The audit middleware opens its log file; the unsupported entry after it
+	// then fails Run before the transport starts.
+	config.MiddlewareConfigs = []types.MiddlewareConfig{*auditConfig, {Type: "unsupported"}}
+
+	err = NewRunner(config, nil).Run(t.Context())
+	require.ErrorContains(t, err, "unsupported middleware type")
+
+	assert.ErrorIs(t, audit.ReopenLogFile(path), audit.ErrLogFileNotOpen,
+		"a failed Run must release the audit log file its middleware opened")
+}
+
 func TestRunner_RunCanonicalizesPrePopulatedOIDCMiddleware(t *testing.T) {
 	t.Parallel()
 
@@ -422,6 +446,53 @@ func TestWaitForInitializeSuccess(t *testing.T) {
 		err := waitForInitializeSuccess(ctx, server.URL, "streamable-http", false, 5*time.Second)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "context cancelled")
+	})
+
+	t.Run("Refuses cross-host redirect", func(t *testing.T) {
+		t.Parallel()
+
+		for _, transport := range []string{"streamable-http", "sse"} {
+			t.Run(transport, func(t *testing.T) {
+				t.Parallel()
+
+				var targetHits atomic.Int32
+				targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					targetHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(targetServer.Close)
+
+				redirectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, targetServer.URL, http.StatusTemporaryRedirect)
+				}))
+				t.Cleanup(redirectServer.Close)
+
+				err := waitForInitializeSuccess(context.Background(), redirectServer.URL, transport, false, 300*time.Millisecond)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "refusing cross-host redirect")
+				assert.Zero(t, targetHits.Load(), "readiness probe must not follow cross-host redirects")
+			})
+		}
+	})
+
+	t.Run("Follows same-host redirect", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/old" {
+				http.Redirect(w, r, "/ready", http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/ready" && r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(server.Close)
+
+		err := waitForInitializeSuccess(context.Background(), server.URL+"/old", "streamable-http", false, 5*time.Second)
+		require.NoError(t, err)
 	})
 }
 

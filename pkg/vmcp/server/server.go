@@ -16,13 +16,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
-	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -31,7 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/mcp/instructions"
-	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit"
+	baseratelimit "github.com/stacklok/toolhive/pkg/ratelimit/contract"
 	"github.com/stacklok/toolhive/pkg/recovery"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	transportmiddleware "github.com/stacklok/toolhive/pkg/transport/middleware"
@@ -48,9 +47,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
 	vmcpratelimit "github.com/stacklok/toolhive/pkg/vmcp/ratelimit"
 	"github.com/stacklok/toolhive/pkg/vmcp/router"
+	"github.com/stacklok/toolhive/pkg/vmcp/server/internal/redisbackend"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
 	vmcpsession "github.com/stacklok/toolhive/pkg/vmcp/session"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 const (
@@ -209,6 +208,16 @@ type Config struct {
 	// alongside the protected resource metadata endpoint.
 	AuthServer *asrunner.EmbeddedAuthServer
 
+	// ConnectAnswerer converts the "requires upstream authorization" error of a
+	// tools/call into a URL elicitation answer. It is an embedder option with no
+	// YAML or CRD field. Nil keeps the plain isError result unless AuthServer is
+	// set: then New installs a default that answers with the embedded auth
+	// server's fixed connect link, for tokens that server issued. An embedder
+	// that builds the core with core.New and serves it with Serve gets no
+	// default. To keep the plain isError when AuthServer is set, set a
+	// ConnectAnswerer that returns nil, nil.
+	ConnectAnswerer vmcp.ConnectAnswerer
+
 	// TelemetryProvider is the optional telemetry provider.
 	// If nil, no telemetry is recorded.
 	TelemetryProvider *telemetry.Provider
@@ -229,6 +238,34 @@ type Config struct {
 	// workflow events. It is set from Go only and has no effect when
 	// AuditConfig is nil. See audit.SubjectEnricher.
 	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the events of both auditors, the
+	// per-request MCP events and the composite-tool workflow events, instead
+	// of the auditors' own stdout or log file logger. It lets an embedder route
+	// them through its own audit handler. It is set from Go only, has no effect
+	// when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
+	// strategy are written by their own logger and do not reach it. See
+	// audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts both auditors, the per-request MCP
+	// auditor and the composite-tool workflow auditor, in builder mode: each
+	// event is built for the toolhive-core audit Actor the resolver maps the
+	// caller's identity to. The audit middleware wraps the auth middleware, so
+	// an Actor the auth middleware stores in its own context never reaches the
+	// auditor; the resolver, called with the identity attached, is how the
+	// Actor reaches it. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. The embedder builds one limiter per
+	// process, on the same logger as AuditLogger, shares it across every
+	// server, and closes it on shutdown; Stop does not close it. It is set from
+	// Go only, has no effect when AuditConfig is nil, and needs
+	// AuditActorResolver. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
@@ -275,7 +312,7 @@ type Config struct {
 	// In Kubernetes mode: Updates VirtualMCPServer.Status (requires RBAC)
 	// In CLI mode: NoOpReporter (no persistent status)
 	// If nil, status reporting is disabled.
-	StatusReporter vmcpstatus.Reporter
+	StatusReporter vmcp.StatusReporter
 
 	// SessionFactory creates MultiSessions for session management.
 	// Required; must not be nil.
@@ -398,7 +435,7 @@ type Server struct {
 
 	// statusReporter enables vMCP to report operational status to control plane.
 	// Nil if status reporting is disabled.
-	statusReporter vmcpstatus.Reporter
+	statusReporter vmcp.StatusReporter
 
 	// versionPollInterval overrides how often the registry version is polled.
 	// Zero means the package default. Set per-Server so a test can shorten it
@@ -454,64 +491,11 @@ func buildSessionDataStorage(ctx context.Context, cfg *Config) (transportsession
 		return nil, fmt.Errorf("unsupported session storage provider %q (supported: \"memory\", \"redis\")",
 			cfg.SessionStorage.Provider)
 	}
-	redisCfg, keyPrefix, err := sessionRedisConfig(cfg.SessionStorage)
+	backend, err := redisbackend.Get()
 	if err != nil {
 		return nil, err
 	}
-	// Distinguish an authenticated connection (INFO) from a no-auth one (WARN):
-	// an unset password is an intended no-auth connection, but the downgrade
-	// should still be visible in logs rather than silent. The store holds session
-	// data, so name it either way. Both records carry a "store" attribute matching
-	// the embedded auth server's no-auth WARN (convertRedisRunConfig), so a single
-	// log-based alert can match one key across both Redis consumers.
-	// sessionRedisConfig rejects a set-but-empty password, so an empty one here
-	// means the variable is unset.
-	if redisCfg.Password == "" {
-		slog.Warn("vMCP Redis session storage connecting without authentication "+
-			"(THV_SESSION_REDIS_PASSWORD is not set)",
-			"store", cfg.SessionStorage.Address,
-			"address", cfg.SessionStorage.Address,
-			"db", cfg.SessionStorage.DB,
-			"key_prefix", keyPrefix,
-		)
-	} else {
-		slog.Info("using Redis session storage",
-			"store", cfg.SessionStorage.Address,
-			"address", cfg.SessionStorage.Address,
-			"db", cfg.SessionStorage.DB,
-			"key_prefix", keyPrefix,
-		)
-	}
-	return transportsession.NewRedisSessionDataStorage(ctx, redisCfg, keyPrefix, cfg.SessionTTL)
-}
-
-// sessionRedisConfig resolves the connection and key prefix of Redis session
-// storage, which the optimizer's shared embeddings reuse (withSharedEmbeddings).
-// The password comes from THV_SESSION_REDIS_PASSWORD.
-func sessionRedisConfig(storage *vmcpconfig.SessionStorageConfig) (redisconn.Config, string, error) {
-	keyPrefix := storage.KeyPrefix
-	if keyPrefix == "" {
-		keyPrefix = "thv:vmcp:session:"
-	}
-	password, passwordSet := os.LookupEnv(vmcpconfig.RedisPasswordEnvVar)
-	// A set-but-empty password is a misconfiguration (the operator injected the
-	// var from a passwordRef whose secret resolved empty), not a no-auth request.
-	// Fail loudly rather than silently downgrading a store that holds session data.
-	if passwordSet && password == "" {
-		return redisconn.Config{}, "", fmt.Errorf(
-			"%s is set but empty; unset it for a no-auth connection or fix the referenced secret",
-			vmcpconfig.RedisPasswordEnvVar)
-	}
-	tlsCfg, err := storage.TLS.Load()
-	if err != nil {
-		return redisconn.Config{}, "", fmt.Errorf("redis session storage TLS configuration: %w", err)
-	}
-	return redisconn.Config{
-		Addr:     storage.Address,
-		Password: password,
-		DB:       int(storage.DB),
-		TLS:      tlsCfg,
-	}, keyPrefix, nil
+	return backend.DataStorage(ctx, cfg.SessionStorage, cfg.SessionTTL)
 }
 
 // New creates a Virtual MCP Server by composing the domain core (core.New) with the
@@ -907,10 +891,23 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 			s.config.AuditConfig,
 			"streamable-http", // vMCP uses streamable HTTP transport
 			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
+			audit.WithLogger(s.config.AuditLogger),
+			audit.WithActorResolver(s.config.AuditActorResolver),
+			audit.WithRefusalLimiter(s.config.AuditRefusalLimiter),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)
 		}
+		// Stop releases the auditor's log file handle. Without it, a stopped
+		// server would keep its audit log path open, and ReopenLogFile would
+		// keep reaching it. Once, so a retried Stop does not close it twice.
+		closeAuditor := sync.OnceValue(auditor.Close)
+		s.shutdownFuncs = append(s.shutdownFuncs, func(context.Context) error {
+			if err := closeAuditor(); err != nil {
+				return fmt.Errorf("failed to close request auditor: %w", err)
+			}
+			return nil
+		})
 		mcpHandler = auditor.Middleware(mcpHandler)
 		slog.Info("audit middleware enabled for MCP endpoints")
 	}
@@ -1098,6 +1095,8 @@ func (s *Server) Start(ctx context.Context) error {
 // Stop serially with a fresh context after an incomplete drain. Stop does not
 // support arbitrary repeated or concurrent calls.
 // Embedders using Handler must fully drain their hosting HTTP server before Stop.
+// Stop also closes the request auditor of every handler Handler built, so
+// requests a hosting server still serves afterwards are not audited.
 func (s *Server) Stop(ctx context.Context) error {
 	slog.Info("stopping Virtual MCP Server")
 

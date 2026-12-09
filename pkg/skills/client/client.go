@@ -285,8 +285,9 @@ func (c *Client) Validate(ctx context.Context, path string) (*skills.ValidationR
 // Build builds a skill from a local directory into an OCI artifact.
 func (c *Client) Build(ctx context.Context, opts skills.BuildOptions) (*skills.BuildResult, error) {
 	body := buildRequest{
-		Path: opts.Path,
-		Tag:  opts.Tag,
+		Path:  opts.Path,
+		Tag:   opts.Tag,
+		Force: opts.Force,
 	}
 
 	var result skills.BuildResult

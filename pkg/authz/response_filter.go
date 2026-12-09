@@ -33,7 +33,7 @@ type ResponseFilteringWriter struct {
 	method           string
 	buffer           *bytes.Buffer
 	statusCode       int
-	annotationCache  *AnnotationCache
+	annotationCache  toolsListRecorder
 	passThroughTools map[string]struct{}
 	// contentEncoding latches the backend's Content-Encoding value the first
 	// time WriteHeader or Write observes one, so FlushAndFilter judges the
@@ -47,6 +47,18 @@ type ResponseFilteringWriter struct {
 	// selectMethod, set only by the event-stream writer, names the list filter for a
 	// clean response from its result shape when method is "". Nil on the POST path.
 	selectMethod func(result json.RawMessage) (string, error)
+	// findToolByShape, set only by the event-stream writer, marks a find_tool answer
+	// recognized by the shape of its result rather than by the request it answers.
+	// Any tool's output can take that shape, so such an answer is filtered but does
+	// not write the annotation cache. The POST path knows the request was a call to
+	// find_tool and leaves it false.
+	findToolByShape bool
+}
+
+// toolsListRecorder records the hints of the tools in a tools list answer.
+// *AnnotationCache implements it, as does the middleware's per-session recorder.
+type toolsListRecorder interface {
+	SetFromToolsList(tools []mcp.Tool)
 }
 
 // responseMethod returns the list filter for a clean response. A writer with a fixed
@@ -61,12 +73,14 @@ func (rfw *ResponseFilteringWriter) responseMethod(response *jsonrpc2.Response) 
 
 // NewResponseFilteringWriter creates a new response filtering writer.
 // The annotationCache parameter is optional; pass nil to disable annotation caching.
+// It records the hints of a tools list answer, and must hold the hints of the MCP
+// session r belongs to (see AnnotationCache). *AnnotationCache satisfies it.
 // The passThroughTools parameter is optional; tools whose names appear in this set
 // bypass policy filtering because authorization is enforced elsewhere (e.g., inside
 // the optimizer decorator for find_tool/call_tool).
 func NewResponseFilteringWriter(
 	w http.ResponseWriter, authorizer authorizers.Authorizer, r *http.Request, method string,
-	annotationCache *AnnotationCache, passThroughTools map[string]struct{},
+	annotationCache toolsListRecorder, passThroughTools map[string]struct{},
 ) *ResponseFilteringWriter {
 	return &ResponseFilteringWriter{
 		ResponseWriter:   w,
@@ -1078,7 +1092,9 @@ func (rfw *ResponseFilteringWriter) filterToolsResponse(response *jsonrpc2.Respo
 	// meta-tools are never authorized through the cache, and caching their hints
 	// would apply them to a backend tool that shares the meta-tool's name when
 	// call_tool authorizes that inner tool_name.
-	rfw.annotationCache.SetFromToolsList(regular)
+	if rfw.annotationCache != nil {
+		rfw.annotationCache.SetFromToolsList(regular)
+	}
 
 	// authorizedToolIndexes checks each tool against the caller's Cedar policies
 	// (injecting annotations into context for when-clause evaluation) and returns
@@ -1663,8 +1679,11 @@ func (rfw *ResponseFilteringWriter) filterFindToolResponse(response *jsonrpc2.Re
 	// Populate annotation cache before filtering, mirroring filterToolsResponse.
 	// Subsequent call_tool requests use these annotations for Cedar when-clause evaluation
 	// (e.g. resource.readOnlyHint). The cache is populated from the unfiltered list so
-	// that annotations are available even for tools that Cedar will deny.
-	rfw.annotationCache.SetFromToolsList(textOutput.output.Tools)
+	// that annotations are available even for tools that Cedar will deny. An answer
+	// recognized by shape alone may be another tool's output, so it does not write it.
+	if !rfw.findToolByShape && rfw.annotationCache != nil {
+		rfw.annotationCache.SetFromToolsList(textOutput.output.Tools)
+	}
 
 	authorizedIndexes := authorizedToolIndexes(rfw.request.Context(), rfw.authorizer, textOutput.output.Tools)
 

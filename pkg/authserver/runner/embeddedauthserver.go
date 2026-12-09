@@ -21,7 +21,6 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
-	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
@@ -32,7 +31,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
-	"github.com/stacklok/toolhive/pkg/redisconfig"
 )
 
 const (
@@ -66,6 +64,8 @@ type embeddedAuthServerOptions struct {
 	actorTokenValidators         map[string]tokenexchange.ActorValidatorRegistration
 	userKeyedUpstreamStorage     bool
 	nonFatalSecondaryLegs        bool
+	connectEntryPoint            bool
+	connectReturnURL             string
 }
 
 // WithUserKeyedUpstreamStorage stores upstream tokens keyed by the canonical
@@ -73,7 +73,8 @@ type embeddedAuthServerOptions struct {
 // one set of upstream tokens. It applies only to NewEmbeddedAuthServerWithStorage;
 // NewEmbeddedAuthServer builds its own storage and refuses the option. It is not
 // part of RunConfig. The server refuses it when RunConfig sets upstream_filter,
-// because the read side does not apply the filter per user yet.
+// because the read side does not apply the filter per user yet. It does not open
+// the connect route: that is separate and off unless WithConnectEntryPoint is set.
 //
 // The bearer validator loads upstream tokens for a user only when it is bound
 // to the embedded issuer (auth.WithEmbeddedAuthServerIssuer equal to its
@@ -196,6 +197,27 @@ func WithAccessTokenType(typ string) EmbeddedAuthServerOption {
 	return func(options *embeddedAuthServerOptions) { options.accessTokenType = typ }
 }
 
+// WithConnectEntryPoint serves GET /oauth/connect, which connects one upstream
+// provider for whoever signs in at the identity provider. It requires
+// WithUserKeyedUpstreamStorage; server construction fails without it. The route
+// is unauthenticated and rate limited on its own. It is deliberately not a
+// RunConfig field. See "Connecting one provider" in
+// docs/arch/11-auth-server-storage.md.
+func WithConnectEntryPoint() EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectEntryPoint = true }
+}
+
+// WithConnectReturnURL sets where the connect entry point (GET /oauth/connect)
+// sends the browser when a connect ends: a 303 to u with only result=connected
+// or result=not_connected added. Without it the entry point ends on a fixed
+// auth-server page. u must be absolute https (http only on a loopback host),
+// with a host, no userinfo, no fragment and a query that parses, or server
+// construction fails. It also fails without WithConnectEntryPoint. It is
+// deliberately not a RunConfig field.
+func WithConnectReturnURL(u string) EmbeddedAuthServerOption {
+	return func(options *embeddedAuthServerOptions) { options.connectReturnURL = u }
+}
+
 // WithNonFatalSecondaryLegs makes a failed or cancelled leg after the first in a
 // multi-upstream authorization chain non-fatal: the leg is skipped, the walk goes
 // on to the next missing leg, and the authorization code is issued without that
@@ -244,6 +266,7 @@ type EmbeddedAuthServer struct {
 	stopDCRRechecks func()
 	closeOnce       sync.Once
 	closeErr        error
+	issuer          string
 }
 
 func resolveEmbeddedAuthServerOptions(opts []EmbeddedAuthServerOption) embeddedAuthServerOptions {
@@ -595,6 +618,8 @@ func newEmbeddedAuthServerWithStorage(
 		UpstreamFilter:               upstreamFilter,
 		UserKeyedUpstreamStorage:     options.userKeyedUpstreamStorage,
 		NonFatalSecondaryLegs:        options.nonFatalSecondaryLegs,
+		ConnectEntryPoint:            options.connectEntryPoint,
+		ConnectReturnURL:             options.connectReturnURL,
 	}
 
 	listenerKeyPair, err := loadTLSListenerKeyPair(cfg)
@@ -616,6 +641,7 @@ func newEmbeddedAuthServerWithStorage(
 		listenerHost:    options.listenerHost,
 		dcrRechecks:     dcrRechecks,
 		stopDCRRechecks: startDCRRechecks(server, dcrRechecks),
+		issuer:          resolvedCfg.Issuer,
 	}
 	e.attachTLSListener(cfg, listenerKeyPair)
 	return e, nil
@@ -676,9 +702,32 @@ func (e *EmbeddedAuthServer) attachTLSListener(cfg *authserver.RunConfig, keyPai
 	)
 }
 
+// ConnectURL returns the fixed link that connects provider for whoever opens it
+// and signs in at the identity provider. It returns authserver.ErrConnectUnavailable
+// when the provider is unknown or is the identity provider (the first upstream),
+// or when WithConnectEntryPoint or user-keyed upstream storage is off. It is not
+// part of authserver.Server.
+//
+// # Stability
+//
+// This API is experimental. It is ready to use, but it may change in a minor
+// release while ToolHive gains its first embedders. ToolHive lists each change in
+// the release notes. Binding the link to the requesting user may add a new
+// function next to this one.
+func (e *EmbeddedAuthServer) ConnectURL(provider string) (string, error) {
+	return authserver.ConnectURL(e.server, provider)
+}
+
+// Issuer returns the issuer URL of the embedded auth server. It is not part of
+// authserver.Server.
+func (e *EmbeddedAuthServer) Issuer() string {
+	return e.issuer
+}
+
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
 //   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
 // The underlying authserver.Server rejects bodies with a declared Content-Length
@@ -733,6 +782,12 @@ func (e *EmbeddedAuthServer) Close() error {
 // does not stop the RegistrationProbeInterval re-check loops; Close does.
 func (e *EmbeddedAuthServer) CloseIdleConnections() {
 	authserver.CloseIdleConnections(e.server)
+}
+
+// OptionalUpstreams returns the state of every optional upstream, in
+// configured order, or nil when none is configured.
+func (e *EmbeddedAuthServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return authserver.OptionalUpstreams(e.server)
 }
 
 // IDPTokenStorage returns storage for upstream IDP tokens.
@@ -1058,12 +1113,12 @@ func buildOneUpstreamConfig(
 		return nil, nil, fmt.Errorf("upstream %q: %w", rc.Name, err)
 	}
 
-	// Apply the DCR-resolved ClientSecret to the built provider config. The
-	// split between consumeResolution/consumeOIDCResolution (run-config
-	// fields) and applyResolutionTo*Config (inline-only ClientSecret) is
-	// documented in dcr_adapter.go — both calls must be paired to produce a
-	// fully-resolved DCR client.
-	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
+	// Apply the DCR-resolved ClientSecret and TokenEndpointAuthMethod to the
+	// built provider config. The split between consumeResolution /
+	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
+	// (inline-only fields) is documented in dcr_adapter.go — both calls must
+	// be paired to produce a fully-resolved DCR client.
+	applyDCRResolutionToConfig(cfg, rcCopy.Type, req, resolution)
 
 	return cfg, recheck, nil
 }
@@ -1121,11 +1176,15 @@ func resolveUpstreamDCR(
 	return req, resolution, nil
 }
 
-// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret onto the
-// built provider config. No-op when resolution is nil (no DCR was performed).
+// applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret and
+// TokenEndpointAuthMethod onto the built provider config. No-op when
+// resolution is nil (no DCR was performed). req is the request resolution
+// answered; the OAuth2 overlay compares a discovered token endpoint against
+// its operator-configured URLs.
 func applyDCRResolutionToConfig(
 	cfg *authserver.UpstreamConfig,
 	upstreamType authserver.UpstreamProviderType,
+	req *dcr.Request,
 	resolution *dcr.Resolution,
 ) {
 	if resolution == nil {
@@ -1139,7 +1198,7 @@ func applyDCRResolutionToConfig(
 		}
 	case authserver.UpstreamProviderTypeOAuth2:
 		if cfg.OAuth2Config != nil {
-			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, resolution)
+			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, req, resolution)
 			cfg.OAuth2Config = &applied
 		}
 	}
@@ -1158,6 +1217,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:        rc.Name,
 			DisplayName: rc.DisplayName,
 			Type:        authserver.UpstreamProviderTypeOIDC,
+			Required:    rc.Required,
 			OIDCConfig:  oidcCfg,
 		}, nil
 
@@ -1170,6 +1230,7 @@ func buildUpstreamConfig(rc *authserver.UpstreamRunConfig, insecureAllowHTTP boo
 			Name:         rc.Name,
 			DisplayName:  rc.DisplayName,
 			Type:         authserver.UpstreamProviderTypeOAuth2,
+			Required:     rc.Required,
 			OAuth2Config: oauth2Cfg,
 		}, nil
 
@@ -1431,204 +1492,9 @@ func createStorage(ctx context.Context, cfg *storage.RunConfig) (storage.Storage
 		return storage.NewMemoryStorage(storage.WithMaxDCRClients(maxDCRClients)), nil
 	}
 	if cfg.Type == string(storage.TypeRedis) {
-		redisCfg, err := convertRedisRunConfig(cfg.RedisConfig)
-		if err != nil {
-			return nil, fmt.Errorf("invalid Redis config: %w", err)
-		}
-		return storage.NewRedisStorage(ctx, redisCfg, cfg.RedisConfig.KeyPrefix,
-			storage.WithRedisMaxDCRClients(maxDCRClients))
+		return storage.NewRedisStorageFromRunConfig(ctx, cfg.RedisConfig, maxDCRClients)
 	}
 	return nil, fmt.Errorf("unsupported storage type: %s", cfg.Type)
-}
-
-// convertRedisRunConfig converts a serializable RedisRunConfig to a runtime
-// redisconn.Config. It resolves ACL credentials from environment variables and
-// parses duration strings. Connection-mode topology and defaulting are handled
-// by the shared toolhive-core redisconn package when the client is constructed.
-//
-// An ACL config is not required: a nil rc.ACLUserConfig produces a no-auth
-// connection (for a Redis/Valkey instance running without authentication) and
-// emits one startup WARN naming the store. A populated ACL config whose
-// password resolves to empty is still rejected — see convertRedisACLConfig.
-func convertRedisRunConfig(rc *storage.RedisRunConfig) (redisconn.Config, error) {
-	if rc == nil {
-		return redisconn.Config{}, fmt.Errorf("redis config is required when storage type is redis")
-	}
-
-	// AuthType declares authenticated intent. If it selects ACL-user auth, a
-	// nil ACLUserConfig is a misconfiguration, not a no-auth request: fail
-	// loudly rather than silently downgrading to an unauthenticated connection.
-	// An empty AuthType with a nil ACLUserConfig remains a valid no-auth config.
-	if rc.AuthType == storage.AuthTypeACLUser && rc.ACLUserConfig == nil {
-		return redisconn.Config{}, fmt.Errorf(
-			"auth_type %q requires acl_user_config; omit auth_type for a no-auth connection", rc.AuthType)
-	}
-
-	cfg := redisconn.Config{
-		Addr:        rc.Addr,
-		ClusterMode: rc.ClusterMode,
-	}
-
-	if rc.SentinelConfig != nil {
-		cfg.SentinelConfig = &redisconn.SentinelConfig{
-			MasterName:    rc.SentinelConfig.MasterName,
-			SentinelAddrs: rc.SentinelConfig.SentinelAddrs,
-		}
-		cfg.DB = rc.SentinelConfig.DB
-	}
-
-	acl, err := convertRedisACLConfig(rc.ACLUserConfig)
-	if err != nil {
-		return redisconn.Config{}, fmt.Errorf("failed to convert ACL config: %w", err)
-	}
-	cfg.Username = acl.username
-	cfg.Password = acl.password
-
-	if err := applyRedisTimeouts(rc, &cfg); err != nil {
-		return redisconn.Config{}, fmt.Errorf("failed to apply redis timeouts: %w", err)
-	}
-
-	tlsCfg, err := convertRedisTLSRunConfig(rc.TLS)
-	if err != nil {
-		return redisconn.Config{}, fmt.Errorf("master TLS config: %w", err)
-	}
-	cfg.TLS = tlsCfg
-
-	// SentinelTLS only applies in Sentinel mode
-	if rc.SentinelConfig != nil {
-		sentinelTLSCfg, err := convertRedisTLSRunConfig(rc.SentinelTLS)
-		if err != nil {
-			return redisconn.Config{}, fmt.Errorf("sentinel TLS config: %w", err)
-		}
-		cfg.SentinelTLS = sentinelTLSCfg
-	}
-
-	// A nil ACL config resolves to a no-auth connection. Emit exactly one
-	// startup WARN naming the store so an unintended downgrade (e.g. a caller
-	// that constructed a RedisRunConfig without an ACL config) is visible in
-	// logs rather than silent. Logged only after the fallible timeout/TLS steps
-	// succeed, so the message describes a config that will actually be used to
-	// connect. A populated-but-empty config already returned an error in
-	// convertRedisACLConfig, so reaching here without credentials means no
-	// credential was intended.
-	if rc.ACLUserConfig == nil {
-		slog.Warn("Redis storage connecting without authentication (no acl_user_config configured)",
-			"store", redisStoreName(rc), "key_prefix", rc.KeyPrefix)
-	}
-
-	return cfg, nil
-}
-
-// redisACLCredentials carries resolved Redis ACL credentials between
-// convertRedisACLConfig and its caller. Named fields prevent positional
-// swaps of two same-typed strings at the call site.
-type redisACLCredentials struct {
-	username string
-	password string
-}
-
-// convertRedisACLConfig resolves ACL user credentials from environment variables.
-//
-// A nil rc is a valid no-auth configuration: it returns empty credentials with
-// no error, and go-redis then connects without AUTH. The split between no-auth
-// and misconfiguration is on presence of the config block, not on whether the
-// resolved password happens to be empty — a populated block whose PasswordEnvVar
-// resolves to empty is a misconfiguration (mis-keyed secret, wrong-namespace
-// secret, unsynced external-secrets store) and is rejected, because silently
-// booting unauthenticated against a store holding sensitive rows (OAuth clients,
-// DCR registrations, session data) would be a downgrade, not a choice.
-//
-// When UsernameEnvVar is empty, no username is resolved; go-redis then sends
-// HELLO with "default" as the username (or falls back to legacy AUTH <password>
-// for servers that do not support HELLO). This is required for managed Redis
-// tiers without ACL users (e.g. GCP Memorystore Basic/Standard HA, Azure Cache
-// for Redis).
-func convertRedisACLConfig(rc *storage.ACLUserRunConfig) (redisACLCredentials, error) {
-	if rc == nil {
-		return redisACLCredentials{}, nil
-	}
-	var username string
-	if rc.UsernameEnvVar != "" {
-		var err error
-		username, err = resolveEnvVar(rc.UsernameEnvVar)
-		if err != nil {
-			return redisACLCredentials{}, fmt.Errorf("failed to resolve Redis username: %w", err)
-		}
-	}
-	// A populated ACL config with no password_env_var is a misconfiguration.
-	// Guard it explicitly so the message matches the empty-resolved-password
-	// case below, rather than resolveEnvVar's generic "name is empty" error.
-	if rc.PasswordEnvVar == "" {
-		return redisACLCredentials{}, fmt.Errorf(
-			"populated ACL user config has no password_env_var; " +
-				"omit acl_user_config for a no-auth connection")
-	}
-	password, err := resolveEnvVar(rc.PasswordEnvVar)
-	if err != nil {
-		return redisACLCredentials{}, fmt.Errorf("failed to resolve Redis password: %w", err)
-	}
-	// A populated ACL config that resolves to an empty password is a
-	// misconfiguration, not a request for no-auth. Fail loudly rather than
-	// downgrading silently; omit acl_user_config entirely for a no-auth
-	// connection.
-	if password == "" {
-		return redisACLCredentials{}, fmt.Errorf(
-			"resolved Redis password is empty for a populated ACL user config; " +
-				"omit acl_user_config for a no-auth connection")
-	}
-	return redisACLCredentials{username: username, password: password}, nil
-}
-
-// redisStoreName produces a human-readable identifier for the Redis store a
-// config points at, for use in startup logs. It prefers the Sentinel master
-// name when Sentinel mode is configured (Addr is empty in that mode) and
-// otherwise returns the standalone/cluster address.
-func redisStoreName(rc *storage.RedisRunConfig) string {
-	if rc.SentinelConfig != nil {
-		return "sentinel:" + rc.SentinelConfig.MasterName
-	}
-	return rc.Addr
-}
-
-// applyRedisTimeouts parses and applies optional timeout duration strings to cfg.
-func applyRedisTimeouts(rc *storage.RedisRunConfig, cfg *redisconn.Config) error {
-	if rc.DialTimeout != "" {
-		d, err := time.ParseDuration(rc.DialTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid dial timeout: %w", err)
-		}
-		cfg.DialTimeout = d
-	}
-	if rc.ReadTimeout != "" {
-		d, err := time.ParseDuration(rc.ReadTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid read timeout: %w", err)
-		}
-		cfg.ReadTimeout = d
-	}
-	if rc.WriteTimeout != "" {
-		d, err := time.ParseDuration(rc.WriteTimeout)
-		if err != nil {
-			return fmt.Errorf("invalid write timeout: %w", err)
-		}
-		cfg.WriteTimeout = d
-	}
-	return nil
-}
-
-// convertRedisTLSRunConfig converts a RedisTLSRunConfig to a runtime
-// redisconn.TLSConfig. A configured CA certificate file must be readable and
-// contain valid certificates; errors never fall back to system roots.
-func convertRedisTLSRunConfig(rc *storage.RedisTLSRunConfig) (*redisconn.TLSConfig, error) {
-	if rc == nil {
-		return nil, nil
-	}
-	// Preserve the auth server's existing snake_case serialization while sharing
-	// CA loading and validation with the session storage configuration.
-	return (&redisconfig.TLSConfig{
-		InsecureSkipVerify: rc.InsecureSkipVerify,
-		CACertFile:         rc.CACertFile,
-	}).Load()
 }
 
 // resolveCIMDConfig extracts CIMD settings from a CIMDRunConfig.
@@ -1650,19 +1516,4 @@ func resolveCIMDConfig(cfg *authserver.CIMDRunConfig) (enabled bool, cacheMaxSiz
 		}
 	}
 	return cfg.Enabled, cfg.CacheMaxSize, ttl
-}
-
-// resolveEnvVar reads a value from the named environment variable.
-// An empty value is returned without error — empty credentials are valid for
-// unauthenticated backends (e.g. a no-auth Redis where the operator injects a
-// blank password from a Kubernetes Secret).
-func resolveEnvVar(envVar string) (string, error) {
-	if envVar == "" {
-		return "", fmt.Errorf("environment variable name is empty")
-	}
-	value, ok := os.LookupEnv(envVar)
-	if !ok {
-		return "", fmt.Errorf("environment variable %q is not set", envVar)
-	}
-	return value, nil
 }

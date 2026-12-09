@@ -37,6 +37,7 @@ func ParseSkillMD(content []byte) (*ParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parsing requires: %w", err)
 	}
+	requiresMode := toRequiresMode(fm.RequiresMode)
 
 	return &ParseResult{
 		Name:          fm.Name,
@@ -47,6 +48,7 @@ func ParseSkillMD(content []byte) (*ParseResult, error) {
 		Compatibility: fm.Compatibility,
 		Metadata:      fm.Metadata,
 		Requires:      requires,
+		RequiresMode:  requiresMode,
 		Body:          body,
 		bodyLine:      bodyLine,
 	}, nil
@@ -103,6 +105,16 @@ func extractFrontmatter(content []byte) (*SkillFrontmatter, []byte, int, error) 
 	bodyLine := bytes.Count(original[:bodyStart], []byte("\n")) + 1
 
 	return &fm, body, bodyLine, nil
+}
+
+// toRequiresMode maps the toolhive.requires-mode value. An absent or
+// unrecognized value means sibling, so a skill that names a mode this release
+// does not know still installs, with its dependencies as separate skills.
+func toRequiresMode(value string) RequiresMode {
+	if RequiresMode(value) == RequiresModeEmbedded {
+		return RequiresModeEmbedded
+	}
+	return RequiresModeSibling
 }
 
 func toDependencies(refs []string) ([]Dependency, error) {

@@ -390,10 +390,10 @@ func TestGlobalRedisTLSRunConfigSelection(t *testing.T) {
 					cfg := &runner.RunConfig{}
 					if remote {
 						proxy := v1beta1test.NewMCPRemoteProxy("proxy", "default", v1beta1test.WithRemoteProxySessionStorage(tt.storage))
-						populateScalingConfigForRemoteProxy(cfg, proxy, defaults)
+						require.NoError(t, populateScalingConfigForRemoteProxy(cfg, proxy, defaults))
 					} else {
 						server := v1beta1test.NewMCPServer("server", "default", v1beta1test.WithSessionStorage(tt.storage))
-						populateScalingConfig(cfg, server, defaults)
+						require.NoError(t, populateScalingConfig(cfg, server, defaults))
 					}
 					if remote && tt.storage != nil && tt.storage.Provider == "memory" {
 						if cfg.ScalingConfig != nil {

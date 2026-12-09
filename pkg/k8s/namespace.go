@@ -42,6 +42,25 @@ func GetCurrentNamespace() string {
 	return defaultNamespace
 }
 
+// GetPodNamespace returns the namespace of the pod this process runs in, read
+// from the service account mount or the POD_NAMESPACE environment variable.
+// Unlike GetCurrentNamespace it never falls back to the kubeconfig context or
+// "default", so callers that key data by namespace can fail instead of
+// silently sharing it with another namespace.
+func GetPodNamespace() (string, error) {
+	return podNamespace(defaultServiceAccountPath, defaultPodNamespaceEnv)
+}
+
+func podNamespace(serviceAccountPath, envVar string) (string, error) {
+	if ns, err := getNamespaceFromServiceAccountPath(serviceAccountPath); err == nil {
+		return ns, nil
+	}
+	if ns, err := getNamespaceFromEnvVar(envVar); err == nil {
+		return ns, nil
+	}
+	return "", fmt.Errorf("pod namespace not found in %s or %s", serviceAccountPath, envVar)
+}
+
 // getNamespaceFromServiceAccountPath attempts to read the namespace from a service account token file
 // This is a thin I/O wrapper - the logic is in parseNamespaceFromFile
 func getNamespaceFromServiceAccountPath(path string) (string, error) {

@@ -71,25 +71,46 @@ func (tc *testContext) assertRoleExists(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, tc.proxyRunnerNameForRBAC, role.Name)
 	assert.Equal(t, tc.mcpServer.Namespace, role.Namespace)
-	assert.Equal(t, expectedRoleRules(tc.mcpServer.Spec.Transport), role.Rules)
+	assert.Equal(t, expectedRoleRules(tc.mcpServer.Name, tc.mcpServer.Spec.Transport), role.Rules)
 }
 
-// podAttachRuleFixture restates the pods/attach rule rather than reusing
-// stdioRBACRules, so a change to the production rule's verbs or resources shows
-// up as a test failure instead of being mirrored silently.
-var podAttachRuleFixture = rbacv1.PolicyRule{
-	APIGroups: []string{""},
-	Resources: []string{"pods/attach"},
-	Verbs:     []string{"create", "get"},
-}
-
-// expectedRoleRules is what a proxy-runner Role should carry for a transport:
-// the shared rules, plus pods/attach only where the proxy actually attaches.
-func expectedRoleRules(mcpTransport string) []rbacv1.PolicyRule {
-	if mcpTransport == "stdio" || mcpTransport == "" {
-		return append(slices.Clone(defaultRBACRules), podAttachRuleFixture)
+// expectedRoleRules restates the proxy-runner Role rather than reusing
+// proxyRunnerRBACRules, so a change to the production rules shows up as a test
+// failure instead of being mirrored silently.
+func expectedRoleRules(name, mcpTransport string) []rbacv1.PolicyRule {
+	rules := []rbacv1.PolicyRule{
+		{
+			APIGroups:     []string{"apps"},
+			Resources:     []string{"statefulsets"},
+			ResourceNames: []string{name},
+			Verbs:         []string{"get", "watch", "patch"},
+		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"services"},
+			ResourceNames: []string{"mcp-" + name, "mcp-" + name + "-headless"},
+			Verbs:         []string{"get", "patch", "delete"},
+		},
+		{
+			APIGroups: []string{""},
+			Resources: []string{"pods"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
 	}
-	return defaultRBACRules
+	if mcpTransport == "stdio" || mcpTransport == "" {
+		rules = append(rules, podAttachRuleFixture(name))
+	}
+	return rules
+}
+
+// podAttachRuleFixture is the pods/attach rule, limited to the workload's pod.
+func podAttachRuleFixture(name string) rbacv1.PolicyRule {
+	return rbacv1.PolicyRule{
+		APIGroups:     []string{""},
+		Resources:     []string{"pods/attach"},
+		ResourceNames: []string{name + "-0"},
+		Verbs:         []string{"create", "get"},
+	}
 }
 
 func (tc *testContext) assertRoleBindingExists(t *testing.T) {
@@ -297,7 +318,7 @@ func TestEnsureRBACResources_NoChangesNeeded(t *testing.T) {
 			Name:      tc.proxyRunnerNameForRBAC,
 			Namespace: tc.mcpServer.Namespace,
 		},
-		Rules: defaultRBACRules,
+		Rules: proxyRunnerRBACRules(tc.mcpServer.Name, tc.mcpServer.Spec.Transport),
 	}
 	err = tc.client.Create(context.TODO(), role)
 	require.NoError(t, err)
@@ -488,38 +509,63 @@ func TestEnsureRBACResources_Role_PodsAttachScopedToStdio(t *testing.T) {
 			}, role))
 
 			if tt.wantPodsAttach {
-				assert.Contains(t, role.Rules, podAttachRuleFixture,
+				assert.Contains(t, role.Rules, podAttachRuleFixture(tc.mcpServer.Name),
 					"transport %q attaches to the pod and needs pods/attach", tt.transport)
 			} else {
-				assert.NotContains(t, role.Rules, podAttachRuleFixture,
+				assert.NotContains(t, role.Rules, podAttachRuleFixture(tc.mcpServer.Name),
 					"transport %q never attaches and must not be granted pods/attach", tt.transport)
 			}
 
-			// Whatever the transport, the shared rules must survive intact.
-			for _, want := range defaultRBACRules {
-				assert.Contains(t, role.Rules, want)
-			}
+			// Whatever the transport, the rest of the Role is unchanged.
+			assert.Equal(t, expectedRoleRules(tc.mcpServer.Name, tt.transport), role.Rules)
 		})
 	}
 }
 
-// TestRBACRulesForTransport_ReturnsFreshSlice guards the backing array of the
-// package-level defaultRBACRules: appending the stdio rule onto it directly
-// would let one call mutate what every later call sees.
-func TestRBACRulesForTransport_ReturnsFreshSlice(t *testing.T) {
+// TestProxyRunnerRBACRules_LeastPrivilege pins what the proxy-runner Role must
+// never grant: create on StatefulSets or Services (RBAC cannot limit create by
+// name), unnamed writes, pod logs, or ConfigMap and Secret access.
+func TestProxyRunnerRBACRules_LeastPrivilege(t *testing.T) {
 	t.Parallel()
 
-	before := slices.Clone(defaultRBACRules)
+	tests := []struct {
+		name      string
+		server    string
+		transport string
+	}{
+		{name: "stdio", server: "fetch", transport: "stdio"},
+		{name: "empty transport", server: "fetch", transport: ""},
+		{name: "streamable-http", server: "yardstick", transport: "streamable-http"},
+		{name: "sse", server: "other", transport: "sse"},
+	}
 
-	stdio := rbacRulesForTransport("stdio")
-	require.Contains(t, stdio, podAttachRuleFixture)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	assert.Equal(t, before, defaultRBACRules, "defaultRBACRules must not be mutated")
-	assert.NotContains(t, rbacRulesForTransport("streamable-http"), podAttachRuleFixture)
-
-	// Mutating a returned slice must not reach a later caller.
-	stdio[0] = rbacv1.PolicyRule{APIGroups: []string{"mutated"}}
-	assert.NotEqual(t, stdio[0], rbacRulesForTransport("stdio")[0])
+			rules := proxyRunnerRBACRules(tt.server, tt.transport)
+			require.NotEmpty(t, rules)
+			for _, rule := range rules {
+				for _, resource := range rule.Resources {
+					assert.NotContains(t, []string{"secrets", "configmaps", "pods/log"}, resource,
+						"the proxy runner must not be granted %s", resource)
+					if resource == "statefulsets" || resource == "services" {
+						assert.NotContains(t, rule.Verbs, "create", "%s must not be creatable", resource)
+						assert.NotEmpty(t, rule.ResourceNames, "%s must be limited by name", resource)
+					}
+				}
+				writes := slices.ContainsFunc(rule.Verbs, func(v string) bool {
+					return v == "create" || v == "update" || v == "patch" || v == "delete" || v == "deletecollection"
+				})
+				if writes {
+					assert.NotEmpty(t, rule.ResourceNames, "write rule %v must be limited by name", rule)
+					for _, n := range rule.ResourceNames {
+						assert.Contains(t, n, tt.server, "write rule %v names another server's object", rule)
+					}
+				}
+			}
+		})
+	}
 }
 
 func createTestMCPServer(name, namespace string) *mcpv1beta1.MCPServer {

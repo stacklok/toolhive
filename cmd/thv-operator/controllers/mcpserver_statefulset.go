@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -106,7 +107,8 @@ func (r *MCPServerReconciler) ensureWorkloadObjects(
 ) (*appsv1.StatefulSet, bool, error) {
 	sts := &appsv1.StatefulSet{}
 	sts.Name, sts.Namespace = mcpServer.Name, mcpServer.Namespace
-	created, err := r.createWorkloadObjectIfMissing(ctx, sts, workloadStatefulSetPlaceholder(mcpServer))
+	created, err := r.createWorkloadObjectIfMissing(
+		ctx, sts, workloadStatefulSetPlaceholder(mcpServer, r.placeholderPlatform(ctx)))
 	if err != nil {
 		return nil, false, err
 	}
@@ -169,8 +171,36 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 // the proxy-runner to apply onto. The selector and serviceName are immutable
 // and match what the runner applies. Zero replicas keep the placeholder
 // container from running.
-func workloadStatefulSetPlaceholder(m *mcpv1beta1.MCPServer) *appsv1apply.StatefulSetApplyConfiguration {
+//
+// The pod template carries the same security context the runner applies, and the
+// resources and image pull secrets of the MCPServer's podTemplateSpec, so that an
+// admission policy that checks StatefulSet pod templates (Kyverno, Gatekeeper)
+// accepts the placeholder as it accepts the runner's own spec. The runner's apply
+// replaces all of these fields.
+func workloadStatefulSetPlaceholder(
+	m *mcpv1beta1.MCPServer,
+	platform kubernetes.Platform,
+) *appsv1apply.StatefulSetApplyConfiguration {
 	selector := map[string]string{"app": m.Name}
+	securityBuilder := kubernetes.NewSecurityContextBuilder(platform)
+	container := corev1apply.Container().
+		WithName(mcpContainerName).
+		WithImage(m.Spec.Image).
+		WithSecurityContext(securityBuilder.BuildContainerSecurityContextApplyConfiguration())
+	podSpec := corev1apply.PodSpec().
+		WithSecurityContext(securityBuilder.BuildPodSecurityContextApplyConfiguration())
+
+	if user := userPodTemplate(m); user != nil {
+		for _, c := range user.Spec.Containers {
+			if c.Name == mcpContainerName {
+				container.WithResources(resourceRequirementsApply(c.Resources))
+			}
+		}
+		for _, ref := range user.Spec.ImagePullSecrets {
+			podSpec.WithImagePullSecrets(corev1apply.LocalObjectReference().WithName(ref.Name))
+		}
+	}
+
 	return appsv1apply.StatefulSet(m.Name, m.Namespace).
 		WithLabels(workloadPlaceholderLabels(m.Name)).
 		WithAnnotations(map[string]string{workloadPlaceholderAnnotation: "true"}).
@@ -180,8 +210,45 @@ func workloadStatefulSetPlaceholder(m *mcpv1beta1.MCPServer) *appsv1apply.Statef
 			WithServiceName(m.Name).
 			WithTemplate(corev1apply.PodTemplateSpec().
 				WithLabels(selector).
-				WithSpec(corev1apply.PodSpec().WithContainers(
-					corev1apply.Container().WithName(mcpContainerName).WithImage(m.Spec.Image)))))
+				WithSpec(podSpec.WithContainers(container))))
+}
+
+// userPodTemplate parses the MCPServer's podTemplateSpec, or returns nil when it
+// is unset or cannot be parsed. An invalid template is reported by the
+// controller's own validation, so the placeholder just leaves it out.
+func userPodTemplate(m *mcpv1beta1.MCPServer) *corev1.PodTemplateSpec {
+	if m.Spec.PodTemplateSpec == nil || m.Spec.PodTemplateSpec.Raw == nil {
+		return nil
+	}
+	var tmpl corev1.PodTemplateSpec
+	if err := json.Unmarshal(m.Spec.PodTemplateSpec.Raw, &tmpl); err != nil {
+		return nil
+	}
+	return &tmpl
+}
+
+func resourceRequirementsApply(rr corev1.ResourceRequirements) *corev1apply.ResourceRequirementsApplyConfiguration {
+	out := corev1apply.ResourceRequirements()
+	if len(rr.Limits) > 0 {
+		out.WithLimits(rr.Limits)
+	}
+	if len(rr.Requests) > 0 {
+		out.WithRequests(rr.Requests)
+	}
+	return out
+}
+
+// placeholderPlatform returns the detected platform for the placeholder's
+// security context, defaulting to Kubernetes when detection is unavailable.
+func (r *MCPServerReconciler) placeholderPlatform(ctx context.Context) kubernetes.Platform {
+	if r.PlatformDetector == nil {
+		return kubernetes.PlatformKubernetes
+	}
+	platform, err := r.detectPlatform(ctx)
+	if err != nil {
+		return kubernetes.PlatformKubernetes
+	}
+	return platform
 }
 
 // workloadServicePlaceholders are the backend Services the operator creates

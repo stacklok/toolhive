@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
@@ -176,6 +177,54 @@ func TestEnsureWorkloadObjects_CreatesPlaceholders(t *testing.T) {
 			assert.False(t, created)
 		})
 	}
+}
+
+// TestEnsureWorkloadObjects_PlaceholderPassesPodTemplatePolicies pins that the
+// placeholder's pod template carries the security context and the user's
+// resources and image pull secrets, so an admission policy that checks
+// StatefulSet pod templates accepts it like the runner's own spec.
+func TestEnsureWorkloadObjects_PlaceholderPassesPodTemplatePolicies(t *testing.T) {
+	t.Parallel()
+	scheme := testutil.NewScheme(t)
+	ctx := context.Background()
+
+	mcpServer := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default", UID: "uid-fetch"},
+		Spec: mcpv1beta1.MCPServerSpec{
+			Image:     "example/fetch:1",
+			Transport: "stdio",
+			PodTemplateSpec: &runtime.RawExtension{Raw: []byte(`{"spec":{` +
+				`"imagePullSecrets":[{"name":"regcred"}],` +
+				`"containers":[{"name":"mcp","resources":{` +
+				`"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"100m","memory":"64Mi"}}}]}}`)},
+		},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer).Build()
+	r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
+
+	_, created, err := r.ensureWorkloadObjects(ctx, mcpServer)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Name: "fetch", Namespace: "default"}, sts))
+	podSpec := sts.Spec.Template.Spec
+
+	require.NotNil(t, podSpec.SecurityContext)
+	assert.Equal(t, ptr.To(true), podSpec.SecurityContext.RunAsNonRoot)
+	require.NotNil(t, podSpec.SecurityContext.SeccompProfile)
+	assert.Equal(t, corev1.SeccompProfileTypeRuntimeDefault, podSpec.SecurityContext.SeccompProfile.Type)
+	assert.Equal(t, []corev1.LocalObjectReference{{Name: "regcred"}}, podSpec.ImagePullSecrets)
+
+	require.Len(t, podSpec.Containers, 1)
+	container := podSpec.Containers[0]
+	require.NotNil(t, container.SecurityContext)
+	assert.Equal(t, ptr.To(false), container.SecurityContext.AllowPrivilegeEscalation)
+	assert.Equal(t, ptr.To(true), container.SecurityContext.RunAsNonRoot)
+	require.NotNil(t, container.SecurityContext.Capabilities)
+	assert.Equal(t, []corev1.Capability{"ALL"}, container.SecurityContext.Capabilities.Drop)
+	assert.Equal(t, "500m", container.Resources.Limits.Cpu().String())
+	assert.Equal(t, "64Mi", container.Resources.Requests.Memory().String())
 }
 
 // TestEnsureWorkloadObjects_LeavesExistingObjectsAlone pins that the operator

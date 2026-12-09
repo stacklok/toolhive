@@ -33,9 +33,10 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // token from the authenticated Identity the vMCP incoming-auth layer placed in
 // the request context, exchanges it through a cached Entra Exchanger for a
 // backend-scoped token, and sets Authorization: Bearer <backend token> on the
-// outgoing request. With no named subject provider, it exchanges Identity.Token
-// on every route. With a named provider, delegated requests read the access token
-// through the credential reader; other routes use Identity.UpstreamTokens.
+// outgoing request. With no named subject provider on a supported route, or
+// with the direct identity's own provider, it uses Identity.Token as the exchange
+// subject. Other named providers use the credential reader on the delegated
+// route or Identity.UpstreamTokens on the other supported routes.
 //
 // It is the vMCP counterpart of the proxy middleware in pkg/auth/obo: both
 // derive the exchange target with exchange.Target, so identical config sends

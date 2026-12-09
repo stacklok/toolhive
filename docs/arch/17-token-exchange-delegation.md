@@ -3801,16 +3801,19 @@ unrestricted token. The ID-JAG draft (section 4.4.1) defines the claim, and the
 ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
-**Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. `auth.AdmissionPolicy.Identity` sets it, and
-the token validator calls that method. It is internal provenance and is left out
-of `PrincipalInfo` and the JSON form of the identity.
+**Admission route.** `Identity.AdmissionRoute` records how a request's token
+was admitted. `auth.AdmissionPolicy.Identity` (which `TokenValidator` calls)
+can set `interactive` or `delegated` but never sets `direct`; only an embedder
+calling `Identity.AdmitDirect` sets that route. The route is internal
+provenance and is left out of `PrincipalInfo` and the JSON form of the
+identity.
 
 | Value | Meaning |
 | --- | --- |
 | `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
 | `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
-| (empty) | An admitted token that fits neither route. This is the zero value, `AdmissionRouteUnspecified`. |
+| `direct` (`AdmissionRouteDirect`) | An embedder verified a third-party access token and called `Identity.AdmitDirect` with its provider. |
+| (empty) | An admitted token with no classified route. This is the zero value, `AdmissionRouteUnspecified`. |
 
 The validator classifies a route only when all of these hold:
 
@@ -3922,8 +3925,40 @@ a nested `act: null` just ends the chain. Without an actor, the binding isolates
 only if each uses its own `client_id`. See
 [vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
 The vMCP capability cache uses the same session binding in its key, so
-delegated and interactive identities never share a cached view, and an identity
-whose binding fails bypasses the cache.
+delegated and interactive identities never share a cached view. The cache key
+also includes direct admission status and the direct provider, so direct
+identities never share a cached view with interactive or unspecified identities
+or with identities admitted for a different direct provider. An identity whose
+binding fails bypasses the cache.
+
+### Direct admission for embedders
+
+A program that embeds ToolHive's handlers and verifies tokens itself can call
+`Identity.AdmitDirect(provider)` after verifying a third-party access token and
+before publishing the identity to the request context. `AdmitDirect` records
+provenance; it does not verify the token. If `AdmitDirect` returns an error, it
+leaves `Identity` unchanged, so the embedder must stop rather than publish it.
+`Identity.DirectProvider()` reports the provider only on the direct route. The
+bearer stays in `Identity.Token`; its provider must not have an entry in
+`UpstreamTokens` or `UpstreamIDTokens`.
+
+Session binding requires admission through `AdmitDirect` and uses the same
+`iss` + NUL + `sub` binding as interactive and unspecified identities. A direct
+route without an admitted provider returns `ErrInvalidBinding`. The provider,
+client, and actor do not contribute to this binding.
+
+The shared outgoing credential resolver uses `Identity.Token` as the exchange
+subject for `token_exchange`, `obo`, and `aws_sts` when the configured provider
+is the direct identity's own provider or no provider is named. `upstream_inject`
+and `xaa` refuse the own provider with `ErrDirectCredentialNotForwardable`
+without reading the maps. Other named providers read the appropriate upstream
+token map. Unknown routes fail closed for every use, including unnamed subjects.
+
+These rules apply to the built-in resolver; out-of-tree strategies can still
+read `Identity` directly. Embedders must not call `LoadUpstreamTokens` for a
+direct identity or configure Cedar's `primaryUpstreamProvider` to be the direct
+provider. STS accepts the token only when the IAM OIDC provider trusts its
+audience, and STS does not preserve `act`.
 
 ### Delegated upstream credentials in vMCP
 
@@ -3937,8 +3972,17 @@ unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegate
 The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
 credential reader at construction. With a named subject provider, these
 strategies read its access token through the reader on the delegated route and
-fail closed if it is unavailable. Other routes still read `Identity.UpstreamTokens`.
-With no subject provider, all routes still use the incoming token.
+fail closed if it is unavailable. Interactive and unspecified routes read
+`Identity.UpstreamTokens`; direct identities follow the rules above. With no
+subject provider, supported routes use the incoming token.
+
+`xaa` also accepts a credential reader and reads the user's stored ID token for
+its configured subject provider on the delegated route. Before exchanging the
+token, it checks `exp` with zero skew locally and returns a
+`DelegatedAuthRequiredError` when the ID token is missing, malformed, or
+expired so the caller can prompt the user to reconnect the provider. Interactive
+and unspecified routes keep reading `Identity.UpstreamIDTokens` and leave
+expiry checks to the IdP; direct identities follow the rules above.
 
 If the read says the user must authorize the provider while vMCP lists a
 backend's tools, the backend stays in the view with no capabilities. An embedder

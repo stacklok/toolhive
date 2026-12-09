@@ -46,7 +46,12 @@ const (
 //   - audience: Target audience for the exchanged token
 //   - scopes: Array of scope strings to request
 //   - subject_token_type: Type sent to the exchange endpoint (default: "access_token")
-//   - subject_provider_name: Use this upstream provider's access token instead of the incoming token
+//   - subject_provider_name: Selects the subject token provider
+//
+// An unnamed provider on a supported route uses Identity.Token. Direct
+// admission also uses Identity.Token for its own provider, only as the exchange
+// subject. Other named providers use the delegated credential reader on the
+// delegated route or Identity.UpstreamTokens on the other supported routes.
 //
 // This strategy is appropriate when:
 //   - The backend uses a different identity provider than the vMCP server

@@ -50,6 +50,7 @@ func TestDelegatedCredentialError(t *testing.T) {
 		{name: "typed-nil authorization required", err: nilAuthReq},
 		{name: "typed-nil authorization required does not mask unavailable", err: errors.Join(nilAuthReq, unavailable), want: unavailable},
 		{name: "non-delegated", err: authtypes.ErrUpstreamTokenNotFound},
+		{name: "direct credential not forwardable", err: authtypes.ErrDirectCredentialNotForwardable},
 		{name: "nil"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -300,32 +300,52 @@ func TestUpstreamInjectStrategy_AuthenticateDelegated(t *testing.T) {
 	}
 }
 
-func TestUpstreamInjectStrategy_AuthenticateNonDelegated(t *testing.T) {
+func TestUpstreamInjectStrategy_AuthenticateAdmissionRoutes(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name  string
-		route auth.AdmissionRoute
+		name, admittedProvider, wantErrContains string
+		route                                   auth.AdmissionRoute
+		wantErr                                 error
 	}{
 		{name: "interactive", route: auth.AdmissionRouteInteractive},
 		{name: "unspecified", route: auth.AdmissionRouteUnspecified},
-		{name: "unknown future route", route: auth.AdmissionRoute("future")},
+		{name: "unknown route", route: "future", wantErrContains: "unsupported admission route"},
+		{name: "direct own provider", admittedProvider: "github", wantErr: authtypes.ErrDirectCredentialNotForwardable},
+		{name: "direct other provider", admittedProvider: "different-idp"},
+		{name: "hand-set direct", route: auth.AdmissionRouteDirect, wantErrContains: "no admitted provider"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx := auth.WithIdentity(t.Context(), &auth.Identity{
+			id := &auth.Identity{
 				PrincipalInfo:  auth.PrincipalInfo{Subject: "subject", PlatformUserID: "platform-user"},
 				Token:          "incoming-token",
 				AdmissionRoute: tt.route,
-				UpstreamTokens: map[string]string{"github": "identity-token"},
-			})
+			}
+			if tt.admittedProvider != "" {
+				require.NoError(t, id.AdmitDirect(tt.admittedProvider))
+			}
+			id.UpstreamTokens = map[string]string{"github": "identity-token"}
+			ctx := auth.WithIdentity(t.Context(), id)
 			config := &authtypes.BackendAuthStrategy{
 				UpstreamInject: &authtypes.UpstreamInjectConfig{ProviderName: "github"},
 			}
 			req := httptest.NewRequest(http.MethodGet, "/test", nil)
 			s := NewUpstreamInjectStrategy(WithUserCredentialReader(unexpectedCredentialReader(t)))
-			require.NoError(t, s.Authenticate(ctx, req, config))
+			err := s.Authenticate(ctx, req, config)
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+			case tt.wantErrContains != "":
+				require.ErrorContains(t, err, tt.wantErrContains)
+			default:
+				require.NoError(t, err)
+			}
+			if err != nil {
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
 			assert.Equal(t, "Bearer identity-token", req.Header.Get("Authorization"))
 		})
 	}

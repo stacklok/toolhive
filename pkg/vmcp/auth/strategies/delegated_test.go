@@ -218,43 +218,100 @@ func TestUpstreamCredentialsDelegatedReaderResult(t *testing.T) {
 	}
 }
 
-func TestUpstreamCredentialsNonDelegated(t *testing.T) {
-	t.Parallel()
+//nolint:paralleltest // Captures the process-wide default logger for every refusal.
+func TestUpstreamCredentialRouteMatrix(t *testing.T) {
+	const inbound = "private-direct-bearer"
+	const own, other = "own", "other"
+	missing := authtypes.ErrUpstreamTokenNotFound
+	blocked := authtypes.ErrDirectCredentialNotForwardable
+	unavailable := authtypes.ErrDelegatedCredentialUnavailable
 
-	for _, tt := range []struct {
-		name  string
-		route auth.AdmissionRoute
+	type result struct {
+		token string
+		err   error
+	}
+	// Each row lists the expected access, subject and ID credentials, in that order.
+	type row struct {
+		provider string
+		want     [3]result
+	}
+	mapRows := []row{
+		{own, [3]result{{token: "own-access"}, {token: "own-access"}, {token: "own-id"}}},
+		{other, [3]result{{token: "other-access"}, {token: "other-access"}, {token: "other-id"}}},
+		{"", [3]result{{err: missing}, {token: inbound}, {err: missing}}},
+		{"missing", [3]result{{err: missing}, {err: missing}, {err: missing}}},
+	}
+	validIDToken := signXAATestIDToken(t, jwt.MapClaims{"exp": time.Now().Add(time.Hour).Unix()})
+	stored := [3]result{{token: "stored-access"}, {token: "stored-access"}, {token: validIDToken}}
+	//nolint:paralleltest // The subtests share the process-wide log destination.
+	for _, tc := range []struct {
+		name, refusal string
+		route         auth.AdmissionRoute
+		admit         bool
+		rows          []row
 	}{
-		{name: "interactive", route: auth.AdmissionRouteInteractive},
-		{name: "unspecified", route: auth.AdmissionRouteUnspecified},
-		{name: "unknown future route", route: auth.AdmissionRoute("future")},
+		{name: "unspecified", rows: mapRows},
+		{name: "interactive", route: auth.AdmissionRouteInteractive, rows: mapRows},
+		{name: "delegated", route: auth.AdmissionRouteDelegated, rows: []row{
+			{own, stored}, {other, stored},
+			{"", [3]result{{err: unavailable}, {token: inbound}, {err: unavailable}}},
+		}},
+		{name: "admitted direct", admit: true, rows: []row{
+			{own, [3]result{{err: blocked}, {token: inbound}, {err: blocked}}},
+			mapRows[1], mapRows[2], mapRows[3],
+		}},
+		{name: "hand-set direct", route: auth.AdmissionRouteDirect, rows: mapRows, refusal: "no admitted provider"},
+		{name: "unknown route", route: "future", rows: mapRows, refusal: "unsupported admission route"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			identity := &auth.Identity{
-				PrincipalInfo:    auth.PrincipalInfo{PlatformUserID: "platform-user"},
-				AdmissionRoute:   tt.route,
-				UpstreamTokens:   map[string]string{"github": "identity-token", "other": "access-only"},
-				UpstreamIDTokens: map[string]string{"github": "opaque-id-token"},
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureCredentialLogs(t)
+			id := &auth.Identity{Token: inbound, AdmissionRoute: tc.route}
+			id.PlatformUserID = "platform-user"
+			if tc.admit {
+				require.NoError(t, id.AdmitDirect(own))
 			}
+			// Populate after admission to verify that own-provider entries can't override it.
+			id.UpstreamTokens = map[string]string{own: "own-access", other: "other-access"}
+			id.UpstreamIDTokens = map[string]string{own: "own-id", other: "other-id"}
 			creds := upstreamCredentials{reader: unexpectedCredentialReader(t)}
-			token, err := creds.accessToken(t.Context(), identity, "github")
-			require.NoError(t, err)
-			require.Equal(t, "identity-token", token)
-
-			token, err = creds.accessToken(t.Context(), identity, "missing")
-			require.ErrorIs(t, err, authtypes.ErrUpstreamTokenNotFound)
-			require.Empty(t, token)
-
-			// Non-delegated routes leave even opaque ID tokens to the IdP.
-			token, err = creds.idToken(t.Context(), identity, "github")
-			require.NoError(t, err)
-			require.Equal(t, "opaque-id-token", token)
-
-			token, err = creds.idToken(t.Context(), identity, "other")
-			require.ErrorIs(t, err, authtypes.ErrUpstreamTokenNotFound)
-			require.Empty(t, token)
+			if tc.route == auth.AdmissionRouteDelegated {
+				creds.reader = delegatedReaderFunc(func(_ context.Context, user, provider string) (*upstreamtoken.UpstreamCredential, error) {
+					require.Equal(t, "platform-user", user)
+					require.Contains(t, []string{own, other}, provider)
+					return &upstreamtoken.UpstreamCredential{AccessToken: "stored-access", IDToken: validIDToken}, nil
+				})
+			}
+			uses := []struct {
+				name string
+				call func(context.Context, *auth.Identity, string) (string, error)
+			}{
+				{"access", creds.accessToken}, {"subject", creds.subjectToken}, {"ID", creds.idToken},
+			}
+			for _, r := range tc.rows {
+				for i, use := range uses {
+					label := fmt.Sprintf("%s credential for provider %q", use.name, r.provider)
+					got, err := use.call(t.Context(), id, r.provider)
+					want := r.want[i]
+					switch {
+					case tc.refusal != "":
+						require.ErrorContains(t, err, tc.refusal, label)
+						require.Empty(t, got, label)
+					case want.err != nil:
+						require.ErrorIs(t, err, want.err, label)
+						require.Empty(t, got, label)
+					default:
+						require.NoError(t, err, label)
+						require.Equal(t, want.token, got, label)
+					}
+					if err != nil {
+						require.NotContains(t, err.Error(), inbound, label)
+					}
+					if errors.Is(err, blocked) {
+						require.NoError(t, authtypes.DelegatedCredentialError(err))
+					}
+				}
+			}
+			require.NotContains(t, logs.String(), inbound)
 		})
 	}
 }
@@ -369,19 +426,47 @@ func TestUpstreamCredentialsSubjectToken(t *testing.T) {
 	})
 }
 
+func TestUpstreamCredentialsClearedDirectToken(t *testing.T) {
+	t.Parallel()
+
+	const provider = "okta"
+	id := createTestIdentity("caller-subject", directSubjectBearer)
+	require.NoError(t, id.AdmitDirect(provider))
+	id.Token = ""
+	id.UpstreamTokens = map[string]string{provider: "map-access-token"}
+	id.UpstreamIDTokens = map[string]string{provider: "map-id-token"}
+
+	ctx := t.Context()
+	creds := upstreamCredentials{reader: unexpectedCredentialReader(t)}
+	for _, subjectProvider := range []string{provider, ""} {
+		token, err := creds.subjectToken(ctx, id, subjectProvider)
+		require.ErrorContains(t, err, "identity has no token")
+		require.Empty(t, token)
+	}
+	token, err := creds.accessToken(ctx, id, provider)
+	require.ErrorIs(t, err, authtypes.ErrDirectCredentialNotForwardable)
+	require.Empty(t, token)
+	token, err = creds.idToken(ctx, id, provider)
+	require.ErrorIs(t, err, authtypes.ErrDirectCredentialNotForwardable)
+	require.Empty(t, token)
+}
+
 // The resolver and all three strategies enforce the same subject selection contract.
 type subjectTokenRouteCase struct {
-	name       string
-	route      auth.AdmissionRoute
-	noProvider bool
-	noReader   bool
-	noUserID   bool
-	noMapToken bool
-	read       bool
-	cred       *upstreamtoken.UpstreamCredential
-	readerErr  error
-	wantToken  string
-	wantErr    error
+	name            string
+	route           auth.AdmissionRoute
+	noProvider      bool
+	noReader        bool
+	noUserID        bool
+	noMapToken      bool
+	read            bool
+	cred            *upstreamtoken.UpstreamCredential
+	readerErr       error
+	wantToken       string
+	wantErr         error
+	wantErrContains string
+	admitDirect     bool
+	otherProvider   bool
 }
 
 func subjectTokenRouteCases() []subjectTokenRouteCase {
@@ -417,9 +502,27 @@ func subjectTokenRouteCases() []subjectTokenRouteCase {
 	}
 }
 
+func backendSubjectTokenRouteCases() []subjectTokenRouteCase {
+	return append(subjectTokenRouteCases(),
+		subjectTokenRouteCase{name: "direct-own-provider", admitDirect: true, wantToken: directSubjectBearer},
+		subjectTokenRouteCase{name: "direct-unnamed-provider", admitDirect: true, noProvider: true, wantToken: directSubjectBearer},
+		subjectTokenRouteCase{name: "direct-other-provider", admitDirect: true, otherProvider: true, wantToken: "other-provider-token"},
+		subjectTokenRouteCase{name: "hand-set-direct", route: auth.AdmissionRouteDirect, wantErrContains: "no admitted provider"},
+		subjectTokenRouteCase{name: "hand-set-direct-no-provider", route: auth.AdmissionRouteDirect, noProvider: true, wantErrContains: "no admitted provider"},
+		subjectTokenRouteCase{name: "unknown-route", route: "future", wantErrContains: "unsupported admission route"},
+		subjectTokenRouteCase{name: "unknown-route-no-provider", route: "future", noProvider: true, wantErrContains: "unsupported admission route"},
+	)
+}
+
+// Exercise characters that must survive form encoding and decoding unchanged.
+const directSubjectBearer = "private-direct+subject/%2B="
+
 func (tt subjectTokenRouteCase) provider() string {
 	if tt.noProvider {
 		return ""
+	}
+	if tt.otherProvider {
+		return "other-provider"
 	}
 	return "upstream-provider"
 }
@@ -434,8 +537,12 @@ func (tt subjectTokenRouteCase) setup(t *testing.T) (context.Context, upstreamto
 	if tt.route == auth.AdmissionRouteDelegated {
 		identity.Claims["act"] = map[string]any{"sub": "agent-subject"}
 	}
+	if tt.admitDirect {
+		identity.Token = directSubjectBearer
+		require.NoError(t, identity.AdmitDirect("upstream-provider"))
+	}
 	if !tt.noMapToken {
-		identity.UpstreamTokens = map[string]string{"upstream-provider": "map-token"}
+		identity.UpstreamTokens = map[string]string{"upstream-provider": "map-token", "other-provider": "other-provider-token"}
 	}
 	if !tt.noUserID {
 		identity.PlatformUserID = userID
@@ -461,8 +568,16 @@ func (tt subjectTokenRouteCase) setup(t *testing.T) (context.Context, upstreamto
 	})
 }
 
+func (tt subjectTokenRouteCase) refused() bool {
+	return tt.wantErr != nil || tt.wantErrContains != ""
+}
+
 func (tt subjectTokenRouteCase) checkError(t *testing.T, err error) {
 	t.Helper()
+	if tt.wantErrContains != "" {
+		require.ErrorContains(t, err, tt.wantErrContains)
+		return
+	}
 	if tt.wantErr == nil {
 		require.NoError(t, err)
 		return

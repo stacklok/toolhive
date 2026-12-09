@@ -36,9 +36,12 @@ import (
 // responsible for reusing the resulting access token across requests; this
 // strategy holds no local cache.
 //
-// Non-delegated routes leave subject ID token validation to the IdP. The
-// delegated route checks expiry locally and returns a DelegatedAuthRequiredError
+// Interactive and unspecified routes use Identity.UpstreamIDTokens and leave
+// subject ID token validation to the IdP. Direct admission does the same for
+// other providers but refuses its own provider with ErrDirectCredentialNotForwardable.
+// The delegated route checks expiry locally and returns a DelegatedAuthRequiredError
 // if the stored ID token is missing, has no usable expiration, or has expired.
+// Unknown routes are refused.
 type XAAStrategy struct {
 	envReader env.Reader
 	creds     upstreamCredentials
@@ -66,9 +69,8 @@ func (*XAAStrategy) Name() string {
 //  1. Parses and validates the XAA configuration from the strategy
 //  2. For health check requests: uses a client credentials grant at TargetTokenURL
 //     if target client credentials are configured; otherwise skips authentication
-//  3. For regular requests: retrieves the user's ID token from the credential
-//     reader (delegated) or the identity's UpstreamIDTokens map (other routes),
-//     performs the IdP exchange and target grant, then injects the access token
+//  3. For regular requests: resolves the user's ID token using the route rules
+//     above, performs the IdP exchange and target grant, then injects the access token
 //
 // Parameters:
 //   - ctx: Request context containing the authenticated identity (or health check marker)

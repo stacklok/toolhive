@@ -4657,10 +4657,12 @@ spec:
                                   type: string
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                    looked up from Identity.UpstreamTokens instead of the request's
-                                    Authorization header.
+                                    SubjectProviderName selects the provider for the web identity token used by
+                                    AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                    provider, uses Identity.Token. The direct token is not stored in
+                                    Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                    use the delegated credential reader or Identity.UpstreamTokens, depending
+                                    on the route.
                                   type: string
                               required:
                               - region
@@ -4734,10 +4736,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectTokenProviderName:
                                   description: |-
-                                    SubjectTokenProviderName selects which upstream provider's token to use as the
-                                    subject (assertion) token for the OBO exchange. When set, the token is looked
-                                    up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                    inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                    SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                     auth server an omitted value defaults to its upstream provider, and is an
                                     error when it has more than one (see DefaultSubjectProviderName).
                                     Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -4781,9 +4784,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                    instead of using Identity.Token.
+                                    SubjectProviderName selects the provider for the exchange subject token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes.
                                     When left empty and an embedded authorization server is configured, the system
                                     automatically populates this field with the first configured upstream provider name.
                                     Set it explicitly to override that default or to select a specific provider when
@@ -4815,6 +4820,9 @@ spec:
                                   description: |-
                                     ProviderName is the name of the upstream provider configured in the
                                     embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                    On the direct route, the own-provider token stays in Identity.Token, not
+                                    in either upstream token map, and upstream_inject refuses that provider
+                                    with ErrDirectCredentialNotForwardable.
                                   type: string
                               required:
                               - providerName
@@ -4856,6 +4864,9 @@ spec:
                                 subjectProviderName:
                                   description: |-
                                     SubjectProviderName selects which upstream provider's ID token to use.
+                                    A direct identity's own-provider access token stays in Identity.Token, not
+                                    in either upstream token map. xaa refuses that provider with
+                                    ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                     Auto-populated when embedded AS is active.
                                   type: string
                                 subjectTokenType:
@@ -4975,10 +4986,12 @@ spec:
                                 type: string
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                  looked up from Identity.UpstreamTokens instead of the request's
-                                  Authorization header.
+                                  SubjectProviderName selects the provider for the web identity token used by
+                                  AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                  provider, uses Identity.Token. The direct token is not stored in
+                                  Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                  use the delegated credential reader or Identity.UpstreamTokens, depending
+                                  on the route.
                                 type: string
                             required:
                             - region
@@ -5052,10 +5065,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectTokenProviderName:
                                 description: |-
-                                  SubjectTokenProviderName selects which upstream provider's token to use as the
-                                  subject (assertion) token for the OBO exchange. When set, the token is looked
-                                  up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                  inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                  SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                   auth server an omitted value defaults to its upstream provider, and is an
                                   error when it has more than one (see DefaultSubjectProviderName).
                                   Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -5099,9 +5113,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                  instead of using Identity.Token.
+                                  SubjectProviderName selects the provider for the exchange subject token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes.
                                   When left empty and an embedded authorization server is configured, the system
                                   automatically populates this field with the first configured upstream provider name.
                                   Set it explicitly to override that default or to select a specific provider when
@@ -5133,6 +5149,9 @@ spec:
                                 description: |-
                                   ProviderName is the name of the upstream provider configured in the
                                   embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                  On the direct route, the own-provider token stays in Identity.Token, not
+                                  in either upstream token map, and upstream_inject refuses that provider
+                                  with ErrDirectCredentialNotForwardable.
                                 type: string
                             required:
                             - providerName
@@ -5174,6 +5193,9 @@ spec:
                               subjectProviderName:
                                 description: |-
                                   SubjectProviderName selects which upstream provider's ID token to use.
+                                  A direct identity's own-provider access token stays in Identity.Token, not
+                                  in either upstream token map. xaa refuses that provider with
+                                  ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                   Auto-populated when embedded AS is active.
                                 type: string
                               subjectTokenType:
@@ -11151,10 +11173,12 @@ spec:
                                   type: string
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                    looked up from Identity.UpstreamTokens instead of the request's
-                                    Authorization header.
+                                    SubjectProviderName selects the provider for the web identity token used by
+                                    AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                    provider, uses Identity.Token. The direct token is not stored in
+                                    Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                    use the delegated credential reader or Identity.UpstreamTokens, depending
+                                    on the route.
                                   type: string
                               required:
                               - region
@@ -11228,10 +11252,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectTokenProviderName:
                                   description: |-
-                                    SubjectTokenProviderName selects which upstream provider's token to use as the
-                                    subject (assertion) token for the OBO exchange. When set, the token is looked
-                                    up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                    inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                    SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                     auth server an omitted value defaults to its upstream provider, and is an
                                     error when it has more than one (see DefaultSubjectProviderName).
                                     Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -11275,9 +11300,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                    instead of using Identity.Token.
+                                    SubjectProviderName selects the provider for the exchange subject token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes.
                                     When left empty and an embedded authorization server is configured, the system
                                     automatically populates this field with the first configured upstream provider name.
                                     Set it explicitly to override that default or to select a specific provider when
@@ -11309,6 +11336,9 @@ spec:
                                   description: |-
                                     ProviderName is the name of the upstream provider configured in the
                                     embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                    On the direct route, the own-provider token stays in Identity.Token, not
+                                    in either upstream token map, and upstream_inject refuses that provider
+                                    with ErrDirectCredentialNotForwardable.
                                   type: string
                               required:
                               - providerName
@@ -11350,6 +11380,9 @@ spec:
                                 subjectProviderName:
                                   description: |-
                                     SubjectProviderName selects which upstream provider's ID token to use.
+                                    A direct identity's own-provider access token stays in Identity.Token, not
+                                    in either upstream token map. xaa refuses that provider with
+                                    ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                     Auto-populated when embedded AS is active.
                                   type: string
                                 subjectTokenType:
@@ -11469,10 +11502,12 @@ spec:
                                 type: string
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                  looked up from Identity.UpstreamTokens instead of the request's
-                                  Authorization header.
+                                  SubjectProviderName selects the provider for the web identity token used by
+                                  AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                  provider, uses Identity.Token. The direct token is not stored in
+                                  Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                  use the delegated credential reader or Identity.UpstreamTokens, depending
+                                  on the route.
                                 type: string
                             required:
                             - region
@@ -11546,10 +11581,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectTokenProviderName:
                                 description: |-
-                                  SubjectTokenProviderName selects which upstream provider's token to use as the
-                                  subject (assertion) token for the OBO exchange. When set, the token is looked
-                                  up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                  inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                  SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                   auth server an omitted value defaults to its upstream provider, and is an
                                   error when it has more than one (see DefaultSubjectProviderName).
                                   Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -11593,9 +11629,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                  instead of using Identity.Token.
+                                  SubjectProviderName selects the provider for the exchange subject token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes.
                                   When left empty and an embedded authorization server is configured, the system
                                   automatically populates this field with the first configured upstream provider name.
                                   Set it explicitly to override that default or to select a specific provider when
@@ -11627,6 +11665,9 @@ spec:
                                 description: |-
                                   ProviderName is the name of the upstream provider configured in the
                                   embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                  On the direct route, the own-provider token stays in Identity.Token, not
+                                  in either upstream token map, and upstream_inject refuses that provider
+                                  with ErrDirectCredentialNotForwardable.
                                 type: string
                             required:
                             - providerName
@@ -11668,6 +11709,9 @@ spec:
                               subjectProviderName:
                                 description: |-
                                   SubjectProviderName selects which upstream provider's ID token to use.
+                                  A direct identity's own-provider access token stays in Identity.Token, not
+                                  in either upstream token map. xaa refuses that provider with
+                                  ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                   Auto-populated when embedded AS is active.
                                 type: string
                               subjectTokenType:

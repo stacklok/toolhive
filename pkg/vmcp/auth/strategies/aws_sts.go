@@ -32,10 +32,16 @@ type awsStsContext struct {
 // AwsStsStrategy authenticates backend requests using AWS STS token exchange and SigV4 signing.
 //
 // For each authenticated request, the strategy:
-//  1. Extracts the bearer token and JWT claims from the incoming identity
+//  1. Resolves the web identity token and reads the claims from the incoming identity
 //  2. Selects the appropriate IAM role using a CEL-based role mapper
 //  3. Exchanges the identity token for temporary AWS credentials via AssumeRoleWithWebIdentity
 //  4. Signs the outgoing request with SigV4 using the temporary credentials
+//
+// An unnamed subject provider on a supported route uses Identity.Token. Direct
+// admission also uses Identity.Token for its own provider as the web identity
+// token. STS accepts that token only when the IAM OIDC provider trusts its
+// audience, and STS does not preserve act. Other named providers use the
+// delegated credential reader or Identity.UpstreamTokens, depending on the route.
 //
 // Required configuration fields (in BackendAuthStrategy.AwsSts):
 //   - Region: AWS region for STS endpoint and SigV4 signing

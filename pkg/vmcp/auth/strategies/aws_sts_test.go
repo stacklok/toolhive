@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -106,7 +107,9 @@ func TestAwsStsStrategy_Authenticate(t *testing.T) {
 //nolint:paralleltest // Uses t.Setenv for the mock STS endpoint.
 func TestAwsStsStrategy_SubjectTokenRoutes(t *testing.T) {
 	var exchanges sync.Map
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "invalid STS form", http.StatusBadRequest)
 			return
@@ -129,7 +132,7 @@ func TestAwsStsStrategy_SubjectTokenRoutes(t *testing.T) {
 		delegatedRole = "arn:aws:iam::123456789012:role/delegated"
 	)
 	//nolint:paralleltest // Uses t.Setenv for the mock STS endpoint.
-	for _, tt := range subjectTokenRouteCases() {
+	for _, tt := range backendSubjectTokenRouteCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, reader := tt.setup(t)
 			s := NewAwsStsStrategy()
@@ -148,11 +151,12 @@ func TestAwsStsStrategy_SubjectTokenRoutes(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodGet, "http://backend.example.com/mcp", nil)
 
+			before := calls.Load()
 			err := s.Authenticate(ctx, req, cfg)
 			tt.checkError(t, err)
 			form, exchanged := exchanges.Load(tt.name)
-			if tt.wantErr != nil {
-				assert.False(t, exchanged, "STS called without a usable subject token")
+			if tt.refused() {
+				assert.Equal(t, before, calls.Load(), "STS called without a usable subject token")
 				assert.Empty(t, req.Header.Get("Authorization"))
 				return
 			}

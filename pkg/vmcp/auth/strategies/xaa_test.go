@@ -11,6 +11,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1177,26 +1178,34 @@ func TestXAAStrategy_AuthenticateAdmissionRoutes(t *testing.T) {
 
 	const userID, identityToken = "canonical-user", "identity-id-token"
 	for _, tt := range []struct {
-		name        string
-		route       auth.AdmissionRoute
-		subjectType string
-		zeroOptions bool
+		name, admittedProvider, wantErrContains string
+		route                                   auth.AdmissionRoute
+		subjectType                             string
+		zeroOptions                             bool
+		wantErr                                 error
 	}{
 		{name: "delegated uses stored ID token", route: auth.AdmissionRouteDelegated},
 		{name: "interactive uses identity ID token", route: auth.AdmissionRouteInteractive},
 		{name: "interactive forwards non-ID subject type", route: auth.AdmissionRouteInteractive, subjectType: oauthproto.TokenTypeAccessToken},
 		{name: "unspecified uses identity ID token", route: auth.AdmissionRouteUnspecified},
-		{name: "unknown route does not use delegated reader", route: auth.AdmissionRoute("unknown")},
+		{name: "unknown route", route: "future", wantErrContains: "unsupported admission route"},
+		{name: "hand-set direct", route: auth.AdmissionRouteDirect, wantErrContains: "no admitted provider"},
+		{name: "direct own provider", admittedProvider: testProviderGitHub, wantErr: authtypes.ErrDirectCredentialNotForwardable},
+		{name: "direct other provider", admittedProvider: "different-idp"},
 		{name: "zero options retains legacy behavior", route: auth.AdmissionRouteUnspecified, zeroOptions: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			identity := &auth.Identity{
-				PrincipalInfo:    auth.PrincipalInfo{PlatformUserID: userID, Subject: "different-subject"},
-				AdmissionRoute:   tt.route,
-				UpstreamIDTokens: map[string]string{testProviderGitHub: identityToken},
+				PrincipalInfo:  auth.PrincipalInfo{PlatformUserID: userID, Subject: "different-subject"},
+				Token:          "incoming-token",
+				AdmissionRoute: tt.route,
 			}
+			if tt.admittedProvider != "" {
+				require.NoError(t, identity.AdmitDirect(tt.admittedProvider))
+			}
+			identity.UpstreamIDTokens = map[string]string{testProviderGitHub: identityToken}
 			ctx := auth.WithIdentity(t.Context(), identity)
 			wantToken := identityToken
 			var reader upstreamtoken.UserCredentialReader = unexpectedCredentialReader(t)
@@ -1213,6 +1222,26 @@ func TestXAAStrategy_AuthenticateAdmissionRoutes(t *testing.T) {
 				opts = []Option{nil, WithUserCredentialReader(reader)}
 			}
 			s := NewXAAStrategy(createMockEnvReader(t), opts...)
+
+			if tt.wantErr != nil || tt.wantErrContains != "" {
+				var calls atomic.Int32
+				endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+				}))
+				t.Cleanup(endpoint.Close)
+				cfg := xaaStrategyWithResource(endpoint.URL+"/idp", endpoint.URL+"/target")
+				req := httptest.NewRequest(http.MethodGet, testTargetAudience, nil)
+				err := s.Authenticate(ctx, req, cfg)
+				if tt.wantErr != nil {
+					require.ErrorIs(t, err, tt.wantErr)
+				} else {
+					require.ErrorContains(t, err, tt.wantErrContains)
+				}
+				assert.Zero(t, calls.Load(), "neither the IdP nor the target may be called")
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
 
 			idJAG := buildIDJAGJWT(t, oauthproto.JWTTypeIDJAG, testTargetAudience, testTargetResource)
 			wantSubjectType := tt.subjectType

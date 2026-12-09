@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/obo/entra"
 	"github.com/stacklok/toolhive/pkg/auth/obo/exchange"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	healthcontext "github.com/stacklok/toolhive/pkg/vmcp/health/context"
 )
@@ -169,12 +170,16 @@ func TestOBOAuthenticate_UpstreamProviderSuccess(t *testing.T) {
 func TestOBOAuthenticate_SubjectTokenRoutes(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range subjectTokenRouteCases() {
+	for _, tt := range backendSubjectTokenRouteCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			ctx, reader := tt.setup(t)
-			s := NewOBOStrategy(oboMapEnv{}, WithUserCredentialReader(reader))
+			var opts []OBOOption
+			if reader != nil {
+				opts = append(opts, WithUserCredentialReader(reader))
+			}
+			s := NewOBOStrategy(oboMapEnv{}, opts...)
 			stub := &oboStubExchanger{token: "backend-token"}
 			s.buildExchanger = func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
 				return stub, nil
@@ -184,7 +189,7 @@ func TestOBOAuthenticate_SubjectTokenRoutes(t *testing.T) {
 			backendStrategy.OBO.SubjectTokenProviderName = tt.provider()
 			req, err := oboServeAuthenticate(ctx, t, s, backendStrategy)
 			tt.checkError(t, err)
-			if tt.wantErr != nil {
+			if tt.refused() {
 				assert.Zero(t, stub.calls, "subject lookup failures must not reach the exchanger")
 				assert.Empty(t, req.Header.Get("Authorization"))
 				return
@@ -557,6 +562,51 @@ func TestOBOStrategy_EmbedderLoggerAndGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOBOStrategy_CombinesAuditAndCredentialOptions proves NewOBOStrategy
+// accepts both WithOBOAudit and shared strategy Options (such as
+// WithUserCredentialReader) in the same call, and ignores nil options.
+func TestOBOStrategy_CombinesAuditAndCredentialOptions(t *testing.T) {
+	t.Parallel()
+
+	reader := delegatedReaderFunc(func(_ context.Context, userID, provider string) (*upstreamtoken.UpstreamCredential, error) {
+		assert.Equal(t, "user-123", userID)
+		assert.Equal(t, "entra", provider)
+		return &upstreamtoken.UpstreamCredential{AccessToken: "delegated-entra-token"}, nil
+	})
+	var auditBuf bytes.Buffer
+	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	stub := &oboStubExchanger{err: &entra.ExchangeError{
+		Kind:       entra.KindInteractionRequired,
+		OAuthError: "interaction_required",
+		HTTPStatus: http.StatusUnauthorized,
+	}}
+	s := NewOBOStrategy(
+		oboMapEnv{},
+		nil,
+		Option(nil),
+		WithOBOAudit(auditLogger, true),
+		WithUserCredentialReader(reader),
+	)
+	s.buildExchanger = func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+		return stub, nil
+	}
+
+	backend := validOBOStrategy()
+	backend.OBO.SubjectTokenProviderName = "entra"
+	identity := oboInboundIdentity("session-token")
+	identity.AdmissionRoute = auth.AdmissionRouteDelegated
+	identity.PlatformUserID = "user-123"
+	ctx := auth.WithIdentity(t.Context(), identity)
+
+	_, err := oboServeAuthenticate(ctx, t, s, backend)
+
+	require.ErrorIs(t, err, entra.ErrInteractionRequired)
+	assert.Equal(t, "delegated-entra-token", stub.lastUserToken)
+	assert.Contains(t, auditBuf.String(), obo.AuditEventType)
+	assert.Contains(t, auditBuf.String(), oboTestOID)
 }
 
 // TestOBOAuthenticate_ExchangeErrorMapping proves every exchange failure

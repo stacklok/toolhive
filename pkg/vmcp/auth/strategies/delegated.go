@@ -80,65 +80,108 @@ func (c *upstreamCredentials) apply(opts ...Option) {
 	}
 }
 
+type credentialUse int
+
+const (
+	useAccess credentialUse = iota
+	useSubject
+	useIDToken
+)
+
 func (c *upstreamCredentials) accessToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
+	return c.resolve(ctx, identity, provider, useAccess)
+}
+
+func (c *upstreamCredentials) subjectToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
+	return c.resolve(ctx, identity, provider, useSubject)
+}
+
+func (c *upstreamCredentials) idToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
+	return c.resolve(ctx, identity, provider, useIDToken)
+}
+
+func (c *upstreamCredentials) resolve(
+	ctx context.Context, identity *auth.Identity, provider string, use credentialUse,
+) (string, error) {
 	if identity == nil {
 		return "", errors.New("no identity for upstream token lookup")
 	}
 
-	// Only the delegated route reads through the reader; every other route,
-	// including unknown future ones, uses the identity's token map.
-	if identity.AdmissionRoute == auth.AdmissionRouteDelegated {
-		cred, err := c.readDelegatedCredential(ctx, identity, provider)
-		if err != nil {
-			return "", err
+	switch identity.AdmissionRoute {
+	case auth.AdmissionRouteDelegated:
+		if use == useSubject && provider == "" {
+			return inboundSubjectToken(identity)
 		}
+		return c.delegatedCredential(ctx, identity, provider, use)
+	case auth.AdmissionRouteUnspecified, auth.AdmissionRouteInteractive:
+		if use == useSubject && provider == "" {
+			return inboundSubjectToken(identity)
+		}
+		return mapCredential(identity, provider, use)
+	case auth.AdmissionRouteDirect:
+		ownProvider, ok := identity.DirectProvider()
+		if !ok {
+			return "", errors.New("direct identity has no admitted provider")
+		}
+		// With no provider named on the direct route, the incoming token is
+		// used as the subject token, matching the other routes.
+		if use == useSubject && provider == "" {
+			return inboundSubjectToken(identity)
+		}
+		if provider == ownProvider {
+			if use == useSubject {
+				return inboundSubjectToken(identity)
+			}
+			return "", fmt.Errorf("provider %q: %w", provider, authtypes.ErrDirectCredentialNotForwardable)
+		}
+		return mapCredential(identity, provider, use)
+	default:
+		return "", errors.New("unsupported admission route")
+	}
+}
+
+func (c *upstreamCredentials) delegatedCredential(
+	ctx context.Context, identity *auth.Identity, provider string, use credentialUse,
+) (string, error) {
+	cred, err := c.readDelegatedCredential(ctx, identity, provider)
+	if err != nil {
+		return "", err
+	}
+	switch use {
+	case useAccess, useSubject:
 		if cred.AccessToken == "" {
 			slog.WarnContext(ctx, "delegated credential lookup failed", "provider", provider, "reason", "empty_access_token")
 			return "", authtypes.ErrDelegatedCredentialUnavailable
 		}
 		return cred.AccessToken, nil
+	case useIDToken:
+		if !isUsableDelegatedIDToken(cred.IDToken, time.Now()) {
+			return "", authtypes.NewDelegatedAuthRequiredError(provider, upstreamtoken.ErrNeedsAuthorization)
+		}
+		return cred.IDToken, nil
+	default:
+		return "", errors.New("unsupported credential use")
 	}
-
-	token := identity.UpstreamTokens[provider]
-	if token == "" {
-		return "", fmt.Errorf("provider %q: %w", provider, authtypes.ErrUpstreamTokenNotFound)
-	}
-	return token, nil
 }
 
-// subjectToken uses the incoming token on every route when no provider is named.
-func (c *upstreamCredentials) subjectToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
-	if provider != "" {
-		return c.accessToken(ctx, identity, provider)
-	}
-	if identity == nil {
-		return "", errors.New("no identity for subject token lookup")
-	}
+func inboundSubjectToken(identity *auth.Identity) (string, error) {
 	if identity.Token == "" {
 		return "", errors.New("identity has no token")
 	}
 	return identity.Token, nil
 }
 
-func (c *upstreamCredentials) idToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
-	if identity == nil {
-		return "", errors.New("no identity for upstream token lookup")
+func mapCredential(identity *auth.Identity, provider string, use credentialUse) (string, error) {
+	var token string
+	switch use {
+	case useAccess, useSubject:
+		token = identity.UpstreamTokens[provider]
+	case useIDToken:
+		// The IdP checks expiration for ID tokens from the map.
+		token = identity.UpstreamIDTokens[provider]
+	default:
+		return "", errors.New("unsupported credential use")
 	}
-
-	if identity.AdmissionRoute == auth.AdmissionRouteDelegated {
-		cred, err := c.readDelegatedCredential(ctx, identity, provider)
-		if err != nil {
-			return "", err
-		}
-		if !isUsableDelegatedIDToken(cred.IDToken, time.Now()) {
-			return "", authtypes.NewDelegatedAuthRequiredError(provider, upstreamtoken.ErrNeedsAuthorization)
-		}
-		return cred.IDToken, nil
-	}
-
-	// Preserve identity-map behavior on all other routes, including the
-	// unspecified route. The IdP checks expiration there.
-	token := identity.UpstreamIDTokens[provider]
 	if token == "" {
 		return "", fmt.Errorf("provider %q: %w", provider, authtypes.ErrUpstreamTokenNotFound)
 	}

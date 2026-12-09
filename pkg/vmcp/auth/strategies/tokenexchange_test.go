@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/env/mocks"
 	"github.com/stacklok/toolhive/pkg/auth"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
@@ -420,17 +421,33 @@ func TestTokenExchangeStrategy_Authenticate(t *testing.T) {
 func TestTokenExchangeStrategy_SubjectTokenRoutes(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range subjectTokenRouteCases() {
+	for _, tt := range backendSubjectTokenRouteCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			ctx, reader := tt.setup(t)
-			s := NewTokenExchangeStrategy(createMockEnvReader(t), WithUserCredentialReader(reader))
+			actor := func() map[string]any { return map[string]any{"iss": "actor-issuer", "sub": "actor-subject"} }
+			var id *auth.Identity
+			if tt.admitDirect {
+				id, _ = auth.IdentityFromContext(ctx)
+				require.NotNil(t, id)
+				id.Claims["act"] = actor()
+				id.DelegationChain = audit.ParseDelegationChain(actor(), auth.DefaultMaxDelegationDepth)
+			}
+			var opts []Option
+			if reader != nil {
+				opts = append(opts, WithUserCredentialReader(reader))
+			}
+			s := NewTokenExchangeStrategy(createMockEnvReader(t), opts...)
 			var exchanges atomic.Int32
 			server := createSuccessfulTokenServer(t, "backend-token", func(t *testing.T, r *http.Request) {
 				t.Helper()
 				exchanges.Add(1)
-				assert.Equal(t, tt.wantToken, r.Form.Get("subject_token"))
+				assert.Equal(t, tt.wantToken, r.PostForm.Get("subject_token"))
+				if tt.admitDirect {
+					assert.False(t, r.PostForm.Has("actor_token"))
+					assert.False(t, r.PostForm.Has("actor_token_type"))
+				}
 				// The wire type does not change which credential is selected.
 				assert.Equal(t, "urn:ietf:params:oauth:token-type:id_token", r.Form.Get("subject_token_type"))
 			})
@@ -443,10 +460,14 @@ func TestTokenExchangeStrategy_SubjectTokenRoutes(t *testing.T) {
 
 			err := s.Authenticate(ctx, req, cfg)
 			tt.checkError(t, err)
-			if tt.wantErr != nil {
+			if tt.refused() {
 				assert.Zero(t, exchanges.Load())
 				assert.Empty(t, req.Header.Get("Authorization"))
 				return
+			}
+			if id != nil {
+				assert.Equal(t, actor(), id.Claims["act"])
+				assert.Equal(t, audit.ParseDelegationChain(actor(), auth.DefaultMaxDelegationDepth), id.DelegationChain)
 			}
 			assert.EqualValues(t, 1, exchanges.Load())
 			assert.Equal(t, "Bearer backend-token", req.Header.Get("Authorization"))

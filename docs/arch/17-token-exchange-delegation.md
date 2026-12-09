@@ -1504,9 +1504,14 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   `buildProvider` registers the grant with fosite in the first place — the two
   can't drift out of sync).
   `authorization_grant_profiles_supported` in the same two documents lists
-  `urn:ietf:params:oauth:grant-profile:wag` when at least one trusted issuer
-  accepts `wag` assertions, and is omitted otherwise. It is computed from the
-  same trusted issuers as the grant type. ID-JAG is not advertised.
+  `urn:ietf:params:oauth:grant-profile:id-jag` when at least one trusted issuer
+  accepts `id_jag` assertions, and `urn:ietf:params:oauth:grant-profile:wag` when
+  at least one trusted issuer accepts `wag` assertions. When both are accepted,
+  the order is `[id-jag, wag]`; when neither is accepted, the member is omitted.
+  The profiles are computed from the same trusted issuers as the grant type via
+  `IssuersAcceptingAssertionType`. Unset `accepted_assertion_types` defaults to
+  accepting `jwt_bearer` and `id_jag`; for plain RFC 7523 only, set
+  `accepted_assertion_types: [jwt_bearer]`.
 - **Validator sharing.** Whenever any trusted issuer is configured,
   `buildProvider` constructs a single `MultiIssuerTokenValidator`
   (`tokenexchange.NewSharedTrustedIssuerValidator`), holds it on the server, and

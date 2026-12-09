@@ -3035,12 +3035,22 @@ func (s *AuthenticationTokenLifespanRunConfig) SetRefreshTokenLifespan(val OptSt
 // Ref: #/components/schemas/AuthenticationTokenResponseMappingRunConfig
 type AuthenticationTokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath OptString `json:"scope_path"`
 }
 
@@ -5991,7 +6001,8 @@ type InstallSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force OptBool `json:"force"`
 	// Group is the group name to add the skill to after installation.
 	Group OptString `json:"group"`
@@ -6173,6 +6184,10 @@ func (*InstallSkillTooManyRequestsApplicationJSON) installSkillRes() {}
 type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
+
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
 
 // Instructions sets the instructions clients receive in the server's
 // initialize and server/discover results.

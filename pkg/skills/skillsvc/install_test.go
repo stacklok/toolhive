@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +20,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/groups"
 	groupmocks "github.com/stacklok/toolhive/pkg/groups/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	skillsmocks "github.com/stacklok/toolhive/pkg/skills/mocks"
 	"github.com/stacklok/toolhive/pkg/storage"
@@ -186,6 +188,173 @@ func TestInstallWithExtraction(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "sha256:new", result.Skill.Digest)
+	})
+
+	t.Run("digest change from another OCI repository conflicts without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:old",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(tempDir(t), "my-skill"), nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// No Update: the installed skill must be left untouched.
+
+		svc := New(store, WithPathResolver(pr))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/other/my-skill:v2",
+			LayerData: layerData,
+			Digest:    "sha256:new",
+		})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+		assert.Contains(t, err.Error(), `already installed from "ghcr.io/test/my-skill:v1"`)
+	})
+
+	t.Run("same digest from another OCI repository with a new client conflicts without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		pr.EXPECT().GetSkillPath("opencode", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "b"), nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// No Extract or Update: the record must keep its original source.
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(skillsmocks.NewMockInstaller(ctrl)))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/other/my-skill:v1",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Clients:   []string{"claude-code", "opencode"},
+		})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+		assert.Contains(t, err.Error(), `already installed from "ghcr.io/test/my-skill:v1"`)
+	})
+
+	t.Run("same digest from another OCI repository with metadata refresh conflicts without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// No Update: the record must keep its original source.
+
+		svc := New(store, WithPathResolver(pr))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:            "my-skill",
+			Reference:       "ghcr.io/other/my-skill:v1",
+			LayerData:       layerData,
+			Digest:          "sha256:abc",
+			RefreshMetadata: true,
+		})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	})
+
+	t.Run("same digest from another OCI repository is rewritten with force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+		inst := skillsmocks.NewMockInstaller(ctrl)
+
+		dirA := filepath.Join(t.TempDir(), "a")
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().ListSkillSupportingClients().Return([]string{"claude-code"})
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(dirA, nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		// Every client is already present, yet the content is written again
+		// and the record moves to the new source.
+		inst.EXPECT().Extract(layerData, dirA, true).Return(&skills.ExtractResult{SkillDir: dirA, Files: 1}, nil)
+		store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, sk skills.InstalledSkill) error {
+				assert.Equal(t, "ghcr.io/other/my-skill:v1", sk.Reference)
+				return nil
+			})
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(inst))
+		result, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/other/my-skill:v1",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Force:     true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ghcr.io/other/my-skill:v1", result.Skill.Reference)
+	})
+
+	t.Run("same digest from the same OCI repository adds a client", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		store := storemocks.NewMockSkillStore(ctrl)
+		pr := skillsmocks.NewMockPathResolver(ctrl)
+		inst := skillsmocks.NewMockInstaller(ctrl)
+
+		dirB := filepath.Join(t.TempDir(), "b")
+		existing := skills.InstalledSkill{
+			Metadata:  skills.SkillMetadata{Name: "my-skill"},
+			Reference: "ghcr.io/test/my-skill:v1",
+			Digest:    "sha256:abc",
+			Status:    skills.InstallStatusInstalled,
+			Clients:   []string{"claude-code"},
+		}
+		pr.EXPECT().GetSkillPath("claude-code", "my-skill", skills.ScopeUser, "").Return(filepath.Join(t.TempDir(), "a"), nil)
+		pr.EXPECT().GetSkillPath("opencode", "my-skill", skills.ScopeUser, "").Return(dirB, nil)
+		store.EXPECT().Get(gomock.Any(), "my-skill", skills.ScopeUser, "").Return(existing, nil)
+		inst.EXPECT().Extract(layerData, dirB, false).Return(&skills.ExtractResult{SkillDir: dirB, Files: 1}, nil)
+		store.EXPECT().Update(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, sk skills.InstalledSkill) error {
+				assert.Equal(t, "ghcr.io/test/my-skill:latest", sk.Reference)
+				assert.ElementsMatch(t, []string{"claude-code", "opencode"}, sk.Clients)
+				return nil
+			})
+
+		svc := New(store, WithPathResolver(pr), WithInstaller(inst))
+		_, err := svc.Install(t.Context(), skills.InstallOptions{
+			Name:      "my-skill",
+			Reference: "ghcr.io/test/my-skill:latest",
+			LayerData: layerData,
+			Digest:    "sha256:abc",
+			Clients:   []string{"claude-code", "opencode"},
+		})
+		require.NoError(t, err)
 	})
 
 	t.Run("unmanaged directory refused without force", func(t *testing.T) {
@@ -737,6 +906,54 @@ func TestInstallWithExtraction(t *testing.T) {
 		assert.ElementsMatch(t, []string{"opencode", "claude-code"}, result.Skill.Clients)
 	})
 }
+func TestSameInstallSource(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		existingRef string
+		newRef      string
+		want        bool
+	}{
+		{"git branch change in the same repository", "git://github.com/test/my-skill@main", "git://github.com/test/my-skill@v2.0.0", true},
+		{"git same repository and path", "git://github.com/test/repo#skills/my-skill", "git://github.com/test/repo@abc#skills/my-skill/", true},
+		{"git .git suffix is the same repository", "git://github.com/test/my-skill.git", "git://github.com/test/my-skill", true},
+		{"git different repository", "git://github.com/test/my-skill", "git://github.com/other/my-skill", false},
+		{"git different path in the same repository", "git://github.com/test/repo#a/my-skill", "git://github.com/test/repo#b/my-skill", false},
+		{"git and OCI", "git://github.com/test/my-skill", "ghcr.io/test/my-skill:v1", false},
+		{"OCI tag change in the same repository", "ghcr.io/test/my-skill:v1", "ghcr.io/test/my-skill:v2", true},
+		{"OCI digest pin of the same repository", "ghcr.io/test/my-skill:v1", "ghcr.io/test/my-skill@sha256:" + strings.Repeat("a", 64), true},
+		{"OCI different repository", "ghcr.io/test/my-skill:v1", "ghcr.io/other/my-skill:v1", false},
+		{"OCI different registry", "ghcr.io/test/my-skill:v1", "quay.io/test/my-skill:v1", false},
+		{"local builds with different tags", "my-skill:v1", "my-skill:dev", true},
+		{"local build and registry OCI", "my-skill:v1", "ghcr.io/test/my-skill:v1", false},
+		{"registry-qualified local build and local build", "ghcr.io/me/my-skill:v1", "my-skill:latest", true},
+		{"local build and registry-qualified local build", "my-skill:latest", "ghcr.io/me/my-skill:v1", true},
+		{"registry-qualified local build and remote OCI", "ghcr.io/me/my-skill:v1", "ghcr.io/test/my-skill:v1", false},
+		{"local build over registry OCI", "ghcr.io/test/my-skill:v1", "my-skill:dev", true},
+		{"registry-qualified local build over another repository", "ghcr.io/test/my-skill:v1", "ghcr.io/me/my-skill:v1", true},
+		{"remote OCI over a registry-qualified install of the same repository", "ghcr.io/me/my-skill:v1", "ghcr.io/me/my-skill:v2", true},
+		{"git trailing slash", "git://github.com/org/repo/", "git://github.com/org/repo", true},
+		{"git host and owner case", "git://GitHub.com/Org/Repo@v1", "git://github.com/org/repo@v2", true},
+		{"git case differs on unknown host", "git://git.example.com/Org/repo", "git://git.example.com/org/repo", false},
+		{"git different port on the same host", "git://git.example.com:8443/org/repo", "git://git.example.com/org/repo", false},
+		{"git default https port", "git://github.com:443/org/repo", "git://github.com/org/repo", true},
+		{"unknown existing reference", "", "ghcr.io/test/my-skill:v1", true},
+		{"unknown new reference", "ghcr.io/test/my-skill:v1", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// A new tag the store marks as a local build counts as local
+			// even when it is registry-qualified.
+			isLocalNew := func(ref string) bool {
+				return !oci.IsRegistryReference(ref) || ref == "ghcr.io/me/my-skill:v1"
+			}
+			assert.Equal(t, tt.want, sameInstallSourceWith(tt.existingRef, tt.newRef, isLocalNew))
+		})
+	}
+}
+
 func TestInstallAddsSkillToGroup(t *testing.T) {
 	t.Parallel()
 

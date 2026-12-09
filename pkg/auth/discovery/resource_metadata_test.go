@@ -136,6 +136,9 @@ func TestFetchResourceMetadata(t *testing.T) {
 
 			if tt.expectedError {
 				assert.Error(t, err)
+				if tt.name == "missing resource field" {
+					assert.ErrorIs(t, err, ErrResourceMismatch)
+				}
 			} else {
 				require.NoError(t, err)
 				if tt.validateFunc != nil && metadata != nil {
@@ -182,13 +185,15 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name           string
-		serverPath     string
-		serverResponse interface{}
-		serverStatus   int
-		contentType    string
-		expectedIssuer string
-		expectedError  bool
+		name               string
+		serverPath         string
+		serverResponse     interface{}
+		serverStatus       int
+		contentType        string
+		expectedIssuer     string
+		expectedScopes     []string
+		expectedGrantTypes []string
+		expectedError      bool
 		// expectedIssParam is the RFC 9207 flag. In both successful cases the
 		// claimed issuer publishes the same document itself, so the response
 		// issuer is the metadata issuer (see TestResponseIssuer).
@@ -201,11 +206,15 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				"issuer":                 "https://auth.example.com",
 				"authorization_endpoint": "https://auth.example.com/authorize",
 				"token_endpoint":         "https://auth.example.com/token",
+				"scopes_supported":       []string{"openid", "profile", "email", "offline_access"},
+				"grant_types_supported":  []string{"authorization_code", "refresh_token"},
 			},
-			serverStatus:   http.StatusOK,
-			contentType:    "application/json",
-			expectedIssuer: "https://auth.example.com",
-			expectedError:  false,
+			serverStatus:       http.StatusOK,
+			contentType:        "application/json",
+			expectedIssuer:     "https://auth.example.com",
+			expectedScopes:     []string{"openid", "profile", "email", "offline_access"},
+			expectedGrantTypes: []string{"authorization_code", "refresh_token"},
+			expectedError:      false,
 		},
 		{
 			name:       "authorization server with different issuer (Stripe case)",
@@ -291,11 +300,12 @@ func TestValidateAndDiscoverAuthServer(t *testing.T) {
 				assert.Error(t, err)
 			} else {
 				require.NoError(t, err)
-				if authInfo != nil {
-					assert.Equal(t, tt.expectedIssuer, authInfo.Issuer)
-					assert.Equal(t, tt.expectedIssuer, authInfo.ResponseIssuer)
-					assert.Equal(t, tt.expectedIssParam, authInfo.AuthorizationResponseIssParameterSupported)
-				}
+				require.NotNil(t, authInfo)
+				assert.Equal(t, tt.expectedIssuer, authInfo.Issuer)
+				assert.Equal(t, tt.expectedIssuer, authInfo.ResponseIssuer)
+				assert.Equal(t, tt.expectedIssParam, authInfo.AuthorizationResponseIssParameterSupported)
+				assert.Equal(t, tt.expectedScopes, authInfo.ScopesSupported)
+				assert.Equal(t, tt.expectedGrantTypes, authInfo.GrantTypesSupported)
 			}
 		})
 	}
@@ -597,6 +607,7 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 		expectedType             string
 		expectedRealm            string
 		expectedResourceMetadata string
+		expectedScope            string
 		expectedError            bool
 	}{
 		{
@@ -615,9 +626,25 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 			expectedError:            false,
 		},
 		{
+			name:                     "bearer with realm, resource_metadata, and scope",
+			header:                   `Bearer realm="https://auth.example.com", resource_metadata="https://resource.example.com/.well-known/oauth-protected-resource", scope="files:read openid"`,
+			expectedType:             "Bearer",
+			expectedRealm:            "https://auth.example.com",
+			expectedResourceMetadata: "https://resource.example.com/.well-known/oauth-protected-resource",
+			expectedScope:            "files:read openid",
+			expectedError:            false,
+		},
+		{
 			name:          "bearer with error and error_description",
 			header:        `Bearer error="invalid_token", error_description="The access token expired"`,
 			expectedType:  "Bearer",
+			expectedError: false,
+		},
+		{
+			name:          "bearer error_description containing scope= does not populate Scope",
+			header:        `Bearer error="insufficient_scope", error_description="missing scope=admin"`,
+			expectedType:  "Bearer",
+			expectedScope: "",
 			expectedError: false,
 		},
 	}
@@ -636,6 +663,7 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 				assert.Equal(t, tt.expectedType, authInfo.Type)
 				assert.Equal(t, tt.expectedRealm, authInfo.Realm)
 				assert.Equal(t, tt.expectedResourceMetadata, authInfo.ResourceMetadata)
+				assert.Equal(t, tt.expectedScope, authInfo.Scope)
 			}
 		})
 	}
@@ -680,6 +708,36 @@ func TestExtractParameter_EdgeCases(t *testing.T) {
 			paramName: "resource_metadata",
 			expected:  "https://example.com?param=value",
 		},
+		{
+			name:      "does not match parameter name inside quoted error_description",
+			params:    `error="invalid_token", error_description="missing scope=admin"`,
+			paramName: "scope",
+			expected:  "",
+		},
+		{
+			name:      "does not match comma-preceded parameter name inside quoted value",
+			params:    `error_description="missing, scope=admin"`,
+			paramName: "scope",
+			expected:  "",
+		},
+		{
+			name:      "skips quoted decoy with escaped quote and extracts real parameter",
+			params:    `error_description="missing \" scope=admin", scope="files:read"`,
+			paramName: "scope",
+			expected:  "files:read",
+		},
+		{
+			name:      "does not match suffix of another parameter name",
+			params:    `my_scope="fake", scope="real"`,
+			paramName: "scope",
+			expected:  "real",
+		},
+		{
+			name:      "extracts parameter directly after comma with no space",
+			params:    `realm="https://auth.example.com",scope="files:read"`,
+			paramName: "scope",
+			expected:  "files:read",
+		},
 	}
 
 	for _, tt := range tests {
@@ -717,4 +775,187 @@ func TestFetchResourceMetadata_BlockPrivateIPs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, meta)
 	assert.Equal(t, "https://resource.example.com", meta.Resource)
+}
+
+func TestFetchResourceMetadata_ResourceValidation(t *testing.T) {
+	t.Parallel()
+
+	const rootWellKnown = "/.well-known/oauth-protected-resource"
+	const pathWellKnown = "/.well-known/oauth-protected-resource/gw/mcp"
+
+	tests := []struct {
+		name              string
+		metadataPath      string
+		expectedResources []string
+		metadataResource  string
+		wantMismatch      bool
+	}{
+		{
+			name:              "exact resource match",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://api.example.com/gw/mcp"},
+			metadataResource:  "https://api.example.com/gw/mcp",
+		},
+		{
+			name:              "case-insensitive scheme and host with default port",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://API.Example.COM:443/gw/mcp"},
+			metadataResource:  "https://api.example.com/gw/mcp",
+		},
+		{
+			name:              "root well-known PRM with origin resource covers subpath endpoint",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/gw/mcp"},
+			metadataResource:  "https://api.example.com",
+		},
+		{
+			name:              "non-root PRM with origin resource rejected for subpath endpoint",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://api.example.com/gw/mcp"},
+			metadataResource:  "https://api.example.com",
+			wantMismatch:      true,
+		},
+		{
+			name:              "parent path prefix rejected for child endpoint",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://api.example.com/gw/mcp"},
+			metadataResource:  "https://api.example.com/gw",
+			wantMismatch:      true,
+		},
+		{
+			name:              "trailing slash in metadata resource matches path without trailing slash",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://api.example.com/mcp"},
+			metadataResource:  "https://api.example.com/mcp/",
+		},
+		{
+			name:              "trailing slash in target matches metadata resource without trailing slash",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://api.example.com/mcp/"},
+			metadataResource:  "https://api.example.com/mcp",
+		},
+		{
+			name:              "matches second expected resource (port-forward remoteURL + explicit --remote-auth-resource)",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"http://localhost:9000/mcp", "https://mcp.internal.example/mcp"},
+			metadataResource:  "https://mcp.internal.example/mcp",
+		},
+		{
+			name:              "matches first expected resource when second is a distinct RFC 8707 audience",
+			metadataPath:      pathWellKnown,
+			expectedResources: []string{"https://mcp.example.com/api", "api://vendor-audience"},
+			metadataResource:  "https://mcp.example.com/api",
+		},
+		{
+			name:              "missing resource field fails with ErrResourceMismatch",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/mcp"},
+			metadataResource:  "",
+			wantMismatch:      true,
+		},
+		{
+			name:              "two different resources on same host rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/api-a/mcp"},
+			metadataResource:  "https://api.example.com/api-b/mcp",
+			wantMismatch:      true,
+		},
+		{
+			name:              "path prefix without segment boundary rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/api2/mcp"},
+			metadataResource:  "https://api.example.com/api",
+			wantMismatch:      true,
+		},
+		{
+			name:              "more specific child resource rejected for parent target",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/api"},
+			metadataResource:  "https://api.example.com/api/mcp",
+			wantMismatch:      true,
+		},
+		{
+			name:              "different host rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api-a.example.com/mcp"},
+			metadataResource:  "https://api-b.example.com/mcp",
+			wantMismatch:      true,
+		},
+		{
+			name:              "different scheme rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/mcp"},
+			metadataResource:  "http://api.example.com/mcp",
+			wantMismatch:      true,
+		},
+		{
+			name:              "fragment in metadata resource rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/mcp"},
+			metadataResource:  "https://api.example.com/mcp#frag",
+			wantMismatch:      true,
+		},
+		{
+			name:              "dot-dot traversal segment in metadata resource rejected",
+			metadataPath:      rootWellKnown,
+			expectedResources: []string{"https://api.example.com/api-a/mcp"},
+			metadataResource:  "https://api.example.com/api-a/../api-b/mcp",
+			wantMismatch:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(auth.RFC9728AuthInfo{
+					Resource:             tc.metadataResource,
+					AuthorizationServers: []string{"https://auth.example.com"},
+					ScopesSupported:      []string{"files:read"},
+				})
+			}))
+			t.Cleanup(server.Close)
+
+			meta, err := FetchResourceMetadata(t.Context(), server.URL+tc.metadataPath, false, tc.expectedResources...)
+			if tc.wantMismatch {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrResourceMismatch)
+				assert.Nil(t, meta, "mismatched metadata must not be returned")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, meta)
+			assert.Equal(t, tc.metadataResource, meta.Resource)
+		})
+	}
+
+	t.Run("mismatch error redacts userinfo, path, and query credentials", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(auth.RFC9728AuthInfo{
+				Resource:             "https://other.example.com/meta-secret-path?meta_key=meta-secret",
+				AuthorizationServers: []string{"https://auth.example.com"},
+			})
+		}))
+		t.Cleanup(server.Close)
+
+		_, err := FetchResourceMetadata(
+			t.Context(),
+			server.URL+rootWellKnown,
+			false,
+			"https://user:topsecret@api.example.com/token-path?api_key=query-secret#frag",
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrResourceMismatch)
+		assert.Contains(t, err.Error(), "https://api.example.com")
+		assert.Contains(t, err.Error(), "https://other.example.com")
+		assert.NotContains(t, err.Error(), "topsecret")
+		assert.NotContains(t, err.Error(), "query-secret")
+		assert.NotContains(t, err.Error(), "token-path")
+		assert.NotContains(t, err.Error(), "meta-secret")
+	})
 }

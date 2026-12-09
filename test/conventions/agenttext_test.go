@@ -35,7 +35,8 @@ func agentTextFiles(t *testing.T, root string) []string {
 	t.Helper()
 	var files []string
 	for _, f := range gitFiles(t, root, "--cached", "--others", "--exclude-standard", "--", "CLAUDE.md", ".claude") {
-		if strings.HasSuffix(f, ".md") {
+		// An unstaged delete stays in the index; skip what is gone from disk.
+		if strings.HasSuffix(f, ".md") && exists(root, f) {
 			files = append(files, f)
 		}
 	}
@@ -78,7 +79,7 @@ func TestAgentTextReferencesExist(t *testing.T) {
 	}
 	agents := map[string]bool{}
 	for _, f := range agentFiles(t, root) {
-		agents[strings.TrimSuffix(path.Base(f), ".md")] = true
+		agents[strings.TrimSuffix(filepath.Base(f), ".md")] = true
 	}
 
 	for _, file := range agentTextFiles(t, root) {

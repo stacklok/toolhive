@@ -5,7 +5,7 @@ name: PR Description Lint
 
 on:
   pull_request:
-    types: [opened, edited, reopened]
+    types: [opened, edited, reopened, synchronize]
 
 concurrency:
   group: pr-description-lint-${{ github.event.pull_request.number }}
@@ -56,8 +56,15 @@ jobs:
                   fence = null;
                 }
               } else if (fence === null) {
-                detailsDepth += (line.match(/<details\b/gi) || []).length;
-                detailsDepth = Math.max(0, detailsDepth - (line.match(/<\/details>/gi) || []).length);
+                // Count only real block tags that open a line, outside inline
+                // code, so prose that mentions `<details>` changes nothing.
+                const tag = line.replace(/`[^`]*`/g, '').trim();
+                if (/^<details\b/i.test(tag)) {
+                  detailsDepth++;
+                }
+                if (/<\/details>\s*$/i.test(tag)) {
+                  detailsDepth = Math.max(0, detailsDepth - 1);
+                }
               }
               const heading = fence === null && detailsDepth === 0 && !marker && line.match(/^##\s+(.+?)\s*$/);
               if (heading) {

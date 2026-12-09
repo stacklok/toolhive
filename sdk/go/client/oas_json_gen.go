@@ -4942,6 +4942,16 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -4949,10 +4959,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 	}
 }
 
-var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes AuthenticationServerTokenExchangeJWTBearerSubjectBinding from json.
@@ -4991,6 +5002,25 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) Decode(d *jx.
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {
@@ -40290,6 +40320,16 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -40297,10 +40337,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes TokenExchangeJWTBearerSubjectBinding from json.
@@ -40339,6 +40380,25 @@ func (s *TokenExchangeJWTBearerSubjectBinding) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {

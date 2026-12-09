@@ -258,19 +258,7 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	// This ensures OIDC nonce validation cannot be accidentally skipped.
 	result, err := upstreamProvider.ExchangeCodeForIdentity(ctx, code, pending.UpstreamPKCEVerifier, pending.UpstreamNonce)
 	if err != nil {
-		if h.canSkipCallbackLeg(pending) {
-			// The detail may echo the upstream's response, so it stays at DEBUG; the
-			// skip itself is the operator-visible WARN, and its failure class says
-			// whether the token request or the identity check failed.
-			slog.Debug("skippable chain leg failed to exchange code or resolve identity",
-				"provider", pending.UpstreamProviderName, "error", err)
-			h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
-			return
-		}
-		slog.Error("failed to exchange code or resolve identity",
-			"error", err,
-		)
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
+		h.handleExchangeFailure(ctx, w, req, ar, pending, err)
 		return
 	}
 
@@ -321,8 +309,8 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 		subject = pending.ResolvedUserID
 		userName = pending.ResolvedUserName
 		userEmail = pending.ResolvedUserEmail
-		if !result.Synthetic {
-			h.userResolver.UpdateLastAuthenticated(ctx, providerID, providerSubject)
+		if !h.acceptCarriedUserLogin(ctx, w, ar, providerID, result, subject) {
+			return
 		}
 	}
 
@@ -386,6 +374,44 @@ func (h *Handler) CallbackHandler(w http.ResponseWriter, req *http.Request) {
 	}
 
 	h.continueChainOrComplete(ctx, w, req, ar, pending, sessionID, principal, nil)
+}
+
+// acceptCarriedUserLogin checks a later leg's login before any token write and,
+// when it is accepted, updates the login's last-authenticated time. A synthetic
+// login has no linked account and is accepted as is.
+//
+// nextMissingUpstream sends the browser back to the first upstream when its
+// stored token expired and could not be refreshed. That leg carries the user
+// the first leg resolved, so the account that signed in there must be linked to
+// that user. Only the first upstream links accounts to users, so logins at other
+// upstreams are not checked. The lookup never creates or replaces a user or a
+// link. On refusal it has already answered the request: access_denied for an
+// unlinked account or one linked to another user, server_error for a storage
+// failure.
+func (h *Handler) acceptCarriedUserLogin(ctx context.Context, w http.ResponseWriter,
+	ar fosite.AuthorizeRequester, providerID string, result *upstream.Identity, subject string) bool {
+	if result.Synthetic {
+		return true
+	}
+	if providerID == h.upstreams[0].Name {
+		user, err := h.userResolver.LookupUser(ctx, providerID, result.Subject)
+		switch {
+		case err == nil && user.ID == subject:
+			// The carried user's own account.
+		case err == nil || errors.Is(err, ErrNoLinkedUser):
+			slog.Warn("refused chain leg: the account at the first upstream is not linked to the carried user",
+				"provider_id", providerID)
+			h.provider.WriteAuthorizeError(ctx, w, ar,
+				fosite.ErrAccessDenied.WithHint("signed in with a different account than the one this authorization started with"))
+			return false
+		default:
+			slog.Error("failed to look up the linked user for a chain leg", "error", err)
+			h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError)
+			return false
+		}
+	}
+	h.userResolver.UpdateLastAuthenticated(ctx, providerID, result.Subject)
+	return true
 }
 
 // resolveRememberedUser handles a remembered approval before any token write. It
@@ -1390,10 +1416,10 @@ func (h *Handler) redirectToNextLeg(
 				"provider", next.provider, "error", err)
 			return false
 		}
-		slog.Error("failed to build next upstream authorization URL", "error", err)
 		// Preserve upstream tokens: failing to build the next leg's authorization URL does
-		// not invalidate the credentials collected so far. Fail authorization without deleting.
-		h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to build authorization URL"))
+		// not invalidate the credentials collected so far, also when the next upstream is
+		// an optional one that is still unavailable. Fail authorization without deleting.
+		h.provider.WriteAuthorizeError(ctx, w, ar, authorizationURLError(next.provider, err))
 		return true
 	}
 
@@ -1427,6 +1453,39 @@ func exchangeFailureClass(err error) string {
 		return legFailureIdentityResolution
 	}
 	return legFailureCodeExchange
+}
+
+// handleExchangeFailure answers a failed ExchangeCodeForIdentity on the
+// callback for pending's leg: it skips the leg when canSkipCallbackLeg allows
+// it, answers temporarily_unavailable when the leg's upstream is an optional
+// one this replica has not resolved yet, and server_error otherwise.
+func (h *Handler) handleExchangeFailure(
+	ctx context.Context,
+	w http.ResponseWriter,
+	req *http.Request,
+	ar fosite.AuthorizeRequester,
+	pending *storage.PendingAuthorization,
+	err error,
+) {
+	if h.canSkipCallbackLeg(pending) {
+		// The detail may echo the upstream's response, so it stays at DEBUG; the
+		// skip itself is the operator-visible WARN, and its failure class says
+		// whether the token request or the identity check failed.
+		slog.Debug("skippable chain leg failed to exchange code or resolve identity",
+			"provider", pending.UpstreamProviderName, "error", err)
+		h.skipFailedCallbackLeg(ctx, w, req, ar, pending, exchangeFailureClass(err))
+		return
+	}
+	// With shared storage, another replica may have sent the user to an
+	// optional upstream that this replica has not resolved yet.
+	if errors.Is(err, upstream.ErrUpstreamUnavailable) {
+		h.provider.WriteAuthorizeError(ctx, w, ar, unavailableUpstreamError(pending.UpstreamProviderName))
+		return
+	}
+	slog.Error("failed to exchange code or resolve identity",
+		"error", err,
+	)
+	h.provider.WriteAuthorizeError(ctx, w, ar, fosite.ErrServerError.WithHint("failed to exchange authorization code"))
 }
 
 // canSkipLeg reports whether a failure of provider may be skipped in the walk

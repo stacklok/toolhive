@@ -92,6 +92,9 @@ type redemption struct {
 	// authorization_details claim, nil when it carried none. The issued token
 	// carries them and the response echoes them.
 	authorizationDetails json.RawMessage
+	// scopes are granted on the issued token. Only WAG redemption sets them;
+	// nil grants none, as for plain JWT-bearer and ID-JAG redemptions.
+	scopes []string
 }
 
 // delegatedAccessMarkerCap is the longest lifetime of a token that carries the
@@ -145,6 +148,9 @@ func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d r
 		clientID = req.GetClient().GetID()
 	}
 	req.GrantAudience(d.resource)
+	for _, scope := range d.scopes {
+		req.GrantScope(scope)
+	}
 	req.SetSession(newRedemptionSession(d, clientID, expiresAt))
 	return nil
 }

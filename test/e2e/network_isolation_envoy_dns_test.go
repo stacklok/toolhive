@@ -141,12 +141,22 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 			"production bootstrap must snapshot the controlled bridge gateway")
 		Expect(string(bootstrap)).To(ContainSubstring("resolved_address_filter"))
 
+		// The egress proxy admits only clients on the workload's internal
+		// network, so the fixture joins that network too and the requests come
+		// from a client container on it.
 		fixtureContainer := "nie-envoy-dns-" + suffix
-		proxyPort := startEnvoyDNSFixture(fixtureContainer, networkName, dnsIP, bootstrapPath, envoyImage)
+		workloadNetwork := fmt.Sprintf("toolhive-%s-internal", workloadName)
+		proxyPort := startEnvoyDNSFixture(fixtureContainer, networkName, workloadNetwork, dnsIP, bootstrapPath, envoyImage)
+		proxy := envoyClient{client: startEnvoyDNSClient("nie-envoy-dns-client-"+suffix, workloadNetwork),
+			proxyURL: "http://" + fixtureContainer + ":3128"}
+
+		hostResponse := requestThroughEnvoy(proxyPort, fmt.Sprintf("http://safe.target.test:%d/", port))
+		Expect(hostResponse.err == nil && hostResponse.status == http.StatusForbidden).To(BeTrue(),
+			"a client outside the workload's internal network must be refused: %+v", hostResponse)
 
 		rebindURL := fmt.Sprintf("http://rebind.gateway.test:%d/", port)
 		Eventually(func() string {
-			response := requestThroughEnvoy(proxyPort, rebindURL)
+			response := proxy.get(rebindURL)
 			if response.err != nil || response.status != http.StatusOK {
 				return ""
 			}
@@ -155,7 +165,7 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 			"the initial CNAME chain must reach the safe container through Envoy")
 
 		staticURL := fmt.Sprintf("http://static.gateway.test:%d/", port)
-		staticResponse := requestThroughEnvoy(proxyPort, staticURL)
+		staticResponse := proxy.get(staticURL)
 		Expect(staticResponse.body).ToNot(ContainSubstring(gatewayMarker),
 			"a CNAME ending at the bridge gateway must never reach the gateway service")
 		Expect(staticResponse.err != nil || staticResponse.status != http.StatusOK).To(BeTrue(),
@@ -166,7 +176,7 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 		Expect(os.WriteFile(modePath, []byte("gateway\n"), 0o600)).To(Succeed())
 		gatewayReached := false
 		Eventually(func() bool {
-			response := requestThroughEnvoy(proxyPort, rebindURL)
+			response := proxy.get(rebindURL)
 			gatewayReached = gatewayReached || strings.Contains(response.body, gatewayMarker)
 			queryLog, readErr := os.ReadFile(queryLogPath)
 			if readErr != nil {
@@ -180,7 +190,7 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 			"a refreshed CNAME ending at the gateway must be filtered before Envoy connects")
 
 		Consistently(func() bool {
-			return strings.Contains(requestThroughEnvoy(proxyPort, rebindURL).body, gatewayMarker)
+			return strings.Contains(proxy.get(rebindURL).body, gatewayMarker)
 		}, 5*time.Second, time.Second).Should(BeFalse(),
 			"the gateway must remain unreachable after the rebinding answer enters the DNS cache")
 		Expect(dockerLogCount(gatewayContainer, "ACCEPT "+gatewayMarker)).To(Equal(gatewayAcceptBaseline),
@@ -203,11 +213,12 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 		Expect(string(allowBootstrap)).ToNot(ContainSubstring("resolved_address_filter"),
 			"the explicit gateway opt-in must omit resolved-address filtering")
 		allowFixture := "nie-envoy-dns-allow-" + suffix
-		allowProxyPort := startEnvoyDNSFixture(
-			allowFixture, networkName, dnsIP, allowBootstrapPath, allowEnvoyImage,
-		)
+		allowNetwork := fmt.Sprintf("toolhive-%s-internal", allowWorkload)
+		startEnvoyDNSFixture(allowFixture, networkName, allowNetwork, dnsIP, allowBootstrapPath, allowEnvoyImage)
+		allowProxy := envoyClient{client: startEnvoyDNSClient("nie-envoy-dns-allow-client-"+suffix, allowNetwork),
+			proxyURL: "http://" + allowFixture + ":3128"}
 		Eventually(func() string {
-			response := requestThroughEnvoy(allowProxyPort, staticURL)
+			response := allowProxy.get(staticURL)
 			if response.err != nil || response.status != http.StatusOK {
 				return ""
 			}
@@ -305,14 +316,60 @@ func inspectEnvoyFixture(containerName string) (string, string) {
 	return "", ""
 }
 
-func startEnvoyDNSFixture(name, networkName, dnsIP, bootstrapPath, image string) int {
+// startEnvoyDNSFixture runs a production bootstrap on the controlled DNS
+// network and joins it to the workload's internal network, whose clients the
+// egress listener admits. It returns the host port the listener is published
+// on, through which requests arrive from outside that network.
+func startEnvoyDNSFixture(name, networkName, workloadNetwork, dnsIP, bootstrapPath, image string) int {
 	output, err := dockerE2EOutput(90*time.Second, "run", "-d", "--rm", "--name", name,
 		"--network", networkName, "--dns", dnsIP, "-p", "127.0.0.1::3128",
 		"--mount", "type=bind,source="+bootstrapPath+",target=/etc/envoy/envoy.json,readonly",
 		image, "-c", "/etc/envoy/envoy.json")
 	ExpectWithOffset(1, err).ToNot(HaveOccurred(), "start controlled Envoy fixture: %s", output)
 	DeferCleanup(func() { _, _ = dockerE2EOutput(30*time.Second, "rm", "-f", name) })
+	output, err = dockerE2EOutput(30*time.Second, "network", "connect", workloadNetwork, name)
+	ExpectWithOffset(1, err).ToNot(HaveOccurred(), "join Envoy fixture to %s: %s", workloadNetwork, output)
 	return publishedDockerPort(name, "3128/tcp")
+}
+
+// startEnvoyDNSClient starts an idle container on the workload's internal
+// network, from which envoyClient sends requests.
+func startEnvoyDNSClient(name, workloadNetwork string) string {
+	output, err := dockerE2EOutput(90*time.Second, "run", "-d", "--rm", "--name", name,
+		"--network", workloadNetwork, images.NetworkFixtureImage, "sleep", "infinity")
+	ExpectWithOffset(1, err).ToNot(HaveOccurred(), "start client on %s: %s", workloadNetwork, output)
+	DeferCleanup(func() { _, _ = dockerE2EOutput(30*time.Second, "rm", "-f", name) })
+	return name
+}
+
+// proxiedGetScript prints the status line and body of a GET through an HTTP
+// proxy, including error responses.
+const proxiedGetScript = `
+import sys, urllib.error, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": sys.argv[1]}))
+try:
+    response = opener.open(sys.argv[2], timeout=5)
+except urllib.error.HTTPError as error:
+    response = error
+print(response.status)
+print(response.read().decode(errors="replace"), end="")
+`
+
+// envoyClient sends requests through the fixture from a container on the
+// workload's internal network.
+type envoyClient struct {
+	client   string
+	proxyURL string
+}
+
+func (c envoyClient) get(target string) envoyProxyResponse {
+	output, err := dockerE2EOutput(20*time.Second, "exec", c.client, "python", "-c", proxiedGetScript, c.proxyURL, target)
+	if err != nil {
+		return envoyProxyResponse{err: fmt.Errorf("%w: %s", err, output)}
+	}
+	statusLine, body, _ := strings.Cut(string(output), "\n")
+	status, err := strconv.Atoi(strings.TrimSpace(statusLine))
+	return envoyProxyResponse{status: status, body: body, err: err}
 }
 
 func publishedDockerPort(containerName, containerPort string) int {

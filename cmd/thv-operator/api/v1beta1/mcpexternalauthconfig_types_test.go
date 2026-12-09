@@ -1242,12 +1242,24 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 	t.Parallel()
 
 	const selfIssuer = "https://auth.example.com"
-	grant := func(types []JWTBearerAssertionType, audiences []string) JWTBearerGrantConfig {
+	subjectBindings := []JWTBearerSubjectBinding{{
+		Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+	}}
+	claimBindings := func(name string) []JWTBearerSubjectBinding {
+		return []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: name, Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+	}
+	scopedBindings := []JWTBearerSubjectBinding{{
+		Subject: "workload", AllowedResources: []string{"https://mcp.example.com"}, Scopes: []string{"tickets:read"},
+	}}
+	grant := func(
+		types []JWTBearerAssertionType, audiences []string, bindings []JWTBearerSubjectBinding,
+	) JWTBearerGrantConfig {
 		return JWTBearerGrantConfig{
-			MaxAssertionAge: &metav1.Duration{Duration: time.Minute},
-			SubjectBindings: []JWTBearerSubjectBinding{{
-				Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
-			}},
+			MaxAssertionAge:        &metav1.Duration{Duration: time.Minute},
+			SubjectBindings:        bindings,
 			AcceptedAssertionTypes: types,
 			AcceptedAudiences:      audiences,
 		}
@@ -1268,10 +1280,16 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 	}
 
 	idJAG := []JWTBearerAssertionType{JWTBearerAssertionTypeIDJAG}
+	wag := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	wagJWTBearer := []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeWAG}
+	acme := &JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
 	tests := []struct {
 		name      string
 		types     []JWTBearerAssertionType
 		audiences []string
+		bindings  []JWTBearerSubjectBinding
+		tenant    *JWTBearerClaimMatch
+		single    bool
 		wantErr   string
 	}{
 		{name: "id_jag without issuer audience rejected", types: idJAG, audiences: []string{"https://other.example.com"},
@@ -1281,6 +1299,35 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 		{name: "unsupported assertion type rejected", types: []JWTBearerAssertionType{"bogus"},
 			wantErr: "unsupported value"},
 		{name: "unset assertion types keep prior behavior", audiences: []string{"https://other.example.com"}},
+		{name: "wag with claim binding and tenant claim accepted", types: wag, bindings: claimBindings("roles"), tenant: acme},
+		{name: "wag with single tenant issuer accepted", types: wag, single: true},
+		{name: "jwt_bearer and wag with single tenant issuer accepted", types: wagJWTBearer, single: true},
+		{name: "wag without tenancy rejected by Go validation when CEL is bypassed", types: wag,
+			wantErr: "must set tenant_claim"},
+		{name: "jwt_bearer and wag without tenancy rejected", types: wagJWTBearer, wantErr: "must set tenant_claim"},
+		{name: "tenant claim with single tenant issuer rejected", types: wag, tenant: acme, single: true,
+			wantErr: "must not set both tenant_claim and single_tenant_issuer"},
+		{name: "tenant claim with jwt_bearer and wag rejected", types: wagJWTBearer, tenant: acme,
+			wantErr: "tenant_claim requires accepted_assertion_types [wag]"},
+		{name: "single tenant issuer without wag rejected", types: idJAG, single: true,
+			wantErr: "single_tenant_issuer requires wag"},
+		{name: "reserved tenant claim name rejected", types: wag, tenant: &JWTBearerClaimMatch{Name: "sub", Value: "acme"},
+			wantErr: `tenant_claim name "sub" is reserved`},
+		{name: "empty tenant claim value rejected", types: wag, tenant: &JWTBearerClaimMatch{Name: "tenant"},
+			wantErr: "tenant_claim.value is required"},
+		{name: "binding on the tenant claim name rejected", types: wag, bindings: claimBindings("tenant"), tenant: acme,
+			wantErr: `selects on the tenant claim "tenant"`},
+		{name: "jwt_bearer with claim binding rejected",
+			types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, bindings: claimBindings("roles"),
+			wantErr: "require accepted_assertion_types [wag]"},
+		{name: "wag with binding scopes accepted", types: wag, bindings: scopedBindings, single: true},
+		{name: "jwt_bearer with binding scopes rejected",
+			types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, bindings: scopedBindings,
+			wantErr: "scopes require accepted_assertion_types [wag]"},
+		{name: "unset assertion types with binding scopes rejected", bindings: scopedBindings,
+			wantErr: "scopes require accepted_assertion_types [wag]"},
+		{name: "reserved claim name rejected", types: wag, bindings: claimBindings("nickname"), tenant: acme,
+			wantErr: `claim name "nickname" is reserved`},
 	}
 
 	for _, tt := range tests {
@@ -1288,7 +1335,14 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 			shape := map[bool]string{false: "legacy", true: "canonical"}[canonical]
 			t.Run(shape+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
-				config := newConfig(canonical, grant(tt.types, tt.audiences))
+				bindings := tt.bindings
+				if bindings == nil {
+					bindings = subjectBindings
+				}
+				g := grant(tt.types, tt.audiences, bindings)
+				g.TenantClaim = tt.tenant
+				g.SingleTenantIssuer = tt.single
+				config := newConfig(canonical, g)
 				err := config.ValidateInboundGrants()
 				if tt.wantErr == "" {
 					require.NoError(t, err)
@@ -1323,6 +1377,92 @@ func TestBuildJWTBearerGrantPolicy_AssertionTypes(t *testing.T) {
 			assert.Empty(t, policy.MaxAssertionAge, "nil maxAssertionAge must not panic")
 		})
 	}
+}
+
+func TestBuildJWTBearerGrantPolicy_Tenancy(t *testing.T) {
+	t.Parallel()
+
+	grant := &JWTBearerGrantConfig{
+		AcceptedAssertionTypes: []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+		TenantClaim:            &JWTBearerClaimMatch{Name: "tenant", Value: "acme"},
+	}
+	policy := BuildJWTBearerGrantPolicy(grant)
+	require.NotNil(t, policy.TenantClaim)
+	assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}, *policy.TenantClaim)
+	assert.False(t, policy.SingleTenantIssuer)
+
+	grant.TenantClaim.Name = "mutated"
+	assert.Equal(t, "tenant", policy.TenantClaim.Name, "the policy must not share the CRD's pointer")
+
+	single := BuildJWTBearerGrantPolicy(&JWTBearerGrantConfig{SingleTenantIssuer: true})
+	assert.True(t, single.SingleTenantIssuer)
+	assert.Nil(t, single.TenantClaim)
+}
+
+func TestBuildJWTBearerSubjectBindings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil input yields empty non-nil slice", func(t *testing.T) {
+		t.Parallel()
+		got := BuildJWTBearerSubjectBindings(nil)
+		require.NotNil(t, got)
+		assert.Empty(t, got)
+	})
+
+	t.Run("subject binding", func(t *testing.T) {
+		t.Parallel()
+		got := BuildJWTBearerSubjectBindings([]JWTBearerSubjectBinding{{
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}})
+		assert.Equal(t, []tokenexchange.JWTBearerSubjectBinding{{
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}}, got)
+		assert.Nil(t, got[0].Claim)
+	})
+
+	t.Run("claim binding copies into a fresh pointer", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		require.Len(t, got, 1)
+		require.NotNil(t, got[0].Claim)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"}, *got[0].Claim)
+		assert.Empty(t, got[0].Subject)
+	})
+
+	t.Run("scopes are copied without aliasing", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+			Scopes:           []string{"tickets:read", "comments:write"},
+		}, {
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		require.Len(t, got, 2)
+		assert.Equal(t, []string{"tickets:read", "comments:write"}, got[0].Scopes)
+		assert.Empty(t, got[1].Scopes)
+		in[0].Scopes[0] = "mutated"
+		assert.Equal(t, []string{"tickets:read", "comments:write"}, got[0].Scopes)
+	})
+
+	t.Run("mutating the input afterwards leaves the output unchanged", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		in[0].AllowedResources[0] = "https://mutated.example.com"
+		in[0].Claim.Name = "mutated"
+		in[0].Claim.Value = "mutated"
+		assert.Equal(t, []string{"https://mcp.example.com"}, got[0].AllowedResources)
+		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"}, *got[0].Claim)
+	})
 }
 
 func TestEmbeddedAuthServerConfig_ValidateInboundGrants_DuplicateCredentialIssuerRedaction(t *testing.T) {

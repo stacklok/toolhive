@@ -30,11 +30,19 @@ const testGatewayIP = "172.17.0.1"
 
 var testGatewayIPs = []netip.Addr{netip.MustParseAddr(testGatewayIP)}
 
+// testInternalSubnets stands in for the subnets of a workload's internal
+// network.
+var testInternalSubnets = []netip.Prefix{netip.MustParsePrefix("172.30.0.0/16")}
+
+// testIngressToken stands in for a deployment's ingress token.
+const testIngressToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // Compile-time assertion: envoyProxy must satisfy networkProxy.
 var _ networkProxy = (*envoyProxy)(nil)
 
 // findRBACFilter walks the HTTP filters inside the first HCM in a listener's
-// first filter chain and returns the first RBAC filter with action == "ALLOW".
+// first filter chain and returns the first RBAC filter with action == "ALLOW",
+// other than the egress client filter (buildWorkloadClientRBAC).
 // It returns nil if no matching filter is found.
 func findRBACFilter(listener envoyListener) *envoyHTTPRBAC {
 	if len(listener.FilterChains) == 0 {
@@ -50,7 +58,10 @@ func findRBACFilter(listener envoyListener) *envoyHTTPRBAC {
 	}
 	for _, f := range hcm.HTTPFilters {
 		rbac, ok := f.TypedConfig.(*envoyHTTPRBAC)
-		if ok && rbac.Rules.Action == "ALLOW" {
+		if !ok || rbac.Rules.Action != "ALLOW" {
+			continue
+		}
+		if _, client := rbac.Rules.Policies[workloadPolicy]; !client {
 			return rbac
 		}
 	}
@@ -458,9 +469,10 @@ func TestBuildIngressListener_PortAndHostGating(t *testing.T) {
 			wantDomains:       []string{`"*"`},
 		},
 		{
-			// No inbound AllowHost → wildcard virtual host. This is safe because
-			// the ingress listener is bound to 127.0.0.1 on the host, so only the
-			// local proxy runner can reach it regardless of the vhost domain.
+			// No inbound AllowHost → wildcard virtual host. The 127.0.0.1 host
+			// binding keeps other machines out; every other client without the
+			// proxy runner's ingress token is refused by the token RBAC filter,
+			// not by the vhost domain.
 			name: "nil permissions defaults to wildcard virtual host",
 			spec: proxySpec{
 				WorkloadName:  "tool",
@@ -573,6 +585,25 @@ func TestBuildEgressCluster_DFPConfig(t *testing.T) {
 	assert.Nil(t, allowDFP.DNSCacheConfig.ResolvedAddressFilter)
 }
 
+// TestBuildEgressHTTPFilters_RefusesOtherClientsFirst verifies that the first
+// egress filter admits only clients whose socket address is on the workload's
+// internal network, so no other container can use the proxy.
+func TestBuildEgressHTTPFilters_RefusesOtherClientsFirst(t *testing.T) {
+	t.Parallel()
+
+	filters := buildEgressHTTPFilters(proxySpec{GatewayIPs: testGatewayIPs, InternalSubnets: testInternalSubnets})
+	rbac, ok := filters[0].TypedConfig.(*envoyHTTPRBAC)
+	require.True(t, ok)
+	require.Equal(t, "ALLOW", rbac.Rules.Action)
+	require.Len(t, rbac.Rules.Policies, 1)
+	raw, err := json.Marshal(rbac.Rules.Policies[workloadPolicy])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"permissions": [{"any": true}],
+		"principals": [{"direct_remote_ip": {"address_prefix": "172.30.0.0", "prefix_len": 16}}]
+	}`, string(raw))
+}
+
 // TestWriteEnvoyBootstrap_FileMode verifies that writeEnvoyBootstrap writes a
 // valid JSON bootstrap file at mode 0644.
 func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
@@ -586,7 +617,7 @@ func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, path, "returned path must be non-empty")
 
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeIngressConfig(path) })
 
 	// File must exist and be readable.
 	info, err := os.Stat(path)
@@ -595,7 +626,7 @@ func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
 	// Mode must be 0644: world-readable so the Envoy distroless container
 	// (UID 101) can read the bind-mounted file on Linux Docker Engine, where
 	// strict POSIX permissions prevent a different UID from reading 0600 files.
-	// The bootstrap contains no secrets, so world-readable is safe.
+	// The bootstrap holds the ingress token, so its directory is private.
 	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(),
 		"bootstrap file must be written at mode 0644")
 
@@ -622,7 +653,7 @@ func TestEnvoyAdmin_Absent(t *testing.T) {
 	path, err := writeEnvoyBootstrap(b)
 	require.NoError(t, err)
 	require.NotEmpty(t, path)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeIngressConfig(path) })
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -745,7 +776,7 @@ func TestEnvoyBootstrap_ValidatesAgainstRealEnvoy(t *testing.T) {
 			name: "allowlist + gateway deny + ingress",
 			spec: proxySpec{
 				WorkloadName: "demo", TransportType: "streamable-http", UpstreamPort: 8080,
-				GatewayIPs: gateways,
+				GatewayIPs: gateways, IngressToken: testIngressToken, InternalSubnets: testInternalSubnets,
 				Permissions: &permissions.NetworkPermissions{
 					Outbound: &permissions.OutboundNetworkPermissions{AllowHost: []string{"example.com", ".github.com"}},
 					Inbound:  &permissions.InboundNetworkPermissions{AllowHost: []string{"app.internal"}},
@@ -756,8 +787,9 @@ func TestEnvoyBootstrap_ValidatesAgainstRealEnvoy(t *testing.T) {
 			name: "allow-docker-gateway + insecure-allow-all + stdio (egress only)",
 			spec: proxySpec{
 				WorkloadName: "demo", TransportType: "stdio", AllowDockerGateway: true,
-				GatewayIPs:  gateways,
-				Permissions: &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true}},
+				GatewayIPs:      gateways,
+				InternalSubnets: testInternalSubnets,
+				Permissions:     &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true}},
 			},
 		},
 	}
@@ -828,11 +860,13 @@ func TestEnvoyProxy_SetupOrchestration(t *testing.T) {
 			e := &envoyProxy{client: c}
 
 			spec := proxySpec{
-				WorkloadName:  "app",
-				TransportType: tt.transport,
-				UpstreamPort:  tt.upstreamPort,
-				GatewayIPs:    testGatewayIPs,
-				Endpoints:     map[string]*network.EndpointSettings{},
+				WorkloadName:    "app",
+				TransportType:   tt.transport,
+				UpstreamPort:    tt.upstreamPort,
+				GatewayIPs:      testGatewayIPs,
+				IngressToken:    testIngressToken,
+				InternalSubnets: testInternalSubnets,
+				Endpoints:       map[string]*network.EndpointSettings{},
 			}
 
 			// SetupEgress must NOT create the container — it only returns env vars.
@@ -888,11 +922,13 @@ func TestEnvoyProxy_SetupIngress_ConcurrentSameUpstreamPort(t *testing.T) {
 				imageManager: &fakeImageManager{availableImages: map[string]struct{}{defaultEnvoyImage: {}}},
 			}}
 			spec := proxySpec{
-				WorkloadName:  fmt.Sprintf("app-%d", idx),
-				TransportType: "streamable-http",
-				UpstreamPort:  upstreamPort,
-				GatewayIPs:    testGatewayIPs,
-				Endpoints:     map[string]*network.EndpointSettings{},
+				WorkloadName:    fmt.Sprintf("app-%d", idx),
+				TransportType:   "streamable-http",
+				UpstreamPort:    upstreamPort,
+				GatewayIPs:      testGatewayIPs,
+				IngressToken:    testIngressToken,
+				InternalSubnets: testInternalSubnets,
+				Endpoints:       map[string]*network.EndpointSettings{},
 			}
 			port, err := e.SetupIngress(t.Context(), spec, egressResult{})
 			ports[idx] = port
@@ -1306,4 +1342,28 @@ func TestEnvoyGatewayAllowUsesSameAddressSetAsDeny(t *testing.T) {
 		assert.Truef(t, authorityMatched(deny, authority), "deny must match %q", authority)
 		assert.Truef(t, authorityMatched(allow, authority), "opt-in allow must match %q", authority)
 	}
+}
+
+// TestEnvoyIngressRequiresRunnerToken verifies that the ingress listener
+// refuses requests without the deployment's ingress token before routing
+// them, and strips the header before the MCP server.
+func TestEnvoyIngressRequiresRunnerToken(t *testing.T) {
+	t.Parallel()
+
+	spec := proxySpec{WorkloadName: "app", TransportType: "sse", UpstreamPort: 8080, IngressToken: testIngressToken}
+	hcm := buildIngressListener(spec, 18080).FilterChains[0].Filters[0].TypedConfig.(*envoyHCM)
+
+	require.Len(t, hcm.HTTPFilters, 2)
+	tokenFilter, ok := hcm.HTTPFilters[0].TypedConfig.(*envoyHTTPRBAC)
+	require.True(t, ok, "the token filter must run before the router")
+	require.Equal(t, "ALLOW", tokenFilter.Rules.Action)
+	require.Len(t, tokenFilter.Rules.Policies, 1)
+	policy, ok := tokenFilter.Rules.Policies[runnerPolicy]
+	require.True(t, ok)
+	assert.Equal(t, []envoyPrincipal{{Any: true}}, policy.Principals)
+	assert.Equal(t, []envoyPermission{{Header: &envoyHeaderMatcher{
+		Name:        "x-toolhive-ingress-token",
+		StringMatch: &envoyStringMatch{Exact: testIngressToken},
+	}}}, policy.Permissions)
+	assert.Equal(t, []string{"x-toolhive-ingress-token"}, hcm.RouteConfig.VirtualHosts[0].RequestHeadersToRemove)
 }

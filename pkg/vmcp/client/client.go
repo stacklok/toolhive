@@ -564,7 +564,7 @@ func (h *httpBackendClient) newStreamableHTTPClient(
 		// the call, so aggregation/list/read/prompt/complete must not enable it.
 		transportOpts = append(transportOpts, transport.WithContinuousListening())
 		return client.NewStreamableHttpClientWithOpts(
-			target.BaseURL, transportOpts, forwardingClientOptions(ctx, fwd),
+			target.BaseURL, transportOpts, forwardingClientOptions(ctx, fwd, target.WorkloadID),
 		)
 	}
 	return client.NewStreamableHttpClient(target.BaseURL, transportOpts...)
@@ -596,7 +596,7 @@ func (*httpBackendClient) newSSEClient(
 		// NewSSEMCPClient accepts only transport options, so the client options
 		// are applied post-construction; both run before the caller's Initialize,
 		// which is what the handlers' capability declaration requires.
-		for _, opt := range forwardingClientOptions(ctx, fwd) {
+		for _, opt := range forwardingClientOptions(ctx, fwd, target.WorkloadID) {
 			opt(c)
 		}
 	}

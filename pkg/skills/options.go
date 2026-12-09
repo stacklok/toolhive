@@ -28,7 +28,8 @@ type InstallOptions struct {
 	// Clients lists target clients (e.g., "claude-code"). Empty means every
 	// skill-supporting client detected on this host.
 	Clients []string `json:"clients,omitempty"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force bool `json:"force,omitempty"`
 	// ProjectRoot is the project root path for project-scoped installs.
 	ProjectRoot string `json:"project_root,omitempty"`

@@ -253,6 +253,15 @@ type Resolution struct {
 	// compute age against dcrStaleAgeThreshold and emit a warn log when a
 	// cached registration exceeds the threshold.
 	CreatedAt time.Time
+
+	// Scopes is the RFC 7591 §3.2.1 "scope" granted to the client in the
+	// registration response, if returned by the authorization server. Nil when
+	// omitted by the server (or loaded from a durable CredentialStore that does
+	// not persist registration scopes). Callers running an authorization flow
+	// immediately after DCR can intersect requested scopes with this list so a
+	// server that narrowed registration scopes does not reject /authorize with
+	// invalid_scope.
+	Scopes []string
 }
 
 // Step identifiers for structured error logs emitted by the caller of
@@ -700,7 +709,7 @@ func checkAuthoritativeResolution(
 	// The authoritative row can be a concurrent claimant's stable-but-expired
 	// registration: when both the existing stored row and this replica's
 	// fresh registration are already expired, dcrClaimOrReturnWinner
-	// (pkg/authserver/storage/redis.go) deliberately returns the existing
+	// (pkg/authserver/storage/redisstore/redis.go) deliberately returns the existing
 	// row without error rather than retrying forever. That's the right call
 	// at the storage layer, but "expired means unusable" is DCR policy, not
 	// storage policy, so it belongs here: treat an already-expired
@@ -794,7 +803,7 @@ func LogStepError(upstreamName string, err error) {
 // Scope: the regex matches http://, https://, redis://, and rediss://
 // schemes (case-insensitively per RFC 3986 §3.1). The redis schemes are
 // included because the embedded-authserver DCR path persists through
-// pkg/authserver/storage/redis.go and a redis-go error chain on the
+// pkg/authserver/storage/redisstore/redis.go and a redis-go error chain on the
 // Get/Put critical path can embed a sentinel/cluster URL with
 // credentials. Other schemes (file://, postgres://, smtp://, raw
 // host:port) are NOT sanitised; if a future call site flows error
@@ -1119,6 +1128,7 @@ func buildResolution(
 		ClientIDIssuedAt:        epochSecondsToTime(response.ClientIDIssuedAt),
 		ClientSecretExpiresAt:   epochSecondsToTime(derefInt64(response.ClientSecretExpiresAt)),
 		CreatedAt:               time.Now(),
+		Scopes:                  slices.Clone([]string(response.Scopes)),
 	}
 }
 

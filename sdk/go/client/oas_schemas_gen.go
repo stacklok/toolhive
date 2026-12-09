@@ -68,9 +68,9 @@ type AuditConfig struct {
 	MaxDataSize OptInt `json:"maxDataSize"`
 	// MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
 	// recorded in an audit event's delegation chain. Deeper chains are
-	// truncated (marked with truncated=true). Defaults to 10 when unset.
+	// truncated (marked with truncated=true). Defaults to 16 when unset.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=10
+	// +kubebuilder:default=16
 	// +optional.
 	MaxDelegationDepth OptInt `json:"maxDelegationDepth"`
 }
@@ -2761,7 +2761,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptS
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -2772,6 +2776,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedRes
 // GetClaim returns the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -2787,6 +2796,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetAllowedRes
 // SetClaim sets the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -3035,12 +3049,22 @@ func (s *AuthenticationTokenLifespanRunConfig) SetRefreshTokenLifespan(val OptSt
 // Ref: #/components/schemas/AuthenticationTokenResponseMappingRunConfig
 type AuthenticationTokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath OptString `json:"scope_path"`
 }
 
@@ -3098,6 +3122,12 @@ type AuthenticationUpstreamRunConfig struct {
 	Name         OptString                                `json:"name"`
 	OAuth2Config OptAuthenticationOAuth2UpstreamRunConfig `json:"oauth2_config"`
 	OidcConfig   OptAuthenticationOIDCUpstreamRunConfig   `json:"oidc_config"`
+	// Required controls whether this upstream must be reachable at startup.
+	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+	// other than the first start unavailable while its discovery is retried in
+	// the background; see "Optional Upstreams at Startup" in
+	// docs/arch/10-virtual-mcp-architecture.md.
+	Required OptBool `json:"required"`
 	// Type specifies the provider type: "oidc" or "oauth2".
 	Type OptString `json:"type"`
 }
@@ -3120,6 +3150,11 @@ func (s *AuthenticationUpstreamRunConfig) GetOAuth2Config() OptAuthenticationOAu
 // GetOidcConfig returns the value of OidcConfig.
 func (s *AuthenticationUpstreamRunConfig) GetOidcConfig() OptAuthenticationOIDCUpstreamRunConfig {
 	return s.OidcConfig
+}
+
+// GetRequired returns the value of Required.
+func (s *AuthenticationUpstreamRunConfig) GetRequired() OptBool {
+	return s.Required
 }
 
 // GetType returns the value of Type.
@@ -3145,6 +3180,11 @@ func (s *AuthenticationUpstreamRunConfig) SetOAuth2Config(val OptAuthenticationO
 // SetOidcConfig sets the value of OidcConfig.
 func (s *AuthenticationUpstreamRunConfig) SetOidcConfig(val OptAuthenticationOIDCUpstreamRunConfig) {
 	s.OidcConfig = val
+}
+
+// SetRequired sets the value of Required.
+func (s *AuthenticationUpstreamRunConfig) SetRequired(val OptBool) {
+	s.Required = val
 }
 
 // SetType sets the value of Type.
@@ -5975,7 +6015,8 @@ type InstallSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force OptBool `json:"force"`
 	// Group is the group name to add the skill to after installation.
 	Group OptString `json:"group"`
@@ -6157,6 +6198,10 @@ func (*InstallSkillTooManyRequestsApplicationJSON) installSkillRes() {}
 type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
+
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
 
 // Instructions sets the instructions clients receive in the server's
 // initialize and server/discover results.
@@ -22450,7 +22495,11 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 type TokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -22461,6 +22510,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 // GetClaim returns the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -22476,6 +22530,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string)
 // SetClaim sets the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.

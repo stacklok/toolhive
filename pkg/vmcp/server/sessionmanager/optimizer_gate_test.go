@@ -14,6 +14,7 @@ import (
 	mcpserver "github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
+	"github.com/stacklok/toolhive/pkg/vmcp/optimizer/sqlitestore"
 )
 
 // TestOptimizerFactoryGatedOnAdvertiseFromCore locks in the constructor guard
@@ -69,7 +70,7 @@ func TestOptimizerFactoryGatedOnAdvertiseFromCore(t *testing.T) {
 func TestNewRejectsUnusedOptimizerOptions(t *testing.T) {
 	t.Parallel()
 
-	opts := []optimizer.FactoryOption{optimizer.WithSharedEmbeddings(redisconn.Config{}, "thv:vmcp:session:")}
+	opts := []optimizer.FactoryOption{sqlitestore.WithSharedEmbeddings(redisconn.Config{}, "thv:vmcp:session:")}
 	optFactory := func(context.Context, []mcpserver.ServerTool) (optimizer.Optimizer, error) {
 		return nil, nil
 	}

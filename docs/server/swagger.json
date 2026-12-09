@@ -49,7 +49,7 @@
                         "type": "integer"
                     },
                     "maxDelegationDepth": {
-                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 10 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=10\n+optional",
+                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 16 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=16\n+optional",
                         "type": "integer"
                     }
                 },
@@ -977,19 +977,19 @@
                 "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it is read from its top-level access_token and\nrefresh_token.",
                         "type": "string"
                     },
                     "expires_in_path": {
-                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token. When nothing is at the path, the\ntop-level expires_in is used.",
                         "type": "string"
                     },
                     "refresh_token_path": {
-                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. When the access token is found\nat its path, a refresh token missing at this path is left unset rather\nthan taken from the top level of the response.",
                         "type": "string"
                     },
                     "scope_path": {
-                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").\nWhen nothing is at the path, the top-level scope is used.",
                         "type": "string"
                     }
                 },
@@ -1010,6 +1010,10 @@
                     },
                     "oidc_config": {
                         "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
+                    },
+                    "required": {
+                        "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior. False lets an \"oidc\" upstream\nother than the first start unavailable while its discovery is retried in\nthe background; see \"Optional Upstreams at Startup\" in\ndocs/arch/10-virtual-mcp-architecture.md.",
+                        "type": "boolean"
                     },
                     "type": {
                         "description": "Type specifies the provider type: \"oidc\" or \"oauth2\".",
@@ -1276,6 +1280,14 @@
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"
@@ -3981,7 +3993,7 @@
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -6033,6 +6045,14 @@
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"
@@ -8804,7 +8824,17 @@
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {

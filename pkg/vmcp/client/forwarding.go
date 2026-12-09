@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"log/slog"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+
 	"github.com/stacklok/toolhive-core/mcpcompat/client"
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
@@ -141,11 +143,12 @@ func (h *httpBackendClient) drainServerToClientNotifications(ctx context.Context
 // captured per-call downstream context so the handler can relay to the right
 // session. Only the handlers whose requester is bound are installed. The handlers
 // must be registered before Initialize, so these options are passed at
-// construction (NewStreamableHttpClientWithOpts).
-func forwardingClientOptions(callCtx context.Context, fwd *boundForwarders) []client.ClientOption {
+// construction (NewStreamableHttpClientWithOpts). backendID names the backend in
+// logs.
+func forwardingClientOptions(callCtx context.Context, fwd *boundForwarders, backendID string) []client.ClientOption {
 	var opts []client.ClientOption
 	if fwd.elicitation != nil {
-		opts = append(opts, client.WithElicitationHandler(newElicitationForwarder(callCtx, fwd.elicitation)))
+		opts = append(opts, client.WithElicitationHandler(newElicitationForwarder(callCtx, fwd.elicitation, backendID)))
 	}
 	if fwd.sampling != nil {
 		opts = append(opts, client.WithSamplingHandler(newSamplingForwarder(callCtx, fwd.sampling)))
@@ -180,8 +183,22 @@ func deriveForwardCtx(base, handler context.Context) (context.Context, context.C
 // When callCtx carries no downstream session (health probes, capability
 // listing) the requester returns an error, which is relayed back to the backend
 // as a clean elicitation failure rather than hanging.
-func newElicitationForwarder(callCtx context.Context, req vmcp.ElicitationRequester) client.ElicitationHandlerFunc {
+//
+// A requestedSchema outside the MCP elicitation subset is refused with a
+// JSON-RPC InvalidParams error to the backend, as the go-sdk refuses a schema it
+// rejects, and never reaches the downstream client: validating an accepted
+// answer against a self-referencing schema overflows the stack and kills vMCP
+// (see vmcp.ValidateElicitationSchema). The refusal is logged at WARN, naming
+// backendID and the cause.
+func newElicitationForwarder(
+	callCtx context.Context, req vmcp.ElicitationRequester, backendID string,
+) client.ElicitationHandlerFunc {
 	return func(handlerCtx context.Context, r mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+		if err := vmcp.ValidateElicitationSchema(r.Params.RequestedSchema); err != nil {
+			slog.Warn("refusing backend elicitation request", "backend", backendID, "error", err)
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()}
+		}
+
 		ctx, cancel := deriveForwardCtx(callCtx, handlerCtx)
 		defer cancel()
 

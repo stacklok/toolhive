@@ -113,13 +113,17 @@ listener and iptables rules that Envoy handles cleanly.
 ```
 HTTP_PROXY / HTTPS_PROXY → Envoy :3128
   └── HCM (upgrade: CONNECT)
+        ├── RBAC ALLOW            — clients on the workload's internal network
         ├── [optional] RBAC DENY  — docker gateway (:authority: IP literal + hostnames)
         ├── RBAC ALLOW            — outbound allowlist (or allow-all)
         ├── dynamic_forward_proxy — DNS cache filters resolved gateway IPs
         └── router
 ```
 
-The RBAC filters are evaluated top-to-bottom. Unless `--allow-docker-gateway`
+The RBAC filters are evaluated top-to-bottom. The first admits only clients
+whose socket address (`direct_remote_ip`) is on the workload's internal
+network, so no other container can use this proxy to reach the workload's MCP
+container or relay through its policy. Unless `--allow-docker-gateway`
 is set, the gateway DENY filter blocks direct authorities and the shared dynamic
 forward proxy DNS cache removes answers matching the same deployment-time gateway
 set before they can be selected. Together they cover aliases, CNAMEs, and DNS
@@ -179,14 +183,23 @@ un-denied.
 ```
 Proxy runner → host:127.0.0.1:<port> → Docker port binding → Envoy :port
   └── HCM
+        ├── RBAC ALLOW — only requests with the deployment's X-ToolHive-Ingress-Token
         ├── router
         └── route → STRICT_DNS cluster → <name>:<mcp-port>
 ```
 
 The ingress listener binds to `0.0.0.0` inside the container so Docker's port
 forwarding (which targets the container's bridge IP, not its loopback) can reach
-it. The host-side port binding restricts to `127.0.0.1`, so the ingress is only
-reachable from the local machine.
+it. The host-side port binding to `127.0.0.1` keeps other machines out, but it
+does not limit traffic between containers: the Envoy container sits on the
+shared `toolhive-external` network together with the sidecars of every other
+isolated workload, which can open connections to its container port directly,
+and on Docker Desktop, Podman machine and Colima/Lima the host aliases forward
+to the host loopback where the port is published. The RBAC filter
+therefore refuses every request without the deployment's ingress token, which
+only the proxy runner sends; the virtual host removes the header
+(`request_headers_to_remove`) before the MCP server. See
+[Ingress token](05-runconfig-and-permissions.md#ingress-token).
 
 The upstream STRICT_DNS cluster resolves the MCP container's hostname inside the
 internal Docker network and forwards HTTP traffic to the MCP server port.
@@ -197,18 +210,19 @@ attack surface entirely.
 
 ### Bootstrap lifecycle
 
-1. ToolHive generates a protobuf-JSON bootstrap file in `os.TempDir()` at mode
-   `0644`. It contains no credentials, but local users can read workload names,
-   ports, gateway addresses, and network policy hostnames.
+1. ToolHive generates a protobuf-JSON bootstrap file at mode `0644` in a new
+   `0700` directory under `os.TempDir()`. The file holds the deployment's
+   ingress token, so other local users must not read it; see
+   [Ingress token](05-runconfig-and-permissions.md#ingress-token).
 2. The file is bind-mounted read-only into the Envoy container at
    `/etc/envoy/envoy.json`.
 3. Envoy reads it once at startup.
 
 The bootstrap file is **not** removed when the workload is torn down — there is
 no cleanup hook for it today. The only removal path is a best-effort cleanup if
-generation fails partway through writing. As a result, a bootstrap file persists
-in the OS temp directory (at mode `0644`) for the lifetime of the host until the
-OS reclaims the temp directory. This is a known limitation (see below).
+setup fails. As a result, a bootstrap file and its private directory persist in
+the OS temp directory until the OS reclaims it. This is a known limitation (see
+below).
 
 ## Selection
 
@@ -267,14 +281,14 @@ come later once the backend is stable.
   hardcoded to `V4_ONLY`. A host that resolves only to IPv6 addresses is
   unreachable through the Envoy egress path even if it is allowlisted.
 - **Wildcard ingress virtual host.** The ingress listener uses a wildcard virtual
-  host (`domains: ["*"]`) rather than a specific host match. This is safe because
-  it is bounded by the host-side port binding to `127.0.0.1`: only the local
-  proxy runner can reach the ingress listener, so the wildcard is not exposed
-  beyond the local machine.
-- **Bootstrap file not cleaned up.** The generated bootstrap file (mode `0644` in
-  the OS temp directory) is not removed on workload teardown; it is only removed
-  on a mid-write generation failure. Files accumulate until the OS reclaims the
-  temp directory.
+  host (`domains: ["*"]`) rather than a specific host match, so, like the Squid
+  ingress, it checks no `Host` header and ignores `inbound.allow_host`. A Host
+  check would not keep other workloads out, since a client chooses the header;
+  the ingress token does that.
+- **Bootstrap file not cleaned up.** The generated bootstrap file (in a `0700`
+  directory in the OS temp directory) is not removed on workload teardown; it is
+  only removed when setup fails. Files accumulate until the OS reclaims the temp
+  directory. Each holds the token of an ingress that no longer runs.
 - **Deny-all on empty profile (deliberate divergence).** A nil or empty
   permission profile produces an empty ALLOW policy map, which under Envoy's
   default-deny RBAC means deny-all. Squid, by contrast, defaults to allow-all

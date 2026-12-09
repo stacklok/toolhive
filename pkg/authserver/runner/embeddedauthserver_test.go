@@ -44,6 +44,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
@@ -1745,6 +1747,34 @@ func TestBuildUpstreamConfigs_CopiesDisplayName(t *testing.T) {
 	}
 }
 
+func TestBuildUpstreamConfigs_CopiesRequired(t *testing.T) {
+	t.Parallel()
+
+	optional, required := false, true
+	for name, value := range map[string]*bool{"unset": nil, "true": &required, "false": &optional} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			oidc := func(name string, required *bool) authserver.UpstreamRunConfig {
+				return authserver.UpstreamRunConfig{
+					Name: name, Type: authserver.UpstreamProviderTypeOIDC, Required: required,
+					OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+						IssuerURL: "https://" + name + ".example.com", ClientID: "c",
+						RedirectURI: "http://localhost:8080/callback",
+					},
+				}
+			}
+			// A required first upstream keeps the list valid when required is false.
+			upstreams := []authserver.UpstreamRunConfig{oidc("primary", nil), oidc("okta", value)}
+			got, _, err := buildUpstreamConfigs(context.Background(), upstreams,
+				"http://localhost:8080", newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 2)
+			assert.Nil(t, got[0].Required)
+			assert.Equal(t, value, got[1].Required)
+		})
+	}
+}
+
 func TestBuildUpstreamConfig(t *testing.T) {
 	t.Parallel()
 
@@ -2147,298 +2177,6 @@ func TestCreateStorage(t *testing.T) {
 		assert.Contains(t, err.Error(), "redis config is required")
 	})
 
-}
-
-// TestConvertRedisRunConfig covers the runner-owned conversion steps: nil
-// guard and ACL credential resolution. Connection-mode topology validation is
-// owned by the shared toolhive-core redis package and exercised in its tests.
-func TestConvertRedisRunConfig(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil config returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(nil)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "redis config is required")
-	})
-
-	t.Run("nil ACL user config resolves to no-auth", func(t *testing.T) {
-		t.Parallel()
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			// No ACLUserConfig: a no-auth connection to an unauthenticated Redis.
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Empty(t, cfg.Password)
-	})
-
-	t.Run("unset username env var returns error", func(t *testing.T) {
-		t.Parallel()
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "NONEXISTENT_REDIS_USER_VAR_12345",
-				PasswordEnvVar: "NONEXISTENT_REDIS_PASS_VAR_12345",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to resolve Redis username")
-	})
-
-	t.Run("aclUser auth type with nil ACL config returns error", func(t *testing.T) {
-		t.Parallel()
-		// AuthType declares authenticated intent; a nil ACLUserConfig alongside
-		// it is a misconfiguration, not a no-auth request, and must fail loudly
-		// rather than silently downgrade to unauthenticated.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			AuthType:  storage.AuthTypeACLUser,
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "requires acl_user_config")
-	})
-
-	t.Run("populated ACL config with unset password env var returns actionable error", func(t *testing.T) {
-		t.Parallel()
-		// A populated block with no password_env_var must return the same
-		// actionable guidance as the empty-resolved-password case, not
-		// resolveEnvVar's generic "environment variable name is empty".
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "test:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "", // populated block, but no password source
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no password_env_var")
-		assert.Contains(t, err.Error(), "omit acl_user_config for a no-auth connection")
-	})
-}
-
-// TestConvertRedisRunConfig_WithEnvVars tests convertRedisRunConfig with environment variables.
-// These subtests use t.Setenv which is incompatible with t.Parallel.
-func TestConvertRedisRunConfig_WithEnvVars(t *testing.T) {
-	t.Run("valid config with env vars resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CONV", "myuser")
-		t.Setenv("TEST_REDIS_PASS_CONV", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"10.0.0.1:26379", "10.0.0.2:26379"},
-				DB:            3,
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CONV",
-				PasswordEnvVar: "TEST_REDIS_PASS_CONV",
-			},
-			DialTimeout:  "10s",
-			ReadTimeout:  "5s",
-			WriteTimeout: "3s",
-		})
-		require.NoError(t, err)
-
-		require.NotNil(t, cfg.SentinelConfig)
-		assert.Equal(t, "mymaster", cfg.SentinelConfig.MasterName)
-		assert.Equal(t, []string{"10.0.0.1:26379", "10.0.0.2:26379"}, cfg.SentinelConfig.SentinelAddrs)
-		assert.Equal(t, 3, cfg.DB)
-		assert.Equal(t, "myuser", cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-		assert.Equal(t, 10*time.Second, cfg.DialTimeout)
-		assert.Equal(t, 5*time.Second, cfg.ReadTimeout)
-		assert.Equal(t, 3*time.Second, cfg.WriteTimeout)
-	})
-
-	t.Run("invalid timeout duration returns error", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_TO", "myuser")
-		t.Setenv("TEST_REDIS_PASS_TO", "mypass")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_TO",
-				PasswordEnvVar: "TEST_REDIS_PASS_TO",
-			},
-			DialTimeout: "not-a-duration",
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid dial timeout")
-	})
-
-	t.Run("zero timeouts use defaults from RedisConfig", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_ZT", "myuser")
-		t.Setenv("TEST_REDIS_PASS_ZT", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "test:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_ZT",
-				PasswordEnvVar: "TEST_REDIS_PASS_ZT",
-			},
-			// No timeouts set — should remain zero, defaults applied by NewRedisStorage
-		})
-		require.NoError(t, err)
-		assert.Zero(t, cfg.DialTimeout)
-		assert.Zero(t, cfg.ReadTimeout)
-		assert.Zero(t, cfg.WriteTimeout)
-	})
-
-	t.Run("standalone addr, no sentinel config", func(t *testing.T) {
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_USERNAME", "user")
-		t.Setenv("TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD", "pass")
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr: "redis.example.com:6379",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_USERNAME",
-				PasswordEnvVar: "TOOLHIVE_AUTH_SERVER_REDIS_PASSWORD",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "redis.example.com:6379", cfg.Addr)
-		assert.Nil(t, cfg.SentinelConfig)
-	})
-
-	t.Run("empty UsernameEnvVar uses legacy password-only auth", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_LEGACY", "mypass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "memorystore.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // omitted: triggers legacy AUTH <password>
-				PasswordEnvVar: "TEST_REDIS_PASS_LEGACY",
-			},
-		})
-		require.NoError(t, err)
-		assert.Empty(t, cfg.Username)
-		assert.Equal(t, "mypass", cfg.Password)
-	})
-
-	t.Run("populated ACL config with empty-resolved password returns error", func(t *testing.T) {
-		// Env var is set but empty: a populated ACL block that resolves to no
-		// password is a misconfiguration (mis-keyed / unsynced secret), not a
-		// request for no-auth, and must not silently downgrade to unauthenticated.
-		t.Setenv("TEST_REDIS_PASS_EMPTY", "")
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "", // no username; only the password path matters here
-				PasswordEnvVar: "TEST_REDIS_PASS_EMPTY",
-			},
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "password is empty for a populated ACL user config")
-	})
-
-	t.Run("cluster mode resolves correctly", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_USER_CLUSTER", "clusteruser")
-		t.Setenv("TEST_REDIS_PASS_CLUSTER", "clusterpass")
-
-		cfg, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:        "discovery.example.com:6379",
-			ClusterMode: true,
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				UsernameEnvVar: "TEST_REDIS_USER_CLUSTER",
-				PasswordEnvVar: "TEST_REDIS_PASS_CLUSTER",
-			},
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "discovery.example.com:6379", cfg.Addr)
-		assert.True(t, cfg.ClusterMode)
-		assert.Nil(t, cfg.SentinelConfig)
-		assert.Equal(t, "clusteruser", cfg.Username)
-		assert.Equal(t, "clusterpass", cfg.Password)
-	})
-}
-
-// TestConvertRedisRunConfig_NoAuthWarns asserts a no-auth resolution (nil
-// ACLUserConfig) emits exactly one startup WARN naming the store, while an
-// authenticated resolution emits none. It swaps the process-global slog default,
-// so it is not parallel.
-//
-//nolint:paralleltest // mutates the package-global slog.Default()
-func TestConvertRedisRunConfig_NoAuthWarns(t *testing.T) {
-	t.Run("no-auth emits one WARN naming the store", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		// Count the distinctive message rather than the generic level=WARN
-		// token, so an unrelated WARN captured by the process-global default
-		// cannot skew the assertion.
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "redis.example.com:6379")
-	})
-
-	t.Run("no-auth WARN names the Sentinel master in Sentinel mode", func(t *testing.T) {
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		// Sentinel mode leaves Addr empty, so redisStoreName must fall back to
-		// the master name for the store identifier in the WARN.
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			KeyPrefix: "thv:auth:ns:name:",
-			SentinelConfig: &storage.SentinelRunConfig{
-				MasterName:    "mymaster",
-				SentinelAddrs: []string{"localhost:26379"},
-			},
-		})
-		require.NoError(t, err)
-
-		logged := buf.String()
-		assert.Equal(t, 1, strings.Count(logged, "without authentication"))
-		assert.Contains(t, logged, "sentinel:mymaster")
-	})
-
-	t.Run("authenticated resolution emits no WARN", func(t *testing.T) {
-		t.Setenv("TEST_REDIS_PASS_WARN", "mypass")
-
-		var buf syncBuffer
-		previous := slog.Default()
-		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-		t.Cleanup(func() { slog.SetDefault(previous) })
-
-		_, err := convertRedisRunConfig(&storage.RedisRunConfig{
-			Addr:      "redis.example.com:6379",
-			KeyPrefix: "thv:auth:ns:name:",
-			ACLUserConfig: &storage.ACLUserRunConfig{
-				PasswordEnvVar: "TEST_REDIS_PASS_WARN",
-			},
-		})
-		require.NoError(t, err)
-		assert.Equal(t, 0, strings.Count(buf.String(), "without authentication"))
-	})
 }
 
 // TestCreateStorage_NoAuthRedisConnects covers the second half of issue #6550's
@@ -3390,6 +3128,101 @@ func TestBuildUpstreamConfigs_DCRConfiguredAuthMethod(t *testing.T) {
 			}
 			assert.Equal(t, method, upstreams[0].OAuth2Config.TokenEndpointAuthMethod,
 				"the caller's run config must keep its configured method")
+		})
+	}
+}
+
+// TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy builds an
+// OAuth2 upstream whose token endpoint is left to discovery and redeems a
+// token through the resulting provider. A token endpoint the upstream's
+// metadata names on an authority the operator did not configure is dialed
+// under the server-supplied policy, so a loopback one is refused unless
+// allow_private_ips is set. One on the discovery URL's authority, or one the
+// operator configured, keeps the operator-configured policy.
+func TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// otherAuthority makes the metadata name a token endpoint on a
+		// second loopback listener rather than on the discovery server.
+		otherAuthority  bool
+		configured      bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"discovered on the discovery authority": {wantReached: true},
+		"discovered on another authority":       {otherAuthority: true},
+		"discovered on another authority with allow_private_ips": {
+			otherAuthority: true, allowPrivateIPs: true, wantReached: true,
+		},
+		"configured on another authority": {otherAuthority: true, configured: true, wantReached: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			tokenHandler := func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}
+			other := httptest.NewServer(http.HandlerFunc(tokenHandler))
+			t.Cleanup(other.Close)
+
+			var as *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", tokenHandler)
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+				tokenEndpoint := as.URL + "/token"
+				if tc.otherAuthority {
+					tokenEndpoint = other.URL + "/token"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+					Issuer:                            as.URL,
+					AuthorizationEndpoint:             as.URL + "/authorize",
+					TokenEndpoint:                     tokenEndpoint,
+					RegistrationEndpoint:              as.URL + "/register",
+					TokenEndpointAuthMethodsSupported: []string{"client_secret_post"},
+				})
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+					ClientID: "dcr-client-id", ClientSecret: "dcr-client-secret",
+					TokenEndpointAuthMethod: "client_secret_post",
+				})
+			})
+			as = httptest.NewServer(mux)
+			t.Cleanup(as.Close)
+
+			rc := &authserver.OAuth2UpstreamRunConfig{
+				AllowPrivateIPs: tc.allowPrivateIPs,
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: as.URL + "/.well-known/oauth-authorization-server",
+				},
+			}
+			if tc.configured {
+				rc.TokenEndpoint = other.URL + "/token"
+			}
+			got, _, err := buildUpstreamConfigs(context.Background(), []authserver.UpstreamRunConfig{{
+				Name: "dcr-upstream", Type: authserver.UpstreamProviderTypeOAuth2, OAuth2Config: rc,
+			}}, as.URL, newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			provider, err := upstream.NewOAuth2Provider(got[0].OAuth2Config)
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
 		})
 	}
 }
@@ -4507,6 +4340,28 @@ func TestCloseIdleConnectionsWithoutCapability(t *testing.T) {
 
 	assert.NotPanics(t, eas.CloseIdleConnections)
 	assert.Zero(t, stub.closed.Load(), "must not fall back to Close")
+}
+
+// optionalUpstreamsStubServer reports a fixed state for its optional upstreams.
+type optionalUpstreamsStubServer struct {
+	capabilityFreeStubServer
+	optional []authserver.UpstreamAvailability
+}
+
+func (s *optionalUpstreamsStubServer) OptionalUpstreams() []authserver.UpstreamAvailability {
+	return s.optional
+}
+
+// TestOptionalUpstreamsDelegates pins that the wrapper reports the underlying
+// server's optional upstreams, and nothing when the server lacks the capability.
+func TestOptionalUpstreamsDelegates(t *testing.T) {
+	t.Parallel()
+
+	optional := []authserver.UpstreamAvailability{{Name: "secondary", Available: false}}
+	eas := &EmbeddedAuthServer{server: &optionalUpstreamsStubServer{optional: optional}}
+	assert.Equal(t, optional, eas.OptionalUpstreams())
+
+	assert.Nil(t, (&EmbeddedAuthServer{server: &capabilityFreeStubServer{}}).OptionalUpstreams())
 }
 
 // testSPIFFEAssociation returns a valid token-exchange association for the

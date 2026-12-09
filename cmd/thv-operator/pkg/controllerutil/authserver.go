@@ -995,7 +995,8 @@ func GenerateAuthServerEnvVars(
 //
 // The oidcConfig parameter provides:
 //   - AllowedAudiences: from oidcConfig.ResourceURL (REQUIRED)
-//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to ["openid", "offline_access"])
+//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to the server's
+//     default scopes ["openid", "profile", "email", "offline_access"] when empty)
 //
 // Returns nil if externalAuthConfigRef is nil or if the auth type is not embeddedAuthServer.
 // Returns error if oidcConfig is nil or oidcConfig.ResourceURL is empty when using embedded auth server.
@@ -1130,9 +1131,15 @@ func buildInboundGrantsRunConfig(
 			policies[i] = authserver.JWTBearerIssuerPolicyRunConfig{
 				IssuerRef:              policy.IssuerRef,
 				MaxAssertionAge:        policy.MaxAssertionAge.Duration.String(),
-				SubjectBindings:        buildJWTBearerSubjectBindings(policy.SubjectBindings),
+				SubjectBindings:        mcpv1beta1.BuildJWTBearerSubjectBindings(policy.SubjectBindings),
 				AcceptedAudiences:      append([]string(nil), policy.AcceptedAudiences...),
 				AcceptedAssertionTypes: buildJWTBearerAssertionTypes(policy.AcceptedAssertionTypes),
+				SingleTenantIssuer:     policy.SingleTenantIssuer,
+			}
+			if policy.TenantClaim != nil {
+				policies[i].TenantClaim = &tokenexchange.JWTBearerClaimMatch{
+					Name: policy.TenantClaim.Name, Value: policy.TenantClaim.Value,
+				}
 			}
 		}
 		grants.JWTBearer = &authserver.JWTBearerInboundGrantRunConfig{IssuerPolicies: policies}
@@ -1149,18 +1156,6 @@ func buildJWTBearerAssertionTypes(
 	converted := make([]tokenexchange.JWTBearerAssertionType, len(types))
 	for i, assertionType := range types {
 		converted[i] = tokenexchange.JWTBearerAssertionType(assertionType)
-	}
-	return converted
-}
-
-func buildJWTBearerSubjectBindings(
-	bindings []mcpv1beta1.JWTBearerSubjectBinding,
-) []tokenexchange.JWTBearerSubjectBinding {
-	converted := make([]tokenexchange.JWTBearerSubjectBinding, len(bindings))
-	for i, binding := range bindings {
-		converted[i] = tokenexchange.JWTBearerSubjectBinding{
-			Subject: binding.Subject, AllowedResources: append([]string(nil), binding.AllowedResources...),
-		}
 	}
 	return converted
 }

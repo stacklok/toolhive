@@ -62,7 +62,7 @@ Error types with HTTP status codes are defined in:
 - [`toolhive-core/httperr`](https://github.com/stacklok/toolhive-core/tree/main/httperr) - Core error utilities (`WithCode`, `Code`, `CodedError`)
 - `pkg/groups/errors.go` - Group-related errors
 - `pkg/container/runtime/types.go` - Runtime errors (`ErrWorkloadNotFound`)
-- `pkg/workloads/types/validate.go` - Workload validation errors
+- `pkg/workloads/naming/naming.go` - Workload validation errors
 - `pkg/secrets/factory.go` - Secrets provider errors
 - `pkg/transport/session/errors.go` - Transport session errors
 - `pkg/vmcp/errors.go` - Virtual MCP Server domain errors

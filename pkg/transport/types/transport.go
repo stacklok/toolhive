@@ -16,11 +16,11 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 	"golang.org/x/oauth2"
 
-	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	tokentypes "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/types"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/transport/errors"
-	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessiontypes "github.com/stacklok/toolhive/pkg/transport/session/types"
 )
 
 // MiddlewareFunction is a function that wraps an http.Handler with additional functionality.
@@ -82,7 +82,7 @@ type MiddlewareRunner interface {
 
 	// GetUpstreamTokenReader returns a TokenReader for identity enrichment.
 	// Returns nil if the embedded auth server is not configured.
-	GetUpstreamTokenReader() upstreamtoken.TokenReader
+	GetUpstreamTokenReader() tokentypes.TokenReader
 
 	// GetKeyProvider returns the embedded auth server's public key provider
 	// for in-process JWKS key lookups. Returns nil if no embedded auth server
@@ -299,10 +299,16 @@ type Config struct {
 	// from reaching the MCP backend. Only set when the embedded AS is mounted.
 	StripConsentCookie bool
 
+	// IngressToken is the secret sent in runtime.IngressTokenHeader on every
+	// request to a network-isolated workload's ingress proxy, which refuses
+	// requests without it. Empty for workloads without an ingress proxy.
+	// Never log it.
+	IngressToken string
+
 	// SessionStorage overrides the default in-memory session store when set.
 	// Used for Redis-backed session sharing across replicas.
 	// When nil, transports use their default in-memory LocalStorage.
-	SessionStorage session.Storage
+	SessionStorage sessiontypes.Storage
 
 	// SessionTTL is the inactivity timeout for sessions managed by this proxy.
 	// Sessions idle for longer than this duration are cleaned up by the session

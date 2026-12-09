@@ -211,6 +211,12 @@ linters:
           - gosec
           - goconst
         path: (.+)_test\.go
+      # Shared storage test suites live in non-test files so both backends can import them.
+      - linters:
+          - lll
+          - gocyclo
+          - gosec
+        path: ^pkg/authserver/storage/internal/storagetest/
       - linters:
           - goconst
         path: ^test/

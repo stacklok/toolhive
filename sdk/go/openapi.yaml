@@ -71,9 +71,9 @@ components:
                     description: |-
                         MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
                         recorded in an audit event's delegation chain. Deeper chains are
-                        truncated (marked with truncated=true). Defaults to 10 when unset.
+                        truncated (marked with truncated=true). Defaults to 16 when unset.
                         +kubebuilder:validation:Minimum=1
-                        +kubebuilder:default=10
+                        +kubebuilder:default=16
                         +optional
                     type: integer
             type: object
@@ -1311,6 +1311,15 @@ components:
                     uniqueItems: false
                 claim:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
                 subject:
                     type: string
             type: object
@@ -1423,16 +1432,30 @@ components:
                 the configured dot-notation paths.
             properties:
                 access_token_path:
-                    description: AccessTokenPath is the dot-notation path to the access token (required).
+                    description: |-
+                        AccessTokenPath is the dot-notation path to the access token (required).
+                        Sign-in fails when the authorization code response has nothing at this path;
+                        a refresh response without it is read from its top-level access_token and
+                        refresh_token.
                     type: string
                 expires_in_path:
-                    description: ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+                    description: |-
+                        ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+                        "expires_in" next to the access token. When nothing is at the path, the
+                        top-level expires_in is used.
                     type: string
                 refresh_token_path:
-                    description: RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+                    description: |-
+                        RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+                        "refresh_token" next to the access token. When the access token is found
+                        at its path, a refresh token missing at this path is left unset rather
+                        than taken from the top level of the response.
                     type: string
                 scope_path:
-                    description: ScopePath is the dot-notation path to the scope. Defaults to "scope".
+                    description: |-
+                        ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+                        to the access token (for "authed_user.access_token", "authed_user.scope").
+                        When nothing is at the path, the top-level scope is used.
                     type: string
             type: object
         AuthenticationUpstreamRunConfig:
@@ -1455,6 +1478,14 @@ components:
                     $ref: '#/components/schemas/AuthenticationOAuth2UpstreamRunConfig'
                 oidc_config:
                     $ref: '#/components/schemas/AuthenticationOIDCUpstreamRunConfig'
+                required:
+                    description: |-
+                        Required controls whether this upstream must be reachable at startup.
+                        Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+                        other than the first start unavailable while its discovery is retried in
+                        the background; see "Optional Upstreams at Startup" in
+                        docs/arch/10-virtual-mcp-architecture.md.
+                    type: boolean
                 type:
                     description: 'Type specifies the provider type: "oidc" or "oauth2".'
                     type: string
@@ -2158,7 +2189,9 @@ components:
                     type: array
                     uniqueItems: false
                 force:
-                    description: Force allows overwriting unmanaged skill directories
+                    description: |-
+                        Force allows overwriting unmanaged skill directories and replacing a
+                        skill installed from a different source
                     type: boolean
                 group:
                     description: Group is the group name to add the skill to after installation
@@ -5307,6 +5340,15 @@ components:
                     uniqueItems: false
                 claim:
                     $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
                 subject:
                     type: string
             type: object
@@ -7662,7 +7704,13 @@ paths:
                         application/json:
                             schema:
                                 type: string
-                    description: Conflict
+                    description: Conflict (unmanaged directory, or skill installed from a different source)
+                "422":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Unprocessable Entity (invalid skill name or content)
                 "429":
                     content:
                         application/json:

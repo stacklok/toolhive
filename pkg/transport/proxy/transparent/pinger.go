@@ -48,6 +48,12 @@ var redirectPolicy = networking.SameHostRedirectPolicy()
 // loopback, private, or otherwise host-reachable address, and the default
 // http.Client would follow it (CWE-918, blind SSRF).
 func NewMCPPingerWithTimeout(targetURL string, timeout time.Duration) healthcheck.MCPPinger {
+	return newMCPPinger(targetURL, timeout, nil)
+}
+
+// newMCPPinger is NewMCPPingerWithTimeout with the round tripper the pinger
+// sends through; nil means http.DefaultTransport.
+func newMCPPinger(targetURL string, timeout time.Duration, transport http.RoundTripper) *MCPPinger {
 	if timeout <= 0 {
 		timeout = DefaultPingerTimeout
 	}
@@ -55,6 +61,7 @@ func NewMCPPingerWithTimeout(targetURL string, timeout time.Duration) healthchec
 		targetURL:      targetURL,
 		redactedTarget: redactTargetURL(targetURL),
 		client: &http.Client{
+			Transport:     transport,
 			Timeout:       timeout,
 			CheckRedirect: redirectPolicy,
 		},
@@ -127,6 +134,12 @@ type StatelessMCPPinger struct {
 // handling, so refusing cross-host keeps that residual GET on the configured
 // host too.
 func NewStatelessMCPPingerWithTimeout(targetURL string, timeout time.Duration) healthcheck.MCPPinger {
+	return newStatelessMCPPinger(targetURL, timeout, nil)
+}
+
+// newStatelessMCPPinger is NewStatelessMCPPingerWithTimeout with the round
+// tripper the pinger sends through; nil means http.DefaultTransport.
+func newStatelessMCPPinger(targetURL string, timeout time.Duration, transport http.RoundTripper) *StatelessMCPPinger {
 	if timeout <= 0 {
 		timeout = DefaultPingerTimeout
 	}
@@ -134,6 +147,7 @@ func NewStatelessMCPPingerWithTimeout(targetURL string, timeout time.Duration) h
 		targetURL:      targetURL,
 		redactedTarget: redactTargetURL(targetURL),
 		client: &http.Client{
+			Transport:     transport,
 			Timeout:       timeout,
 			CheckRedirect: redirectPolicy,
 		},

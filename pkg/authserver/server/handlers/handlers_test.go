@@ -534,6 +534,11 @@ func TestDiscoveryHandlers_InboundGrantCapabilities(t *testing.T) {
 			jwtBearerGrantEnabled: true,
 			grantProfiles:         []string{sharedobauth.GrantProfileWAG},
 		},
+		{
+			name:                  "JWT bearer with ID-JAG and WAG profiles",
+			jwtBearerGrantEnabled: true,
+			grantProfiles:         []string{sharedobauth.GrantProfileIDJAG, sharedobauth.GrantProfileWAG},
+		},
 		{name: "all inbound grants disabled", disableTokenExchange: true},
 		{name: "JWT bearer independent of token exchange", disableTokenExchange: true, jwtBearerGrantEnabled: true},
 		{name: "SPIFFE client credentials", clientCredentials: true},

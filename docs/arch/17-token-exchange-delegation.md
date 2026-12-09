@@ -1246,7 +1246,8 @@ delegate_clients:
    those; nesting a bare `{iss: <external-issuer>}` there would misrepresent
    the issuer as a prior actor to any RFC-8693-aware consumer walking the
    chain, including this codebase's own audit tooling (`pkg/audit`'s
-   `DelegationChain`, documented as "the full chain of acting parties").
+   `DelegationChain`, which records the chain of acting parties up to the
+   configured depth).
    The external issuer is instead always recorded as its own top-level
    `external_issuer` claim — set whenever `ValidatedClaims.ExternalIssuer`
    is non-empty, regardless of whether an actor was also nested under
@@ -1392,7 +1393,6 @@ spec:
   type: embeddedAuthServer
   embeddedAuthServer:
     issuer: https://auth.example.com
-    allowedAudiences: [https://mcp.example.com]
     trustedIssuers:
       - issuerUrl: https://issuer.example.com
         jwtBearerGrant:
@@ -1402,6 +1402,9 @@ spec:
             - subject: workload-123
               allowedResources: [https://mcp.example.com]
 ```
+
+The CRD has no allowed-audiences field. As in the WAG example below, the
+resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
 
 - **Clientless.** `JWTBearerHandler.CanSkipClientAuth` permits a
   credential-free plain assertion. Client credentials in the form or in HTTP
@@ -1501,9 +1504,14 @@ spec:
   `buildProvider` registers the grant with fosite in the first place — the two
   can't drift out of sync).
   `authorization_grant_profiles_supported` in the same two documents lists
-  `urn:ietf:params:oauth:grant-profile:wag` when at least one trusted issuer
-  accepts `wag` assertions, and is omitted otherwise. It is computed from the
-  same trusted issuers as the grant type. ID-JAG is not advertised.
+  `urn:ietf:params:oauth:grant-profile:id-jag` when at least one trusted issuer
+  accepts `id_jag` assertions, and `urn:ietf:params:oauth:grant-profile:wag` when
+  at least one trusted issuer accepts `wag` assertions. When both are accepted,
+  the order is `[id-jag, wag]`; when neither is accepted, the member is omitted.
+  The profiles are computed from the same trusted issuers as the grant type via
+  `IssuersAcceptingAssertionType`. Unset `accepted_assertion_types` defaults to
+  accepting `jwt_bearer` and `id_jag`; for plain RFC 7523 only, set
+  `accepted_assertion_types: [jwt_bearer]`.
 - **Validator sharing.** Whenever any trusted issuer is configured,
   `buildProvider` constructs a single `MultiIssuerTokenValidator`
   (`tokenexchange.NewSharedTrustedIssuerValidator`), holds it on the server, and
@@ -1547,8 +1555,11 @@ handler and is refused with `invalid_grant`. The issuer must list `wag` in `acce
 `wag` is never part of the default, so an issuer with the list unset cannot
 redeem a WAG and gets `invalid_assertion` ("The WAG assertion issuer is not
 enabled for this grant."). Upgrading changes nothing until an administrator
-opts in. Only the RunConfig accepts `wag` and claim bindings today. The
-MCPExternalAuthConfig CRD does not.
+opts in. The MCPExternalAuthConfig CRD, and VirtualMCPServer through the shared
+embedded auth server config, expose the same settings:
+`acceptedAssertionTypes: [wag]`, claim bindings (`subjectBindings[].claim`),
+`tenantClaim` and `singleTenantIssuer`.
+`wag` is still never on by default.
 
 Redeeming WAGs is opt-in per issuer. Refusing a WAG-typed JWT as a bearer
 credential, and as an RFC 8693 subject or actor token, takes effect on upgrade
@@ -1558,6 +1569,7 @@ validator answer such a token with `401 invalid_token`.
 ```yaml
 issuer: https://tickets-as.example.com
 allowed_audiences: [https://tickets.mcp.example.com/mcp]
+scopes_supported: [openid, offline_access, tickets:read, comments:write, tickets:close]
 trusted_issuers:
   - name: platform-a
     issuer_url: https://agents.platform-a.example
@@ -1572,9 +1584,39 @@ inbound_grants:
         subject_bindings:
           - claim: {name: roles, value: databases-team}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
+            scopes: [tickets:read, comments:write]
           - claim: {name: team, value: sre}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
 ```
+
+The equivalent operator configuration:
+
+```yaml
+spec:
+  type: embeddedAuthServer
+  embeddedAuthServer:
+    issuer: https://tickets-as.example.com
+    trustedIssuers:
+      - name: platform-a
+        issuerUrl: https://agents.platform-a.example
+        jwksUrl: https://agents.platform-a.example/.well-known/jwks.json
+    inboundGrants:
+      jwtBearer:
+        issuerPolicies:
+          - issuerRef: platform-a
+            maxAssertionAge: 5m
+            acceptedAssertionTypes: [wag]
+            tenantClaim: {name: tenant, value: acme}
+            subjectBindings:
+              - claim: {name: roles, value: databases-team}
+                allowedResources: [https://tickets.mcp.example.com/mcp]
+              - claim: {name: team, value: sre}
+                allowedResources: [https://tickets.mcp.example.com/mcp]
+```
+
+The CRD has no allowed-audiences field. The resource audience comes from the
+workload's OIDC config `resourceUrl` (`oidcConfigRef.resourceUrl`), which must
+equal each binding's `allowedResources` entry.
 
 **Tenancy.** An agent platform often signs WAGs for many customers under one
 issuer URL. The server keeps one policy per issuer URL, and matching bindings
@@ -1620,9 +1662,9 @@ The log never contains a value from the assertion.
 Use the partition claim the platform defines for this (`tenant` in
 draft-carleton-workload-authz-grant -02, section 6.3) and a value that cannot
 be renamed, such as an ID, not a display name. Check who sets the claim:
-`aud_tenant` is often a value the customer can choose, and `personal` and
-`organization` are reserved `tenant` values that are not unique to one
-customer. The server does not enforce this. Several customers of one issuer on
+`aud_tenant` is often a value the customer can choose. Use a value that
+belongs to one customer only: a value that several customers of the platform
+share does not separate them. The server does not enforce this. Several customers of one issuer on
 one server are not supported: the policy holds one tenant value, and a second
 policy for the same issuer URL is refused.
 
@@ -1647,6 +1689,48 @@ instead of a subject: `claim: {name, value}`. A binding sets exactly one of
   for authorization. An empty name or value is refused too, as is a name with leading or trailing
   white space.
 - Plain `subject` bindings still work on a WAG issuer.
+
+**Scopes.** A binding in a `[wag]` policy may list `scopes`, each of which
+must be in `scopes_supported`. They apply to every resource the binding lists.
+A redemption is granted scopes by these rules:
+
+- The ceiling is the union, in binding order without duplicates, of the
+  `scopes` of the matching bindings that list the requested resource. A
+  binding that matches but does not list the resource adds nothing.
+- If the WAG has a `scope` claim, it must be a string of space-separated
+  scopes, and the ceiling is narrowed to the scopes it names. Treating the
+  claim as a ceiling that can only remove scopes is this server's design
+  choice. draft-carleton-workload-authz-grant-02 (section 5.1) says only that
+  the server decides under its own policy and may grant a subset of the
+  asserted scopes; it does not make the claim a ceiling or forbid adding
+  scopes. `scp` is never read for a WAG.
+- With no `scope` request parameter, the whole (narrowed) ceiling is granted.
+  With a `scope` parameter, each requested scope must be in the ceiling and
+  only the requested scopes are granted. A requested scope outside it is
+  refused with `invalid_scope`. This includes any `scope` parameter sent when
+  the matching bindings list no scopes. When the ceiling is not empty but the
+  `scope` claim leaves nothing of it and no scope is requested, the redemption
+  is refused with `invalid_scope` too, because an empty grant cannot be
+  written as a valid `scope` value. When the bindings list no scopes and none
+  is requested, the redemption succeeds with an empty grant, as before.
+- The granted scopes appear in the response `scope` member and in the access
+  token's `scp` claim.
+
+For example, with bindings `roles=dbteam -> [tickets] scopes [tickets:read,
+comments:write]` and `roles=dbteam -> [logs] scopes [logs:read]`, a WAG with
+`roles: ["dbteam"]` redeemed for the tickets resource and no `scope` parameter
+is granted `tickets:read comments:write`, never `logs:read`. The same WAG with
+the claim `"scope": "tickets:read logs:read"` is granted `tickets:read`. With
+`scope=tickets:close` it is refused with `invalid_scope`. With the claim
+`"scope": ["tickets:read"]` it is refused with `invalid_grant`.
+
+An agent whose claims match several bindings for the same resource gets the
+union of their scopes: `roles: ["dbteam", "closers"]` with a second binding
+`closers -> [tickets] scopes [tickets:close]` is granted all three scopes.
+Bindings only add scopes; there are no deny bindings. Because a binding's scopes
+apply to each resource it lists, give each resource its own binding when the
+scopes should differ. Plain JWT-bearer and ID-JAG redemptions are unchanged:
+they accept no binding scopes and grant none.
 
 **Assertion rules.** These are the ID-JAG rules, shared through one code path:
 the `aud` must hold exactly one value, which is this server's issuer
@@ -1693,12 +1777,16 @@ too:
 | `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
 | Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
 | No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
+| `scope` claim present but not a string | `invalid_assertion: The WAG assertion scope claim must be a string.` |
 | `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
 | `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |
 | `authorization_details` request parameter, repeated (empty values included) | `400 invalid_request`, `The authorization_details parameter must not be repeated.` |
 | Lifetime above `max_assertion_age`, replay, expired | the existing `invalid_assertion` hints |
 | `resource` missing or repeated | `400 invalid_request` |
 | No binding matches, or none lists the resource | `400 invalid_target`, `resource_denied` |
+| `scope` request parameter repeated (empty values included) | `400 invalid_request`, `The scope parameter must not be repeated.` |
+| Requested scope outside the ceiling, including any requested scope when the matching bindings list no scopes | `400 invalid_scope`, text naming the scope |
+| No scope requested, the ceiling is not empty, and the `scope` claim leaves nothing of it | `400 invalid_scope`, `The WAG scope claim leaves no scope to grant.` |
 | JWKS unavailable | `503 temporarily_unavailable`, `issuer_unavailable` |
 
 **Security.**
@@ -1720,11 +1808,12 @@ too:
   ID-JAG, in any spelling (RFC 8725 Section 3.12). This is what makes it safe
   to accept the issuer as a WAG `aud`.
 - **Cedar and permit-all.** Authorization policies see the subject
-  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants no
-  scopes, and the policies do not see the platform's claims. A permit-all
-  policy on a resource therefore admits every agent whose claims match a
-  binding. The `no_upstream_session` claim and the client prefix mark a class
-  of tokens that have no upstream session and came from the JWT-bearer grant.
+  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants
+  only the scopes its bindings list (see Scopes above), and the policies do
+  not see the platform's claims. A permit-all policy on a resource therefore
+  admits every agent whose claims match a binding. The `no_upstream_session`
+  claim and the client prefix mark a class of tokens that have no upstream
+  session and came from the JWT-bearer grant.
   Plain JWT-bearer tokens carry both too, so they do not show that a token
   came from a WAG. Write policies on the subject if the claim binding is too
   coarse.
@@ -2099,10 +2188,11 @@ is enabled (see below). Both enforce the same
 per-issuer policy (`maxAssertionAge`, `acceptedAudiences`, and, for namespaced
 issuers, `subjectBindings` — no separate configuration surface).
 
-`acceptedAssertionTypes` (a list of `jwt_bearer` and/or `id_jag`) narrows
-which form(s) a `jwtBearerGrant` issuer accepts. The CRD does not accept `wag`
-yet; see [Workload Authorization Grants](#workload-authorization-grants-wag)
-above. When it is omitted, the issuer accepts both, which is exactly the behavior before the field existed, so
+`acceptedAssertionTypes` (a list of `jwt_bearer`, `id_jag` and/or `wag`) narrows
+which form(s) a `jwtBearerGrant` issuer accepts. `wag` is accepted only when
+listed; see [Workload Authorization Grants](#workload-authorization-grants-wag)
+above. When it is omitted, the issuer accepts `jwt_bearer` and `id_jag` (never
+`wag`), which is exactly the behavior before the field existed, so
 upgrading changes nothing for existing deployments (ID-JAG shipped in v0.50.0).
 The default is applied at the Go level
 (`tokenexchange.IssuersAcceptingAssertionType`), not as a CRD default: a CRD
@@ -3853,6 +3943,6 @@ default case; see
 - `pkg/authserver/server/tokenexchange/redeemer.go` — `redeemer`, the consume, lifetime, session and populate steps both JWT-bearer handlers share, the delegated-access marker on a resolved redemption and its five-minute cap
 - `pkg/authserver/server/tokenexchange/issuance_deps.go` — `issuanceDeps`, the compose-time inputs and per-form issuer policy filtering for both handlers
 - `pkg/authserver/storage/types.go` — `SyntheticClientIDPrefix`, `NewSyntheticClient`, `IsSyntheticClientID`
-- `pkg/authserver/storage/redis.go` — synthetic-client-aware `marshalRequester`/`unmarshalRequester`
+- `pkg/authserver/storage/redisstore/redis.go` — synthetic-client-aware `marshalRequester`/`unmarshalRequester`
 - `pkg/authserver/authorizationdetails/authorizationdetails.go`, `errors.go`, `scan.go` — `Registry`, `Type`, `Pending.Grant`, typed `Error`, strict JSON scanner
 - `pkg/authserver/server/tokenexchange/authdetails.go` — handler parsing, hook invocation, error mapping, response echo

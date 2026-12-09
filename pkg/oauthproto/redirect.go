@@ -4,11 +4,12 @@
 package oauthproto
 
 import (
-	"context"
 	"fmt"
+	"net"
 	"net/url"
+	"strings"
 
-	"github.com/ory/fosite"
+	"github.com/asaskevich/govalidator"
 )
 
 // MaxRedirectURILength is the maximum allowed length for a single redirect URI.
@@ -58,7 +59,7 @@ func ValidateRedirectURI(uri string, policy RedirectURIPolicy) error {
 	}
 
 	// RFC 6749 Section 3.1.2: must be absolute URI without fragment
-	if !fosite.IsValidRedirectURI(parsed) {
+	if !isValidRedirectURI(parsed) {
 		return fmt.Errorf("redirect_uri must be an absolute URI without a fragment")
 	}
 
@@ -66,12 +67,12 @@ func ValidateRedirectURI(uri string, policy RedirectURIPolicy) error {
 	switch policy {
 	case RedirectURIPolicyStrict:
 		// RFC 8252 Section 8.4: only https or http for loopback
-		if !fosite.IsRedirectURISecureStrict(context.Background(), parsed) {
+		if !isRedirectURISecureStrict(parsed) {
 			return fmt.Errorf("redirect_uri must use http (for loopback) or https scheme")
 		}
 	case RedirectURIPolicyAllowPrivateSchemes:
 		// RFC 8252 Section 7.1: also allow private-use URI schemes
-		if !fosite.IsRedirectURISecure(context.Background(), parsed) {
+		if !isRedirectURISecure(parsed) {
 			return fmt.Errorf("redirect_uri must use a secure scheme (https, http for loopback, or a private-use scheme)")
 		}
 	case RedirectURIPolicyAllowHTTP:
@@ -85,4 +86,24 @@ func ValidateRedirectURI(uri string, policy RedirectURIPolicy) error {
 	}
 
 	return nil
+}
+
+// Copies of fosite's redirect predicates, so this package does not link
+// fosite; redirect_parity_test.go keeps them in step.
+
+func isValidRedirectURI(u *url.URL) bool {
+	return govalidator.IsRequestURL(u.String()) && u.Fragment == ""
+}
+
+func isRedirectURISecure(u *url.URL) bool {
+	return u.Scheme != "http" || isLocalhostRedirect(u)
+}
+
+func isRedirectURISecureStrict(u *url.URL) bool {
+	return u.Scheme == "https" || (u.Scheme == "http" && isLocalhostRedirect(u))
+}
+
+func isLocalhostRedirect(u *url.URL) bool {
+	hn := u.Hostname()
+	return strings.HasSuffix(hn, ".localhost") || net.ParseIP(hn).IsLoopback() || hn == "localhost"
 }

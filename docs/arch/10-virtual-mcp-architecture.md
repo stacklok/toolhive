@@ -461,6 +461,10 @@ Steps can be of three types:
   - If the workflow timeout expires or the request is cancelled while the step waits, the workflow is still reported as a timeout or failure.
 - **forEach**: Iterate over a collection from a previous step, executing an inner tool step per item with bounded parallelism
 
+**Step tool references** (`router.ResolveToolRef`, shared by step routing, composite accessibility filtering and annotation derivation). A step's `tool` is checked for the `{workloadID}.{toolName}` form first: each part before a dot is looked up among the known workloads, and the longest match is the named workload. Every dot is tried, because CLI workload names may contain dots. The known workloads are `RoutingTable.WorkloadIDs` plus the workload of every routing target; the core fills `WorkloadIDs` with every registry backend, healthy or not, and every configured group member the registry holds as reserved (`ReservingRegistry.Reserve`, read through the optional `ReservedIDLister`, so a registry without it has no reserved members: a Kubernetes member whose pod has no URL yet or whose conversion failed, or a CLI group member that discovery left out at startup). A reserved member has no routing entries, so it is never routed to. The step resolves only to the named workload's tools: an exact routing key owned by it (for example `github.create_issue` under `prefixFormat: "{workload}."`), or else the one tool of that workload whose backend name is `toolName`. With workloads `my` and `my.server`, `my.server.charge` always means `my.server`'s `charge`, whatever `my.server`'s health, and is refused while `my.server` has no routing entries. A routing key owned by any other backend is never used, even when the named workload is unhealthy or reserved, and a reference that matches two tools is refused. So under `priority` or `manual`, where a backend tool keeps its own name, a tool literally named `stripe.charge` on backend `notes` never receives a step written for backend `stripe`. The core logs such a passed-over key at `WARN` once per composite, step and key owner, since the composite may drop out of `tools/list` over it. A reference with no known workload must be an exact routing key, such as the prefixed `github_create_issue` or a literally dotted `files.read` on backend `fs` when there is no workload `files`.
+
+A direct `tools/call` does not use this resolution: it routes the advertised name by its exact routing key, so a call to `stripe.charge` reaches the backend whose tool was advertised (and authorized) under that name. Such tools stay advertised and directly callable.
+
 **Tool annotations**: Composite tools advertise MCP tool annotations computed at advertise time via a derive-then-merge ordering. First, a safety floor is derived from the annotations of the step tools (including `forEach` inner steps): `readOnlyHint` is the AND across steps, `destructiveHint` and `openWorldHint` are the OR across steps (unknown steps taint conservatively), and `idempotentHint` is never derived. Then any explicit `annotations` declared on the composite tool definition are merged over the floor, with explicitly set fields winning. An explicit hint may be more conservative than the floor, but if it would make the tool look safer than its steps allow (e.g. `readOnlyHint: true` when a step is not read-only), the composite tool is dropped from `tools/list` with a warning rather than advertised misleadingly.
 
 **Implementation**: `pkg/vmcp/composer/` (execution), `pkg/vmcp/internal/compositetools/` (advertised tool conversion and annotation derivation)
@@ -473,6 +477,38 @@ and returns one aggregated result. The codemode decorator wraps the core; every 
 a script makes goes back through the inner core's `CallTool`, so it is authorized by its
 real name (see the code mode carve-out under
 [Authorization Enforcement](#authorization-enforcement-core-admission-seam--pre-dispatch-gate)).
+
+**Tool functions.** Each tool is a script global named after its sanitized name: every
+character outside `[a-zA-Z0-9_]` becomes `_` and a leading digit gets a `_` prefix
+(`create-issue` is called as `create_issue(...)`). Tool names come from backends, so a
+global is bound only when it belongs to one tool and replaces nothing
+(`builtins.Build` in `pkg/script/internal/builtins`):
+
+- A name that would shadow a Starlark builtin or constant (`len`, `print`, `str`,
+  `True`, `None`, everything in `starlark.Universe`) or the engine's own `call_tool` and
+  `parallel` is not bound; the builtin keeps working. `set` is the exception: scripts
+  are compiled with Starlark's `set` builtin disabled, so a script cannot use it and a
+  tool named `set` is bound as usual.
+- An identifier that two tools sanitize to (`create-issue` and `create_issue`) is bound
+  to neither tool. Calling it fails with `ambiguous: create_issue matches 2 tools; use
+  call_tool("create-issue") or call_tool("create_issue")` rather than reaching
+  whichever tool sorts first. Neither sort order, nor "the name equal to the
+  identifier", nor priority picks a winner, and no tool is dropped from `tools/list` or
+  routing over it: the ambiguity exists only inside a script, and direct calls and
+  `call_tool` use exact names.
+
+Every tool stays callable by its exact name through `call_tool("create-issue", ...)`.
+The `execute_tool_script` description marks each tool without a function of its own as
+`[call_tool only: call_tool("<name>", ...)]`, and only then says in its header that marked
+tools are the exception, so the model is not told to call `type(...)` and silently get
+the builtin. A script that called a tool named like a builtin as a bare
+function (a tool named `list`, `type`, `str` or `fail`) now gets the builtin, and calls
+the tool with `call_tool("list", ...)`. The code mode decorator logs each such identifier
+in vMCP's own log (not the sandbox child's, whose output is dropped on success): at
+`WARN` the first time it is seen, with the reason (`builtin` or `collision`), the tool
+count and the first three names, and at `DEBUG` on every later script run. A tool named
+after a Starlark keyword (`for`, `lambda`) is bound but cannot be named by a script,
+which parses the keyword first; it too is called through `call_tool`.
 
 **Resource limits.** A script is bounded by a step budget (`stepLimit`, shared by the
 callables it runs under `parallel()`), a one-minute deadline, a per-call timeout
@@ -561,9 +597,13 @@ case-insensitive backend could each read differently. It refuses a value with no
 form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
 from the `data` argument alike, since all of them reach the decorator through the same
 binding. A refused call fails in the script with an error, and the tool is not called.
-Because every number becomes a float64, an integer above 2^53 reaches the backend rounded
-to the nearest float64, as it would over HTTP, so scripts should pass large integer IDs as
-strings. An integer beyond the int64 range is still passed as a string.
+Because every number becomes a float64, an integer above 2^53 reaches the policy and the
+backend rounded to the same float64, as it does for a `tools/call` sent to vMCP, which
+re-encodes arguments for the backend. (A `thv run` proxy forwards the original bytes
+instead, so with authorization enabled it refuses such a number in tool or prompt
+arguments; see
+[Numbers authorization cannot read exactly](../authz.md#numbers-authorization-cannot-read-exactly).)
+Scripts should pass large integer IDs as strings. An integer beyond the int64 range is still passed as a string.
 
 **Implementation**: `pkg/vmcp/codemode/` (decorator, argument normalization, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
@@ -1495,6 +1535,35 @@ if the relocated backend serves a different tool set, existing sessions pick
 it up via the backend's own `list_changed` or on reconnect, matching the
 agreed membership-only scope.
 
+**Embedder-triggered resync**: an embedder that wraps the core with a
+per-identity view (for example, one that hides a backend whose credential a
+user has lost) has a change that neither a backend `list_changed` nor a health
+flip reports. `Server.ResyncTools(match)` lets it trigger the same registered
+workers for the sessions whose registration-time identity satisfies `match`
+(nil selects all); `Server.ResyncToolsForIdentity(issuer, subject)` selects the
+sessions whose identity carries those `iss` and `sub` claims, whatever the
+admission route (so every delegated session of that principal matches, for any
+client or actor; an empty key or an anonymous session selects nothing).
+
+- **Cache**: it purges the capability cache once per call, like the health
+  fan-out, and the purge is global (every identity). It purges nothing when no
+  session matches. A session whose worker is already mid-run has its queued
+  follow-up purge again, so it cannot serve an entry the in-flight run cached
+  from before the change.
+- **Reach**: only registered sessions on this replica, so the same
+  health-monitoring requirement applies. With monitoring disabled, or in
+  optimizer mode, the call returns 0 and logs the reason at debug level. The
+  optimizer's per-session index is not rebuilt, a known limitation shared with
+  the health fan-out. An embedder running several replicas must call it on each;
+  vMCP does not fan it out.
+- **Notifications**: a resync replaces the session's tool store without
+  comparing sets, so the SDK can send `notifications/tools/list_changed` even
+  when the set did not change. There is no rate limit; callers bound their own
+  rate.
+- **Return value**: an upper bound on sessions resynced, not clients notified.
+  The re-derivation uses the registration-time identity, so claims that change
+  later (groups, roles) are not seen by it.
+
 **Implementation**: `pkg/vmcp/health/change_notifier.go` (`ChangeListener`,
 debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 `pkg/vmcp/health/status.go` (advertisability-transition detection),
@@ -1507,6 +1576,16 @@ debounce), `pkg/vmcp/health/monitor.go` (`OnChange`, fire points),
 While a backend `tools/call` (or other request) is in flight, the backend may issue **server-initiated** requests and notifications back toward the client: elicitation, sampling, progress, and logging. vMCP forwards these mid-call in both directions through a per-call forwarder that bridges the backend connection to the originating client session, so a backend that needs user input (elicitation) or model completions (sampling), or that emits progress/log notifications, reaches the real client transparently. This is distinct from composite-tool elicitation (which the composer drives during a workflow); the mid-call forwarder handles the general request-scoped case for a single backend call.
 
 **Implementation**: `pkg/vmcp/forwarding.go`, `pkg/vmcp/client/forwarding.go`, `pkg/vmcp/server/serve_handlers.go`
+
+**Elicitation schema subset**: every elicitation vMCP sends to a client, whether forwarded from a backend or issued by a composite tool's elicitation step, must pass `vmcp.ValidateElicitationSchema` first. The `requestedSchema` must be the flat object the MCP specification allows. The root may only carry `type: object`, `properties`, `required`, `title`, `description`, `$schema`, `$comment` and a boolean `additionalProperties`. Each property must be a primitive schema:
+
+- a `string`, with optional `format`, `pattern`, `minLength` and `maxLength`
+- a `number` or `integer`, with optional `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf`
+- a `boolean`
+- a single-select enum: a `string` with `enum` (and optional `enumNames`), or with `oneOf` options of `{const, title}`
+- a multi-select enum: an `array` with `minItems`/`maxItems` whose `items` is a string `enum` or `anyOf` options of `{const, title}`
+
+Properties may also carry `title`, `description`, `default`, `examples`, `deprecated` and `$comment`. None of these keywords holds a schema or a reference. Any other keyword is refused, including `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` outside the enum forms above, nested objects, and non-string arrays. The schema may be at most 100 KiB, and its `pattern` values at most 1 KiB combined, because the go-sdk compiles each pattern when it checks an answer and a counted repetition such as `{999}` compiles to a large program. The go-sdk validates an accepted answer against the schema with google/jsonschema-go, which recurses without bound on a schema that refers to itself and overflows the stack, a fatal error that would kill vMCP. A backend whose request breaks these rules gets a JSON-RPC InvalidParams (-32602) error for its `elicitation/create`, as the go-sdk returns for a schema it rejects, and vMCP logs a WARN naming the backend and the cause. A composite elicitation step that breaks them fails the step, and the composite tool configuration is rejected when it is loaded: the subset check runs before the general JSON Schema check, so such a schema never reaches the JSON Schema library. Only elicitation steps are held to the subset; other step types ignore a `schema` field.
 
 **Known limitation (Modern clients)**: everything in this section describes a
 **Legacy (2025-11-25) client session**. For Modern (2026-07-28) clients there
@@ -1682,6 +1761,51 @@ authorise backends or tools — Cedar remains the authorization boundary.
 
 **Implementation**: `pkg/authserver/upstreamfilter/`,
 `pkg/authserver/server/handlers.UpstreamFilter`.
+
+### Optional Upstreams at Startup
+
+By default every upstream must be constructed while the vMCP starts, and an
+OIDC upstream performs discovery during construction. One unreachable issuer
+therefore fails startup for the whole vMCP, even when the upstream filter
+sends only a few users through it.
+
+An upstream can opt out with `required: false` in the auth server run config
+(`authserver-config.yaml`). Only an `oidc` upstream with a pre-provisioned
+`client_id` may do this; the first upstream, which leads every authorization
+chain, an `oauth2` upstream (which contacts nothing at construction), and an
+upstream using `dcr_config` stay required. For an optional upstream:
+
+- Startup makes one construction attempt per optional upstream, bounded to
+  10 seconds each. If it fails, the vMCP logs a warning naming the upstream
+  and starts without it.
+- The upstream keeps its place in the chain behind a placeholder that refuses
+  every call, so no authorization can complete through it. Discovery is
+  retried in the background, first after 5 seconds and then with exponential
+  backoff up to 5 minutes (with jitter), until it succeeds or the vMCP shuts
+  down; the provider is then swapped in without a restart. A failure that
+  persists is logged as a warning at most every 5 minutes, and recovery is
+  logged once at info level.
+- A user whose chain reaches the upstream while it is unavailable is
+  redirected back to the client with `error=temporarily_unavailable` and an
+  `error_description` naming the upstream. The same applies when the
+  upstream's callback reaches a replica that has not resolved the upstream
+  yet, although another replica already sent the user there. Tokens already collected for the
+  earlier upstreams of that session are kept, as on any other failure to
+  start a later leg. Users whose filter excludes the upstream are unaffected.
+- `/readyz` does not consult the auth server, so the pod stays ready.
+- The vMCP reports a runtime condition `UpstreamDiscoveryFailed`: `True` with
+  the names of the unavailable upstreams while any is being retried, `False`
+  once all optional upstreams are available. Without optional upstreams the
+  condition is not reported, and the operator removes it from the
+  VirtualMCPServer status. Each replica retries its upstreams on its own, so
+  the condition shows the state of whichever replica reported last; while
+  the replicas disagree it can change between reports.
+
+What a partly completed chain means for the session is out of scope here; see
+the multi-upstream degradation work in #5162.
+
+**Implementation**: `pkg/authserver/optional_upstream.go`,
+`pkg/vmcp/server/status_reporting.go`.
 
 ## Request Flow
 
@@ -1931,7 +2055,11 @@ policies are configured:
   loopback Host guard and a call-binding refusal (see
   [Call-bound access tokens](#call-bound-access-tokens)) come before it.
 - It sits **inside the audit middleware**, so a denied call is audited with outcome
-  `denied` (403 → `OutcomeDenied`) with no audit-layer changes.
+  `denied` (403 → `OutcomeDenied`). The gate also marks the request's
+  `mcp.AuthzDenialMarker` with reason `policy_denied`, as the Modern dispatcher's gate
+  does, so the event carries `metadata.extra.denial_reason: policy_denied` and an
+  auditor with an actor resolver records the denial as a refusal rather than a backend
+  answer.
 - An authorizer error fails **closed** (treated as a denial); a non-authorization
   (infrastructure) error admits, so the call path surfaces it through existing mapping —
   the gate never converts a plumbing fault into a 403.
@@ -2249,8 +2377,10 @@ where HTTP headers can still be written. Modern calls use the same renderer afte
 protocol and argument validation. The standard response is HTTP 403 with the full
 scope requirement and gateway protected-resource metadata. The forced
 `tool-result` mode returns HTTP 200 with an error result and authentication
-metadata. It sets the existing denial marker so that the audit outcome remains
-`denied`.
+metadata. Both encodings set the existing denial marker, with no reason, before
+the rendering is chosen, so the audit outcome is `denied` with no
+`denial_reason`, and an auditor with an actor resolver records the request as a
+refusal.
 
 Opt-in `auto` selects tool-result encoding for exact configured client name/version
 profiles and HTTP 403 for everything else. Legacy initialization captures bounded
@@ -2326,7 +2456,7 @@ Status reporting enables vMCP runtime to report operational status directly inst
 
 ### Key Concepts
 
-- `Reporter` interface (`pkg/vmcp/status/reporter.go`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
+- `vmcp.StatusReporter` interface (`pkg/vmcp/status_reporter.go`, aliased as `status.Reporter`); set via `Config.StatusReporter` field: `ReportStatus(ctx, *vmcp.Status)` and `Start(ctx)` returning shutdown func.
 - Status model (`pkg/vmcp/types.go`):
   - Phase: Pending, Ready, Degraded, Failed
   - Conditions: `metav1.Condition` (ready, backends discovered, auth configured) using shared constants

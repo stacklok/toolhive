@@ -124,6 +124,29 @@ func TestSDKElicitationAdapter_RequestElicitation(t *testing.T) {
 	}
 }
 
+// TestSDKElicitationAdapter_RefusesSchemaOutsideSubset verifies that the
+// adapter, the SDK seam embedders call directly, refuses a requestedSchema
+// outside the MCP elicitation subset without sending it. Sent and accepted, a
+// cyclic schema makes the go-sdk's result validation overflow the stack.
+func TestSDKElicitationAdapter_RefusesSchemaOutsideSubset(t *testing.T) {
+	t.Parallel()
+
+	fake := &fakeSDKElicitationRequester{}
+	adapter := &sdkElicitationAdapter{mcpServer: fake}
+
+	result, err := adapter.RequestElicitation(context.Background(), vmcp.ElicitationRequest{
+		Message: "Confirm?",
+		RequestedSchema: map[string]any{
+			"type":  "object",
+			"allOf": []any{map[string]any{"$ref": "#"}},
+		},
+	})
+
+	require.ErrorIs(t, err, vmcp.ErrInvalidElicitationSchema)
+	assert.Nil(t, result)
+	assert.Empty(t, fake.gotRequest.Params.Message, "the request must not reach the SDK")
+}
+
 // TestSDKElicitationAdapter_NilMetaProducesNoMeta verifies that a nil domain
 // Meta does not produce an _meta block on the translated request (no behavior
 // change versus the prior mcp-go-only path, which never set Meta).

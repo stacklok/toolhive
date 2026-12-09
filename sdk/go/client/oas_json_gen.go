@@ -4942,6 +4942,16 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -4949,10 +4959,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) encodeFields(
 	}
 }
 
-var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfAuthenticationServerTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes AuthenticationServerTokenExchangeJWTBearerSubjectBinding from json.
@@ -4991,6 +5002,25 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) Decode(d *jx.
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {
@@ -5754,6 +5784,12 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Required.Set {
+			e.FieldStart("required")
+			s.Required.Encode(e)
+		}
+	}
+	{
 		if s.Type.Set {
 			e.FieldStart("type")
 			s.Type.Encode(e)
@@ -5761,12 +5797,13 @@ func (s *AuthenticationUpstreamRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [5]string{
+var jsonFieldsNameOfAuthenticationUpstreamRunConfig = [6]string{
 	0: "display_name",
 	1: "name",
 	2: "oauth2_config",
 	3: "oidc_config",
-	4: "type",
+	4: "required",
+	5: "type",
 }
 
 // Decode decodes AuthenticationUpstreamRunConfig from json.
@@ -5816,6 +5853,16 @@ func (s *AuthenticationUpstreamRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"oidc_config\"")
+			}
+		case "required":
+			if err := func() error {
+				s.Required.Reset()
+				if err := s.Required.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"required\"")
 			}
 		case "type":
 			if err := func() error {
@@ -15086,6 +15133,46 @@ func (s InstallSkillUnauthorizedApplicationJSON) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *InstallSkillUnauthorizedApplicationJSON) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes InstallSkillUnprocessableEntityApplicationJSON as json.
+func (s InstallSkillUnprocessableEntityApplicationJSON) Encode(e *jx.Encoder) {
+	unwrapped := string(s)
+
+	e.Str(unwrapped)
+}
+
+// Decode decodes InstallSkillUnprocessableEntityApplicationJSON from json.
+func (s *InstallSkillUnprocessableEntityApplicationJSON) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode InstallSkillUnprocessableEntityApplicationJSON to nil")
+	}
+	var unwrapped string
+	if err := func() error {
+		v, err := d.Str()
+		unwrapped = string(v)
+		if err != nil {
+			return err
+		}
+		return nil
+	}(); err != nil {
+		return errors.Wrap(err, "alias")
+	}
+	*s = InstallSkillUnprocessableEntityApplicationJSON(unwrapped)
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s InstallSkillUnprocessableEntityApplicationJSON) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *InstallSkillUnprocessableEntityApplicationJSON) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -40233,6 +40320,16 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Scopes != nil {
+			e.FieldStart("scopes")
+			e.ArrStart()
+			for _, elem := range s.Scopes {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Subject.Set {
 			e.FieldStart("subject")
 			s.Subject.Encode(e)
@@ -40240,10 +40337,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [3]string{
+var jsonFieldsNameOfTokenExchangeJWTBearerSubjectBinding = [4]string{
 	0: "allowed_resources",
 	1: "claim",
-	2: "subject",
+	2: "scopes",
+	3: "subject",
 }
 
 // Decode decodes TokenExchangeJWTBearerSubjectBinding from json.
@@ -40282,6 +40380,25 @@ func (s *TokenExchangeJWTBearerSubjectBinding) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"claim\"")
+			}
+		case "scopes":
+			if err := func() error {
+				s.Scopes = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.Scopes = append(s.Scopes, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"scopes\"")
 			}
 		case "subject":
 			if err := func() error {

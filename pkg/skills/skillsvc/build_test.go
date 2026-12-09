@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -20,6 +19,7 @@ import (
 	"github.com/stacklok/toolhive-core/httperr"
 	ociskills "github.com/stacklok/toolhive-core/oci/skills"
 	ocimocks "github.com/stacklok/toolhive-core/oci/skills/mocks"
+	"github.com/stacklok/toolhive/pkg/oci"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/storage"
 )
@@ -130,19 +130,26 @@ func TestBuild(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
-			name: "invalid tag returns 400",
+			name: "invalid tag fails fast before packaging and returns 400",
 			opts: skills.BuildOptions{Path: "/some/dir", Tag: "invalid tag!@#"},
 			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
 				require.NoError(t, err)
-				d := putTestManifest(t, ociStore)
-				p := ocimocks.NewMockSkillPackager(ctrl)
-				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
-					Return(&ociskills.PackageResult{
-						IndexDigest: d,
-						Config:      &ociskills.SkillConfig{},
-					}, nil)
-				return p, ociStore
+				// Packager must not be called when tag validation fails.
+				return ocimocks.NewMockSkillPackager(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "digest tag fails fast before packaging and returns 400",
+			opts: skills.BuildOptions{
+				Path: "/some/dir",
+				Tag:  "ghcr.io/org/my-skill@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+			},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockSkillPackager(ctrl), ociStore
 			},
 			wantCode: http.StatusBadRequest,
 		},
@@ -230,7 +237,7 @@ func TestBuild(t *testing.T) {
 			wantErrIs: ociskills.ErrSkillTooLarge,
 		},
 		{
-			name: "successful build with explicit tag",
+			name: "bare tag is scoped to skill name",
 			opts: skills.BuildOptions{Path: "/some/dir", Tag: "v1.0.0"},
 			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
@@ -244,10 +251,78 @@ func TestBuild(t *testing.T) {
 					}, nil)
 				return p, ociStore
 			},
-			wantRef: "v1.0.0",
+			wantRef: "my-skill:v1.0.0",
 		},
 		{
-			name: "build without tag uses config name",
+			name: "name:tag reference is stored verbatim",
+			opts: skills.BuildOptions{Path: "/some/dir", Tag: "my-skill:v0.1.0"},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockSkillPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociskills.PackageResult{
+						IndexDigest: d,
+						Config:      &ociskills.SkillConfig{Name: "my-skill"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "my-skill:v0.1.0",
+		},
+		{
+			name: "org/name:tag reference is stored verbatim",
+			opts: skills.BuildOptions{Path: "/some/dir", Tag: "myorg/my-skill:v0.1.0"},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockSkillPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociskills.PackageResult{
+						IndexDigest: d,
+						Config:      &ociskills.SkillConfig{Name: "my-skill"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "myorg/my-skill:v0.1.0",
+		},
+		{
+			name: "tag-less org/name appends latest",
+			opts: skills.BuildOptions{Path: "/some/dir", Tag: "myorg/my-skill"},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockSkillPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociskills.PackageResult{
+						IndexDigest: d,
+						Config:      &ociskills.SkillConfig{Name: "my-skill"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "myorg/my-skill:latest",
+		},
+		{
+			name: "tag-less registry ref appends latest",
+			opts: skills.BuildOptions{Path: "/some/dir", Tag: "ghcr.io/org/my-skill"},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockSkillPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociskills.PackageResult{
+						IndexDigest: d,
+						Config:      &ociskills.SkillConfig{Name: "my-skill"},
+					}, nil)
+				return p, ociStore
+			},
+			wantRef: "ghcr.io/org/my-skill:latest",
+		},
+		{
+			name: "build without tag defaults to config-name:latest",
 			opts: skills.BuildOptions{Path: "/some/dir"},
 			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
@@ -261,7 +336,24 @@ func TestBuild(t *testing.T) {
 					}, nil)
 				return p, ociStore
 			},
-			wantRef: "my-skill",
+			wantRef: "my-skill:latest",
+		},
+		{
+			name: "bare tag with empty config name returns 400",
+			opts: skills.BuildOptions{Path: "/some/dir", Tag: "v1.0.0"},
+			setup: func(ctrl *gomock.Controller) (ociskills.SkillPackager, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				d := putTestManifest(t, ociStore)
+				p := ocimocks.NewMockSkillPackager(ctrl)
+				p.EXPECT().Package(gomock.Any(), "/some/dir", gomock.Any()).
+					Return(&ociskills.PackageResult{
+						IndexDigest: d,
+						Config:      &ociskills.SkillConfig{},
+					}, nil)
+				return p, ociStore
+			},
+			wantCode: http.StatusBadRequest,
 		},
 		{
 			name: "build without tag or config name returns digest",
@@ -364,8 +456,38 @@ func TestPush(t *testing.T) {
 			wantCode: http.StatusBadRequest,
 		},
 		{
+			name: "bare tag rejected with 400",
+			opts: skills.PushOptions{Reference: "v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "registry-less name:tag rejected with 400",
+			opts: skills.PushOptions{Reference: "my-skill:v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
+			name: "registry-less org/name:tag rejected with 400",
+			opts: skills.PushOptions{Reference: "myorg/my-skill:v1.0.0", NoSign: true},
+			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
+				ociStore, err := ociskills.NewStore(t.TempDir())
+				require.NoError(t, err)
+				return ocimocks.NewMockRegistryClient(ctrl), ociStore
+			},
+			wantCode: http.StatusBadRequest,
+		},
+		{
 			name: "resolve not found returns 404",
-			opts: skills.PushOptions{Reference: "nonexistent", NoSign: true},
+			opts: skills.PushOptions{Reference: "ghcr.io/org/nonexistent:v1", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
 				require.NoError(t, err)
@@ -375,17 +497,17 @@ func TestPush(t *testing.T) {
 		},
 		{
 			name: "registry push error propagates",
-			opts: skills.PushOptions{Reference: "my-tag", NoSign: true},
+			opts: skills.PushOptions{Reference: "ghcr.io/org/my-skill:v1.0.0", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
 				require.NoError(t, err)
 				// Create a manifest so Resolve succeeds.
 				d, tagErr := ociStore.PutManifest(t.Context(), []byte(`{"schemaVersion":2}`))
 				require.NoError(t, tagErr)
-				require.NoError(t, ociStore.Tag(t.Context(), d, "my-tag"))
+				require.NoError(t, ociStore.Tag(t.Context(), d, "ghcr.io/org/my-skill:v1.0.0"))
 
 				reg := ocimocks.NewMockRegistryClient(ctrl)
-				reg.EXPECT().Push(gomock.Any(), ociStore, d, "my-tag").
+				reg.EXPECT().Push(gomock.Any(), ociStore, d, "ghcr.io/org/my-skill:v1.0.0").
 					Return(fmt.Errorf("auth failed"))
 				return reg, ociStore
 			},
@@ -393,16 +515,16 @@ func TestPush(t *testing.T) {
 		},
 		{
 			name: "successful push",
-			opts: skills.PushOptions{Reference: "my-tag", NoSign: true},
+			opts: skills.PushOptions{Reference: "ghcr.io/org/my-skill:v1.0.0", NoSign: true},
 			setup: func(ctrl *gomock.Controller) (ociskills.RegistryClient, *ociskills.Store) {
 				ociStore, err := ociskills.NewStore(t.TempDir())
 				require.NoError(t, err)
 				d, tagErr := ociStore.PutManifest(t.Context(), []byte(`{"schemaVersion":2}`))
 				require.NoError(t, tagErr)
-				require.NoError(t, ociStore.Tag(t.Context(), d, "my-tag"))
+				require.NoError(t, ociStore.Tag(t.Context(), d, "ghcr.io/org/my-skill:v1.0.0"))
 
 				reg := ocimocks.NewMockRegistryClient(ctrl)
-				reg.EXPECT().Push(gomock.Any(), ociStore, d, "my-tag").Return(nil)
+				reg.EXPECT().Push(gomock.Any(), ociStore, d, "ghcr.io/org/my-skill:v1.0.0").Return(nil)
 				return reg, ociStore
 			},
 		},
@@ -435,62 +557,191 @@ func TestPush(t *testing.T) {
 	}
 }
 
-func TestValidateOCITagOrReference(t *testing.T) {
+func TestBuild_CollisionProtection(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		tag     string
-		wantErr bool
-	}{
-		// Valid bare tags
-		{name: "simple version", tag: "v1.0.0", wantErr: false},
-		{name: "latest", tag: "latest", wantErr: false},
-		{name: "numeric", tag: "123", wantErr: false},
-		{name: "with dots", tag: "1.2.3", wantErr: false},
-		{name: "with hyphens", tag: "my-skill", wantErr: false},
-		{name: "with underscores", tag: "my_skill", wantErr: false},
-		{name: "mixed alphanumeric", tag: "v1.0.0-rc.1", wantErr: false},
-		{name: "uppercase", tag: "MyTag", wantErr: false},
-		{name: "single char", tag: "a", wantErr: false},
-		{name: "max length 128 chars", tag: strings.Repeat("a", 128), wantErr: false},
-		{name: "exceeds max length 129 chars", tag: strings.Repeat("a", 129), wantErr: true},
+	t.Run("two different skills with same bare tag do not collide", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
 
-		// Valid full OCI references
-		{name: "ghcr tagged reference", tag: "ghcr.io/stacklok/toolhive-skills/my-skill:v1.0.0", wantErr: false},
-		{name: "CI format tag", tag: "ghcr.io/stacklok/toolhive-skills/my-skill:0.0.1-dev.123_abc1234", wantErr: false},
-		{name: "docker hub reference", tag: "docker.io/library/nginx:1.25", wantErr: false},
-		{name: "localhost with port", tag: "localhost:5000/my-skill:v1", wantErr: false},
-		{name: "digest reference", tag: "ghcr.io/org/repo@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", wantErr: false},
+		d1 := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		d2 := buildTestArtifact(t, ociStore, "docs-review", "0.1.0")
 
-		// Invalid bare tags
-		{name: "empty string", tag: "", wantErr: true},
-		{name: "contains space", tag: "invalid tag", wantErr: true},
-		{name: "contains exclamation", tag: "invalid!", wantErr: true},
-		{name: "contains hash", tag: "invalid#tag", wantErr: true},
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d1, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/skills/docs-review", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d2, Config: &ociskills.SkillConfig{Name: "docs-review"}}, nil)
 
-		// Invalid full references
-		{name: "space in tag of reference", tag: "ghcr.io/org/repo:invalid tag", wantErr: true},
-		{name: "empty tag after colon", tag: "ghcr.io/org/repo:", wantErr: true},
-	}
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		res1, err := svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: "v0.1.0"})
+		require.NoError(t, err)
+		assert.Equal(t, "tech-writer:v0.1.0", res1.Reference)
 
-			err := validateOCITagOrReference(tt.tag)
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "invalid OCI reference or tag")
-				// Verify it returns a proper HTTP status code.
-				var coded *httperr.CodedError
-				require.ErrorAs(t, err, &coded)
-				assert.Equal(t, http.StatusBadRequest, coded.HTTPCode())
-			} else {
-				require.NoError(t, err)
-			}
-		})
-	}
+		res2, err := svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/docs-review", Tag: "v0.1.0"})
+		require.NoError(t, err)
+		assert.Equal(t, "docs-review:v0.1.0", res2.Reference)
+
+		builds, err := svc.ListBuilds(t.Context())
+		require.NoError(t, err)
+		require.Len(t, builds, 2)
+		tags := []string{builds[0].Tag, builds[1].Tag}
+		assert.ElementsMatch(t, []string{"tech-writer:v0.1.0", "docs-review:v0.1.0"}, tags)
+	})
+
+	t.Run("rebuilding same skill overwrites silently without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d1 := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		d2 := buildTestArtifact(t, ociStore, "tech-writer", "0.2.0")
+
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d1, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d2, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil)
+
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: "v1.0.0"})
+		require.NoError(t, err)
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: "v1.0.0"})
+		require.NoError(t, err)
+
+		resolved, err := ociStore.Resolve(t.Context(), "tech-writer:v1.0.0")
+		require.NoError(t, err)
+		assert.Equal(t, d2, resolved)
+	})
+
+	t.Run("different skill on same explicit reference returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		d1 := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		d2 := buildTestArtifact(t, ociStore, "docs-review", "0.1.0")
+
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d1, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil)
+		p.EXPECT().Package(gomock.Any(), "/skills/docs-review", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: d2, Config: &ociskills.SkillConfig{Name: "docs-review"}}, nil).Times(2)
+
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
+
+		const sharedRef = "ghcr.io/org/shared:v1.0.0"
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: sharedRef})
+		require.NoError(t, err)
+
+		// Without Force -> 409 Conflict and original tag remains intact.
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/docs-review", Tag: sharedRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+		assert.Contains(t, err.Error(), "tech-writer")
+		assert.Contains(t, err.Error(), "--force")
+
+		resolved, err := ociStore.Resolve(t.Context(), sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, d1, resolved)
+
+		// With Force -> succeeds and updates the tag.
+		res, err := svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/docs-review", Tag: sharedRef, Force: true})
+		require.NoError(t, err)
+		assert.Equal(t, sharedRef, res.Reference)
+
+		resolved, err = ociStore.Resolve(t.Context(), sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, d2, resolved)
+	})
+
+	t.Run("rebuilding same skill over unmarked registry pull-cache tag succeeds without force", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		// Simulate build -> push -> install -> rebuild: install leaves an
+		// unmarked pull-cache tag at the registry-qualified reference.
+		pulled := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		const sharedRef = "ghcr.io/org/tech-writer:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), pulled, sharedRef))
+
+		built := buildTestArtifact(t, ociStore, "tech-writer", "0.2.0")
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: built, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil)
+
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
+
+		res, err := svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: sharedRef})
+		require.NoError(t, err)
+		assert.Equal(t, sharedRef, res.Reference)
+
+		resolved, err := ociStore.Resolve(t.Context(), sharedRef)
+		require.NoError(t, err)
+		assert.Equal(t, built, resolved)
+		isLocal, err := oci.IsLocalBuild(t.Context(), ociStore, sharedRef)
+		require.NoError(t, err)
+		assert.True(t, isLocal)
+	})
+
+	t.Run("different skill over unmarked registry pull-cache tag returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		pulled := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		const sharedRef = "ghcr.io/org/tech-writer:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), pulled, sharedRef))
+
+		built := buildTestArtifact(t, ociStore, "docs-review", "0.1.0")
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/docs-review", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: built, Config: &ociskills.SkillConfig{Name: "docs-review"}}, nil).Times(2)
+
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/docs-review", Tag: sharedRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/docs-review", Tag: sharedRef, Force: true})
+		require.NoError(t, err)
+	})
+
+	t.Run("existing unmarked non-registry tag returns 409 unless force is set", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ociStore, err := ociskills.NewStore(t.TempDir())
+		require.NoError(t, err)
+
+		unmarked := buildTestArtifact(t, ociStore, "tech-writer", "0.1.0")
+		const localRef = "tech-writer:v1.0.0"
+		require.NoError(t, ociStore.Tag(t.Context(), unmarked, localRef))
+
+		built := buildTestArtifact(t, ociStore, "tech-writer", "0.2.0")
+		p := ocimocks.NewMockSkillPackager(ctrl)
+		p.EXPECT().Package(gomock.Any(), "/skills/tech-writer", gomock.Any()).
+			Return(&ociskills.PackageResult{IndexDigest: built, Config: &ociskills.SkillConfig{Name: "tech-writer"}}, nil).Times(2)
+
+		svc := New(&storage.NoopSkillStore{}, WithPackager(p), WithOCIStore(ociStore))
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: localRef})
+		require.Error(t, err)
+		assert.Equal(t, http.StatusConflict, httperr.Code(err))
+
+		_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/skills/tech-writer", Tag: localRef, Force: true})
+		require.NoError(t, err)
+	})
 }
 
 func TestListBuilds(t *testing.T) {
@@ -522,7 +773,7 @@ func TestListBuilds(t *testing.T) {
 
 		// Build a real artifact via the packager so extractOCIContent works.
 		d := buildTestArtifact(t, ociStore, "my-skill", "1.2.3")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -541,9 +792,9 @@ func TestListBuilds(t *testing.T) {
 		require.NoError(t, err)
 
 		d1 := buildTestArtifact(t, ociStore, "skill-a", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d1, "skill-a"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d1, "skill-a"))
 		d2 := buildTestArtifact(t, ociStore, "skill-b", "2.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d2, "skill-b"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d2, "skill-b"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -569,7 +820,7 @@ func TestListBuilds(t *testing.T) {
 		skillIndex := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","artifactType":"dev.toolhive.skills.v1","manifests":[]}`
 		d, putErr := ociStore.PutManifest(t.Context(), []byte(skillIndex))
 		require.NoError(t, putErr)
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "bare-skill-tag"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "bare-skill-tag"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -589,7 +840,7 @@ func TestListBuilds(t *testing.T) {
 
 		// Store a valid skill artifact that should be returned.
 		skillDigest := buildTestArtifact(t, ociStore, "real-skill", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, skillDigest, "real-skill"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, skillDigest, "real-skill"))
 
 		// Store an index whose ArtifactType is not the skill type. Tagging it
 		// as a local build simulates a caller that mistakenly flagged a
@@ -597,7 +848,7 @@ func TestListBuilds(t *testing.T) {
 		otherIndex := `{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","artifactType":"application/vnd.docker.distribution.manifest.v2","manifests":[]}`
 		otherDigest, putErr := ociStore.PutManifest(t.Context(), []byte(otherIndex))
 		require.NoError(t, putErr)
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, otherDigest, "non-skill-tag"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, otherDigest, "non-skill-tag"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		artifacts, err := svc.ListBuilds(t.Context())
@@ -637,7 +888,7 @@ func TestListBuilds(t *testing.T) {
 
 		// Locally-built artifact: tagged with the marker.
 		built := buildTestArtifact(t, ociStore, "built-skill", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, built, "built-skill"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, built, "built-skill"))
 
 		artifacts, err := svc.ListBuilds(t.Context())
 		require.NoError(t, err)
@@ -680,7 +931,7 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		require.NoError(t, svc.DeleteBuild(t.Context(), "my-skill"))
@@ -708,8 +959,8 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestArtifact(t, ociStore, "shared-skill", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "tag-a"))
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "tag-b"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "tag-a"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "tag-b"))
 
 		svc := New(&storage.NoopSkillStore{}, WithOCIStore(ociStore))
 		require.NoError(t, svc.DeleteBuild(t.Context(), "tag-a"))
@@ -728,7 +979,7 @@ func TestDeleteBuild(t *testing.T) {
 		require.NoError(t, err)
 
 		d := buildTestArtifact(t, ociStore, "my-skill", "1.0.0")
-		require.NoError(t, tagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
+		require.NoError(t, oci.TagAsLocalBuild(t.Context(), ociStore, d, "my-skill"))
 
 		// Sanity: the marker is on the tagged descriptor.
 		require.True(t, indexContainsTaggedMarker(t, storeRoot, "my-skill"))
@@ -763,7 +1014,7 @@ func TestBuild_StampsLocalBuildAnnotation(t *testing.T) {
 		WithOCIStore(ociStore),
 	)
 
-	_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/some/dir", Tag: "my-skill"})
+	_, err = svc.Build(t.Context(), skills.BuildOptions{Path: "/some/dir", Tag: "my-skill:v1.0.0"})
 	require.NoError(t, err)
 
 	// After a successful Build, the tag must be surfaced by ListBuilds
@@ -771,10 +1022,10 @@ func TestBuild_StampsLocalBuildAnnotation(t *testing.T) {
 	builds, err := svc.ListBuilds(t.Context())
 	require.NoError(t, err)
 	require.Len(t, builds, 1)
-	assert.Equal(t, "my-skill", builds[0].Tag)
+	assert.Equal(t, "my-skill:v1.0.0", builds[0].Tag)
 
 	// The marker must land on the descriptor entry in index.json.
-	assert.True(t, indexContainsTaggedMarker(t, storeRoot, "my-skill"),
+	assert.True(t, indexContainsTaggedMarker(t, storeRoot, "my-skill:v1.0.0"),
 		"root index.json must carry the local-build annotation for the tag")
 }
 
@@ -790,7 +1041,7 @@ func indexContainsTaggedMarker(t *testing.T, storeRoot, tag string) bool {
 		if m.Annotations[ocispec.AnnotationRefName] != tag {
 			continue
 		}
-		if m.Annotations[LocalBuildAnnotation] == "true" {
+		if m.Annotations[oci.LocalBuildAnnotation] == "true" {
 			return true
 		}
 	}

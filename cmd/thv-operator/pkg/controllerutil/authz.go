@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authz"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers/cedar"
 	"github.com/stacklok/toolhive/pkg/runner"
+	"github.com/stacklok/toolhive/pkg/yamlutil"
 )
 
 const (
@@ -175,9 +177,10 @@ func EnsureAuthzConfigMap(
 
 // BuildInlineCedarAuthzConfig constructs an *authz.Config from the inline
 // section of an AuthzConfigRef, threading the JWT-claim mapping fields on the
-// parent AuthzConfigRef (GroupClaimName, RoleClaimName, GroupEntityType) into
-// cedar.ConfigOptions. The returned config maintains backwards compatibility
-// with the v1.0 Cedar schema.
+// parent AuthzConfigRef (GroupClaimName, RoleClaimName, GroupEntityType,
+// MultiValuedClaims) into cedar.ConfigOptions via
+// ApplyClaimMappingOverridesToOptions. The returned config maintains backwards
+// compatibility with the v1.0 Cedar schema.
 //
 // This helper is exposed so callers and tests can inspect the resulting
 // *authz.Config without going through the runner builder.
@@ -185,16 +188,14 @@ func BuildInlineCedarAuthzConfig(authzRef *mcpv1beta1.AuthzConfigRef) (*authz.Co
 	if authzRef == nil || authzRef.Inline == nil {
 		return nil, fmt.Errorf("inline authz config type specified but inline config is nil")
 	}
+	opts := ApplyClaimMappingOverridesToOptions(&cedar.ConfigOptions{
+		Policies:     authzRef.Inline.Policies,
+		EntitiesJSON: authzRef.Inline.EntitiesJSON,
+	}, authzRef)
 	authzCfg, err := authz.NewConfig(cedar.Config{
 		Version: AuthzConfigVersion,
 		Type:    cedar.ConfigType,
-		Options: &cedar.ConfigOptions{
-			Policies:        authzRef.Inline.Policies,
-			EntitiesJSON:    authzRef.Inline.EntitiesJSON,
-			GroupClaimName:  authzRef.GroupClaimName,
-			RoleClaimName:   authzRef.RoleClaimName,
-			GroupEntityType: authzRef.GroupEntityType,
-		},
+		Options: opts,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create authz config: %w", err)
@@ -268,7 +269,7 @@ func LoadAuthzConfigFromConfigMap(
 	// YAML unmarshal also handles JSON; the explicit JSON fallback gives a clearer error
 	// message when both parsers reject the payload.
 	var cfg authz.Config
-	if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil {
+	if err := unmarshalAuthzYAML([]byte(raw), &cfg); err != nil {
 		if err2 := json.Unmarshal([]byte(raw), &cfg); err2 != nil {
 			return nil, fmt.Errorf("failed to parse authz config from ConfigMap %s/%s key %q: %w; json fallback error: %w",
 				namespace, authzRef.ConfigMap.Name, key, err, err2)
@@ -303,21 +304,62 @@ func ExtractCedarAuthzOptions(cfg *authz.Config) (*cedar.ConfigOptions, error) {
 	return cedarCfg.Options, nil
 }
 
+// ApplyClaimMappingOverridesToOptions is the single home of the
+// spec-over-source precedence rules for the JWT-claim mapping fields on
+// AuthzConfigRef (GroupClaimName, RoleClaimName, GroupEntityType,
+// MultiValuedClaims). It returns a new *cedar.ConfigOptions holding a shallow
+// copy of base with every non-empty spec-level field from authzRef applied on
+// top; slices not overridden by the spec are shared with base.
+// Empty spec-level fields (an empty string, or a nil or empty
+// MultiValuedClaims list) do not override base, so a ConfigMap-supplied value
+// cannot be cleared from the spec.
+//
+// A nil base yields fresh options carrying only the spec-level fields, which
+// is what inline sources use. A nil authzRef applies no overrides. Neither
+// input is modified.
+//
+// Both the MCPServer/MCPRemoteProxy runner path (BuildInlineCedarAuthzConfig,
+// ApplyClaimMappingOverrides) and the VirtualMCPServer converter call this,
+// so the two paths cannot drift on which fields the spec overrides.
+func ApplyClaimMappingOverridesToOptions(
+	base *cedar.ConfigOptions,
+	authzRef *mcpv1beta1.AuthzConfigRef,
+) *cedar.ConfigOptions {
+	out := &cedar.ConfigOptions{}
+	if base != nil {
+		*out = *base
+	}
+	if authzRef == nil {
+		return out
+	}
+	if authzRef.GroupClaimName != "" {
+		out.GroupClaimName = authzRef.GroupClaimName
+	}
+	if authzRef.RoleClaimName != "" {
+		out.RoleClaimName = authzRef.RoleClaimName
+	}
+	if authzRef.GroupEntityType != "" {
+		out.GroupEntityType = authzRef.GroupEntityType
+	}
+	if len(authzRef.MultiValuedClaims) > 0 {
+		out.MultiValuedClaims = slices.Clone(authzRef.MultiValuedClaims)
+	}
+	return out
+}
+
 // ApplyClaimMappingOverrides returns a new *authz.Config with the spec-level
-// JWT-claim mapping fields (GroupClaimName, RoleClaimName, GroupEntityType)
-// from authzRef applied on top of the Cedar options inside cfg. Empty
-// spec-level fields do not override the ConfigMap-supplied values, so the
-// ConfigMap remains the data-plane source for these knobs when the spec is
-// silent.
+// JWT-claim mapping fields (GroupClaimName, RoleClaimName, GroupEntityType,
+// MultiValuedClaims) from authzRef applied on top of the Cedar options inside
+// cfg, using the precedence rules of ApplyClaimMappingOverridesToOptions.
+// Empty spec-level fields do not override the ConfigMap-supplied values, so
+// the ConfigMap remains the data-plane source for these knobs when the spec
+// is silent.
 //
 // When cfg is not a Cedar config, or authzRef has no overrides set, cfg is
 // returned unchanged. This makes the helper safe to call unconditionally on
 // the runner path after LoadAuthzConfigFromConfigMap.
 func ApplyClaimMappingOverrides(cfg *authz.Config, authzRef *mcpv1beta1.AuthzConfigRef) (*authz.Config, error) {
-	if cfg == nil || authzRef == nil {
-		return cfg, nil
-	}
-	if authzRef.GroupClaimName == "" && authzRef.RoleClaimName == "" && authzRef.GroupEntityType == "" {
+	if cfg == nil || !hasClaimMappingOverrides(authzRef) {
 		return cfg, nil
 	}
 	cedarCfg, err := cedar.ExtractConfig(cfg)
@@ -325,15 +367,7 @@ func ApplyClaimMappingOverrides(cfg *authz.Config, authzRef *mcpv1beta1.AuthzCon
 		// Non-Cedar configs have nothing to override; pass through.
 		return cfg, nil
 	}
-	if authzRef.GroupClaimName != "" {
-		cedarCfg.Options.GroupClaimName = authzRef.GroupClaimName
-	}
-	if authzRef.RoleClaimName != "" {
-		cedarCfg.Options.RoleClaimName = authzRef.RoleClaimName
-	}
-	if authzRef.GroupEntityType != "" {
-		cedarCfg.Options.GroupEntityType = authzRef.GroupEntityType
-	}
+	cedarCfg.Options = ApplyClaimMappingOverridesToOptions(cedarCfg.Options, authzRef)
 	return authz.NewConfig(*cedarCfg)
 }
 
@@ -371,4 +405,33 @@ func AddAuthzConfigOptions(
 	default:
 		return fmt.Errorf("unknown authz config type: %s", authzRef.Type)
 	}
+}
+
+// hasClaimMappingOverrides reports whether authzRef sets any of the spec-level
+// JWT-claim mapping fields that ApplyClaimMappingOverridesToOptions applies.
+func hasClaimMappingOverrides(authzRef *mcpv1beta1.AuthzConfigRef) bool {
+	return authzRef != nil && (authzRef.GroupClaimName != "" ||
+		authzRef.RoleClaimName != "" ||
+		authzRef.GroupEntityType != "" ||
+		len(authzRef.MultiValuedClaims) > 0)
+}
+
+// maxAuthzConfigExpandedSize bounds the weight (see yamlutil.CheckExpandedSize)
+// of a ConfigMap-sourced authz config with its YAML aliases expanded. The
+// operator writes the decoded config into a ConfigMap of its own, which the API
+// server limits to 1 MiB, and the JSON or YAML it writes is usually larger than
+// the weight, so in practice a config this bound rejects could not have been
+// stored anyway.
+const maxAuthzConfigExpandedSize = 1 << 20
+
+// unmarshalAuthzYAML decodes a tenant-supplied authz config with yaml.Unmarshal,
+// after rejecting a document that would expand past maxAuthzConfigExpandedSize.
+// yaml.Unmarshal converts YAML to JSON and writes out a full copy of the
+// anchored node for every alias, so without the bound a ConfigMap of about
+// 100 KiB expands to hundreds of megabytes inside the cluster-wide operator.
+func unmarshalAuthzYAML(data []byte, cfg *authz.Config) error {
+	if err := yamlutil.CheckExpandedSize(data, maxAuthzConfigExpandedSize); err != nil {
+		return err
+	}
+	return yaml.Unmarshal(data, cfg)
 }

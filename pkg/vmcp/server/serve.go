@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -24,13 +25,12 @@ import (
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/core"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
-	vmcpstatus "github.com/stacklok/toolhive/pkg/vmcp/status"
 )
 
 // ServerConfig holds the transport-only runtime configuration for Serve.
 //
 // It carries the subset of the legacy server.Config that configures the HTTP/SDK
-// runtime, plus the cross-cutting TelemetryProvider/AuditConfig/AuditSubjectEnricher that are consumed
+// runtime, plus the cross-cutting TelemetryProvider/AuditConfig/AuditSubjectEnricher/AuditLogger that are consumed
 // by both the core (core.New) and the transport (Serve) — not a clean partition.
 // The fields the core exclusively owns (Aggregator, Router, BackendClient, Authz,
 // composite-tool WorkflowDefs) live on core.Config instead and are absent here.
@@ -45,6 +45,11 @@ import (
 //
 //nolint:revive // exported-stutter is intentional; see the doc comment above.
 type ServerConfig struct {
+	// ScopeAuthorization supplies discovery requirements. Direct Serve embedders must
+	// also pass this policy to core.New; New wires both sides automatically.
+	ScopeAuthorization *vmcp.ScopeAuthorizationConfig
+	ScopeChallenge     *ScopeChallengeConfig
+
 	// Name and Version are exposed in the MCP protocol via the mcp-go server.
 	Name    string
 	Version string
@@ -96,7 +101,7 @@ type ServerConfig struct {
 
 	// StatusReporter enables the vMCP runtime to report operational status.
 	// If nil, status reporting is disabled.
-	StatusReporter vmcpstatus.Reporter
+	StatusReporter vmcp.StatusReporter
 
 	// Watcher is the optional Kubernetes backend watcher for dynamic mode, used by
 	// the /readyz endpoint to gate readiness on cache sync.
@@ -160,6 +165,24 @@ type ServerConfig struct {
 	// core.Config.AuditSubjectEnricher so composite-tool workflow events carry
 	// them too. It has no effect when AuditConfig is nil.
 	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the per-request MCP audit events instead
+	// of the auditor's own stdout or log file logger. Set the same logger on
+	// core.Config.AuditLogger so composite-tool workflow events go to it too.
+	// It has no effect when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. See audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts the per-request MCP auditor in
+	// builder mode. Set the same resolver on core.Config.AuditActorResolver so
+	// composite-tool workflow events are built for the same actor. It has no
+	// effect when AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. It needs AuditActorResolver and has no
+	// effect when AuditConfig is nil. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// CallBinding is the enforcement of access tokens bound to one MCP call.
 	// The vMCP always enforces a token that carries an authorization_details
@@ -233,6 +256,9 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 		return nil, fmt.Errorf("%w: BackendRegistry is required", vmcp.ErrInvalidConfig)
 	}
 
+	if err := validateScopeServing(cfg); err != nil {
+		return nil, err
+	}
 	serveCfg := buildServeConfig(cfg)
 
 	// Build the SDK hooks up front so they can be passed to NewMCPServer, but
@@ -380,8 +406,9 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 	if err != nil {
 		return nil, err
 	}
+	sessionCfg := serveCfg.ScopeChallenge.sessionManagerConfig(sessMgrCfg)
 	vmcpSessMgr, optimizerCleanup, err := sessionmanager.New(
-		sessionDataStorage, sessMgrCfg, cfg.BackendRegistry,
+		sessionDataStorage, sessionCfg, cfg.BackendRegistry,
 		sessionmanager.WithSweptSessionHook(srv.healthResync.remove),
 	)
 	if err != nil {
@@ -481,12 +508,16 @@ func Serve(ctx context.Context, v core.VMCP, cfg *ServerConfig) (*Server, error)
 //   - StatusReporter: Serve assigns ServerConfig.StatusReporter to the Server field
 //     directly; nothing reads Config.StatusReporter on the Serve path, so mapping it here
 //     would be dead.
+//   - Aggregator, Authz, ConnectAnswerer: core collaborators and options, fed to core.New
+//     through deriveCoreConfig, not the transport.
 //   - SessionFactory, OptimizerFactory, OptimizerConfig: the vMCP session manager is
 //     built directly in Serve from ServerConfig.SessionManagerConfig (a pre-built
 //     *sessionmanager.FactoryConfig that carries the session factory and optimizer
 //     wiring), not via Config→New, so these Config fields are unused on the Serve path.
 func buildServeConfig(cfg *ServerConfig) *Config {
 	return &Config{
+		ScopeAuthorization:      cfg.ScopeAuthorization.DeepCopy(),
+		ScopeChallenge:          cfg.ScopeChallenge.clone(),
 		Name:                    cfg.Name,
 		Version:                 cfg.Version,
 		GroupRef:                cfg.GroupRef,
@@ -504,6 +535,9 @@ func buildServeConfig(cfg *ServerConfig) *Config {
 		UsageMetricsMiddleware:  cfg.UsageMetricsMiddleware,
 		AuditConfig:             cfg.AuditConfig,
 		AuditSubjectEnricher:    cfg.AuditSubjectEnricher,
+		AuditLogger:             cfg.AuditLogger,
+		AuditActorResolver:      cfg.AuditActorResolver,
+		AuditRefusalLimiter:     cfg.AuditRefusalLimiter,
 		StatusReportingInterval: cfg.StatusReportingInterval,
 		Watcher:                 cfg.Watcher,
 		SessionStorage:          cfg.SessionStorage,

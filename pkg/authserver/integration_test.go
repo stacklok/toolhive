@@ -47,6 +47,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -167,6 +168,8 @@ type testServerOptions struct {
 	authorizationEndpointBaseURL string
 	// userKeyedUpstreamStorage sets Config.UserKeyedUpstreamStorage.
 	userKeyedUpstreamStorage bool
+	// connectEntryPoint sets Config.ConnectEntryPoint.
+	connectEntryPoint bool
 }
 
 // testServerOption is a functional option for test server setup.
@@ -308,6 +311,14 @@ func withUserKeyedUpstreamStorage() testServerOption {
 	}
 }
 
+// withConnectEntryPoint sets Config.ConnectEntryPoint, which also needs
+// withUserKeyedUpstreamStorage.
+func withConnectEntryPoint() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.connectEntryPoint = true
+	}
+}
+
 // withoutUpstreamRefreshGuard sets Config.DisableUpstreamRefreshGuard.
 func withoutUpstreamRefreshGuard() testServerOption {
 	return func(opts *testServerOptions) {
@@ -354,7 +365,7 @@ func withRedisBackedStorage() testServerOption {
 			t.Cleanup(func() {
 				_ = client.Close()
 			})
-			return storage.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
+			return storageredis.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
 		}
 	}
 }
@@ -372,7 +383,7 @@ func withSharedMiniredisStorage(mr *miniredis.Miniredis) testServerOption {
 			t.Cleanup(func() {
 				_ = client.Close()
 			})
-			return storage.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
+			return storageredis.NewRedisStorageWithClient(client, "test:auth:{ns:test}:"), mr
 		}
 	}
 }
@@ -4688,6 +4699,7 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 		UpstreamFilter:   options.upstreamFilter,
 
 		UserKeyedUpstreamStorage: options.userKeyedUpstreamStorage,
+		ConnectEntryPoint:        options.connectEntryPoint,
 	}
 
 	// 8. Create server using newServer with a factory that returns the correct provider per name
@@ -5215,7 +5227,7 @@ func runChainFlowAs(
 // orderings. It does NOT exercise the Redis Lua TTL inversion fix
 // (commit fec89b040) because the in-process integration harness uses
 // storage.NewMemoryStorage(); the Lua semantics are covered directly by
-// pkg/authserver/storage/redis_test.go via miniredis.
+// pkg/authserver/storage/redisstore/test.go via miniredis.
 func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings(t *testing.T) {
 	t.Parallel()
 
@@ -5330,7 +5342,7 @@ func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings(t *testing.T) {
 // RefreshTokenLifespan (commit 1b3bc81e2), the integration flow always
 // produces ttlMs > 0 and the buggy Lua branch is unreachable. The Lua
 // invariant is locked down at unit level by
-// pkg/authserver/storage/redis_test.go, which can construct UpstreamTokens
+// pkg/authserver/storage/redisstore/test.go, which can construct UpstreamTokens
 // with both fields zero directly.
 
 // TestIntegration_FullFlow_NonExpiringUpstreamToken_Redis is the Redis-backed
@@ -5411,7 +5423,7 @@ func TestIntegration_FullFlow_NonExpiringUpstreamToken_Redis(t *testing.T) {
 // SessionExpiresAt = now + RefreshTokenLifespan (commit 1b3bc81e2), the
 // integration flow always produces ttlMs > 0 and the buggy Lua branch is
 // unreachable from a real auth chain. The Lua invariant is locked down at
-// unit level by pkg/authserver/storage/redis_test.go.
+// unit level by pkg/authserver/storage/redisstore/test.go.
 func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings_Redis(t *testing.T) {
 	t.Parallel()
 
@@ -5500,7 +5512,7 @@ func TestIntegration_MultiUpstreamChain_MixedExpiryOrderings_Redis(t *testing.T)
 			// the callback unconditionally sets SessionExpiresAt = now + RefreshTokenLifespan
 			// (commit 1b3bc81e2), the integration flow always produces ttlMs > 0 and
 			// the buggy Lua branch is unreachable from a real auth chain. The Lua
-			// invariant is exercised at unit level by pkg/authserver/storage/redis_test.go.
+			// invariant is exercised at unit level by pkg/authserver/storage/redisstore/test.go.
 			tokensMap, _, err := svc.GetAllUpstreamCredentials(ctx, tsid)
 			require.NoError(t, err)
 			require.Len(t, tokensMap, 2, "GetAllUpstreamCredentials must return both providers after chain")
@@ -6347,7 +6359,7 @@ func TestIntegration_ClientSecretPost_NotPersistedInTokenSessions(t *testing.T) 
 // end-user-visible half of D3a's symmetry fix: a legacy-shaped client row —
 // no token_endpoint_auth_method ever recorded, Public=true — must still
 // authenticate at /oauth/token even when the caller presents a non-empty
-// client_secret. clientFromStored (pkg/authserver/storage/redis.go) rebuilds
+// client_secret. clientFromStored (pkg/authserver/storage/redisstore/redis.go) rebuilds
 // this row shape as a bare *fosite.DefaultClient, which does not satisfy
 // fosite.OpenIDConnectClient, so fosite's method-enforcement checks in
 // client_authentication.go never run; IsPublic()==true then short-circuits

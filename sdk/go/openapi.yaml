@@ -71,9 +71,9 @@ components:
                     description: |-
                         MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
                         recorded in an audit event's delegation chain. Deeper chains are
-                        truncated (marked with truncated=true). Defaults to 10 when unset.
+                        truncated (marked with truncated=true). Defaults to 16 when unset.
                         +kubebuilder:validation:Minimum=1
-                        +kubebuilder:default=10
+                        +kubebuilder:default=16
                         +optional
                     type: integer
             type: object
@@ -126,6 +126,10 @@ components:
                         Examples:
                           - "admins" in claims["groups"]
                           - claims["sub"] == "user123" && !("act" in claims)
+                        An expression outside the shape rules described in
+                        docs/arch/17-token-exchange-delegation.md (macros range only over
+                        claims fields, no empty [] or {} literals, nesting at most 24 levels
+                        deep) is rejected when the role mapper is built.
                         Mutually exclusive with Claim.
                     type: string
                 priority:
@@ -301,13 +305,21 @@ components:
                     type: string
                 registration_endpoint:
                     description: |-
-                        RegistrationEndpoint is the RFC 7591 registration endpoint URL used
-                        directly, bypassing discovery. Because no discovery is performed,
-                        server-capability fields (token_endpoint_auth_methods_supported,
-                        scopes_supported) are unavailable on this code path; the caller is
-                        expected to also supply AuthorizationEndpoint, TokenEndpoint, and an
-                        explicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth
-                        method falls back to the resolver's default (client_secret_basic).
+                        RegistrationEndpoint is the RFC 7591 registration endpoint URL.
+
+                        For an OAuth2 upstream it is used directly, bypassing discovery.
+                        Because no discovery is performed, server-capability fields
+                        (token_endpoint_auth_methods_supported, scopes_supported) are
+                        unavailable on this code path; the caller is expected to also supply
+                        AuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on
+                        the parent OAuth2UpstreamRunConfig. Auth method falls back to the
+                        resolver's default (client_secret_basic).
+
+                        For an OIDC upstream the client registers here, while the
+                        authorization and token endpoints and the advertised auth methods come
+                        from the issuer's discovery document
+                        ({issuer_url}/.well-known/openid-configuration). This endpoint replaces
+                        any registration_endpoint that document names.
 
                         Mutually exclusive with DiscoveryURL.
                     type: string
@@ -645,7 +657,8 @@ components:
                 accepted_assertion_types:
                     description: |-
                         AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes
-                        for the canonical config path; unset accepts both jwt_bearer and id_jag.
+                        for the canonical config path; unset accepts both jwt_bearer and id_jag,
+                        and wag only when listed.
                     items:
                         $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerAssertionType'
                     type: array
@@ -659,11 +672,15 @@ components:
                     type: string
                 max_assertion_age:
                     type: string
+                single_tenant_issuer:
+                    type: boolean
                 subject_bindings:
                     items:
                         $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerSubjectBinding'
                     type: array
                     uniqueItems: false
+                tenant_claim:
+                    $ref: '#/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch'
             type: object
         AuthenticationOAuth2UpstreamRunConfig:
             description: |-
@@ -726,10 +743,10 @@ components:
                     $ref: '#/components/schemas/AuthenticationIdentityFromTokenRunConfig'
                 insecure_allow_http:
                     description: |-
-                        InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs
-                        for this upstream. Only for in-cluster development environments (e.g. an
-                        OAuth2 provider served over HTTP in a kind cluster) where TLS is not
-                        available. Never set this in production.
+                        InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
+                        endpoint URLs for this upstream. Only for in-cluster development
+                        environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
+                        where TLS is not available. Never set this in production.
                     type: boolean
                 omit_scope_on_refresh:
                     description: |-
@@ -1269,13 +1286,36 @@ components:
             enum:
                 - jwt_bearer
                 - id_jag
+                - wag
             type: string
             x-enum-varnames:
                 - JWTBearerAssertionTypeJWTBearer
                 - JWTBearerAssertionTypeIDJAG
+                - JWTBearerAssertionTypeWAG
+        AuthenticationServerTokenExchangeJWTBearerClaimMatch:
+            description: |-
+                TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+                of the same names for the canonical config path.
+            properties:
+                name:
+                    type: string
+                value:
+                    type: string
+            type: object
         AuthenticationServerTokenExchangeJWTBearerSubjectBinding:
             properties:
                 allowed_resources:
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
+                claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
                     items:
                         type: string
                     type: array
@@ -1338,6 +1378,14 @@ components:
                 actor_claim:
                     type: string
                 actor_matcher:
+                    description: |-
+                        ActorMatcher is a CEL expression over the subject token's verified
+                        claims map (bound as "claims") that authorizes a class of external
+                        actors alongside allowed_actors. An expression that does not compile,
+                        or falls outside the shape rules described in
+                        docs/arch/17-token-exchange-delegation.md (macros range only over
+                        claims fields, no empty [] or {} literals, nesting at most 24 levels
+                        deep), fails validation.
                     type: string
                 allow_may_act:
                     type: boolean
@@ -1384,16 +1432,30 @@ components:
                 the configured dot-notation paths.
             properties:
                 access_token_path:
-                    description: AccessTokenPath is the dot-notation path to the access token (required).
+                    description: |-
+                        AccessTokenPath is the dot-notation path to the access token (required).
+                        Sign-in fails when the authorization code response has nothing at this path;
+                        a refresh response without it is read from its top-level access_token and
+                        refresh_token.
                     type: string
                 expires_in_path:
-                    description: ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+                    description: |-
+                        ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+                        "expires_in" next to the access token. When nothing is at the path, the
+                        top-level expires_in is used.
                     type: string
                 refresh_token_path:
-                    description: RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+                    description: |-
+                        RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+                        "refresh_token" next to the access token. When the access token is found
+                        at its path, a refresh token missing at this path is left unset rather
+                        than taken from the top level of the response.
                     type: string
                 scope_path:
-                    description: ScopePath is the dot-notation path to the scope. Defaults to "scope".
+                    description: |-
+                        ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+                        to the access token (for "authed_user.access_token", "authed_user.scope").
+                        When nothing is at the path, the top-level scope is used.
                     type: string
             type: object
         AuthenticationUpstreamRunConfig:
@@ -1416,6 +1478,14 @@ components:
                     $ref: '#/components/schemas/AuthenticationOAuth2UpstreamRunConfig'
                 oidc_config:
                     $ref: '#/components/schemas/AuthenticationOIDCUpstreamRunConfig'
+                required:
+                    description: |-
+                        Required controls whether this upstream must be reachable at startup.
+                        Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
+                        other than the first start unavailable while its discovery is retried in
+                        the background; see "Optional Upstreams at Startup" in
+                        docs/arch/10-virtual-mcp-architecture.md.
+                    type: boolean
                 type:
                     description: 'Type specifies the provider type: "oidc" or "oauth2".'
                     type: string
@@ -1504,11 +1574,14 @@ components:
         BuildPluginRequest:
             description: Request to build a plugin from a local directory
             properties:
+                force:
+                    description: Force overwrites an existing local tag even if it points to a different plugin or non-local artifact
+                    type: boolean
                 path:
                     description: Path to the plugin definition directory
                     type: string
                 tag:
-                    description: OCI tag for the built artifact
+                    description: Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>)
                     type: string
             required:
                 - path
@@ -1516,11 +1589,14 @@ components:
         BuildSkillRequest:
             description: Request to build a skill from a local directory
             properties:
+                force:
+                    description: Force overwrites an existing local tag even if it points to a different skill or non-local artifact
+                    type: boolean
                 path:
                     description: Path to the skill definition directory
                     type: string
                 tag:
-                    description: OCI tag for the built artifact
+                    description: Tag or OCI reference for the built artifact (bare tags are scoped to <name>:<tag>)
                     type: string
             required:
                 - path
@@ -2115,7 +2191,9 @@ components:
                     type: array
                     uniqueItems: false
                 force:
-                    description: Force allows overwriting unmanaged skill directories
+                    description: |-
+                        Force allows overwriting unmanaged skill directories and replacing a
+                        skill installed from a different source
                     type: boolean
                 group:
                     description: Group is the group name to add the skill to after installation
@@ -3042,6 +3120,7 @@ components:
                         instantaneously before the bucket is depleted.
                         +kubebuilder:validation:Required
                         +kubebuilder:validation:Minimum=1
+                        +kubebuilder:validation:Maximum=2147483647
                     type: integer
                 refillPeriod:
                     $ref: '#/components/schemas/V1Duration'
@@ -3919,9 +3998,9 @@ components:
                         external-auth handlers (reached via *[]RunConfigBuilderOption) rather than
                         derived from typed RunConfig fields. PopulateMiddlewareConfigs splices these
                         into the chain in the backend-egress group — after auth and before recovery —
-                        instead of discarding them. Upstream carries these configs verbatim and never
-                        inspects their parameters; the middleware type identity (e.g. an enterprise
-                        auth type) is supplied by the caller via types.MiddlewareConfig.Type.
+                        instead of discarding them. The RunConfig carries these configs verbatim and
+                        never inspects their parameters; the middleware type identity (e.g. "obo")
+                        is supplied by the caller via types.MiddlewareConfig.Type.
 
                         Each entry's Type is expected to be a NEW egress middleware type (e.g. OBO),
                         not one already produced from a typed RunConfig field (auth, authz, audit,
@@ -5170,6 +5249,19 @@ components:
                     description: TokenURL is the OAuth 2.0 token endpoint URL
                     type: string
             type: object
+        TokenExchangeJWTBearerClaimMatch:
+            description: |-
+                TenantClaim names this server's tenant at a shared agent platform. A WAG
+                must carry it as a JSON string exactly equal to Value (case-sensitive, no
+                trimming; arrays and non-strings never match) before any binding is
+                evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+                that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+            properties:
+                name:
+                    type: string
+                value:
+                    type: string
+            type: object
         TokenExchangeJWTBearerGrantPolicy:
             description: |-
                 JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
@@ -5189,12 +5281,18 @@ components:
                         redeemed on the credential-free plain path; set {jwt_bearer} to refuse
                         ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
                         accepted: AcceptedAudiences, when set, must include it, and when empty
-                        the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+                        the issuer must not also be an allowed audience. wag is opt-in only and
+                        never part of the default; listing it triggers the same issuer-audience
+                        rule, and listing it together with jwt_bearer requires an empty
+                        AcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require
+                        accepted_assertion_types of exactly [wag]. A policy that lists wag must set
+                        exactly one of TenantClaim and SingleTenantIssuer. See
                         docs/arch/17-token-exchange-delegation.md.
                     items:
                         enum:
                             - jwt_bearer
                             - id_jag
+                            - wag
                         type: string
                     type: array
                     uniqueItems: false
@@ -5208,11 +5306,13 @@ components:
                         identifier — a bare resource audience is deliberately not accepted
                         here, that would let any RFC 8707 resource-scoped token satisfy the
                         grant instead of only tokens minted for this AS. When empty, the plain
-                        JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
-                        the token endpoint and this server's issuer identifier, unless the issuer
-                        is also an allowed resource audience. A configured list replaces both
-                        defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
-                        one value matches; the ID-JAG grant refuses any "aud" array with more
+                        JWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG
+                        grants accept the token endpoint and this server's issuer identifier,
+                        unless the issuer is also an allowed resource audience. A configured
+                        list replaces those defaults for every enabled assertion form, plain
+                        included, and must be empty when both jwt_bearer and wag are listed.
+                        The plain JWT-bearer grant accepts a multi-valued "aud" when one value
+                        matches; the ID-JAG and WAG grants refuse any "aud" array with more
                         than one value.
                     items:
                         type: string
@@ -5220,15 +5320,33 @@ components:
                     uniqueItems: false
                 max_assertion_age:
                     type: string
+                single_tenant_issuer:
+                    description: |-
+                        SingleTenantIssuer states that the issuer signs WAGs for this server's
+                        tenant only, so no claim is required. It changes no redemption behaviour.
+                    type: boolean
                 subject_bindings:
                     items:
                         $ref: '#/components/schemas/TokenExchangeJWTBearerSubjectBinding'
                     type: array
                     uniqueItems: false
+                tenant_claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
             type: object
         TokenExchangeJWTBearerSubjectBinding:
             properties:
                 allowed_resources:
+                    items:
+                        type: string
+                    type: array
+                    uniqueItems: false
+                claim:
+                    $ref: '#/components/schemas/TokenExchangeJWTBearerClaimMatch'
+                scopes:
+                    description: |-
+                        Scopes are the scopes this binding may grant for each of its
+                        AllowedResources. Only a policy whose accepted_assertion_types is
+                        exactly [wag] may set it. Every value must be in scopes_supported.
                     items:
                         type: string
                     type: array
@@ -5250,15 +5368,18 @@ components:
                     type: string
                 actor_matcher:
                     description: |-
-                        ActorMatcher is an admin-authored CEL expression evaluated against the
-                        complete signature-verified JWT claims map as "claims". A true result
-                        authorizes delegation alongside AllowedActors; a syntax or type error
-                        fails configuration validation. An expression that compiles but does
-                        not return bool is NOT caught at that point, though — it compiles
-                        successfully and is only rejected the first time it is evaluated
-                        against a real token, denying that token (and every one after it, since
-                        the expression will never return bool). Any other runtime evaluation
-                        error denies the token the same way.
+                        ActorMatcher is a CEL expression evaluated against the complete
+                        signature-verified JWT claims map as "claims". A true result
+                        authorizes delegation alongside AllowedActors. A syntax or type error
+                        fails configuration validation, as does an expression outside the
+                        shape rules described in docs/arch/17-token-exchange-delegation.md
+                        (macros range only over claims fields, no empty [] or {} literals,
+                        nesting at most 24 levels deep). An expression that
+                        compiles but does not return bool is NOT caught at that point,
+                        though — it compiles successfully and is only rejected the first time
+                        it is evaluated against a real token, denying that token (and every
+                        one after it, since the expression will never return bool). Any other
+                        runtime evaluation error denies the token the same way.
                     type: string
                 allow_may_act:
                     description: |-
@@ -5803,6 +5924,9 @@ components:
                 The effective refill rate is maxTokens / refillPeriod tokens per second.
                 Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
                 +kubebuilder:validation:Required
+                +kubebuilder:validation:Type=string
+                +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+                +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod must be a positive duration"
             type: object
         V1beta1RateLimitConfig:
             description: |-
@@ -6615,6 +6739,12 @@ paths:
                             schema:
                                 type: string
                     description: Bad Request
+                "409":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Conflict
                 "500":
                     content:
                         application/json:
@@ -6646,10 +6776,12 @@ paths:
                 - plugins
     /api/v1beta/plugins/builds/{tag}:
         delete:
-            description: Remove a locally-built OCI plugin artifact and its blobs from the local store
+            description: |-
+                Remove a locally-built OCI plugin artifact and its blobs from the local store.
+                The path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.
             operationId: DeletePluginBuild
             parameters:
-                - description: Artifact tag
+                - description: Artifact tag or reference (may contain '/')
                   in: path
                   name: tag
                   required: true
@@ -6662,6 +6794,12 @@ paths:
                             schema:
                                 type: string
                     description: No Content
+                "400":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Bad Request
                 "404":
                     content:
                         application/json:
@@ -6709,6 +6847,12 @@ paths:
                             schema:
                                 type: string
                     description: Unauthorized (registry refused credentials)
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Forbidden (browser request from another site, per Sec-Fetch-Site)
                 "404":
                     content:
                         application/json:
@@ -7562,7 +7706,13 @@ paths:
                         application/json:
                             schema:
                                 type: string
-                    description: Conflict
+                    description: Conflict (unmanaged directory, or skill installed from a different source)
+                "422":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Unprocessable Entity (invalid skill name or content)
                 "429":
                     content:
                         application/json:
@@ -7719,6 +7869,12 @@ paths:
                             schema:
                                 type: string
                     description: Bad Request
+                "409":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Conflict
                 "500":
                     content:
                         application/json:
@@ -7750,10 +7906,12 @@ paths:
                 - skills
     /api/v1beta/skills/builds/{tag}:
         delete:
-            description: Remove a locally-built OCI skill artifact and its blobs from the local store
+            description: |-
+                Remove a locally-built OCI skill artifact and its blobs from the local store.
+                The path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.
             operationId: DeleteSkillBuild
             parameters:
-                - description: Artifact tag
+                - description: Artifact tag or reference (may contain '/')
                   in: path
                   name: tag
                   required: true
@@ -7766,6 +7924,12 @@ paths:
                             schema:
                                 type: string
                     description: No Content
+                "400":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Bad Request
                 "404":
                     content:
                         application/json:
@@ -7813,6 +7977,12 @@ paths:
                             schema:
                                 type: string
                     description: Unauthorized (registry refused credentials)
+                "403":
+                    content:
+                        application/json:
+                            schema:
+                                type: string
+                    description: Forbidden (browser request from another site, per Sec-Fetch-Site)
                 "404":
                     content:
                         application/json:

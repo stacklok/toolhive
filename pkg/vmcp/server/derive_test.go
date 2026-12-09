@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	asrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -32,7 +34,8 @@ import (
 // reads set to a distinctive non-zero value, so a dropped or wrong-source mapping
 // surfaces in the assertions below. AuthzMiddleware is set too, to prove derivation
 // retains it on the legacy Config (vestigial) while never projecting it.
-func populatedLegacyConfig() *Config {
+func populatedLegacyConfig(t *testing.T) *Config {
+	t.Helper()
 	passthrough := func(h http.Handler) http.Handler { return h }
 	return &Config{
 		Name:                    "vmcp-name",
@@ -46,6 +49,8 @@ func populatedLegacyConfig() *Config {
 		AuthMiddleware:          passthrough,
 		AuthzMiddleware:         passthrough,
 		AuthInfoHandler:         http.NewServeMux(),
+		ScopeAuthorization:      &vmcp.ScopeAuthorizationConfig{Tools: map[string]vmcp.OAuthScopeSet{"test": {"read"}}},
+		ScopeChallenge:          &ScopeChallengeConfig{ResourceURL: "https://gateway.example/mcp"},
 		PassthroughHeaders:      []string{"X-Tenant-Id"},
 		Instructions:            &instructions.Config{Value: "policy"},
 		AuthServer:              &asrunner.EmbeddedAuthServer{},
@@ -53,6 +58,9 @@ func populatedLegacyConfig() *Config {
 		UsageMetricsMiddleware:  passthrough,
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
+		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 		StatusReportingInterval: 11 * time.Second,
 		Watcher:                 stubWatcher{},
@@ -65,10 +73,27 @@ func populatedLegacyConfig() *Config {
 // tests; its output is never inspected here.
 func stubSubjectEnricher(context.Context) map[string]string { return nil }
 
+// stubActorResolver is a non-nil coreaudit.ActorResolver for the field-mapping
+// tests; it is never called here.
+func stubActorResolver(context.Context) (coreaudit.Actor, bool) { return coreaudit.Actor{}, false }
+
+// newTestRefusalLimiter returns a refusal limiter for the field-mapping tests,
+// closed when the test ends. It is never written to here.
+func newTestRefusalLimiter(t *testing.T) *coreaudit.RefusalLimiter {
+	t.Helper()
+	limiter := coreaudit.NewRefusalLimiter(slog.New(slog.DiscardHandler), "test")
+	t.Cleanup(func() { _ = limiter.Close() })
+	return limiter
+}
+
+// testAuditLogger is a non-nil audit logger for the field-mapping tests; it is
+// never written to here.
+var testAuditLogger = slog.New(slog.DiscardHandler)
+
 func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	t.Parallel()
 
-	cfg := populatedLegacyConfig()
+	cfg := populatedLegacyConfig(t)
 	registry := vmcp.NewImmutableRegistry([]vmcp.Backend{})
 	smCfg := testMinimalSessionManagerConfig()
 
@@ -88,6 +113,8 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	// Func/handler/pointer fields projected by reference.
 	assert.NotNil(t, got.AuthMiddleware)
 	assert.Same(t, cfg.AuthInfoHandler, got.AuthInfoHandler)
+	assert.Same(t, cfg.ScopeAuthorization, got.ScopeAuthorization)
+	assert.Same(t, cfg.ScopeChallenge, got.ScopeChallenge)
 	assert.Equal(t, cfg.PassthroughHeaders, got.PassthroughHeaders)
 	assert.Same(t, cfg.Instructions, got.Instructions)
 	assert.Same(t, cfg.AuthServer, got.AuthServer)
@@ -99,6 +126,9 @@ func TestDeriveServerConfigProjectsTransportFields(t *testing.T) {
 	assert.Same(t, cfg.TelemetryProvider, got.TelemetryProvider)
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
+	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
+	assert.NotNil(t, got.AuditActorResolver)
+	assert.Same(t, cfg.AuditRefusalLimiter, got.AuditRefusalLimiter)
 
 	// Collaborators passed in (not on server.Config) — threaded through, not from cfg.
 	assert.Same(t, registry, got.BackendRegistry)
@@ -119,6 +149,9 @@ func TestDeriveServerConfigPropagatesNilCrossCutting(t *testing.T) {
 	assert.Nil(t, got.TelemetryProvider)
 	assert.Nil(t, got.AuditConfig)
 	assert.Nil(t, got.AuditSubjectEnricher)
+	assert.Nil(t, got.AuditLogger)
+	assert.Nil(t, got.AuditActorResolver)
+	assert.Nil(t, got.AuditRefusalLimiter)
 	assert.Nil(t, got.BackendRegistry)
 	assert.Nil(t, got.SessionManagerConfig)
 }
@@ -134,7 +167,7 @@ func TestDeriveServerConfigMapsAllFields(t *testing.T) {
 	t.Parallel()
 
 	got := deriveServerConfig(
-		populatedLegacyConfig(),
+		populatedLegacyConfig(t),
 		vmcp.NewImmutableRegistry([]vmcp.Backend{}),
 		testMinimalSessionManagerConfig(),
 	)
@@ -148,9 +181,12 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	cfg := &Config{
 		Name:                 "core-name",
+		ScopeAuthorization:   &vmcp.ScopeAuthorizationConfig{Tools: map[string]vmcp.OAuthScopeSet{"test": {"read"}}},
 		TelemetryProvider:    &telemetry.Provider{},
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
+		AuditLogger:          testAuditLogger,
+		AuditActorResolver:   stubActorResolver,
 		HealthMonitorConfig:  &health.MonitorConfig{},
 	}
 	agg := aggmocks.NewMockAggregator(ctrl)
@@ -171,6 +207,7 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	assert.Same(t, authzCfg, got.Authz)
 	assert.Same(t, elicitation, got.Elicitation)
 	assert.Same(t, cfg.HealthMonitorConfig, got.HealthMonitorConfig)
+	assert.Same(t, cfg.ScopeAuthorization, got.ScopeAuthorization)
 	assert.Equal(t, workflowDefs, got.WorkflowDefs)
 
 	// ServerName uses the raw cfg.Name for authz parity (no transport default applied).
@@ -180,6 +217,34 @@ func TestDeriveCoreConfigAssemblesCollaborators(t *testing.T) {
 	assert.Same(t, cfg.TelemetryProvider, got.TelemetryProvider)
 	assert.Same(t, cfg.AuditConfig, got.AuditConfig)
 	assert.NotNil(t, got.AuditSubjectEnricher)
+	assert.Same(t, cfg.AuditLogger, got.AuditLogger)
+	assert.NotNil(t, got.AuditActorResolver)
+}
+
+func TestDeriveCoreConfigCopiesConnectAnswerer(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	called := false
+	cfg := &Config{ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+		called = true
+		return nil, nil
+	}}
+
+	got := deriveCoreConfig(
+		cfg,
+		aggmocks.NewMockAggregator(ctrl),
+		routermocks.NewMockRouter(ctrl),
+		vmcpmocks.NewMockBackendClient(ctrl),
+		vmcpmocks.NewMockBackendRegistry(ctrl),
+		nil, nil, nil,
+	)
+
+	if !assert.NotNil(t, got.ConnectAnswerer) {
+		return
+	}
+	_, _ = got.ConnectAnswerer(context.Background(), vmcp.ConnectRequest{})
+	assert.True(t, called)
 }
 
 func TestDeriveCoreConfigUsesRawServerNameAndNilDefaults(t *testing.T) {
@@ -217,10 +282,16 @@ func TestDeriveCoreConfigMapsAllFields(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	cfg := &Config{
 		Name:                 "core-name",
+		ScopeAuthorization:   &vmcp.ScopeAuthorizationConfig{Tools: map[string]vmcp.OAuthScopeSet{"test": {"read"}}},
 		TelemetryProvider:    &telemetry.Provider{},
 		AuditConfig:          &audit.Config{},
 		AuditSubjectEnricher: stubSubjectEnricher,
+		AuditLogger:          testAuditLogger,
+		AuditActorResolver:   stubActorResolver,
 		HealthMonitorConfig:  &health.MonitorConfig{},
+		ConnectAnswerer: func(context.Context, vmcp.ConnectRequest) (*vmcp.URLElicitationRequiredError, error) {
+			return nil, nil
+		},
 	}
 
 	got := deriveCoreConfig(
@@ -234,10 +305,7 @@ func TestDeriveCoreConfigMapsAllFields(t *testing.T) {
 		vmcpmocks.NewMockElicitationRequester(ctrl),
 	)
 
-	// Scope authorization is available to core embedders; transport configuration
-	// is introduced separately. The existing server path leaves it disabled.
-	assert.Nil(t, got.ScopeAuthorization)
-	assertAllFieldsPopulated(t, *got, "core.Config", map[string]struct{}{"ScopeAuthorization": {}})
+	assertAllFieldsPopulated(t, *got, "core.Config", nil)
 }
 
 // TestDeriveConfigsTreatInputAsReadOnly verifies neither helper mutates cfg. server.New

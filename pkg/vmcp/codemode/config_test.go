@@ -46,6 +46,21 @@ func TestFromConfig(t *testing.T) {
 			},
 			want: &Config{StepLimit: 50_000, ParallelMax: 4, ToolCallTimeout: 5 * time.Second},
 		},
+		{
+			name: "sandbox false disables the sandbox",
+			in:   &config.CodeModeConfig{Enabled: true, Sandbox: ptr(false)},
+			want: &Config{DisableSandbox: true},
+		},
+		{
+			name: "sandbox true keeps the sandbox",
+			in:   &config.CodeModeConfig{Enabled: true, Sandbox: ptr(true)},
+			want: &Config{},
+		},
+		{
+			name: "zero maxConcurrentScripts passes through as no cap",
+			in:   &config.CodeModeConfig{Enabled: true, MaxConcurrentScripts: ptr(0)},
+			want: &Config{MaxConcurrentScripts: ptr(0)},
+		},
 	}
 
 	for _, tt := range tests {
@@ -60,9 +75,10 @@ func TestResolve(t *testing.T) {
 	t.Parallel()
 
 	wantDefaults := Config{
-		StepLimit:       script.DefaultStepLimit,
-		ParallelMax:     defaultParallelMax,
-		ToolCallTimeout: defaultToolCallTimeout,
+		StepLimit:            script.DefaultStepLimit,
+		ParallelMax:          defaultParallelMax,
+		ToolCallTimeout:      defaultToolCallTimeout,
+		MaxConcurrentScripts: ptr(defaultMaxConcurrentScripts),
 	}
 
 	tests := []struct {
@@ -80,7 +96,18 @@ func TestResolve(t *testing.T) {
 		{
 			name: "explicit positive values are preserved",
 			in:   &Config{StepLimit: 5, ParallelMax: 2, ToolCallTimeout: time.Second},
-			want: Config{StepLimit: 5, ParallelMax: 2, ToolCallTimeout: time.Second},
+			want: Config{
+				StepLimit: 5, ParallelMax: 2, ToolCallTimeout: time.Second,
+				MaxConcurrentScripts: ptr(defaultMaxConcurrentScripts),
+			},
+		},
+		{
+			name: "zero maxConcurrentScripts is preserved as no cap",
+			in:   &Config{MaxConcurrentScripts: ptr(0), DisableSandbox: true},
+			want: Config{
+				StepLimit: script.DefaultStepLimit, ParallelMax: defaultParallelMax,
+				ToolCallTimeout: defaultToolCallTimeout, MaxConcurrentScripts: ptr(0), DisableSandbox: true,
+			},
 		},
 	}
 

@@ -17,6 +17,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/config"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/groups/mocks"
+	"github.com/stacklok/toolhive/pkg/skills"
 )
 
 // createTestClientIntegrations creates fake client integrations for testing
@@ -415,4 +416,28 @@ func TestKiloConfigPathsResolveCorrectly(t *testing.T) {
 	wantFile := filepath.Join(wantDir, "kilo.jsonc")
 	gotFile := buildConfigFilePath(cfg.SettingsFile, cfg.RelPath, cfg.PlatformPrefix, []string{home})
 	assert.Equal(t, wantFile, gotFile)
+}
+
+func TestAntigravityConfigPathsResolveCorrectly(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	cm := NewTestClientManagerWithHome(home)
+	cfg := cm.lookupClientAppConfig(Antigravity)
+	require.NotNil(t, cfg, "Antigravity config should exist")
+
+	// The Antigravity App, IDE, and CLI (agy) share one global MCP config
+	// file and one global skills directory under ~/.gemini/config.
+	gotMCPDir := buildConfigDirectoryPath(cfg.RelPath, cfg.PlatformPrefix, []string{home})
+	assert.Equal(t, filepath.Join(home, ".gemini", "config"), gotMCPDir)
+	assert.Equal(t, "mcp_config.json", cfg.SettingsFile)
+
+	gotUserSkill, err := cm.GetSkillPath(Antigravity, "my-skill", skills.ScopeUser, "")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, ".gemini", "config", "skills", "my-skill"), gotUserSkill)
+
+	projectRoot := t.TempDir()
+	gotProjectSkill, err := cm.GetSkillPath(Antigravity, "my-skill", skills.ScopeProject, projectRoot)
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(projectRoot, ".agents", "skills", "my-skill"), gotProjectSkill)
 }

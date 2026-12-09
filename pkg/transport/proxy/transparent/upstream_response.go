@@ -15,6 +15,7 @@ import (
 	"golang.org/x/exp/jsonrpc2"
 
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
 const (
@@ -56,6 +57,56 @@ func (t *tracingTransport) validateUpstreamResponse(
 	slog.Warn("rejected invalid upstream JSON-RPC response",
 		"reason", reason, "method", method, "target", t.p.targetURI)
 	return invalidUpstreamResponse(req, id)
+}
+
+// refuseUnexpectedEventStream replaces a 2xx text/event-stream response to a
+// request method that should not receive one with a plain-text 502 Bad Gateway,
+// so none of the stream reaches the client. The methods allowed an event stream depend on the transport:
+//
+//   - Legacy HTTP+SSE (transport "sse") serves its event stream only on GET.
+//     It answers a POST with 202 and delivers the result on that stream, so an
+//     event stream on any other method, POST included, is refused.
+//   - Every other transport type (streamable-http, and the empty type of
+//     thv proxy) streams on GET and POST; an event stream answering OPTIONS,
+//     DELETE or HEAD is refused.
+//
+// The middleware that act on the event stream (the authorization stream
+// filter, the instructions middleware, audit) recognize it by an exact GET,
+// and POST responses are filtered by the JSON-RPC method they answer. A backend
+// that serves its stream whatever the method would otherwise hand it out past
+// them. Every Content-Type value is checked, so a duplicated header cannot hide
+// the media type.
+//
+// The upstream body is closed without draining: an event stream may never end.
+func (t *tracingTransport) refuseUnexpectedEventStream(req *http.Request, resp *http.Response) *http.Response {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || !hasEventStreamMediaType(resp.Header) {
+		return resp
+	}
+	legacySSE := t.p.transportType == types.TransportTypeSSE.String()
+	allowed := func() bool {
+		if legacySSE {
+			return req.Method == http.MethodGet
+		}
+		return req.Method != http.MethodOptions && req.Method != http.MethodDelete && req.Method != http.MethodHead
+	}()
+	if allowed {
+		return resp
+	}
+	// Request-rate traffic a caller controls, so DEBUG; no request or response content.
+	slog.Debug("refused an event-stream response to a method that does not carry one",
+		"method", req.Method, "status", resp.StatusCode, "transport", t.p.transportType)
+	_ = resp.Body.Close()
+	return plainResponse(req, http.StatusBadGateway, http.StatusText(http.StatusBadGateway))
+}
+
+// hasEventStreamMediaType reports whether any Content-Type value names text/event-stream.
+func hasEventStreamMediaType(h http.Header) bool {
+	for _, value := range h.Values("Content-Type") {
+		if strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0])) == "text/event-stream" {
+			return true
+		}
+	}
+	return false
 }
 
 // responseMediaType returns the lowercased media type of the Content-Type

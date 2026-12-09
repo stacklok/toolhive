@@ -95,7 +95,7 @@ func TestLegacyToolCallError_URLElicitationRequired(t *testing.T) {
 	t.Parallel()
 
 	answer := twoURLAnswer(t)
-	res, err := legacyToolCallError(urlDeclaringSession(), fmt.Errorf("backend call: %w", answer))
+	res, err := legacyToolCallError(t.Context(), urlDeclaringSession(), fmt.Errorf("backend call: %w", answer))
 	assert.Nil(t, res)
 
 	var wireErr *jsonrpc.Error
@@ -147,7 +147,7 @@ func TestLegacyToolCallError_DelegatedCredentials(t *testing.T) {
 			if session == nil {
 				session = urlDeclaringSession()
 			}
-			res, err := legacyToolCallError(session, fmt.Errorf("calling legacy-x: %w", tc.err))
+			res, err := legacyToolCallError(t.Context(), session, fmt.Errorf("calling legacy-x: %w", tc.err))
 			if tc.wantCode != 0 {
 				require.Nil(t, res)
 				wireErr, ok := err.(*jsonrpc.Error)
@@ -172,7 +172,7 @@ func TestLegacyRender_DenialOutranksURLElicitation(t *testing.T) {
 	t.Parallel()
 
 	err := errors.Join(fmt.Errorf("%w: policy", vmcp.ErrAuthorizationFailed), twoURLAnswer(t))
-	res, rErr := legacyToolCallError(urlDeclaringSession(), err)
+	res, rErr := legacyToolCallError(t.Context(), urlDeclaringSession(), err)
 	require.NoError(t, rErr)
 	require.NotNil(t, res)
 	assert.True(t, res.IsError)
@@ -206,7 +206,7 @@ func TestLegacyRender_UnknownCapabilitiesFallBack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			answer := twoURLAnswer(t)
-			res, err := legacyToolCallError(tc.session, answer)
+			res, err := legacyToolCallError(t.Context(), tc.session, answer)
 			assertLegacyFallback(t, answer, res, err)
 		})
 	}
@@ -242,20 +242,89 @@ func TestLegacyRender_UndeclaredURLFallsBack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			answer := twoURLAnswer(t)
-			res, err := legacyToolCallError(tc.session, answer)
+			res, err := legacyToolCallError(t.Context(), tc.session, answer)
 			assertLegacyFallback(t, answer, res, err)
 		})
 	}
 }
 
+// TestLegacyRender_WithFallback pins that WithFallback renders on Legacy as
+// WithLegacyFallback does: -32042 for a session that declared URL mode, the
+// text otherwise.
+func TestLegacyRender_WithFallback(t *testing.T) {
+	t.Parallel()
+
+	const text = "Connect at https://console.example.com/connect, then retry."
+	both, err := twoURLAnswer(t).WithFallback(text)
+	require.NoError(t, err)
+
+	noURL := &legacySession{
+		version: mcpparser.MCPVersionLegacy, versionKnown: true,
+		caps: mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{}}, capsKnown: true,
+	}
+
+	t.Run("text reaches a session without URL mode", func(t *testing.T) {
+		t.Parallel()
+		res, err := legacyToolCallError(t.Context(), noURL, both)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.IsError)
+		require.Len(t, res.Content, 1)
+		tc, ok := res.Content[0].(mcp.TextContent)
+		require.True(t, ok)
+		assert.Equal(t, text, tc.Text)
+	})
+
+	t.Run("URL-mode session still gets -32042", func(t *testing.T) {
+		t.Parallel()
+		res, err := legacyToolCallError(t.Context(), urlDeclaringSession(), both)
+		assert.Nil(t, res)
+		var wireErr *jsonrpc.Error
+		require.ErrorAs(t, err, &wireErr)
+		assert.EqualValues(t, -32042, wireErr.Code)
+		assert.NotContains(t, string(wireErr.Data), "console.example.com")
+	})
+}
+
 func TestLegacyToolCallError_OtherErrorsUnchanged(t *testing.T) {
 	t.Parallel()
 
-	res, err := legacyToolCallError(urlDeclaringSession(), errors.New("backend unavailable"))
+	res, err := legacyToolCallError(t.Context(), urlDeclaringSession(), errors.New("backend unavailable"))
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.True(t, res.IsError)
 	text, ok := res.Content[0].(mcp.TextContent)
 	require.True(t, ok)
 	assert.Equal(t, "backend unavailable", text.Text)
+}
+
+// TestLegacyToolCallError_MarksPolicyDenial pins that a Legacy tool call that
+// core admission refuses at dispatch is recorded as a refusal, as the Modern
+// dispatcher records it, and that other errors are not.
+func TestLegacyToolCallError_MarksPolicyDenial(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want mcpparser.AuthzDenialMarker
+	}{
+		{
+			name: "authorization denial",
+			err:  fmt.Errorf("call: %w", vmcp.ErrAuthorizationFailed),
+			want: mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied},
+		},
+		{name: "other error", err: errors.New("backend unavailable")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			marker := &mcpparser.AuthzDenialMarker{}
+			ctx := mcpparser.WithAuthzDenialMarker(t.Context(), marker)
+			_, err := legacyToolCallError(ctx, urlDeclaringSession(), tt.err)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, *marker)
+		})
+	}
 }

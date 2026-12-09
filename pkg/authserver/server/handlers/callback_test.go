@@ -148,38 +148,68 @@ func TestCallbackHandler_UpstreamError_LoopbackLocalhostRedirectsToDynamicPort(t
 
 func TestCallbackHandler_ExchangeCodeFailure(t *testing.T) {
 	t.Parallel()
-	handler, storState, mockUpstream := handlerTestSetup(t)
 
-	// Configure upstream to fail code exchange
-	mockUpstream.exchangeErr = assert.AnError
-	mockUpstream.exchangeResult = nil
-
-	// Store a pending authorization
-	internalState := testInternalState
-	pending := &storage.PendingAuthorization{
-		ClientID:             testAuthClientID,
-		RedirectURI:          testAuthRedirectURI,
-		State:                "client-state",
-		PKCEChallenge:        "challenge123",
-		PKCEMethod:           "S256",
-		Scopes:               []string{"openid"},
-		InternalState:        internalState,
-		SessionID:            "session-exchange-fail",
-		UpstreamProviderName: "test-upstream",
-		CreatedAt:            time.Now(),
+	tests := []struct {
+		name          string
+		exchangeErr   error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:        "generic failure is a server error",
+			exchangeErr: assert.AnError,
+			wantError:   "error=server_error",
+		},
+		{
+			// Another replica sent the user to an optional upstream that this
+			// replica has not resolved yet.
+			name:          "unavailable upstream is temporarily unavailable",
+			exchangeErr:   fmt.Errorf("upstream %q: %w", "test-upstream", upstream.ErrUpstreamUnavailable),
+			wantError:     "error=temporarily_unavailable",
+			wantInMessage: "test-upstream",
+		},
 	}
-	cookie := bindPending(t, storState, internalState, pending)
 
-	req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
-	rec := httptest.NewRecorder()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, mockUpstream := handlerTestSetup(t)
 
-	handler.CallbackHandler(rec, req)
+			mockUpstream.exchangeErr = tt.exchangeErr
+			mockUpstream.exchangeResult = nil
 
-	// fosite uses 303 See Other for error redirects per RFC 6749
-	assert.Equal(t, http.StatusSeeOther, rec.Code)
-	location := rec.Header().Get("Location")
-	assert.Contains(t, location, "error=server_error")
-	assert.Contains(t, location, "state=client-state")
+			internalState := testInternalState
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge123",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        internalState,
+				SessionID:            "session-exchange-fail",
+				UpstreamProviderName: "test-upstream",
+				CreatedAt:            time.Now(),
+			}
+			cookie := bindPending(t, storState, internalState, pending)
+
+			req := newCallbackRequest("code=upstream-code&state="+internalState, cookie)
+			rec := httptest.NewRecorder()
+
+			handler.CallbackHandler(rec, req)
+
+			// fosite uses 303 See Other for error redirects per RFC 6749
+			assert.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			assert.Contains(t, location, tt.wantError)
+			assert.Contains(t, location, "state=client-state")
+			if tt.wantInMessage != "" {
+				redirect, err := url.Parse(location)
+				require.NoError(t, err)
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+		})
+	}
 }
 
 func TestCallbackHandler_Success(t *testing.T) {
@@ -1201,6 +1231,109 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	}
 }
 
+// TestCallbackHandler_RepeatedFirstUpstreamLeg covers a chain that sends the
+// browser back to the first upstream after its stored token expired and could not
+// be refreshed. That leg carries the user the first leg resolved, so the account
+// that signs in must be linked to that user before its tokens are stored.
+func TestCallbackHandler_RepeatedFirstUpstreamLeg(t *testing.T) {
+	t.Parallel()
+
+	const (
+		carriedUserID = "carried-user-id"
+		sessionID     = "chain-session-repeated-first"
+		state         = "repeated-first-state"
+	)
+	tests := []struct {
+		name            string
+		linkedUserID    string // user linked to provider-1's "user-from-provider1"; empty means unlinked
+		lookupErr       error
+		wantError       string // error= in the client redirect; empty means a code is issued
+		wantAccessToken string // provider-1 access token stored afterwards
+	}{
+		{
+			name:            "same account issues code",
+			linkedUserID:    carriedUserID,
+			wantAccessToken: "provider1-access-token",
+		},
+		{
+			name:            "account linked to another user is denied",
+			linkedUserID:    "other-user-id",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "unlinked account is denied",
+			wantError:       "access_denied",
+			wantAccessToken: "expired-p1-at",
+		},
+		{
+			name:            "lookup failure is a server error",
+			linkedUserID:    carriedUserID,
+			lookupErr:       errors.New("storage offline"),
+			wantError:       "server_error",
+			wantAccessToken: "expired-p1-at",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider, oauth2Config, stor, storState := baseTestSetup(t,
+				func(c *baseTestSetupConfig) { c.getProviderIdentityErr = tt.lookupErr })
+			_, _, upstreams := multiUpstreamProviders()
+			handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
+			require.NoError(t, err)
+
+			for _, id := range []string{carriedUserID, "other-user-id"} {
+				storState.users[id] = &storage.User{ID: id, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+			}
+			if tt.linkedUserID != "" {
+				storState.providerIdentities["provider-1:user-from-provider1"] = &storage.ProviderIdentity{
+					UserID: tt.linkedUserID, ProviderID: "provider-1", ProviderSubject: "user-from-provider1",
+				}
+			}
+			storState.upstreamTokens[sessionID+":provider-1"] = &storage.UpstreamTokens{
+				ProviderID: "provider-1", AccessToken: "expired-p1-at", ExpiresAt: time.Now().Add(-time.Minute),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			storState.upstreamTokens[sessionID+":provider-2"] = &storage.UpstreamTokens{
+				ProviderID: "provider-2", AccessToken: "p2-at", ExpiresAt: time.Now().Add(time.Hour),
+				ClientID: testAuthClientID, UserID: carriedUserID,
+			}
+			cookie := bindPending(t, storState, state, &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state",
+				PKCEChallenge:        "challenge",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        state,
+				UpstreamPKCEVerifier: "repeated-first-verifier-123456789012345678",
+				UpstreamNonce:        "repeated-first-nonce",
+				UpstreamProviderName: "provider-1",
+				SessionID:            sessionID,
+				ChainUpstreams:       []string{"provider-1", "provider-2"},
+				ResolvedUserID:       carriedUserID,
+				ResolvedUserName:     "Carried User",
+				ResolvedUserEmail:    "carried@example.com",
+				CreatedAt:            time.Now(),
+			})
+
+			rec := httptest.NewRecorder()
+			handler.CallbackHandler(rec, newCallbackRequest("code=p1-code&state="+state, cookie))
+
+			require.Equal(t, http.StatusSeeOther, rec.Code)
+			location := rec.Header().Get("Location")
+			if tt.wantError == "" {
+				assert.Contains(t, location, "code=")
+			} else {
+				assert.Contains(t, location, "error="+tt.wantError)
+			}
+			require.Contains(t, storState.upstreamTokens, sessionID+":provider-1")
+			assert.Equal(t, tt.wantAccessToken, storState.upstreamTokens[sessionID+":provider-1"].AccessToken)
+		})
+	}
+}
+
 func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 	t.Parallel()
 	handler, storState, _, _ := multiUpstreamTestSetup(t)
@@ -1267,54 +1400,85 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 
 func TestCallbackHandler_TwoUpstreams_AuthorizationURLError_PreservesTokens(t *testing.T) {
 	t.Parallel()
-	handler, storState, _, mockProvider2 := multiUpstreamTestSetup(t)
 
-	// Configure provider-2 to fail when building the authorization URL
-	mockProvider2.authURLErr = errors.New("authorization URL error")
-
-	// Set up a first-leg pending authorization for provider-1.
-	// No pre-existing tokens — the first leg callback stores provider-1 tokens,
-	// then continueChainOrComplete finds provider-2 missing and tries to redirect.
-	sessionID := "chain-session-authurl-err"
-	firstLegState := "authurl-err-first-leg-state"
-	pending := &storage.PendingAuthorization{
-		ClientID:             testAuthClientID,
-		RedirectURI:          testAuthRedirectURI,
-		State:                "client-state-authurl",
-		PKCEChallenge:        "challenge-authurl",
-		PKCEMethod:           "S256",
-		Scopes:               []string{"openid"},
-		InternalState:        firstLegState,
-		UpstreamPKCEVerifier: "authurl-err-verifier-123456789012345678901",
-		UpstreamNonce:        "authurl-err-nonce",
-		UpstreamProviderName: "provider-1",
-		SessionID:            sessionID,
-		CreatedAt:            time.Now(),
+	tests := []struct {
+		name          string
+		authURLErr    error
+		wantError     string
+		wantInMessage string
+	}{
+		{
+			name:       "generic failure is a server error",
+			authURLErr: errors.New("authorization URL error"),
+			wantError:  "error=server_error",
+		},
+		{
+			// An optional upstream whose discovery failed at startup.
+			name:          "unavailable upstream is temporarily unavailable",
+			authURLErr:    fmt.Errorf("upstream %q: %w", "provider-2", upstream.ErrUpstreamUnavailable),
+			wantError:     "error=temporarily_unavailable",
+			wantInMessage: "provider-2",
+		},
 	}
-	cookie := bindPending(t, storState, firstLegState, pending)
 
-	req := newCallbackRequest("code=p1-code&state="+firstLegState, cookie)
-	rec := httptest.NewRecorder()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler, storState, _, mockProvider2 := multiUpstreamTestSetup(t)
 
-	handler.CallbackHandler(rec, req)
+			// Configure provider-2 to fail when building the authorization URL
+			mockProvider2.authURLErr = tt.authURLErr
 
-	// Should NOT be a redirect to the next upstream (302) — it should be a fosite
-	// error redirect (303) back to the client with an error.
-	assert.Equal(t, http.StatusSeeOther, rec.Code, "should return fosite error redirect, not upstream redirect")
-	location := rec.Header().Get("Location")
-	assert.Contains(t, location, "error=server_error", "should contain server_error")
-	assert.Contains(t, location, "state=client-state-authurl", "should preserve client state")
+			// Set up a first-leg pending authorization for provider-1.
+			// No pre-existing tokens — the first leg callback stores provider-1 tokens,
+			// then continueChainOrComplete finds provider-2 missing and tries to redirect.
+			sessionID := "chain-session-authurl-err"
+			firstLegState := "authurl-err-first-leg-state"
+			pending := &storage.PendingAuthorization{
+				ClientID:             testAuthClientID,
+				RedirectURI:          testAuthRedirectURI,
+				State:                "client-state-authurl",
+				PKCEChallenge:        "challenge-authurl",
+				PKCEMethod:           "S256",
+				Scopes:               []string{"openid"},
+				InternalState:        firstLegState,
+				UpstreamPKCEVerifier: "authurl-err-verifier-123456789012345678901",
+				UpstreamNonce:        "authurl-err-nonce",
+				UpstreamProviderName: "provider-1",
+				SessionID:            sessionID,
+				CreatedAt:            time.Now(),
+			}
+			cookie := bindPending(t, storState, firstLegState, pending)
 
-	// The completed first leg's credential is preserved — a failure building the NEXT
-	// leg's authorization URL does not invalidate it.
-	assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1",
-		"the first leg's token must survive a next-leg authorization-URL failure")
+			req := newCallbackRequest("code=p1-code&state="+firstLegState, cookie)
+			rec := httptest.NewRecorder()
 
-	// The ephemeral pending authorizations are still cleaned up: the first-leg pending was
-	// deleted on load, and the second-leg pending is deleted on this error path.
-	for state, p := range storState.pendingAuths {
-		assert.Failf(t, "no pending authorizations should remain",
-			"found pending for provider %q with state %q", p.UpstreamProviderName, state)
+			handler.CallbackHandler(rec, req)
+
+			// Should NOT be a redirect to the next upstream (302) — it should be a fosite
+			// error redirect (303) back to the client with an error.
+			assert.Equal(t, http.StatusSeeOther, rec.Code, "should return fosite error redirect, not upstream redirect")
+			location := rec.Header().Get("Location")
+			assert.Contains(t, location, tt.wantError)
+			assert.Contains(t, location, "state=client-state-authurl", "should preserve client state")
+			if tt.wantInMessage != "" {
+				redirect, err := url.Parse(location)
+				require.NoError(t, err)
+				assert.Contains(t, redirect.Query().Get("error_description"), tt.wantInMessage)
+			}
+
+			// The completed first leg's credential is preserved — a failure building the NEXT
+			// leg's authorization URL does not invalidate it.
+			assert.Contains(t, storState.upstreamTokens, sessionID+":provider-1",
+				"the first leg's token must survive a next-leg authorization-URL failure")
+
+			// The ephemeral pending authorizations are still cleaned up: the first-leg pending was
+			// deleted on load, and the second-leg pending is deleted on this error path.
+			for state, p := range storState.pendingAuths {
+				assert.Failf(t, "no pending authorizations should remain",
+					"found pending for provider %q with state %q", p.UpstreamProviderName, state)
+			}
+		})
 	}
 }
 

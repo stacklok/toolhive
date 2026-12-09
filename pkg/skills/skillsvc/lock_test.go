@@ -280,6 +280,99 @@ func TestInstallProjectScope_SharedDependencyMergesRequiredBy(t *testing.T) {
 		"a dependency shared by two parents must keep both, not overwrite on the second install")
 }
 
+// TestInstallProjectScope_DependencySourceChange covers a dependency whose
+// name is already installed. New content from the repository it was
+// installed from upgrades it; content from another repository is refused
+// instead of replacing the installed skill, since dependency installs never
+// carry force.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestInstallProjectScope_DependencySourceChange(t *testing.T) {
+	tests := []struct {
+		name     string
+		depOwner string // owner of the shared-dep repository the parent requires
+		wantCode int
+	}{
+		{name: "new commit from the same repository upgrades the dependency", depOwner: "test"},
+		{name: "commit from another repository conflicts", depOwner: "other", wantCode: http.StatusConflict},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gr, fx := newGitResolverMock(t)
+			fx.register("shared-dep", gitSkill("shared-dep"))
+			svc, projectRoot := newLockTestService(t, gr)
+
+			installedRef, installedURL := gitRef("shared-dep")
+			_, err := svc.Install(t.Context(), skills.InstallOptions{
+				Name: installedRef, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"claude-code"},
+			})
+			require.NoError(t, err)
+			installed, ok := readLockfile(t, projectRoot).Get("shared-dep")
+			require.True(t, ok)
+
+			// Publish new shared-dep content at the repository the parent requires.
+			depRef := strings.Replace(installedRef, "/test/", "/"+tt.depOwner+"/", 1)
+			depURL := strings.Replace(installedURL, "/test/", "/"+tt.depOwner+"/", 1)
+			fx.skills[depURL] = gitFixture{name: "shared-dep", content: gitSkillVersion("shared-dep")}
+			fx.register("parent-skill", gitSkill("parent-skill", depRef))
+
+			parentRef, _ := gitRef("parent-skill")
+			_, err = svc.Install(t.Context(), skills.InstallOptions{
+				Name: parentRef, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"claude-code"},
+			})
+
+			dep, ok := readLockfile(t, projectRoot).Get("shared-dep")
+			require.True(t, ok)
+			onDisk, readErr := os.ReadFile(filepath.Join(projectRoot, ".claude", "skills", "shared-dep", "SKILL.md"))
+			require.NoError(t, readErr)
+			if tt.wantCode != 0 {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantCode, httperr.Code(err))
+				// Force on the parent does not reach the dependency, so the
+				// message points at installing the dependency on its own.
+				assert.Contains(t, err.Error(), `dependency "shared-dep" of "parent-skill"`)
+				assert.Contains(t, err.Error(), "install \""+depRef+"\" on its own with force")
+				assert.Equal(t, installed.Digest, dep.Digest, "the installed dependency must keep its pin")
+				assert.Equal(t, installedRef, dep.ResolvedReference)
+				assert.Equal(t, gitSkill("shared-dep"), onDisk, "the installed files must not be replaced")
+				return
+			}
+			require.NoError(t, err)
+			assert.NotEqual(t, installed.Digest, dep.Digest)
+			assert.Contains(t, dep.RequiredBy, "parent-skill")
+			assert.Equal(t, gitSkillVersion("shared-dep"), onDisk)
+		})
+	}
+}
+
+// TestInstallProjectScope_SharedDependencyFromAnotherSource covers two
+// parents in one traversal that require the same skill name from different
+// repositories: only the first is installed, so the second must conflict
+// rather than be recorded as satisfied.
+//
+//nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
+func TestInstallProjectScope_SharedDependencyFromAnotherSource(t *testing.T) {
+	gr, fx := newGitResolverMock(t)
+	depRef, depURL := gitRef("shared-dep")
+	otherDepRef := strings.Replace(depRef, "/test/", "/other/", 1)
+	fx.register("shared-dep", gitSkill("shared-dep"))
+	fx.skills[strings.Replace(depURL, "/test/", "/other/", 1)] = gitFixture{name: "shared-dep", content: gitSkill("shared-dep")}
+	fx.register("parent-a", gitSkill("parent-a", depRef))
+	fx.register("parent-b", gitSkill("parent-b", otherDepRef))
+	parentA, _ := gitRef("parent-a")
+	parentB, _ := gitRef("parent-b")
+	fx.register("root-skill", gitSkill("root-skill", parentA, parentB))
+	svc, projectRoot := newLockTestService(t, gr)
+
+	rootRef, _ := gitRef("root-skill")
+	_, err := svc.Install(t.Context(), skills.InstallOptions{
+		Name: rootRef, Scope: skills.ScopeProject, ProjectRoot: projectRoot, Clients: []string{"claude-code"},
+	})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusConflict, httperr.Code(err))
+	assert.Contains(t, err.Error(), `dependency "shared-dep" of "parent-b" is already installed from "`+depRef+`"`)
+}
+
 //nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel
 func TestMaterializeDependencies_RejectsTreeExceedingMaxDependencies(t *testing.T) {
 	gr, _ := newGitResolverMock(t)
@@ -297,17 +390,50 @@ func TestMaterializeDependencies_RejectsTreeExceedingMaxDependencies(t *testing.
 	require.NoError(t, os.MkdirAll(skillDir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), gitSkill("root-skill", depRef), 0o644))
 
-	// Pre-fill completed to the cap, as if this were deep in an already-large
-	// dependency tree; the next never-seen dependency must trip the limit
-	// rather than silently keep expanding.
+	// Pre-fill the budget to the cap, as if this were deep in an
+	// already-large dependency tree; the next never-seen dependency must trip
+	// the limit rather than silently keep expanding. Embedded copies an
+	// earlier skill in the tree fetched count the same as sibling skills.
+	fillers := map[string]func(*depState){
+		"sibling skills": func(d *depState) {
+			for i := range skills.MaxDependencies {
+				d.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
+			}
+		},
+		"embedded copies": func(d *depState) { d.embedded = skills.MaxDependencies },
+		"mixed": func(d *depState) {
+			for i := range skills.MaxDependencies / 2 {
+				d.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
+			}
+			d.embedded = skills.MaxDependencies - skills.MaxDependencies/2
+		},
+	}
+	for name, fill := range fillers {
+		t.Run(name, func(t *testing.T) {
+			deps := newDepState()
+			fill(deps)
+			err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "exceeds maximum")
+		})
+	}
+}
+
+func TestDepState_CountEmbeddedSharesTheBudget(t *testing.T) {
+	t.Parallel()
+
 	deps := newDepState()
-	for i := range skills.MaxDependencies {
+	for i := range skills.MaxDependencies - 2 {
 		deps.completed[fmt.Sprintf("seen-%d", i)] = struct{}{}
 	}
-
-	err := svcImpl.materializeDependencies(t.Context(), skills.InstallOptions{}, sk, deps)
+	require.NoError(t, deps.countEmbedded("root-skill", 2), "filling the budget exactly is allowed")
+	err := deps.countEmbedded("root-skill", 1)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "exceeds maximum")
+	assert.Equal(t, http.StatusUnprocessableEntity, httperr.Code(err))
+
+	var none *depState
+	assert.NoError(t, none.countEmbedded("root-skill", skills.MaxDependencies+1),
+		"a call outside a dependency traversal has no budget")
 }
 
 //nolint:paralleltest // uses t.Setenv via newLockTestService, incompatible with t.Parallel

@@ -319,6 +319,16 @@ func applyMutationPatch(
 		return nil, err
 	}
 
+	// Like an explicit denial, a patch that changes the call is the webhook's
+	// decision rather than an operational error, so the failure policy does not
+	// apply: dropping it would run the call the webhook asked not to run.
+	if member := changedRequestIdentity(currentBody, mutatedMCPBody); member != "" {
+		slog.Error("Mutating webhook patch changed an immutable MCP request member — rejected",
+			"webhook", whName, "member", member)
+		sendErrorResponse(w, http.StatusInternalServerError, "Patch must not change the request method or params.name", msgID)
+		return nil, fmt.Errorf("patch changed immutable member %s", member)
+	}
+
 	slog.Debug("Mutating webhook applied patch successfully", "webhook", whName)
 	return mutatedMCPBody, nil
 }

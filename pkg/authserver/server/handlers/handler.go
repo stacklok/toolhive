@@ -79,6 +79,15 @@ type Handler struct {
 	// canonical user, so one row is shared by all of a user's clients. It
 	// changes how a login preserves a prior refresh token (storeWithCarryForward).
 	userKeyedUpstreamStorage bool
+	// connectReturnURL is populated by WithConnectReturnURL until NewHandler
+	// validates it and derives the two result URLs; endConnect redirects to
+	// them instead of rendering a page when set.
+	connectReturnURL string
+	connectedURL     string
+	notConnectedURL  string
+	// connectEntryPoint is set by WithConnectEntryPoint; with user-keyed upstream
+	// storage it opens the connect route (see Connectable).
+	connectEntryPoint bool
 	// filter, when set, narrows the authorization chain to a subset of the
 	// configured upstreams once the first leg resolves. Nil when no filter is
 	// configured; the chain then walks all configured upstreams as before.
@@ -99,6 +108,23 @@ type Handler struct {
 	// tests that construct Handler directly; OAuthRoutes tolerates nil by
 	// skipping the gate.
 	registerLimiter *rate.Limiter
+	// authorizeLimiter bounds how fast /oauth/authorize stores pending
+	// authorizations. AuthorizeHandler spends a token only on a request that
+	// passed validation and is about to store one, so malformed or
+	// unknown-client requests cannot drain it. Per-process for the same
+	// reasons as registerLimiter, and because a per-process rate times
+	// DefaultPendingAuthorizationTTL is a hard bound on the pending
+	// authorizations one replica can create; a per-IP bucket gives no such
+	// bound against a caller with many addresses. DefaultAuthorizeRate and
+	// DefaultAuthorizeBurst unless WithAuthorizeRateLimit overrides them. Nil
+	// in tests that construct Handler directly, which skips the limit.
+	authorizeLimiter *rate.Limiter
+	// connectLimiter bounds how fast /oauth/connect stores pending
+	// authorizations. It is separate from authorizeLimiter because the route
+	// needs no authentication before it stores a record, so sharing one bucket
+	// would let anonymous GETs here starve sign-in at /oauth/authorize. It has
+	// the same per-process semantics and the same default rate and burst.
+	connectLimiter *rate.Limiter
 	// meterProvider supplies dcrMetrics. otel.GetMeterProvider() unless
 	// WithMeterProvider overrides it.
 	meterProvider metric.MeterProvider
@@ -161,6 +187,27 @@ const (
 	DefaultRegisterBurst int        = 5
 )
 
+// DefaultAuthorizeRate and DefaultAuthorizeBurst bound the pending
+// authorizations /oauth/authorize stores: 10 per second sustained, burst of
+// 20. A user starts one authorization per login, so this is well above
+// legitimate traffic, while it keeps the pending authorizations a replica can
+// hold within their 10-minute TTL to about 6000.
+const (
+	DefaultAuthorizeRate  rate.Limit = 10
+	DefaultAuthorizeBurst int        = 20
+)
+
+// WithAuthorizeRateLimit overrides the rate (per second) and burst at which
+// /oauth/authorize stores pending authorizations. The limit is per process:
+// N replicas admit N times the rate. NewHandler rejects a non-positive rate
+// or burst. It does not affect /oauth/connect, which has its own limiter at
+// the default rate and burst.
+func WithAuthorizeRateLimit(r rate.Limit, burst int) Option {
+	return func(h *Handler) {
+		h.authorizeLimiter = rate.NewLimiter(r, burst)
+	}
+}
+
 // WithRegisterRateLimit overrides the /oauth/register rate (registrations per
 // second) and burst. The limit is per process: N replicas admit N times the
 // rate. NewHandler rejects a non-positive rate or burst.
@@ -222,12 +269,30 @@ func WithConsentExemptClientIDs(ids []string) Option {
 	}
 }
 
+// WithConnectReturnURL sets the URL the connect entry point redirects to when a
+// connect ends, with only result=connected or result=not_connected added. Empty
+// keeps the fixed pages. NewHandler returns an error for a URL that is not
+// https (http is allowed on a loopback host) or that has no host, userinfo or
+// a fragment.
+func WithConnectReturnURL(u string) Option {
+	return func(h *Handler) { h.connectReturnURL = u }
+}
+
+// WithConnectEntryPoint serves GET /oauth/connect. The route also needs
+// user-keyed upstream storage; without it the route answers 404 and Connectable
+// reports false. The route is unauthenticated: anyone who can reach it can start
+// a connect for a provider and sign in at the identity provider.
+func WithConnectEntryPoint() Option {
+	return func(h *Handler) { h.connectEntryPoint = true }
+}
+
 // NewHandler creates a new Handler with the given dependencies.
 // upstreams defines the ordered sequence of upstream providers consulted
 // during multi-upstream authorization flows (e.g., sequential token acquisition).
 //
 // Returns an error if config is nil, if config's embedded *fosite.Config is
-// nil, or if any entry has an empty name, a nil provider, or a duplicate name.
+// nil, if the connect return URL is invalid, or if any entry has an empty name,
+// a nil provider, or a duplicate name.
 // Upstream names must be unique: upstreamByName returns the
 // first match, tokens are keyed by name, and the authorization chain is keyed by
 // name — a duplicate would silently shadow a provider. Catching misconfiguration
@@ -257,6 +322,8 @@ func NewHandler(
 		userResolver:             newUserResolver(stor, upstreams),
 		continuationFallback:     storage.ClientStoreBelowCIMD(stor),
 		registerLimiter:          rate.NewLimiter(DefaultRegisterRate, DefaultRegisterBurst),
+		authorizeLimiter:         rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst),
+		connectLimiter:           rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst),
 		meterProvider:            otel.GetMeterProvider(),
 		deviceCodeInterval:       deviceCodeInterval(config.DeviceCodeInterval),
 	}
@@ -282,7 +349,13 @@ func NewHandler(
 	for _, o := range opts {
 		o(h)
 	}
-	if err := validateRegisterLimiter(h.registerLimiter); err != nil {
+	if err := validateLimiter("register", h.registerLimiter); err != nil {
+		return nil, err
+	}
+	if err := validateLimiter("authorize", h.authorizeLimiter); err != nil {
+		return nil, err
+	}
+	if err := h.initConnect(); err != nil {
 		return nil, err
 	}
 	if err := h.initConsentExemptions(); err != nil {
@@ -343,6 +416,7 @@ func (h *Handler) OAuthRoutes(r chi.Router) {
 	// /oauth/authorize set, so it must be served on the same host (see
 	// browser_binding.go).
 	r.Get("/oauth/callback", h.CallbackHandler)
+	r.Get(ConnectPath, h.ConnectHandler)
 	r.Post(server.TokenEndpointPath, h.TokenHandler)
 	r.Post("/oauth/register", h.rateLimitRegister(h.RegisterClientHandler))
 	if h.config.DeviceFlowEnabled {
@@ -368,15 +442,33 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// validateRegisterLimiter rejects a register limiter without a finite
+// validateLimiter rejects the named endpoint's limiter without a finite
 // positive rate and a positive burst. rate.Inf (math.MaxFloat64, not +Inf)
 // would silently disable limiting, and NaN passes a plain <= 0 check.
-func validateRegisterLimiter(l *rate.Limiter) error {
+func validateLimiter(name string, l *rate.Limiter) error {
 	lim := float64(l.Limit())
 	if math.IsNaN(lim) || math.IsInf(lim, 0) || l.Limit() == rate.Inf || lim <= 0 || l.Burst() <= 0 {
-		return fmt.Errorf("handlers: register rate limit must have a finite positive rate and positive burst, got %v/s burst %d",
-			l.Limit(), l.Burst())
+		return fmt.Errorf("handlers: %s rate limit must have a finite positive rate and positive burst, got %v/s burst %d",
+			name, l.Limit(), l.Burst())
 	}
+	return nil
+}
+
+// initConnect validates the connect entry point's settings: its rate limiter
+// and the return URL set by WithConnectReturnURL, from which it derives the two
+// result URLs before clearing the raw value.
+func (h *Handler) initConnect() error {
+	if err := validateLimiter("connect", h.connectLimiter); err != nil {
+		return err
+	}
+	if h.connectReturnURL == "" {
+		return nil
+	}
+	var err error
+	if h.connectedURL, h.notConnectedURL, err = connectResultURLs(h.connectReturnURL); err != nil {
+		return fmt.Errorf("handlers: connect return URL: %w", err)
+	}
+	h.connectReturnURL = ""
 	return nil
 }
 

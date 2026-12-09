@@ -1770,7 +1770,7 @@ func TestDefaultManager_ListWorkloads(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.errorMsg)
 			} else {
 				// We expect this to succeed but might include remote workloads
-				// Since getRemoteWorkloadsFromState will likely fail in unit tests,
+				// Since listing remote workloads will likely fail in unit tests,
 				// we mainly verify the container workloads are returned
 				require.NoError(t, err)
 				assert.GreaterOrEqual(t, len(result), len(tt.expected))

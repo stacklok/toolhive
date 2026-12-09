@@ -9,6 +9,9 @@
 // match one of the configured allowed origins. Otherwise the middleware
 // responds with HTTP 403 and a JSON-RPC error body. Requests without an
 // Origin header (typical for non-browser clients) are permitted through.
+//
+// NewBrowserGuard is a stricter variant for loopback HTTP surfaces that have
+// no cross-origin browser clients (the management API and the LLM proxy).
 package origin
 
 import (
@@ -109,6 +112,31 @@ func NewHandler(allowedOrigins []string) types.MiddlewareFunction {
 	if len(allowedOrigins) == 0 {
 		return func(next http.Handler) http.Handler { return next }
 	}
+	return newOriginHandler(allowedOrigins, false)
+}
+
+// NewBrowserGuard returns a stricter variant of NewHandler for HTTP surfaces
+// that no cross-origin web page should drive: the `thv serve` management API
+// and the LLM proxy. Unlike NewHandler:
+//
+//   - an empty allowedOrigins rejects every request that carries an Origin
+//     header, instead of passing everything through;
+//   - a request without an Origin header is rejected when its Sec-Fetch-Site
+//     header is "cross-site" or "same-site". Browsers omit Origin on no-cors
+//     GETs (<img>, <script>, fetch with mode "no-cors"), but send
+//     Sec-Fetch-Site to loopback and HTTPS origins.
+//
+// Requests with neither header (curl, SDKs, the CLI) pass this guard, as do
+// same-origin requests and typed-URL navigations (Sec-Fetch-Site
+// "same-origin" / "none"). It does not stop DNS rebinding, where the page is
+// same-origin with the server; callers pair it with a Host-header check, which
+// non-browser clients must pass too (thv serve refuses a Host it is not
+// served as, whatever the client).
+func NewBrowserGuard(allowedOrigins []string) types.MiddlewareFunction {
+	return newOriginHandler(allowedOrigins, true)
+}
+
+func newOriginHandler(allowedOrigins []string, strict bool) types.MiddlewareFunction {
 
 	// Build a set for O(1) lookups. Entries are canonicalized so that
 	// case-variant Origin values (RFC 6454 §4 makes scheme + host case-
@@ -144,6 +172,16 @@ func NewHandler(allowedOrigins []string) types.MiddlewareFunction {
 				// MCP spec §"Security Warning" only mandates validation when
 				// the header is present. Non-browser clients (stdio bridges,
 				// SDK clients) typically omit Origin entirely.
+				if strict && isCrossSiteFetch(r) {
+					slog.Warn("rejecting cross-site browser request without Origin",
+						"sec_fetch_site", r.Header.Get("Sec-Fetch-Site"),
+						"method", r.Method,
+						"path", r.URL.Path,
+						"remote", r.RemoteAddr,
+					)
+					writeForbidden(w)
+					return
+				}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -160,6 +198,45 @@ func NewHandler(allowedOrigins []string) types.MiddlewareFunction {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// isCrossSiteFetch reports whether the browser marked the request as sent from
+// another site. "same-site" is included because other ports on localhost are
+// the same site, and a local dev server is not a trusted client.
+func isCrossSiteFetch(r *http.Request) bool {
+	site := r.Header.Get("Sec-Fetch-Site")
+	return strings.EqualFold(site, "cross-site") || strings.EqualFold(site, "same-site")
+}
+
+// ValidateOrigin reports whether raw is a usable allowlist entry: an http or
+// https serialized origin, scheme://host[:port], with no userinfo, query,
+// fragment or path other than a single "/". "null" and "*" are refused: the
+// allowlist is exact-match, so neither would do what it looks like. It lets a
+// caller fail loudly on an entry that would otherwise never match.
+func ValidateOrigin(raw string) error {
+	const want = "want scheme://host[:port], for example https://toolhive.example.com"
+	switch raw {
+	case "":
+		return fmt.Errorf("empty origin; %s", want)
+	case "null", "*":
+		return fmt.Errorf("%q is not supported; list each origin explicitly", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a URL: %w; %s", err, want)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch {
+	case scheme != "http" && scheme != "https":
+		return fmt.Errorf("scheme must be http or https; %s", want)
+	case u.Hostname() == "":
+		return fmt.Errorf("missing host; %s", want)
+	case u.User != nil:
+		return fmt.Errorf("must not contain userinfo; %s", want)
+	case u.Path != "" && u.Path != "/", u.RawQuery != "", u.Fragment != "", u.ForceQuery:
+		return fmt.Errorf("must not contain a path, query or fragment; %s", want)
+	}
+	return nil
 }
 
 // canonicalizeOrigin normalizes an Origin value for exact-match comparison.

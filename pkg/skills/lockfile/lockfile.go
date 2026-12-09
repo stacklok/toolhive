@@ -39,10 +39,27 @@ import (
 // project root alongside .git.
 const FileName = "toolhive.lock.yaml"
 
-// CurrentVersion is the schema version written to new lock files. Loading a
-// lock file with a different version is a hard error, never a silent partial
-// parse.
+// CurrentVersion is the schema version written to lock files that use no
+// later schema feature, so a project that does not need one stays readable
+// by every release. Loading a lock file with a version this build does not
+// know is a hard error, never a silent partial parse.
 const CurrentVersion = 1
+
+// EmbeddedVersion is the schema version that adds Entry.Embedded. A lock file
+// is written at this version only when an entry embeds a dependency: a
+// release that predates embedding would otherwise ignore the list, report
+// the skill as modified on every sync, and drop the list on its next write.
+const EmbeddedVersion = 2
+
+// versionFor returns the lowest schema version that can represent lf.
+func versionFor(lf *Lockfile) int {
+	for _, entry := range lf.Skills {
+		if len(entry.Embedded) > 0 {
+			return EmbeddedVersion
+		}
+	}
+	return CurrentVersion
+}
 
 // ErrEntryChanged reports that a conditional lock-entry update no longer
 // matches the entry it was planned against.
@@ -92,12 +109,32 @@ type Entry struct {
 	// explicit entries are exempt from cascade removal when RequiredBy
 	// becomes empty.
 	Explicit bool `yaml:"explicit,omitempty"`
+	// Embedded lists the toolhive.requires dependencies installed inside
+	// this entry's skill directory (toolhive.requires-mode: embedded). Each
+	// one is pinned and carries its own trust state: the entry's own
+	// signature never covers them. ContentDigest covers the whole directory,
+	// embedded dependencies included.
+	Embedded []EmbeddedEntry `yaml:"embedded,omitempty"`
 	// Extra round-trips fields this binary does not know about, so a
 	// Load→modify→Save cycle by an older binary preserves rather than strips
 	// them. It applies per entry: an entry this binary rewrites (reinstall,
 	// upgrade) is built fresh, so its unknown fields — which described the
 	// previous install — are intentionally dropped along with it.
 	Extra map[string]any `yaml:",inline"`
+}
+
+// EmbeddedEntry pins one dependency installed inside a skill's directory.
+// Its fields mean the same as on Entry; Path is the subdirectory of the
+// requiring skill the dependency is written to, always equal to Name.
+type EmbeddedEntry struct {
+	Name              string      `yaml:"name"`
+	Path              string      `yaml:"path"`
+	Source            string      `yaml:"source"`
+	ResolvedReference string      `yaml:"resolvedReference,omitempty"`
+	Digest            string      `yaml:"digest"`
+	ContentDigest     string      `yaml:"contentDigest,omitempty"`
+	Provenance        *Provenance `yaml:"provenance,omitempty"`
+	Unsigned          bool        `yaml:"unsigned,omitempty"`
 }
 
 // Provenance is the Sigstore trust anchor recorded for a verified entry.
@@ -236,7 +273,7 @@ func Load(root Root) (*Lockfile, error) {
 	}
 	if lf.Version == 0 {
 		// Tolerate a hand-written lock file that omits the version key.
-		lf.Version = CurrentVersion
+		lf.Version = versionFor(&lf)
 	}
 	sortEntries(lf.Skills)
 	sortEntries(lf.Plugins)
@@ -331,9 +368,12 @@ func (l *Lockfile) Save(root Root) error {
 	}
 	defer func() { _ = osRoot.Close() }()
 
-	if l.Version == 0 {
-		l.Version = CurrentVersion
+	if l.Version != 0 && l.Version != CurrentVersion && l.Version != EmbeddedVersion {
+		return fmt.Errorf("refusing to save invalid lock file: %w: version %d", ErrUnsupportedVersion, l.Version)
 	}
+	// Always the lowest version that can hold the content: a project that
+	// stops embedding goes back to a file every release can read.
+	l.Version = versionFor(l)
 	sortEntries(l.Skills)
 	sortEntries(l.Plugins)
 
@@ -468,8 +508,13 @@ func Update(root Root, fn func(*Lockfile) error) error {
 // save should be skipped without reporting an error.
 var errSkipSave = errors.New("lockfile: no changes to save")
 
+// sortEntries orders entries, and each entry's embedded dependencies, by name
+// so the file does not change when a skill reorders its toolhive.requires.
 func sortEntries(entries []Entry) {
 	slices.SortFunc(entries, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
+	for i := range entries {
+		slices.SortFunc(entries[i].Embedded, func(a, b EmbeddedEntry) int { return strings.Compare(a.Name, b.Name) })
+	}
 }
 
 func getNamed(entries []Entry, name string) (Entry, bool) {

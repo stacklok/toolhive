@@ -458,6 +458,169 @@ func TestValidateSkillDir_PluginRootInvalid(t *testing.T) {
 	}
 }
 
+func TestValidateSkillDir_EmbeddedDependencyLinks(t *testing.T) {
+	t.Parallel()
+
+	// embeddedFrontmatter declares an OCI, a git:// and a bare dependency
+	// under the given requires-mode line; the body starts on line 10.
+	embeddedFrontmatter := func(modeLine string) string {
+		return "---\nname: sk\ndescription: d\n" + modeLine + "\ntoolhive.requires:\n" +
+			"  - ghcr.io/org/base-skill:1.0.0\n" +
+			"  - git://github.com/org/repo@v1#skills/git-dep\n" +
+			"  - bare-dep\n---\n"
+	}
+	const (
+		embedded = "toolhive.requires-mode: embedded"
+		sibling  = "toolhive.requires-mode: sibling"
+		noMode   = "# no requires-mode"
+	)
+	// Links into every dependency that is absent from the source tree.
+	const depLinks = "[a](base-skill/SKILL.embedded.md)\n\n[b](base-skill/scripts/x.sh)\n\n" +
+		"[c](git-dep/SKILL.embedded.md)\n\n![d](base-skill)\n"
+	unresolvedDepLinks := []refHit{
+		{RuleRefUnresolved, "SKILL.md", 10}, {RuleRefUnresolved, "SKILL.md", 12},
+		{RuleRefUnresolved, "SKILL.md", 14}, {RuleRefUnresolved, "SKILL.md", 16},
+	}
+
+	tests := []struct {
+		name   string
+		mode   string
+		body   string
+		files  map[string]string
+		plugin bool // validate as a skill bundled in a plugin
+		// pluginAtSkill validates as a bundled skill whose directory is the
+		// plugin root.
+		pluginAtSkill bool
+		wantMsg       string // substring of every finding's message
+		want          []refHit
+	}{
+		{name: "embedded mode tolerates links into absent dependencies", mode: embedded, body: depLinks},
+		{
+			name:  "embedded mode tolerates links from a linked file",
+			mode:  embedded,
+			body:  "[a](docs/a.md)\n",
+			files: map[string]string{"docs/a.md": "[b](../base-skill/SKILL.embedded.md)\n"},
+		},
+		{
+			name:    "embedded mode reports a link to the dependency's SKILL.md",
+			mode:    embedded,
+			body:    "[b](base-skill/SKILL.md)\n\n[g](git-dep/SKILL.md#usage)\n",
+			wantMsg: "/" + EmbeddedSkillMDFileName,
+			want:    []refHit{{RuleRefUnresolved, "SKILL.md", 10}, {RuleRefUnresolved, "SKILL.md", 12}},
+		},
+		{
+			name:    "embedded mode suggests a link relative to the linking file",
+			mode:    embedded,
+			body:    "[a](docs/a.md)\n",
+			files:   map[string]string{"docs/a.md": "[b](../base-skill/SKILL.md)\n"},
+			wantMsg: `"../base-skill/` + EmbeddedSkillMDFileName + `"`,
+			want:    []refHit{{RuleRefUnresolved, "docs/a.md", 1}},
+		},
+		{
+			name:  "embedded mode checks a dependency directory present in the source tree",
+			mode:  embedded,
+			body:  "[ok](base-skill/notes.md)\n\n[gone](base-skill/SKILL.embedded.md)\n",
+			files: map[string]string{"base-skill/notes.md": ""},
+			want:  []refHit{{RuleRefUnresolved, "SKILL.md", 12}},
+		},
+		{
+			name: "embedded mode reports links outside dependency directories",
+			mode: embedded,
+			body: "[a](other/SKILL.embedded.md)\n\n[b](bare-dep/SKILL.embedded.md)\n\n[c](docs/base-skill/x.md)\n",
+			want: []refHit{
+				{RuleRefUnresolved, "SKILL.md", 10}, {RuleRefUnresolved, "SKILL.md", 12},
+				{RuleRefUnresolved, "SKILL.md", 14},
+			},
+		},
+		{name: "sibling mode reports links into dependencies", mode: sibling, body: depLinks, want: unresolvedDepLinks},
+		{name: "default mode reports links into dependencies", mode: noMode, body: depLinks, want: unresolvedDepLinks},
+		{
+			name:    "sibling mode reports a dependency's SKILL.md as missing",
+			mode:    sibling,
+			body:    "[b](base-skill/SKILL.md)\n",
+			wantMsg: "does not exist",
+			want:    []refHit{{RuleRefUnresolved, "SKILL.md", 10}},
+		},
+		{
+			name:   "bundled skill in embedded mode reports links into dependencies",
+			mode:   embedded,
+			body:   "[a](base-skill/SKILL.embedded.md)\n",
+			plugin: true,
+			want:   []refHit{{RuleRefUnresolved, "sk/SKILL.md", 10}},
+		},
+		{
+			name:          "bundled skill at the plugin root reports links into dependencies",
+			mode:          embedded,
+			body:          "[a](base-skill/SKILL.embedded.md)\n",
+			pluginAtSkill: true,
+			want:          []refHit{{RuleRefUnresolved, "SKILL.md", 10}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := makeSkillDir(t, "sk", embeddedFrontmatter(tt.mode)+tt.body)
+			writeTree(t, dir, tt.files)
+			var opts []ValidateOption
+			if tt.plugin {
+				opts = append(opts, WithPluginRoot(filepath.Dir(dir)))
+			}
+			if tt.pluginAtSkill {
+				opts = append(opts, WithPluginRoot(dir))
+			}
+			assert.Equal(t, tt.want, refHits(t, dir, opts...))
+
+			result, err := ValidateSkillDir(dir, opts...)
+			require.NoError(t, err)
+			for _, f := range result.Findings {
+				if f.Rule == RuleRefUnresolved {
+					assert.Contains(t, f.Message, tt.wantMsg)
+				}
+			}
+		})
+	}
+}
+
+func TestEmbeddedDependencyName(t *testing.T) {
+	t.Parallel()
+
+	digest := "sha256:" + strings.Repeat("a", 64)
+	tests := []struct {
+		reference string
+		want      string // "" when no name is derived
+	}{
+		{reference: "ghcr.io/org/base-skill:1.0.0", want: "base-skill"},
+		{reference: "ghcr.io/org/base-skill@" + digest, want: "base-skill"},
+		{reference: "ghcr.io/org/team/base-skill", want: "base-skill"},
+		{reference: "registry.example.com:5000/org/base-skill:v1", want: "base-skill"},
+		{reference: "org/base-skill", want: "base-skill"},
+		{reference: "git://github.com/org/my-skill", want: "my-skill"},
+		{reference: "git://github.com/org/my-skill.git@v1.0.0", want: "my-skill"},
+		{reference: "git://github.com/org/repo#skills/git-dep", want: "git-dep"},
+		{reference: "git://github.com/org/repo@feature/x#skills/git-dep/", want: "git-dep"},
+		{reference: "git://github.com/org/repo@feature/x", want: "repo"},
+		// Refused or unparsable.
+		{reference: "base-skill"},
+		{reference: "ghcr.io/org/Base-Skill:1.0.0"},
+		{reference: "ghcr.io/org/base-skill:bad tag"},
+		{reference: "ghcr.io/org/base_skill"},
+		{reference: "git://github.com/repo"},
+		{reference: "git://github.com"},
+		{reference: "git:///org/repo"},
+		{reference: "git://github.com/org/repo#."},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.reference, func(t *testing.T) {
+			t.Parallel()
+			got, ok := embeddedDependencyName(tt.reference)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.want != "", ok)
+		})
+	}
+}
+
 func TestRefTarget(t *testing.T) {
 	t.Parallel()
 

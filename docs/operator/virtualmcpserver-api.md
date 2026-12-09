@@ -112,6 +112,13 @@ Configures authentication for clients connecting to the Virtual MCP server. Reus
     `THVGroup`. Must match the entity type used in the static entity store
     for transitive `in` checks to resolve. Same spec-over-ConfigMap
     precedence as `groupClaimName`.
+  - `multiValuedClaims` ([]string, optional): JWT claim names (bare, e.g.
+    `scope`, `scp`) exposed to Cedar as both `claim_<name>` (space-delimited
+    string) and `claimset_<name>` (Cedar Set). Only list claims whose
+    elements never contain spaces, such as OAuth scopes; never group or role
+    claims, which would be split on spaces. When `type` is `configMap`, a
+    non-empty spec list replaces any `multi_valued_claims` in the ConfigMap
+    payload; an empty or unset list leaves the ConfigMap value in place.
 
 **Important**: The `type` field must always be explicitly specified. When no authentication is required, use `type: anonymous`.
 
@@ -399,6 +406,24 @@ Defines operational settings like timeouts and health checks.
 **Fields**:
 - `logLevel` (string, optional): Log level for the Virtual MCP server. Set to "debug" to enable debug logging.
 - `timeouts` (TimeoutConfig, optional): Timeout configuration
+  - `default` (duration, default: `30s`): Timeout for backend requests
+  - `perWorkload` (map of duration, optional): Per-backend overrides of `default`
+  - `backendInit` (duration, optional): Caps how long a new client session
+    waits for any single backend to connect and initialize. Unset keeps the
+    built-in 30s allowance, which a longer `default`/`perWorkload` value can
+    extend; an explicit value is never extended.
+  - `sessionInit` (duration, optional): Caps the whole backend fan-out when a
+    session is created or restored. Unset means no overall cap. Backends are
+    initialized at most 10 at a time, so with more stalling backends than that
+    the total can exceed `backendInit`; `sessionInit` bounds it. Backends that
+    have not finished in time are left out of that session (best-effort); on
+    restore, a backend left out is dropped from the stored session and is not
+    reconnected for it (restore already has its own 15s cap, so a longer
+    value has no effect there). It does not bound the capability aggregation that runs
+    after the backends connect, and it is not a hard cap: a backend that
+    accepts the connection but never answers can add up to about 5s of
+    connection cleanup. When both are set, `sessionInit` must not be shorter
+    than `backendInit`.
 - `failureHandling` (FailureHandlingConfig, optional): Failure handling configuration
 
 **Example**:
@@ -411,6 +436,8 @@ spec:
         default: 30s
         perWorkload:
           github: 45s
+        backendInit: 5s
+        sessionInit: 10s
       failureHandling:
         healthCheckInterval: 30s
         unhealthyThreshold: 3
@@ -420,6 +447,24 @@ spec:
           failureThreshold: 5
           timeout: 60s
 ```
+
+#### Health, readiness, and session initialization
+
+Three signals describe different things, so one can be healthy while another
+is not:
+
+- `/health` reports only that the vMCP process is up and serving HTTP. It does
+  not contact backends.
+- The `Ready` condition combines pod readiness with the backend statuses from
+  the most recent periodic health check (when health monitoring is enabled),
+  which probes each backend with a capability listing (`ListCapabilities`)
+  made without any client's credentials.
+- A client's MCP `initialize` opens the new session's own connection to each
+  backend and runs the MCP handshake. A backend that passes the health check
+  can still stall this handshake, for example one that requires per-user
+  authentication, so `initialize` can outlast a gateway or client timeout while
+  `/health` and `Ready` stay green. Bound it with `timeouts.backendInit` (each
+  backend) and `timeouts.sessionInit` (the whole fan-out).
 
 ### `.spec.podTemplateSpec` (optional)
 

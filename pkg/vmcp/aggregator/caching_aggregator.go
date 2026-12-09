@@ -129,8 +129,9 @@ func NewCachingAggregator(next Aggregator, ttl time.Duration) Aggregator {
 
 // AggregateCapabilities returns a cached view when a fresh entry exists for the caller's
 // identity + forwarded headers + backend set, and otherwise sweeps the backends (via the
-// wrapped aggregator) and caches the result. If the identity cannot be bound, it sweeps
-// directly without caching or sharing the result (logging the reason at DEBUG), and still
+// wrapped aggregator) and caches the result, unless a backend is pending and
+// sign-in tools are on. If the identity cannot be bound, it sweeps directly
+// without caching or sharing the result (logging the reason at DEBUG), and still
 // returns ctx.Err() if the context ended during a sweep that returned no error. Errors are
 // never cached. The returned value is treated as immutable by the core (it derives fresh
 // per-call routers from it), so the cached pointer is shared rather than deep-copied.
@@ -143,9 +144,10 @@ func NewCachingAggregator(next Aggregator, ttl time.Duration) Aggregator {
 // its own context instead of failing with the leader's cancellation. The same applies when
 // the shared sweep succeeds after the leader's context ended: the wrapped aggregator may
 // have skipped backends it could not reach in time, so a view built under a cancelled
-// leader context is neither cached nor shared. That fallback is not deduplicated. The
-// shared sweep deliberately keeps the leader's cancellation (no
-// context.WithoutCancel): otherwise a hung backend would pin the flight and every later
+// leader context is neither cached nor shared. That fallback is not deduplicated. A view
+// with a pending backend and sign-in tools on is shared with the callers of the
+// same flight but never cached. The shared sweep deliberately keeps the leader's
+// cancellation (no context.WithoutCancel): otherwise a hung backend would pin the flight and every later
 // caller for the key would join it.
 //
 // A successful sweep also prunes every expired entry from the cache. A sweep that overlaps
@@ -297,6 +299,10 @@ func (c *cachingAggregator) sharedSweep(
 // returned uncached. A result produced while ctx was cancelled or timed out is returned to
 // the caller but not cached, because the wrapped aggregator may have skipped the backends
 // it could not reach before the context ended and returned a partial view without error.
+// A view with a pending backend (AggregatedCapabilities.Pending) is likewise returned but
+// not cached when sign-in tools are on (SignInNames non-nil), so the next call sweeps again
+// and sees a sign-in the caller completed meanwhile. With sign-in tools off the pending
+// backend contributes nothing and the view is cached like any other.
 func (c *cachingAggregator) sweep(
 	ctx context.Context, key string, gen uint64, backends []vmcp.Backend,
 ) (*AggregatedCapabilities, error) {
@@ -307,7 +313,12 @@ func (c *cachingAggregator) sweep(
 	if ctx.Err() != nil {
 		return caps, nil
 	}
-	c.store(key, gen, caps)
+	if caps != nil && len(caps.Pending) > 0 && caps.SignInNames != nil {
+		slog.DebugContext(ctx, "not caching capability view: a backend needs authorization",
+			"pending_backends", len(caps.Pending))
+	} else {
+		c.store(key, gen, caps)
+	}
 	c.pruneExpired()
 	return caps, nil
 }

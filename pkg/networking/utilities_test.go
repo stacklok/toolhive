@@ -5,6 +5,7 @@ package networking
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 
@@ -102,6 +103,7 @@ func TestTargetIsPrivate(t *testing.T) {
 		{name: "loopback IPv4 literal", url: "http://127.0.0.1:8080", want: true},
 		{name: "localhost hostname", url: "http://localhost:9000", want: true},
 		{name: "public IPv4 literal", url: "https://8.8.8.8", want: false},
+		{name: "Teredo literal", url: "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]", want: false},
 		{name: "unparsable", url: "://nope", want: false},
 		{name: "empty host", url: "/just/a/path", want: false},
 	}
@@ -109,6 +111,75 @@ func TestTargetIsPrivate(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, TargetIsPrivate(context.Background(), tt.url))
+		})
+	}
+}
+
+// TestTargetIsPrivate_Hostname pins that a hostname counts as private only when
+// every resolved address is private, so a public name cannot claim the
+// private-IP exception by publishing one private record among public ones.
+func TestTargetIsPrivate_Hostname(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		addrs []string
+		err   error
+		want  bool
+	}{
+		{name: "all private", addrs: []string{"10.0.0.5", "192.168.1.9"}, want: true},
+		{name: "public and private mixed", addrs: []string{"93.184.216.34", "10.0.0.1"}, want: false},
+		{name: "private then public", addrs: []string{"127.0.0.1", "93.184.216.34"}, want: false},
+		{name: "all public", addrs: []string{"93.184.216.34"}, want: false},
+		{name: "private and Teredo", addrs: []string{"10.0.0.1", "2001:0:4136:e378:8000:63bf:3fff:fdd2"}, want: false},
+		{name: "empty answer", want: false},
+		{name: "resolution failure", err: errors.New("no such host"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := func(context.Context, string) ([]net.IPAddr, error) {
+				addrs := make([]net.IPAddr, 0, len(tt.addrs))
+				for _, a := range tt.addrs {
+					addrs = append(addrs, net.IPAddr{IP: net.ParseIP(a)})
+				}
+				return addrs, tt.err
+			}
+			assert.Equal(t, tt.want, targetIsPrivate(context.Background(), "https://mcp.example.com/mcp", lookup))
+		})
+	}
+}
+
+// TestIsInternalIP pins that the predicate used to trust a target as internal
+// excludes the addresses IsPrivateIP refuses only because their embedded IPv4
+// cannot be decoded, and agrees with IsPrivateIP everywhere else.
+func TestIsInternalIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		ip          string
+		wantPrivate bool
+		want        bool
+	}{
+		{name: "RFC 1918", ip: "10.0.0.1", wantPrivate: true, want: true},
+		{name: "loopback", ip: "::1", wantPrivate: true, want: true},
+		{name: "unique local", ip: "fd00::1", wantPrivate: true, want: true},
+		{name: "public IPv4", ip: "93.184.216.34", wantPrivate: false, want: false},
+		{name: "NAT64 well-known embedding a private IPv4", ip: "64:ff9b::a00:1", wantPrivate: true, want: true},
+		{name: "NAT64 local-use /96 embedding a private IPv4", ip: "64:ff9b:1::a00:1", wantPrivate: true, want: true},
+		{name: "NAT64 local-use /96 embedding a public IPv4", ip: "64:ff9b:1::5db8:d822", wantPrivate: false, want: false},
+		{name: "NAT64 local-use outside the /96", ip: "64:ff9b:1:5db8:d822::", wantPrivate: true, want: false},
+		{name: "Teredo", ip: "2001:0:4136:e378:8000:63bf:3fff:fdd2", wantPrivate: true, want: false},
+		{name: "6to4 embedding a private IPv4", ip: "2002:a00:1::", wantPrivate: true, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ip := net.ParseIP(tt.ip)
+			require.NotNil(t, ip)
+			assert.Equal(t, tt.wantPrivate, IsPrivateIP(ip), "IsPrivateIP")
+			assert.Equal(t, tt.want, IsInternalIP(ip), "IsInternalIP")
 		})
 	}
 }
@@ -887,6 +958,38 @@ func TestValidateLoopbackAddress(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestIsNumericHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"2130706433", true},
+		{"0x7f.1", true},
+		{"0x7f000001", true},
+		{"0X7F.0.0.1", true},
+		{"127.1", true},
+		{"0177.0.0.1", true},
+		{"10.1", true},
+		{"127.1.", true},
+		{"127.0.0.1", false}, // a canonical IP, handled by net.ParseIP
+		{"::1", false},
+		{"ghcr.io", false},
+		{"registry-1.docker.io", false},
+		{"1password.com", false},
+		{"123.example", false},
+		{"localhost", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsNumericHost(tt.host))
 		})
 	}
 }

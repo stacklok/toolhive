@@ -11,6 +11,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/core"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -238,6 +239,12 @@ func (m *defaultManager) removeWorkloadsFromClient(clientType ClientApp, workloa
 	// For each workload, remove it from the client configuration
 	for _, workload := range workloads {
 		err := m.removeServerFromClient(clientType, workload.Name)
+		if errors.Is(err, ErrConfigFileNotFound) {
+			// No config file means nothing to remove (e.g. the client's config
+			// path moved since it was registered). Matches RemoveServerFromClients.
+			slog.Debug("client config file not found, nothing to remove", "client", clientType)
+			return nil
+		}
 		if err != nil {
 			return fmt.Errorf("failed to remove workload %s from client %s: %w", workload.Name, clientType, err)
 		}

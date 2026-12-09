@@ -25,12 +25,10 @@ const (
 	// timeouts accumulate in memory. Set to 10 minutes as a reasonable maximum for human response.
 	maxElicitationTimeout = 10 * time.Minute
 
-	// maxSchemaSize is the maximum size in bytes for JSON schemas.
-	// Per security review: prevents memory exhaustion via enormous schemas (10MB+ each).
-	maxSchemaSize = 100 * 1024 // 100KB
-
-	// maxSchemaDepth is the maximum nesting depth for JSON schemas.
-	// Per security review: prevents deeply nested schema attacks.
+	// maxSchemaDepth is the maximum nesting depth for elicitation response content.
+	// Per security review: prevents deeply nested structures. The schema itself is
+	// bounded by vmcp.ValidateElicitationSchema, which only accepts a flat object;
+	// a schema nested past this depth still also wraps ErrSchemaTooDeep.
 	maxSchemaDepth = 10
 
 	// maxResponseContentSize is the maximum size in bytes for user-provided response content.
@@ -57,10 +55,14 @@ var (
 	// ErrElicitationDeclined is returned when the user declines the elicitation.
 	ErrElicitationDeclined = errors.New("elicitation request was declined by user")
 
-	// ErrSchemaTooLarge is returned when the schema exceeds size limits.
-	ErrSchemaTooLarge = errors.New("schema too large")
+	// ErrSchemaTooLarge is wrapped when an elicitation schema exceeds the size limit.
+	//
+	// Deprecated: use vmcp.ErrElicitationSchemaTooLarge, which this aliases.
+	ErrSchemaTooLarge = vmcp.ErrElicitationSchemaTooLarge
 
-	// ErrSchemaTooDeep is returned when the schema exceeds nesting depth limits.
+	// ErrSchemaTooDeep is returned when response content, or a schema, exceeds
+	// nesting depth limits. A schema that does also wraps
+	// vmcp.ErrInvalidElicitationSchema.
 	ErrSchemaTooDeep = errors.New("schema nesting too deep")
 
 	// ErrContentTooLarge is returned when response content exceeds size limits.
@@ -76,7 +78,7 @@ var (
 //
 // This handler provides:
 //   - SDK-agnostic abstraction layer (enables SDK migration)
-//   - Security validation (timeout, schema size/depth, content size)
+//   - Security validation (timeout, schema subset and size, content size/depth)
 //   - Error transformation (SDK errors → domain errors)
 //   - Logging and observability
 //
@@ -107,14 +109,15 @@ func NewDefaultElicitationHandler(requester vmcp.ElicitationRequester) *DefaultE
 // RequestElicitation sends an elicitation request to the client and waits for response.
 //
 // This is a synchronous blocking call that:
-//  1. Validates configuration and enforces security limits (timeout, schema size/depth, content size)
+//  1. Validates configuration and enforces security limits (timeout, schema subset and size)
 //  2. Applies timeout constraints (default 5min, max 10min)
 //  3. Delegates to the domain requester (the adapter handles JSON-RPC ID correlation via the SDK)
-//  4. Validates response content size
+//  4. Validates response content size and depth
 //  5. Transforms the requester result into the composer's response type
 //
-// Per security review: Enforces max timeout (10 minutes), schema size (100KB), schema depth (10 levels),
-// and response content size (1MB) to prevent resource exhaustion attacks.
+// Per security review: Enforces max timeout (10 minutes), the MCP elicitation schema subset with a
+// 100KB size cap (vmcp.ValidateElicitationSchema), response content size (1MB) and response content
+// depth (10 levels) to prevent resource exhaustion attacks.
 //
 // Per MCP 2025-06-18 spec: The SDK handles JSON-RPC ID correlation internally.
 // The workflowID and stepID parameters are for logging/tracking only.
@@ -150,8 +153,16 @@ func (h *DefaultElicitationHandler) RequestElicitation(
 		timeout = maxElicitationTimeout
 	}
 
-	// Validate schema size and structure (security: prevent memory exhaustion)
-	if err := validateSchemaSize(config.Schema); err != nil {
+	// Refuse a schema outside the MCP elicitation subset or over the size cap
+	// before it reaches the SDK: validating an accepted answer against a
+	// self-referencing schema overflows the stack and kills vMCP. The step
+	// fails, and the workflow failure log names the step and the cause.
+	if err := vmcp.ValidateElicitationSchema(config.Schema); err != nil {
+		// A schema nested past maxSchemaDepth also wraps ErrSchemaTooDeep, as
+		// it did before the subset check, so errors.Is callers keep matching.
+		if depthErr := validateSchemaDepth(config.Schema, 0, maxSchemaDepth); depthErr != nil {
+			return nil, fmt.Errorf("invalid schema for step %s: %w (%w)", stepID, err, depthErr)
+		}
 		return nil, fmt.Errorf("invalid schema for step %s: %w", stepID, err)
 	}
 
@@ -228,25 +239,7 @@ func validateConfig(config *ElicitationConfig) error {
 	return nil
 }
 
-// validateSchemaSize validates that the schema doesn't exceed size and depth limits.
-// Per security review: Prevents memory exhaustion via enormous schemas.
-func validateSchemaSize(schema map[string]any) error {
-	// Serialize to measure size
-	data, err := json.Marshal(schema)
-	if err != nil {
-		return fmt.Errorf("invalid schema: %w", err)
-	}
-
-	// Check size limit
-	if len(data) > maxSchemaSize {
-		return fmt.Errorf("%w: %d bytes (max %d)", ErrSchemaTooLarge, len(data), maxSchemaSize)
-	}
-
-	// Check depth limit (prevents deeply nested attacks)
-	return validateSchemaDepth(schema, 0, maxSchemaDepth)
-}
-
-// validateSchemaDepth recursively validates schema nesting depth.
+// validateSchemaDepth recursively validates the nesting depth of response content.
 func validateSchemaDepth(obj any, depth, maxDepth int) error {
 	if depth > maxDepth {
 		return fmt.Errorf("%w: %d levels (max %d)", ErrSchemaTooDeep, depth, maxDepth)

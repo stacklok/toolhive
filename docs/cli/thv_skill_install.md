@@ -27,7 +27,7 @@ thv skill install [skill-name] [flags]
 ```
       --allow-unsigned[=true|false]   Allow installing a project-scoped skill without a verified signature (recorded in the lock file)
       --clients string                Comma-separated target client apps (e.g. claude-code,opencode), or "all" for every available client
-      --force[=true|false]            Overwrite existing skill directory
+      --force[=true|false]            Overwrite an existing skill directory, or replace a skill installed from a different source
       --group string                  Group to add the skill to after installation
   -h, --help[=true|false]             help for install
       --project-root string           Project root path for project-scoped installs

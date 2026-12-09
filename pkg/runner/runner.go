@@ -28,13 +28,17 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
+	"github.com/stacklok/toolhive/pkg/redisconfig/tlsload"
 	"github.com/stacklok/toolhive/pkg/runtime"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
@@ -42,6 +46,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/transport"
 	headerfwd "github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 )
@@ -260,7 +265,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		Type:                     r.Config.Transport,
 		ProxyPort:                r.Config.Port,
 		TargetPort:               r.Config.TargetPort,
-		Host:                     r.Config.Host,
+		Host:                     effectiveBindHost(r.Config),
 		TargetHost:               r.Config.TargetHost,
 		Deployer:                 r.Config.Deployer,
 		Debug:                    r.Config.Debug,
@@ -414,6 +419,20 @@ func (r *Runner) Run(ctx context.Context) error {
 		transportConfig.PrefixHandlers = r.embeddedAuthServer.Routes()
 	}
 
+	// A middleware such as audit can hold a process-wide resource, like a
+	// shared log file handle, that stays held until it is closed. Until the
+	// transport serves through the middlewares, a failed Run releases them
+	// here. Afterwards stopMCPServer releases them through Cleanup, or the
+	// doneCh branch below does once the container has exited; a return while
+	// the transport still serves leaves them open under it.
+	transportStarted := false
+	defer func() {
+		if !transportStarted {
+			// closeMiddlewares logs each failure itself.
+			_ = r.closeMiddlewares()
+		}
+	}()
+
 	// Create middleware from the MiddlewareConfigs instances in the RunConfig.
 	for _, middlewareConfig := range r.Config.MiddlewareConfigs {
 		// First, get the correct factory function for the middleware type.
@@ -510,7 +529,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			r.Config.AllowDockerGateway,
 			r.Config.ReadOnlyRootfs,
 			r.Config.IgnoreConfig,
-			r.Config.Host,
+			effectiveBindHost(r.Config),
 			r.Config.TargetPort,
 			r.Config.TargetHost,
 			r.Config.Publish,
@@ -521,6 +540,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("failed to set up workload: %w", err)
 		}
 		setupResult = result
+		transportConfig.IngressToken = setupResult.IngressToken
 
 		// Configure the transport with the setup results using options
 		transportOpts = append(transportOpts, transport.WithContainerName(setupResult.ContainerName))
@@ -537,11 +557,11 @@ func (r *Runner) Run(ctx context.Context) error {
 		if keyPrefix == "" {
 			keyPrefix = "thv:proxy:session:"
 		}
-		tlsCfg, err := redisCfg.TLS.Load()
+		tlsCfg, err := tlsload.Load(redisCfg.TLS)
 		if err != nil {
 			return fmt.Errorf("redis session storage TLS configuration: %w", err)
 		}
-		storage, err := session.NewRedisStorage(ctx, redisconn.Config{
+		storage, err := sessionredis.NewRedisStorage(ctx, redisconn.Config{
 			Addr:     redisCfg.Address,
 			Password: os.Getenv(session.RedisPasswordEnvVar),
 			DB:       int(redisCfg.DB),
@@ -645,6 +665,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := transportHandler.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start transport: %w", err)
 	}
+	transportStarted = true
 
 	slog.Debug("mcp server started successfully", "container", r.Config.ContainerName)
 
@@ -783,7 +804,12 @@ func (r *Runner) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		stopMCPServer("Context cancelled")
 	case <-doneCh:
-		// The transport has already been stopped (likely by the container exit)
+		// The transport has already been stopped (likely by the container exit),
+		// so nothing serves through the middlewares any more. Release them: on a
+		// restart the caller builds a new Runner with its own. closeMiddlewares
+		// logs each failure itself.
+		_ = r.closeMiddlewares()
+
 		// Remove the old PID from the state file. Use PID-guarded reset to
 		// avoid clobbering a replacement process's PID.
 		if err := r.statusManager.ResetWorkloadPIDIfMatch(ctx, r.Config.BaseName, os.Getpid()); err != nil {
@@ -1137,15 +1163,7 @@ func (r *Runner) persistClientCredentials(
 // Cleanup performs cleanup operations for the runner, including shutting down all middleware.
 func (r *Runner) Cleanup(ctx context.Context) error {
 	// For simplicity, return the last error we encounter during cleanup.
-	var lastErr error
-
-	// Clean up all middleware instances
-	for i, middleware := range r.middlewares {
-		if err := middleware.Close(); err != nil {
-			slog.Warn("Failed to close middleware", "index", i, "error", err)
-			lastErr = err
-		}
-	}
+	lastErr := r.closeMiddlewares()
 
 	// Close embedded auth server
 	if r.embeddedAuthServer != nil {
@@ -1182,6 +1200,20 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 		r.monitoringCancel = nil
 	}
 
+	return lastErr
+}
+
+// closeMiddlewares closes every middleware instance and forgets them, so a
+// second call closes nothing. It logs each failure and returns the last one.
+func (r *Runner) closeMiddlewares() error {
+	var lastErr error
+	for i, middleware := range r.middlewares {
+		if err := middleware.Close(); err != nil {
+			slog.Warn("Failed to close middleware", "index", i, "error", err)
+			lastErr = err
+		}
+	}
+	r.middlewares = nil
 	return lastErr
 }
 
@@ -1271,9 +1303,13 @@ func waitForInitializeSuccess(
 
 	slog.Info("Waiting for MCP server to be ready", "endpoint", endpoint, "timeout", maxWaitTime)
 
-	// Create HTTP client with a reasonable timeout for requests
+	// Create HTTP client with a reasonable timeout for requests.
+	// Restrict redirects to the same host so a 3xx returned by a transparent
+	// proxy (which does not follow cross-host redirects itself) cannot steer
+	// the readiness probe onto another host.
 	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:       10 * time.Second,
+		CheckRedirect: networking.SameHostRedirectPolicy(),
 	}
 
 	for {

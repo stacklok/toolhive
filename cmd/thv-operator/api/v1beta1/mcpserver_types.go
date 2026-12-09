@@ -230,6 +230,7 @@ const SessionStorageProviderRedis = "redis"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || (has(self.sessionStorage) && self.sessionStorage.provider == 'redis')",message="rateLimiting requires sessionStorage with provider 'redis'"
 // +kubebuilder:validation:XValidation:rule="!(has(self.rateLimiting) && has(self.rateLimiting.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="rateLimiting.perUser requires authentication (oidcConfigRef or externalAuthConfigRef)"
 // +kubebuilder:validation:XValidation:rule="!has(self.rateLimiting) || !has(self.rateLimiting.tools) || self.rateLimiting.tools.all(t, !has(t.perUser)) || has(self.oidcConfigRef) || has(self.externalAuthConfigRef)",message="per-tool perUser rate limiting requires authentication (oidcConfigRef or externalAuthConfigRef)"
+// +kubebuilder:validation:XValidation:rule="!has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0",message="oidcConfigRef.tokenHeader is only supported on VirtualMCPServer"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type MCPServerSpec struct {
@@ -280,7 +281,10 @@ type MCPServerSpec struct {
 	// +optional
 	Volumes []Volume `json:"volumes,omitempty"`
 
-	// Resources defines the resource requirements for the MCP server container
+	// Resources defines the resource requirements for the proxy runner
+	// ("toolhive") container in the proxy Deployment. It does not apply to the
+	// MCP server container. To set resources on the MCP server container, set
+	// them on the "mcp" container in podTemplateSpec.
 	// +optional
 	Resources ResourceRequirements `json:"resources,omitempty"`
 
@@ -422,6 +426,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	Replicas *int32 `json:"replicas,omitempty"`
 
@@ -431,6 +436,7 @@ type MCPServerSpec struct {
 	// When nil, the operator does not set Deployment.Spec.Replicas, leaving replica
 	// management to an HPA or other external controller.
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	BackendReplicas *int32 `json:"backendReplicas,omitempty"`
 
@@ -448,7 +454,7 @@ type MCPServerSpec struct {
 	// (headers + body), mitigating slow-upload connection exhaustion. Applies to
 	// all transports. Defaults to 30s if not specified. Example: "1m".
 	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:Format=duration
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="proxyReadTimeout must be non-negative"
 	// +optional
 	ProxyReadTimeout *metav1.Duration `json:"proxyReadTimeout,omitempty"`
@@ -466,6 +472,8 @@ type ResourceOverrides struct {
 }
 
 // ProxyDeploymentOverrides defines overrides specific to the proxy deployment
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type ProxyDeploymentOverrides struct {
 	// ResourceMetadataOverrides is embedded to inherit annotations and labels fields
 	ResourceMetadataOverrides `json:",inline"` // nolint:revive
@@ -506,6 +514,10 @@ type ProxyDeploymentOverrides struct {
 	// Affinity sets node/pod affinity and anti-affinity for the proxy pod.
 	// On MCPRemoteProxy, spec.podTemplateSpec also reaches the proxy pod: the two
 	// are merged per sub-field, and podTemplateSpec wins on sub-fields set in both.
+	// The schema does not enforce int32 on the embedded weights, so these rules do.
+	// +kubebuilder:validation:XValidation:rule="!has(self.nodeAffinity) || !has(self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="nodeAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAffinity) || !has(self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAffinity preferred term weights must fit in int32"
+	// +kubebuilder:validation:XValidation:rule="!has(self.podAntiAffinity) || !has(self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution) || self.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution.all(t, t.weight >= -2147483648 && t.weight <= 2147483647)",message="podAntiAffinity preferred term weights must fit in int32"
 	// +optional
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
@@ -618,6 +630,7 @@ type SessionStorageConfig struct {
 	// DB is the Redis database number
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:default=0
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	DB int32 `json:"db,omitempty"`
 
@@ -808,6 +821,23 @@ type AuthzConfigRef struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_]*$`
 	GroupEntityType string `json:"groupEntityType,omitempty"`
+
+	// MultiValuedClaims lists JWT claim names (bare, e.g. "scp" or "scope")
+	// whose value is exposed to Cedar in two normalized forms: "claim_<name>"
+	// as a space-delimited string and "claimset_<name>" as a Cedar Set of the
+	// claim's elements. Only list claims whose elements never contain spaces,
+	// such as OAuth scopes; do not list group or role claims, because a string
+	// value is split on spaces ("Domain Admins" becomes "Domain" and "Admins").
+	// When Type is "configMap", a multi_valued_claims entry
+	// in the referenced ConfigMap is overridden by this field if both are set.
+	// The override applies only when this list is non-empty: leaving it unset
+	// or setting it to an empty list keeps the ConfigMap-supplied list, so it
+	// cannot be used to clear multi_valued_claims from the ConfigMap.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	MultiValuedClaims []string `json:"multiValuedClaims,omitempty"`
 }
 
 // DeprecatedInlinePrimaryUpstreamProvider returns the legacy inline
@@ -1040,6 +1070,8 @@ type MCPServerStatus struct {
 	Message string `json:"message,omitempty"`
 
 	// ReadyReplicas is the number of ready proxy replicas
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 }

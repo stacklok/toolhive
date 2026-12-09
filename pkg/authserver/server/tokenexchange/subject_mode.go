@@ -53,7 +53,9 @@ func validateSubjectMode(ti TrustedIssuer) error {
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_bindings must be empty when subject_mode is resolve",
 			ti.IssuerURL)
 	}
-	if slices.Contains(effectiveAssertionTypes(policy), JWTBearerAssertionTypeJWTBearer) {
+	if slices.ContainsFunc(effectiveAssertionTypes(policy), func(t JWTBearerAssertionType) bool {
+		return t != JWTBearerAssertionTypeIDJAG
+	}) {
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.subject_mode resolve requires accepted_assertion_types [id_jag]",
 			ti.IssuerURL)
 	}

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/stacklok/toolhive-core/httperr"
 	"github.com/stacklok/toolhive/pkg/skills"
 	"github.com/stacklok/toolhive/pkg/skills/lockfile"
@@ -229,6 +231,9 @@ func entryMatchesInstalled(
 func (s *service) reinstallPinned(
 	ctx context.Context, opts skills.SyncOptions, entry lockfile.Entry,
 ) error {
+	if isLocalStorePin(entry) {
+		return s.reinstallLocalStorePin(ctx, opts, entry)
+	}
 	pinnedRef, err := buildPinnedReference(entry)
 	if err != nil {
 		return fmt.Errorf("pinning %q: %w", entry.Name, err)
@@ -244,6 +249,76 @@ func (s *service) reinstallPinned(
 		SyncRestore:           true,                    // reinstall despite unchanged Digest — drift is on disk, not the pin
 		ExpectedCanonicalName: entry.Name,
 	}, pinnedRef, skills.ScopeProject, newDepState(), nil)
+	return err
+}
+
+// reinstallLocalStorePin restores a local-store lock pin whose digest lives
+// only in the local OCI store. It loads that exact digest, validates the
+// artifact's canonical skill name, and installs the layer bytes directly so
+// Source is never reinterpreted as a remote reference.
+func (s *service) reinstallLocalStorePin(
+	ctx context.Context, opts skills.SyncOptions, entry lockfile.Entry,
+) error {
+	if s.ociStore == nil {
+		return httperr.WithCode(
+			fmt.Errorf("pinned digest %q for skill %q not found in local store: OCI store is not configured",
+				entry.Digest, entry.Name),
+			http.StatusNotFound,
+		)
+	}
+	d, err := digest.Parse(entry.Digest)
+	if err != nil {
+		return httperr.WithCode(
+			fmt.Errorf("invalid pinned digest %q for skill %q: %w", entry.Digest, entry.Name, err),
+			http.StatusUnprocessableEntity,
+		)
+	}
+
+	layerData, skillConfig, err := s.extractOCIContent(ctx, d)
+	if err != nil {
+		if httperr.Code(err) == http.StatusUnprocessableEntity {
+			return err
+		}
+		return httperr.WithCode(
+			fmt.Errorf("pinned digest %q for skill %q not found in local store: %w",
+				entry.Digest, entry.Name, err),
+			http.StatusNotFound,
+		)
+	}
+	if skillConfig == nil {
+		return httperr.WithCode(
+			fmt.Errorf("pinned digest %q for skill %q has no skill config", entry.Digest, entry.Name),
+			http.StatusUnprocessableEntity,
+		)
+	}
+	if err := skills.ValidateSkillName(skillConfig.Name); err != nil {
+		return httperr.WithCode(
+			fmt.Errorf("local artifact contains invalid skill name: %w", err),
+			http.StatusUnprocessableEntity,
+		)
+	}
+	if skillConfig.Name != entry.Name {
+		return httperr.WithCode(
+			fmt.Errorf("skill name %q in local artifact does not match lock entry name %q",
+				skillConfig.Name, entry.Name),
+			http.StatusUnprocessableEntity,
+		)
+	}
+
+	installOpts := skills.InstallOptions{
+		Name:                  entry.Name,
+		Scope:                 skills.ScopeProject,
+		ProjectRoot:           opts.ProjectRoot,
+		Clients:               opts.Clients,
+		Force:                 true,
+		LockSource:            entry.Source,
+		LockResolvedReference: "",
+		SyncRestore:           true,
+		ExpectedCanonicalName: entry.Name,
+		AllowUnsigned:         opts.AllowUnsigned,
+	}
+	hydrateOptsFromLocalBuild(&installOpts, layerData, d, skillConfig, entry.Source)
+	_, err = s.installLocked(ctx, installOpts, entry.Source, skills.ScopeProject, newDepState(), nil)
 	return err
 }
 
@@ -371,7 +446,7 @@ func (s *service) adoptSkill(ctx context.Context, opts skills.SyncOptions, sk sk
 		Name:              sk.Metadata.Name,
 		Version:           sk.Metadata.Version,
 		Source:            sk.Reference,
-		ResolvedReference: sk.Reference,
+		ResolvedReference: lockableResolvedReference(sk.Reference),
 		Digest:            sk.Digest,
 		ContentDigest:     contentDigest,
 		Provenance:        provenance,

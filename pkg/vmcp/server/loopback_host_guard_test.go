@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	mcpserver "github.com/stacklok/toolhive-core/mcpcompat/server"
+	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // TestLoopbackHostGuard pins the guard's decision table: which (local address,
@@ -49,9 +50,9 @@ func TestLoopbackHostGuard(t *testing.T) {
 		{name: "loopback listener, alias of 127.0.0.1", localAddr: ipv4Loopback, host: "my-alias.local:4483", wantPass: false},
 		{name: "loopback listener, non-loopback IP Host", localAddr: ipv4Loopback, host: "192.168.1.10:4483", wantPass: false},
 		{name: "loopback listener, localhost subdomain", localAddr: ipv4Loopback, host: "localhost.attacker.example:4483", wantPass: false},
-		// go-sdk matches the literal "localhost" only: no trailing dot, case-sensitive.
+		// go-sdk matches "localhost" in any case, with no trailing dot.
 		{name: "loopback listener, fully-qualified localhost.", localAddr: ipv4Loopback, host: "localhost.:4483", wantPass: false},
-		{name: "loopback listener, upper-case LOCALHOST", localAddr: ipv4Loopback, host: "LOCALHOST:4483", wantPass: false},
+		{name: "loopback listener, upper-case LOCALHOST", localAddr: ipv4Loopback, host: "LOCALHOST:4483", wantPass: true},
 		{name: "loopback listener, 127.0.0.1 with trailing dot", localAddr: ipv4Loopback, host: "127.0.0.1.:4483", wantPass: false},
 		{name: "loopback listener, unspecified 0.0.0.0 Host", localAddr: ipv4Loopback, host: "0.0.0.0:4483", wantPass: false},
 		{name: "loopback listener, empty Host", localAddr: ipv4Loopback, host: "", wantPass: false},
@@ -84,7 +85,9 @@ func TestLoopbackHostGuard(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, newRequest())
+			marker := &mcpparser.AuthzDenialMarker{}
+			req := newRequest()
+			h.ServeHTTP(rec, req.WithContext(mcpparser.WithAuthzDenialMarker(req.Context(), marker)))
 
 			assert.Equal(t, tt.wantPass, reached, "Host=%q localAddr=%v", tt.host, tt.localAddr)
 			if tt.wantPass {
@@ -92,6 +95,8 @@ func TestLoopbackHostGuard(t *testing.T) {
 			} else {
 				assert.Equal(t, http.StatusForbidden, rec.Code)
 			}
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: !tt.wantPass}, *marker,
+				"a rejected Host is marked as a refusal, with no reason")
 
 			// go-sdk answers a rejected Host with 403 "invalid Host header";
 			// anything else (here a 4xx for the session-less GET) means its

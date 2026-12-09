@@ -39,7 +39,14 @@
       "description": "Group routine Go module updates",
       "groupName": "go modules",
       "matchManagers": ["gomod"],
+      "matchPackageNames": ["!github.com/swaggo/swag/v2"],
       "matchUpdateTypes": ["minor", "patch"]
+    },
+    {
+      "description": "Keep swag out of the routine Go group: the swagger-install task derives the generator version from go.mod, so a swag bump changes the generated docs/server and SDK contract and fails docs-verify until they are regenerated; each bump gets its own PR so it cannot block other Go module updates",
+      "groupName": "swag",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/swaggo/swag/v2"]
     },
     {
       "description": "Group routine GitHub Actions updates",

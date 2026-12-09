@@ -12,12 +12,14 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -136,4 +138,71 @@ func TestProbeSucceedsWhenSessionTeardownFails(t *testing.T) {
 			assert.Equal(t, string(types.TransportTypeStreamableHTTP), result.Transport)
 		})
 	}
+}
+
+func TestClientRefusesCrossHostRedirect(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		transport string
+	}{
+		{name: "streamable-http", transport: string(types.TransportTypeStreamableHTTP)},
+		{name: "sse", transport: string(types.TransportTypeSSE)},
+		{name: "auto", transport: TransportAuto},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			mcpServer := server.NewMCPServer("target-test", "1.0.0")
+			streamableServer := server.NewStreamableHTTPServer(mcpServer, server.WithEndpointPath("/mcp"))
+
+			var targetHits atomic.Int32
+			targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				streamableServer.ServeHTTP(w, r)
+			}))
+			t.Cleanup(targetServer.Close)
+
+			redirectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, targetServer.URL+"/mcp", http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(redirectServer.Close)
+
+			_, err := Probe(context.Background(), redirectServer.URL+"/mcp", tt.transport, "probe-client")
+			require.Error(t, err)
+			assert.ErrorIs(t, err, networking.ErrRedirectRefused)
+			assert.Zero(t, targetHits.Load(), "Probe must not follow cross-host redirects")
+
+			c, err := Connect(context.Background(), redirectServer.URL+"/mcp", tt.transport, "test-client")
+			if c != nil {
+				_ = c.Close()
+			}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, networking.ErrRedirectRefused)
+			assert.Zero(t, targetHits.Load(), "Connect must not follow cross-host redirects")
+		})
+	}
+}
+
+func TestProbeFollowsSameHostRedirect(t *testing.T) {
+	t.Parallel()
+
+	mcpServer := server.NewMCPServer("probe-test", "1.2.3")
+	streamableServer := server.NewStreamableHTTPServer(mcpServer, server.WithEndpointPath("/mcp"))
+
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/mcp", http.StatusTemporaryRedirect)
+			return
+		}
+		streamableServer.ServeHTTP(w, r)
+	}))
+	t.Cleanup(testServer.Close)
+
+	result, err := Probe(context.Background(), testServer.URL+"/old", string(types.TransportTypeStreamableHTTP), "probe-client")
+	require.NoError(t, err)
+	assert.Equal(t, "probe-test", result.ServerInfo.Name)
 }

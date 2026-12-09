@@ -34,6 +34,7 @@ import (
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/test/integration/authserver/helpers"
 )
@@ -236,7 +237,7 @@ func newRedisStorage(t *testing.T, mr *miniredis.Miniredis) storage.Storage {
 	t.Helper()
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	return storage.NewRedisStorageWithClient(client, "cfgclient:{test}:")
+	return storageredis.NewRedisStorageWithClient(client, "cfgclient:{test}:")
 }
 
 func newStorageForBackend(t *testing.T, backend string) storage.Storage {
@@ -440,6 +441,14 @@ func runConfiguredClientFlows(t *testing.T, backend string) {
 			oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
 		}, metadata.TokenEndpointAuthMethodsSupported)
 		assert.Contains(t, metadata.TokenEndpointAuthSigningAlgValuesSupported, "ES256")
+	})
+
+	t.Run("discovery advertises ID-JAG grant profile on both endpoints", func(t *testing.T) {
+		for _, path := range []string{oauthproto.WellKnownOAuthServerPath, oauthproto.WellKnownOIDCPath} {
+			metadata := fetchDiscoveryAt(t, srv.URL+path)
+			assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer, path)
+			assert.Equal(t, []string{oauthproto.GrantProfileIDJAG}, metadata.AuthorizationGrantProfilesSupported, path)
+		}
 	})
 
 	t.Run("authorize fails before upstream login without authorization_code", func(t *testing.T) {
@@ -679,14 +688,28 @@ func signIDJAGAssertion(t *testing.T, key *rsa.PrivateKey, issuer, clientID, jti
 // oauth-id-jag+jwt for an ID-JAG, JWT for a plain RFC 7523 assertion.
 func signAssertionOfType(t *testing.T, key *rsa.PrivateKey, typ, issuer, clientID, jti string) string {
 	t.Helper()
+	return signAssertionClaims(t, key, typ, jwt.Claims{
+		Issuer: cfgIDJAGIssuer, Audience: jwt.Audience{issuer + "/oauth/token"}, ID: jti,
+	}, map[string]any{"client_id": clientID})
+}
+
+// signAssertionClaims signs an assertion with the given JOSE typ, registered
+// claims and extra claims. It fills in sub (cfgSubject) when empty, and iat
+// and a two-minute exp.
+func signAssertionClaims(
+	t *testing.T, key *rsa.PrivateKey, typ string, claims jwt.Claims, extra map[string]any,
+) string {
+	t.Helper()
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key},
 		(&jose.SignerOptions{}).WithType(jose.ContentType(typ)).WithHeader("kid", "idp-key"))
 	require.NoError(t, err)
 	now := time.Now()
-	assertion, err := jwt.Signed(signer).Claims(jwt.Claims{
-		Issuer: cfgIDJAGIssuer, Subject: cfgSubject, Audience: jwt.Audience{issuer + "/oauth/token"},
-		ID: jti, IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(2 * time.Minute)),
-	}).Claims(map[string]any{"client_id": clientID}).Serialize()
+	if claims.Subject == "" {
+		claims.Subject = cfgSubject
+	}
+	claims.IssuedAt = jwt.NewNumericDate(now)
+	claims.Expiry = jwt.NewNumericDate(now.Add(2 * time.Minute))
+	assertion, err := jwt.Signed(signer).Claims(claims).Claims(extra).Serialize()
 	require.NoError(t, err)
 	return assertion
 }

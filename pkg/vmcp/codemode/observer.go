@@ -26,6 +26,9 @@ const (
 	OutcomeTimeout ScriptOutcome = "timeout"
 	// OutcomeStepLimit means the script used up its execution step budget.
 	OutcomeStepLimit ScriptOutcome = "step_limit"
+	// OutcomeMemoryLimit means the OS stopped the script for using more
+	// memory than its sandbox allows.
+	OutcomeMemoryLimit ScriptOutcome = "memory_limit"
 )
 
 // ScriptStats describes one execute_tool_script call. It carries no script
@@ -78,6 +81,8 @@ func classifyOutcome(execCtx context.Context, err error, timedOut bool) ScriptOu
 		return OutcomeSuccess
 	case errors.Is(err, script.ErrStepLimitExceeded):
 		return OutcomeStepLimit
+	case errors.Is(err, script.ErrMemoryLimitExceeded):
+		return OutcomeMemoryLimit
 	case timedOut,
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(execCtx.Err(), context.DeadlineExceeded):

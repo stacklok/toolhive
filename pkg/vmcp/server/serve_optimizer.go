@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/conversion"
 	"github.com/stacklok/toolhive/pkg/vmcp/optimizer"
 	"github.com/stacklok/toolhive/pkg/vmcp/schema"
+	"github.com/stacklok/toolhive/pkg/vmcp/server/internal/redisbackend"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/internal/wireerr"
 	"github.com/stacklok/toolhive/pkg/vmcp/server/sessionmanager"
 	"github.com/stacklok/toolhive/pkg/vmcp/session/optimizerdec"
@@ -53,13 +54,16 @@ func withSharedEmbeddings(
 		storage == nil || storage.Provider != "redis" {
 		return smCfg, nil
 	}
-	redisCfg, keyPrefix, err := sessionRedisConfig(storage)
+	backend, err := redisbackend.Get()
+	if err != nil {
+		return nil, err
+	}
+	shared, err := backend.SharedEmbeddings(storage)
 	if err != nil {
 		return nil, err
 	}
 	extended := *smCfg
-	extended.OptimizerOptions = append(slices.Clone(smCfg.OptimizerOptions),
-		optimizer.WithSharedEmbeddings(redisCfg, keyPrefix))
+	extended.OptimizerOptions = append(slices.Clone(smCfg.OptimizerOptions), shared)
 	return &extended, nil
 }
 
@@ -75,7 +79,12 @@ func (s *Server) serveSessionTools(
 	if err != nil {
 		return nil, err
 	}
-	if s.optimizerFactory == nil {
+	// An empty core set yields no tools even with the optimizer on, so
+	// lazyInjectSessionTools (which returns early only when the store is
+	// non-empty) retries on the next request instead of settling on find_tool and
+	// call_tool over an empty index. The side effect: an optimizer session whose
+	// identity sees no tools lists nothing, where it used to list those two.
+	if s.optimizerFactory == nil || len(coreTools) == 0 {
 		return coreTools, nil
 	}
 	return s.optimizerSessionTools(ctx, sessionID, coreTools)
@@ -159,7 +168,7 @@ func (s *Server) optimizerFindToolHandler(sessionID string, opt optimizer.Optimi
 		ctx, end := s.openRequests.begin(ctx, sessionID)
 		defer end()
 		if ctx.Err() != nil {
-			return legacyToolCallError(server.ClientSessionFromContext(ctx), context.Cause(ctx))
+			return legacyToolCallError(ctx, server.ClientSessionFromContext(ctx), context.Cause(ctx))
 		}
 
 		caller, _ := auth.IdentityFromContext(ctx)

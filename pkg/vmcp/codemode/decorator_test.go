@@ -4,8 +4,11 @@
 package codemode
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,6 +121,107 @@ func TestNewDecorator_NilInnerPanics(t *testing.T) {
 		NewDecorator(nil, nil)
 	})
 }
+
+// TestNewDecorator_Sandbox swaps the default logger, so it must not run in
+// parallel with other tests.
+//
+//nolint:paralleltest // mutates the process-wide default slog logger
+func TestNewDecorator_Sandbox(t *testing.T) {
+	const (
+		disabledWarn  = `"level":"WARN","msg":"codemode: script sandbox disabled`
+		uncappedWarn  = `"level":"WARN","msg":"codemode: no cap on concurrent scripts`
+		defaultScript = `return echo(value="x")`
+	)
+	tests := []struct {
+		name        string
+		cfg         *Config
+		wantSandbox bool
+		wantLog     string
+	}{
+		{name: "sandboxed by default", cfg: nil, wantSandbox: true},
+		{name: "disabled runs scripts in process", cfg: &Config{DisableSandbox: true}, wantLog: disabledWarn},
+		{
+			name:        "zero removes the concurrency cap",
+			cfg:         &Config{MaxConcurrentScripts: ptr(0)},
+			wantSandbox: true,
+			wantLog:     uncappedWarn,
+		},
+		{name: "explicit cap", cfg: &Config{MaxConcurrentScripts: ptr(8)}, wantSandbox: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			d := NewDecorator(echoBackend(), tc.cfg)
+			assert.Equal(t, tc.wantSandbox, d.(*decorator).sandbox != nil)
+			res := callScript(context.Background(), t, d, defaultScript)
+			assert.False(t, res.IsError, resultText(t, res))
+
+			for _, warn := range []string{disabledWarn, uncappedWarn} {
+				if warn == tc.wantLog {
+					assert.Contains(t, buf.String(), warn)
+				} else {
+					assert.NotContains(t, buf.String(), warn)
+				}
+			}
+		})
+	}
+
+	t.Run("negative cap panics", func(t *testing.T) {
+		assert.Panics(t, func() { NewDecorator(echoBackend(), &Config{MaxConcurrentScripts: ptr(-1)}) })
+	})
+}
+
+// TestCallTool_UnboundTools covers backend tools a script cannot call as a
+// function of their own. A tool named like a builtin leaves the builtin in
+// place, a colliding name fails with the call_tool calls to use, and the
+// parent logs each identifier at WARN once, then at DEBUG on later runs, with
+// at most maxLoggedTools names. It swaps the default logger, so it must not
+// run in parallel with other tests.
+//
+//nolint:paralleltest // mutates the process-wide default slog logger
+func TestCallTool_UnboundTools(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	names := []string{"type", "a-b", "a.b", "a_b", "a+b", "a~b"}
+	inner := &fakeCore{
+		listTools: func(_ context.Context, _ *auth.Identity) ([]vmcp.Tool, error) {
+			tools := make([]vmcp.Tool, len(names))
+			for i, n := range names {
+				tools[i] = vmcp.Tool{Name: n, BackendID: "b1"}
+			}
+			return tools, nil
+		},
+		callTool: func(_ context.Context, _ *auth.Identity, name string, _, _ map[string]any) (*vmcp.ToolCallResult, error) {
+			return textResult(`"` + name + `"`), nil
+		},
+	}
+	d := NewDecorator(inner, nil)
+
+	res := callScript(context.Background(), t, d, `return [type("k"), call_tool("type")]`)
+	require.False(t, res.IsError, resultText(t, res))
+	assert.JSONEq(t, `["string", "type"]`, resultText(t, res))
+
+	res = callScript(context.Background(), t, d, `return a_b()`)
+	require.True(t, res.IsError)
+	assert.Contains(t, resultText(t, res),
+		`ambiguous: a_b matches 5 tools; use call_tool("a-b") or call_tool("a.b") or call_tool("a_b")`)
+
+	const msg = `"msg":"codemode: tool has no function of its own in scripts; callable only through call_tool"`
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, `"level":"WARN",`+msg+`,"identifier":"type","reason":"builtin"`), out)
+	assert.Equal(t, 1, strings.Count(out, `"level":"WARN",`+msg+`,"identifier":"a_b","reason":"collision",`+
+		`"tool_count":5,"tools":["a-b","a.b","a_b"]`), out)
+	assert.Equal(t, 2, strings.Count(out, `"level":"DEBUG",`+msg), "later runs log at DEBUG")
+}
+
+func ptr[T any](v T) *T { return &v }
 
 func TestListTools_AppendsVirtualTool(t *testing.T) {
 	t.Parallel()

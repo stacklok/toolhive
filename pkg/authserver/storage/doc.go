@@ -77,6 +77,15 @@ Request ID (grant-wide operations):
   - Purpose: Find ALL tokens issued from the same authorization grant
   - Example flow: Revoke refresh token -> find request ID -> delete all related tokens
 
+Refresh token rotation keeps a tombstone (request ID, client ID and rotation
+time) for the rotated signature until the old token would have expired. Presenting a rotated
+token more than five seconds after its rotation is reuse: the whole grant is
+revoked. Within five seconds it is answered as not found, so parallel refreshes
+from one client do not sign the user out. Only the first of several concurrent
+rotations of one token succeeds. Detected reuse also marks the grant as revoked,
+so a refresh token of that grant that is still found later is refused on first
+use.
+
 Why two keys? RFC 7009 requires that revoking a refresh token SHOULD also revoke
 associated access tokens. This requires finding tokens by their common origin (request ID)
 rather than by their individual values. The request ID ties together:

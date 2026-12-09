@@ -170,6 +170,10 @@ type RoleMapping struct {
 	Claim string `json:"claim,omitempty" yaml:"claim,omitempty"`
 
 	// Matcher is a CEL expression for complex matching against JWT claims.
+	// An expression outside the shape rules described in
+	// docs/arch/17-token-exchange-delegation.md (macros range only over
+	// claims fields, no empty [] or {} literals, nesting at most 24 levels
+	// deep) is rejected when the role mapper is built.
 	Matcher string `json:"matcher,omitempty" yaml:"matcher,omitempty"`
 
 	// RoleArn is the IAM role ARN to assume when this mapping matches.
@@ -231,6 +235,8 @@ type OBOConfig struct {
 	// on the CRD's CacheSkew.
 	// The operator CRD stores this as CacheSkew *metav1.Duration and converts it
 	// to an integer-seconds value for the vMCP runtime contract.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	CacheSkewSeconds *int32 `json:"cacheSkewSeconds,omitempty" yaml:"cacheSkewSeconds,omitempty"`
 }
 
@@ -256,6 +262,8 @@ type AwsStsConfig struct {
 	RoleClaim string `json:"roleClaim,omitempty" yaml:"roleClaim,omitempty"`
 
 	// SessionDuration is the duration in seconds for the STS session.
+	// +kubebuilder:validation:Minimum=-2147483648
+	// +kubebuilder:validation:Maximum=2147483647
 	SessionDuration *int32 `json:"sessionDuration,omitempty" yaml:"sessionDuration,omitempty"`
 
 	// SessionNameClaim is the JWT claim to use for the role session name.

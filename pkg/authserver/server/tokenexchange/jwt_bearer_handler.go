@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -42,12 +43,27 @@ type JWTBearerAssertionValidator interface {
 	) (*ValidatedClaims, error)
 }
 
-// JWTBearerHandler implements the unbound RFC 7523 JWT-bearer grant.
+// JWTBearerHandler implements the unbound RFC 7523 JWT-bearer grant, for plain
+// assertions and Workload Authorization Grants (WAG). Neither form needs client
+// authentication; the JOSE typ header selects the form (classifyAssertionType).
 type JWTBearerHandler struct {
 	validator     JWTBearerAssertionValidator
 	tokenEndpoint string
-	policies      map[string]*JWTBearerGrantPolicy
-	redeemer      *redeemer
+	// policies holds the issuers whose policy accepts plain assertions.
+	policies map[string]*JWTBearerGrantPolicy
+	// wagPolicies holds the issuers whose policy accepts WAGs.
+	wagPolicies map[string]*JWTBearerGrantPolicy
+	// wagProfile holds the WAG assertion rules shared with ID-JAG: default
+	// audiences, single aud, cnf refusal and required jti. The plain form has
+	// no profile: it accepts only the token endpoint as aud and does not
+	// require a jti.
+	//
+	// Two forms are handled by acceptAssertion's if. If a third form is added,
+	// replace policies, wagPolicies and wagProfile with one struct per form
+	// (its policies, its profile and its assertion check) held in a map keyed
+	// by form, and make acceptAssertion a lookup.
+	wagProfile grantProfile
+	redeemer   *redeemer
 }
 
 // newJWTBearerIssuanceHandler constructs the production handler for plain
@@ -67,8 +83,10 @@ func newJWTBearerIssuanceHandler(deps issuanceDeps) (*JWTBearerHandler, error) {
 		// enabled for this grant" rejection already covers issuers that exclude
 		// the plain type. An empty result is valid: every assertion of that
 		// form is then rejected as not enabled.
-		policies: deps.policiesFor(JWTBearerAssertionTypeJWTBearer),
-		redeemer: newRedeemer(deps),
+		policies:    deps.policiesFor(JWTBearerAssertionTypeJWTBearer),
+		wagPolicies: deps.policiesFor(JWTBearerAssertionTypeWAG),
+		wagProfile:  deps.grantProfile("WAG assertion"),
+		redeemer:    newRedeemer(deps),
 	}, nil
 }
 
@@ -130,14 +148,11 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 	if err != nil {
 		return err
 	}
-	if err := validateAssertionType(assertion); err != nil {
-		return err
-	}
-	claims, err := h.validateAssertion(ctx, assertion)
+	form, err := classifyAssertionType(assertion)
 	if err != nil {
 		return err
 	}
-	policy, err := h.enabledPolicy(ctx, claims)
+	claims, policy, err := h.acceptAssertion(ctx, form, assertion)
 	if err != nil {
 		return err
 	}
@@ -157,28 +172,72 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 	if err != nil {
 		return err
 	}
-	if err := checkSubjectBinding(claims, policy, resource); err != nil {
-		return plainBindingRefusal(err)
+	isWAG := form == JWTBearerAssertionTypeWAG
+	granted, err := bindAndGrantScopes(requester, claims, policy, resource, isWAG)
+	if err != nil {
+		return err
 	}
+	// A WAG always has a jti (requireJTI), so it shares the plain purpose.
 	purpose := jwtBearerReplayPurpose
 	if claims.JWTID == "" {
 		purpose = jwtBearerNoJTIReplayPurpose
 	}
-	return h.redeemer.complete(ctx, requester, redemption{
+	if err := h.redeemer.complete(ctx, requester, redemption{
 		claims:   claims,
 		resource: resource,
 		// Namespaced by issuer, so a resource server sees one consistent
 		// subject form for every assertion-derived token, whichever handler
-		// minted it.
+		// minted it. carryAct stays false: neither form's act claim, nor any
+		// other claim the platform asserts, is copied into the token.
 		subject:           claimnames.QualifySubject(claims.Issuer, claims.Subject),
 		replayPurpose:     purpose,
 		replayKey:         assertionReplayKey(segments, claims.JWTID),
 		syntheticClientID: clientID,
-	})
+		scopes:            granted,
+	}); err != nil {
+		return err
+	}
+	if isWAG {
+		logWAGBindings(ctx, claims, policy, resource, clientID, granted)
+	}
+	return nil
 }
 
-// validateAssertion verifies the assertion and refuses a cnf claim. It runs
-// before the assertion is consumed.
+// acceptAssertion validates the assertion according to its form and returns
+// its claims and the issuer's policy for that form. A WAG follows the rules
+// shared with ID-JAG (wagProfile) and is looked up among the issuers that
+// accept WAGs; a plain assertion keeps the plain rules. It runs before the
+// assertion is consumed.
+func (h *JWTBearerHandler) acceptAssertion(
+	ctx context.Context, form JWTBearerAssertionType, assertion string,
+) (*ValidatedClaims, *JWTBearerGrantPolicy, error) {
+	if form != JWTBearerAssertionTypeWAG {
+		claims, err := h.validateAssertion(ctx, assertion)
+		if err != nil {
+			return nil, nil, err
+		}
+		policy, err := h.enabledPolicy(ctx, h.policies, "JWT bearer assertion", claims)
+		if err != nil {
+			return nil, nil, err
+		}
+		return claims, policy, nil
+	}
+	claims, err := h.wagProfile.validateAssertion(ctx, h.validator, assertion)
+	if err != nil {
+		return nil, nil, err
+	}
+	policy, err := h.enabledPolicy(ctx, h.wagPolicies, h.wagProfile.noun, claims)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := h.wagProfile.requireJTI(claims); err != nil {
+		return nil, nil, err
+	}
+	return claims, policy, nil
+}
+
+// validateAssertion verifies a plain assertion and refuses a cnf claim. It
+// runs before the assertion is consumed.
 func (h *JWTBearerHandler) validateAssertion(ctx context.Context, assertion string) (*ValidatedClaims, error) {
 	claims, err := h.validator.ValidateJWTBearerAssertion(ctx, assertion, []string{h.tokenEndpoint})
 	if err != nil {
@@ -221,19 +280,121 @@ var (
 	errResourceUnbound = errors.New("resource is not allowed for the assertion subject")
 )
 
-// checkSubjectBinding requires the assertion subject to be bound to the given
-// resource. It returns errSubjectUnbound or errResourceUnbound; each handler
-// maps them to its own response.
-func checkSubjectBinding(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string) error {
-	for _, binding := range policy.SubjectBindings {
-		if binding.Subject == claims.Subject {
-			if slices.Contains(binding.AllowedResources, resource) {
-				return nil
-			}
-			return errResourceUnbound
+// evaluateBindings reports which of the policy's bindings admit resource for
+// the assertion, by index, and whether any binding matched the assertion at
+// all. Claim bindings are evaluated only when allowClaim is true (the WAG
+// branch). checkBindings decides from it and logWAGBindings names from it, so
+// the log can never disagree with the decision.
+func evaluateBindings(
+	claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool,
+) (admitting []int, matched bool) {
+	for i, binding := range policy.SubjectBindings {
+		if !binding.matches(claims, allowClaim) {
+			continue
+		}
+		matched = true
+		if slices.Contains(binding.AllowedResources, resource) {
+			admitting = append(admitting, i)
 		}
 	}
-	return errSubjectUnbound
+	return admitting, matched
+}
+
+// checkBindings allows resource when any binding that matches the assertion
+// lists it. Matching bindings combine (union); binding order does not change
+// the allow or deny decision. Claim bindings are evaluated only when
+// allowClaim is true (the WAG branch). It also returns the union, in binding
+// order without duplicates, of the Scopes of the matching bindings that list
+// resource. It returns errSubjectUnbound when no binding matches and
+// errResourceUnbound when some binding matches but none lists resource; each
+// handler maps them to its own response.
+func checkBindings(
+	claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool,
+) ([]string, error) {
+	admitting, matched := evaluateBindings(claims, policy, resource, allowClaim)
+	switch {
+	case len(admitting) > 0:
+		var ceiling []string
+		for _, i := range admitting {
+			for _, scope := range policy.SubjectBindings[i].Scopes {
+				if !slices.Contains(ceiling, scope) {
+					ceiling = append(ceiling, scope)
+				}
+			}
+		}
+		return ceiling, nil
+	case matched:
+		return nil, errResourceUnbound
+	}
+	return nil, errSubjectUnbound
+}
+
+// checkSubjectBinding is checkBindings without claim bindings, for plain and
+// ID-JAG assertions. Those grants carry no binding scopes, so it discards them.
+func checkSubjectBinding(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string) error {
+	_, err := checkBindings(claims, policy, resource, false)
+	return err
+}
+
+// assertedScopes reads the WAG's scope claim from the raw verified claims.
+// present is false when the claim is absent. A present claim that is not a
+// JSON string (array, number, null, object) is refused: dropping it would
+// read as "no platform limit". scp is never read for a WAG.
+func assertedScopes(claims *ValidatedClaims) (scopes []string, present bool, err error) {
+	raw, present := claims.Claims["scope"]
+	if !present {
+		return nil, false, nil
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return nil, true, invalidAssertion("The WAG assertion scope claim must be a string.")
+	}
+	return strings.Fields(str), true, nil
+}
+
+// wagGrantedScopes applies the WAG scope rule: the ceiling, narrowed to the
+// asserted scopes when the claim is present; no requested scope grants the
+// whole narrowed ceiling; a requested scope outside it is refused with
+// invalid_scope, the rule of the SPIFFE client_credentials grant. A non-empty
+// ceiling that the claim narrows to nothing is refused too when no scope is
+// requested, because an empty grant would be written as "scope":"", which the
+// RFC 6749 scope grammar does not allow.
+func wagGrantedScopes(requested, ceiling, asserted []string, assertedPresent bool) ([]string, error) {
+	permitted := ceiling
+	if assertedPresent {
+		permitted = make([]string, 0, len(ceiling))
+		for _, scope := range ceiling {
+			if slices.Contains(asserted, scope) {
+				permitted = append(permitted, scope)
+			}
+		}
+	}
+	if len(requested) == 0 {
+		if len(ceiling) > 0 && len(permitted) == 0 {
+			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHint(
+				"The WAG scope claim leaves no scope to grant."))
+		}
+		return permitted, nil
+	}
+	granted := make([]string, 0, len(requested))
+	for _, scope := range requested {
+		if !slices.Contains(permitted, scope) {
+			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHintf(
+				"The requested scope '%s' is not permitted for this grant.", scope))
+		}
+		if !slices.Contains(granted, scope) {
+			granted = append(granted, scope)
+		}
+	}
+	return granted, nil
+}
+
+// bindingRefusal maps a checkBindings error for the WAG or the plain grant.
+func bindingRefusal(isWAG bool, err error) error {
+	if isWAG {
+		return wagBindingRefusal(err)
+	}
+	return plainBindingRefusal(err)
 }
 
 // plainBindingRefusal maps a checkSubjectBinding error for the plain RFC 7523
@@ -246,6 +407,76 @@ func plainBindingRefusal(err error) error {
 	case errors.Is(err, errSubjectUnbound):
 		return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
 			"The JWT bearer assertion subject is not configured for this grant."))
+	}
+	return err
+}
+
+// bindAndGrantScopes checks the bindings for resource and, for a WAG, returns
+// the scopes to grant. A WAG's scope claim is read first, so a malformed one
+// is refused before the bindings are evaluated. Plain assertions grant no
+// scopes.
+func bindAndGrantScopes(
+	requester fosite.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, isWAG bool,
+) ([]string, error) {
+	var asserted []string
+	var assertedPresent bool
+	if isWAG {
+		// fosite reads only the first scope value, so a repeated parameter
+		// would silently drop the rest and could widen the grant.
+		if len(requester.GetRequestForm()["scope"]) > 1 {
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+				"The scope parameter must not be repeated."))
+		}
+		var err error
+		if asserted, assertedPresent, err = assertedScopes(claims); err != nil {
+			return nil, err
+		}
+	}
+	ceiling, err := checkBindings(claims, policy, resource, isWAG)
+	if err != nil {
+		return nil, bindingRefusal(isWAG, err)
+	}
+	if !isWAG {
+		return nil, nil
+	}
+	return wagGrantedScopes(requester.GetRequestedScopes(), ceiling, asserted, assertedPresent)
+}
+
+// logWAGBindings records at Debug which bindings admitted a redeemed WAG, so
+// an operator can trace a token back to the configuration that allowed it.
+// Bindings are named from configuration only: a claim binding by its index
+// and label, a subject binding by its index alone, because its subject is the
+// assertion's sub, which is never logged. No claim value is taken from the
+// assertion. The granted scopes come from server configuration, so they are
+// safe to log. It runs after the token is minted, so a refused or replayed WAG
+// is never logged as admitted.
+func logWAGBindings(
+	ctx context.Context, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource, clientID string,
+	granted []string,
+) {
+	if !slog.Default().Enabled(ctx, slog.LevelDebug) {
+		return
+	}
+	admitting, _ := evaluateBindings(claims, policy, resource, true)
+	matched := make([]string, 0, len(admitting))
+	for _, i := range admitting {
+		name := fmt.Sprintf("subject_bindings[%d]", i)
+		if binding := policy.SubjectBindings[i]; binding.Claim != nil {
+			name += " " + binding.Label()
+		}
+		matched = append(matched, name)
+	}
+	slog.DebugContext(ctx, "WAG redeemed",
+		"client_id", clientID, "issuer", claims.Issuer, "resource", resource, "bindings", matched, "scopes", granted)
+}
+
+// wagBindingRefusal maps a checkBindings error for a WAG. The assertion is
+// valid and only this server's bindings refuse it, so both cases are
+// invalid_target with resource_denied: the server's administrator must act.
+// subject_unknown is never used: no WAG subject is known in advance.
+func wagBindingRefusal(err error) error {
+	if errors.Is(err, errSubjectUnbound) || errors.Is(err, errResourceUnbound) {
+		return errorsx.WithStack(redemptionRefusal("invalid_target", reasonResourceDenied, ""))
 	}
 	return err
 }
@@ -323,30 +554,39 @@ func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 	return assertions[0], nil
 }
 
-func validateAssertionType(assertion string) error {
+// classifyAssertionType returns the assertion form named by the JOSE typ
+// header. Absent, "" or "JWT" is a plain assertion; a typ that matches
+// oauthproto.JWTTypeWAG per RFC 7515 Section 4.1.9 (case-insensitive, optional
+// "application/" prefix) is a WAG. Every other value is refused, including
+// every spelling of the ID-JAG type.
+func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
 	if err != nil {
-		return invalidAssertion("The assertion is not a valid signed JWT.")
+		return "", invalidAssertion("The assertion is not a valid signed JWT.")
 	}
 	if len(parsed.Headers) != 1 {
-		return invalidAssertion("The assertion must contain exactly one JOSE signature.")
+		return "", invalidAssertion("The assertion must contain exactly one JOSE signature.")
 	}
 	typ, ok := parsed.Headers[0].ExtraHeaders[jose.HeaderType]
 	if !ok {
-		return nil
+		return JWTBearerAssertionTypeJWTBearer, nil
 	}
 	value, ok := typ.(string)
 	if !ok {
-		return invalidAssertion("The assertion JOSE typ header must be a string.")
+		return "", invalidAssertion("The assertion JOSE typ header must be a string.")
 	}
-	// An ID-JAG is not accepted here. Routing sends every assertion whose typ
-	// is exactly oauthproto.JWTTypeIDJAG to IDJAGHandler, so this handler never
-	// sees one, and any other spelling of that type must stay refused: it has
-	// not been through the client authentication IDJAGHandler requires.
-	if value == "" || value == "JWT" {
-		return nil
+	// An ID-JAG is not accepted here. Routing sends only the exact
+	// oauthproto.JWTTypeIDJAG type to IDJAGHandler, so this handler never sees
+	// that spelling, and any other spelling of the ID-JAG type must stay
+	// refused: it has not been through the client authentication IDJAGHandler
+	// requires.
+	switch {
+	case value == "" || value == "JWT":
+		return JWTBearerAssertionTypeJWTBearer, nil
+	case oauthproto.IsJOSEType(value, oauthproto.JWTTypeWAG):
+		return JWTBearerAssertionTypeWAG, nil
 	}
-	return invalidAssertion("The assertion JOSE typ header is not supported.")
+	return "", invalidAssertion("The assertion JOSE typ header is not supported.")
 }
 
 // assertionType returns the raw JOSE typ header of the assertion, with no
@@ -355,11 +595,16 @@ func validateAssertionType(assertion string) error {
 // "oauth-id-jag+jwt", the spelling the ID-JAG draft requires of an issuer.
 // RFC 7515 Section 4.1.9 would also treat a different case, or the
 // "application/" prefix, as the same type, but redemption does not: such an
-// assertion is not routed to IDJAGHandler, and validateAssertionType refuses it
-// with invalid_grant. That narrowness is intended and fails closed. The deny
-// side is the opposite: rejectIDJAGType and pkg/auth call idjag.IsIDJAG, which
-// compares with oauthproto.IsJOSEType, so no spelling of the ID-JAG type passes
-// as an access token. Revisit this if an issuer is found to emit a variant spelling.
+// assertion is not routed to IDJAGHandler, and classifyAssertionType refuses
+// it with invalid_grant. That narrowness is intended and fails closed. A WAG
+// is different: it is matched per RFC 7515 Section 4.1.9, the same comparison
+// the deny side uses, which is safe because a WAG needs no client
+// authentication and so every spelling lands in the plain handler either way.
+// The deny side is the opposite for ID-JAG: rejectAuthorizationGrantType and
+// pkg/auth call oauthproto.IsAuthorizationGrantJWT, which compares with
+// oauthproto.IsJOSEType, so no spelling of the ID-JAG or WAG type passes as an
+// access token. Revisit the ID-JAG exactness if an issuer is found to emit a
+// variant spelling.
 func assertionType(assertion string) string {
 	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
 	if err != nil || len(parsed.Headers) != 1 {
@@ -426,7 +671,10 @@ func audienceIntersects(audience jwt.Audience, accepted []string) bool {
 // doubling that cost, and — since the validator's JWKS workers are released
 // only by its Close — keeps them owned by the caller rather than built and
 // abandoned inside this compose-time closure. Build it once with
-// NewSharedTrustedIssuerValidator and hold it for Close.
+// NewSharedTrustedIssuerValidator and hold it for Close. trustedIssuers must be
+// the list shared was built from: each issuer's grant policy is checked against
+// shared's, and the list is re-validated against the server's issuer and
+// allowed audiences when the factory is composed.
 func JWTBearerIssuanceFactory(trustedIssuers []TrustedIssuer, shared *MultiIssuerTokenValidator) (server.Factory, error) {
 	return jwtBearerGrantFactory(trustedIssuers, shared,
 		func(deps issuanceDeps) (any, error) { return newJWTBearerIssuanceHandler(deps) })
@@ -436,7 +684,11 @@ func JWTBearerIssuanceFactory(trustedIssuers []TrustedIssuer, shared *MultiIssue
 // IDJAGIssuanceFactory: policy resolution, the shared-validator ownership
 // requirement, and the compose-time dependency and audience checks are
 // identical for both handlers — only the handler constructed at the end
-// differs, supplied as build. Both factories are registered from the same
+// differs, supplied as build. It requires every issuer's grant policy to
+// equal the one shared validates, so the policy maps built from
+// trustedIssuers cannot diverge from the validator's snapshot, and it
+// re-validates trustedIssuers against the server's issuer and allowed
+// audiences when composed. Both factories are registered from the same
 // issuer policies, so every check here runs once per factory; that is
 // deliberate redundancy, not waste — each factory must stay independently
 // safe to register alone.
@@ -458,6 +710,19 @@ func jwtBearerGrantFactory(
 		return nil, fmt.Errorf("JWT-bearer: a shared validator built via NewSharedTrustedIssuerValidator " +
 			"is required so its JWKS refresh workers can be released on shutdown")
 	}
+	// Both sides go through the same clone: the validator stores a clone of
+	// the policy, with the parsed maxAssertionAge filled in.
+	for _, issuer := range trustedIssuers {
+		if issuer.JWTBearerGrant == nil {
+			continue
+		}
+		sharedIssuer, ok := shared.issuers[issuer.IssuerURL]
+		if !ok || !reflect.DeepEqual(
+			cloneJWTBearerGrantPolicy(sharedIssuer.JWTBearerGrant), cloneJWTBearerGrantPolicy(issuer.JWTBearerGrant)) {
+			return nil, fmt.Errorf("JWT-bearer: issuer_url %q policy differs from the shared validator's; "+
+				"build the validator and the factory from the same trusted issuers", issuer.IssuerURL)
+		}
+	}
 	return func(config *server.AuthorizationServerConfig, rawStorage fosite.Storage, strategy any) (any, error) {
 		consumer, err := assertionJWTConsumer(rawStorage)
 		if err != nil {
@@ -471,29 +736,13 @@ func jwtBearerGrantFactory(
 		if !ok {
 			return nil, fmt.Errorf("JWT-bearer storage does not implement oauth2.AccessTokenStorage (got %T)", rawStorage)
 		}
-		for _, issuer := range resolvedIssuers {
-			if issuer.JWTBearerGrant == nil {
-				continue
-			}
-			for _, binding := range issuer.JWTBearerGrant.SubjectBindings {
-				for _, resource := range binding.AllowedResources {
-					if !slices.Contains(config.AllowedAudiences, resource) {
-						return nil, fmt.Errorf("JWT-bearer resource %q is not an allowed audience", resource)
-					}
-				}
-			}
-			// accepted_audiences identifies this authorization server, not a
-			// resource; checked here (this is the runtime choke point every
-			// JWTBearerIssuanceFactory call goes through) as well as inside
-			// NewSharedTrustedIssuerValidator, so a caller that builds shared
-			// separately is still covered.
-			for _, audience := range issuer.JWTBearerGrant.AcceptedAudiences {
-				if slices.Contains(config.AllowedAudiences, audience) {
-					return nil, fmt.Errorf(
-						"JWT-bearer accepted_audiences value %q must not also be a configured "+
-							"resource audience (allowed_audiences)", audience)
-				}
-			}
+		if err := ValidateTrustedIssuers(
+			resolvedIssuers, config.GetAccessTokenIssuer(), config.AllowedAudiences,
+		); err != nil {
+			return nil, fmt.Errorf("JWT-bearer trusted issuers: %w", err)
+		}
+		if err := checkPolicyAudiences(resolvedIssuers, config.AllowedAudiences); err != nil {
+			return nil, err
 		}
 		// shared is guaranteed non-nil (checked when this factory was built), so
 		// the validator is always the caller-owned, closeable one — this closure
@@ -504,12 +753,43 @@ func jwtBearerGrantFactory(
 			tokenEndpoint:    config.TokenURL,
 			consumer:         consumer,
 			config:           config.Config,
+			asIssuer:         config.GetAccessTokenIssuer(),
 			strategy:         atStrategy,
 			tokenStorage:     atStorage,
 			trustedIssuers:   resolvedIssuers,
 			allowedAudiences: config.AllowedAudiences,
 		})
 	}, nil
+}
+
+// checkPolicyAudiences refuses a policy whose binding resources are not in
+// allowedAudiences, or whose accepted_audiences names one of them.
+func checkPolicyAudiences(issuers []TrustedIssuer, allowedAudiences []string) error {
+	for _, issuer := range issuers {
+		if issuer.JWTBearerGrant == nil {
+			continue
+		}
+		for _, binding := range issuer.JWTBearerGrant.SubjectBindings {
+			for _, resource := range binding.AllowedResources {
+				if !slices.Contains(allowedAudiences, resource) {
+					return fmt.Errorf("JWT-bearer resource %q is not an allowed audience", resource)
+				}
+			}
+		}
+		// accepted_audiences identifies this authorization server, not a
+		// resource; checked here (this is the runtime choke point every
+		// JWTBearerIssuanceFactory call goes through) as well as inside
+		// NewSharedTrustedIssuerValidator, so a caller that builds shared
+		// separately is still covered.
+		for _, audience := range issuer.JWTBearerGrant.AcceptedAudiences {
+			if slices.Contains(allowedAudiences, audience) {
+				return fmt.Errorf(
+					"JWT-bearer accepted_audiences value %q must not also be a configured "+
+						"resource audience (allowed_audiences)", audience)
+			}
+		}
+	}
+	return nil
 }
 
 // assertionJWTConsumer resolves rawStorage's AssertionJWTConsumer capability.
@@ -536,15 +816,29 @@ func assertionJWTConsumer(rawStorage fosite.Storage) (storage.AssertionJWTConsum
 
 var _ fosite.TokenEndpointHandler = (*JWTBearerHandler)(nil)
 
-// enabledPolicy returns the issuer's policy for this grant. It refuses an
-// issuer that is not enabled for the grant first, so an issuer the validator
-// trusts for another grant gets that refusal, and only then an assertion that
-// carries authorization_details: the details refusal and its log line name only
-// issuers this grant accepts. It runs before the assertion is consumed.
-func (h *JWTBearerHandler) enabledPolicy(ctx context.Context, claims *ValidatedClaims) (*JWTBearerGrantPolicy, error) {
-	policy, ok := h.policies[claims.Issuer]
+// enabledPolicy returns the issuer's policy from policies, the map of the
+// assertion's form; noun names that form in the refusal. It refuses an issuer
+// that is not enabled for the form first, so an issuer the validator trusts
+// for another grant or form gets that refusal. The tenant check is part of "is
+// this issuer enabled for this form": a WAG for a foreign tenant gets the same
+// refusal as an issuer that is not enabled for the form (WAG draft -02
+// section 6.1, "matches no registration") and learns nothing about which
+// tenants are trusted. Only then
+// is an assertion that carries authorization_details refused: the details
+// refusal and its log line name only issuers this form accepts. It runs before
+// the assertion is consumed.
+func (h *JWTBearerHandler) enabledPolicy(
+	ctx context.Context, policies map[string]*JWTBearerGrantPolicy, noun string, claims *ValidatedClaims,
+) (*JWTBearerGrantPolicy, error) {
+	policy, ok := policies[claims.Issuer]
 	if !ok {
-		return nil, invalidAssertion("The JWT bearer assertion issuer is not enabled for this grant.")
+		return nil, invalidAssertion("The " + noun + " issuer is not enabled for this grant.")
+	}
+	if claim := policy.TenantClaim; claim != nil && !claim.matchesString(claims) {
+		level := h.redeemer.firstRefusalLevel(claims.Issuer, reasonTenantMismatch)
+		slog.Log(ctx, level, "Assertion refused", "reason", reasonTenantMismatch,
+			"issuer", claims.Issuer, "tenant_claim", claim.Name)
+		return nil, invalidAssertion("The " + noun + " issuer is not enabled for this grant.")
 	}
 	if err := h.redeemer.refuseSignedDetails(ctx, claims); err != nil {
 		return nil, err

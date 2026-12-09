@@ -61,6 +61,12 @@ OAuth client secrets can be provided via (in order of precedence):
 2. --remote-auth-client-secret-file flag (secure file-based approach)
 3. ` + envOAuthClientSecret + ` environment variable
 
+A client secret is only sent to a token endpoint the operator chose. With
+auto-detection the authorization server comes from the remote server, so the
+proxy refuses to start the OAuth flow with a client secret unless
+--remote-auth-token-url is set. Use --remote-auth with --remote-auth-issuer
+(or both endpoint URLs) instead.
+
 #### Dynamic client registration
 
 When no client credentials are provided, the proxy automatically registers an OAuth client
@@ -403,8 +409,14 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 			return nil, fmt.Errorf("cannot specify both OIDC issuer and manual OAuth endpoints - choose one approach")
 		}
 
+		// No detection request runs on this path, so there is no peer address to
+		// veto with (reachedPublicAddress=false) and the private-IP decision
+		// rests on TargetIsPrivate's DNS check alone. That is acceptable here:
+		// the issuer and endpoints are operator input (and DCR uses what the
+		// operator's issuer advertises), not URLs the remote server supplied,
+		// so the remote's DNS cannot steer where they point.
 		flowConfig := buildRemoteAuthFlowConfig(
-			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, remoteAuthFlags.RemoteAuthIssuer,
+			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, remoteAuthFlags.RemoteAuthIssuer, false,
 		)
 
 		result, err := discovery.PerformOAuthFlow(ctx, remoteAuthFlags.RemoteAuthIssuer, flowConfig)
@@ -425,9 +437,14 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 	if authInfo != nil {
 		slog.Debug(fmt.Sprintf("Detected authentication requirement from server: %s", authInfo.Realm))
 
+		if err := checkAutoDetectClientSecret(clientSecret, remoteAuthFlags.RemoteAuthTokenURL); err != nil {
+			return nil, err
+		}
+
 		// Perform OAuth flow with discovered configuration
 		// The issuer here is the server-supplied realm, so no operator issuer is passed.
-		flowConfig := buildRemoteAuthFlowConfig(ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, "")
+		flowConfig := buildRemoteAuthFlowConfig(
+			ctx, &remoteAuthFlags, clientSecret, proxyTargetURI, "", authInfo.ReachedPublicAddress)
 
 		result, err := discovery.PerformOAuthFlow(ctx, authInfo.Realm, flowConfig)
 		if err != nil {
@@ -438,6 +455,20 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 	}
 
 	return nil, nil // No authentication required
+}
+
+// checkAutoDetectClientSecret refuses a client secret on the auto-detection
+// path unless the operator pinned the token endpoint. Auto-detection takes the
+// issuer from the remote server's WWW-Authenticate realm, so without a pinned
+// token URL the secret would be posted to a token endpoint the server chose.
+func checkAutoDetectClientSecret(clientSecret, tokenURL string) error {
+	if clientSecret == "" || tokenURL != "" {
+		return nil
+	}
+	return fmt.Errorf("a remote auth client secret is configured, but the server's authorization server was " +
+		"auto-detected; ToolHive does not send a client secret to a token endpoint chosen by the remote server. " +
+		"Use --remote-auth with --remote-auth-issuer (or with both --remote-auth-authorize-url and " +
+		"--remote-auth-token-url)")
 }
 
 // buildRemoteAuthFlowConfig assembles the OAuth flow config for the proxy's
@@ -453,10 +484,16 @@ func handleOutgoingAuthentication(ctx context.Context) (*discovery.OAuthFlowResu
 // from the issuer instead, discovery narrows that trust back down by comparing
 // the discovered authority against the issuer's (CWE-918). A token endpoint the
 // remote server named reaches neither, so it stays guarded.
+//
+// reachedPublicAddress is discovery.AuthInfo.ReachedPublicAddress from
+// auto-detection (false when nothing was detected). A target that answered
+// from a public address is not internal, whatever a later DNS lookup of its
+// name returns, so it never gets the private-IP exception.
 func buildRemoteAuthFlowConfig(
 	ctx context.Context,
 	flags *RemoteAuthFlags,
 	clientSecret, targetURI, operatorIssuer string,
+	reachedPublicAddress bool,
 ) *discovery.OAuthFlowConfig {
 	return &discovery.OAuthFlowConfig{
 		ClientID:             flags.RemoteAuthClientID,
@@ -468,7 +505,7 @@ func buildRemoteAuthFlowConfig(
 		Timeout:              flags.RemoteAuthTimeout,
 		SkipBrowser:          flags.RemoteAuthSkipBrowser,
 		ScopeParamName:       flags.RemoteAuthScopeParamName,
-		AllowPrivateIPs:      networking.TargetIsPrivate(ctx, targetURI),
+		AllowPrivateIPs:      !reachedPublicAddress && networking.TargetIsPrivate(ctx, targetURI),
 		IssuerTrusted:        operatorIssuer != "",
 		TokenEndpointTrusted: flags.RemoteAuthTokenURL != "" || operatorIssuer != "",
 	}

@@ -96,7 +96,7 @@ func newIDJAGTestHandlerWithIssuer(
 	t.Helper()
 	deps := testIssuanceDeps(validator, idJAGResolvedIssuers(t))
 	deps.consumer = consumer
-	deps.config.AccessTokenIssuer = asIssuer
+	deps.setASIssuer(asIssuer)
 	return newTestIDJAGHandler(t, deps)
 }
 
@@ -430,7 +430,7 @@ func newIDJAGDepartureHandler(
 	consumer := &recordingAssertionConsumer{}
 	deps := testIssuanceDeps(&testJWTBearerAssertionValidator{claims: claims}, resolved)
 	deps.consumer = consumer
-	deps.config.AccessTokenIssuer = asIssuer
+	deps.setASIssuer(asIssuer)
 	deps.allowedAudiences = []string{idJAGTestResource, idJAGTestSecondResource, idJAGTestUnboundResource}
 	handler, err := newIDJAGIssuanceHandler(deps, nil, nil)
 	require.NoError(t, err)
@@ -898,7 +898,7 @@ func TestIDJAGHandler_IssuerAudienceSkippedWhenIssuerIsResource(t *testing.T) {
 			var buf strings.Builder
 			validator := &testJWTBearerAssertionValidator{claims: validIDJAGClaims()}
 			deps := testIssuanceDeps(validator, resolved)
-			deps.config.AccessTokenIssuer = idJAGTestASIssuer
+			deps.setASIssuer(idJAGTestASIssuer)
 			deps.allowedAudiences = tt.allowed
 			h, err := newIDJAGIssuanceHandler(deps, nil,
 				slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -960,7 +960,7 @@ func TestIDJAGHandler_RealValidatorAudience(t *testing.T) {
 			consumer := &recordingAssertionConsumer{}
 			deps := testIssuanceDeps(validator, resolved)
 			deps.consumer = consumer
-			deps.config.AccessTokenIssuer = idJAGTestASIssuer
+			deps.setASIssuer(idJAGTestASIssuer)
 			deps.allowedAudiences = []string{idJAGTestResource}
 			h := newTestIDJAGHandler(t, deps)
 

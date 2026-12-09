@@ -11,11 +11,61 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
 )
+
+// registrationErrorCodePattern bounds the RFC 7591 / RFC 6749 JSON "error"
+// code exposed on RegistrationError.ErrorCode to safe lowercase ASCII tokens.
+var registrationErrorCodePattern = regexp.MustCompile(`^[a-z_]{1,40}$`)
+
+// RegistrationError is returned by RegisterClientDynamically when the
+// registration endpoint responds with an HTTP status other than 200 OK or
+// 201 Created.
+//
+// Callers inspecting the failure via errors.As can read StatusCode, ErrorCode,
+// and Unsupported safely without inspecting raw upstream response bodies.
+// ErrorCode is populated only when the response body is a JSON object whose
+// "error" member matches ^[a-z_]{1,40}$; raw response bodies and
+// error_description values are never stored on exported fields.
+//
+// Note on Error(): to preserve backward compatibility with existing operator
+// diagnostic messages, Error() intentionally includes the capped (up to 8 KiB)
+// raw upstream response body — unlike the client probes in pkg/auth/dcr, which
+// omit upstream bodies from returned errors. Callers that log to untrusted
+// sinks or surface errors to end users / UIs MUST NOT render Error() verbatim;
+// extract *RegistrationError via errors.As and format from StatusCode,
+// ErrorCode, and Unsupported instead.
+type RegistrationError struct {
+	// StatusCode is the HTTP status code returned by the registration endpoint.
+	StatusCode int
+	// ErrorCode is the sanitized RFC 7591 / RFC 6749 JSON "error" field
+	// (matching ^[a-z_]{1,40}$), empty if absent, non-JSON, or invalid.
+	ErrorCode string
+	// Unsupported is true for HTTP 404, 405, and 501, indicating that RFC 7591
+	// Dynamic Client Registration is not supported by the provider.
+	Unsupported bool
+
+	detail string
+}
+
+// Error implements the error interface.
+func (e *RegistrationError) Error() string {
+	detail := e.detail
+	if detail == "" {
+		detail = e.ErrorCode
+	}
+	if e.Unsupported {
+		return fmt.Sprintf(
+			"the provider does not support RFC 7591 Dynamic Client Registration (HTTP %d); "+
+				"configure client credentials out of band. Error details: %s",
+			e.StatusCode, detail)
+	}
+	return fmt.Sprintf("dynamic client registration failed with status %d: %s", e.StatusCode, detail)
+}
 
 // ToolHiveMCPClientName is the name advertised in dynamic client registration requests.
 const ToolHiveMCPClientName = "ToolHive MCP Client"
@@ -42,6 +92,16 @@ type DynamicClientRegistrationRequest struct {
 	SoftwareID string `json:"software_id,omitempty"`
 }
 
+// MaxInlineJWKSSize is the largest inline "jwks" member, in bytes, that a
+// registration request may carry. It fits ten 8192-bit RSA public keys, the
+// most a private_key_jwt registration accepts, with room for kid, use and alg,
+// or a few keys that each carry an x5c certificate chain.
+const MaxInlineJWKSSize = 32 * 1024
+
+// ErrInlineJWKSTooLarge is returned when a registration request's inline
+// "jwks" exceeds MaxInlineJWKSSize.
+var ErrInlineJWKSTooLarge = fmt.Errorf("jwks exceeds %d bytes", MaxInlineJWKSSize)
+
 // UnmarshalJSON decodes the request, accepting trailing "=" padding in the
 // base64url members of an inline "jwks" as go-jose v3 did. It is the inbound
 // registration path's only use; the field type is unchanged so the outbound
@@ -58,6 +118,9 @@ func (r *DynamicClientRegistrationRequest) UnmarshalJSON(data []byte) error {
 	r.JWKS = nil
 	if len(aux.JWKS) == 0 || string(aux.JWKS) == "null" {
 		return nil
+	}
+	if len(aux.JWKS) > MaxInlineJWKSSize {
+		return ErrInlineJWKSTooLarge
 	}
 	jwks, err := UnmarshalJWKS(aux.JWKS)
 	if err != nil {
@@ -371,16 +434,16 @@ func handleHTTPResponse(resp *http.Response) (*DynamicClientRegistrationResponse
 		//   - 404 Not Found: endpoint doesn't exist
 		//   - 405 Method Not Allowed: endpoint exists but POST not allowed
 		//   - 501 Not Implemented: DCR feature not implemented
-		if resp.StatusCode == http.StatusNotFound ||
+		unsupported := resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusMethodNotAllowed ||
-			resp.StatusCode == http.StatusNotImplemented {
-			return nil, fmt.Errorf(
-				"the provider does not support RFC 7591 Dynamic Client Registration (HTTP %d); "+
-					"configure client credentials out of band. Error details: %s",
-				resp.StatusCode, string(errorBody))
-		}
+			resp.StatusCode == http.StatusNotImplemented
 
-		return nil, fmt.Errorf("dynamic client registration failed with status %d: %s", resp.StatusCode, string(errorBody))
+		return nil, &RegistrationError{
+			StatusCode:  resp.StatusCode,
+			ErrorCode:   parseRegistrationErrorCode(errorBody),
+			Unsupported: unsupported,
+			detail:      string(errorBody),
+		}
 	}
 
 	// Check content type; drain before returning to allow TCP connection reuse.
@@ -407,4 +470,19 @@ func handleHTTPResponse(resp *http.Response) (*DynamicClientRegistrationResponse
 	}
 
 	return &response, nil
+}
+
+// parseRegistrationErrorCode extracts the RFC 7591 / RFC 6749 JSON "error"
+// field from body and returns it only if it matches registrationErrorCodePattern.
+func parseRegistrationErrorCode(body []byte) string {
+	var errResp struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &errResp) != nil {
+		return ""
+	}
+	if !registrationErrorCodePattern.MatchString(errResp.Error) {
+		return ""
+	}
+	return errResp.Error
 }

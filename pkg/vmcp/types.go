@@ -228,16 +228,23 @@ const (
 	ConditionTypeBackendsDiscovered = "BackendsDiscovered"
 	ConditionTypeReady              = "Ready"
 	ConditionTypeAuthConfigured     = "AuthConfigured"
+	// ConditionTypeUpstreamDiscoveryFailed is True while an optional upstream
+	// identity provider of the embedded auth server is unavailable because its
+	// discovery failed at startup. It is reported only when optional upstreams
+	// are configured.
+	ConditionTypeUpstreamDiscoveryFailed = "UpstreamDiscoveryFailed"
 )
 
 // Reason constants for condition reasons.
 const (
-	ReasonBackendDiscoverySucceeded = "BackendDiscoverySucceeded"
-	ReasonBackendDiscoveryFailed    = "BackendDiscoveryFailed"
-	ReasonServerReady               = "ServerReady"
-	ReasonServerStarting            = "ServerStarting"
-	ReasonServerDegraded            = "ServerDegraded"
-	ReasonServerFailed              = "ServerFailed"
+	ReasonBackendDiscoverySucceeded  = "BackendDiscoverySucceeded"
+	ReasonBackendDiscoveryFailed     = "BackendDiscoveryFailed"
+	ReasonServerReady                = "ServerReady"
+	ReasonServerStarting             = "ServerStarting"
+	ReasonServerDegraded             = "ServerDegraded"
+	ReasonServerFailed               = "ServerFailed"
+	ReasonUpstreamDiscoveryFailed    = "UpstreamDiscoveryFailed"
+	ReasonUpstreamDiscoverySucceeded = "UpstreamDiscoverySucceeded"
 )
 
 // DiscoveredBackend represents a backend server discovered by vMCP runtime.
@@ -396,6 +403,36 @@ type Tool struct {
 
 	// BackendID identifies the backend that provides this tool.
 	BackendID string
+
+	// SignIn marks vMCP's own sign-in tool for a backend the caller has not
+	// connected. Set only by vMCP itself, never from backend data. It is
+	// rendered only on list items, under SignInMetaKey. If backend tool _meta
+	// is ever passed through to list items, the com.stacklok.toolhive/ keys
+	// must be stripped from it first.
+	SignIn *SignInMarker
+}
+
+// SignInMetaKey is the list-item _meta key that carries a SignInMarker.
+const SignInMetaKey = mcp.ToolHiveMetaPrefix + "sign_in"
+
+// SignInMarker identifies a sign-in tool and what it signs in to.
+type SignInMarker struct {
+	// Server is the backend ID the tool connects.
+	Server string
+	// Provider is the upstream provider the user must connect.
+	Provider string
+}
+
+// ListMeta returns the _meta a list item for t carries: the SignInMetaKey entry
+// as {"server": ..., "provider": ...}, or nil when t has no SignIn marker.
+func (t Tool) ListMeta() map[string]any {
+	if t.SignIn == nil {
+		return nil
+	}
+	return map[string]any{SignInMetaKey: map[string]any{
+		"server":   t.SignIn.Server,
+		"provider": t.SignIn.Provider,
+	}}
 }
 
 // ToolAnnotations describes behavioral hints for a tool.
@@ -706,6 +743,15 @@ type RoutingTable struct {
 
 	// Prompts maps prompt names to their backend targets.
 	Prompts map[string]*BackendTarget
+
+	// WorkloadIDs holds the ID of every known workload: the core fills it with
+	// every registry backend, including unhealthy ones and ones that
+	// contributed no capabilities, and every configured member the registry
+	// holds as reserved (ReservingRegistry.Reserve). The router uses it to tell a
+	// "{workloadID}.{toolName}" step reference apart from a tool name that
+	// merely contains a dot. May be nil, in which case only the workload IDs
+	// of the targets in Tools are known.
+	WorkloadIDs map[string]struct{}
 }
 
 // ConflictResolutionStrategy defines how to handle capability name conflicts.

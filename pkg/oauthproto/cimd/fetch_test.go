@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,7 +53,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 			json.NewEncoder(w).Encode(doc) //nolint:errcheck
 		})
 
-		got, err := FetchClientMetadataDocument(context.Background(), serverURL)
+		got, err := FetchClientMetadataDocument(context.Background(), serverURL, true)
 		require.NoError(t, err)
 		assert.Equal(t, serverURL, got.ClientID)
 		assert.Equal(t, []string{"https://example.com/callback"}, got.RedirectURIs)
@@ -62,7 +63,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 	t.Run("non-HTTPS non-localhost URL is rejected", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := FetchClientMetadataDocument(context.Background(), "http://example.com/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), "http://example.com/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "https scheme")
 	})
@@ -71,7 +72,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		t.Parallel()
 
 		// http://localhost.evil.com/ must NOT be treated as loopback.
-		_, err := FetchClientMetadataDocument(context.Background(), "http://localhost.evil.com/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), "http://localhost.evil.com/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "https scheme")
 	})
@@ -84,7 +85,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "404")
 	})
@@ -104,7 +105,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json", true)
 		require.Error(t, err)
 	})
 
@@ -118,7 +119,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "content type")
 	})
@@ -141,7 +142,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 			json.NewEncoder(w).Encode(doc) //nolint:errcheck
 		})
 
-		_, err := FetchClientMetadataDocument(context.Background(), serverURL)
+		_, err := FetchClientMetadataDocument(context.Background(), serverURL, true)
 		require.NoError(t, err)
 	})
 
@@ -158,7 +159,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), server.URL+"/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "client_id")
 	})
@@ -187,7 +188,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 			json.NewEncoder(w).Encode(doc) //nolint:errcheck
 		})
 
-		_, err := FetchClientMetadataDocument(context.Background(), serverURL)
+		_, err := FetchClientMetadataDocument(context.Background(), serverURL, true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "redirect_uris")
 	})
@@ -196,7 +197,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		t.Parallel()
 
 		// This exercises validateCIMDClientURL, not the dial-guard.
-		_, err := FetchClientMetadataDocument(context.Background(), "http://10.0.0.1/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), "http://10.0.0.1/metadata.json", true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "https scheme")
 	})
@@ -210,7 +211,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 		//
 		// 192.0.2.1 is a TEST-NET-1 documentation address (RFC5737): it is
 		// guaranteed to be unreachable and is in our SSRF block list.
-		_, err := FetchClientMetadataDocument(context.Background(), "https://192.0.2.1/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), "https://192.0.2.1/metadata.json", true)
 		require.Error(t, err)
 		// The error must come from the dial guard, not a network timeout.
 		assert.Contains(t, err.Error(), "private address")
@@ -240,7 +241,7 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 
 				rawURL := "https://" + net.JoinHostPort(tt.host, port) + "/metadata.json"
 
-				_, err := FetchClientMetadataDocument(context.Background(), rawURL)
+				_, err := FetchClientMetadataDocument(context.Background(), rawURL, true)
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), "private address")
 			})
@@ -248,13 +249,63 @@ func TestFetchClientMetadataDocument(t *testing.T) {
 	})
 }
 
+// TestFetchClientMetadataDocument_HTTPLoopbackRequiresOptIn pins that a
+// plain-http loopback client_id is fetched only when the caller passes
+// allowHTTPLoopback. Without it the URL is rejected before any connection is
+// made, whichever loopback spelling the client_id uses.
+func TestFetchClientMetadataDocument_HTTPLoopbackRequiresOptIn(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		host         string // host part of the client_id; the port is the test server's
+		allow        bool
+		wantErr      string
+		wantRequests int32
+	}{
+		{name: "127.0.0.1 without opt-in", host: "127.0.0.1", wantErr: "not enabled on this server"},
+		{name: "localhost without opt-in", host: "localhost", wantErr: "not enabled on this server"},
+		{name: "::1 without opt-in", host: "[::1]", wantErr: "not enabled on this server"},
+		{name: "127.0.0.2 without opt-in", host: "127.0.0.2", wantErr: "not enabled on this server"},
+		{name: "127.0.0.1 with opt-in", host: "127.0.0.1", allow: true, wantRequests: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(validDoc("http://" + r.Host + r.URL.RequestURI())) //nolint:errcheck
+			}))
+			t.Cleanup(server.Close)
+
+			_, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+			require.NoError(t, err)
+			clientID := "http://" + tt.host + ":" + port + "/admin?action=probe"
+
+			_, err = FetchClientMetadataDocument(context.Background(), clientID, tt.allow)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.False(t, errors.Is(err, ErrDocumentUnavailable), "a refused client_id is definitive")
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantRequests, requests.Load(), "requests received by the loopback server")
+		})
+	}
+}
+
 // TestFetchClientMetadataDocument_ErrDocumentUnavailable pins which fetch
 // failures carry ErrDocumentUnavailable: those in which the host delivered no
 // usable response (no connection, a refusal by the dial-time SSRF guard, a
-// timeout, a 200 body cut short or stalled) or answered 5xx, 408, or 429. A
-// host that answers any other non-200 status, whatever happened to the body,
-// a body that is not a document, and a document that fails validation are
-// definitive.
+// timeout, response headers over the cap, a 200 body cut short or stalled) or
+// answered 5xx, 408, or 429. A host that answers any other non-200 status,
+// whatever happened to the body, a body that is not a document, and a document
+// that fails validation are definitive.
 func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -289,9 +340,17 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 		}
 	}
 
+	// oversizedHeaders serves a valid document behind response headers twice
+	// maxResponseHeaderBytes long, so only the header cap can fail the fetch.
+	oversizedHeaders := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Padding", strings.Repeat("a", 2*maxResponseHeaderBytes))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(validDoc("http://" + r.Host + r.URL.RequestURI()))
+	}
+
 	tests := []struct {
 		name string
-		// handler answers the fetch; nil means the host is closed before the fetch.
+		// handler answers the fetch.
 		handler http.HandlerFunc
 		// ctxTimeout, when set, bounds the fetch so a handler that never answers times out.
 		ctxTimeout time.Duration
@@ -299,8 +358,11 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 		rawURL          string
 		wantUnavailable bool
 	}{
-		{name: "connection refused", handler: nil, wantUnavailable: true},
+		// Port 1 refuses connections. A closed test server's URL would not: a
+		// parallel test's server can be given the freed port before the dial.
+		{name: "connection refused", rawURL: "http://127.0.0.1:1/metadata.json", wantUnavailable: true},
 		{name: "SSRF guard refuses a private address", rawURL: "https://10.255.255.1/metadata.json", wantUnavailable: true},
+		{name: "response headers over the cap", handler: oversizedHeaders, wantUnavailable: true},
 		{name: "200 whose body is cut short", handler: truncatedBody(http.StatusOK), wantUnavailable: true},
 		{name: "200 whose body stalls past the fetch timeout", handler: stalledBody(http.StatusOK),
 			ctxTimeout: time.Second, wantUnavailable: true},
@@ -339,9 +401,6 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 				server := httptest.NewServer(tt.handler)
 				t.Cleanup(server.Close)
 				rawURL = server.URL + "/metadata.json"
-				if tt.handler == nil {
-					server.Close()
-				}
 			}
 
 			ctx := context.Background()
@@ -351,7 +410,7 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 				t.Cleanup(cancel)
 			}
 
-			_, err := FetchClientMetadataDocument(ctx, rawURL)
+			_, err := FetchClientMetadataDocument(ctx, rawURL, true)
 			require.Error(t, err)
 			assert.Equal(t, tt.wantUnavailable, errors.Is(err, ErrDocumentUnavailable),
 				"ErrDocumentUnavailable classification for %q: %v", tt.name, err)
@@ -360,7 +419,7 @@ func TestFetchClientMetadataDocument_ErrDocumentUnavailable(t *testing.T) {
 
 	t.Run("invalid client_id URL is definitive", func(t *testing.T) {
 		t.Parallel()
-		_, err := FetchClientMetadataDocument(context.Background(), "http://example.com/metadata.json")
+		_, err := FetchClientMetadataDocument(context.Background(), "http://example.com/metadata.json", true)
 		require.Error(t, err)
 		assert.False(t, errors.Is(err, ErrDocumentUnavailable))
 	})

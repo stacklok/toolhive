@@ -457,7 +457,14 @@ func TestBuild(t *testing.T) {
 			name:       "success",
 			opts:       skills.BuildOptions{Path: "/home/user/my-skill", Tag: "v1.0.0"},
 			wantBody:   buildRequest{Path: "/home/user/my-skill", Tag: "v1.0.0"},
-			response:   skills.BuildResult{Reference: "ghcr.io/org/my-skill:v1.0.0"},
+			response:   skills.BuildResult{Reference: "my-skill:v1.0.0"},
+			statusCode: http.StatusOK,
+		},
+		{
+			name:       "forwards force flag",
+			opts:       skills.BuildOptions{Path: "/home/user/my-skill", Tag: "my-skill:v1.0.0", Force: true},
+			wantBody:   buildRequest{Path: "/home/user/my-skill", Tag: "my-skill:v1.0.0", Force: true},
+			response:   skills.BuildResult{Reference: "my-skill:v1.0.0"},
 			statusCode: http.StatusOK,
 		},
 		{

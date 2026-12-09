@@ -12,7 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/stacklok/toolhive/pkg/auth"
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 )
 
 // Config represents the audit logging configuration.
@@ -56,9 +56,9 @@ type Config struct {
 	MaxDataSize int `json:"maxDataSize,omitempty" yaml:"maxDataSize,omitempty"`
 	// MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
 	// recorded in an audit event's delegation chain. Deeper chains are
-	// truncated (marked with truncated=true). Defaults to 10 when unset.
+	// truncated (marked with truncated=true). Defaults to 16 when unset.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=10
+	// +kubebuilder:default=16
 	// +optional
 	MaxDelegationDepth *int `json:"maxDelegationDepth,omitempty" yaml:"maxDelegationDepth,omitempty"`
 	// LogFile specifies the file path for audit logs. If empty, logs to stdout.
@@ -66,19 +66,31 @@ type Config struct {
 	LogFile string `json:"logFile,omitempty" yaml:"logFile,omitempty"`
 }
 
-// GetLogWriter creates and returns the appropriate io.Writer based on the configuration.
+// GetLogWriter returns the writer audit events go to: os.Stdout when LogFile
+// is empty, otherwise a handle on LogFile, opened for appending and created
+// with mode 0600.
+//
+// Every handle on the same path (after filepath.Abs) in this process shares
+// one open file, so all auditors built from configs naming that path write
+// through one lock and follow ReopenLogFile together. The returned writer for
+// a file implements io.Closer; closing it releases this handle, and the file
+// is closed when the last handle on its path is closed.
 func (c *Config) GetLogWriter() (io.Writer, error) {
 	if c == nil || c.LogFile == "" {
 		return os.Stdout, nil
 	}
 
-	// Clean the path to prevent directory traversal
-	file, err := os.OpenFile(filepath.Clean(c.LogFile), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	// The absolute path is cleaned, which guards against directory traversal,
+	// and is the registry key.
+	key, err := logFileKey(c.LogFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open audit log file %s: %w", c.LogFile, err)
+		return nil, err
 	}
-
-	return file, nil
+	handle, err := logFiles.acquire(key)
+	if err != nil {
+		return nil, err
+	}
+	return handle, nil
 }
 
 // DefaultConfig returns a default audit configuration.
@@ -91,6 +103,11 @@ func DefaultConfig() *Config {
 		IncludeResponseData:     false,         // Disabled by default for privacy
 		MaxDataSize:             1024,          // 1KB default limit
 		DetectApplicationErrors: &detectErrors, // Enabled by default to surface JSON-RPC errors
+		// MaxDelegationDepth is deliberately left nil, unlike its kubebuilder
+		// default of 16: nil resolves to toolhive-core's
+		// audit.DefaultMaxDelegationDepth (16) through MaxDelegationDepthOrDefault.
+		// Setting a pointer here would be persisted into the run configs built
+		// from this default and freeze the value there.
 	}
 }
 
@@ -104,16 +121,18 @@ func (c *Config) ShouldDetectApplicationErrors() bool {
 }
 
 // MaxDelegationDepthOrDefault returns the configured cap on RFC 8693
-// delegation chain depth, or auth.DefaultMaxDelegationDepth (10) when unset
-// or non-positive.
+// delegation chain depth, or toolhive-core's audit.DefaultMaxDelegationDepth
+// (16) when unset or non-positive.
 //
-// The default is deliberately ToolHive's minting cap (10), NOT toolhive-core's
-// audit.DefaultMaxDelegationDepth (16): core's value is a library-wide parse
-// ceiling, while passing the mint cap here preserves the signal that a chain
-// with truncated=true could not have come from ToolHive's own issuance path.
+// The audit default is core's, so ToolHive's audit records match those of
+// other toolhive-core adopters. It is higher than ToolHive's minting cap,
+// auth.DefaultMaxDelegationDepth (10), so a recorded chain longer than 10 hops,
+// and so every chain truncated at the default, could not have been minted by
+// ToolHive's own issuance path. A configured MaxDelegationDepth of 10 or less
+// removes that signal for truncated chains.
 func (c *Config) MaxDelegationDepthOrDefault() int {
 	if c == nil || c.MaxDelegationDepth == nil || *c.MaxDelegationDepth <= 0 {
-		return auth.DefaultMaxDelegationDepth
+		return coreaudit.DefaultMaxDelegationDepth
 	}
 	return *c.MaxDelegationDepth
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator/mocks"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
 )
 
@@ -407,6 +408,62 @@ func TestCachingAggregator_ConcurrentMissesShareOneSweep(t *testing.T) {
 		require.NoError(t, r.err)
 		assert.Same(t, caps, r.caps)
 	}
+}
+
+func pendingCaps() *aggregator.AggregatedCapabilities {
+	return &aggregator.AggregatedCapabilities{
+		SignInNames: map[string]string{"b1": "b1_sign_in"},
+		Pending: map[string]*authtypes.DelegatedAuthRequiredError{
+			"b1": authtypes.NewDelegatedAuthRequiredError("github", errors.New("needs authorization")),
+		},
+	}
+}
+
+// TestCachingAggregator_PendingViewNotCached: with sign-in tools on, a view with a pending
+// backend is returned to the caller but not stored, so the next call for the same identity sweeps again.
+func TestCachingAggregator_PendingViewNotCached(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mock := mocks.NewMockAggregator(ctrl)
+	first, second := pendingCaps(), &aggregator.AggregatedCapabilities{}
+	gomock.InOrder(
+		mock.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(first, nil),
+		mock.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(second, nil),
+	)
+
+	c := aggregator.NewCachingAggregator(mock, time.Hour)
+	ctx := ctxWithSubject("alice")
+
+	got, err := c.AggregateCapabilities(ctx, testBackends)
+	require.NoError(t, err)
+	assert.Same(t, first, got, "the pending view is still returned to the caller")
+	assert.Equal(t, 0, aggregator.CachedEntriesForTest(c))
+
+	got, err = c.AggregateCapabilities(ctx, testBackends)
+	require.NoError(t, err)
+	assert.Same(t, second, got, "the second call must sweep again")
+	assert.Equal(t, 1, aggregator.CachedEntriesForTest(c), "a view without pending is cached")
+}
+
+// TestCachingAggregator_PendingViewWithoutSignInIsCached: without sign-in tools, a view with a
+// pending backend is cached like any other, so the second call is a hit.
+func TestCachingAggregator_PendingViewWithoutSignInIsCached(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mock := mocks.NewMockAggregator(ctrl)
+	caps := pendingCaps()
+	caps.SignInNames = nil
+	mock.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(caps, nil).Times(1)
+
+	c := aggregator.NewCachingAggregator(mock, time.Hour)
+	ctx := ctxWithSubject("alice")
+
+	for range 2 {
+		got, err := c.AggregateCapabilities(ctx, testBackends)
+		require.NoError(t, err)
+		assert.Same(t, caps, got)
+	}
+	assert.Equal(t, 1, aggregator.CachedEntriesForTest(c))
 }
 
 // TestCachingAggregator_DifferentKeysDoNotShareSweep: a caller with a different subject

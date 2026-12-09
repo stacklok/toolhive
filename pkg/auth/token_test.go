@@ -37,6 +37,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -478,10 +479,10 @@ func writeTestServerCert(t *testing.T, server *httptest.Server) string {
 	return tmpFile.Name()
 }
 
-// TestTokenValidator_IDJAGTypeWithoutAudience pins that a validator with no
-// audience configured, which skips the audience check, still refuses a token
-// typed as an ID-JAG on both key lookup paths (RFC 8725 Section 3.12).
-func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
+// TestTokenValidator_AuthorizationGrantTypeWithoutAudience pins that a validator
+// with no audience configured, which skips the audience check, still refuses a
+// token typed as an ID-JAG or WAG on both key lookup paths (RFC 8725 Section 3.12).
+func TestTokenValidator_AuthorizationGrantTypeWithoutAudience(t *testing.T) {
 	t.Parallel()
 
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -535,6 +536,7 @@ func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "ID-JAG typ", typ: "Application/OAuth-ID-JAG+JWT", wantErr: true},
+		{name: "WAG typ", typ: "Application/OAuth-WAG+JWT", wantErr: true},
 		{name: "absent typ", omitTyp: true},
 	}
 	for _, lookup := range lookups {
@@ -570,6 +572,37 @@ func TestTokenValidator_IDJAGTypeWithoutAudience(t *testing.T) {
 			})
 		}
 	}
+}
+
+// newTestRSAJWKSServer generates an RSA key, publishes its public half under
+// testKeyID on a TLS JWKS server, and returns the private key, the server and
+// the server's CA certificate path. The server is closed when the test ends.
+func newTestRSAJWKSServer(t *testing.T) (*rsa.PrivateKey, *httptest.Server, string) {
+	t.Helper()
+
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
+	require.NoError(t, err)
+	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
+	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
+	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
+	keySet := jwk.NewSet()
+	require.NoError(t, keySet.AddKey(key))
+
+	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
+	t.Cleanup(jwksServer.Close)
+	return privateKey, jwksServer, caCertPath
+}
+
+// signTestRS256 signs claims with signer as an RS256 JWT whose kid is testKeyID.
+func signTestRS256(t *testing.T, signer *rsa.PrivateKey, claims jwt.MapClaims) string {
+	t.Helper()
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok.Header["kid"] = testKeyID
+	s, err := tok.SignedString(signer)
+	require.NoError(t, err)
+	return s
 }
 
 // createTestJWKSServer creates a test JWKS server with TLS and returns the server and CA cert path
@@ -2777,13 +2810,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusServiceUnavailable, rr.Code)
 		require.False(t, nextCalled)
+		require.False(t, marker.Denied, "a 503 is a service failure, not a refusal")
 	})
 
 	t.Run("returns 401 with WWW-Authenticate when provider refresh failed", func(t *testing.T) {
@@ -2799,7 +2833,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -2808,6 +2842,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		require.False(t, nextCalled)
 		wwwAuth := rr.Header().Get("WWW-Authenticate")
 		require.Contains(t, wwwAuth, `error="invalid_token"`)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 	})
 
 	t.Run("returns 401 when one of multiple providers fails refresh", func(t *testing.T) {
@@ -2870,13 +2905,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 					nextCalled = true
 				}))
 
-				req := httptest.NewRequest("GET", "/", nil)
+				req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 				req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 				rr := httptest.NewRecorder()
 				handler.ServeHTTP(rr, req)
 
 				require.Equal(t, http.StatusUnauthorized, rr.Code)
 				require.False(t, nextCalled, "next must not be called when the session holds no upstream access token")
+				require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 				wwwAuth := rr.Header().Get("WWW-Authenticate")
 				require.Contains(t, wwwAuth, `error="invalid_token"`)
 				require.Contains(t, wwwAuth,

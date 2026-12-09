@@ -56,7 +56,7 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "maxDelegationDepth": {
-                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 10 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=10\n+optional",
+                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 16 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=16\n+optional",
                         "type": "integer"
                     }
                 },
@@ -166,7 +166,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "registration_endpoint": {
-                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL used\ndirectly, bypassing discovery. Because no discovery is performed,\nserver-capability fields (token_endpoint_auth_methods_supported,\nscopes_supported) are unavailable on this code path; the caller is\nexpected to also supply AuthorizationEndpoint, TokenEndpoint, and an\nexplicit Scopes list on the parent OAuth2UpstreamRunConfig. Auth\nmethod falls back to the resolver's default (client_secret_basic).\n\nMutually exclusive with DiscoveryURL.",
+                        "description": "RegistrationEndpoint is the RFC 7591 registration endpoint URL.\n\nFor an OAuth2 upstream it is used directly, bypassing discovery.\nBecause no discovery is performed, server-capability fields\n(token_endpoint_auth_methods_supported, scopes_supported) are\nunavailable on this code path; the caller is expected to also supply\nAuthorizationEndpoint, TokenEndpoint, and an explicit Scopes list on\nthe parent OAuth2UpstreamRunConfig. Auth method falls back to the\nresolver's default (client_secret_basic).\n\nFor an OIDC upstream the client registers here, while the\nauthorization and token endpoints and the advertised auth methods come\nfrom the issuer's discovery document\n({issuer_url}/.well-known/openid-configuration). This endpoint replaces\nany registration_endpoint that document names.\n\nMutually exclusive with DiscoveryURL.",
                         "type": "string"
                     },
                     "registration_probe": {
@@ -402,7 +402,7 @@ const docTemplate = `{
             "authserver.JWTBearerIssuerPolicyRunConfig": {
                 "properties": {
                     "accepted_assertion_types": {
-                        "description": "AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes\nfor the canonical config path; unset accepts both jwt_bearer and id_jag.",
+                        "description": "AcceptedAssertionTypes mirrors JWTBearerGrantPolicy.AcceptedAssertionTypes\nfor the canonical config path; unset accepts both jwt_bearer and id_jag,\nand wag only when listed.",
                         "items": {
                             "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType"
                         },
@@ -422,12 +422,18 @@ const docTemplate = `{
                     "max_assertion_age": {
                         "type": "string"
                     },
+                    "single_tenant_issuer": {
+                        "type": "boolean"
+                    },
                     "subject_bindings": {
                         "items": {
                             "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding"
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "tenant_claim": {
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch"
                     }
                 },
                 "type": "object"
@@ -480,7 +486,7 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig"
                     },
                     "insecure_allow_http": {
-                        "description": "InsecureAllowHTTP permits plain-HTTP authorization and token endpoint URLs\nfor this upstream. Only for in-cluster development environments (e.g. an\nOAuth2 provider served over HTTP in a kind cluster) where TLS is not\navailable. Never set this in production.",
+                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs for this upstream. Only for in-cluster development\nenvironments (e.g. an OAuth2 provider served over HTTP in a kind cluster)\nwhere TLS is not available. Never set this in production.",
                         "type": "boolean"
                     },
                     "omit_scope_on_refresh": {
@@ -927,6 +933,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
+                        "description": "ActorMatcher is a CEL expression over the subject token's verified\nclaims map (bound as \"claims\") that authorizes a class of external\nactors alongside allowed_actors. An expression that does not compile,\nor falls outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep), fails validation.",
                         "type": "string"
                     },
                     "allow_may_act": {
@@ -977,19 +984,19 @@ const docTemplate = `{
                 "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it is read from its top-level access_token and\nrefresh_token.",
                         "type": "string"
                     },
                     "expires_in_path": {
-                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token. When nothing is at the path, the\ntop-level expires_in is used.",
                         "type": "string"
                     },
                     "refresh_token_path": {
-                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. When the access token is found\nat its path, a refresh token missing at this path is left unset rather\nthan taken from the top level of the response.",
                         "type": "string"
                     },
                     "scope_path": {
-                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").\nWhen nothing is at the path, the top-level scope is used.",
                         "type": "string"
                     }
                 },
@@ -1010,6 +1017,10 @@ const docTemplate = `{
                     },
                     "oidc_config": {
                         "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
+                    },
+                    "required": {
+                        "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior. False lets an \"oidc\" upstream\nother than the first start unavailable while its discovery is retried in\nthe background; see \"Optional Upstreams at Startup\" in\ndocs/arch/10-virtual-mcp-architecture.md.",
+                        "type": "boolean"
                     },
                     "type": {
                         "description": "Type specifies the provider type: \"oidc\" or \"oauth2\".",
@@ -1067,69 +1078,6 @@ const docTemplate = `{
                     },
                     "http_method": {
                         "description": "HTTPMethod is the HTTP method to use for the userinfo request.\nIf not specified, defaults to GET.",
-                        "type": "string"
-                    }
-                },
-                "type": "object"
-            },
-            "awssts.Config": {
-                "description": "AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services",
-                "properties": {
-                    "fallback_role_arn": {
-                        "description": "FallbackRoleArn is the IAM role ARN to assume when no role mapping matches.",
-                        "type": "string"
-                    },
-                    "region": {
-                        "description": "Region is the AWS region for STS and SigV4 signing.",
-                        "type": "string"
-                    },
-                    "role_claim": {
-                        "description": "RoleClaim is the JWT claim to use for role mapping (default: \"groups\").",
-                        "type": "string"
-                    },
-                    "role_mappings": {
-                        "description": "RoleMappings maps JWT claim values to IAM roles with priority.",
-                        "items": {
-                            "$ref": "#/components/schemas/awssts.RoleMapping"
-                        },
-                        "type": "array",
-                        "uniqueItems": false
-                    },
-                    "service": {
-                        "description": "Service is the AWS service name for SigV4 signing (default: \"aws-mcp\").",
-                        "type": "string"
-                    },
-                    "session_duration": {
-                        "description": "SessionDuration is the duration in seconds for assumed role credentials (default: 3600).",
-                        "type": "integer"
-                    },
-                    "session_name_claim": {
-                        "description": "SessionNameClaim is the JWT claim to use for role session name (default: \"sub\").",
-                        "type": "string"
-                    },
-                    "subject_provider_name": {
-                        "description": "SubjectProviderName identifies which upstream provider's access token to use\nfor STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer\ntoken from the incoming HTTP request is used.",
-                        "type": "string"
-                    }
-                },
-                "type": "object"
-            },
-            "awssts.RoleMapping": {
-                "properties": {
-                    "claim": {
-                        "description": "Claim is the simple claim value to match (e.g., group name).\nInternally compiles to a CEL expression: \"\u003cclaim_value\u003e\" in claims[\"\u003crole_claim\u003e\"]\nMutually exclusive with Matcher.",
-                        "type": "string"
-                    },
-                    "matcher": {
-                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nMutually exclusive with Claim.",
-                        "type": "string"
-                    },
-                    "priority": {
-                        "description": "Priority determines selection order (lower number = higher priority).\nWhen multiple mappings match, the one with the lowest priority is selected.\nWhen nil (omitted), the mapping has the lowest possible priority, and\nconfiguration order acts as tie-breaker via stable sort.",
-                        "type": "integer"
-                    },
-                    "role_arn": {
-                        "description": "RoleArn is the IAM role ARN to assume when this mapping matches.",
                         "type": "string"
                     }
                 },
@@ -1222,6 +1170,69 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "github_com_stacklok_toolhive_pkg_auth_awssts.Config": {
+                "description": "AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services",
+                "properties": {
+                    "fallback_role_arn": {
+                        "description": "FallbackRoleArn is the IAM role ARN to assume when no role mapping matches.",
+                        "type": "string"
+                    },
+                    "region": {
+                        "description": "Region is the AWS region for STS and SigV4 signing.",
+                        "type": "string"
+                    },
+                    "role_claim": {
+                        "description": "RoleClaim is the JWT claim to use for role mapping (default: \"groups\").",
+                        "type": "string"
+                    },
+                    "role_mappings": {
+                        "description": "RoleMappings maps JWT claim values to IAM roles with priority.",
+                        "items": {
+                            "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "service": {
+                        "description": "Service is the AWS service name for SigV4 signing (default: \"aws-mcp\").",
+                        "type": "string"
+                    },
+                    "session_duration": {
+                        "description": "SessionDuration is the duration in seconds for assumed role credentials (default: 3600).",
+                        "type": "integer"
+                    },
+                    "session_name_claim": {
+                        "description": "SessionNameClaim is the JWT claim to use for role session name (default: \"sub\").",
+                        "type": "string"
+                    },
+                    "subject_provider_name": {
+                        "description": "SubjectProviderName identifies which upstream provider's access token to use\nfor STS AssumeRoleWithWebIdentity. Used by vMCP only. When empty, the bearer\ntoken from the incoming HTTP request is used.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "github_com_stacklok_toolhive_pkg_auth_awssts.RoleMapping": {
+                "properties": {
+                    "claim": {
+                        "description": "Claim is the simple claim value to match (e.g., group name).\nInternally compiles to a CEL expression: \"\u003cclaim_value\u003e\" in claims[\"\u003crole_claim\u003e\"]\nMutually exclusive with Matcher.",
+                        "type": "string"
+                    },
+                    "matcher": {
+                        "description": "Matcher is a CEL expression for complex matching against JWT claims.\nThe expression has access to a \"claims\" variable containing all JWT claims.\nExamples:\n  - \"admins\" in claims[\"groups\"]\n  - claims[\"sub\"] == \"user123\" \u0026\u0026 !(\"act\" in claims)\nAn expression outside the shape rules described in\ndocs/arch/17-token-exchange-delegation.md (macros range only over\nclaims fields, no empty [] or {} literals, nesting at most 24 levels\ndeep) is rejected when the role mapper is built.\nMutually exclusive with Claim.",
+                        "type": "string"
+                    },
+                    "priority": {
+                        "description": "Priority determines selection order (lower number = higher priority).\nWhen multiple mappings match, the one with the lowest priority is selected.\nWhen nil (omitted), the mapping has the lowest possible priority, and\nconfiguration order acts as tie-breaker via stable sort.",
+                        "type": "integer"
+                    },
+                    "role_arn": {
+                        "description": "RoleArn is the IAM role ARN to assume when this mapping matches.",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config": {
                 "description": "UpstreamSwapConfig contains configuration for upstream token swap middleware.\nWhen set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs\nfor upstream IdP tokens before forwarding requests to the MCP server.",
                 "properties": {
@@ -1243,17 +1254,42 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerAssertionType": {
                 "enum": [
                     "jwt_bearer",
-                    "id_jag"
+                    "id_jag",
+                    "wag"
                 ],
                 "type": "string",
                 "x-enum-varnames": [
                     "JWTBearerAssertionTypeJWTBearer",
-                    "JWTBearerAssertionTypeIDJAG"
+                    "JWTBearerAssertionTypeIDJAG",
+                    "JWTBearerAssertionTypeWAG"
                 ]
+            },
+            "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch": {
+                "description": "TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields\nof the same names for the canonical config path.",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "value": {
+                        "type": "string"
+                    }
+                },
+                "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerSubjectBinding": {
                 "properties": {
                     "allowed_resources": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
                         "items": {
                             "type": "string"
                         },
@@ -1893,7 +1929,7 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_runner.RunConfig": {
                 "properties": {
                     "additional_middleware_configs": {
-                        "description": "AdditionalMiddlewareConfigs carries pre-built middleware configs injected by\nexternal-auth handlers (reached via *[]RunConfigBuilderOption) rather than\nderived from typed RunConfig fields. PopulateMiddlewareConfigs splices these\ninto the chain in the backend-egress group — after auth and before recovery —\ninstead of discarding them. Upstream carries these configs verbatim and never\ninspects their parameters; the middleware type identity (e.g. an enterprise\nauth type) is supplied by the caller via types.MiddlewareConfig.Type.\n\nEach entry's Type is expected to be a NEW egress middleware type (e.g. OBO),\nnot one already produced from a typed RunConfig field (auth, authz, audit,\ntokenExchange, awssts, …). Dispatch in the proxyrunner is purely by Type\nstring, so an injected Type that shadows a typed-field type would add a\nsecond instance of that middleware to the chain; the seam does not validate\nagainst this.",
+                        "description": "AdditionalMiddlewareConfigs carries pre-built middleware configs injected by\nexternal-auth handlers (reached via *[]RunConfigBuilderOption) rather than\nderived from typed RunConfig fields. PopulateMiddlewareConfigs splices these\ninto the chain in the backend-egress group — after auth and before recovery —\ninstead of discarding them. The RunConfig carries these configs verbatim and\nnever inspects their parameters; the middleware type identity (e.g. \"obo\")\nis supplied by the caller via types.MiddlewareConfig.Type.\n\nEach entry's Type is expected to be a NEW egress middleware type (e.g. OBO),\nnot one already produced from a typed RunConfig field (auth, authz, audit,\ntokenExchange, awssts, …). Dispatch in the proxyrunner is purely by Type\nstring, so an injected Type that shadows a typed-field type would add a\nsecond instance of that middleware to the chain; the seam does not validate\nagainst this.",
                         "items": {
                             "$ref": "#/components/schemas/types.MiddlewareConfig"
                         },
@@ -1927,7 +1963,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "aws_sts_config": {
-                        "$ref": "#/components/schemas/awssts.Config"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.Config"
                     },
                     "base_name": {
                         "description": "BaseName is the base name used for the container (without prefixes)",
@@ -3458,12 +3494,16 @@ const docTemplate = `{
             "pkg_api_v1.buildPluginRequest": {
                 "description": "Request to build a plugin from a local directory",
                 "properties": {
+                    "force": {
+                        "description": "Force overwrites an existing local tag even if it points to a different plugin or non-local artifact",
+                        "type": "boolean"
+                    },
                     "path": {
                         "description": "Path to the plugin definition directory",
                         "type": "string"
                     },
                     "tag": {
-                        "description": "OCI tag for the built artifact",
+                        "description": "Tag or OCI reference for the built artifact (bare tags are scoped to \u003cname\u003e:\u003ctag\u003e)",
                         "type": "string"
                     }
                 },
@@ -3472,12 +3512,16 @@ const docTemplate = `{
             "pkg_api_v1.buildSkillRequest": {
                 "description": "Request to build a skill from a local directory",
                 "properties": {
+                    "force": {
+                        "description": "Force overwrites an existing local tag even if it points to a different skill or non-local artifact",
+                        "type": "boolean"
+                    },
                     "path": {
                         "description": "Path to the skill definition directory",
                         "type": "string"
                     },
                     "tag": {
-                        "description": "OCI tag for the built artifact",
+                        "description": "Tag or OCI reference for the built artifact (bare tags are scoped to \u003cname\u003e:\u003ctag\u003e)",
                         "type": "string"
                     }
                 },
@@ -3958,7 +4002,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -5943,15 +5987,28 @@ const docTemplate = `{
                 },
                 "type": "object"
             },
+            "tokenexchange.JWTBearerClaimMatch": {
+                "description": "TenantClaim names this server's tenant at a shared agent platform. A WAG\nmust carry it as a JSON string exactly equal to Value (case-sensitive, no\ntrimming; arrays and non-strings never match) before any binding is\nevaluated. Only for accepted_assertion_types of exactly [wag]. A policy\nthat lists wag sets exactly one of TenantClaim and SingleTenantIssuer.",
+                "properties": {
+                    "name": {
+                        "type": "string"
+                    },
+                    "value": {
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
             "tokenexchange.JWTBearerGrantPolicy": {
                 "description": "JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.\nIt accepts assertions from this issuer without client authentication and\nlimits their maximum age, subjects, and RFC 8707 resources. It is\nindependent from RFC 8693 delegation policy.\n\nThis legacy field is deprecated; configure RFC 7523 policy under\ninbound_grants.jwt_bearer.issuer_policies.",
                 "properties": {
                     "accepted_assertion_types": {
-                        "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See\ndocs/arch/17-token-exchange-delegation.md.",
+                        "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. wag is opt-in only and\nnever part of the default; listing it triggers the same issuer-audience\nrule, and listing it together with jwt_bearer requires an empty\nAcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require\naccepted_assertion_types of exactly [wag]. A policy that lists wag must set\nexactly one of TenantClaim and SingleTenantIssuer. See\ndocs/arch/17-token-exchange-delegation.md.",
                         "items": {
                             "enum": [
                                 "jwt_bearer",
-                                "id_jag"
+                                "id_jag",
+                                "wag"
                             ],
                             "type": "string"
                         },
@@ -5959,7 +6016,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "accepted_audiences": {
-                        "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. When empty, the plain\nJWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts\nthe token endpoint and this server's issuer identifier, unless the issuer\nis also an allowed resource audience. A configured list replaces both\ndefaults. The plain JWT-bearer grant accepts a multi-valued \"aud\" when\none value matches; the ID-JAG grant refuses any \"aud\" array with more\nthan one value.",
+                        "description": "AcceptedAudiences is the set of \"this AS\" identity strings an\nassertion's \"aud\" claim must intersect — e.g. to support migrating\nthis server's issuer/token-endpoint URL, or exposing it under more\nthan one valid name. Each value uniquely identifies this\nauthorization server for this grant; it is NOT a resource/API\nidentifier — a bare resource audience is deliberately not accepted\nhere, that would let any RFC 8707 resource-scoped token satisfy the\ngrant instead of only tokens minted for this AS. When empty, the plain\nJWT-bearer grant accepts the token endpoint, and the ID-JAG and WAG\ngrants accept the token endpoint and this server's issuer identifier,\nunless the issuer is also an allowed resource audience. A configured\nlist replaces those defaults for every enabled assertion form, plain\nincluded, and must be empty when both jwt_bearer and wag are listed.\nThe plain JWT-bearer grant accepts a multi-valued \"aud\" when one value\nmatches; the ID-JAG and WAG grants refuse any \"aud\" array with more\nthan one value.",
                         "items": {
                             "type": "string"
                         },
@@ -5969,12 +6026,19 @@ const docTemplate = `{
                     "max_assertion_age": {
                         "type": "string"
                     },
+                    "single_tenant_issuer": {
+                        "description": "SingleTenantIssuer states that the issuer signs WAGs for this server's\ntenant only, so no claim is required. It changes no redemption behaviour.",
+                        "type": "boolean"
+                    },
                     "subject_bindings": {
                         "items": {
                             "$ref": "#/components/schemas/tokenexchange.JWTBearerSubjectBinding"
                         },
                         "type": "array",
                         "uniqueItems": false
+                    },
+                    "tenant_claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
                     }
                 },
                 "type": "object"
@@ -5982,6 +6046,17 @@ const docTemplate = `{
             "tokenexchange.JWTBearerSubjectBinding": {
                 "properties": {
                     "allowed_resources": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
+                    "claim": {
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
                         "items": {
                             "type": "string"
                         },
@@ -6001,7 +6076,7 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "actor_matcher": {
-                        "description": "ActorMatcher is an admin-authored CEL expression evaluated against the\ncomplete signature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors; a syntax or type error\nfails configuration validation. An expression that compiles but does\nnot return bool is NOT caught at that point, though — it compiles\nsuccessfully and is only rejected the first time it is evaluated\nagainst a real token, denying that token (and every one after it, since\nthe expression will never return bool). Any other runtime evaluation\nerror denies the token the same way.",
+                        "description": "ActorMatcher is a CEL expression evaluated against the complete\nsignature-verified JWT claims map as \"claims\". A true result\nauthorizes delegation alongside AllowedActors. A syntax or type error\nfails configuration validation, as does an expression outside the\nshape rules described in docs/arch/17-token-exchange-delegation.md\n(macros range only over claims fields, no empty [] or {} literals,\nnesting at most 24 levels deep). An expression that\ncompiles but does not return bool is NOT caught at that point,\nthough — it compiles successfully and is only rejected the first time\nit is evaluated against a real token, denying that token (and every\none after it, since the expression will never return bool). Any other\nruntime evaluation error denies the token the same way.",
                         "type": "string"
                     },
                     "allow_may_act": {
@@ -6075,7 +6150,7 @@ const docTemplate = `{
                 "description": "PerUser token bucket configuration for this tool.\n+optional",
                 "properties": {
                     "maxTokens": {
-                        "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1",
+                        "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2147483647",
                         "type": "integer"
                     },
                     "refillPeriod": {
@@ -6224,7 +6299,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "v1.Duration": {
-                "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required",
+                "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required\n+kubebuilder:validation:Type=string\n+kubebuilder:validation:Pattern=` + "`" + `^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$` + "`" + `\n+kubebuilder:validation:XValidation:rule=\"duration(self) \u003e duration('0s')\",message=\"refillPeriod must be a positive duration\"",
                 "type": "object"
             },
             "v1beta1.RateLimitConfig": {
@@ -7021,6 +7096,16 @@ const docTemplate = `{
                         },
                         "description": "Bad Request"
                     },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -7071,10 +7156,10 @@ const docTemplate = `{
         },
         "/api/v1beta/plugins/builds/{tag}": {
             "delete": {
-                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store",
+                "description": "Remove a locally-built OCI plugin artifact and its blobs from the local store.\nThe path parameter may contain slashes (e.g. org/plugin:v1), matched via wildcard route /builds/*.",
                 "parameters": [
                     {
-                        "description": "Artifact tag",
+                        "description": "Artifact tag or reference (may contain '/')",
                         "in": "path",
                         "name": "tag",
                         "required": true,
@@ -7093,6 +7178,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "No Content"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Bad Request"
                     },
                     "404": {
                         "content": {
@@ -7165,6 +7260,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Unauthorized (registry refused credentials)"
+                    },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
                     },
                     "404": {
                         "content": {
@@ -8728,7 +8833,17 @@ const docTemplate = `{
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {
@@ -8821,6 +8936,16 @@ const docTemplate = `{
                         },
                         "description": "Bad Request"
                     },
+                    "409": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Conflict"
+                    },
                     "500": {
                         "content": {
                             "application/json": {
@@ -8871,10 +8996,10 @@ const docTemplate = `{
         },
         "/api/v1beta/skills/builds/{tag}": {
             "delete": {
-                "description": "Remove a locally-built OCI skill artifact and its blobs from the local store",
+                "description": "Remove a locally-built OCI skill artifact and its blobs from the local store.\nThe path parameter may contain slashes (e.g. org/skill:v1), matched via wildcard route /builds/*.",
                 "parameters": [
                     {
-                        "description": "Artifact tag",
+                        "description": "Artifact tag or reference (may contain '/')",
                         "in": "path",
                         "name": "tag",
                         "required": true,
@@ -8893,6 +9018,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "No Content"
+                    },
+                    "400": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Bad Request"
                     },
                     "404": {
                         "content": {
@@ -8965,6 +9100,16 @@ const docTemplate = `{
                             }
                         },
                         "description": "Unauthorized (registry refused credentials)"
+                    },
+                    "403": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Forbidden (browser request from another site, per Sec-Fetch-Site)"
                     },
                     "404": {
                         "content": {

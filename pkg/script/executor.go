@@ -6,6 +6,7 @@ package script
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -25,6 +26,14 @@ type executor struct {
 
 // Execute runs a Starlark script against the bound tools.
 func (e *executor) Execute(ctx context.Context, script string, data map[string]interface{}) (*mcp.CallToolResult, error) {
+	if e.config.Sandbox != nil {
+		var stats Stats
+		if e.config.OnStats != nil {
+			defer func() { e.config.OnStats(stats) }()
+		}
+		return e.config.Sandbox.execute(ctx, e.tools, e.config, script, data, &stats)
+	}
+
 	var stats *core.Stats
 	if e.config.OnStats != nil {
 		stats = &core.Stats{}
@@ -51,7 +60,7 @@ func (e *executor) Execute(ctx context.Context, script string, data map[string]i
 		globals[k] = sv
 	}
 
-	result, err := core.ExecuteWithStats(script, globals, e.config.StepLimit, stats)
+	result, err := core.ExecuteWithStats(ctx, script, globals, e.config.StepLimit, stats)
 	if err != nil {
 		return nil, err
 	}
@@ -75,12 +84,18 @@ func (e *executor) buildGlobals(ctx context.Context) starlark.StringDict {
 		}
 	}
 
-	return builtins.Build(ctx, defs, e.config.StepLimit, e.config.ParallelMax)
+	return builtins.Build(ctx, defs, e.config.ParallelMax)
 }
 
 // buildResult converts a core.ExecuteResult into an mcp.CallToolResult.
 func buildResult(execResult *core.ExecuteResult) (*mcp.CallToolResult, error) {
-	goVal := conversions.StarlarkToGo(execResult.Value)
+	goVal, err := conversions.StarlarkResultToGo(execResult.Value)
+	if errors.Is(err, conversions.ErrResultTooLarge) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("script result: %w", err)
+	}
 
 	resultJSON, err := json.Marshal(goVal)
 	if err != nil {

@@ -1375,15 +1375,7 @@ func TestTransparentProxy_RemoteServerFailure_ConnectionRefused(t *testing.T) {
 
 	tracker, callback := newCallbackTracker()
 
-	// Create a server, get its URL, then close it immediately
-	// This simulates a server that was running but then stopped
-	tempServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	serverURL := tempServer.URL
-	tempServer.Close() // Close immediately - connection will be refused
-
-	proxy, ctx, cancel := setupRemoteProxyTest(t, serverURL, callback)
+	proxy, ctx, cancel := setupRemoteProxyTest(t, unreachableURL, callback)
 	defer cancel()
 	defer func() { _ = proxy.Stop(ctx) }()
 

@@ -458,3 +458,46 @@ func TestRequestID(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveRequestID(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, query string
+		headers     []string
+		want        string
+		valid       bool
+	}{
+		{"no carrier", "", nil, "", true},
+		{"header", "", []string{"id"}, "id", true},
+		{"sessionId", "?sessionId=id", nil, "id", true},
+		{"sessionid", "?sessionid=id", nil, "id", true},
+		{"session_id", "?session_id=id", nil, "id", true},
+		{"spellings agree", "?sessionId=id&session_id=id", []string{"id"}, "id", true},
+		{"spellings conflict", "?sessionId=id&session_id=other", nil, "", false},
+		{"header conflicts with a spelling", "?session_id=other", []string{"id"}, "", false},
+		{"case variant beside a spelling", "?session_id=id&SessionId=other", nil, "", false},
+		{"case variant alone", "?SESSION_ID=id", nil, "", false},
+		{"unrelated key", "?session=other&sessionId=id", nil, "id", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodPost, "/messages"+tc.query, nil)
+			req.Header[http.CanonicalHeaderKey("Mcp-Session-Id")] = tc.headers
+			got, err := ResolveRequestID(req)
+			if !tc.valid {
+				require.ErrorIs(t, err, ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestQueryKeysReturnsACopy(t *testing.T) {
+	t.Parallel()
+	got := QueryKeys()
+	require.Equal(t, []string{"sessionId", "sessionid", "session_id"}, got)
+	got[0] = "changed"
+	require.Equal(t, "sessionId", QueryKeys()[0])
+}

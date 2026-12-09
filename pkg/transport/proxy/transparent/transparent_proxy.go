@@ -32,6 +32,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/bodylimit"
+	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/healthcheck"
 	"github.com/stacklok/toolhive/pkg/mcp"
@@ -111,6 +112,10 @@ type TransparentProxy struct {
 
 	// stripConsentCookie prevents remembered-consent cookies (__Host-thv_consent_*) from reaching the backend.
 	stripConsentCookie bool
+
+	// ingressToken is sent in runtime.IngressTokenHeader on every request to
+	// the target (see WithIngressToken). Never log it.
+	ingressToken string
 
 	// Callback when the health check failure threshold is reached
 	onHealthCheckFailed types.HealthCheckFailedCallback
@@ -255,6 +260,39 @@ func WithStripConsentCookie() Option {
 	return func(p *TransparentProxy) {
 		p.stripConsentCookie = true
 	}
+}
+
+// WithIngressToken makes the proxy send token in runtime.IngressTokenHeader on
+// every request to the target, including health checks and session
+// re-initialization. The ingress proxy of a network-isolated workload refuses
+// requests without it, so only this proxy runner can use the ingress.
+func WithIngressToken(token string) Option {
+	return func(p *TransparentProxy) {
+		p.ingressToken = token
+	}
+}
+
+// upstreamTransport returns the round tripper for every request to the target:
+// http.DefaultTransport, wrapped to add the ingress token when one is set.
+func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
+	if p.ingressToken == "" {
+		return http.DefaultTransport
+	}
+	return &ingressTokenTransport{base: http.DefaultTransport, token: p.ingressToken}
+}
+
+// ingressTokenTransport sets the ingress token header on a copy of each
+// request, overwriting any value a client supplied.
+type ingressTokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *ingressTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(runtime.IngressTokenHeader, t.token)
+	return t.base.RoundTrip(out)
 }
 
 // WithStateless configures the proxy for stateless streamable-HTTP servers.
@@ -472,9 +510,9 @@ func NewTransparentProxyWithOptions(
 	if enableHealthCheck {
 		healthCheckURL := proxy.healthCheckURL()
 		if proxy.stateless {
-			mcpPinger = NewStatelessMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newStatelessMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		} else {
-			mcpPinger = NewMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		}
 		// monitorHealth pings the backend on its own schedule, and /health answers
 		// from its last result, so a slow backend cannot hold a probe past its timeout.
@@ -531,8 +569,21 @@ func (p *TransparentProxy) serverInitialized() bool {
 	return p.isServerInitialized.Load()
 }
 
-// nolint:gocyclo // This function handles multiple request types and is complex by design
+// RoundTrip forwards req to the backend (see roundTripUpstream) and refuses an
+// event-stream answer to a request method that has no use for one (see
+// refuseUnexpectedEventStream). The check covers every response roundTripUpstream
+// returns, including those of the recovery replay paths, and runs before
+// ReverseProxy writes any of it to the client.
 func (t *tracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.roundTripUpstream(req)
+	if err != nil || resp == nil {
+		return resp, err
+	}
+	return t.refuseUnexpectedEventStream(req, resp), nil
+}
+
+// nolint:gocyclo // This function handles multiple request types and is complex by design
+func (t *tracingTransport) roundTripUpstream(req *http.Request) (*http.Response, error) {
 	// Always rewrite Host header to match the target URL to avoid "Invalid Host" errors
 	// from backends with strict host validation (e.g., Django ALLOWED_HOSTS, FastAPI TrustedHostMiddleware).
 	// Without this, the backend receives the proxy's Host header (e.g., Kubernetes service DNS name)
@@ -1261,7 +1312,7 @@ func (p *TransparentProxy) Start(ctx context.Context) error {
 		},
 	}
 
-	proxy.Transport = newTracingTransport(http.DefaultTransport, p)
+	proxy.Transport = newTracingTransport(p.upstreamTransport(), p)
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		return p.modifyResponse(resp)
 	}
@@ -1813,11 +1864,34 @@ func rejectConnectionNamedHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// methodGate wraps a handler to reject GET, HEAD, and DELETE requests with 405
-// when the proxy is running stateless (--stateless) or the request is tagged
-// with the Modern (stateless-only) MCP-Protocol-Version: neither has any
-// protocol use for GET/HEAD/DELETE, since Modern is unary request/response
-// over POST only.
+// proxiedMethods are the HTTP methods methodGate lets through to the
+// middleware chain and the backend. Matching is case-sensitive: Go forwards a
+// method such as "get" verbatim, and middleware that key on the exact method
+// (the authorization stream filter, for one) would not recognize it.
+var proxiedMethods = map[string]struct{}{
+	http.MethodGet:     {},
+	http.MethodPost:    {},
+	http.MethodDelete:  {},
+	http.MethodOptions: {},
+	http.MethodHead:    {},
+}
+
+// methodGate wraps a handler to reject, with 405 and an Allow header, every
+// request whose method the proxied MCP transport has no use for:
+//
+//   - A method other than exactly GET, POST, DELETE, OPTIONS or HEAD. The
+//     method is matched case-sensitively, so "get" is rejected rather than
+//     forwarded as a method that middleware keyed on GET would not see.
+//   - DELETE when the proxy fronts the legacy HTTP+SSE transport, which has no
+//     session-termination request.
+//   - GET, HEAD, and DELETE when the proxy is running stateless (--stateless)
+//     or the request is tagged with the Modern (stateless-only)
+//     MCP-Protocol-Version: neither has any protocol use for them, since
+//     Modern is unary request/response over POST only.
+//
+// A backend that serves its event stream without checking the method would
+// otherwise answer a rejected method with that stream, and the stream would
+// reach the client without passing the middleware that act on GET streams.
 //
 // This check runs outermost, before auth and any other middleware: a method
 // rejection needs no identity and reveals nothing auth-gated. It is
@@ -1825,15 +1899,40 @@ func rejectConnectionNamedHeaders(next http.Handler) http.Handler {
 // must not call mcp.ClassifyRevision (which requires a body) or consume the
 // body in any way — doing so would break the body for downstream handlers.
 //
-// HEAD is blocked alongside GET because HEAD is semantically a GET without a
-// response body; a server that cannot handle GET will not handle HEAD either.
+// HEAD is blocked alongside GET in stateless mode because HEAD is semantically
+// a GET without a response body; a server that cannot handle GET will not
+// handle HEAD either.
+//
+// The gate wraps only the backend-forwarding handler. The local routes mounted
+// beside it (prefix handlers, /health, /metrics and /.well-known/) keep their
+// own method handling.
 func (p *TransparentProxy) methodGate(next http.Handler) http.Handler {
+	legacySSE := p.transportType == types.TransportTypeSSE.String()
+	allowed := func() string {
+		if legacySSE {
+			return "GET, HEAD, POST, OPTIONS"
+		}
+		return "GET, HEAD, POST, DELETE, OPTIONS"
+	}()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		isGateableMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
 		isModern := r.Header.Get("MCP-Protocol-Version") == mcp.MCPVersionModern
-		if isGateableMethod && (p.stateless || isModern) {
+		postOnly := p.stateless || isModern
+		isGateableMethod := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodDelete
+		if isGateableMethod && postOnly {
 			w.Header().Set("Allow", "POST, OPTIONS")
 			http.Error(w, "method not allowed: server is stateless / stateless MCP revision (POST only)", http.StatusMethodNotAllowed)
+			return
+		}
+		if _, ok := proxiedMethods[r.Method]; !ok || (legacySSE && r.Method == http.MethodDelete) {
+			// A caller can send this at request rate, so it is logged at DEBUG.
+			slog.Debug("rejecting request with a method the proxy does not forward",
+				"method", r.Method, "path", r.URL.Path)
+			if postOnly {
+				w.Header().Set("Allow", "POST, OPTIONS")
+			} else {
+				w.Header().Set("Allow", allowed)
+			}
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		next.ServeHTTP(w, r)

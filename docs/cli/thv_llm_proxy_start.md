@@ -18,6 +18,11 @@ Start the LLM gateway localhost proxy
 Start a localhost reverse proxy that injects fresh OIDC tokens for AI tools
 that only accept static API keys (e.g. Cursor).
 
+The proxy serves local programs only. It answers HTTP 403, without fetching a
+token, to requests a web browser sends (any Origin header, or a Sec-Fetch-Site
+header of cross-site or same-site) and to requests whose Host header is not a
+loopback name.
+
 The proxy runs in the foreground and blocks until interrupted (Ctrl+C).
 To run it in the background, use your shell or a process manager:
 

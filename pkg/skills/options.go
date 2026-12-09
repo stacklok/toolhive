@@ -28,7 +28,8 @@ type InstallOptions struct {
 	// Clients lists target clients (e.g., "claude-code"). Empty means every
 	// skill-supporting client detected on this host.
 	Clients []string `json:"clients,omitempty"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force bool `json:"force,omitempty"`
 	// ProjectRoot is the project root path for project-scoped installs.
 	ProjectRoot string `json:"project_root,omitempty"`
@@ -87,6 +88,17 @@ type InstallOptions struct {
 	// normal "same digest means content is already correct" fast path must
 	// not apply. Internal use only — NOT exposed via HTTP API.
 	SyncRestore bool `json:"-"`
+	// RequiresMode is the toolhive.requires-mode the artifact's SKILL.md
+	// declares, read when the artifact is fetched, so a user-scope install
+	// reads SKILL.md back from disk only when it embeds. Internal use only —
+	// NOT exposed via HTTP API.
+	RequiresMode RequiresMode `json:"-"`
+	// FormerEmbedded is the trust state the lock recorded for the embedded
+	// dependencies of RequiredByParent, which now installs them as siblings.
+	// The entry whose Name matches the resolved skill is enforced when no
+	// top-level entry pins it yet. Internal use only — NOT exposed via HTTP
+	// API.
+	FormerEmbedded []EmbeddedTrust `json:"-"`
 	// RefreshMetadata updates the installed record when content is already at
 	// the requested digest and no client needs extraction. Upgrade sets it
 	// when an explicitly allowed resolved-reference change must be persisted.
@@ -260,8 +272,14 @@ type ValidationResult struct {
 type BuildOptions struct {
 	// Path is the local directory path containing the skill definition.
 	Path string `json:"path"`
-	// Tag is the OCI tag to use for the built artifact.
+	// Tag is the OCI tag or reference to use for the built artifact. Bare tags
+	// (e.g. "v1.0.0") are scoped to "<skill-name>:<tag>"; name:tag,
+	// org/name[:tag], and registry-qualified references are also accepted.
 	Tag string `json:"tag,omitempty"`
+	// Force overwrites an existing local tag even if it points to a different
+	// skill or a non-local artifact. Retagging the same skill succeeds without
+	// Force.
+	Force bool `json:"force,omitempty"`
 }
 
 // BuildResult contains the outcome of a Build operation.

@@ -487,12 +487,10 @@ func TestExchanger_ExchangeToken_BodyReadFailureIsTransient(t *testing.T) {
 func TestExchanger_ExchangeToken_TransientOnTransportFailure(t *testing.T) {
 	t.Parallel()
 
-	// A server that is closed immediately forces a dial failure.
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	authority := srv.URL
-	srv.Close()
-
-	ex := newTestExchanger(t, authority)
+	// Port 1 refuses connections, forcing a dial failure. A closed test
+	// server's URL would not: a parallel test's server can be given the freed
+	// port before the dial.
+	ex := newTestExchanger(t, "http://127.0.0.1:1")
 	_, err := ex.ExchangeToken(t.Context(), testUserToken, testAudience)
 
 	require.Error(t, err)

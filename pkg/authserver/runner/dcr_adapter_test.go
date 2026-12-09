@@ -171,7 +171,7 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 		ClientSecret:            "dcr-issued-secret",
 		TokenEndpointAuthMethod: "client_secret_basic",
 	}
-	out := applyResolutionToOAuth2Config(cfg, res)
+	out := applyResolutionToOAuth2Config(cfg, &dcr.Request{}, res)
 	assert.Equal(t, "dcr-issued-secret", out.ClientSecret)
 	// The negotiated auth method must be carried through so newBaseOAuth2Provider
 	// presents credentials the way the upstream registered the client (issue #5865).
@@ -180,8 +180,57 @@ func TestApplyResolutionToOAuth2Config(t *testing.T) {
 	assert.Equal(t, "", cfg.TokenEndpointAuthMethod, "caller's cfg must not be mutated")
 
 	// nil resolution is a no-op rather than a crash.
-	unchanged := applyResolutionToOAuth2Config(cfg, nil)
+	unchanged := applyResolutionToOAuth2Config(cfg, nil, nil)
 	assert.Equal(t, cfg, unchanged)
+}
+
+// TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied pins that a
+// token endpoint left to discovery keeps the operator-configured dial policy
+// only when it shares an authority with the request's DiscoveryURL or
+// RegistrationEndpoint, the test dcr.verifyViaTokenEndpoint applies. A token
+// endpoint the operator configured is never marked.
+func TestApplyResolutionToOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	const discoveryURL = "http://127.0.0.1:18001/.well-known/oauth-authorization-server"
+	tests := map[string]struct {
+		req          *dcr.Request
+		endpoint     string
+		wantSupplied bool
+	}{
+		"discovered on another loopback authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18002/token", wantSupplied: true,
+		},
+		"discovered on the discovery authority": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL},
+			endpoint: "http://127.0.0.1:18001/token",
+		},
+		"discovered on the registration endpoint authority": {
+			req:      &dcr.Request{RegistrationEndpoint: "https://idp.example.com/register"},
+			endpoint: "https://idp.example.com/token",
+		},
+		"discovered on another public authority": {
+			req:      &dcr.Request{DiscoveryURL: "https://idp.example.com/.well-known/oauth-authorization-server"},
+			endpoint: "https://tokens.example.com/token", wantSupplied: true,
+		},
+		"configured by the operator": {
+			req:      &dcr.Request{DiscoveryURL: discoveryURL, TokenEndpoint: "http://127.0.0.1:18002/token"},
+			endpoint: "http://127.0.0.1:18002/token",
+		},
+		"nil request": {
+			endpoint: "http://127.0.0.1:18001/token", wantSupplied: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := upstream.OAuth2Config{TokenEndpoint: tc.endpoint}
+			out := applyResolutionToOAuth2Config(cfg, tc.req, &dcr.Resolution{ClientID: "c", TokenEndpoint: tc.endpoint})
+			assert.Equal(t, tc.wantSupplied, out.TokenEndpointServerSupplied)
+			assert.False(t, cfg.TokenEndpointServerSupplied, "caller's cfg must not be mutated")
+		})
+	}
 }
 
 // TestDCRResolution_PreservesOmitScopeOnRefresh pins that a DCR-registered
@@ -219,7 +268,7 @@ func TestDCRResolution_PreservesOmitScopeOnRefresh(t *testing.T) {
 	}, false)
 	require.NoError(t, err)
 
-	out := applyResolutionToOAuth2Config(*cfg, res)
+	out := applyResolutionToOAuth2Config(*cfg, &dcr.Request{}, res)
 	assert.True(t, out.OmitScopeOnRefresh)
 	assert.Equal(t, "dcr-issued-secret", out.ClientSecret,
 		"sanity: the resolution was applied")
@@ -473,22 +522,58 @@ func TestNewDCRRequest_EnvVarInitialAccessToken(t *testing.T) {
 		"env-var InitialAccessToken must flow through newDCRRequest → resolveSecret")
 }
 
+// TestNewDCRRequest_OIDCUsesIssuerDiscovery pins that an OIDC upstream without
+// a DiscoveryURL reads the issuer's discovery document, also when it sets a
+// RegistrationEndpoint: the resolver takes the authorization and token
+// endpoints from that document and registers at the configured endpoint.
 func TestNewDCRRequest_OIDCUsesIssuerDiscovery(t *testing.T) {
 	t.Parallel()
 
-	rc := &authserver.UpstreamRunConfig{
-		Type: authserver.UpstreamProviderTypeOIDC,
-		OIDCConfig: &authserver.OIDCUpstreamRunConfig{
-			IssuerURL: "https://idp.example.com/",
-			DCRConfig: &authserver.DCRUpstreamConfig{},
+	const issuerDiscovery = "https://idp.example.com/.well-known/openid-configuration"
+	tests := []struct {
+		name             string
+		dcrConfig        *authserver.DCRUpstreamConfig
+		wantDiscoveryURL string
+		wantRegistration string
+	}{
+		{
+			name:             "no discovery url or registration endpoint",
+			dcrConfig:        &authserver.DCRUpstreamConfig{},
+			wantDiscoveryURL: issuerDiscovery,
+		},
+		{
+			name:             "registration endpoint keeps issuer discovery",
+			dcrConfig:        &authserver.DCRUpstreamConfig{RegistrationEndpoint: "https://idp.example.com/dcr"},
+			wantDiscoveryURL: issuerDiscovery,
+			wantRegistration: "https://idp.example.com/dcr",
+		},
+		{
+			name: "configured discovery url wins over the issuer's",
+			dcrConfig: &authserver.DCRUpstreamConfig{
+				DiscoveryURL: "https://idp.example.com/custom/.well-known/openid-configuration",
+			},
+			wantDiscoveryURL: "https://idp.example.com/custom/.well-known/openid-configuration",
 		},
 	}
-	request, err := newDCRRequest(rc, "https://thv.example.com")
-	require.NoError(t, err)
-	require.NotNil(t, request)
-	assert.Equal(t, "https://idp.example.com/.well-known/openid-configuration", request.DiscoveryURL)
-	assert.Empty(t, request.AuthorizationEndpoint)
-	assert.Empty(t, request.TokenEndpoint)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rc := &authserver.UpstreamRunConfig{
+				Type: authserver.UpstreamProviderTypeOIDC,
+				OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+					IssuerURL: "https://idp.example.com/",
+					DCRConfig: tc.dcrConfig,
+				},
+			}
+			request, err := newDCRRequest(rc, "https://thv.example.com")
+			require.NoError(t, err)
+			require.NotNil(t, request)
+			assert.Equal(t, tc.wantDiscoveryURL, request.DiscoveryURL)
+			assert.Equal(t, tc.wantRegistration, request.RegistrationEndpoint)
+			assert.Empty(t, request.AuthorizationEndpoint)
+			assert.Empty(t, request.TokenEndpoint)
+		})
+	}
 }
 
 func TestConsumeOIDCResolution(t *testing.T) {
@@ -505,6 +590,13 @@ func TestConsumeOIDCResolution(t *testing.T) {
 	assert.Equal(t, "https://thv.example.com/oauth/callback", cfg.RedirectURI)
 	assert.Nil(t, cfg.DCRConfig)
 
-	applied := applyResolutionToOIDCConfig(upstream.OIDCConfig{}, &dcr.Resolution{ClientSecret: "secret"})
+	applied := applyResolutionToOIDCConfig(upstream.OIDCConfig{}, &dcr.Resolution{
+		ClientSecret:            "secret",
+		TokenEndpointAuthMethod: "client_secret_basic",
+	})
 	assert.Equal(t, "secret", applied.ClientSecret)
+	assert.Equal(t, "client_secret_basic", applied.TokenEndpointAuthMethod)
+
+	untouched := upstream.OIDCConfig{CommonOAuthConfig: upstream.CommonOAuthConfig{ClientSecret: "static"}}
+	assert.Equal(t, untouched, applyResolutionToOIDCConfig(untouched, nil))
 }

@@ -715,6 +715,27 @@ func TestFetchResourceMetadata_ResourceValidation(t *testing.T) {
 			metadataResource: "https://api.example.com/gw",
 		},
 		{
+			name:             "trailing slash in metadata resource matches path without trailing slash",
+			expectedResource: "https://api.example.com/mcp",
+			metadataResource: "https://api.example.com/mcp/",
+		},
+		{
+			name:             "trailing slash in target matches metadata resource without trailing slash",
+			expectedResource: "https://api.example.com/mcp/",
+			metadataResource: "https://api.example.com/mcp",
+		},
+		{
+			name:             "parent path prefix with trailing slash covers child endpoint",
+			expectedResource: "https://api.example.com/gw/mcp",
+			metadataResource: "https://api.example.com/gw/",
+		},
+		{
+			name:             "sibling path without segment boundary still rejected with trailing slash metadata",
+			expectedResource: "https://api.example.com/api2/mcp",
+			metadataResource: "https://api.example.com/api/",
+			wantMismatch:     true,
+		},
+		{
 			name:             "two different resources on same host rejected",
 			expectedResource: "https://api.example.com/api-a/mcp",
 			metadataResource: "https://api.example.com/api-b/mcp",

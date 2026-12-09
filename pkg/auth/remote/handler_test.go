@@ -1706,6 +1706,17 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			wantIssuerTrusted: true,
 		},
 		{
+			name:              "configured issuer ignores WWW-Authenticate challenge scope when operator scopes are unset",
+			useConfiguredIss:  true,
+			configClientID:    "pre-registered-client",
+			challengeScope:    "untrusted:scope",
+			asScopes:          []string{"openid", "profile", "offline_access"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
+			wantIssuerTrusted: true,
+		},
+		{
 			name:              "configured issuer with many AS scopes and no offline_access keeps scopes empty",
 			useConfiguredIss:  true,
 			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
@@ -1842,8 +1853,9 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			assert.Equal(t, tc.asGrantTypes, authServerInfo.GrantTypesSupported)
 
 			// Verify fresh-auth augmentation and buildOAuthFlowConfig trust posture.
-			freshScopes := handler.augmentScopesForFreshAuth(baseScopes, authServerInfo)
+			freshScopes, autoAdded := handler.augmentScopesForFreshAuth(baseScopes, authServerInfo)
 			assert.Equal(t, tc.wantFreshScopes, freshScopes, "fresh-auth scopes mismatch")
+			assert.Equal(t, len(tc.wantFreshScopes) > len(tc.wantBaseScopes), autoAdded, "autoAddedOfflineAccess mismatch")
 
 			flowConfig := handler.buildOAuthFlowConfig(freshScopes, authServerInfo, allowPrivateIPs)
 			assert.Equal(t, tc.wantFreshScopes, flowConfig.Scopes)
@@ -1902,6 +1914,56 @@ func TestDiscoverIssuerAndScopes_ResourceMismatchIsHardError(t *testing.T) {
 	assert.Nil(t, authServerInfo)
 }
 
+// TestDiscoverIssuerAndScopes_ExplicitResourceOverrideValidatesAgainstRemoteURL
+// verifies that --remote-auth-resource (RFC 8707 resource indicator) does not
+// override RFC 9728 §3.3 PRM resource validation: when the operator targets
+// https://host/api and passes --remote-auth-resource https://host, a PRM with
+// resource="https://host/api" still validates against remoteURL while
+// flowConfig.Resource keeps the explicit override.
+func TestDiscoverIssuerAndScopes_ExplicitResourceOverrideValidatesAgainstRemoteURL(t *testing.T) {
+	t.Parallel()
+
+	asServer := createMockAuthServerWithMetadata(
+		t,
+		[]string{"openid", "offline_access"},
+		[]string{"authorization_code", "refresh_token"},
+	)
+
+	var mcpServer *httptest.Server
+	mcpServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == resourceMetadataPath {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource":              mcpServer.URL + "/api",
+				"authorization_servers": []string{asServer.URL},
+				"scopes_supported":      []string{"openid"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(mcpServer.Close)
+
+	authInfo := &discovery.AuthInfo{
+		Type:             "Bearer",
+		ResourceMetadata: mcpServer.URL + resourceMetadataPath,
+	}
+
+	// Operator configured a broader RFC 8707 resource indicator (origin only)
+	// while targeting the /api endpoint.
+	handler := NewHandler(&Config{Resource: mcpServer.URL})
+	issuer, baseScopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+		t.Context(), authInfo, mcpServer.URL+"/api",
+	)
+	require.NoError(t, err)
+	assert.Equal(t, asServer.URL, issuer)
+	assert.Equal(t, []string{"openid"}, baseScopes)
+
+	flowConfig := handler.buildOAuthFlowConfig(baseScopes, authServerInfo, allowPrivateIPs)
+	assert.Equal(t, mcpServer.URL, flowConfig.Resource,
+		"explicit RFC 8707 resource override must still be preserved on OAuthFlowConfig")
+}
+
 // TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved verifies that prioritizing
 // resource_metadata over realm does not weaken CWE-918 SSRF protections: when
 // remoteURL is public, a server-supplied loopback resource_metadata URL is
@@ -1956,6 +2018,7 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 		baseScopes     []string
 		authServerInfo *discovery.AuthServerInfo
 		want           []string
+		wantAutoAdded  bool
 	}{
 		{
 			name:           "nil authServerInfo leaves base scopes untouched",
@@ -1963,6 +2026,7 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 			baseScopes:     []string{"openid"},
 			authServerInfo: nil,
 			want:           []string{"openid"},
+			wantAutoAdded:  false,
 		},
 		{
 			name:           "empty base scopes stays nil",
@@ -1970,6 +2034,7 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 			baseScopes:     nil,
 			authServerInfo: asWithOffline,
 			want:           nil,
+			wantAutoAdded:  false,
 		},
 		{
 			name:           "appends offline_access for DCR/CIMD flow with non-empty base scopes",
@@ -1977,6 +2042,7 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 			baseScopes:     []string{"openid"},
 			authServerInfo: asWithOffline,
 			want:           []string{"openid", "offline_access"},
+			wantAutoAdded:  true,
 		},
 		{
 			name:           "explicit config scopes returned untouched",
@@ -1984,6 +2050,15 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 			baseScopes:     []string{"openid"},
 			authServerInfo: asWithOffline,
 			want:           []string{"openid"},
+			wantAutoAdded:  false,
+		},
+		{
+			name:           "base scopes already containing offline_access sets autoAdded false",
+			cfg:            &Config{},
+			baseScopes:     []string{"openid", "offline_access"},
+			authServerInfo: asWithOffline,
+			want:           []string{"openid", "offline_access"},
+			wantAutoAdded:  false,
 		},
 	}
 
@@ -1991,7 +2066,9 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			handler := NewHandler(tc.cfg)
-			assert.Equal(t, tc.want, handler.augmentScopesForFreshAuth(tc.baseScopes, tc.authServerInfo))
+			got, autoAdded := handler.augmentScopesForFreshAuth(tc.baseScopes, tc.authServerInfo)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.wantAutoAdded, autoAdded)
 		})
 	}
 }

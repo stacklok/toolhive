@@ -665,13 +665,14 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name               string
-		initialScopes      []string
-		asScopesSupported  []string
-		dcrRespScopes      []string
-		preDiscovered      bool
-		wantDCRScopeHeader string
-		wantFinalScopes    []string
+		name                   string
+		initialScopes          []string
+		autoAddedOfflineAccess bool
+		asScopesSupported      []string
+		dcrRespScopes          []string
+		preDiscovered          bool
+		wantDCRScopeHeader     string
+		wantFinalScopes        []string
 	}{
 		{
 			name:               "empty caller scopes stays empty even when AS advertises scopes_supported",
@@ -697,13 +698,34 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 			wantFinalScopes:    []string{"openid", "offline_access"},
 		},
 		{
-			name:               "DCR server narrows registered scope per RFC 7591 §3.2.1 - authorize narrows to match",
-			initialScopes:      []string{"openid", "offline_access"},
-			asScopesSupported:  []string{"openid", "profile", "email", "offline_access"},
-			dcrRespScopes:      []string{"openid"},
-			preDiscovered:      true,
-			wantDCRScopeHeader: "openid offline_access",
-			wantFinalScopes:    []string{"openid"},
+			name:                   "DCR server omits auto-added offline_access - drops only offline_access and preserves other scopes",
+			initialScopes:          []string{"openid", "mcp:read", "offline_access"},
+			autoAddedOfflineAccess: true,
+			asScopesSupported:      []string{"openid", "profile", "email", "offline_access"},
+			dcrRespScopes:          []string{"openid"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid mcp:read offline_access",
+			wantFinalScopes:        []string{"openid", "mcp:read"},
+		},
+		{
+			name:                   "DCR server echoes default scopes only - explicit or non-auto-added scopes preserved verbatim",
+			initialScopes:          []string{"openid", "mcp:read", "offline_access"},
+			autoAddedOfflineAccess: false,
+			asScopesSupported:      []string{"openid", "profile", "email", "offline_access"},
+			dcrRespScopes:          []string{"openid"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid mcp:read offline_access",
+			wantFinalScopes:        []string{"openid", "mcp:read", "offline_access"},
+		},
+		{
+			name:                   "DCR server keeps auto-added offline_access in registered scopes - preserved",
+			initialScopes:          []string{"openid", "offline_access"},
+			autoAddedOfflineAccess: true,
+			asScopesSupported:      []string{"openid", "profile", "offline_access"},
+			dcrRespScopes:          []string{"openid", "offline_access"},
+			preDiscovered:          true,
+			wantDCRScopeHeader:     "openid offline_access",
+			wantFinalScopes:        []string{"openid", "offline_access"},
 		},
 		{
 			name:               "DCR server returns broader scope than requested - authorize does not widen",
@@ -752,9 +774,10 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 			})
 
 			config := &OAuthFlowConfig{
-				Scopes:          tc.initialScopes,
-				CallbackPort:    8765,
-				AllowPrivateIPs: true,
+				Scopes:                 tc.initialScopes,
+				AutoAddedOfflineAccess: tc.autoAddedOfflineAccess,
+				CallbackPort:           8765,
+				AllowPrivateIPs:        true,
 			}
 			if tc.preDiscovered {
 				config.AuthorizeURL = server.URL + "/authorize"

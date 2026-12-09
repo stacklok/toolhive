@@ -590,6 +590,13 @@ type OAuthFlowConfig struct {
 	// realm / resource metadata.
 	IssuerTrusted bool
 
+	// AutoAddedOfflineAccess reports that the caller automatically appended
+	// offline_access to Scopes (rather than the operator or server requesting
+	// it explicitly). When true and a DCR server returns a non-empty scope list
+	// omitting offline_access (RFC 7591 §3.2.1), handleDynamicRegistration
+	// drops only offline_access from Scopes, leaving all other scopes intact.
+	AutoAddedOfflineAccess bool
+
 	// ResponseIssuer is the issuer that authorization responses from
 	// AuthorizeURL must name in their RFC 9207 iss parameter, so that a code
 	// another authorization server issued is never sent to TokenURL. Empty
@@ -750,12 +757,15 @@ func handleDynamicRegistration(ctx context.Context, issuer string, config *OAuth
 
 	// RFC 7591 §3.2.1 permits the authorization server to register the client
 	// with a narrower scope than requested (for example dropping offline_access).
-	// Intersect config.Scopes with the server-granted scopes so the subsequent
-	// authorization request does not fail with invalid_scope, without ever
-	// widening config.Scopes to scopes the caller did not ask for.
-	if len(resolution.Scopes) > 0 && len(config.Scopes) > 0 {
-		if narrowed := intersectScopes(config.Scopes, resolution.Scopes); len(narrowed) > 0 && len(narrowed) < len(config.Scopes) {
-			slog.Debug("Authorization server narrowed registered scopes; narrowing authorization request",
+	// When ToolHive itself auto-appended offline_access and the registration
+	// response explicitly lists registered scopes without it, drop only the
+	// auto-added offline_access so the authorization request does not fail with
+	// invalid_scope. Other scopes (operator-configured, challenge, PRM) are
+	// preserved verbatim because some servers only echo default scopes in the
+	// registration response while still accepting additional scopes on /authorize.
+	if config.AutoAddedOfflineAccess && len(resolution.Scopes) > 0 && !slices.Contains(resolution.Scopes, "offline_access") {
+		if narrowed := removeScope(config.Scopes, "offline_access"); len(narrowed) < len(config.Scopes) {
+			slog.Debug("Authorization server omitted auto-added offline_access from registered scopes; removing it",
 				"requested", config.Scopes, "registered", resolution.Scopes, "effective", narrowed)
 			config.Scopes = narrowed
 		}
@@ -1270,12 +1280,12 @@ func FetchResourceMetadata(
 	return &metadata, nil
 }
 
-// intersectScopes returns the subset of requested scopes that also appear in
-// allowed, preserving the order of requested.
-func intersectScopes(requested, allowed []string) []string {
-	var out []string
-	for _, s := range requested {
-		if slices.Contains(allowed, s) {
+// removeScope returns a copy of scopes with all occurrences of target removed,
+// preserving order.
+func removeScope(scopes []string, target string) []string {
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if s != target {
 			out = append(out, s)
 		}
 	}
@@ -1318,22 +1328,15 @@ func parseResourceURL(raw string) (*url.URL, string, string, bool) {
 }
 
 func resourcePathMatches(expURL, metaURL *url.URL) bool {
-	expPath := expURL.Path
-	if expPath == "" {
-		expPath = "/"
-	}
-	metaPath := metaURL.Path
-	if metaPath == "" {
-		metaPath = "/"
-	}
+	expPath := strings.TrimSuffix(expURL.Path, "/")
+	metaPath := strings.TrimSuffix(metaURL.Path, "/")
 	if metaURL.RawQuery != "" {
 		return metaPath == expPath && metaURL.RawQuery == expURL.RawQuery
 	}
-	if metaPath == expPath || metaPath == "/" {
+	if metaPath == "" || metaPath == expPath {
 		return true
 	}
-	trimmedMeta := strings.TrimSuffix(metaPath, "/")
-	return strings.HasPrefix(expPath, trimmedMeta+"/")
+	return strings.HasPrefix(expPath, metaPath+"/")
 }
 
 func normalizeResourceHost(scheme string, u *url.URL) string {

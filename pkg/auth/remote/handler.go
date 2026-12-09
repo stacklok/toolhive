@@ -162,8 +162,9 @@ func (h *Handler) performOAuthFlow(
 	// Priority 1: Pre-configured credentials — set by buildOAuthFlowConfig from h.config's effective values.
 	// Priority 2: CIMD — AS advertises support and no credentials are set; use metadata URL as client_id.
 	// Priority 3: DCR — PerformOAuthFlow handles this when ClientID is still empty after the above.
-	freshScopes := h.augmentScopesForFreshAuth(scopes, authServerInfo)
+	freshScopes, autoAddedOfflineAccess := h.augmentScopesForFreshAuth(scopes, authServerInfo)
 	flowConfig := h.buildOAuthFlowConfig(freshScopes, authServerInfo, allowPrivateIPs)
+	flowConfig.AutoAddedOfflineAccess = autoAddedOfflineAccess
 	if shouldUseCIMD(authServerInfo, flowConfig) {
 		flowConfig.ClientID = oauthproto.ToolHiveClientMetadataDocumentURL
 		slog.Debug("Using CIMD client_id", "url", oauthproto.ToolHiveClientMetadataDocumentURL)
@@ -636,28 +637,29 @@ func (h *Handler) discoverIssuerAndScopes(
 	allowPrivateIPs := !authInfo.ReachedPublicAddress && networking.TargetIsPrivate(ctx, remoteURL)
 	blockPrivateIPs := !allowPrivateIPs
 	challengeScopes := strings.Fields(authInfo.Scope)
-	expectedResource := h.config.Resource
-	if expectedResource == "" {
-		expectedResource = remoteURL
-	}
 
 	// Priority 1: Use configured issuer if available. Fetch discovery to populate
 	// AuthServerInfo (including ClientIDMetadataDocumentSupported) even when the
 	// issuer is pre-configured, so CIMD detection works on this path.
+	// Keep operator-owned scopes (h.config.Scopes) here rather than adopting
+	// WWW-Authenticate challenge scopes from the remote server, which an
+	// operator-pinned IdP or pre-registered client may reject.
 	if h.config.Issuer != "" {
 		slog.Debug("Using configured issuer", "issuer", h.config.Issuer)
 		authServerInfo, _ := discovery.DiscoverConfiguredAuthServer(ctx, h.config.Issuer)
-		return h.config.Issuer, h.resolveBaseScopes(challengeScopes, nil), authServerInfo, allowPrivateIPs, nil
+		return h.config.Issuer, slices.Clone(h.config.Scopes), authServerInfo, allowPrivateIPs, nil
 	}
 
 	// Priority 2: Fetch from resource metadata (RFC 9728).
 	// Per MCP authorization and RFC 9728, resource_metadata takes precedence over
 	// WWW-Authenticate realm because it provides authoritative authorization_servers
-	// and scopes_supported. A resource identity mismatch (RFC 9728 §3.3) is a hard
-	// error and must not fall back silently to realm.
+	// and scopes_supported. Validate PRM resource against remoteURL (the resource
+	// ToolHive contacted per RFC 9728 §3.3), keeping h.config.Resource solely for
+	// the RFC 8707 resource indicator. A resource identity mismatch is a hard error
+	// and must not fall back silently to realm.
 	if authInfo.ResourceMetadata != "" {
 		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(
-			ctx, authInfo.ResourceMetadata, expectedResource, challengeScopes, blockPrivateIPs,
+			ctx, authInfo.ResourceMetadata, remoteURL, challengeScopes, blockPrivateIPs,
 		)
 		if err == nil {
 			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
@@ -828,7 +830,8 @@ func (h *Handler) resolveBaseScopes(challengeScopes, fallbackScopes []string) []
 }
 
 // augmentScopesForFreshAuth appends offline_access for a fresh interactive
-// authorization flow when all of the following hold:
+// authorization flow and reports whether it auto-added offline_access, when
+// all of the following hold:
 //   - scopes were not explicitly configured by the operator (h.config.Scopes),
 //   - no pre-registered client credentials are configured (so ToolHive uses DCR
 //     or its own CIMD identity rather than an operator-managed client whose
@@ -845,9 +848,12 @@ func (h *Handler) resolveBaseScopes(challengeScopes, fallbackScopes []string) []
 // Note: strict OIDC Core §11 servers may also require prompt=consent (which
 // operators can pass via --remote-auth-oauth-params prompt=consent) before
 // issuing a refresh token even when offline_access is requested.
-func (h *Handler) augmentScopesForFreshAuth(baseScopes []string, authServerInfo *discovery.AuthServerInfo) []string {
+func (h *Handler) augmentScopesForFreshAuth(
+	baseScopes []string,
+	authServerInfo *discovery.AuthServerInfo,
+) ([]string, bool) {
 	if len(h.config.Scopes) > 0 || len(baseScopes) == 0 {
-		return slices.Clone(baseScopes)
+		return slices.Clone(baseScopes), false
 	}
 
 	scopes := slices.Clone(baseScopes)
@@ -856,9 +862,10 @@ func (h *Handler) augmentScopesForFreshAuth(baseScopes []string, authServerInfo 
 		!slices.Contains(scopes, offlineAccessScope) {
 		scopes = append(scopes, offlineAccessScope)
 		slog.Debug("Appended offline_access scope for fresh OAuth flow", "scopes", scopes)
+		return scopes, true
 	}
 
-	return scopes
+	return scopes, false
 }
 
 // hasPreConfiguredClient reports whether the operator supplied static OAuth

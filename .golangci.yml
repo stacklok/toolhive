@@ -66,16 +66,6 @@ linters:
         # mapper also builds an engine for its constant claim-binding
         # expression, and the token exchange validator names
         # cel.CompiledExpression; both compile matchers through pkg/celmatcher.
-        # Reconcilers log through controller-runtime's log.FromContext(ctx),
-        # which carries the reconcile request's key/values.
-        operator_reconcile_logging:
-          list-mode: lax
-          files:
-            - '**/cmd/thv-operator/controllers/*.go'
-            - '!$test'
-          deny:
-            - pkg: log/slog
-              desc: reconcilers log with log.FromContext(ctx) from controller-runtime
         restrict_cel:
           list-mode: lax
           files:
@@ -90,6 +80,16 @@ linters:
               desc: compile CEL matcher expressions with celmatcher.Compile, which bounds their shape before type checking
             - pkg: github.com/google/cel-go
               desc: compile CEL matcher expressions with celmatcher.Compile, which bounds their shape before type checking
+        # Reconcilers log through controller-runtime's log.FromContext(ctx),
+        # which carries the reconcile request's key/values.
+        operator_reconcile_logging:
+          list-mode: lax
+          files:
+            - '**/cmd/thv-operator/controllers/*.go'
+            - '!$test'
+          deny:
+            - pkg: log/slog
+              desc: reconcilers log with log.FromContext(ctx) from controller-runtime
     forbidigo:
       # yaml.Unmarshal into a Go value checks mapping keys for duplicates
       # pairwise and formats an error for every duplicate pair, so a small

@@ -16,8 +16,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 )
 
-// KeySource says which key verified a token's signature. The zero value fails
-// closed, and so does any value other than KeySourceOther and KeySourceEmbedded.
+// KeySource says which key verified a token's signature. Only KeySourceEmbedded
+// can yield a route or a SessionlessGrant; every other value, the zero value
+// included, fails closed.
 type KeySource int
 
 const (
@@ -26,9 +27,7 @@ const (
 	// a token the verifier saw signed.
 	KeySourceNone KeySource = iota
 	// KeySourceOther marks a JWT whose signature was verified with a key from an
-	// HTTP JWKS (for example an operator-configured jwksUrl). With a non-empty
-	// EmbeddedIssuer, it asserts that the verifier trusts that key specifically
-	// for EmbeddedIssuer, not just as part of an unpartitioned multi-issuer set.
+	// HTTP JWKS (for example an operator-configured jwksUrl).
 	KeySourceOther
 	// KeySourceEmbedded marks a JWT whose signature was verified with a key from
 	// the embedded authorization server's in-process key provider, so that
@@ -36,24 +35,17 @@ const (
 	KeySourceEmbedded
 )
 
-// signed reports whether the claims come from a JWT whose signature was verified.
-func (k KeySource) signed() bool {
-	return k == KeySourceOther || k == KeySourceEmbedded
-}
-
 // AdmissionPolicy is per-deployment configuration for AdmissionPolicy.Identity.
 // An empty field turns off whatever needs it.
 type AdmissionPolicy struct {
 	// EmbeddedIssuer is the embedded authorization server's issuer. Set it only
-	// when the caller's verifier enforces iss == this value and, for any
-	// non-KeySourceNone input, trusts the verifying key specifically for this
-	// issuer. Checking iss against a token verified with an unpartitioned
-	// multi-issuer key set is not enough. Empty means the deployment is not bound
-	// to the embedded server: no token gets a route or a SessionlessGrant.
+	// when the caller's verifier enforces iss == this value. Empty means the
+	// deployment is not bound to the embedded server: no token gets a route or a
+	// SessionlessGrant.
 	EmbeddedIssuer string
 	// Audience is the audience the caller's verifier requires. Set it only when
-	// the verifier enforces this aud. Empty (or whitespace only) means routes
-	// are off.
+	// the verifier enforces this aud. Empty (or whitespace only) turns off both
+	// routes and SessionlessGrant.
 	Audience string
 }
 
@@ -93,6 +85,7 @@ var ErrAdmittedAfterExpiryMismatch = errors.New("admitted-after-expiry time does
 //   - not_verified_with_in_process_key: the key source is not KeySourceEmbedded
 //   - no_audience: the policy has no audience
 //   - token_session_present: the token also carries a usable tsid
+//   - marker_not_true: the marker is present but its value is not the boolean true
 //   - issuer_mismatch: the iss claim is not the embedded issuer
 //   - audience_mismatch: the aud claim does not contain the policy audience
 //   - unclassified: none of the above; a new condition not yet named
@@ -118,31 +111,25 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // token whose signature, expiry (expiry excepted when AdmittedAfterExpiry is
 // set), issuer, audience and any subject restriction the caller verified.
 // KeySource says which key verified the signature; only KeySourceEmbedded can
-// yield a route, and KeySourceNone (the zero value) can yield neither a route
-// nor a SessionlessGrant. Passing any non-KeySourceNone value with a non-empty
-// EmbeddedIssuer asserts that the verifier trusts the verifying key specifically
-// for EmbeddedIssuer. Checking iss alone is not enough with an unpartitioned
-// multi-issuer key set: another issuer's key could verify a token that claims
-// EmbeddedIssuer. Set EmbeddedIssuer and Audience only when the verifier
-// enforces them. Raw is stored as Identity.Token. AdmittedAfterExpiry must be
-// zero unless the caller admitted an expired token; otherwise it must equal
-// the time.Time that jwt.MapClaims.GetExpirationTime returns for the claims
-// and not be in the future, or Identity returns ErrAdmittedAfterExpiryMismatch.
-// Identity does not infer it from the claims. A missing or empty sub claim is
-// an error that matches ErrMissingSubject.
+// yield a route or a SessionlessGrant. The policy's EmbeddedIssuer and Audience
+// must be set only when the caller's verifier enforces them. Raw is stored as
+// Identity.Token. AdmittedAfterExpiry must be zero unless the caller admitted
+// an expired token; otherwise it must equal the time.Time that
+// jwt.MapClaims.GetExpirationTime returns for the claims and not be in the
+// future, or Identity returns ErrAdmittedAfterExpiryMismatch. Identity does not
+// infer it from the claims. A missing or empty sub claim is an error that
+// matches ErrMissingSubject.
 //
 // Identity does not load credentials and leaves UpstreamTokens and
 // UpstreamIDTokens nil. It sets PlatformUserID to the sub claim; a caller that
 // maps users differently must overwrite it. A caller that has an upstream token
 // reader then calls LoadUpstreamTokens, which loads the credentials and clears
-// SessionlessGrant for a filled UpstreamTokens or a token with a usable tsid
-// (a non-empty string under claimnames.TokenSessionIDKey in
-// VerifiedToken.Claims, the raw claims; Identity.Claims has the tsid stripped).
-// A caller that loads credentials another way must clear SessionlessGrant
-// itself in those cases, even when it skips the load (for example after
-// expiry), because a session-less proof next to a tsid is never one the
-// embedded server mints. A caller without a reader keeps the SessionlessGrant
-// that Identity set.
+// SessionlessGrant for a filled UpstreamTokens. Identity itself never sets
+// SessionlessGrant for a token with a usable tsid (a non-empty string under
+// claimnames.TokenSessionIDKey in VerifiedToken.Claims, the raw claims;
+// Identity.Claims has the tsid stripped), because a session-less proof next to a
+// tsid is never one the embedded server mints. Whoever fills UpstreamTokens
+// clears SessionlessGrant.
 //
 // A token whose iss claim is not the policy's EmbeddedIssuer, or whose aud
 // claim does not contain the policy's Audience, gets no route and no
@@ -151,17 +138,25 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // admitted by route.
 //
 // When the policy is bound to the embedded issuer, a token that carries the
-// delegated-access marker (with any value) but is not admitted as delegated is
-// refused with an *UndelegatedMarkerError, which matches ErrUndelegatedMarker
-// under errors.Is. Its Reason names the first failed condition, so a caller
-// can log it. A marked token must not fall back to ordinary admission.
+// delegated-access marker but is not admitted as delegated is refused with an
+// *UndelegatedMarkerError, which matches ErrUndelegatedMarker under errors.Is.
+// Its Reason names the first failed condition, so a caller can log it. The
+// marker is recognised by its presence; only the boolean true admits the delegated
+// route, and any other value (false, a string, null, a number) is refused with
+// Reason marker_not_true. The embedded server only mints it as true, and
+// checking presence means a marked token is either admitted as delegated or
+// refused; it never falls back to ordinary admission.
 //
-// SessionlessGrant requires a verified signature (KeySourceOther or
-// KeySourceEmbedded), a bound issuer that matches the iss claim, a matching aud
-// when the policy has an audience, and proof of a session-less mint. It relies
-// on the caller's assertion that the verifier trusts the key specifically for
-// EmbeddedIssuer; Identity checks the iss claim, not which issuers the key is
-// trusted for. It needs neither the in-process key nor a configured audience.
+// SessionlessGrant has the same precondition as a route: KeySourceEmbedded,
+// a bound issuer that matches the iss claim, a configured audience that
+// matches the aud claim, no usable tsid, and proof of a session-less mint: a
+// well-formed, untruncated act chain whose current actor names a sub and whose
+// every hop names an issuer or a subject, or no_upstream_session set to true.
+//
+// The interactive route is stricter about act than the grant is. It needs a
+// usable tsid, no delegated-access marker, no act key at all (any value,
+// including null, an empty object or a malformed one) and no_upstream_session
+// not true, so any present act claim keeps a token off that route.
 func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	claims := jwt.MapClaims(t.Claims)
 
@@ -193,9 +188,9 @@ func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	// whitespace-only audience counts as none. A configured audience is compared
 	// exactly, as the validator does.
 	audienceConfigured := strings.TrimSpace(p.Audience) != ""
-	audienceMatches := !audienceConfigured || audienceIncludes(claims, p.Audience)
+	audienceMatches := audienceConfigured && audienceIncludes(claims, p.Audience)
 
-	identity.AdmissionRoute = classifyRoute(identity, claims, t.KeySource,
+	identity.AdmissionRoute = classifyRoute(claims, t.KeySource,
 		issuerMatches && audienceMatches, audienceConfigured)
 
 	if _, marked := claims[claimnames.DelegatedAccessKey]; marked && bound &&
@@ -204,15 +199,13 @@ func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 			t.KeySource, audienceConfigured, claims, issuerMatches, audienceMatches)}
 	}
 
-	// A validated token from the embedded authorization server affirmatively
-	// proves it was minted without an upstream session only with a verified
-	// signature, a bound issuer and, when the policy has one, the audience. A nil
-	// upstream-token map alone is never sufficient. Claims that did not come from a
-	// verified JWT (KeySourceNone, e.g. an introspection response) never qualify,
-	// whatever they assert. Unlike the route, this does not need the in-process
-	// key or an audience.
-	identity.SessionlessGrant = t.KeySource.signed() && issuerMatches && audienceMatches &&
-		sessionlessProof(identity, claims)
+	// A session-less grant is a claim about how the embedded authorization server
+	// minted the token, so it has the same precondition as a route: only a
+	// signature from the in-process key proves that server minted it, and without
+	// a configured audience a token minted for another resource on the same
+	// server would qualify. A nil upstream-token map alone is never sufficient.
+	minted := mintedByEmbeddedServer(t.KeySource, issuerMatches && audienceMatches, audienceConfigured)
+	identity.SessionlessGrant = minted && !hasUsableTSID(claims) && sessionlessProof(identity, claims)
 
 	return identity, nil
 }
@@ -243,6 +236,13 @@ func audienceIncludes(claims jwt.MapClaims, audience string) bool {
 	return err == nil && slices.Contains(audiences, audience)
 }
 
+// mintedByEmbeddedServer is the precondition shared by every route and by
+// SessionlessGrant: the signature was made with the in-process key, the iss and
+// aud claims match a bound policy, and the policy has an audience configured.
+func mintedByEmbeddedServer(keySource KeySource, issuerAndAudienceMatch, audienceConfigured bool) bool {
+	return keySource == KeySourceEmbedded && issuerAndAudienceMatch && audienceConfigured
+}
+
 // classifyRoute derives the admission route from the raw verified claims.
 // issuerAndAudienceMatch is true only for a bound policy whose issuer and
 // audience match the claims.
@@ -257,20 +257,22 @@ func audienceIncludes(claims jwt.MapClaims, audience string) bool {
 // another resource on the same authorization server would be admitted. Every
 // token that is neither interactive nor delegated, including one carrying both
 // a tsid and the delegated-access marker, is left unspecified; Identity then
-// refuses such a marked token on a bound policy.
+// refuses such a marked token on a bound policy. Only a marker that is the
+// boolean true admits the delegated route.
 func classifyRoute(
-	identity *Identity, claims jwt.MapClaims, keySource KeySource, issuerAndAudienceMatch, audienceConfigured bool,
+	claims jwt.MapClaims, keySource KeySource, issuerAndAudienceMatch, audienceConfigured bool,
 ) AdmissionRoute {
-	if keySource != KeySourceEmbedded || !issuerAndAudienceMatch || !audienceConfigured {
+	if !mintedByEmbeddedServer(keySource, issuerAndAudienceMatch, audienceConfigured) {
 		return AdmissionRouteUnspecified
 	}
-	_, markerPresent := claims[claimnames.DelegatedAccessKey]
+	marker, markerPresent := claims[claimnames.DelegatedAccessKey]
+	markerTrue, _ := marker.(bool)
 	hasTSID := hasUsableTSID(claims)
 
-	if isInteractiveToken(identity, claims, hasTSID, markerPresent) {
+	if isInteractiveToken(claims, hasTSID, markerPresent) {
 		return AdmissionRouteInteractive
 	}
-	if markerPresent && !hasTSID {
+	if markerTrue && !hasTSID {
 		return AdmissionRouteDelegated
 	}
 	return AdmissionRouteUnspecified
@@ -278,8 +280,8 @@ func classifyRoute(
 
 // undelegatedMarkerReason names why a marked token on a bound policy was not
 // admitted as delegated, covering the conditions classifyRoute checks, in this
-// order. It returns "unclassified" for a cause it does not know, so a new
-// classifyRoute condition cannot be misreported as an existing one.
+// order of precedence. It returns "unclassified" for a cause it does not know,
+// so a new classifyRoute condition cannot be misreported as an existing one.
 func undelegatedMarkerReason(
 	keySource KeySource, audienceConfigured bool, claims jwt.MapClaims, issuerMatches, audienceMatches bool,
 ) string {
@@ -290,6 +292,8 @@ func undelegatedMarkerReason(
 		return "no_audience"
 	case hasUsableTSID(claims):
 		return "token_session_present"
+	case claims[claimnames.DelegatedAccessKey] != true:
+		return "marker_not_true"
 	case !issuerMatches:
 		return "issuer_mismatch"
 	case !audienceMatches:
@@ -308,17 +312,39 @@ func hasUsableTSID(claims jwt.MapClaims) bool {
 
 // isInteractiveToken reports whether a token that classifyRoute has already
 // gated (bound policy, configured audience, verified claims) came from an
-// interactive login: it has a usable tsid, no delegated-access marker, and no
-// proof of a session-less mint.
-func isInteractiveToken(identity *Identity, claims jwt.MapClaims, hasTSID, markerPresent bool) bool {
-	return hasTSID && !markerPresent && !sessionlessProof(identity, claims)
+// interactive login: it has a usable tsid, no delegated-access marker, no act
+// claim of any kind, and no_upstream_session is not true.
+//
+// This is deliberately stricter than sessionlessProof. A route decides what a
+// token may be used for and which user keys its credentials, so it fails closed:
+// any present act key (null, empty, malformed or valid) keeps a token off the
+// interactive route, whether or not the chain would count as proof of a
+// session-less mint.
+func isInteractiveToken(claims jwt.MapClaims, hasTSID, markerPresent bool) bool {
+	_, actPresent := claims["act"]
+	noUpstreamSession, _ := claims[claimnames.NoUpstreamSessionKey].(bool)
+	return hasTSID && !markerPresent && !actPresent && !noUpstreamSession
 }
 
 // sessionlessProof reports whether the token affirmatively proves it was minted
-// without an upstream session: a well-formed act chain or the
-// no-upstream-session marker.
+// without an upstream session, for SessionlessGrant: a well-formed act chain
+// that is not truncated, whose current actor (Chain[0]) names a subject and
+// whose every hop names an issuer or a subject, or no_upstream_session set to
+// true. An empty act object parses as one hop with no subject and is not proof,
+// and neither is a chain with an empty hop (the embedded server refuses to mint
+// one).
+//
+// A grant is a positive claim that no upstream credential exists, so it needs
+// evidence. This predicate and isInteractiveToken are independent: a token can
+// fail both (for example a tsid with act {}, which has no proof and is not
+// interactive either). A truncated chain is not proof: the embedded server
+// refuses to mint chains over the depth cap.
 func sessionlessProof(identity *Identity, claims jwt.MapClaims) bool {
-	if chain := identity.DelegationChain; chain != nil && !chain.Malformed && len(chain.Chain) > 0 {
+	if chain := identity.DelegationChain; chain != nil && !chain.Malformed && !chain.Truncated &&
+		len(chain.Chain) > 0 && chain.Chain[0].Subject != "" &&
+		!slices.ContainsFunc(chain.Chain, func(h audit.DelegatedActor) bool {
+			return h.Issuer == "" && h.Subject == ""
+		}) {
 		return true
 	}
 	marker, ok := claims[claimnames.NoUpstreamSessionKey].(bool)

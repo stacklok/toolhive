@@ -3161,6 +3161,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		}
 		marked := jwt.MapClaims{claimnames.DelegatedAccessKey: true, claimnames.NoUpstreamSessionKey: true}
 		interactive := jwt.MapClaims{claimnames.TokenSessionIDKey: "session-xyz"}
+		markerFalse := jwt.MapClaims{claimnames.DelegatedAccessKey: false}
 
 		tests := []struct {
 			name                 string
@@ -3180,6 +3181,8 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				wantRoute: AdmissionRouteDelegated, wantSessionlessGrant: true},
 			{name: "tsid token signed with the in-process key", claims: interactive, signedWithEmbedded: true,
 				wantRoute: AdmissionRouteInteractive},
+			{name: "marker false signed with the in-process key", claims: markerFalse, signedWithEmbedded: true,
+				wantInvalidToken: true},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -3234,7 +3237,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 						Return(map[string]upstreamtoken.UpstreamCredential{"github": {AccessToken: "gh-tok"}}, nil, nil)
 				}
 				claims := maps.Clone(claimsWithTsid)
-				claims[claimnames.DelegatedAccessKey] = false // Presence, not the value, counts.
+				claims[claimnames.DelegatedAccessKey] = false // Any marker value is refused when a tsid is present.
 				captured, rr := serve(t, makeValidator(t, opts...), signToken(claims))
 
 				if bound {
@@ -4277,6 +4280,8 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: "s1", noSession: true}, want: AdmissionRouteUnspecified},
 		{name: "tsid with no_upstream_session false is interactive", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1", noSession: false}, want: AdmissionRouteInteractive},
+		{name: "tsid with non-boolean no_upstream_session is interactive", validator: bound("aud"),
+			claims: jwt.MapClaims{tsid: "s1", noSession: "true"}, want: AdmissionRouteInteractive},
 		{name: "tsid with act chain is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1", "act": act}, want: AdmissionRouteUnspecified},
 		{name: "empty tsid, no marker is unspecified", validator: bound("aud"),
@@ -4290,8 +4295,14 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{"direct": true, "admissionRoute": "direct"}, want: AdmissionRouteUnspecified},
 
 		{name: "marker only", validator: bound("aud"), claims: jwt.MapClaims{marker: true}, want: AdmissionRouteDelegated},
-		{name: "marker false counts by presence", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: false}, want: AdmissionRouteDelegated},
+		{name: "marker false is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{marker: false}, wantReason: "marker_not_true"},
+		{name: "marker string true is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{marker: "true"}, wantReason: "marker_not_true"},
+		{name: "marker null is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{marker: nil}, wantReason: "marker_not_true"},
+		{name: "marker number is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{marker: 1}, wantReason: "marker_not_true"},
 		{name: "marker with act chain", validator: bound("aud"),
 			claims: jwt.MapClaims{marker: true, "act": act}, want: AdmissionRouteDelegated},
 		{name: "empty tsid and marker is delegated", validator: bound("aud"),

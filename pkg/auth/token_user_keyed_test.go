@@ -221,12 +221,12 @@ func TestSessionlessGrant_TokenSessionID(t *testing.T) {
 		{name: "proof with empty tsid", tsid: "", hasReader: true, want: true},
 		{name: "proof with non-string tsid", tsid: 7, hasReader: true, want: true},
 		{name: "proof with tsid and a reader", tsid: "t", hasReader: true, want: false},
-		{name: "proof with tsid and no reader keeps today's result", tsid: "t", want: true},
+		{name: "proof with tsid and no reader is never sessionless", tsid: "t", want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			v := &TokenValidator{issuer: issuer, embeddedAuthServerIssuer: issuer}
+			v := &TokenValidator{issuer: issuer, embeddedAuthServerIssuer: issuer, audience: "aud"}
 			var reader upstreamtoken.TokenReader
 			if tt.hasReader {
 				mock := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
@@ -234,7 +234,7 @@ func TestSessionlessGrant_TokenSessionID(t *testing.T) {
 					Return(nil, nil, nil).AnyTimes()
 				reader = mock
 			}
-			claims := jwt.MapClaims{"sub": "user", "iss": issuer, claimnames.NoUpstreamSessionKey: true}
+			claims := jwt.MapClaims{"sub": "user", "iss": issuer, "aud": "aud", claimnames.NoUpstreamSessionKey: true}
 			if tt.tsid != nil {
 				claims[claimnames.TokenSessionIDKey] = tt.tsid
 			}
@@ -488,7 +488,7 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Nil(t, id.UpstreamTokens)
 		require.False(t, id.SessionlessGrant,
-			"a token with a tsid is never sessionless, even with a proof, when the load was attempted")
+			"a token with a tsid is never sessionless, even with a proof")
 	})
 
 	t.Run("bound validator without an audience over session-keyed storage still loads", func(t *testing.T) {

@@ -250,7 +250,8 @@ func TestLoadUpstreamTokens_ReadsTSIDFromRawClaims(t *testing.T) {
 	identity, err := policy.Identity(token)
 	require.NoError(t, err)
 	require.NotContains(t, identity.Claims, claimnames.TokenSessionIDKey)
-	require.True(t, identity.SessionlessGrant)
+	require.False(t, identity.SessionlessGrant, "Identity withholds the grant for a raw tsid")
+	identity.SessionlessGrant = true // a caller-built grant that the load must clear
 
 	reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
 	reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "raw-tsid").

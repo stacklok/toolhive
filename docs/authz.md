@@ -1395,6 +1395,11 @@ upstream credential can ever exist for it:
 Under a pinned `primaryUpstreamProvider`, both are evaluated against their own
 claims and labelled `request:no-upstream-session` only after the incoming token
 has been validated for the configured embedded authorization-server issuer.
+That validation includes a signature made with the embedded server's in-process
+key and a configured audience. A validator that verifies the token with a key
+from the HTTP JWKS, or has no audience configured, treats the token as having an
+upstream session, so a pinned `primaryUpstreamProvider` finds no upstream token
+and the request is denied.
 
 ##### What these tokens can and cannot express
 
@@ -1488,7 +1493,9 @@ the authorizer: the authentication middleware answers it with 401 and a
 **Upgrading:** JWT-bearer tokens minted by an authorization server running a
 version before this marker existed carry no marker, so a pinned deployment
 denies them until those tokens turn over. Delegated tokens are unaffected — the
-`act` claim they already carry needs no new plumbing. Roll the authorization
+`act` claim they already carry needs no new plumbing — provided the validator
+has an audience configured and verifies tokens with the embedded server's
+in-process key. Roll the authorization
 server before pinning `primaryUpstreamProvider` on a deployment that uses the
 JWT-bearer grant.
 

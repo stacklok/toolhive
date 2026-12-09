@@ -34,6 +34,10 @@ func agentTextFiles(t *testing.T, root string) []string {
 		if err != nil {
 			return err
 		}
+		// .claude/worktrees holds gitignored checkouts of other branches.
+		if d.IsDir() && path == filepath.Join(root, ".claude", "worktrees") {
+			return filepath.SkipDir
+		}
 		if !d.IsDir() && strings.HasSuffix(path, ".md") {
 			rel, err := filepath.Rel(root, path)
 			if err != nil {

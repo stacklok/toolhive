@@ -42,8 +42,26 @@ jobs:
             const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
             const sections = {};
             let current = null;
+            // A "##" line inside a fenced code block or <details> block is
+            // content, not a section heading.
+            let fence = null;
+            let detailsDepth = 0;
             for (const line of body.split(/\r?\n/)) {
-              const heading = line.match(/^##\s+(.+?)\s*$/);
+              const marker = line.match(/^\s*(`{3,}|~{3,})/);
+              if (marker) {
+                if (fence === null) {
+                  fence = marker[1];
+                } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) {
+                  fence = null;
+                }
+              }
+              if (fence === null && !marker) {
+                const bare = line.replace(/`[^`]*`/g, '');
+                detailsDepth += (bare.match(/<details[\s>]/gi) || []).length;
+                detailsDepth -= (bare.match(/<\/details>/gi) || []).length;
+                detailsDepth = Math.max(detailsDepth, 0);
+              }
+              const heading = fence === null && detailsDepth === 0 && !marker && line.match(/^##\s+(.+?)\s*$/);
               if (heading) {
                 current = heading[1].toLowerCase();
                 sections[current] = [];

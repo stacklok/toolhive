@@ -1325,6 +1325,8 @@ func TestCreateOAuthConfigFromOIDC_PrivateIPPolicy(t *testing.T) {
 						TokenEndpoint:         server.URL + "/token",
 						JWKSURI:               server.URL + "/jwks",
 						RegistrationEndpoint:  server.URL + "/register",
+						// With both, the OAuth document is not fetched as well.
+						AuthorizationResponseIssParameterSupported: true,
 					},
 				})
 			}))
@@ -1350,17 +1352,27 @@ func TestCreateOAuthConfigFromOIDC_PrivateIPPolicy(t *testing.T) {
 }
 
 // TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag pins that the RFC 9207
-// flag is taken from the same-issuer OAuth metadata when the OIDC document has
-// no registration_endpoint and does not advertise it, so the flow requires iss.
+// flag is taken from the same-issuer OAuth metadata whenever the OIDC document
+// does not advertise it, whichever document has a registration_endpoint, so the
+// flow requires iss.
 func TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag(t *testing.T) {
 	t.Parallel()
 
+	sameIssuer := func(issuer string) string { return issuer }
 	tests := []struct {
-		name         string
-		oauthIssuer  func(issuer string) string
-		wantRequired bool
+		name        string
+		oauthIssuer func(issuer string) string
+		// oidcRegistration gives the OIDC document a registration endpoint.
+		oidcRegistration bool
+		// oauthNoRegistration leaves the OAuth document without one.
+		oauthNoRegistration bool
+		wantRequired        bool
 	}{
-		{name: "same issuer", oauthIssuer: func(issuer string) string { return issuer }, wantRequired: true},
+		{name: "same issuer", oauthIssuer: sameIssuer, wantRequired: true},
+		{name: "same issuer, OIDC document has a registration endpoint", oauthIssuer: sameIssuer,
+			oidcRegistration: true, wantRequired: true},
+		{name: "same issuer, OAuth document has no registration endpoint", oauthIssuer: sameIssuer,
+			oauthNoRegistration: true, wantRequired: true},
 		{name: "other issuer is not merged",
 			oauthIssuer: func(string) string { return "https://other.example.com" }},
 	}
@@ -1379,9 +1391,14 @@ func TestCreateOAuthConfigFromOIDC_MergesIssParameterFlag(t *testing.T) {
 				}
 				switch r.URL.Path {
 				case oauthproto.WellKnownOIDCPath:
+					if tt.oidcRegistration {
+						metadata.RegistrationEndpoint = server.URL + "/register"
+					}
 				case oauthproto.WellKnownOAuthServerPath:
 					metadata.Issuer = tt.oauthIssuer(server.URL)
-					metadata.RegistrationEndpoint = server.URL + "/register"
+					if !tt.oauthNoRegistration {
+						metadata.RegistrationEndpoint = server.URL + "/register"
+					}
 					metadata.AuthorizationResponseIssParameterSupported = true
 				default:
 					w.WriteHeader(http.StatusNotFound)

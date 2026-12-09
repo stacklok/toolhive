@@ -58,9 +58,10 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
+    # Only the tag is passed on: it is set before the agent runs. Nothing a
+    # later step of this job writes is trusted by the publish job.
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
-      file: ${{ steps.verify.outputs.file }}
     # On workflow_run, only proceed if the tag workflow actually succeeded.
     # Manual dispatch always proceeds.
     if: >-
@@ -235,6 +236,17 @@ jobs:
     permissions:
       pull-requests: write
     steps:
+      - name: Check release tag
+        id: notes
+        env:
+          TAG: ${{ needs.release-notes.outputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Unexpected release tag: $TAG"
+            exit 1
+          fi
+          echo "file=release-notes-${TAG}.md" >> "$GITHUB_OUTPUT"
+
       - name: Download release notes artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -243,7 +255,7 @@ jobs:
       - name: Extract theme summary
         id: summary
         env:
-          FILE: ${{ needs.release-notes.outputs.file }}
+          FILE: ${{ steps.notes.outputs.file }}
         run: |
           # The skill's template opens with a one-to-two sentence theme summary
           # as the first paragraph after the H1 title. Grab that single paragraph
@@ -261,7 +273,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.release-notes.outputs.tag }}
-          FILE: ${{ needs.release-notes.outputs.file }}
+          FILE: ${{ steps.notes.outputs.file }}
         run: |
           # The release PR is titled "Release <tag>". Best-effort: if found, post
           # the generated notes as a comment so the maintainer who merged it gets

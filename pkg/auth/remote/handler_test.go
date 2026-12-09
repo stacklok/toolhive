@@ -1953,7 +1953,10 @@ func TestDiscoverIssuerAndScopes_ResourceMismatchIsHardError(t *testing.T) {
 			t.Context(), ai, missingResourceServer.URL+"/api-a/mcp",
 		)
 		require.Error(t, discoverErr)
+		assert.ErrorIs(t, discoverErr, discovery.ErrMissingResource)
 		assert.ErrorIs(t, discoverErr, discovery.ErrResourceMismatch)
+		assert.Contains(t, discoverErr.Error(), "--remote-auth-issuer")
+		assert.NotContains(t, discoverErr.Error(), "--remote-auth-resource")
 		assert.Empty(t, iss)
 		assert.Nil(t, sc)
 		assert.Nil(t, info)

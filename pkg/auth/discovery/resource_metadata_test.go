@@ -878,4 +878,32 @@ func TestFetchResourceMetadata_ResourceValidation(t *testing.T) {
 			assert.Equal(t, tc.metadataResource, meta.Resource)
 		})
 	}
+
+	t.Run("mismatch error redacts userinfo, path, and query credentials", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(auth.RFC9728AuthInfo{
+				Resource:             "https://other.example.com/meta-secret-path?meta_key=meta-secret",
+				AuthorizationServers: []string{"https://auth.example.com"},
+			})
+		}))
+		t.Cleanup(server.Close)
+
+		_, err := FetchResourceMetadata(
+			t.Context(),
+			server.URL+rootWellKnown,
+			false,
+			"https://user:topsecret@api.example.com/token-path?api_key=query-secret#frag",
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrResourceMismatch)
+		assert.Contains(t, err.Error(), "https://api.example.com")
+		assert.Contains(t, err.Error(), "https://other.example.com")
+		assert.NotContains(t, err.Error(), "topsecret")
+		assert.NotContains(t, err.Error(), "query-secret")
+		assert.NotContains(t, err.Error(), "token-path")
+		assert.NotContains(t, err.Error(), "meta-secret")
+	})
 }

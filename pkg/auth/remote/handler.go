@@ -670,6 +670,12 @@ func (h *Handler) discoverIssuerAndScopes(
 		if err == nil {
 			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
 		}
+		if errors.Is(err, discovery.ErrMissingResource) {
+			return "", nil, nil, false, fmt.Errorf(
+				"%w (configure --remote-auth-issuer to bypass incomplete protected resource metadata)",
+				err,
+			)
+		}
 		if errors.Is(err, discovery.ErrResourceMismatch) {
 			return "", nil, nil, false, fmt.Errorf(
 				"%w (if connecting through a proxy, ingress, or alternate hostname, "+

@@ -47,10 +47,14 @@ const (
 )
 
 // ErrResourceMismatch is returned by FetchResourceMetadata when the document's
-// "resource" field does not match the expected protected resource identifier
-// (RFC 9728 §3.3). Callers must treat this as a hard error rather than silently
-// falling back to another discovery mechanism.
+// "resource" field is missing or does not match the expected protected resource
+// identifier (RFC 9728 §3.3). Callers must treat this as a hard error rather
+// than silently falling back to another discovery mechanism.
 var ErrResourceMismatch = errors.New("resource metadata 'resource' does not match expected resource")
+
+// ErrMissingResource wraps ErrResourceMismatch for the specific case where a
+// protected resource metadata document omits the required "resource" field.
+var ErrMissingResource = fmt.Errorf("%w: metadata missing required 'resource' field", ErrResourceMismatch)
 
 // AuthInfo contains authentication information extracted from WWW-Authenticate header
 type AuthInfo struct {
@@ -1318,7 +1322,7 @@ func validateResourceMetadata(
 	expectedResources []string,
 ) error {
 	if metadata.Resource == "" {
-		return fmt.Errorf("%w: metadata missing required 'resource' field", ErrResourceMismatch)
+		return ErrMissingResource
 	}
 	var targets []string
 	for _, r := range expectedResources {
@@ -1328,10 +1332,25 @@ func validateResourceMetadata(
 	}
 	allowRootMatch := isRootWellKnownResourceMetadataURL(parsedURL)
 	if len(targets) > 0 && !matchesAnyExpectedResource(targets, metadata.Resource, allowRootMatch) {
+		redactedTargets := make([]string, len(targets))
+		for i, t := range targets {
+			redactedTargets[i] = redactResourceURL(t)
+		}
 		return fmt.Errorf("%w: metadata resource %q does not match %v",
-			ErrResourceMismatch, metadata.Resource, targets)
+			ErrResourceMismatch, redactResourceURL(metadata.Resource), redactedTargets)
 	}
 	return nil
+}
+
+// redactResourceURL strips userinfo, path, query, and fragment from a resource
+// URL before formatting it into errors or logs, preventing credentials embedded
+// in a remote server's URL path or query string from leaking.
+func redactResourceURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
 }
 
 func isRootWellKnownResourceMetadataURL(u *url.URL) bool {

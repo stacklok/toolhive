@@ -2539,6 +2539,8 @@ components:
       type: object
     github_com_stacklok_toolhive_pkg_runner.ToolOverride:
       properties:
+        annotations:
+          $ref: '#/components/schemas/mcp.ToolAnnotationsOverride'
         description:
           description: Description is the redefined description of the tool
           type: string
@@ -3181,6 +3183,20 @@ components:
             +kubebuilder:validation:MinLength=1
             +kubebuilder:validation:MaxLength=65536
             +kubebuilder:validation:Pattern=`\S`
+          type: string
+      type: object
+    mcp.ToolAnnotationsOverride:
+      description: Annotations replaces only the specified backend annotation fields.
+      properties:
+        destructiveHint:
+          type: boolean
+        idempotentHint:
+          type: boolean
+        openWorldHint:
+          type: boolean
+        readOnlyHint:
+          type: boolean
+        title:
           type: string
       type: object
     model.Argument:

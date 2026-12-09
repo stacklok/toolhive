@@ -115,6 +115,28 @@ discretion on classifying the severity of a vulnerability.
 The severity of the bug and related handling decisions must be discussed on in
 the security advisory, never in public repos.
 
+#### Crediting oss-scanner findings
+
+When a fix addresses an advisory reported by oss-scanner (Anthropic's OSS
+scanner), the commit names each finding it fixes with a trailer line just
+above `Co-Authored-By`:
+
+```
+Fixes: ANT-2026-EG8D9O9P
+```
+
+Anthropic tracks whether enrolled projects act on its findings by these IDs.
+
+- Take the `ANT-…` ID from the advisory description. When a scanner advisory
+  was closed as a duplicate of a maintainer-authored one, the ID is on the
+  closed duplicate.
+- Add one line per finding the commit actually fixes. Leave out findings it
+  only touches or leaves open.
+- Advisory-fork merges are squashed, so repeat the same lines in the fork PR
+  body.
+
+Precedent: `5d2fd9a27` (GHSA-q656).
+
 ### Fix disclosure process
 
 With the Fix Development underway, the security team needs to come up with an

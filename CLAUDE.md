@@ -27,6 +27,8 @@ a Kubernetes operator (`cmd/thv-operator`), the proxy runner
 - PRs follow `.github/pull_request_template.md`, why before what; CI checks the
   title and required sections. Commit subjects: imperative, capitalized, at most
   50 characters, no Conventional Commits prefix.
+- A commit fixing an oss-scanner advisory carries a `Fixes: ANT-…` trailer per
+  finding; see `SECURITY.md` "Crediting oss-scanner findings".
 - When a developer states a convention, encode it as a check first
   (`.golangci.yml` or `test/conventions/`). Add a line here only for what no
   check can express, and only with evidence that it changes outcomes.

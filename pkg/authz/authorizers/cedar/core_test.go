@@ -2223,7 +2223,7 @@ func TestResolveClaimsOpaqueUpstreamToken(t *testing.T) {
 		opaqueToken = "ya29.opaque-google-style-token"
 	)
 
-	// The ToolHive-issued token's claims, in the shape claimsToIdentity produces:
+	// The ToolHive-issued token's claims, in the shape AdmissionPolicy.Identity produces:
 	// the internal user ID, the profile the auth server mirrored, and the
 	// `client_id` it embeds per RFC 9068 (session.New). Every value is a sentinel,
 	// so any of them appearing in a resolved claim set is a leak, not a coincidence.

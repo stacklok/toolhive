@@ -1252,7 +1252,8 @@ option; see
 [Upstream refresh guard under user-keyed storage](#upstream-refresh-guard-under-user-keyed-storage).
 
 **Implementation:** `pkg/authserver/storage/user_keyed_upstream.go`,
-`pkg/auth/upstreamtoken/service.go`, `pkg/auth/token.go`
+`pkg/auth/upstreamtoken/service.go`, `pkg/auth/token.go`,
+`pkg/auth/admission.go`, `pkg/auth/upstream_load.go`
 
 ### Validator rule for embedded-issuer tokens
 

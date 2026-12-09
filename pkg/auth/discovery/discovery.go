@@ -23,6 +23,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -45,11 +46,22 @@ const (
 	MaxResponseBodyDrain     = 1 * 1024 * 1024 // 1 MB - limit response body draining to prevent resource exhaustion
 )
 
+// ErrResourceMismatch is returned by FetchResourceMetadata when the document's
+// "resource" field is missing or does not match the expected protected resource
+// identifier (RFC 9728 §3.3). Callers must treat this as a hard error rather
+// than silently falling back to another discovery mechanism.
+var ErrResourceMismatch = errors.New("resource metadata 'resource' does not match expected resource")
+
+// ErrMissingResource wraps ErrResourceMismatch for the specific case where a
+// protected resource metadata document omits the required "resource" field.
+var ErrMissingResource = fmt.Errorf("%w: metadata missing required 'resource' field", ErrResourceMismatch)
+
 // AuthInfo contains authentication information extracted from WWW-Authenticate header
 type AuthInfo struct {
 	Realm            string
 	Type             string
 	ResourceMetadata string
+	Scope            string
 	Error            string
 	ErrorDescription string
 
@@ -70,6 +82,8 @@ type AuthServerInfo struct {
 	TokenURL                          string
 	RegistrationEndpoint              string
 	ClientIDMetadataDocumentSupported bool
+	ScopesSupported                   []string
+	GrantTypesSupported               []string
 
 	// ResponseIssuer is the issuer that authorization responses from
 	// AuthorizationURL must name in their RFC 9207 iss parameter. It is Issuer
@@ -374,57 +388,14 @@ func ParseWWWAuthenticate(header string) (*AuthInfo, error) {
 	// Note: We don't split by comma because Bearer parameters can contain commas in quoted values
 	if strings.HasPrefix(header, "Bearer") {
 		authInfo := &AuthInfo{Type: "Bearer"}
-
-		// Extract parameters after "Bearer"
-		params := strings.TrimSpace(strings.TrimPrefix(header, "Bearer"))
-		if params != "" {
-			// Parse parameters (realm, scope, resource_metadata, etc.)
-			realm := ExtractParameter(params, "realm")
-			if realm != "" {
-				authInfo.Realm = realm
-			}
-
-			// RFC 9728: Check for resource_metadata parameter
-			resourceMetadata := ExtractParameter(params, "resource_metadata")
-			if resourceMetadata != "" {
-				authInfo.ResourceMetadata = resourceMetadata
-			}
-
-			// Extract error information if present
-			errorParam := ExtractParameter(params, "error")
-			if errorParam != "" {
-				authInfo.Error = errorParam
-			}
-
-			errorDesc := ExtractParameter(params, "error_description")
-			if errorDesc != "" {
-				authInfo.ErrorDescription = errorDesc
-			}
-		}
-
+		parseWWWAuthenticateParams(authInfo, strings.TrimSpace(strings.TrimPrefix(header, "Bearer")), true)
 		return authInfo, nil
 	}
 
 	// Check for OAuth-specific schemes
 	if strings.HasPrefix(header, "OAuth") {
 		authInfo := &AuthInfo{Type: "OAuth"}
-
-		// Extract parameters after "OAuth"
-		params := strings.TrimSpace(strings.TrimPrefix(header, "OAuth"))
-		if params != "" {
-			// Parse parameters (realm, scope, etc.)
-			realm := ExtractParameter(params, "realm")
-			if realm != "" {
-				authInfo.Realm = realm
-			}
-
-			// RFC 9728: Check for resource_metadata parameter
-			resourceMetadata := ExtractParameter(params, "resource_metadata")
-			if resourceMetadata != "" {
-				authInfo.ResourceMetadata = resourceMetadata
-			}
-		}
-
+		parseWWWAuthenticateParams(authInfo, strings.TrimSpace(strings.TrimPrefix(header, "OAuth")), false)
 		return authInfo, nil
 	}
 
@@ -437,6 +408,19 @@ func ParseWWWAuthenticate(header string) (*AuthInfo, error) {
 	}
 
 	return nil, fmt.Errorf("no supported authentication type found in header: %s", header)
+}
+
+func parseWWWAuthenticateParams(authInfo *AuthInfo, params string, includeErrors bool) {
+	if params == "" {
+		return
+	}
+	authInfo.Realm = ExtractParameter(params, "realm")
+	authInfo.ResourceMetadata = ExtractParameter(params, "resource_metadata")
+	authInfo.Scope = ExtractParameter(params, "scope")
+	if includeErrors {
+		authInfo.Error = ExtractParameter(params, "error")
+		authInfo.ErrorDescription = ExtractParameter(params, "error_description")
+	}
 }
 
 // DeriveIssuerFromURL attempts to derive the OAuth issuer from the remote URL using general patterns
@@ -475,21 +459,22 @@ func DeriveIssuerFromURL(remoteURL string) string {
 	return issuer
 }
 
-// ExtractParameter extracts a parameter value from an authentication header
-// Handles both quoted and unquoted values according to RFC 2617 and RFC 6750
+// ExtractParameter extracts a parameter value from an authentication header.
+// Handles both quoted and unquoted values according to RFC 2617 and RFC 6750,
+// matching parameter names only outside double-quoted values and at parameter
+// boundaries (start of string or after a comma or whitespace).
 func ExtractParameter(params, paramName string) string {
-	// Parameters can be separated by comma or space
-	// Handle both paramName=value and paramName="value" formats
+	if paramName == "" {
+		return ""
+	}
 
-	// First try to find the parameter with equals sign
-	searchStr := paramName + "="
-	idx := strings.Index(params, searchStr)
+	idx := findParameterIndex(params, paramName)
 	if idx == -1 {
 		return ""
 	}
 
 	// Extract the value after the equals sign
-	valueStart := idx + len(searchStr)
+	valueStart := idx + len(paramName) + 1
 	if valueStart >= len(params) {
 		return ""
 	}
@@ -524,6 +509,41 @@ func ExtractParameter(params, paramName string) string {
 	}
 
 	return strings.TrimSpace(remainder[:endIdx])
+}
+
+// findParameterIndex locates the starting index of paramName+"=" in params,
+// ignoring occurrences inside double-quoted values and requiring paramName to
+// appear at the start of params or immediately after a comma or whitespace.
+func findParameterIndex(params, paramName string) int {
+	searchStr := paramName + "="
+	inQuotes := false
+	escaped := false
+
+	for i := 0; i < len(params); i++ {
+		ch := params[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+		if (i == 0 || params[i-1] == ',' || params[i-1] == ' ' || params[i-1] == '\t') &&
+			strings.HasPrefix(params[i:], searchStr) {
+			return i
+		}
+	}
+	return -1
 }
 
 // DeriveIssuerFromRealm attempts to derive the OAuth issuer from the realm parameter
@@ -609,6 +629,13 @@ type OAuthFlowConfig struct {
 	// configuration rather than from the remote MCP server's WWW-Authenticate
 	// realm / resource metadata.
 	IssuerTrusted bool
+
+	// AutoAddedOfflineAccess reports that the caller automatically appended
+	// offline_access to Scopes (rather than the operator or server requesting
+	// it explicitly). When true and a DCR server returns a non-empty scope list
+	// omitting offline_access (RFC 7591 §3.2.1), handleDynamicRegistration
+	// drops only offline_access from Scopes, leaving all other scopes intact.
+	AutoAddedOfflineAccess bool
 
 	// ResponseIssuer is the issuer that authorization responses from
 	// AuthorizeURL must name in their RFC 9207 iss parameter, so that a code
@@ -768,6 +795,22 @@ func handleDynamicRegistration(ctx context.Context, issuer string, config *OAuth
 	config.ClientID = resolution.ClientID
 	config.ClientSecret = resolution.ClientSecret
 
+	// RFC 7591 §3.2.1 permits the authorization server to register the client
+	// with a narrower scope than requested (for example dropping offline_access).
+	// When ToolHive itself auto-appended offline_access and the registration
+	// response explicitly lists registered scopes without it, drop only the
+	// auto-added offline_access so the authorization request does not fail with
+	// invalid_scope. Other scopes (operator-configured, challenge, PRM) are
+	// preserved verbatim because some servers only echo default scopes in the
+	// registration response while still accepting additional scopes on /authorize.
+	if config.AutoAddedOfflineAccess && len(resolution.Scopes) > 0 && !slices.Contains(resolution.Scopes, "offline_access") {
+		if narrowed := removeScope(config.Scopes, "offline_access"); len(narrowed) < len(config.Scopes) {
+			slog.Debug("Authorization server omitted auto-added offline_access from registered scopes; removing it",
+				"requested", config.Scopes, "registered", resolution.Scopes, "effective", narrowed)
+			config.Scopes = narrowed
+		}
+	}
+
 	// Surface the resolved authorization / token endpoints to the OAuth
 	// flow. The resolver returns the endpoints it used for registration
 	// (caller-supplied if specified, discovered otherwise), so
@@ -870,55 +913,9 @@ func resolveDCRCredentials(
 	// defence-in-depth for a future refactor that produces an empty-issuer
 	// doc and preserves the pre-existing RegistrationEndpoint-direct path.
 	if discoveredDoc.Issuer != "" {
-		// Guard this fetch the same way pkg/auth/dcr's own outbound calls are
-		// guarded (CWE-918): discoveredDoc.Issuer can be untrusted server input
-		// on some discovery branches (see discoverIssuerAndScopes in
-		// pkg/auth/remote/handler.go), so a nil client here would reopen the
-		// discovery-indirection and DNS-rebinding vectors this PR closes
-		// elsewhere. Which builder applies depends on who named the issuer: an
-		// operator-configured one gets the host-scoped policy, a server-supplied
-		// one the strict policy where localhost and
-		// INSECURE_DISABLE_URL_VALIDATION cannot widen the private-IP gate.
-		metaHost, parseErr := url.Parse(discoveredDoc.Issuer)
-		if parseErr != nil {
-			return nil, fmt.Errorf("dynamic client registration failed: parse issuer for http client: %w", parseErr)
-		}
-		metaBuilder := func() *networking.HttpClientBuilder {
-			if config.IssuerTrusted {
-				return networking.NewHostScopedClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
-			}
-			return networking.NewServerSuppliedHostClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
-		}()
-		metaClient, clientErr := metaBuilder.
-			WithDisableKeepAlives(true).
-			Build()
-		if clientErr != nil {
-			return nil, fmt.Errorf("dynamic client registration failed: build metadata http client: %w", clientErr)
-		}
-		metaClient.CheckRedirect = networking.SameHostRedirectPolicy()
-
-		fullMeta, metaErr := oauthproto.FetchAuthorizationServerMetadata(ctx, discoveredDoc.Issuer, metaClient)
-		if metaErr != nil && !errors.Is(metaErr, oauthproto.ErrRegistrationEndpointMissing) {
-			return nil, fmt.Errorf("dynamic client registration failed: discover authorization server metadata: %w", metaErr)
-		}
-		if fullMeta == nil {
-			// Contract violation guard — FetchAuthorizationServerMetadata
-			// guarantees non-nil metadata alongside ErrRegistrationEndpointMissing.
-			return nil, fmt.Errorf("dynamic client registration failed: authorization server metadata unexpectedly nil")
-		}
-		regEndpoint := fullMeta.RegistrationEndpoint
-		if regEndpoint == "" {
-			// Synthesise per nanobot/Hydra convention, mirroring the resolver's
-			// own synthesiseRegistrationEndpoint for the DiscoveryURL branch.
-			u, parseErr := url.Parse(discoveredDoc.Issuer)
-			if parseErr != nil {
-				return nil, fmt.Errorf("dynamic client registration failed: parse issuer for endpoint synthesis: %w", parseErr)
-			}
-			regEndpoint = (&url.URL{
-				Scheme: u.Scheme,
-				Host:   u.Host,
-				Path:   strings.TrimRight(u.Path, "/") + "/register",
-			}).String()
+		fullMeta, regEndpoint, metaErr := fetchDCRServerMetadata(ctx, discoveredDoc.Issuer, config)
+		if metaErr != nil {
+			return nil, metaErr
 		}
 		req.RegistrationEndpoint = regEndpoint
 		req.CodeChallengeMethodsSupported = fullMeta.CodeChallengeMethodsSupported
@@ -944,6 +941,63 @@ func resolveDCRCredentials(
 		return nil, fmt.Errorf("dynamic client registration failed: %w", err)
 	}
 	return resolution, nil
+}
+
+// fetchDCRServerMetadata fetches AS metadata for issuer using the same SSRF
+// guard posture as pkg/auth/dcr's outbound calls (CWE-918), returning the
+// metadata document and the resolved (or synthesised) registration endpoint.
+func fetchDCRServerMetadata(
+	ctx context.Context,
+	issuer string,
+	config *OAuthFlowConfig,
+) (*oauthproto.AuthorizationServerMetadata, string, error) {
+	// Guard this fetch the same way pkg/auth/dcr's own outbound calls are
+	// guarded (CWE-918): issuer can be untrusted server input on some discovery
+	// branches (see discoverIssuerAndScopes in pkg/auth/remote/handler.go), so
+	// a nil client here would reopen the discovery-indirection and DNS-rebinding
+	// vectors closed elsewhere. Which builder applies depends on who named the
+	// issuer: an operator-configured one gets the host-scoped policy, a
+	// server-supplied one the strict policy where localhost and
+	// INSECURE_DISABLE_URL_VALIDATION cannot widen the private-IP gate.
+	metaHost, parseErr := url.Parse(issuer)
+	if parseErr != nil {
+		return nil, "", fmt.Errorf("dynamic client registration failed: parse issuer for http client: %w", parseErr)
+	}
+	metaBuilder := func() *networking.HttpClientBuilder {
+		if config.IssuerTrusted {
+			return networking.NewHostScopedClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
+		}
+		return networking.NewServerSuppliedHostClientBuilder(metaHost.Host, config.AllowPrivateIPs, false)
+	}()
+	metaClient, clientErr := metaBuilder.
+		WithDisableKeepAlives(true).
+		Build()
+	if clientErr != nil {
+		return nil, "", fmt.Errorf("dynamic client registration failed: build metadata http client: %w", clientErr)
+	}
+	metaClient.CheckRedirect = networking.SameHostRedirectPolicy()
+
+	fullMeta, metaErr := oauthproto.FetchAuthorizationServerMetadata(ctx, issuer, metaClient)
+	if metaErr != nil && !errors.Is(metaErr, oauthproto.ErrRegistrationEndpointMissing) {
+		return nil, "", fmt.Errorf("dynamic client registration failed: discover authorization server metadata: %w", metaErr)
+	}
+	if fullMeta == nil {
+		// Contract violation guard — FetchAuthorizationServerMetadata
+		// guarantees non-nil metadata alongside ErrRegistrationEndpointMissing.
+		return nil, "", fmt.Errorf("dynamic client registration failed: authorization server metadata unexpectedly nil")
+	}
+
+	regEndpoint := fullMeta.RegistrationEndpoint
+	if regEndpoint == "" {
+		// Synthesise per nanobot/Hydra convention, mirroring the resolver's
+		// own synthesiseRegistrationEndpoint for the DiscoveryURL branch.
+		regEndpoint = (&url.URL{
+			Scheme: metaHost.Scheme,
+			Host:   metaHost.Host,
+			Path:   strings.TrimRight(metaHost.Path, "/") + "/register",
+		}).String()
+	}
+	return fullMeta, regEndpoint, nil
 }
 
 // getDiscoveryDocument retrieves the OIDC discovery document.
@@ -1178,6 +1232,11 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 // FetchResourceMetadata fetches RFC 9728 protected-resource metadata from a
 // server-supplied URL.
 //
+// The document's "resource" field must be non-empty, and when one or more
+// non-empty expectedResources are provided it must match at least one of them
+// per RFC 9728 §3.3 before the metadata is returned; a missing or non-matching
+// resource returns an error wrapping ErrResourceMismatch.
+//
 // The metadataURL originates from untrusted remote-server discovery (the
 // WWW-Authenticate resource_metadata parameter), so the client refuses
 // cross-host and HTTPS->HTTP redirects (CWE-918). When blockPrivateIPs is true
@@ -1185,7 +1244,12 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 // every hop. Callers set blockPrivateIPs when the operator-configured target is
 // public; when the operator deliberately targets an internal network it is
 // false so legitimately-internal auth metadata stays reachable.
-func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivateIPs bool) (*oauthproto.RFC9728AuthInfo, error) {
+func FetchResourceMetadata(
+	ctx context.Context,
+	metadataURL string,
+	blockPrivateIPs bool,
+	expectedResources ...string,
+) (*oauthproto.RFC9728AuthInfo, error) {
 	if metadataURL == "" {
 		return nil, fmt.Errorf("metadata URL is empty")
 	}
@@ -1244,13 +1308,144 @@ func FetchResourceMetadata(ctx context.Context, metadataURL string, blockPrivate
 		return nil, fmt.Errorf("failed to parse metadata: %w", err)
 	}
 
-	// RFC 9728 Section 3.3: Validate that the resource value matches
-	// For now we just check it's not empty
-	if metadata.Resource == "" {
-		return nil, fmt.Errorf("metadata missing required 'resource' field")
+	if err := validateResourceMetadata(parsedURL, &metadata, expectedResources); err != nil {
+		return nil, err
 	}
 
 	return &metadata, nil
+}
+
+// validateResourceMetadata enforces RFC 9728 §3.3 on a parsed metadata document.
+func validateResourceMetadata(
+	parsedURL *url.URL,
+	metadata *oauthproto.RFC9728AuthInfo,
+	expectedResources []string,
+) error {
+	if metadata.Resource == "" {
+		return ErrMissingResource
+	}
+	var targets []string
+	for _, r := range expectedResources {
+		if r != "" {
+			targets = append(targets, r)
+		}
+	}
+	allowRootMatch := isRootWellKnownResourceMetadataURL(parsedURL)
+	if len(targets) > 0 && !matchesAnyExpectedResource(targets, metadata.Resource, allowRootMatch) {
+		redactedTargets := make([]string, len(targets))
+		for i, t := range targets {
+			redactedTargets[i] = redactResourceURL(t)
+		}
+		return fmt.Errorf("%w: metadata resource %q does not match %v",
+			ErrResourceMismatch, redactResourceURL(metadata.Resource), redactedTargets)
+	}
+	return nil
+}
+
+// redactResourceURL strips userinfo, path, query, and fragment from a resource
+// URL before formatting it into errors or logs, preventing credentials embedded
+// in a remote server's URL path or query string from leaking.
+func redactResourceURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<redacted>"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+func isRootWellKnownResourceMetadataURL(u *url.URL) bool {
+	return u != nil && strings.TrimSuffix(u.Path, "/") == "/.well-known/oauth-protected-resource"
+}
+
+func matchesAnyExpectedResource(expectedResources []string, metadataResource string, allowRootMatch bool) bool {
+	for _, expected := range expectedResources {
+		if resourceMatches(expected, metadataResource, allowRootMatch) {
+			return true
+		}
+	}
+	return false
+}
+
+// removeScope returns a copy of scopes with all occurrences of target removed,
+// preserving order.
+func removeScope(scopes []string, target string) []string {
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// resourceMatches reports whether metadataResource identifies expectedResource
+// per RFC 9728 §3.3 and MCP canonical resource URI rules: scheme and host/port
+// must match (normalizing case and default ports 80/443), metadataResource must
+// not carry a fragment or ".." path segments, and paths must match (normalizing
+// a single trailing slash). As a deliberate trade-off for host-wide root PRMs
+// fetched from /.well-known/oauth-protected-resource, allowRootMatch permits an
+// origin-only metadataResource (empty path) to cover subpaths on the same host.
+func resourceMatches(expectedResource, metadataResource string, allowRootMatch bool) bool {
+	expURL, expScheme, expHost, ok := parseResourceURL(expectedResource)
+	if !ok {
+		return false
+	}
+	metaURL, metaScheme, metaHost, ok := parseResourceURL(metadataResource)
+	if !ok {
+		return false
+	}
+	if metaURL.Fragment != "" || hasDotDotSegment(metaURL.Path) {
+		return false
+	}
+	if expScheme != metaScheme || expHost != metaHost {
+		return false
+	}
+	return resourcePathMatches(expURL, metaURL, allowRootMatch)
+}
+
+func parseResourceURL(raw string) (*url.URL, string, string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	return u, scheme, normalizeResourceHost(scheme, u), true
+}
+
+func resourcePathMatches(expURL, metaURL *url.URL, allowRootMatch bool) bool {
+	expPath := strings.TrimSuffix(expURL.Path, "/")
+	metaPath := strings.TrimSuffix(metaURL.Path, "/")
+	if metaURL.RawQuery != "" {
+		return metaPath == expPath && metaURL.RawQuery == expURL.RawQuery
+	}
+	if metaPath == expPath {
+		return true
+	}
+	return allowRootMatch && metaPath == ""
+}
+
+func normalizeResourceHost(scheme string, u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]:" + port
+		}
+		return host + ":" + port
+	}
+	return host
+}
+
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateAndDiscoverAuthServer attempts to validate if a URL is an authorization server
@@ -1308,6 +1503,8 @@ func discoverAuthServer(
 			TokenURL:                          doc.TokenEndpoint,
 			RegistrationEndpoint:              doc.RegistrationEndpoint,
 			ClientIDMetadataDocumentSupported: doc.ClientIDMetadataDocumentSupported,
+			ScopesSupported:                   slices.Clone(doc.ScopesSupported),
+			GrantTypesSupported:               slices.Clone(doc.GrantTypesSupported),
 			ResponseIssuer:                    responseIssuer(ctx, potentialIssuer, doc, fetchClaimed),
 			AuthorizationResponseIssParameterSupported: doc.AuthorizationResponseIssParameterSupported,
 		}, nil

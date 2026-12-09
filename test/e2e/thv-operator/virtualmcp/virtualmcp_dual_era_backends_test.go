@@ -203,8 +203,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends", Ordered, func() {
 
 		It("routes a tool call to the Modern backend and it succeeds", func() {
 			// Covers dispatch's Modern call path with real traffic, not just a
-			// readiness/count check (per .claude/rules/testing.md's E2E Test
-			// Coverage rule).
+			// readiness/count check: E2E tests prove functional behavior, not
+			// just infrastructure state.
 			TestToolListingAndCall(vmcpNodePort, "toolhive-e2e-dual-era-call", echoToolName, "dual-era-modern-check")
 		})
 	})

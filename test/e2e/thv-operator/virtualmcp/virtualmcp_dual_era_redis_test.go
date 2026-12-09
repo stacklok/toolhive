@@ -228,8 +228,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends over Redis Session Storage"
 
 		// Era gate: this belongs here, as a BeforeAll precondition, rather than as
 		// its own It. As a separate spec it would duplicate
-		// virtualmcp_dual_era_backends_test.go:222-253 and trip the Redundancy rule
-		// in .claude/rules/testing.md; as a precondition it is the same guard with
+		// virtualmcp_dual_era_backends_test.go:222-253 as a redundant spec; as a
+		// precondition it is the same guard with
 		// no duplicate spec (the CLI tier does exactly this at
 		// vmcp_dual_era_test.go:108-112). It guards against a forgotten STATELESS
 		// silently collapsing the mixed backend set to all-Legacy -- every
@@ -319,8 +319,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends over Redis Session Storage"
 		vmcpURL := fmt.Sprintf("http://localhost:%d/mcp", vmcpNodePort)
 
 		// Prove both client-facing helpers actually reach a working backend, not
-		// just that the tool names are listed (per .claude/rules/testing.md's E2E
-		// Test Coverage rule: functional behavior, not just infrastructure state).
+		// just that the tool names are listed: E2E tests prove functional
+		// behavior, not just infrastructure state.
 		// Tool aggregation itself is already proven by the BeforeAll warm-up --
 		// repeating a tools/list here would just be the same assertion twice.
 		//
@@ -408,8 +408,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends over Redis Session Storage"
 
 			close(start) // release every goroutine together, so requests are genuinely in flight simultaneously
 
-			// Timeout barrier per .claude/rules/testing.md's "Concurrent Tests:
-			// Always Add Timeouts to Blocking Barriers" -- a panicking
+			// Timeout barrier, as every blocking barrier in a concurrent test
+			// needs one -- a panicking
 			// goroutine or a routing regression that drops a response must
 			// not hang the whole suite.
 			done := make(chan struct{})

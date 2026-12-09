@@ -4344,7 +4344,7 @@ func TestMemoryStorage_DCRCredentials_ExcludedFromCleanupExpired(t *testing.T) {
 //
 // The test is bounded by a fail-fast deadline so a regression that
 // deadlocks fails loudly rather than hanging until the global Go test
-// timeout, per .claude/rules/testing.md.
+// timeout.
 func TestMemoryStorage_DCRCredentials_ConcurrentAccess(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 		const (

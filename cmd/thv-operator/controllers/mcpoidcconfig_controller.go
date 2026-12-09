@@ -79,7 +79,7 @@ func (r *MCPOIDCConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Add finalizer if it doesn't exist.
 	// MutateAndPatchSpec wraps an optimistic-lock merge patch: any concurrent
 	// finalizer additions land on the live object via the apiserver, and our
-	// patch only carries the field we changed. See .claude/rules/operator.md.
+	// patch only carries the field we changed.
 	if !controllerutil.ContainsFinalizer(oidcConfig, OIDCConfigFinalizerName) {
 		if err := ctrlutil.MutateAndPatchSpec(ctx, r.Client, oidcConfig, func(c *mcpv1beta1.MCPOIDCConfig) {
 			controllerutil.AddFinalizer(c, OIDCConfigFinalizerName)

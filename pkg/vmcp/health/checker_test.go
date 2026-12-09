@@ -422,8 +422,7 @@ func TestCategorizeError(t *testing.T) {
 // NOTE: IsAuthenticationError is exhaustively tested in its owning package at
 // pkg/vmcp/errors_test.go (TestIsAuthenticationError). It was previously
 // re-tested here, but a classifier owned by pkg/vmcp belongs under test there,
-// not in the health package that merely consumes it (see .claude/rules/testing.md
-// "Test Scope").
+// not in the health package that merely consumes it.
 
 func TestIsTimeoutError(t *testing.T) {
 	t.Parallel()

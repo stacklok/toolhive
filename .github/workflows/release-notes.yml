@@ -144,9 +144,13 @@ jobs:
           # mcp-protocol-expert, oauth-expert, toolhive-expert,
           # site-reliability-engineer), file tools for reading the skill and
           # the code, and context7 plus WebFetch limited to spec sites for the
-          # specs those experts consult. The extra Bash(...) entries cover the
-          # local code-exploration commands those experts run
-          # (grep/rg/ls/head/tail/go doc). This job runs
+          # specs those experts consult (github.com for the MCP schema.ts,
+          # book.kubebuilder.io for the operator docs). The extra Bash(...)
+          # entries cover the local code-exploration commands those experts
+          # run (grep/ls/head/tail/go doc); there is no rg, because
+          # `rg --pre` runs an arbitrary command, and no `gh api`, because a
+          # path pattern on it can be steered to any endpoint (the skill
+          # lists commits with `git log` instead). This job runs
           # unattended over PR and issue text it doesn't control, and GH_TOKEN
           # can write pull requests, so there is no general `gh`/`git`, no
           # WebFetch to arbitrary hosts and no network or write-capable command
@@ -159,7 +163,7 @@ jobs:
           # with the notes only in chat. With a schema, the action fails the
           # step outright if the notes are not returned.
           claude_args: |
-            --allowedTools "Bash(gh release view *),Bash(gh pr view *),Bash(gh pr list *),Bash(gh pr diff *),Bash(gh issue view *),Bash(gh api repos/stacklok/toolhive/compare/*),Bash(git log *),Bash(git tag *),Bash(git show *),Bash(git diff *),Bash(grep *),Bash(rg *),Bash(ls *),Bash(head *),Bash(tail *),Bash(go doc *),Task,Read,Write,Edit,Glob,Grep,TodoWrite,WebFetch(domain:modelcontextprotocol.io),WebFetch(domain:raw.githubusercontent.com),WebFetch(domain:datatracker.ietf.org),WebFetch(domain:www.rfc-editor.org),WebFetch(domain:openid.net),WebFetch(domain:kubernetes.io),mcp__context7__resolve-library-id,mcp__context7__get-library-docs"
+            --allowedTools "Bash(gh release view *),Bash(gh pr view *),Bash(gh pr list *),Bash(gh pr diff *),Bash(gh issue view *),Bash(git log *),Bash(git tag *),Bash(git show *),Bash(git diff *),Bash(grep *),Bash(ls *),Bash(head *),Bash(tail *),Bash(go doc *),Task,Read,Write,Edit,Glob,Grep,TodoWrite,WebFetch(domain:modelcontextprotocol.io),WebFetch(domain:raw.githubusercontent.com),WebFetch(domain:datatracker.ietf.org),WebFetch(domain:www.rfc-editor.org),WebFetch(domain:openid.net),WebFetch(domain:kubernetes.io),WebFetch(domain:github.com),WebFetch(domain:book.kubebuilder.io),mcp__context7__resolve-library-id,mcp__context7__get-library-docs"
             --max-turns 60
             --json-schema '{"type":"object","properties":{"release_notes":{"type":"string","minLength":1,"description":"The complete final release notes markdown, starting with the H1 title"}},"required":["release_notes"]}'
 

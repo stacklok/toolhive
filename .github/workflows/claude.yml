@@ -59,9 +59,9 @@ jobs:
     steps:
       # Unlike every other checkout in this repository, this one keeps its
       # credentials on purpose. The job holds contents: write precisely so
-      # Claude can push commits to a pull request, and that push uses the
-      # credential actions/checkout leaves in .git/config. Setting
-      # persist-credentials: false here would break the action.
+      # Claude can push commits to a pull request. The action replaces the
+      # credential checkout leaves in .git/config with its own app token in
+      # the origin URL, and the push uses that.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7   # zizmor: ignore[artipacked]
         with:
@@ -90,4 +90,4 @@ jobs:
           # issue and pull request text written by anyone, so its GitHub tools
           # are read-only; it publishes work by pushing commits with git.
           claude_args: >-
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__issue_read,mcp__github__pull_request_read,mcp__github__get_issue,mcp__github__get_issue_comments,mcp__github__get_pull_request,mcp__github__get_pull_request_files,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_comments,mcp__github__get_pull_request_reviews,mcp__github__get_pull_request_status,mcp__github__get_commit,mcp__github__get_file_contents,mcp__github__list_commits,mcp__github__search_code,mcp__github__search_issues,mcp__github__search_pull_requests"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__issue_read,mcp__github__pull_request_read,mcp__github__get_issue,mcp__github__get_issue_comments,mcp__github__get_pull_request,mcp__github__get_pull_request_files,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_comments,mcp__github__get_pull_request_review_comments,mcp__github__get_pull_request_reviews,mcp__github__get_pull_request_status,mcp__github__get_commit,mcp__github__get_file_contents,mcp__github__list_commits,mcp__github__search_code,mcp__github__search_issues,mcp__github__search_pull_requests"

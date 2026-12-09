@@ -44,8 +44,7 @@ at the bottom of the final output. Save it as `AUTO_CHANGELOG`.
 ### Step 3: List all PRs between tags
 
 ```bash
-gh api repos/stacklok/toolhive/compare/{PREVIOUS_TAG}...{CURRENT_TAG} \
-  --jq '.commits[] | "\(.sha[0:8]) \(.commit.message | split("\n")[0])"'
+git log --format='%h %s' {PREVIOUS_TAG}..{CURRENT_TAG}
 ```
 
 Extract every PR number from commit messages (look for `(#NNNN)` suffixes).

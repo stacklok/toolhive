@@ -5,7 +5,7 @@
 # Claude skill to produce polished, copy-pasteable release notes:
 #   - analyzes every merged PR between the previous tag and this one
 #   - cross-references linked issues
-#   - dispatches expert subagents to assess breaking changes
+#   - dispatches subagents with expert briefs to assess breaking changes
 #
 # Why workflow_run and not the `release` event: anthropics/claude-code-action
 # only accepts a fixed set of event types (issues, pull_request*, comments,
@@ -144,8 +144,8 @@ jobs:
               structured output. That field is the only deliverable; the
               workflow writes it to disk.
           # Tools: gh/git for read-only data gathering, Task for the expert
-          # subagents (kubernetes-expert, mcp-protocol-expert, oauth-expert,
-          # toolhive-expert, site-reliability-engineer), file tools for reading
+          # subagents (general-purpose, each given a brief from
+          # .claude/skills/release-notes/experts/), file tools for reading
           # the skill and writing the output, WebFetch/context7 for the specs
           # those experts consult. The extra Bash(...) entries cover the
           # local code-exploration commands those experts actually run

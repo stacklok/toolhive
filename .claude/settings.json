@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=$(sed -n 's/.*\"file_path\": *\"\\([^\"]*\\)\".*/\\1/p' | head -n 1); case \"$f\" in *.go) cd \"$CLAUDE_PROJECT_DIR\" && { golangci-lint fmt \"$f\" >/dev/null 2>&1; addlicense -f .github/license-header.txt \"$f\" >/dev/null 2>&1; } ;; esac; exit 0"
+            "command": "f=$(jq -r '.tool_input.file_path // empty' 2>/dev/null); case \"$f\" in \"$CLAUDE_PROJECT_DIR\"/*.go) ;; *) exit 0 ;; esac; case \"$f\" in */testdata/*|*/mocks/*|*/vendor/*|*.pb.go|*/zz_generated*.go) exit 0 ;; esac; cd \"$CLAUDE_PROJECT_DIR\" && { golangci-lint fmt \"$f\" >/dev/null 2>&1; addlicense -f .github/license-header.txt \"$f\" >/dev/null 2>&1; }; exit 0"
           }
         ]
       }

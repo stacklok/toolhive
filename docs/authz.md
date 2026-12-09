@@ -1399,7 +1399,10 @@ That validation includes a signature made with the embedded server's in-process
 key and a configured audience. A validator that verifies the token with a key
 from the HTTP JWKS, or has no audience configured, treats the token as having an
 upstream session, so a pinned `primaryUpstreamProvider` finds no upstream token
-and the request is denied.
+and the request is denied. The runner (`thv run --from-config` and the proxy
+runner) therefore refuses to start an embedded auth server unless
+`oidc_config.audience` is set; the operator and vMCP already refuse the same
+configuration.
 
 ##### What these tokens can and cannot express
 

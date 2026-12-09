@@ -3992,7 +3992,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -8815,7 +8815,17 @@ const docTemplate = `{
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {

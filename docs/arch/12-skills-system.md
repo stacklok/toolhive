@@ -366,9 +366,11 @@ flowchart TD
    state. The transaction covers resolution, extraction, persistence,
    dependency changes, and compensation.
 
-3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference.
+3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference. Git installs have no such check for a new skill, so a repository may declare a `SKILL.md` name that differs from its own name. When a git install would replace an installed skill whose record has no recorded source (so the source rule below has nothing to compare), the `name` in `SKILL.md` must match the last segment of the `#path` fragment, or the repository name when there is no fragment, compared case-insensitively; a skill resolved from the registry catalog must instead match the catalog entry's name. A mismatch fails with HTTP `422` unless `--force` is set.
 
-4. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
+4. **Replacing an installed skill**: Installing a skill that is already installed with different content is an upgrade only when the new content comes from the source the skill was installed from: the same git repository and path (any branch, tag, or commit), the same OCI registry and repository (any tag or digest), or the local OCI store. A local build (a registry-less tag, or a registry-qualified tag the store marks as a local build) may replace any skill installed from OCI, since it is the user's own build; a skill installed from a registry-less local tag is replaced only by another local build. Content from any other source, including a `toolhive.requires` dependency, fails with HTTP `409 Conflict` and leaves the installed skill untouched; pass `--force` to replace it. This holds even when the content is identical (the same git commit or OCI digest, as a fork or mirror would serve), so adding clients or reinstalling cannot change the source a skill was installed from. A forced replacement rewrites the skill in every client directory and records the new source, even when the content is identical. `--force` on a parent does not apply to its dependencies: a dependency installed from another source must be replaced by installing it on its own with `--force`, and two skills in one install that require the same dependency name from different sources also fail with `409`. `sync` and `upgrade` follow the lock file instead, and `upgrade` applies its own repository-change check (`--allow-ref-change`).
+
+5. **Client targeting**: When no `--clients` flag is provided, all skill-supporting clients detected on the host are targeted by default. Specify `--clients claude-code` to target a particular client.
 
 **Implementation:** `pkg/skills/skillsvc/install.go` (Install)
 
@@ -773,6 +775,8 @@ The skills system applies defense-in-depth across multiple layers:
 
 ### Supply Chain
 - OCI artifact skill name must match the last path component of the OCI repository
+- Replacing a skill record that has no recorded source from git requires the `SKILL.md` name to match the git reference (path or repository name), or the catalog entry name for a registry-resolved install
+- An install from a different source than the installed skill's fails with `409 Conflict` unless `--force` is set, even when the content is identical
 - Git authentication is host-scoped (GitHub token only sent to github.com; `GIT_TOKEN` scoped by `GIT_TOKEN_HOSTS`)
 - SSRF prevention: rejects localhost, literal private IPs and numeric host names (`127.1`, `0x7f.1`, `2130706433`, which system resolvers read as IPv4 addresses) in git references and in OCI registry hosts (install, content preview and upgrade), shared with the plugin service through `skills.ValidateOCIRegistryHost`
 - Content preview refuses cross-site browser requests (`Sec-Fetch-Site`)

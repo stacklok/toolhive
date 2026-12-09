@@ -5,7 +5,7 @@ name: PR Description Lint
 
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize]
+    types: [opened, edited, reopened]
 
 concurrency:
   group: pr-description-lint-${{ github.event.pull_request.number }}
@@ -40,10 +40,26 @@ jobs:
 
             // Drop template guidance so only what the author wrote is checked.
             const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            // Only top-level headings start a section: a "## ..." line inside
+            // a fenced code block or a <details> block (such as a pasted plan)
+            // belongs to the section around it.
             const sections = {};
             let current = null;
+            let fence = null;
+            let detailsDepth = 0;
             for (const line of body.split(/\r?\n/)) {
-              const heading = line.match(/^##\s+(.+?)\s*$/);
+              const marker = line.match(/^\s*(`{3,}|~{3,})/);
+              if (marker) {
+                if (fence === null) {
+                  fence = marker[1];
+                } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length) {
+                  fence = null;
+                }
+              } else if (fence === null) {
+                detailsDepth += (line.match(/<details\b/gi) || []).length;
+                detailsDepth = Math.max(0, detailsDepth - (line.match(/<\/details>/gi) || []).length);
+              }
+              const heading = fence === null && detailsDepth === 0 && !marker && line.match(/^##\s+(.+?)\s*$/);
               if (heading) {
                 current = heading[1].toLowerCase();
                 sections[current] = [];

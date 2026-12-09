@@ -105,18 +105,6 @@ var _ = Describe("MCPExternalAuthConfig inbound grants CEL validation", func() {
 				IssuerPolicies: []mcpv1beta1.JWTBearerIssuerPolicyConfig{jwtPolicy("issuer")},
 			}}
 		}},
-		{name: "legacy delegate client ID with the reserved spiffe: prefix", errMatch: "must not start with the reserved spiffe: prefix", mutate: func(c *mcpv1beta1.EmbeddedAuthServerConfig) {
-			client := delegateClient()
-			client.ClientID = "spiffe://example.org/ns/default/agent"
-			c.DelegateClients = []mcpv1beta1.DelegateClientConfig{client}
-		}},
-		{name: "canonical delegate client ID with an upper-case SPIFFE: prefix", errMatch: "must not start with the reserved spiffe: prefix", mutate: func(c *mcpv1beta1.EmbeddedAuthServerConfig) {
-			client := delegateClient()
-			client.ClientID = "SPIFFE:agent"
-			c.InboundGrants = &mcpv1beta1.InboundGrantsConfig{TokenExchange: &mcpv1beta1.TokenExchangeInboundGrantConfig{
-				DelegateClients: []mcpv1beta1.DelegateClientConfig{client},
-			}}
-		}},
 		{name: "canonical token exchange conflicts with legacy delegate clients", errMatch: "canonical tokenExchange conflicts", mutate: func(c *mcpv1beta1.EmbeddedAuthServerConfig) {
 			c.DelegateClients = []mcpv1beta1.DelegateClientConfig{delegateClient()}
 			c.InboundGrants = &mcpv1beta1.InboundGrantsConfig{TokenExchange: &mcpv1beta1.TokenExchangeInboundGrantConfig{}}

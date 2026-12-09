@@ -206,13 +206,6 @@ var _ = Describe("MCPExternalAuthConfig SPIFFE CEL validation", func() {
 			},
 		},
 		{
-			name: "reserved spiffe client ID in any case", trustDomains: true, clients: true,
-			principal: "spiffe://example.org/ns/default/agent", errMatch: "reserved spiffe: prefix",
-			mutate: func(config *mcpv1beta1.EmbeddedAuthServerConfig) {
-				config.InboundGrants.SPIFFEClientAuth[0].ClientID = "SpIfFe:agent"
-			},
-		},
-		{
 			name: "absolute URL client ID", trustDomains: true, clients: true,
 			principal: "spiffe://example.org/ns/default/agent", errMatch: "must not be an absolute URL",
 			mutate: func(config *mcpv1beta1.EmbeddedAuthServerConfig) {

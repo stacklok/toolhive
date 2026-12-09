@@ -2697,6 +2697,94 @@ func TestMCPExternalAuthConfig_DelegateClientsRejectUnsafeHTTP(t *testing.T) {
 	assert.Contains(t, err.Error(), "insecure_allow_http")
 }
 
+func TestEmbeddedAuthServerConfig_ValidateInboundGrants_ReservedSPIFFEPrefix(t *testing.T) {
+	t.Parallel()
+
+	delegate := func(clientID string) DelegateClientConfig {
+		return DelegateClientConfig{
+			ClientID:        clientID,
+			ClientSecretRef: &SecretKeyRef{Name: "delegate-secret", Key: "client-secret"},
+			Scopes:          []string{"openid"},
+			Audiences:       []string{"https://mcp.example.com"},
+		}
+	}
+
+	spiffeClient := func(clientID string) SPIFFEClientConfig {
+		return SPIFFEClientConfig{
+			TrustDomainRef:   "example",
+			PrincipalPattern: "spiffe://example.org/ns/default/agent",
+			ClientID:         clientID,
+			Methods:          []SPIFFEAuthenticationMethod{SPIFFEAuthenticationMethodX509},
+			Resources:        []string{"https://mcp.example.com"},
+			Scopes:           []string{"openid"},
+			GrantTypes:       []string{"urn:ietf:params:oauth:grant-type:token-exchange"},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		config  EmbeddedAuthServerConfig
+		wantErr string
+	}{
+		{
+			name: "legacy delegate client ID with spiffe: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer:          "https://auth.example.com",
+				DelegateClients: []DelegateClientConfig{delegate("spiffe://example.org/ns/default/agent")},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "canonical delegate client ID with uppercase SPIFFE: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					TokenExchange: &TokenExchangeInboundGrantConfig{
+						DelegateClients: []DelegateClientConfig{delegate("SPIFFE:agent")},
+					},
+				},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "SPIFFE association client ID with mixed-case SpIfFe: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					SPIFFEClientAuth: []SPIFFEClientConfig{spiffeClient("SpIfFe:agent")},
+				},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "ordinary client IDs pass",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					TokenExchange: &TokenExchangeInboundGrantConfig{
+						DelegateClients: []DelegateClientConfig{delegate("my-delegate")},
+					},
+					SPIFFEClientAuth: []SPIFFEClientConfig{spiffeClient("my-spiffe-client")},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tt.config.ValidateInboundGrants()
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestEmbeddedAuthServerConfig_SyntheticIdentityUpstreams(t *testing.T) {
 	t.Parallel()
 

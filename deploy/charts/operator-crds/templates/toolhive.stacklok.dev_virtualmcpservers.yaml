@@ -110,10 +110,6 @@ spec:
                           maxLength: 256
                           minLength: 1
                           type: string
-                          x-kubernetes-validations:
-                          - message: 'clientId must not start with the reserved spiffe:
-                              prefix'
-                            rule: '!self.lowerAscii().startsWith(''spiffe:'')'
                         clientSecretRef:
                           properties:
                             key:
@@ -434,10 +430,6 @@ spec:
                                   maxLength: 256
                                   minLength: 1
                                   type: string
-                                  x-kubernetes-validations:
-                                  - message: 'clientId must not start with the reserved
-                                      spiffe: prefix'
-                                    rule: '!self.lowerAscii().startsWith(''spiffe:'')'
                                 clientSecretRef:
                                   properties:
                                     key:
@@ -1573,10 +1565,6 @@ spec:
                     prefix'
                   rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
                     || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.startsWith(''synthetic:''))'
-                - message: 'spiffeClientAuth clientId must not use the reserved spiffe:
-                    prefix'
-                  rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
-                    || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.lowerAscii().startsWith(''spiffe:''))'
                 - message: spiffeClientAuth clientId must not be an absolute URL
                   rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
                     || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.matches(''^[A-Za-z][A-Za-z0-9+.-]*://.+''))'
@@ -3579,10 +3567,6 @@ spec:
                           maxLength: 256
                           minLength: 1
                           type: string
-                          x-kubernetes-validations:
-                          - message: 'clientId must not start with the reserved spiffe:
-                              prefix'
-                            rule: '!self.lowerAscii().startsWith(''spiffe:'')'
                         clientSecretRef:
                           description: ClientSecretRef references the Kubernetes Secret
                             key containing the client secret.
@@ -4125,10 +4109,6 @@ spec:
                                   maxLength: 256
                                   minLength: 1
                                   type: string
-                                  x-kubernetes-validations:
-                                  - message: 'clientId must not start with the reserved
-                                      spiffe: prefix'
-                                    rule: '!self.lowerAscii().startsWith(''spiffe:'')'
                                 clientSecretRef:
                                   description: ClientSecretRef references the Kubernetes
                                     Secret key containing the client secret.
@@ -6328,10 +6308,6 @@ spec:
                     prefix'
                   rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
                     || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.startsWith(''synthetic:''))'
-                - message: 'spiffeClientAuth clientId must not use the reserved spiffe:
-                    prefix'
-                  rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
-                    || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.lowerAscii().startsWith(''spiffe:''))'
                 - message: spiffeClientAuth clientId must not be an absolute URL
                   rule: '!has(self.inboundGrants) || !has(self.inboundGrants.spiffeClientAuth)
                     || self.inboundGrants.spiffeClientAuth.all(client, !client.clientId.matches(''^[A-Za-z][A-Za-z0-9+.-]*://.+''))'

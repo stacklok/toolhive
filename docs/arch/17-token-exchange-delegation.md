@@ -675,8 +675,9 @@ Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
 namespace (starting with `spiffe:`, any case) are rejected.
 `RunConfig.Validate()` and `NewSPIFFETrustConfig` reject a SPIFFE association
 `clientId` with that prefix, and both `RunConfig.Validate()` and
-`Config.Validate()` reject such a delegate client ID. The operator CRDs reject
-both at admission, and client registration in storage refuses the prefix. A
+`Config.Validate()` reject such a delegate client ID. The operator rejects both
+at reconcile time (`ValidateInboundGrants`), and client registration in storage
+refuses the prefix. A
 stored client that is not a SPIFFE client and whose own ID still has the
 prefix, such as one an embedder wrote before the rule, cannot become `act.sub`
 either: its exchange fails with `unauthorized_client`, with or without an

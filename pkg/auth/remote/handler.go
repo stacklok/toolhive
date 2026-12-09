@@ -256,11 +256,17 @@ func (h *Handler) checkStaticClientSecretDestination() error {
 // freely; metadata a remote MCP server pointed at is limited to
 // AuthServerInfo.ResponseIssuer. That also holds when the operator pinned only
 // one endpoint and no issuer, because the other one is the server's choice;
-// the pinned endpoint itself may be on any host. With pinned endpoints next to an operator-configured issuer,
-// iss is compared but never required, since the pins may front another
-// authorization server. With both endpoints pinned and no issuer there is no
-// authorization server the remote MCP server could have substituted, and
-// nothing to compare against.
+// the pinned endpoint itself may be on any host.
+//
+// With pinned endpoints next to an operator-configured issuer, iss is compared
+// against that issuer. With both pinned it is never required, since the pins
+// may front another authorization server. With only one pinned, the flow
+// discovers the other endpoint from the issuer, and the verified discovery
+// document supplies the issuer in place of the one returned here; iss is then
+// required when that document advertises support, unless the pinned endpoint is
+// the authorization endpoint (see discovery.PerformOAuthFlow). With both
+// endpoints pinned and no issuer there is no authorization server the remote
+// MCP server could have substituted, and nothing to compare against.
 func (h *Handler) responseIssuer(authServerInfo *discovery.AuthServerInfo) (string, bool) {
 	anyPinned := h.config.AuthorizeURL != "" || h.config.TokenURL != ""
 	bothPinned := h.config.AuthorizeURL != "" && h.config.TokenURL != ""
@@ -760,12 +766,24 @@ func (h *Handler) tryDiscoverFromResourceMetadata(
 	return issuer, scopes, authServerInfo, nil
 }
 
-// findValidAuthServer validates authorization servers and returns the first valid one
+// maxAuthorizationServers bounds how many entries of a protected resource's
+// authorization_servers list are tried. The list is server-supplied and each
+// entry costs up to four discovery requests, so an unbounded list could hold up
+// the start of sign-in for minutes.
+const maxAuthorizationServers = 5
+
+// findValidAuthServer validates authorization servers and returns the first
+// valid one, trying at most maxAuthorizationServers of them.
 func (*Handler) findValidAuthServer(
 	ctx context.Context,
 	authServers []string,
 	blockPrivateIPs bool,
 ) (*discovery.AuthServerInfo, string) {
+	if len(authServers) > maxAuthorizationServers {
+		slog.Debug("Resource metadata lists more authorization servers than are tried, ignoring the rest",
+			"listed", len(authServers), "tried", maxAuthorizationServers)
+		authServers = authServers[:maxAuthorizationServers]
+	}
 	for _, authServer := range authServers {
 		slog.Debug("Validating authorization server", "server", authServer)
 

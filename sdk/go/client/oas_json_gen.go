@@ -16264,6 +16264,137 @@ func (s *LogoutRegistryOK) UnmarshalJSON(data []byte) error {
 }
 
 // Encode implements json.Marshaler.
+func (s *McpToolAnnotationsOverride) Encode(e *jx.Encoder) {
+	e.ObjStart()
+	s.encodeFields(e)
+	e.ObjEnd()
+}
+
+// encodeFields encodes fields.
+func (s *McpToolAnnotationsOverride) encodeFields(e *jx.Encoder) {
+	{
+		if s.DestructiveHint.Set {
+			e.FieldStart("destructiveHint")
+			s.DestructiveHint.Encode(e)
+		}
+	}
+	{
+		if s.IdempotentHint.Set {
+			e.FieldStart("idempotentHint")
+			s.IdempotentHint.Encode(e)
+		}
+	}
+	{
+		if s.OpenWorldHint.Set {
+			e.FieldStart("openWorldHint")
+			s.OpenWorldHint.Encode(e)
+		}
+	}
+	{
+		if s.ReadOnlyHint.Set {
+			e.FieldStart("readOnlyHint")
+			s.ReadOnlyHint.Encode(e)
+		}
+	}
+	{
+		if s.Title.Set {
+			e.FieldStart("title")
+			s.Title.Encode(e)
+		}
+	}
+}
+
+var jsonFieldsNameOfMcpToolAnnotationsOverride = [5]string{
+	0: "destructiveHint",
+	1: "idempotentHint",
+	2: "openWorldHint",
+	3: "readOnlyHint",
+	4: "title",
+}
+
+// Decode decodes McpToolAnnotationsOverride from json.
+func (s *McpToolAnnotationsOverride) Decode(d *jx.Decoder) error {
+	if s == nil {
+		return errors.New("invalid: unable to decode McpToolAnnotationsOverride to nil")
+	}
+
+	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
+		switch string(k) {
+		case "destructiveHint":
+			if err := func() error {
+				s.DestructiveHint.Reset()
+				if err := s.DestructiveHint.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"destructiveHint\"")
+			}
+		case "idempotentHint":
+			if err := func() error {
+				s.IdempotentHint.Reset()
+				if err := s.IdempotentHint.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"idempotentHint\"")
+			}
+		case "openWorldHint":
+			if err := func() error {
+				s.OpenWorldHint.Reset()
+				if err := s.OpenWorldHint.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"openWorldHint\"")
+			}
+		case "readOnlyHint":
+			if err := func() error {
+				s.ReadOnlyHint.Reset()
+				if err := s.ReadOnlyHint.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"readOnlyHint\"")
+			}
+		case "title":
+			if err := func() error {
+				s.Title.Reset()
+				if err := s.Title.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"title\"")
+			}
+		default:
+			return d.Skip()
+		}
+		return nil
+	}); err != nil {
+		return errors.Wrap(err, "decode McpToolAnnotationsOverride")
+	}
+
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s *McpToolAnnotationsOverride) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *McpToolAnnotationsOverride) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode implements json.Marshaler.
 func (s *MiddlewareConfig) Encode(e *jx.Encoder) {
 	e.ObjStart()
 	s.encodeFields(e)
@@ -19695,6 +19826,39 @@ func (s OptInt) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements stdjson.Unmarshaler.
 func (s *OptInt) UnmarshalJSON(data []byte) error {
+	d := jx.DecodeBytes(data)
+	return s.Decode(d)
+}
+
+// Encode encodes McpToolAnnotationsOverride as json.
+func (o OptMcpToolAnnotationsOverride) Encode(e *jx.Encoder) {
+	if !o.Set {
+		return
+	}
+	o.Value.Encode(e)
+}
+
+// Decode decodes McpToolAnnotationsOverride from json.
+func (o *OptMcpToolAnnotationsOverride) Decode(d *jx.Decoder) error {
+	if o == nil {
+		return errors.New("invalid: unable to decode OptMcpToolAnnotationsOverride to nil")
+	}
+	o.Set = true
+	if err := o.Value.Decode(d); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MarshalJSON implements stdjson.Marshaler.
+func (s OptMcpToolAnnotationsOverride) MarshalJSON() ([]byte, error) {
+	e := jx.Encoder{}
+	s.Encode(&e)
+	return e.Bytes(), nil
+}
+
+// UnmarshalJSON implements stdjson.Unmarshaler.
+func (s *OptMcpToolAnnotationsOverride) UnmarshalJSON(data []byte) error {
 	d := jx.DecodeBytes(data)
 	return s.Decode(d)
 }
@@ -34556,6 +34720,12 @@ func (s *RunnerToolOverride) Encode(e *jx.Encoder) {
 // encodeFields encodes fields.
 func (s *RunnerToolOverride) encodeFields(e *jx.Encoder) {
 	{
+		if s.Annotations.Set {
+			e.FieldStart("annotations")
+			s.Annotations.Encode(e)
+		}
+	}
+	{
 		if s.Description.Set {
 			e.FieldStart("description")
 			s.Description.Encode(e)
@@ -34569,9 +34739,10 @@ func (s *RunnerToolOverride) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfRunnerToolOverride = [2]string{
-	0: "description",
-	1: "name",
+var jsonFieldsNameOfRunnerToolOverride = [3]string{
+	0: "annotations",
+	1: "description",
+	2: "name",
 }
 
 // Decode decodes RunnerToolOverride from json.
@@ -34582,6 +34753,16 @@ func (s *RunnerToolOverride) Decode(d *jx.Decoder) error {
 
 	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
 		switch string(k) {
+		case "annotations":
+			if err := func() error {
+				s.Annotations.Reset()
+				if err := s.Annotations.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"annotations\"")
+			}
 		case "description":
 			if err := func() error {
 				s.Description.Reset()

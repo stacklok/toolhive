@@ -2256,6 +2256,20 @@ components:
                     type: array
                     uniqueItems: false
             type: object
+        McpToolAnnotationsOverride:
+            description: Annotations replaces only the specified backend annotation fields.
+            properties:
+                destructiveHint:
+                    type: boolean
+                idempotentHint:
+                    type: boolean
+                openWorldHint:
+                    type: boolean
+                readOnlyHint:
+                    type: boolean
+                title:
+                    type: string
+            type: object
         MiddlewareConfig:
             properties:
                 parameters:
@@ -4318,6 +4332,8 @@ components:
             type: object
         RunnerToolOverride:
             properties:
+                annotations:
+                    $ref: '#/components/schemas/McpToolAnnotationsOverride'
                 description:
                     description: Description is the redefined description of the tool
                     type: string

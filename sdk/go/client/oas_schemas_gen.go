@@ -6455,6 +6455,66 @@ func (s *LogoutRegistryOK) init() LogoutRegistryOK {
 
 func (*LogoutRegistryOK) logoutRegistryRes() {}
 
+// Annotations replaces only the specified backend annotation fields.
+// Ref: #/components/schemas/McpToolAnnotationsOverride
+type McpToolAnnotationsOverride struct {
+	DestructiveHint OptBool   `json:"destructiveHint"`
+	IdempotentHint  OptBool   `json:"idempotentHint"`
+	OpenWorldHint   OptBool   `json:"openWorldHint"`
+	ReadOnlyHint    OptBool   `json:"readOnlyHint"`
+	Title           OptString `json:"title"`
+}
+
+// GetDestructiveHint returns the value of DestructiveHint.
+func (s *McpToolAnnotationsOverride) GetDestructiveHint() OptBool {
+	return s.DestructiveHint
+}
+
+// GetIdempotentHint returns the value of IdempotentHint.
+func (s *McpToolAnnotationsOverride) GetIdempotentHint() OptBool {
+	return s.IdempotentHint
+}
+
+// GetOpenWorldHint returns the value of OpenWorldHint.
+func (s *McpToolAnnotationsOverride) GetOpenWorldHint() OptBool {
+	return s.OpenWorldHint
+}
+
+// GetReadOnlyHint returns the value of ReadOnlyHint.
+func (s *McpToolAnnotationsOverride) GetReadOnlyHint() OptBool {
+	return s.ReadOnlyHint
+}
+
+// GetTitle returns the value of Title.
+func (s *McpToolAnnotationsOverride) GetTitle() OptString {
+	return s.Title
+}
+
+// SetDestructiveHint sets the value of DestructiveHint.
+func (s *McpToolAnnotationsOverride) SetDestructiveHint(val OptBool) {
+	s.DestructiveHint = val
+}
+
+// SetIdempotentHint sets the value of IdempotentHint.
+func (s *McpToolAnnotationsOverride) SetIdempotentHint(val OptBool) {
+	s.IdempotentHint = val
+}
+
+// SetOpenWorldHint sets the value of OpenWorldHint.
+func (s *McpToolAnnotationsOverride) SetOpenWorldHint(val OptBool) {
+	s.OpenWorldHint = val
+}
+
+// SetReadOnlyHint sets the value of ReadOnlyHint.
+func (s *McpToolAnnotationsOverride) SetReadOnlyHint(val OptBool) {
+	s.ReadOnlyHint = val
+}
+
+// SetTitle sets the value of Title.
+func (s *McpToolAnnotationsOverride) SetTitle(val OptString) {
+	s.Title = val
+}
+
 // Ref: #/components/schemas/MiddlewareConfig
 type MiddlewareConfig struct {
 	// Parameters is a JSON object containing the middleware parameters.
@@ -9771,6 +9831,52 @@ func (o OptListSkillsScope) Get() (v ListSkillsScope, ok bool) {
 
 // Or returns value if set, or given parameter if does not.
 func (o OptListSkillsScope) Or(d ListSkillsScope) ListSkillsScope {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
+// NewOptMcpToolAnnotationsOverride returns new OptMcpToolAnnotationsOverride with value set to v.
+func NewOptMcpToolAnnotationsOverride(v McpToolAnnotationsOverride) OptMcpToolAnnotationsOverride {
+	return OptMcpToolAnnotationsOverride{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptMcpToolAnnotationsOverride is optional McpToolAnnotationsOverride.
+type OptMcpToolAnnotationsOverride struct {
+	Value McpToolAnnotationsOverride
+	Set   bool
+}
+
+// IsSet returns true if OptMcpToolAnnotationsOverride was set.
+func (o OptMcpToolAnnotationsOverride) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptMcpToolAnnotationsOverride) Reset() {
+	var v McpToolAnnotationsOverride
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptMcpToolAnnotationsOverride) SetTo(v McpToolAnnotationsOverride) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptMcpToolAnnotationsOverride) Get() (v McpToolAnnotationsOverride, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptMcpToolAnnotationsOverride) Or(d McpToolAnnotationsOverride) McpToolAnnotationsOverride {
 	if v, ok := o.Get(); ok {
 		return v
 	}
@@ -19751,10 +19857,16 @@ func (s *RunnerSessionRedisConfig) SetTLS(val OptRedisconfigTLSConfig) {
 
 // Ref: #/components/schemas/RunnerToolOverride
 type RunnerToolOverride struct {
+	Annotations OptMcpToolAnnotationsOverride `json:"annotations"`
 	// Description is the redefined description of the tool.
 	Description OptString `json:"description"`
 	// Name is the redefined name of the tool.
 	Name OptString `json:"name"`
+}
+
+// GetAnnotations returns the value of Annotations.
+func (s *RunnerToolOverride) GetAnnotations() OptMcpToolAnnotationsOverride {
+	return s.Annotations
 }
 
 // GetDescription returns the value of Description.
@@ -19765,6 +19877,11 @@ func (s *RunnerToolOverride) GetDescription() OptString {
 // GetName returns the value of Name.
 func (s *RunnerToolOverride) GetName() OptString {
 	return s.Name
+}
+
+// SetAnnotations sets the value of Annotations.
+func (s *RunnerToolOverride) SetAnnotations(val OptMcpToolAnnotationsOverride) {
+	s.Annotations = val
 }
 
 // SetDescription sets the value of Description.

@@ -59,6 +59,14 @@ owner reference to the new StatefulSet. Under the
 OpenShift) changing an owner reference needs `delete` on the object, which is
 why the proxy-runner Role grants `delete` on exactly these two Services.
 
+The orphaned MCP server pods do not keep serving across this. The operator
+recreates the StatefulSet as a placeholder with zero replicas, so the
+StatefulSet controller adopts the orphaned `<name>-N` pods and stops them, and
+the bounced proxy-runner's apply then starts them again from its full spec.
+Expect a short backend restart. A placeholder with replicas would instead roll
+the adopted pods onto its partial template, which has no MCP command,
+environment or ports.
+
 If the proxy-runner's apply fails with `cannot set an ownerRef on a resource
 you can't delete` (a Role from an operator version without that grant), delete
 the two Services. The operator recreates them, owned by the current

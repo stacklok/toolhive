@@ -26,7 +26,9 @@ const (
 	// a token the verifier saw signed.
 	KeySourceNone KeySource = iota
 	// KeySourceOther marks a JWT whose signature was verified with a key from an
-	// HTTP JWKS (for example an operator-configured jwksUrl).
+	// HTTP JWKS (for example an operator-configured jwksUrl). With a non-empty
+	// EmbeddedIssuer, it asserts that the verifier trusts that key specifically
+	// for EmbeddedIssuer, not just as part of an unpartitioned multi-issuer set.
 	KeySourceOther
 	// KeySourceEmbedded marks a JWT whose signature was verified with a key from
 	// the embedded authorization server's in-process key provider, so that
@@ -43,9 +45,11 @@ func (k KeySource) signed() bool {
 // An empty field turns off whatever needs it.
 type AdmissionPolicy struct {
 	// EmbeddedIssuer is the embedded authorization server's issuer. Set it only
-	// when the caller's verifier enforces iss == this value. Empty means the
-	// deployment is not bound to the embedded server: no token gets a route or a
-	// SessionlessGrant.
+	// when the caller's verifier enforces iss == this value and, for any
+	// non-KeySourceNone input, trusts the verifying key specifically for this
+	// issuer. Checking iss against a token verified with an unpartitioned
+	// multi-issuer key set is not enough. Empty means the deployment is not bound
+	// to the embedded server: no token gets a route or a SessionlessGrant.
 	EmbeddedIssuer string
 	// Audience is the audience the caller's verifier requires. Set it only when
 	// the verifier enforces this aud. Empty (or whitespace only) means routes
@@ -115,14 +119,17 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // set), issuer, audience and any subject restriction the caller verified.
 // KeySource says which key verified the signature; only KeySourceEmbedded can
 // yield a route, and KeySourceNone (the zero value) can yield neither a route
-// nor a SessionlessGrant. The policy's EmbeddedIssuer and Audience must be set
-// only when the caller's verifier enforces them. Raw is stored as
-// Identity.Token. AdmittedAfterExpiry must be zero unless the caller admitted
-// an expired token; otherwise it must equal the time.Time that
-// jwt.MapClaims.GetExpirationTime returns for the claims and not be in the
-// future, or Identity returns ErrAdmittedAfterExpiryMismatch. Identity does not
-// infer it from the claims. A missing or
-// empty sub claim is an error that matches ErrMissingSubject.
+// nor a SessionlessGrant. Passing any non-KeySourceNone value with a non-empty
+// EmbeddedIssuer asserts that the verifier trusts the verifying key specifically
+// for EmbeddedIssuer. Checking iss alone is not enough with an unpartitioned
+// multi-issuer key set: another issuer's key could verify a token that claims
+// EmbeddedIssuer. Set EmbeddedIssuer and Audience only when the verifier
+// enforces them. Raw is stored as Identity.Token. AdmittedAfterExpiry must be
+// zero unless the caller admitted an expired token; otherwise it must equal
+// the time.Time that jwt.MapClaims.GetExpirationTime returns for the claims
+// and not be in the future, or Identity returns ErrAdmittedAfterExpiryMismatch.
+// Identity does not infer it from the claims. A missing or empty sub claim is
+// an error that matches ErrMissingSubject.
 //
 // Identity does not load credentials and leaves UpstreamTokens and
 // UpstreamIDTokens nil. It sets PlatformUserID to the sub claim; a caller that
@@ -149,10 +156,12 @@ func (*UndelegatedMarkerError) Is(target error) bool {
 // under errors.Is. Its Reason names the first failed condition, so a caller
 // can log it. A marked token must not fall back to ordinary admission.
 //
-// SessionlessGrant deliberately needs only a verified signature (any key
-// source other than KeySourceNone), a bound issuer that matches the iss claim,
-// a matching aud when the policy has an audience, and proof of a session-less
-// mint. It needs neither the in-process key nor an audience.
+// SessionlessGrant requires a verified signature (KeySourceOther or
+// KeySourceEmbedded), a bound issuer that matches the iss claim, a matching aud
+// when the policy has an audience, and proof of a session-less mint. It relies
+// on the caller's assertion that the verifier trusts the key specifically for
+// EmbeddedIssuer; Identity checks the iss claim, not which issuers the key is
+// trusted for. It needs neither the in-process key nor a configured audience.
 func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	claims := jwt.MapClaims(t.Claims)
 
@@ -269,9 +278,8 @@ func classifyRoute(
 
 // undelegatedMarkerReason names why a marked token on a bound policy was not
 // admitted as delegated, covering the conditions classifyRoute checks, in this
-// order. It returns
-// "unclassified" for a cause it does not know, so a new classifyRoute condition
-// cannot be misreported as an existing one.
+// order. It returns "unclassified" for a cause it does not know, so a new
+// classifyRoute condition cannot be misreported as an existing one.
 func undelegatedMarkerReason(
 	keySource KeySource, audienceConfigured bool, claims jwt.MapClaims, issuerMatches, audienceMatches bool,
 ) string {

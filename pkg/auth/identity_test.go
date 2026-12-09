@@ -22,8 +22,6 @@ func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 		name      string
 		claims    jwt.MapClaims
 		token     string
-		wantErr   bool
-		errMsg    string
 		checkFunc func(t *testing.T, identity *Identity)
 	}{
 		{
@@ -33,8 +31,7 @@ func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 				"name":  "John Doe",
 				"email": "john@example.com",
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -51,8 +48,7 @@ func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 			claims: jwt.MapClaims{
 				"sub": "user123",
 			},
-			token:   "",
-			wantErr: false,
+			token: "",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -68,8 +64,7 @@ func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 				"sub":    "user123",
 				"groups": []string{"admin", "developers"},
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -86,16 +81,10 @@ func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 
 			identity, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: tt.claims, Raw: tt.token})
 
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.errMsg)
-				assert.Nil(t, identity)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, identity)
-				if tt.checkFunc != nil {
-					tt.checkFunc(t, identity)
-				}
+			require.NoError(t, err)
+			require.NotNil(t, identity)
+			if tt.checkFunc != nil {
+				tt.checkFunc(t, identity)
 			}
 		})
 	}

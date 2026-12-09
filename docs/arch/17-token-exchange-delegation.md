@@ -3772,70 +3772,45 @@ The validator classifies a route only when all of these hold:
   for another resource on the same authorization server would otherwise be
   given a route.
 
-An external verifier can apply the same rules by calling
-`auth.AdmissionPolicy.Identity` with the verified claims, the key source and the
-issuer and audience it enforces. The method sets the route, `SessionlessGrant`
-and `AdmittedAfterExpiry`, and refuses a delegated-access-marked token that is
-not admitted as delegated. It sets `PlatformUserID` to the `sub` claim and does
-not load upstream credentials. The caller maps the user if it needs a different
-ID, then calls `AdmissionPolicy.LoadUpstreamTokens` with its upstream token
-reader. Call it on the same policy value and the same `VerifiedToken` given to
-`Identity`; the identity must be the non-nil one `Identity` returned, with only
-`PlatformUserID` changed, because the function reads `AdmissionRoute` as is. The
-function reads the credentials for the token's `tsid` (taken from the raw
-verified claims) and fills `UpstreamTokens` and `UpstreamIDTokens`. The reader
-always receives the `tsid`; user-keyed storage resolves the user from the
-reader's context, and that user is chosen in one of three ways:
+An external verifier can use the same admission policy by passing its verified
+claims and key source to `auth.AdmissionPolicy.Identity`, with the policy set to
+reflect the issuer and audience the verifier enforces. `Identity` sets the route,
+`SessionlessGrant`, and `AdmittedAfterExpiry`. On a policy bound to the embedded
+issuer, it refuses a token with the delegated-access marker that does not qualify
+for the delegated route. The caller maps `PlatformUserID` if it needs a value
+other than `sub`, then calls `auth.AdmissionPolicy.LoadUpstreamTokens` if it has
+an upstream token reader. Publishing the identity for audit remains the caller's job.
 
-- A policy bound to the embedded issuer and an interactive route: the user is
-  `PlatformUserID`, not `sub`. It must be non-empty; otherwise the function
-  returns `ErrNoPlatformUser` and does not call the reader. That error is a
-  caller bug (a missing user mapping), so answer with a server error rather
-  than asking the client to sign in again. A user already on
-  the context never wins here.
-- A policy bound to the embedded issuer and any other route: the read has no
-  user. If the reader reports `upstreamtoken.ErrNoCanonicalUser`, that is
-  tolerated: nothing is loaded and the function returns nil. On any other
-  route or policy, `ErrNoCanonicalUser` is a storage error.
-- An unbound policy: the context is left alone. A canonical user the context
-  already carries wins. A reader that resolves the user with
-  `auth.CanonicalUserFromContext` falls back to the identity's
-  `PlatformUserID`, while the embedded server's user-keyed storage sees no user
-  and returns `ErrNoCanonicalUser`.
+The reader gets the token session ID (`tsid`). For user-keyed storage, the policy
+and route determine which user the reader sees:
 
-The refusal of a delegated-access-marked token applies only when the policy is
-bound to the embedded issuer. A verifier that admits an expired token must pass
-the token's exact `exp` in `VerifiedToken.AdmittedAfterExpiry`; `Identity` does
-not infer it. When the reader returns a nil map, the function succeeds and
-loads nothing. When it returns a non-nil map (an empty one included) with no
-usable access token, the function returns an `*UpstreamReauthRequiredError`.
-With a reader, `SessionlessGrant` is
-final when the function returns, whatever the error: it is cleared for a filled
-`UpstreamTokens` and for any token with a usable `tsid` (a non-empty string
-`tsid` in the raw verified claims), even when the load is skipped after an
-expired admission. A caller that loads credentials another way must clear
-`SessionlessGrant` in those cases itself. A caller without a reader skips the
-function, and the `SessionlessGrant` from `Identity` stands. The function never
-writes a response. It attaches the identity to the reader's context only and
-never publishes it for audit; publishing is the caller's job. It returns an
-error that matches `ErrNoPlatformUser` in the case above, one that matches
-`ErrUpstreamStorageUnavailable` when the reader fails (`TokenValidator` answers
-503), or an `*UpstreamReauthRequiredError`, which matches
-`ErrUpstreamReauthRequired`, when a provider failed to refresh or the session
-holds no usable access token (`TokenValidator` answers 401 with its
-`invalid_token` challenge; the caller chooses its own challenge). It changes the
-identity in place, so call it before the identity is put in a request context.
-It does not cover the delegated route, whose credentials are read per request,
-or loading by user with no session.
+- **Bound, interactive:** `PlatformUserID` must be non-empty and takes precedence
+  over any user already on the context.
+- **Bound, any other route:** the reader sees no canonical user, so user-keyed
+  storage loads nothing.
+- **Unbound:** the context is left alone. An existing canonical user wins; if
+  none is set, readers using `auth.CanonicalUserFromContext` fall back to
+  `PlatformUserID`, while embedded user-keyed storage sees no user.
+
+See the Go doc comments for `auth.AdmissionPolicy.Identity` in
+[`pkg/auth/admission.go`](../../pkg/auth/admission.go) and
+`auth.AdmissionPolicy.LoadUpstreamTokens` in
+[`pkg/auth/upstream_load.go`](../../pkg/auth/upstream_load.go) for error types,
+nil-map and reauthentication semantics, expired-admission handling, and
+`SessionlessGrant` clearing rules. `LoadUpstreamTokens` does not cover delegated
+credentials, which are read per request, or user-keyed loading without a session.
 
 A token whose `iss` or `aud` does not match the policy gets no route and no
 `SessionlessGrant`.
 
-`SessionlessGrant` needs a verified JWT signature from any key (never an
-introspection response), a bound issuer that matches `iss`, a matching `aud`
-when an audience is configured, and proof of a session-less mint (a well-formed
-`act` chain or `no_upstream_session: true`). Unlike a route, it needs neither
-the in-process key nor a configured audience.
+`SessionlessGrant` requires a verified JWT signature (not introspection), a bound
+issuer that matches `iss`, a matching `aud` if configured, and proof of a
+session-less mint (a well-formed `act` chain or `no_upstream_session: true`).
+Unlike a route, it needs neither the in-process key nor a configured audience.
+Passing a non-`KeySourceNone` key source (including `KeySourceOther`) with a bound
+`EmbeddedIssuer` asserts that the verifier trusts the verifying key specifically
+for `EmbeddedIssuer`. Checking `iss` after verification with an unpartitioned
+multi-issuer key set is not enough.
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a

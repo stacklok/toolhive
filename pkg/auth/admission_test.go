@@ -5,9 +5,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -65,6 +65,11 @@ func boundPolicy() AdmissionPolicy {
 	return AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
 }
 
+func admitEmbedded(t *testing.T, policy AdmissionPolicy, claims map[string]any) (*Identity, error) {
+	t.Helper()
+	return policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+}
+
 func withClaims(base map[string]any, mutate func(map[string]any)) map[string]any {
 	out := make(map[string]any, len(base)+4)
 	for k, v := range base {
@@ -84,10 +89,13 @@ func validAct() map[string]any {
 func TestAdmissionPolicyIdentity_ExternalVerifierEquivalence(t *testing.T) {
 	t.Parallel()
 
-	privateKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
-	embeddedKeys := keysmocks.NewMockPublicKeyProvider(gomock.NewController(t))
+	jwksKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
+	embeddedKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	ctrl := gomock.NewController(t)
+	embeddedKeys := keysmocks.NewMockPublicKeyProvider(ctrl)
 	embeddedKeys.EXPECT().PublicKeys(gomock.Any()).
-		Return([]*keys.PublicKeyData{{KeyID: embeddedKeyID, Algorithm: "RS256", PublicKey: &privateKey.PublicKey}}, nil).
+		Return([]*keys.PublicKeyData{{KeyID: embeddedKeyID, Algorithm: "RS256", PublicKey: &embeddedKey.PublicKey}}, nil).
 		AnyTimes()
 
 	ctx := t.Context()
@@ -107,21 +115,38 @@ func TestAdmissionPolicyIdentity_ExternalVerifierEquivalence(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(external.Close)
 
+	// Give the external verifier only the public key served by the HTTP JWKS.
+	jwksKeys := keysmocks.NewMockPublicKeyProvider(ctrl)
+	jwksKeys.EXPECT().PublicKeys(gomock.Any()).
+		Return([]*keys.PublicKeyData{{KeyID: testKeyID, Algorithm: "RS256", PublicKey: &jwksKey.PublicKey}}, nil).
+		AnyTimes()
+	externalJWKS, err := authn.NewValidator(ctx, authn.Config{
+		Issuer:       admissionIssuer,
+		Audiences:    []string{admissionAudience},
+		KeyProvider:  authnKeyProvider{provider: jwksKeys},
+		ProviderOnly: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(externalJWKS.Close)
+
 	exp := time.Now().Add(time.Hour).Unix()
 	base := map[string]any{
 		"iss": admissionIssuer, "aud": admissionAudience, "sub": "alice",
 		"name": "Alice", "email": "alice@example.com", "exp": exp, "iat": time.Now().Unix(),
 		"groups": []any{"a", "b"},
 	}
+	interactive := withClaims(base, func(c map[string]any) { c[claimnames.TokenSessionIDKey] = "tsid-1" })
 	tests := []struct {
 		name      string
 		claims    map[string]any
+		keySource KeySource
 		wantRoute AdmissionRoute
 		wantGrant bool
 	}{
 		{
 			name:      "interactive",
-			claims:    withClaims(base, func(c map[string]any) { c[claimnames.TokenSessionIDKey] = "tsid-1" }),
+			claims:    interactive,
+			keySource: KeySourceEmbedded,
 			wantRoute: AdmissionRouteInteractive,
 		},
 		{
@@ -130,14 +155,41 @@ func TestAdmissionPolicyIdentity_ExternalVerifierEquivalence(t *testing.T) {
 				c[claimnames.DelegatedAccessKey] = true
 				c["act"] = validAct()
 			}),
+			keySource: KeySourceEmbedded,
 			wantRoute: AdmissionRouteDelegated,
 			wantGrant: true,
+		},
+		{
+			name:      "session-less",
+			claims:    withClaims(base, func(c map[string]any) { c[claimnames.NoUpstreamSessionKey] = true }),
+			keySource: KeySourceEmbedded,
+			wantRoute: AdmissionRouteUnspecified,
+			wantGrant: true,
+		},
+		{
+			name:      "machine",
+			claims:    base,
+			keySource: KeySourceEmbedded,
+			wantRoute: AdmissionRouteUnspecified,
+		},
+		{
+			name:      "jwks key (not in-process)",
+			claims:    interactive,
+			keySource: KeySourceOther,
+			wantRoute: AdmissionRouteUnspecified,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			raw := signAdmissionToken(t, privateKey, tt.claims)
+			verifier := external
+			var raw string
+			if tt.keySource == KeySourceOther {
+				verifier = externalJWKS
+				raw = signTestRS256(t, jwksKey, jwt.MapClaims(tt.claims))
+			} else {
+				raw = signAdmissionToken(t, embeddedKey, tt.claims)
+			}
 
 			var viaMiddleware *Identity
 			handler := middleware.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -150,10 +202,10 @@ func TestAdmissionPolicyIdentity_ExternalVerifierEquivalence(t *testing.T) {
 			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
 			require.NotNil(t, viaMiddleware)
 
-			principal, err := external.Validate(t.Context(), raw)
+			principal, err := verifier.Validate(t.Context(), raw)
 			require.NoError(t, err)
 			viaBuilder, err := boundPolicy().Identity(VerifiedToken{
-				Raw: raw, Claims: principal.Claims, KeySource: KeySourceEmbedded,
+				Raw: raw, Claims: principal.Claims, KeySource: tt.keySource,
 			})
 			require.NoError(t, err)
 
@@ -180,58 +232,91 @@ func signAdmissionToken(t *testing.T, key *rsa.PrivateKey, claims map[string]any
 func TestAdmissionPolicyIdentity_NoRouteWithoutEmbeddedKey(t *testing.T) {
 	t.Parallel()
 
+	const (
+		boundUnsigned = iota
+		boundJWKS
+		unbound
+		outcomeCount
+	)
+	const wrongKey = "not_verified_with_in_process_key"
+	type outcome struct {
+		wantGrant  bool
+		wantReason string
+	}
 	sources := []struct {
-		name       string
-		policy     AdmissionPolicy
-		keySource  KeySource
-		wantReason string // for a marked token; empty when the policy is unbound
+		name      string
+		policy    AdmissionPolicy
+		keySource KeySource
+		profile   int
 	}{
-		{"KeySourceNone", boundPolicy(), KeySourceNone, "not_verified_with_in_process_key"},
-		{"KeySourceOther", boundPolicy(), KeySourceOther, "not_verified_with_in_process_key"},
-		{"out of range 3", boundPolicy(), KeySource(3), "not_verified_with_in_process_key"},
-		{"out of range -1", boundPolicy(), KeySource(-1), "not_verified_with_in_process_key"},
-		{"empty policy, embedded key", AdmissionPolicy{}, KeySourceEmbedded, ""},
-		{"empty policy, other key", AdmissionPolicy{}, KeySourceOther, ""},
-		{"empty policy, zero source", AdmissionPolicy{}, KeySourceNone, ""},
-		{"audience only, embedded key", AdmissionPolicy{Audience: admissionAudience}, KeySourceEmbedded, ""},
+		{"KeySourceNone", boundPolicy(), KeySourceNone, boundUnsigned},
+		{"KeySourceOther", boundPolicy(), KeySourceOther, boundJWKS},
+		{"out of range 3", boundPolicy(), KeySource(3), boundUnsigned},
+		{"out of range -1", boundPolicy(), KeySource(-1), boundUnsigned},
+		{"empty policy, embedded key", AdmissionPolicy{}, KeySourceEmbedded, unbound},
+		{"empty policy, other key", AdmissionPolicy{}, KeySourceOther, unbound},
+		{"empty policy, zero source", AdmissionPolicy{}, KeySourceNone, unbound},
+		{"audience only, embedded key", AdmissionPolicy{Audience: admissionAudience}, KeySourceEmbedded, unbound},
+	}
+	// A zero outcome means no grant and no rejection. No shape may get a route.
+	shapes := []struct {
+		name   string
+		claims map[string]any
+		want   [outcomeCount]outcome
+	}{
+		{
+			name:   "interactive",
+			claims: map[string]any{claimnames.TokenSessionIDKey: "tsid-1"},
+		},
+		{
+			name:   "delegated",
+			claims: map[string]any{claimnames.DelegatedAccessKey: true, "act": validAct()},
+			want:   [outcomeCount]outcome{boundUnsigned: {wantReason: wrongKey}, boundJWKS: {wantReason: wrongKey}},
+		},
+		{
+			name:   "session-less via act",
+			claims: map[string]any{"act": validAct()},
+			want:   [outcomeCount]outcome{boundJWKS: {wantGrant: true}},
+		},
+		{
+			name:   "session-less via no_upstream_session",
+			claims: map[string]any{claimnames.NoUpstreamSessionKey: true},
+			want:   [outcomeCount]outcome{boundJWKS: {wantGrant: true}},
+		},
+		{
+			name:   "tsid with marker",
+			claims: map[string]any{claimnames.TokenSessionIDKey: "tsid-1", claimnames.DelegatedAccessKey: true},
+			want:   [outcomeCount]outcome{boundUnsigned: {wantReason: wrongKey}, boundJWKS: {wantReason: wrongKey}},
+		},
+		{
+			name:   "tsid with act",
+			claims: map[string]any{claimnames.TokenSessionIDKey: "tsid-1", "act": validAct()},
+			want:   [outcomeCount]outcome{boundJWKS: {wantGrant: true}},
+		},
+		{name: "machine"},
 	}
 	for _, src := range sources {
-		for _, tsid := range []bool{false, true} {
-			for _, marker := range []bool{false, true} {
-				for _, act := range []bool{false, true} {
-					for _, nus := range []bool{false, true} {
-						name := fmt.Sprintf("%s/tsid=%t/marker=%t/act=%t/nus=%t", src.name, tsid, marker, act, nus)
-						t.Run(name, func(t *testing.T) {
-							t.Parallel()
-							claims := validClaims()
-							if tsid {
-								claims[claimnames.TokenSessionIDKey] = "tsid-1"
-							}
-							if marker {
-								claims[claimnames.DelegatedAccessKey] = true
-							}
-							if act {
-								claims["act"] = validAct()
-							}
-							if nus {
-								claims[claimnames.NoUpstreamSessionKey] = true
-							}
-							id, err := src.policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: src.keySource})
-							if marker && src.policy.EmbeddedIssuer != "" {
-								var markerErr *UndelegatedMarkerError
-								require.ErrorAs(t, err, &markerErr)
-								assert.Equal(t, src.wantReason, markerErr.Reason)
-								assert.Nil(t, id)
-								return
-							}
-							require.NoError(t, err)
-							assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
-							wantGrant := src.keySource == KeySourceOther && src.policy.EmbeddedIssuer != "" && (act || nus)
-							assert.Equal(t, wantGrant, id.SessionlessGrant)
-						})
-					}
+		for _, shape := range shapes {
+			t.Run(src.name+"/"+shape.name, func(t *testing.T) {
+				t.Parallel()
+				claims := validClaims()
+				for key, value := range shape.claims {
+					claims[key] = value
 				}
-			}
+				id, err := src.policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: src.keySource})
+				want := shape.want[src.profile]
+				if want.wantReason != "" {
+					var markerErr *UndelegatedMarkerError
+					require.ErrorAs(t, err, &markerErr)
+					assert.Equal(t, want.wantReason, markerErr.Reason)
+					assert.Nil(t, id)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, id)
+				assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
+				assert.Equal(t, want.wantGrant, id.SessionlessGrant)
+			})
 		}
 	}
 }
@@ -267,14 +352,14 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 				"interactive": interactive, "sessionless": sessionless,
 			} {
 				claims := withClaims(validClaims(), func(c map[string]any) { shape(c); tt.mutate(c) })
-				id, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+				id, err := admitEmbedded(t, boundPolicy(), claims)
 				require.NoError(t, err, kind)
 				assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute, kind)
 				assert.False(t, id.SessionlessGrant, kind)
 			}
 
 			claims := withClaims(validClaims(), func(c map[string]any) { delegated(c); tt.mutate(c) })
-			id, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+			id, err := admitEmbedded(t, boundPolicy(), claims)
 			require.ErrorIs(t, err, ErrUndelegatedMarker)
 			assert.Nil(t, id)
 			var markerErr *UndelegatedMarkerError
@@ -290,7 +375,7 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 			"array":  []any{"other", admissionAudience},
 		} {
 			claims := withClaims(validClaims(), func(c map[string]any) { delegated(c); c["aud"] = aud })
-			id, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+			id, err := admitEmbedded(t, boundPolicy(), claims)
 			require.NoError(t, err, name)
 			assert.Equal(t, AdmissionRouteDelegated, id.AdmissionRoute, name)
 			assert.True(t, id.SessionlessGrant, name)
@@ -304,7 +389,7 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 			"interactive": interactive, "sessionless": sessionless, "marked": delegated,
 		} {
 			claims := withClaims(validClaims(), shape)
-			id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+			id, err := admitEmbedded(t, policy, claims)
 			require.NoError(t, err, name)
 			assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute, name)
 			assert.False(t, id.SessionlessGrant, name)
@@ -316,12 +401,12 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 		policy := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: "  \t"}
 
 		claims := withClaims(validClaims(), interactive)
-		id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+		id, err := admitEmbedded(t, policy, claims)
 		require.NoError(t, err)
 		assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
 
 		claims = withClaims(validClaims(), delegated)
-		id, err = policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+		id, err = admitEmbedded(t, policy, claims)
 		var markerErr *UndelegatedMarkerError
 		require.ErrorAs(t, err, &markerErr)
 		assert.Equal(t, "no_audience", markerErr.Reason)
@@ -332,7 +417,7 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 		t.Parallel()
 		policy := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: " "}
 		claims := withClaims(validClaims(), sessionless)
-		id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+		id, err := admitEmbedded(t, policy, claims)
 		require.NoError(t, err)
 		assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
 		assert.True(t, id.SessionlessGrant)
@@ -341,7 +426,7 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 	t.Run("policy audience is compared exactly", func(t *testing.T) {
 		t.Parallel()
 		policy := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience + " "}
-		id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: withClaims(validClaims(), interactive), KeySource: KeySourceEmbedded})
+		id, err := admitEmbedded(t, policy, withClaims(validClaims(), interactive))
 		require.NoError(t, err)
 		assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute)
 		assert.False(t, id.SessionlessGrant)
@@ -349,8 +434,11 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 
 	t.Run("whitespace around iss claim still matches", func(t *testing.T) {
 		t.Parallel()
-		claims := withClaims(validClaims(), func(c map[string]any) { interactive(c); c["iss"] = "  " + admissionIssuer + "\t" })
-		id, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+		claims := withClaims(validClaims(), func(c map[string]any) {
+			interactive(c)
+			c["iss"] = "  " + admissionIssuer + "\t"
+		})
+		id, err := admitEmbedded(t, boundPolicy(), claims)
 		require.NoError(t, err)
 		assert.Equal(t, AdmissionRouteInteractive, id.AdmissionRoute)
 	})
@@ -358,7 +446,7 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 	t.Run("whitespace around policy issuer still binds", func(t *testing.T) {
 		t.Parallel()
 		policy := AdmissionPolicy{EmbeddedIssuer: " " + admissionIssuer + "  ", Audience: admissionAudience}
-		id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: withClaims(validClaims(), interactive), KeySource: KeySourceEmbedded})
+		id, err := admitEmbedded(t, policy, withClaims(validClaims(), interactive))
 		require.NoError(t, err)
 		assert.Equal(t, AdmissionRouteInteractive, id.AdmissionRoute)
 	})
@@ -478,9 +566,7 @@ func TestAdmissionPolicyIdentity_Subject(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			id, err := boundPolicy().Identity(VerifiedToken{
-				Raw: "raw", Claims: withClaims(validClaims(), tt.mutate), KeySource: KeySourceEmbedded,
-			})
+			id, err := admitEmbedded(t, boundPolicy(), withClaims(validClaims(), tt.mutate))
 			require.ErrorIs(t, err, ErrMissingSubject)
 			assert.Nil(t, id)
 		})
@@ -494,7 +580,7 @@ func TestUndelegatedMarkerError(t *testing.T) {
 		c[claimnames.DelegatedAccessKey] = "any value"
 		c[claimnames.TokenSessionIDKey] = "tsid-1"
 	})
-	_, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+	_, err := admitEmbedded(t, boundPolicy(), claims)
 
 	require.ErrorIs(t, err, ErrUndelegatedMarker)
 	var markerErr *UndelegatedMarkerError
@@ -512,7 +598,7 @@ func TestAdmissionPolicyIdentity_ClaimsHandling(t *testing.T) {
 	})
 	before := deepCopyJSON(t, claims)
 
-	id, err := boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+	id, err := admitEmbedded(t, boundPolicy(), claims)
 	require.NoError(t, err)
 	assert.Equal(t, before, deepCopyJSON(t, claims), "builder must not modify VerifiedToken.Claims")
 	assert.NotContains(t, id.Claims, claimnames.TokenSessionIDKey)
@@ -523,7 +609,7 @@ func TestAdmissionPolicyIdentity_ClaimsHandling(t *testing.T) {
 		c["act"] = validAct()
 	})
 	before = deepCopyJSON(t, marked)
-	id, err = boundPolicy().Identity(VerifiedToken{Raw: "raw", Claims: marked, KeySource: KeySourceEmbedded})
+	id, err = admitEmbedded(t, boundPolicy(), marked)
 	require.NoError(t, err)
 	assert.Equal(t, AdmissionRouteDelegated, id.AdmissionRoute)
 	assert.Equal(t, before, deepCopyJSON(t, marked))

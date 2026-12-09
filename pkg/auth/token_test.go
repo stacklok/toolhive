@@ -4259,19 +4259,20 @@ func TestClassifyRoute(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		validator *TokenValidator
-		claims    jwt.MapClaims
-		want      AdmissionRoute
-		keySource *KeySource // nil means KeySourceEmbedded
+		name       string
+		validator  *TokenValidator
+		claims     jwt.MapClaims
+		want       AdmissionRoute
+		wantReason string
+		keySource  *KeySource // nil means KeySourceEmbedded
 	}{
 		{name: "tsid only", validator: bound("aud"), claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteInteractive},
 		{name: "tsid without audience is unspecified", validator: bound(""),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
 		{name: "tsid with whitespace audience is unspecified", validator: bound("  "),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
-		{name: "tsid and marker is unspecified", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1", marker: true}, want: AdmissionRouteUnspecified},
+		{name: "tsid and marker is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{tsid: "s1", marker: true}, wantReason: "token_session_present"},
 		{name: "tsid with no_upstream_session is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1", noSession: true}, want: AdmissionRouteUnspecified},
 		{name: "tsid with no_upstream_session false is interactive", validator: bound("aud"),
@@ -4292,19 +4293,19 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: "", marker: true}, want: AdmissionRouteDelegated},
 		{name: "non-string tsid and marker is delegated", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: 7, marker: true}, want: AdmissionRouteDelegated},
-		{name: "marker without audience is unspecified", validator: bound(""),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified},
-		{name: "marker with whitespace audience is unspecified", validator: bound("  "),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified},
+		{name: "marker without audience is refused", validator: bound(""),
+			claims: jwt.MapClaims{marker: true}, wantReason: "no_audience"},
+		{name: "marker with whitespace audience is refused", validator: bound("  "),
+			claims: jwt.MapClaims{marker: true}, wantReason: "no_audience"},
 
 		{name: "introspected claims with tsid", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceNone)},
 		{name: "introspected claims with marker", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, keySource: new(KeySourceNone)},
+			claims: jwt.MapClaims{marker: true}, wantReason: "not_verified_with_in_process_key", keySource: new(KeySourceNone)},
 		{name: "signed with another key set, tsid", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceOther)},
 		{name: "signed with another key set, marker and audience", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, keySource: new(KeySourceOther)},
+			claims: jwt.MapClaims{marker: true}, wantReason: "not_verified_with_in_process_key", keySource: new(KeySourceOther)},
 		{name: "unbound: no embedded issuer", validator: &TokenValidator{issuer: issuer, audience: "aud"},
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
 		{name: "unbound: embedded issuer != issuer",
@@ -4330,8 +4331,11 @@ func TestClassifyRoute(t *testing.T) {
 			}
 			identity, err := tt.validator.admissionPolicy().Identity(
 				VerifiedToken{Raw: "token", Claims: claims, KeySource: keySource})
-			if errors.Is(err, ErrUndelegatedMarker) {
-				require.Equal(t, AdmissionRouteUnspecified, tt.want)
+			if tt.wantReason != "" {
+				var markerErr *UndelegatedMarkerError
+				require.ErrorAs(t, err, &markerErr)
+				require.Equal(t, tt.wantReason, markerErr.Reason)
+				require.Nil(t, identity)
 				return
 			}
 			require.NoError(t, err)

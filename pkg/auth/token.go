@@ -1728,12 +1728,14 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 
 		// Convert claims to Identity, with the admission route and the
 		// session-less grant the claims alone support.
-		identity, err := v.admissionPolicy().Identity(VerifiedToken{
+		policy := v.admissionPolicy()
+		verified := VerifiedToken{
 			Raw:                 tokenString,
 			Claims:              claims,
 			KeySource:           keySource,
 			AdmittedAfterExpiry: expiredAt,
-		})
+		}
+		identity, err := policy.Identity(verified)
 		if err != nil {
 			var markerErr *UndelegatedMarkerError
 			switch {
@@ -1742,20 +1744,18 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 				// the validator is bound to the embedded issuer.
 				slog.WarnContext(r.Context(), "delegated-access marker present without delegated admission",
 					"reason", markerErr.Reason)
-				markInvalidToken(r)
-				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
-				writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
 			case errors.Is(err, ErrAdmittedAfterExpiryMismatch):
 				slog.ErrorContext(r.Context(), "expired-token admission did not match the token", "error", err)
-				markInvalidToken(r)
-				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
-				writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
 			default:
 				slog.Error("failed to convert claims to identity", "error", err)
 				markInvalidToken(r)
 				w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, err.Error()))
 				writeOAuthError(w, OAuthErrInvalidToken, "Invalid authentication claims")
+				return
 			}
+			markInvalidToken(r)
+			w.Header().Set("WWW-Authenticate", v.buildWWWAuthenticate(OAuthErrInvalidToken, "Invalid token"))
+			writeOAuthError(w, OAuthErrInvalidToken, "Invalid token")
 			return
 		}
 
@@ -1766,12 +1766,7 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 		// mutated afterwards (see the UpstreamTokens doc comment in identity.go).
 		// LoadUpstreamTokens also clears SessionlessGrant where it must.
 		if v.upstreamTokenReader != nil {
-			loadErr := v.admissionPolicy().LoadUpstreamTokens(r.Context(), v.upstreamTokenReader, VerifiedToken{
-				Raw:                 tokenString,
-				Claims:              claims,
-				KeySource:           keySource,
-				AdmittedAfterExpiry: expiredAt,
-			}, identity)
+			loadErr := policy.LoadUpstreamTokens(r.Context(), v.upstreamTokenReader, verified, identity)
 			if loadErr != nil {
 				// Publish the identity to the audit holder before any response is
 				// written, now that the in-place mutation is done.

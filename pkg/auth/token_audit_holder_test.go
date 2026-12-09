@@ -5,8 +5,6 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +12,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -30,17 +27,7 @@ func TestMiddleware_PublishesIdentityToAuditHolderAfterLoad(t *testing.T) {
 		issuer   = "test-issuer"
 		audience = "test-audience"
 	)
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	key, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
-	require.NoError(t, err)
-	require.NoError(t, key.Set(jwk.KeyIDKey, testKeyID))
-	require.NoError(t, key.Set(jwk.AlgorithmKey, "RS256"))
-	require.NoError(t, key.Set(jwk.KeyUsageKey, "sig"))
-	keySet := jwk.NewSet()
-	require.NoError(t, keySet.AddKey(key))
-	jwksServer, caCertPath := createTestJWKSServer(t, keySet)
-	t.Cleanup(jwksServer.Close)
+	privateKey, jwksServer, caCertPath := newTestRSAJWKSServer(t)
 
 	tests := []struct {
 		name       string
@@ -75,13 +62,10 @@ func TestMiddleware_PublishesIdentityToAuditHolderAfterLoad(t *testing.T) {
 			require.NoError(t, vErr)
 			require.NoError(t, v.ensureJWKSRegistered(context.Background()))
 
-			tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			signed := signTestRS256(t, privateKey, jwt.MapClaims{
 				"iss": issuer, "sub": "alice", "aud": audience,
 				"exp": time.Now().Add(time.Hour).Unix(), claimnames.TokenSessionIDKey: "tsid-1",
 			})
-			tok.Header["kid"] = testKeyID
-			signed, sErr := tok.SignedString(privateKey)
-			require.NoError(t, sErr)
 
 			var served *Identity
 			h := v.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {

@@ -22,6 +22,9 @@ func TestLoadUpstreamTokens_Outcomes(t *testing.T) {
 	t.Parallel()
 
 	const tsid = "session-abc"
+	require.NotEmpty(t, ErrUpstreamReauthRequired.Error())
+	require.NotEqual(t, upstreamReauthRequired, ErrUpstreamReauthRequired.Error())
+
 	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
 	github := upstreamtoken.UpstreamCredential{AccessToken: "gh-token", IDToken: "gh-id"}
 
@@ -185,6 +188,53 @@ func TestLoadUpstreamTokens_SkipsAndSessionlessGrant(t *testing.T) {
 	}
 }
 
+func TestLoadUpstreamTokens_SubjectMismatch(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		sub       any // nil means absent
+		subject   string
+		nilReader bool
+	}{
+		{name: "different subject", sub: "bob", subject: "alice"},
+		{name: "missing sub", subject: "alice"},
+		{name: "empty sub is rejected even if it matches", sub: "", subject: ""},
+		{name: "non-string sub", sub: 42, subject: "alice"},
+		{name: "nil reader ignores a different subject", sub: "bob", subject: "alice", nilReader: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			claims := map[string]any{claimnames.TokenSessionIDKey: "session-abc"}
+			if tt.sub != nil {
+				claims["sub"] = tt.sub
+			}
+			identity := &Identity{
+				PrincipalInfo:    PrincipalInfo{Subject: tt.subject},
+				UpstreamTokens:   map[string]string{"github": "existing-token"},
+				SessionlessGrant: true,
+			}
+			var reader upstreamtoken.TokenReader
+			if !tt.nilReader {
+				reader = upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+			}
+
+			err := AdmissionPolicy{}.LoadUpstreamTokens(context.Background(), reader, VerifiedToken{Claims: claims}, identity)
+
+			if tt.nilReader {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, ErrTokenIdentityMismatch)
+				require.NotErrorIs(t, err, ErrUpstreamStorageUnavailable)
+			}
+			require.True(t, identity.SessionlessGrant)
+			require.Equal(t, map[string]string{"github": "existing-token"}, identity.UpstreamTokens)
+		})
+	}
+}
+
 func TestLoadUpstreamTokens_ReadsTSIDFromRawClaims(t *testing.T) {
 	t.Parallel()
 
@@ -252,12 +302,8 @@ func TestLoadUpstreamTokens_PlatformUserOnContext(t *testing.T) {
 			route: AdmissionRouteInteractive, userID: "  ", wantReader: "  ",
 		},
 		{
-			name: "mapped user wins over inherited user", policy: bound,
-			route: AdmissionRouteInteractive, userID: "platform-alice", wantReader: "platform-alice",
-		},
-		{
-			name: "empty user on a bound non-interactive route is read as the shadowed empty user", policy: bound,
-			route: AdmissionRouteUnspecified, wantReader: "",
+			name: "bound non-interactive accepts an empty PlatformUserID and shadows the inherited user", policy: bound,
+			route: AdmissionRouteUnspecified, userID: "", wantReader: "",
 		},
 		{
 			name: "empty user on an unbound interactive route leaves the context alone", policy: unbound,

@@ -5,7 +5,6 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -94,21 +93,22 @@ func (r *MCPServerReconciler) ensureWorkloadStatefulSet(
 // such as the StatefulSet's zero replicas (so no pod runs before the runner
 // applies; it then defaults to 1) and the placeholder annotation.
 //
-// The runner's apply must not change owner references: with the
-// OwnerReferencesPermissionEnforcement admission plugin (on by default on
-// OpenShift) that needs delete on the object, which the runner's Role lacks.
-// So the StatefulSet's MCPServer owner reference is set by a separate patch,
-// outside the runner's field manager, which the runner's apply leaves alone,
-// and the Services carry exactly the StatefulSet owner reference the runner
-// sets.
+// The runner's apply should not change owner references in the normal flow:
+// with the OwnerReferencesPermissionEnforcement admission plugin (on by default
+// on OpenShift) that needs delete on the object, which the runner's Role grants
+// only on the two Services. So the StatefulSet's MCPServer owner reference is
+// set by a separate patch, outside the runner's field manager, which the
+// runner's apply leaves alone, and the Services carry exactly the StatefulSet
+// owner reference the runner sets.
 func (r *MCPServerReconciler) ensureWorkloadObjects(
 	ctx context.Context,
 	mcpServer *mcpv1beta1.MCPServer,
 ) (*appsv1.StatefulSet, bool, error) {
 	sts := &appsv1.StatefulSet{}
 	sts.Name, sts.Namespace = mcpServer.Name, mcpServer.Namespace
-	created, err := r.createWorkloadObjectIfMissing(
-		ctx, sts, workloadStatefulSetPlaceholder(mcpServer, r.placeholderPlatform(ctx)))
+	created, err := r.createWorkloadObjectIfMissing(ctx, sts, func() (runtime.ApplyConfiguration, error) {
+		return workloadStatefulSetPlaceholder(mcpServer, r.placeholderPlatform(ctx))
+	})
 	if err != nil {
 		return nil, false, err
 	}
@@ -131,7 +131,8 @@ func (r *MCPServerReconciler) ensureWorkloadObjects(
 	for _, svcApply := range workloadServicePlaceholders(mcpServer, sts.UID) {
 		svc := &corev1.Service{}
 		svc.Name, svc.Namespace = *svcApply.Name, mcpServer.Namespace
-		if _, err := r.createWorkloadObjectIfMissing(ctx, svc, svcApply); err != nil {
+		placeholder := func() (runtime.ApplyConfiguration, error) { return svcApply, nil }
+		if _, err := r.createWorkloadObjectIfMissing(ctx, svc, placeholder); err != nil {
 			return nil, false, err
 		}
 	}
@@ -139,8 +140,9 @@ func (r *MCPServerReconciler) ensureWorkloadObjects(
 }
 
 // createWorkloadObjectIfMissing reads obj by its name and namespace and, only
-// when it does not exist, creates it by applying placeholder. It reports
-// whether it created the object.
+// when it does not exist, builds the placeholder and creates it by applying
+// it. It reports whether it created the object. The placeholder is built only
+// then, so a reconcile of an existing workload does no placeholder work.
 //
 // A cache miss is confirmed against the API server first. The placeholder is
 // applied under the runner's field manager, so applying it over an object the
@@ -148,7 +150,7 @@ func (r *MCPServerReconciler) ensureWorkloadObjects(
 func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 	ctx context.Context,
 	obj client.Object,
-	placeholder runtime.ApplyConfiguration,
+	buildPlaceholder func() (runtime.ApplyConfiguration, error),
 ) (bool, error) {
 	key := client.ObjectKeyFromObject(obj)
 	err := r.Get(ctx, key, obj)
@@ -167,6 +169,10 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 	// apply takes over its fields and drops the ones it does not set (replicas: 0,
 	// the placeholder annotation). A merge patch cannot write under another
 	// manager's name.
+	placeholder, err := buildPlaceholder()
+	if err != nil {
+		return false, fmt.Errorf("failed to build workload %T %s: %w", obj, key.Name, err)
+	}
 	if err := r.Apply(ctx, placeholder, client.FieldOwner(kubernetes.WorkloadFieldManager)); err != nil {
 		return false, fmt.Errorf("failed to create workload %T %s: %w", obj, key.Name, err)
 	}
@@ -178,61 +184,37 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 // and match what the runner applies. Zero replicas keep the placeholder
 // container from running.
 //
-// The pod template carries what the runner's own spec has for the fields that
-// admission policies on StatefulSet pod templates (Kyverno, Gatekeeper) check
-// most: the pod and MCP container security contexts, merged with the platform
-// defaults the same way the runner merges them, and the MCP container's
-// resources and the image pull secrets from the MCPServer's podTemplateSpec,
-// which the runner applies from its pod template patch. The runner's apply
-// replaces all of these fields.
+// The pod template is built by the runner's own code
+// (kubernetes.WorkloadPodTemplate) from the same pod template patch the
+// operator passes the runner, so it matches the runner's template for every
+// field the patch sets (labels, annotations, service account, probes,
+// security contexts, resources, image pull secrets, and so on), and an
+// admission policy that checks StatefulSet pod templates (Kyverno,
+// Gatekeeper) accepts the placeholder as it accepts the runner's own spec.
+// Only the MCP container's command, environment and ports, which come from
+// the RunConfig, are left out. The runner's apply replaces all of these
+// fields.
 func workloadStatefulSetPlaceholder(
 	m *mcpv1beta1.MCPServer,
 	platform kubernetes.Platform,
-) *appsv1apply.StatefulSetApplyConfiguration {
-	selector := map[string]string{"app": m.Name}
-	container := corev1apply.Container().WithName(mcpContainerName).WithImage(m.Spec.Image)
-	podSpec := corev1apply.PodSpec()
-
-	if user := userPodTemplate(m); user != nil && user.Spec != nil {
-		podSpec.SecurityContext = user.Spec.SecurityContext
-		podSpec.ImagePullSecrets = user.Spec.ImagePullSecrets
-		for i := range user.Spec.Containers {
-			if c := &user.Spec.Containers[i]; c.Name != nil && *c.Name == mcpContainerName {
-				container.SecurityContext = c.SecurityContext
-				container.Resources = c.Resources
-			}
-		}
+) (*appsv1apply.StatefulSetApplyConfiguration, error) {
+	podTemplatePatch, err := mcpServerPodTemplatePatch(m)
+	if err != nil {
+		return nil, err
 	}
-
-	securityBuilder := kubernetes.NewSecurityContextBuilder(platform)
-	podSpec.SecurityContext = securityBuilder.MergePodSecurityContextApplyConfiguration(podSpec.SecurityContext)
-	container.SecurityContext = securityBuilder.MergeContainerSecurityContextApplyConfiguration(container.SecurityContext)
-
+	template, err := kubernetes.WorkloadPodTemplate(
+		podTemplatePatch, workloadPlaceholderLabels(m.Name), m.Spec.Image, platform)
+	if err != nil {
+		return nil, err
+	}
 	return appsv1apply.StatefulSet(m.Name, m.Namespace).
 		WithLabels(workloadPlaceholderLabels(m.Name)).
 		WithAnnotations(map[string]string{workloadPlaceholderAnnotation: "true"}).
 		WithSpec(appsv1apply.StatefulSetSpec().
 			WithReplicas(0).
-			WithSelector(metav1apply.LabelSelector().WithMatchLabels(selector)).
+			WithSelector(metav1apply.LabelSelector().WithMatchLabels(map[string]string{"app": m.Name})).
 			WithServiceName(m.Name).
-			WithTemplate(corev1apply.PodTemplateSpec().
-				WithLabels(selector).
-				WithSpec(podSpec.WithContainers(container))))
-}
-
-// userPodTemplate parses the MCPServer's podTemplateSpec the way the runner
-// reads its pod template patch, or returns nil when it is unset or cannot be
-// parsed. An invalid template is reported by the controller's own validation,
-// so the placeholder just leaves it out.
-func userPodTemplate(m *mcpv1beta1.MCPServer) *corev1apply.PodTemplateSpecApplyConfiguration {
-	if m.Spec.PodTemplateSpec == nil || m.Spec.PodTemplateSpec.Raw == nil {
-		return nil
-	}
-	var tmpl corev1apply.PodTemplateSpecApplyConfiguration
-	if err := json.Unmarshal(m.Spec.PodTemplateSpec.Raw, &tmpl); err != nil {
-		return nil
-	}
-	return &tmpl
+			WithTemplate(template)), nil
 }
 
 // placeholderPlatform returns the detected platform for the placeholder's

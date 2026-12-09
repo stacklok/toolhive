@@ -1306,27 +1306,12 @@ func (r *MCPServerReconciler) deploymentForMCPServer(
 
 	// Using ConfigMap mode for all configuration
 	// Pod template patch for secrets and service account
-	podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	podTemplatePatch, err := mcpServerPodTemplatePatch(m)
 	if err != nil {
-		return nil, fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+		return nil, err
 	}
-	// If service account is not specified, use the default MCP server service account
-	serviceAccount := m.Spec.ServiceAccount
-	if serviceAccount == nil {
-		defaultSA := mcpServerServiceAccountName(m.Name)
-		serviceAccount = &defaultSA
-	}
-	finalPodTemplateSpec := podTemplateBuilder.
-		WithServiceAccount(serviceAccount).
-		WithSecrets(m.Spec.Secrets).
-		Build()
-	// Add pod template patch if we have one
-	if finalPodTemplateSpec != nil {
-		podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
-		}
-		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", string(podTemplatePatch)))
+	if podTemplatePatch != "" {
+		args = append(args, fmt.Sprintf("--k8s-pod-patch=%s", podTemplatePatch))
 	}
 
 	// Add volume mount for ConfigMap
@@ -2399,6 +2384,35 @@ func serviceNeedsUpdate(
 	}
 
 	return false
+}
+
+// mcpServerPodTemplatePatch returns the pod template patch the operator passes
+// to the proxy-runner with --k8s-pod-patch: the MCPServer's podTemplateSpec
+// plus the backend service account and the secret environment variables. It is
+// empty when there is nothing to patch.
+func mcpServerPodTemplatePatch(m *mcpv1beta1.MCPServer) (string, error) {
+	podTemplateBuilder, err := ctrlutil.NewPodTemplateSpecBuilder(m.Spec.PodTemplateSpec, mcpContainerName)
+	if err != nil {
+		return "", fmt.Errorf("failed to build PodTemplateSpec: %w", err)
+	}
+	// If service account is not specified, use the default MCP server service account
+	serviceAccount := m.Spec.ServiceAccount
+	if serviceAccount == nil {
+		defaultSA := mcpServerServiceAccountName(m.Name)
+		serviceAccount = &defaultSA
+	}
+	finalPodTemplateSpec := podTemplateBuilder.
+		WithServiceAccount(serviceAccount).
+		WithSecrets(m.Spec.Secrets).
+		Build()
+	if finalPodTemplateSpec == nil {
+		return "", nil
+	}
+	podTemplatePatch, err := json.Marshal(finalPodTemplateSpec)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal PodTemplateSpec: %w", err)
+	}
+	return string(podTemplatePatch), nil
 }
 
 // resourceRequirementsForMCPServer returns the resource requirements for the MCPServer

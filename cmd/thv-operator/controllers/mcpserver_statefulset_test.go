@@ -136,7 +136,8 @@ func TestEnsureWorkloadObjects_CreatesPlaceholders(t *testing.T) {
 			assert.True(t, isWorkloadPlaceholder(sts))
 			assert.Equal(t, map[string]string{"app": "fetch"}, sts.Spec.Selector.MatchLabels)
 			assert.Equal(t, "fetch", sts.Spec.ServiceName)
-			assert.Equal(t, map[string]string{"app": "fetch"}, sts.Spec.Template.Labels)
+			// The runner labels its pods app and toolhive; the selector must match.
+			assert.Equal(t, workloadPlaceholderLabels("fetch"), sts.Spec.Template.Labels)
 			assert.Equal(t, "true", sts.Labels["toolhive"])
 			assert.Equal(t, "fetch", sts.Labels["toolhive-name"])
 			owner := metav1.GetControllerOf(sts)
@@ -234,20 +235,28 @@ func TestEnsureWorkloadObjects_PlaceholderPassesPodTemplatePolicies(t *testing.T
 	assert.Equal(t, "64Mi", container.Resources.Requests.Memory().String())
 }
 
-// TestWorkloadStatefulSetPlaceholder_MergesUserSecurityContext pins that the
-// placeholder's security contexts are the ones the runner applies: the
-// podTemplateSpec's own settings win, the platform defaults fill the rest, and
-// on OpenShift the user and group IDs are left to the platform.
-func TestWorkloadStatefulSetPlaceholder_MergesUserSecurityContext(t *testing.T) {
+// TestWorkloadStatefulSetPlaceholder_CarriesPodTemplateSpec pins that the
+// placeholder's pod template is built the way the runner builds its own from
+// the MCPServer's podTemplateSpec: pod labels, annotations, probes, the
+// service account settings and the security contexts all appear (the service
+// account name being the one the operator's patch sets), the
+// podTemplateSpec security settings win over the platform defaults, which
+// fill the rest, and on OpenShift the user and group IDs are left to the
+// platform.
+func TestWorkloadStatefulSetPlaceholder_CarriesPodTemplateSpec(t *testing.T) {
 	t.Parallel()
 
 	mcpServer := &mcpv1beta1.MCPServer{
 		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
 		Spec: mcpv1beta1.MCPServerSpec{
 			Image: "example/fetch:1",
-			PodTemplateSpec: &runtime.RawExtension{Raw: []byte(`{"spec":{` +
+			PodTemplateSpec: &runtime.RawExtension{Raw: []byte(`{` +
+				`"metadata":{"labels":{"team":"search"},"annotations":{"example.com/owner":"search"}},` +
+				`"spec":{"serviceAccountName":"fetch-backend","automountServiceAccountToken":false,` +
 				`"securityContext":{"runAsUser":20000,"fsGroup":20000},` +
-				`"containers":[{"name":"mcp","securityContext":{"runAsUser":20000,"readOnlyRootFilesystem":false}}]}}`)},
+				`"containers":[{"name":"mcp",` +
+				`"livenessProbe":{"tcpSocket":{"port":8080},"periodSeconds":15},` +
+				`"securityContext":{"runAsUser":20000,"readOnlyRootFilesystem":false}}]}}`)},
 		},
 	}
 
@@ -264,21 +273,60 @@ func TestWorkloadStatefulSetPlaceholder_MergesUserSecurityContext(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			podSpec := workloadStatefulSetPlaceholder(mcpServer, tt.platform).Spec.Template.Spec
+			placeholder, err := workloadStatefulSetPlaceholder(mcpServer, tt.platform)
+			require.NoError(t, err)
+			template := placeholder.Spec.Template
 
+			assert.Equal(t, "search", template.Labels["team"])
+			assert.Equal(t, "fetch", template.Labels["app"], "selector label")
+			assert.Equal(t, "search", template.Annotations["example.com/owner"])
+
+			podSpec := template.Spec
+			// The operator's patch sets the backend service account (spec.serviceAccount
+			// or <name>-sa) over podTemplateSpec's, for the runner and the placeholder alike.
+			assert.Equal(t, ptr.To(mcpServerServiceAccountName("fetch")), podSpec.ServiceAccountName)
+			assert.Equal(t, ptr.To(false), podSpec.AutomountServiceAccountToken)
 			require.NotNil(t, podSpec.SecurityContext)
 			assert.Equal(t, tt.wantRunAsUser, podSpec.SecurityContext.RunAsUser)
 			assert.Equal(t, tt.wantFSGroup, podSpec.SecurityContext.FSGroup)
 			assert.Equal(t, ptr.To(true), podSpec.SecurityContext.RunAsNonRoot, "default fills an unset field")
 
 			require.Len(t, podSpec.Containers, 1)
-			sc := podSpec.Containers[0].SecurityContext
+			container := podSpec.Containers[0]
+			assert.Equal(t, ptr.To("example/fetch:1"), container.Image)
+			require.NotNil(t, container.LivenessProbe)
+			assert.Equal(t, ptr.To(int32(15)), container.LivenessProbe.PeriodSeconds)
+			sc := container.SecurityContext
 			require.NotNil(t, sc)
 			assert.Equal(t, tt.wantRunAsUser, sc.RunAsUser)
 			assert.Equal(t, ptr.To(false), sc.ReadOnlyRootFilesystem, "the podTemplateSpec setting wins")
 			assert.Equal(t, ptr.To(false), sc.AllowPrivilegeEscalation, "default fills an unset field")
 		})
 	}
+}
+
+// TestCreateWorkloadObjectIfMissing_BuildsOnlyWhenMissing pins that the
+// placeholder is not built, so no podTemplateSpec is parsed and no security
+// context is logged, when the workload object already exists.
+func TestCreateWorkloadObjectIfMissing_BuildsOnlyWhenMissing(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	scheme := testutil.NewScheme(t)
+
+	existing := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch", Namespace: "default"}}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+	r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
+
+	built := false
+	created, err := r.createWorkloadObjectIfMissing(ctx,
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch", Namespace: "default"}},
+		func() (runtime.ApplyConfiguration, error) {
+			built = true
+			return nil, errors.New("must not be built")
+		})
+	require.NoError(t, err)
+	assert.False(t, created)
+	assert.False(t, built, "placeholder built for an existing object")
 }
 
 // TestReconcile_WorkloadObjectFailureSetsFailedStatus pins that when the

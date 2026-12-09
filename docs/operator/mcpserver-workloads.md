@@ -21,13 +21,16 @@ proxy-runner's Role can read and patch only these named objects, and delete
 only the two Services, which it needs to move their owner reference to a
 recreated StatefulSet. It cannot create StatefulSets or Services.
 
-The placeholder's pod template carries the fields that admission policies on
-StatefulSet pod templates (for example Kyverno or Gatekeeper) usually check,
-with the values the proxy-runner will apply: the pod and `mcp` container
-security contexts (from `spec.podTemplateSpec`, with the platform defaults
-filling unset fields), and the `mcp` container's resources and the image pull
-secrets from `spec.podTemplateSpec`. Such a policy therefore accepts the
-placeholder whenever it accepts the proxy-runner's own spec. If the operator
+The placeholder's pod template is built by the proxy-runner's own code from
+the same pod template patch the operator passes the runner (`spec.podTemplateSpec`
+plus the backend service account and secret environment variables), so it has
+the same labels, annotations, service account settings, probes, security
+contexts (with the platform defaults filling unset fields), resources, image
+pull secrets and so on. Only the `mcp` container's command, environment from
+the RunConfig and ports are left out. Admission policies on StatefulSet pod
+templates (for example Kyverno or Gatekeeper) see the same values they would
+on the runner's spec, so they accept the placeholder whenever they accept the
+runner's. If the operator
 cannot create the placeholders, the `MCPServer` goes to `Failed` with
 `Ready=False` and the error in its status message.
 

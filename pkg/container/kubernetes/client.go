@@ -394,33 +394,26 @@ func (c *Client) DeployWorkload(ctx context.Context,
 
 	envVarList := buildSortedEnvVarList(envVars)
 
-	// Create a pod template spec
-	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
-
-	// Apply the patch if provided
-	if options != nil && options.K8sPodTemplatePatch != "" {
-		var err error
-		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, options.K8sPodTemplatePatch)
-		if err != nil {
-			return 0, fmt.Errorf("failed to apply pod template patch: %w", err)
-		}
-	}
-
-	// Ensure the pod template has required configuration (labels, etc.)
-	// Get a config to talk to the apiserver
-	cfg := c.config
-
 	// Detect platform type
 	platformDetector := c.platformDetector
 	if platformDetector == nil {
 		platformDetector = NewDefaultPlatformDetector()
 	}
-	platform, err := platformDetector.DetectPlatform(cfg)
+	platform, err := platformDetector.DetectPlatform(c.config)
 	if err != nil {
 		return 0, fmt.Errorf("can't determine api server type: %w", err)
 	}
 
-	podTemplateSpec = ensurePodTemplateConfig(podTemplateSpec, containerLabels, platform)
+	// Create the pod template from the patch, if provided, and ensure it has
+	// the required configuration (labels, security context, etc.)
+	var podTemplatePatch string
+	if options != nil {
+		podTemplatePatch = options.K8sPodTemplatePatch
+	}
+	podTemplateSpec, err := newPodTemplate(podTemplatePatch, containerLabels, platform)
+	if err != nil {
+		return 0, err
+	}
 
 	// Configure the MCP container
 	err = configureMCPContainer(
@@ -477,6 +470,47 @@ func (c *Client) DeployWorkload(ctx context.Context,
 	}
 
 	return 0, nil
+}
+
+// newPodTemplate is the start of the workload pod template DeployWorkload
+// applies: the pod template patch, if any, completed by ensurePodTemplateConfig.
+func newPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
+	if patchJSON != "" {
+		var err error
+		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, patchJSON)
+		if err != nil {
+			return nil, fmt.Errorf("failed to apply pod template patch: %w", err)
+		}
+	}
+	return ensurePodTemplateConfig(podTemplateSpec, labels, platform), nil
+}
+
+// WorkloadPodTemplate returns the workload pod template as DeployWorkload
+// builds it for the given pod template patch, pod labels, image and platform,
+// without the MCP container's command, environment variables and ports, which
+// come from the RunConfig. The operator uses it for the placeholder
+// StatefulSet it creates for the proxy-runner to apply onto, so that the
+// placeholder's pod template matches the runner's for every field the patch
+// sets.
+func WorkloadPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	image string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec, err := newPodTemplate(patchJSON, labels, platform)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureMCPContainer(podTemplateSpec, image, nil, false, nil, "", nil, platform); err != nil {
+		return nil, err
+	}
+	return podTemplateSpec, nil
 }
 
 // buildSortedEnvVarList converts an env var map to Kubernetes apply configurations
@@ -1336,6 +1370,8 @@ func createPodTemplateFromPatch(patchJSON string) (*corev1apply.PodTemplateSpecA
 }
 
 // ensurePodTemplateConfig ensures the pod template has required configuration
+//
+//nolint:gocyclo // Complex but necessary for platform-aware security context configuration
 func ensurePodTemplateConfig(
 	podTemplateSpec *corev1apply.PodTemplateSpecApplyConfiguration,
 	containerLabels map[string]string,
@@ -1362,9 +1398,51 @@ func ensurePodTemplateConfig(
 		podTemplateSpec.Spec = podTemplateSpec.Spec.WithRestartPolicy(corev1.RestartPolicyAlways)
 	}
 
-	// Add the pod-level security context, merged with platform-aware defaults
-	podTemplateSpec.Spec.SecurityContext = NewSecurityContextBuilder(platform).
-		MergePodSecurityContextApplyConfiguration(podTemplateSpec.Spec.SecurityContext)
+	// Add pod-level security context using SecurityContextBuilder
+	if podTemplateSpec.Spec.SecurityContext == nil {
+		securityBuilder := NewSecurityContextBuilder(platform)
+		podTemplateSpec.Spec = podTemplateSpec.Spec.WithSecurityContext(
+			securityBuilder.BuildPodSecurityContextApplyConfiguration(),
+		)
+	} else {
+		// If the pod-level security context already exists, merge with platform-aware defaults
+		securityBuilder := NewSecurityContextBuilder(platform)
+		platformContext := securityBuilder.BuildPodSecurityContextApplyConfiguration()
+
+		// Merge existing context with platform-aware settings
+		if podTemplateSpec.Spec.SecurityContext.RunAsNonRoot == nil && platformContext.RunAsNonRoot != nil {
+			podTemplateSpec.Spec.SecurityContext = podTemplateSpec.Spec.SecurityContext.WithRunAsNonRoot(*platformContext.RunAsNonRoot)
+		}
+
+		if podTemplateSpec.Spec.SecurityContext.RunAsUser == nil && platformContext.RunAsUser != nil {
+			podTemplateSpec.Spec.SecurityContext = podTemplateSpec.Spec.SecurityContext.WithRunAsUser(*platformContext.RunAsUser)
+		}
+
+		if podTemplateSpec.Spec.SecurityContext.RunAsGroup == nil && platformContext.RunAsGroup != nil {
+			podTemplateSpec.Spec.SecurityContext = podTemplateSpec.Spec.SecurityContext.WithRunAsGroup(*platformContext.RunAsGroup)
+		}
+
+		if podTemplateSpec.Spec.SecurityContext.FSGroup == nil && platformContext.FSGroup != nil {
+			podTemplateSpec.Spec.SecurityContext = podTemplateSpec.Spec.SecurityContext.WithFSGroup(*platformContext.FSGroup)
+		}
+
+		if podTemplateSpec.Spec.SecurityContext.SeccompProfile == nil && platformContext.SeccompProfile != nil {
+			podTemplateSpec.Spec.SecurityContext = podTemplateSpec.Spec.SecurityContext.WithSeccompProfile(platformContext.SeccompProfile)
+		}
+
+		// For OpenShift, override certain fields even if they exist
+		if platform == PlatformOpenShift {
+			if podTemplateSpec.Spec.SecurityContext.RunAsUser != nil {
+				podTemplateSpec.Spec.SecurityContext.RunAsUser = nil
+			}
+			if podTemplateSpec.Spec.SecurityContext.RunAsGroup != nil {
+				podTemplateSpec.Spec.SecurityContext.RunAsGroup = nil
+			}
+			if podTemplateSpec.Spec.SecurityContext.FSGroup != nil {
+				podTemplateSpec.Spec.SecurityContext.FSGroup = nil
+			}
+		}
+	}
 
 	return podTemplateSpec
 }
@@ -1405,6 +1483,8 @@ func ensureObjectMetaApplyConfigurationExists(
 }
 
 // configureContainer configures a container with the given settings
+//
+//nolint:gocyclo // Complex but necessary for platform-aware security context configuration
 func configureContainer(
 	container *corev1apply.ContainerApplyConfiguration,
 	image string,
@@ -1429,12 +1509,59 @@ func configureContainer(
 		WithTTY(false).
 		WithEnv(envVars...)
 
-	// Add the container security context, merged with platform-aware defaults
-	if container.SecurityContext != nil && platform == PlatformOpenShift {
-		slog.Info("setting OpenShift security context requirements", "container", *container.Name)
+	// Add container security context using SecurityContextBuilder
+	securityBuilder := NewSecurityContextBuilder(platform)
+	if container.SecurityContext == nil {
+		container.WithSecurityContext(securityBuilder.BuildContainerSecurityContextApplyConfiguration())
+	} else {
+		// If the container security context already exists, merge with platform-aware defaults
+		platformContext := securityBuilder.BuildContainerSecurityContextApplyConfiguration()
+
+		// Merge existing context with platform-aware settings
+		if container.SecurityContext.Privileged == nil && platformContext.Privileged != nil {
+			container.SecurityContext = container.SecurityContext.WithPrivileged(*platformContext.Privileged)
+		}
+
+		if container.SecurityContext.RunAsNonRoot == nil && platformContext.RunAsNonRoot != nil {
+			container.SecurityContext = container.SecurityContext.WithRunAsNonRoot(*platformContext.RunAsNonRoot)
+		}
+
+		if container.SecurityContext.RunAsUser == nil && platformContext.RunAsUser != nil {
+			container.SecurityContext = container.SecurityContext.WithRunAsUser(*platformContext.RunAsUser)
+		}
+
+		if container.SecurityContext.RunAsGroup == nil && platformContext.RunAsGroup != nil {
+			container.SecurityContext = container.SecurityContext.WithRunAsGroup(*platformContext.RunAsGroup)
+		}
+
+		if container.SecurityContext.AllowPrivilegeEscalation == nil && platformContext.AllowPrivilegeEscalation != nil {
+			container.SecurityContext = container.SecurityContext.WithAllowPrivilegeEscalation(*platformContext.AllowPrivilegeEscalation)
+		}
+
+		if container.SecurityContext.ReadOnlyRootFilesystem == nil && platformContext.ReadOnlyRootFilesystem != nil {
+			container.SecurityContext = container.SecurityContext.WithReadOnlyRootFilesystem(*platformContext.ReadOnlyRootFilesystem)
+		}
+
+		if container.SecurityContext.SeccompProfile == nil && platformContext.SeccompProfile != nil {
+			container.SecurityContext = container.SecurityContext.WithSeccompProfile(platformContext.SeccompProfile)
+		}
+
+		if container.SecurityContext.Capabilities == nil && platformContext.Capabilities != nil {
+			container.SecurityContext = container.SecurityContext.WithCapabilities(platformContext.Capabilities)
+		}
+
+		// For OpenShift, override certain fields even if they exist
+		if platform == PlatformOpenShift {
+			slog.Info("setting OpenShift security context requirements", "container", *container.Name)
+
+			if container.SecurityContext.RunAsUser != nil {
+				container.SecurityContext.RunAsUser = nil
+			}
+			if container.SecurityContext.RunAsGroup != nil {
+				container.SecurityContext.RunAsGroup = nil
+			}
+		}
 	}
-	container.SecurityContext = NewSecurityContextBuilder(platform).
-		MergeContainerSecurityContextApplyConfiguration(container.SecurityContext)
 }
 
 // configureMCPContainer configures the MCP container in the pod template

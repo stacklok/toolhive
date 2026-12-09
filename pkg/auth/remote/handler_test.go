@@ -349,7 +349,7 @@ func createMockResourceMetadataServer(t *testing.T, authServers []string) *httpt
 		if r.URL.Path == resourceMetadataPath {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"resource":              "https://resource.example.com",
+				"resource":              "http://" + r.Host,
 				"authorization_servers": authServers,
 			})
 		} else {
@@ -364,7 +364,7 @@ func createMockResourceMetadataServerWithScopes(t *testing.T, authServers []stri
 		if r.URL.Path == resourceMetadataPath {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"resource":              "https://resource.example.com",
+				"resource":              "http://" + r.Host,
 				"authorization_servers": authServers,
 				"scopes_supported":      scopes,
 			})
@@ -470,7 +470,7 @@ func TestTryDiscoverFromWellKnown(t *testing.T) {
 		}
 
 		ctx := t.Context()
-		issuer, scopes, authInfo, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, false)
+		issuer, scopes, authInfo, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, nil, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, mockServer.URL, issuer)                // For localhost, issuer matches server URL
@@ -491,7 +491,7 @@ func TestTryDiscoverFromWellKnown(t *testing.T) {
 		}
 
 		ctx := t.Context()
-		issuer, scopes, _, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, false)
+		issuer, scopes, _, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, nil, false)
 
 		require.NoError(t, err)
 		assert.Equal(t, mockServer.URL, issuer) // For localhost, issuer matches server URL
@@ -508,7 +508,7 @@ func TestTryDiscoverFromWellKnown(t *testing.T) {
 		}
 
 		ctx := t.Context()
-		_, _, _, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, false)
+		_, _, _, err := handler.tryDiscoverFromWellKnown(ctx, mockServer.URL, nil, false)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "well-known discovery failed")
@@ -650,7 +650,7 @@ func TestTryDiscoverFromResourceMetadata_EmptyScopes(t *testing.T) {
 				// Serve well-known metadata
 				if strings.Contains(r.URL.Path, "oauth-protected-resource") {
 					metadata := map[string]interface{}{
-						"resource":                 "https://example.com",
+						"resource":                 "http://" + r.Host,
 						"authorization_servers":    []string{authServer.URL}, // Point to our mock auth server
 						"bearer_methods_supported": []string{"header"},
 					}
@@ -677,7 +677,9 @@ func TestTryDiscoverFromResourceMetadata_EmptyScopes(t *testing.T) {
 			metadataURL := metadataServer.URL + "/.well-known/oauth-protected-resource"
 
 			// Call tryDiscoverFromResourceMetadata
-			issuer, scopes, authServerInfo, err := handler.tryDiscoverFromResourceMetadata(ctx, metadataURL, false)
+			issuer, scopes, authServerInfo, err := handler.tryDiscoverFromResourceMetadata(
+				ctx, metadataURL, metadataServer.URL, nil, false,
+			)
 
 			// Verify results
 			require.NoError(t, err, tt.description)
@@ -1560,8 +1562,10 @@ func createMockAuthServerWithMetadata(
 }
 
 // TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess covers
-// RFC 9728 resource_metadata precedence over realm, AS metadata scope fallback,
-// automatic offline_access inclusion when supported, and explicit scope preservation.
+// RFC 9728 resource_metadata precedence over realm, WWW-Authenticate challenge
+// scope precedence over PRM scopes_supported, keeping base scopes separate from
+// fresh-auth offline_access augmentation, pre-registered client gating, and
+// explicit scope preservation.
 func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *testing.T) {
 	t.Parallel()
 
@@ -1571,6 +1575,7 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 		configClientSecret     string
 		configClientSecretFile string
 		configScopes           []string
+		challengeScope         string
 		useConfiguredIss       bool
 		includeRealm           bool
 		includePRM             bool
@@ -1578,29 +1583,44 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 		prmScopes              []string
 		asScopes               []string
 		asGrantTypes           []string
-		wantScopes             []string
+		wantBaseScopes         []string
+		wantFreshScopes        []string
 		wantIssuerFromPRM      bool
 		wantIssuerTrusted      bool
 	}{
 		{
-			name:              "HTTPS realm and resource_metadata present - prefers resource_metadata and adds offline_access",
+			name:              "HTTPS realm and resource_metadata present - prefers resource_metadata and adds offline_access on fresh auth only",
 			includeRealm:      true,
 			includePRM:        true,
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "profile", "email", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "offline_access"},
+			wantBaseScopes:    []string{"openid"},
+			wantFreshScopes:   []string{"openid", "offline_access"},
 			wantIssuerFromPRM: true,
 			wantIssuerTrusted: false,
 		},
 		{
-			name:              "PRM minimal scopes + AS offline_access with omitted grant_types_supported adds offline_access",
+			name:              "WWW-Authenticate challenge scope takes precedence over broader PRM scopes_supported",
+			challengeScope:    "files:read",
+			includeRealm:      true,
+			includePRM:        true,
+			prmScopes:         []string{"files:read", "files:write"},
+			asScopes:          []string{"files:read", "files:write", "offline_access"},
+			asGrantTypes:      []string{"authorization_code", "refresh_token"},
+			wantBaseScopes:    []string{"files:read"},
+			wantFreshScopes:   []string{"files:read", "offline_access"},
+			wantIssuerFromPRM: true,
+		},
+		{
+			name:              "PRM minimal scopes + AS offline_access with omitted grant_types_supported adds offline_access on fresh auth",
 			includeRealm:      true,
 			includePRM:        true,
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "profile", "offline_access"},
 			asGrantTypes:      nil, // omitted grant_types_supported (lenient heuristic)
-			wantScopes:        []string{"openid", "offline_access"},
+			wantBaseScopes:    []string{"openid"},
+			wantFreshScopes:   []string{"openid", "offline_access"},
 			wantIssuerFromPRM: true,
 		},
 		{
@@ -1609,7 +1629,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "offline_access"},
 			asGrantTypes:      []string{"authorization_code"},
-			wantScopes:        []string{"openid"},
+			wantBaseScopes:    []string{"openid"},
+			wantFreshScopes:   []string{"openid"},
 			wantIssuerFromPRM: true,
 		},
 		{
@@ -1618,7 +1639,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "profile", "email"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid"},
+			wantBaseScopes:    []string{"openid"},
+			wantFreshScopes:   []string{"openid"},
 			wantIssuerFromPRM: true,
 		},
 		{
@@ -1627,7 +1649,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:         []string{"openid", "offline_access"},
 			asScopes:          []string{"openid", "profile", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "offline_access"},
+			wantBaseScopes:    []string{"openid", "offline_access"},
+			wantFreshScopes:   []string{"openid", "offline_access"},
 			wantIssuerFromPRM: true,
 		},
 		{
@@ -1636,18 +1659,21 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:         nil,
 			asScopes:          []string{"openid", "profile", "email", "offline_access", "okta.users.manage"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        nil,
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
 			wantIssuerFromPRM: true,
 		},
 		{
-			name:              "explicit config scopes preserved verbatim even when AS advertises offline_access",
+			name:              "explicit config scopes preserved verbatim over challenge and PRM scopes",
 			configScopes:      []string{"openid", "custom:read"},
+			challengeScope:    "files:read",
 			includeRealm:      true,
 			includePRM:        true,
 			prmScopes:         []string{"openid", "mcp"},
 			asScopes:          []string{"openid", "profile", "email", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "custom:read"},
+			wantBaseScopes:    []string{"openid", "custom:read"},
+			wantFreshScopes:   []string{"openid", "custom:read"},
 			wantIssuerFromPRM: true,
 		},
 		{
@@ -1657,7 +1683,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmFails:          true,
 			asScopes:          []string{"openid", "profile", "offline_access", "okta.users.manage"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        nil,
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
 			wantIssuerFromPRM: false,
 		},
 		{
@@ -1665,7 +1692,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			includeRealm:      true,
 			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        nil,
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
 			wantIssuerFromPRM: false,
 		},
 		{
@@ -1673,7 +1701,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			useConfiguredIss:  true,
 			asScopes:          []string{"openid", "profile", "offline_access", "okta.users.manage"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        nil,
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
 			wantIssuerTrusted: true,
 		},
 		{
@@ -1681,39 +1710,55 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			useConfiguredIss:  true,
 			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        nil,
+			wantBaseScopes:    nil,
+			wantFreshScopes:   nil,
 			wantIssuerTrusted: true,
 		},
 		{
-			name:              "well-known fallback keeps defaults plus offline_access, not full AS scope list",
+			name:              "well-known fallback keeps defaults on base and adds offline_access on fresh auth, not full AS scope list",
 			asScopes:          []string{"openid", "profile", "email", "offline_access", "okta.users.manage"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "profile", "offline_access"},
+			wantBaseScopes:    []string{"openid", "profile"},
+			wantFreshScopes:   []string{"openid", "profile", "offline_access"},
 			wantIssuerFromPRM: false,
 		},
 		{
 			name:              "well-known fallback with many AS scopes and no offline_access keeps defaults only",
 			asScopes:          []string{"openid", "profile", "okta.users.manage", "admin:all"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "profile"},
+			wantBaseScopes:    []string{"openid", "profile"},
+			wantFreshScopes:   []string{"openid", "profile"},
 			wantIssuerFromPRM: false,
 		},
 		{
-			name:              "pre-registered client on PRM path does not auto-append offline_access",
+			name:              "pre-registered client ID on PRM path does not auto-append offline_access",
 			configClientID:    "pre-registered-client",
 			includePRM:        true,
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "profile", "email", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid"},
+			wantBaseScopes:    []string{"openid"},
+			wantFreshScopes:   []string{"openid"},
 			wantIssuerFromPRM: true,
+		},
+		{
+			name:               "pre-registered client secret on PRM path does not auto-append offline_access",
+			configClientSecret: "pre-registered-secret",
+			includePRM:         true,
+			prmScopes:          []string{"openid"},
+			asScopes:           []string{"openid", "profile", "email", "offline_access"},
+			asGrantTypes:       []string{"authorization_code", "refresh_token"},
+			wantBaseScopes:     []string{"openid"},
+			wantFreshScopes:    []string{"openid"},
+			wantIssuerFromPRM:  true,
 		},
 		{
 			name:              "pre-registered client on well-known path does not auto-append offline_access",
 			configClientID:    "pre-registered-client",
 			asScopes:          []string{"openid", "profile", "email", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "profile"},
+			wantBaseScopes:    []string{"openid", "profile"},
+			wantFreshScopes:   []string{"openid", "profile"},
 			wantIssuerFromPRM: false,
 		},
 		{
@@ -1723,7 +1768,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:              []string{"openid"},
 			asScopes:               []string{"openid", "offline_access"},
 			asGrantTypes:           []string{"authorization_code", "refresh_token"},
-			wantScopes:             []string{"openid"},
+			wantBaseScopes:         []string{"openid"},
+			wantFreshScopes:        []string{"openid"},
 			wantIssuerFromPRM:      true,
 		},
 		{
@@ -1734,7 +1780,8 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			prmScopes:         []string{"openid"},
 			asScopes:          []string{"openid", "profile", "email", "offline_access"},
 			asGrantTypes:      []string{"authorization_code", "refresh_token"},
-			wantScopes:        []string{"openid", "offline_access"},
+			wantBaseScopes:    []string{"openid", "offline_access"},
+			wantFreshScopes:   []string{"openid", "offline_access"},
 			wantIssuerFromPRM: true,
 		},
 	}
@@ -1747,7 +1794,7 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 
 			var (
 				prmServer *httptest.Server
-				authInfo  = &discovery.AuthInfo{Type: "Bearer"}
+				authInfo  = &discovery.AuthInfo{Type: "Bearer", Scope: tc.challengeScope}
 				remoteURL = asServer.URL
 			)
 
@@ -1784,25 +1831,75 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			}
 
 			handler := NewHandler(cfg)
-			issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+			issuer, baseScopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
 				t.Context(), authInfo, remoteURL,
 			)
 			require.NoError(t, err)
 			assert.Equal(t, asServer.URL, issuer, "expected issuer from authorization server")
-			assert.Equal(t, tc.wantScopes, scopes, "resolved scopes mismatch")
+			assert.Equal(t, tc.wantBaseScopes, baseScopes, "base scopes mismatch")
 			require.NotNil(t, authServerInfo)
 			assert.Equal(t, tc.asScopes, authServerInfo.ScopesSupported)
 			assert.Equal(t, tc.asGrantTypes, authServerInfo.GrantTypesSupported)
 
-			// Verify buildOAuthFlowConfig forwards scopes and trust posture accurately.
-			flowConfig := handler.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
-			assert.Equal(t, tc.wantScopes, flowConfig.Scopes)
+			// Verify fresh-auth augmentation and buildOAuthFlowConfig trust posture.
+			freshScopes := handler.augmentScopesForFreshAuth(baseScopes, authServerInfo)
+			assert.Equal(t, tc.wantFreshScopes, freshScopes, "fresh-auth scopes mismatch")
+
+			flowConfig := handler.buildOAuthFlowConfig(freshScopes, authServerInfo, allowPrivateIPs)
+			assert.Equal(t, tc.wantFreshScopes, flowConfig.Scopes)
 			assert.Equal(t, tc.wantIssuerTrusted, flowConfig.IssuerTrusted)
 			assert.Equal(t, asServer.URL+"/oauth/authorize", flowConfig.AuthorizeURL)
 			assert.Equal(t, asServer.URL+"/oauth/token", flowConfig.TokenURL)
 			assert.Equal(t, asServer.URL+"/oauth/register", flowConfig.RegistrationEndpoint)
 		})
 	}
+}
+
+// TestDiscoverIssuerAndScopes_ResourceMismatchIsHardError verifies RFC 9728 §3.3:
+// when a server on the same host points resource_metadata to a valid PRM for a
+// different resource path, discovery fails hard with ErrResourceMismatch instead
+// of reading its authorization_servers/scopes_supported or silently falling back
+// to realm.
+func TestDiscoverIssuerAndScopes_ResourceMismatchIsHardError(t *testing.T) {
+	t.Parallel()
+
+	asServer := createMockAuthServerWithMetadata(
+		t,
+		[]string{"openid", "offline_access"},
+		[]string{"authorization_code", "refresh_token"},
+	)
+
+	var sharedHost *httptest.Server
+	sharedHost = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == resourceMetadataPath {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				// Valid PRM on the exact same host, but for /api-b/mcp instead of /api-a/mcp.
+				"resource":              sharedHost.URL + "/api-b/mcp",
+				"authorization_servers": []string{asServer.URL},
+				"scopes_supported":      []string{"admin:write"},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(sharedHost.Close)
+
+	authInfo := &discovery.AuthInfo{
+		Type:             "Bearer",
+		Realm:            asServer.URL,
+		ResourceMetadata: sharedHost.URL + resourceMetadataPath,
+	}
+
+	handler := NewHandler(&Config{})
+	issuer, scopes, authServerInfo, _, err := handler.discoverIssuerAndScopes(
+		t.Context(), authInfo, sharedHost.URL+"/api-a/mcp",
+	)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, discovery.ErrResourceMismatch)
+	assert.Empty(t, issuer)
+	assert.Nil(t, scopes)
+	assert.Nil(t, authServerInfo)
 }
 
 // TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved verifies that prioritizing
@@ -1845,9 +1942,56 @@ func TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved(t *testing.T) {
 	assert.False(t, flowConfig.TokenEndpointTrusted)
 }
 
-func TestResolveScopes_NilAuthServerInfo(t *testing.T) {
+func TestAugmentScopesForFreshAuth(t *testing.T) {
 	t.Parallel()
 
-	handler := NewHandler(&Config{})
-	assert.Equal(t, []string{"openid"}, handler.resolveScopes([]string{"openid"}, nil))
+	asWithOffline := &discovery.AuthServerInfo{
+		ScopesSupported:     []string{"openid", "offline_access"},
+		GrantTypesSupported: []string{"authorization_code", "refresh_token"},
+	}
+
+	tests := []struct {
+		name           string
+		cfg            *Config
+		baseScopes     []string
+		authServerInfo *discovery.AuthServerInfo
+		want           []string
+	}{
+		{
+			name:           "nil authServerInfo leaves base scopes untouched",
+			cfg:            &Config{},
+			baseScopes:     []string{"openid"},
+			authServerInfo: nil,
+			want:           []string{"openid"},
+		},
+		{
+			name:           "empty base scopes stays nil",
+			cfg:            &Config{},
+			baseScopes:     nil,
+			authServerInfo: asWithOffline,
+			want:           nil,
+		},
+		{
+			name:           "appends offline_access for DCR/CIMD flow with non-empty base scopes",
+			cfg:            &Config{},
+			baseScopes:     []string{"openid"},
+			authServerInfo: asWithOffline,
+			want:           []string{"openid", "offline_access"},
+		},
+		{
+			name:           "explicit config scopes returned untouched",
+			cfg:            &Config{Scopes: []string{"openid"}},
+			baseScopes:     []string{"openid"},
+			authServerInfo: asWithOffline,
+			want:           []string{"openid"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handler := NewHandler(tc.cfg)
+			assert.Equal(t, tc.want, handler.augmentScopesForFreshAuth(tc.baseScopes, tc.authServerInfo))
+		})
+	}
 }

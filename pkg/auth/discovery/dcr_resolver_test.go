@@ -89,6 +89,7 @@ type dcrTestServerConfig struct {
 	clientSecretExpiresAt   int64
 	registrationAccessToken string
 	registrationClientURI   string
+	registrationRespScopes  []string
 }
 
 // newDCRDiscoveryServer mounts /.well-known/openid-configuration and a
@@ -143,6 +144,7 @@ func newDCRDiscoveryServer(t *testing.T, cfg dcrTestServerConfig) *httptest.Serv
 			RegistrationAccessToken: cfg.registrationAccessToken,
 			RegistrationClientURI:   cfg.registrationClientURI,
 			TokenEndpointAuthMethod: "none",
+			Scopes:                  cfg.registrationRespScopes,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -666,6 +668,7 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 		name               string
 		initialScopes      []string
 		asScopesSupported  []string
+		dcrRespScopes      []string
 		preDiscovered      bool
 		wantDCRScopeHeader string
 		wantFinalScopes    []string
@@ -694,6 +697,24 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 			wantFinalScopes:    []string{"openid", "offline_access"},
 		},
 		{
+			name:               "DCR server narrows registered scope per RFC 7591 §3.2.1 - authorize narrows to match",
+			initialScopes:      []string{"openid", "offline_access"},
+			asScopesSupported:  []string{"openid", "profile", "email", "offline_access"},
+			dcrRespScopes:      []string{"openid"},
+			preDiscovered:      true,
+			wantDCRScopeHeader: "openid offline_access",
+			wantFinalScopes:    []string{"openid"},
+		},
+		{
+			name:               "DCR server returns broader scope than requested - authorize does not widen",
+			initialScopes:      []string{"openid"},
+			asScopesSupported:  []string{"openid", "profile", "admin"},
+			dcrRespScopes:      []string{"openid", "profile", "admin"},
+			preDiscovered:      true,
+			wantDCRScopeHeader: "openid",
+			wantFinalScopes:    []string{"openid"},
+		},
+		{
 			name:               "explicit caller scopes without offline_access preserved verbatim",
 			initialScopes:      []string{"custom:read"},
 			asScopesSupported:  []string{"openid", "profile", "offline_access"},
@@ -720,6 +741,7 @@ func TestHandleDynamicRegistration_ScopeForwarding(t *testing.T) {
 			server := newDCRDiscoveryServer(t, dcrTestServerConfig{
 				codeChallengeMethodsSupported: []string{"S256"},
 				scopesSupported:               tc.asScopesSupported,
+				registrationRespScopes:        tc.dcrRespScopes,
 				onRegistration: func(_ *http.Request, body []byte) {
 					var parsed map[string]any
 					_ = json.Unmarshal(body, &parsed)

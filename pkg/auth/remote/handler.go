@@ -162,7 +162,8 @@ func (h *Handler) performOAuthFlow(
 	// Priority 1: Pre-configured credentials — set by buildOAuthFlowConfig from h.config's effective values.
 	// Priority 2: CIMD — AS advertises support and no credentials are set; use metadata URL as client_id.
 	// Priority 3: DCR — PerformOAuthFlow handles this when ClientID is still empty after the above.
-	flowConfig := h.buildOAuthFlowConfig(scopes, authServerInfo, allowPrivateIPs)
+	freshScopes := h.augmentScopesForFreshAuth(scopes, authServerInfo)
+	flowConfig := h.buildOAuthFlowConfig(freshScopes, authServerInfo, allowPrivateIPs)
 	if shouldUseCIMD(authServerInfo, flowConfig) {
 		flowConfig.ClientID = oauthproto.ToolHiveClientMetadataDocumentURL
 		slog.Debug("Using CIMD client_id", "url", oauthproto.ToolHiveClientMetadataDocumentURL)
@@ -634,6 +635,11 @@ func (h *Handler) discoverIssuerAndScopes(
 	// from a public address never gets the exception, whatever its DNS says now.
 	allowPrivateIPs := !authInfo.ReachedPublicAddress && networking.TargetIsPrivate(ctx, remoteURL)
 	blockPrivateIPs := !allowPrivateIPs
+	challengeScopes := strings.Fields(authInfo.Scope)
+	expectedResource := h.config.Resource
+	if expectedResource == "" {
+		expectedResource = remoteURL
+	}
 
 	// Priority 1: Use configured issuer if available. Fetch discovery to populate
 	// AuthServerInfo (including ClientIDMetadataDocumentSupported) even when the
@@ -641,17 +647,23 @@ func (h *Handler) discoverIssuerAndScopes(
 	if h.config.Issuer != "" {
 		slog.Debug("Using configured issuer", "issuer", h.config.Issuer)
 		authServerInfo, _ := discovery.DiscoverConfiguredAuthServer(ctx, h.config.Issuer)
-		return h.config.Issuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
+		return h.config.Issuer, h.resolveBaseScopes(challengeScopes, nil), authServerInfo, allowPrivateIPs, nil
 	}
 
 	// Priority 2: Fetch from resource metadata (RFC 9728).
 	// Per MCP authorization and RFC 9728, resource_metadata takes precedence over
 	// WWW-Authenticate realm because it provides authoritative authorization_servers
-	// and scopes_supported.
+	// and scopes_supported. A resource identity mismatch (RFC 9728 §3.3) is a hard
+	// error and must not fall back silently to realm.
 	if authInfo.ResourceMetadata != "" {
-		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(ctx, authInfo.ResourceMetadata, blockPrivateIPs)
+		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(
+			ctx, authInfo.ResourceMetadata, expectedResource, challengeScopes, blockPrivateIPs,
+		)
 		if err == nil {
 			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
+		}
+		if errors.Is(err, discovery.ErrResourceMismatch) {
+			return "", nil, nil, false, err
 		}
 		slog.Debug("Resource metadata discovery failed, falling back to realm or well-known discovery", "error", err)
 	}
@@ -664,13 +676,13 @@ func (h *Handler) discoverIssuerAndScopes(
 		if derivedIssuer != "" {
 			slog.Debug("Derived issuer from realm", "issuer", derivedIssuer)
 			authServerInfo, _ := discovery.ValidateAndDiscoverAuthServer(ctx, derivedIssuer, blockPrivateIPs)
-			return derivedIssuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
+			return derivedIssuer, h.resolveBaseScopes(challengeScopes, nil), authServerInfo, allowPrivateIPs, nil
 		}
 	}
 
 	// Priority 4: Try to discover actual issuer from the server's well-known endpoint
 	// This handles cases where the issuer differs from the server URL (e.g., Atlassian)
-	issuer, scopes, authServerInfo, err := h.tryDiscoverFromWellKnown(ctx, remoteURL, blockPrivateIPs)
+	issuer, scopes, authServerInfo, err := h.tryDiscoverFromWellKnown(ctx, remoteURL, challengeScopes, blockPrivateIPs)
 	if err == nil {
 		return issuer, scopes, authServerInfo, allowPrivateIPs, nil
 	}
@@ -680,7 +692,7 @@ func (h *Handler) discoverIssuerAndScopes(
 	derivedIssuer := discovery.DeriveIssuerFromURL(remoteURL)
 	if derivedIssuer != "" {
 		slog.Debug("Using derived issuer from URL", "issuer", derivedIssuer)
-		return derivedIssuer, h.config.Scopes, nil, allowPrivateIPs, nil
+		return derivedIssuer, h.resolveBaseScopes(challengeScopes, nil), nil, allowPrivateIPs, nil
 	}
 
 	// No issuer could be determined
@@ -694,12 +706,17 @@ func (h *Handler) discoverIssuerAndScopes(
 func (h *Handler) tryDiscoverFromResourceMetadata(
 	ctx context.Context,
 	resourceMetadataURL string,
+	expectedResource string,
+	challengeScopes []string,
 	blockPrivateIPs bool,
 ) (string, []string, *discovery.AuthServerInfo, error) {
 	slog.Debug("Fetching resource metadata", "url", resourceMetadataURL)
 
-	metadata, err := discovery.FetchResourceMetadata(ctx, resourceMetadataURL, blockPrivateIPs)
+	metadata, err := discovery.FetchResourceMetadata(ctx, resourceMetadataURL, expectedResource, blockPrivateIPs)
 	if err != nil {
+		if errors.Is(err, discovery.ErrResourceMismatch) {
+			return "", nil, nil, err
+		}
 		slog.Debug("Failed to fetch resource metadata", "error", err)
 		return "", nil, nil, fmt.Errorf("could not determine OAuth issuer")
 	}
@@ -718,9 +735,9 @@ func (h *Handler) tryDiscoverFromResourceMetadata(
 		return "", nil, nil, fmt.Errorf("could not determine OAuth issuer")
 	}
 
-	// Determine scopes: configured > PRM scopes_supported, adding offline_access
-	// when not explicitly configured and advertised by the AS.
-	scopes := h.resolveScopes(metadata.ScopesSupported, authServerInfo)
+	// Determine base scopes: configured > WWW-Authenticate scope > PRM scopes_supported.
+	// offline_access is appended only on fresh authorization (performOAuthFlow).
+	scopes := h.resolveBaseScopes(challengeScopes, metadata.ScopesSupported)
 
 	return issuer, scopes, authServerInfo, nil
 }
@@ -755,6 +772,7 @@ func (*Handler) findValidAuthServer(
 func (h *Handler) tryDiscoverFromWellKnown(
 	ctx context.Context,
 	remoteURL string,
+	challengeScopes []string,
 	blockPrivateIPs bool,
 ) (string, []string, *discovery.AuthServerInfo, error) {
 	// First try to derive a base URL from the remote URL
@@ -776,35 +794,60 @@ func (h *Handler) tryDiscoverFromWellKnown(
 			"issuer", authServerInfo.Issuer, "server_url", derivedURL)
 	}
 
-	// Determine scopes: configured > well-known defaults (plus offline_access when advertised).
-	scopes := h.resolveScopes([]string{"openid", "profile"}, authServerInfo)
+	// Determine base scopes: configured > WWW-Authenticate scope > well-known defaults.
+	// offline_access is appended only on fresh authorization (performOAuthFlow).
+	scopes := h.resolveBaseScopes(challengeScopes, []string{"openid", "profile"})
 
 	return authServerInfo.Issuer, scopes, authServerInfo, nil
 }
 
-// resolveScopes determines the OAuth scopes to request for a remote server:
-//  1. Explicit operator-configured scopes (h.config.Scopes) are returned untouched.
-//  2. Base scopes (RFC 9728 Protected Resource Metadata scopes_supported, or
-//     well-known fallback defaults), when non-empty.
-//  3. Otherwise nil (omitting the scope parameter, per MCP scope selection rules).
-//     It deliberately does not fall back to the authorization server's full
-//     scopes_supported list, nor does it send offline_access as the sole scope
-//     (which on many servers overrides default scopes or fails without openid).
+// resolveBaseScopes selects the OAuth scopes for a remote server per MCP
+// scope selection precedence:
+//  1. Explicit operator-configured scopes (h.config.Scopes), returned untouched.
+//  2. Scopes from the server's WWW-Authenticate challenge ("scope" parameter).
+//  3. Fallback scopes for the active discovery path (RFC 9728 Protected Resource
+//     Metadata scopes_supported, or well-known defaults), when non-empty.
+//  4. Otherwise nil (omitting the scope parameter).
 //
-// When scopes were not explicitly configured by the operator, no pre-registered
-// client credentials are configured (so ToolHive uses DCR or its own CIMD
-// identity rather than an operator-managed client whose allowed scope list may
-// exclude offline_access), baseScopes is non-empty, and the authorization server
-// advertises offline_access in scopes_supported with refresh_token support (see
-// supportsOfflineAccess), offline_access is appended so long-lived proxies
-// obtain refresh tokens.
-func (h *Handler) resolveScopes(baseScopes []string, authServerInfo *discovery.AuthServerInfo) []string {
+// It deliberately does not fall back to the authorization server's full
+// scopes_supported list, and does not append offline_access here so cached
+// token refresh never widens an existing grant.
+func (h *Handler) resolveBaseScopes(challengeScopes, fallbackScopes []string) []string {
 	if len(h.config.Scopes) > 0 {
 		return slices.Clone(h.config.Scopes)
 	}
+	if len(challengeScopes) > 0 {
+		slog.Debug("Resolved OAuth scopes from WWW-Authenticate challenge", "scopes", challengeScopes)
+		return slices.Clone(challengeScopes)
+	}
+	if len(fallbackScopes) > 0 {
+		slog.Debug("Resolved OAuth scopes from discovery metadata", "scopes", fallbackScopes)
+		return slices.Clone(fallbackScopes)
+	}
+	return nil
+}
 
-	if len(baseScopes) == 0 {
-		return nil
+// augmentScopesForFreshAuth appends offline_access for a fresh interactive
+// authorization flow when all of the following hold:
+//   - scopes were not explicitly configured by the operator (h.config.Scopes),
+//   - no pre-registered client credentials are configured (so ToolHive uses DCR
+//     or its own CIMD identity rather than an operator-managed client whose
+//     allowed scope list may exclude offline_access),
+//   - baseScopes is non-empty (avoiding sending offline_access as the sole
+//     scope, which on many servers overrides defaults or fails without openid),
+//   - the authorization server advertises offline_access in scopes_supported
+//     with refresh_token support (see supportsOfflineAccess).
+//
+// This runs only on fresh authorization (performOAuthFlow), never on cached
+// token refresh (tryRestoreFromCachedTokens), so upgrading ToolHive does not
+// widen an existing cached grant on refresh (RFC 6749 §6).
+//
+// Note: strict OIDC Core §11 servers may also require prompt=consent (which
+// operators can pass via --remote-auth-oauth-params prompt=consent) before
+// issuing a refresh token even when offline_access is requested.
+func (h *Handler) augmentScopesForFreshAuth(baseScopes []string, authServerInfo *discovery.AuthServerInfo) []string {
+	if len(h.config.Scopes) > 0 || len(baseScopes) == 0 {
+		return slices.Clone(baseScopes)
 	}
 
 	scopes := slices.Clone(baseScopes)
@@ -812,9 +855,9 @@ func (h *Handler) resolveScopes(baseScopes []string, authServerInfo *discovery.A
 		supportsOfflineAccess(authServerInfo) &&
 		!slices.Contains(scopes, offlineAccessScope) {
 		scopes = append(scopes, offlineAccessScope)
+		slog.Debug("Appended offline_access scope for fresh OAuth flow", "scopes", scopes)
 	}
 
-	slog.Debug("Resolved OAuth scopes", "scopes", scopes)
 	return scopes
 }
 

@@ -132,7 +132,7 @@ func TestFetchResourceMetadata(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			metadata, err := FetchResourceMetadata(ctx, testURL, false)
+			metadata, err := FetchResourceMetadata(ctx, testURL, "", false)
 
 			if tt.expectedError {
 				assert.Error(t, err)
@@ -172,7 +172,7 @@ func TestFetchResourceMetadata_InvalidURL(t *testing.T) {
 			t.Parallel()
 
 			ctx := context.Background()
-			_, err := FetchResourceMetadata(ctx, tt.metadataURL, false)
+			_, err := FetchResourceMetadata(ctx, tt.metadataURL, "", false)
 			assert.Error(t, err, "Expected error for URL %s", tt.metadataURL)
 		})
 	}
@@ -552,6 +552,7 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 		expectedType             string
 		expectedRealm            string
 		expectedResourceMetadata string
+		expectedScope            string
 		expectedError            bool
 	}{
 		{
@@ -567,6 +568,15 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 			expectedType:             "Bearer",
 			expectedRealm:            "https://auth.example.com",
 			expectedResourceMetadata: "https://resource.example.com/.well-known/oauth-protected-resource",
+			expectedError:            false,
+		},
+		{
+			name:                     "bearer with realm, resource_metadata, and scope",
+			header:                   `Bearer realm="https://auth.example.com", resource_metadata="https://resource.example.com/.well-known/oauth-protected-resource", scope="files:read openid"`,
+			expectedType:             "Bearer",
+			expectedRealm:            "https://auth.example.com",
+			expectedResourceMetadata: "https://resource.example.com/.well-known/oauth-protected-resource",
+			expectedScope:            "files:read openid",
 			expectedError:            false,
 		},
 		{
@@ -591,6 +601,7 @@ func TestParseWWWAuthenticate_WithResourceMetadata(t *testing.T) {
 				assert.Equal(t, tt.expectedType, authInfo.Type)
 				assert.Equal(t, tt.expectedRealm, authInfo.Realm)
 				assert.Equal(t, tt.expectedResourceMetadata, authInfo.ResourceMetadata)
+				assert.Equal(t, tt.expectedScope, authInfo.Scope)
 			}
 		})
 	}
@@ -664,12 +675,113 @@ func TestFetchResourceMetadata_BlockPrivateIPs(t *testing.T) {
 	ctx := context.Background()
 
 	// With the guard engaged, the loopback dial is refused.
-	_, err := FetchResourceMetadata(ctx, server.URL, true)
+	_, err := FetchResourceMetadata(ctx, server.URL, "", true)
 	require.Error(t, err)
 
 	// With the guard disengaged (operator targeted an internal server), it works.
-	meta, err := FetchResourceMetadata(ctx, server.URL, false)
+	meta, err := FetchResourceMetadata(ctx, server.URL, "", false)
 	require.NoError(t, err)
 	require.NotNil(t, meta)
 	assert.Equal(t, "https://resource.example.com", meta.Resource)
+}
+
+func TestFetchResourceMetadata_ResourceValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		expectedResource string
+		metadataResource string
+		wantMismatch     bool
+	}{
+		{
+			name:             "exact resource match",
+			expectedResource: "https://api.example.com/gw/mcp",
+			metadataResource: "https://api.example.com/gw/mcp",
+		},
+		{
+			name:             "case-insensitive scheme and host with default port",
+			expectedResource: "https://API.Example.COM:443/gw/mcp",
+			metadataResource: "https://api.example.com/gw/mcp",
+		},
+		{
+			name:             "root-level resource covers subpath endpoint",
+			expectedResource: "https://api.example.com/gw/mcp",
+			metadataResource: "https://api.example.com",
+		},
+		{
+			name:             "parent path prefix covers child endpoint",
+			expectedResource: "https://api.example.com/gw/mcp",
+			metadataResource: "https://api.example.com/gw",
+		},
+		{
+			name:             "two different resources on same host rejected",
+			expectedResource: "https://api.example.com/api-a/mcp",
+			metadataResource: "https://api.example.com/api-b/mcp",
+			wantMismatch:     true,
+		},
+		{
+			name:             "path prefix without segment boundary rejected",
+			expectedResource: "https://api.example.com/api2/mcp",
+			metadataResource: "https://api.example.com/api",
+			wantMismatch:     true,
+		},
+		{
+			name:             "more specific child resource rejected for parent target",
+			expectedResource: "https://api.example.com/api",
+			metadataResource: "https://api.example.com/api/mcp",
+			wantMismatch:     true,
+		},
+		{
+			name:             "different host rejected",
+			expectedResource: "https://api-a.example.com/mcp",
+			metadataResource: "https://api-b.example.com/mcp",
+			wantMismatch:     true,
+		},
+		{
+			name:             "different scheme rejected",
+			expectedResource: "https://api.example.com/mcp",
+			metadataResource: "http://api.example.com/mcp",
+			wantMismatch:     true,
+		},
+		{
+			name:             "fragment in metadata resource rejected",
+			expectedResource: "https://api.example.com/mcp",
+			metadataResource: "https://api.example.com/mcp#frag",
+			wantMismatch:     true,
+		},
+		{
+			name:             "dot-dot traversal segment in metadata resource rejected",
+			expectedResource: "https://api.example.com/api-a/mcp",
+			metadataResource: "https://api.example.com/api-a/../api-b/mcp",
+			wantMismatch:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(auth.RFC9728AuthInfo{
+					Resource:             tc.metadataResource,
+					AuthorizationServers: []string{"https://auth.example.com"},
+					ScopesSupported:      []string{"files:read"},
+				})
+			}))
+			t.Cleanup(server.Close)
+
+			meta, err := FetchResourceMetadata(t.Context(), server.URL, tc.expectedResource, false)
+			if tc.wantMismatch {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrResourceMismatch)
+				assert.Nil(t, meta, "mismatched metadata must not be returned")
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, meta)
+			assert.Equal(t, tc.metadataResource, meta.Resource)
+		})
+	}
 }

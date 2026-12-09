@@ -157,7 +157,8 @@ func init() {
 	AddOIDCFlags(proxyCmd)
 
 	proxyCmd.Flags().StringVar(&resourceURL, "resource-url", "",
-		"Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the OAuth resource indicator (RFC 8707)")
+		"Explicit resource URL for OAuth discovery endpoint (RFC 9728); also enables sending the remote server URL as the "+
+			"OAuth resource indicator (RFC 8707)")
 
 	// Add remote server authentication flags
 	AddRemoteAuthFlags(proxyCmd, &remoteAuthFlags)

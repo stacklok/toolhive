@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,85 +64,66 @@ type MCPServerReconciler struct {
 	// operator chart that are merged with the per-CR imagePullSecrets when
 	// constructing workloads. The zero value is a usable empty Defaults.
 	ImagePullSecretsDefaults imagepullsecrets.Defaults
+	// APIReader reads from the API server, bypassing the informer cache. It
+	// confirms that a workload object is really missing before the operator
+	// creates it. Nil falls back to the cached client.
+	APIReader client.Reader
 }
 
-// defaultRBACRules are the RBAC rules that the ToolHive ProxyRunner and/or MCP
-// server needs to have in order to run, whatever transport is configured.
-// These permissions are needed for MCPServer which deploys and manages MCP server containers.
-// Transport-specific rules are added on top; see rbacRulesForTransport.
-var defaultRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{"apps"},
-		Resources: []string{"statefulsets"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"services"},
-		Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/log"},
-		Verbs:     []string{"get"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-}
-
-// stdioRBACRules are granted on top of defaultRBACRules for stdio transport only.
-// The proxy runner talks to a stdio MCP server by attaching to the pod's stdio
-// (Client.AttachToWorkload, reached only from the stdio transport); the HTTP
-// transports speak to the pod over the network and never attach. Security
-// auditors treat pods/attach as equivalent to pod exec, so withhold it where it
-// cannot be used.
-var stdioRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{""},
-		Resources: []string{"pods/attach"},
-		Verbs:     []string{"create", "get"},
-	},
-}
-
-// rbacRulesForTransport returns the proxy-runner Role rules for the given
-// MCPServer transport. An empty transport is treated as stdio: the CRD defaults
-// the field to stdio, so an object can only reach here with an empty value if it
-// predates that default or was built in Go, and granting the extra permission
-// keeps such a server working rather than breaking it.
+// proxyRunnerRBACRules returns the Role rules for an MCPServer's proxy runner.
 //
-// The result is always a fresh slice — appending to defaultRBACRules directly
-// would let a future rule share its backing array.
-func rbacRulesForTransport(mcpTransport string) []rbacv1.PolicyRule {
-	rules := slices.Clone(defaultRBACRules)
+// The proxy runner server-side applies the workload StatefulSet and Services
+// that ensureWorkloadObjects creates, so it gets get, watch and patch on those
+// objects by name and no create: RBAC cannot limit create by resourceNames, so a
+// create grant would cover every StatefulSet and Service in the namespace. Pods
+// stay read-only and unnamed, because the runner finds its pod by label. The
+// runner reads its RunConfig from a mounted volume and never reads pod logs
+// (it looks up pods by the StatefulSet name, which matches no pod), so it gets
+// no ConfigMap, Secret or pods/log access.
+//
+// pods/attach is granted for stdio only, on the StatefulSet's single pod. The
+// proxy runner attaches to the MCP server's stdio (Client.AttachToWorkload) only
+// for the stdio transport; the HTTP transports speak to the pod over the network.
+// An empty transport is treated as stdio: the CRD defaults the field to stdio,
+// so an object can only reach here with an empty value if it predates that
+// default or was built in Go.
+func proxyRunnerRBACRules(name, mcpTransport string) []rbacv1.PolicyRule {
+	rules := []rbacv1.PolicyRule{
+		{
+			APIGroups:     []string{"apps"},
+			Resources:     []string{"statefulsets"},
+			ResourceNames: []string{name},
+			Verbs:         []string{"get", "watch", "patch"},
+		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"services"},
+			ResourceNames: []string{workloadServiceName(name), workloadHeadlessServiceName(name)},
+			Verbs:         []string{"get", "patch"},
+		},
+		{
+			APIGroups: []string{""},
+			Resources: []string{"pods"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+	}
 	if mcpTransport == stdioTransport || mcpTransport == "" {
-		rules = append(rules, stdioRBACRules...)
+		rules = append(rules, rbacv1.PolicyRule{
+			APIGroups:     []string{""},
+			Resources:     []string{"pods/attach"},
+			ResourceNames: []string{name + "-0"},
+			Verbs:         []string{"create", "get"},
+		})
 	}
 	return rules
 }
 
-// remoteProxyRBACRules defines minimal RBAC permissions for MCPRemoteProxy.
-// Remote proxies only connect to external MCP servers and do not deploy containers,
-// so they only need read access to ConfigMaps and Secrets (for OIDC/token exchange).
-var remoteProxyRBACRules = []rbacv1.PolicyRule{
-	{
-		APIGroups: []string{""},
-		Resources: []string{"configmaps"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-	{
-		APIGroups: []string{""},
-		Resources: []string{"secrets"},
-		Verbs:     []string{"get", "list", "watch"},
-	},
-}
+// remoteProxyRBACRules is empty: an MCPRemoteProxy makes no Kubernetes API
+// calls. Its RunConfig is a mounted ConfigMap volume and the Secrets it uses
+// reach it as secretKeyRef environment variables, both resolved by the kubelet.
+// The Role is still created so that a Role left by an earlier version loses its
+// rules on upgrade.
+var remoteProxyRBACRules []rbacv1.PolicyRule
 
 // mcpContainerName is the name of the mcp container used in pod templates
 const mcpContainerName = "mcp"
@@ -575,6 +555,12 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
 				ctxLogger.Error(statusErr, "Failed to update MCPServer status after Deployment build failure")
 			}
+			return ctrl.Result{}, err
+		}
+		// Create the workload objects before the proxy-runner starts: it can
+		// apply onto them but not create them.
+		if _, _, err := r.ensureWorkloadObjects(ctx, mcpServer); err != nil {
+			ctxLogger.Error(err, "Failed to create workload objects")
 			return ctrl.Result{}, err
 		}
 		ctxLogger.Info("Creating a new Deployment", "Deployment.Namespace", dep.Namespace, "Deployment.Name", dep.Name)
@@ -1181,7 +1167,7 @@ func (r *MCPServerReconciler) ensureRBACResources(ctx context.Context, mcpServer
 	if _, err := rbacClient.EnsureRBACResources(ctx, rbac.EnsureRBACResourcesParams{
 		Name:             proxyRunnerNameForRBAC,
 		Namespace:        mcpServer.Namespace,
-		Rules:            rbacRulesForTransport(mcpServer.Spec.Transport),
+		Rules:            proxyRunnerRBACRules(mcpServer.Name, mcpServer.Spec.Transport),
 		Owner:            mcpServer,
 		ImagePullSecrets: imagePullSecrets,
 	}); err != nil {

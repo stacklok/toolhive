@@ -1669,8 +1669,7 @@ func (r *MCPRemoteProxyReconciler) ensureRBACResources(ctx context.Context, prox
 	rbacClient := rbac.NewClient(r.Client, r.Scheme)
 	proxyRunnerNameForRBAC := proxyRunnerServiceAccountNameForRemoteProxy(proxy.Name)
 
-	// Ensure Role with minimal permissions for remote proxies
-	// Remote proxies only need ConfigMap and Secret read access (no StatefulSet/Pod management)
+	// Ensure the Role; remote proxies need no Kubernetes API access (see remoteProxyRBACRules)
 	_, err := rbacClient.EnsureRBACResources(ctx, rbac.EnsureRBACResourcesParams{
 		Name:             proxyRunnerNameForRBAC,
 		Namespace:        proxy.Namespace,

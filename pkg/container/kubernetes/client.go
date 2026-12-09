@@ -52,6 +52,11 @@ const (
 	defaultNamespace = "default"
 	// serviceFieldManager is the field manager name for server-side apply operations
 	serviceFieldManager = "toolhive-container-manager"
+	// WorkloadFieldManager is the server-side apply field manager the proxy runner
+	// uses for the workload StatefulSet and its Services. The operator creates
+	// those objects under the same manager, so the runner's first apply replaces
+	// the operator's initial fields instead of sharing them.
+	WorkloadFieldManager = serviceFieldManager
 
 	// KubectlRestartedAtAnnotation is the pod-template annotation written by
 	// `kubectl rollout restart`. Server-side apply must re-assert it or the

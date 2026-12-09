@@ -10,11 +10,25 @@ An operator-managed `MCPServer` is two Kubernetes workloads, not one.
 `kubectl get pods` therefore shows two pods per stdio server. The StatefulSet
 pod is not leftover. Do not delete it.
 
+## Who creates the StatefulSet
+
+The operator creates the StatefulSet, and for SSE and streamable-HTTP the
+`mcp-<name>` and `mcp-<name>-headless` Services, before the proxy-runner
+starts. They begin as placeholders: the StatefulSet has zero replicas and the
+`mcpserver.toolhive.stacklok.dev/workload-placeholder` annotation. The
+proxy-runner then applies the real spec onto them, which removes both. The
+proxy-runner's Role can read and patch only these named objects; it cannot
+create StatefulSets or Services.
+
+The operator never changes an existing StatefulSet or Service of those names
+when it creates them.
+
 ## Recreate if the StatefulSet is deleted
 
 The operator owns that StatefulSet. If it is missing, the next reconcile
-bounces the proxy Deployment so the runner re-applies it, and the
-`MCPServer` stays `Pending` until the StatefulSet is back.
+recreates it as a placeholder and bounces the proxy Deployment so the runner
+re-applies it, and the `MCPServer` stays `Pending` until the runner has applied
+it.
 
 Do **not** delete the `MCPServer` custom resource just to recover a missing
 StatefulSet.

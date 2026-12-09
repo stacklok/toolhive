@@ -37,17 +37,27 @@ import (
 // instead of granting the verb: it only affects foreground cascading deletion,
 // which ToolHive never uses.
 //
-// This test proves both halves against an API server with the plugin enabled:
+// The proxy-runner Role has no create on StatefulSets or Services and limits
+// its writes to the workload's own objects by name, so the operator creates the
+// StatefulSet and Services as placeholders and the runner applies onto them.
+//
+// This test proves, against an API server with the plugin enabled:
 //
 //   - The runner's real code path (pkg/container/kubernetes Client.DeployWorkload),
 //     running as the proxy-runner ServiceAccount with the Role the operator really
-//     generates, creates both Services. If the runner sets blockOwnerDeletion
-//     again, the create is rejected and this case fails.
-//   - Negative control: the same ServiceAccount creating a Service owned by the
-//     StatefulSet with blockOwnerDeletion: true is rejected with the plugin's
-//     message. That proves the plugin is active (so the positive case cannot
-//     pass vacuously) and pins that the Role has no statefulsets/finalizers
-//     grant. If the grant is re-added, this case fails.
+//     generates, applies onto the operator's placeholders. The StatefulSet ends
+//     up with the default single replica and without the placeholder marker,
+//     still controlled by the MCPServer, and each Service is owned by the
+//     StatefulSet alone. The plugin also rejects any change to owner references
+//     by a caller that cannot delete the object, so this fails if the runner's
+//     apply changes them, or if the runner sets blockOwnerDeletion again.
+//   - The same ServiceAccount can neither create a Service nor patch one that
+//     is not the workload's.
+//   - Negative control: the same ServiceAccount changing its Service's owner
+//     reference (to set blockOwnerDeletion) is rejected with the plugin's
+//     message. That proves the plugin is active, so the positive case cannot
+//     pass vacuously. The case also pins that the Role has no delete on the
+//     Service and no update on statefulsets/finalizers.
 var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Ordered, func() {
 	const (
 		timeout  = 30 * time.Second
@@ -74,11 +84,11 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 	}
 
 	// waitForRBAC blocks until the API server's authorizer lets the
-	// ServiceAccount perform the verb. The operator creates the Role and
+	// ServiceAccount patch the named object. The operator creates the Role and
 	// RoleBinding asynchronously and the authorizer learns about them through an
 	// informer, so until then every request is denied for a reason unrelated to
 	// the admission plugin under test.
-	waitForRBAC := func(serviceAccount, group, resource string) {
+	waitForRBAC := func(serviceAccount, group, resource, name string) {
 		admin, err := kubernetes.NewForConfig(cfg)
 		Expect(err).NotTo(HaveOccurred())
 		Eventually(func() bool {
@@ -86,11 +96,11 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 				&authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
 					User: fmt.Sprintf("system:serviceaccount:%s:%s", namespace, serviceAccount),
 					ResourceAttributes: &authorizationv1.ResourceAttributes{
-						Namespace: namespace, Verb: "create", Group: group, Resource: resource,
+						Namespace: namespace, Verb: "patch", Group: group, Resource: resource, Name: name,
 					},
 				}}, metav1.CreateOptions{})
 			return err == nil && review.Status.Allowed
-		}, timeout, interval).Should(BeTrue(), "%s should be allowed to create %s", serviceAccount, resource)
+		}, timeout, interval).Should(BeTrue(), "%s should be allowed to patch %s %s", serviceAccount, resource, name)
 	}
 
 	// markStatefulSetReady plays the StatefulSet controller, which envtest does
@@ -136,9 +146,9 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 			}
 		})
 
-		// SSE is a transport that makes the runner create the Services; stdio
+		// SSE is a transport that makes the runner apply the Services; stdio
 		// does not. The MCPServer makes the operator generate the proxy-runner
-		// ServiceAccount, Role and RoleBinding under test.
+		// ServiceAccount, Role and RoleBinding under test, and the placeholders.
 		Expect(k8sClient.Create(ctx, &mcpv1beta1.MCPServer{
 			ObjectMeta: metav1.ObjectMeta{Name: mcpServerName, Namespace: namespace},
 			Spec: mcpv1beta1.MCPServerSpec{
@@ -151,15 +161,27 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 		Eventually(func() error {
 			return k8sClient.Get(ctx, types.NamespacedName{Name: runnerSA, Namespace: namespace}, &corev1.ServiceAccount{})
 		}, timeout, interval).Should(Succeed())
-		waitForRBAC(runnerSA, "apps", "statefulsets")
-		waitForRBAC(runnerSA, "", "services")
+		waitForRBAC(runnerSA, "apps", "statefulsets", mcpServerName)
+		waitForRBAC(runnerSA, "", "services", mcpName)
+		waitForRBAC(runnerSA, "", "services", headlessName)
+
+		// The runner can only apply onto objects that already exist.
+		for _, obj := range []client.Object{
+			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: mcpServerName, Namespace: namespace}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: mcpName, Namespace: namespace}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: headlessName, Namespace: namespace}},
+		} {
+			Eventually(func() error {
+				return k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+			}, timeout, interval).Should(Succeed(), "operator should create %s", obj.GetName())
+		}
 	})
 
 	AfterAll(func() {
 		Expect(k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})).To(Succeed())
 	})
 
-	It("lets the runner create its Services without blockOwnerDeletion or a finalizers grant", func() {
+	It("lets the runner apply its workload without create, blockOwnerDeletion or a finalizers grant", func() {
 		clientset, err := kubernetes.NewForConfig(impersonate(runnerSA))
 		Expect(err).NotTo(HaveOccurred())
 		runner := k8sruntime.NewClientWithConfig(clientset, impersonate(runnerSA))
@@ -187,6 +209,23 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 
 		sts := &appsv1.StatefulSet{}
 		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: mcpServerName, Namespace: namespace}, sts)).To(Succeed())
+		// The runner's apply, under the placeholder's field manager, drops the
+		// placeholder's zero replicas and marker.
+		Expect(sts.Spec.Replicas).To(Equal(ptr.To(int32(1))))
+		Expect(sts.Annotations).NotTo(HaveKey("mcpserver.toolhive.stacklok.dev/workload-placeholder"))
+		Expect(sts.Spec.Template.Spec.Containers).To(HaveLen(1))
+
+		// The runner's apply leaves the MCPServer owner reference in place.
+		Eventually(func() *metav1.OwnerReference {
+			current := &appsv1.StatefulSet{}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(sts), current); err != nil {
+				return nil
+			}
+			return metav1.GetControllerOf(current)
+		}, timeout, interval).Should(And(
+			Not(BeNil()),
+			WithTransform(func(ref *metav1.OwnerReference) string { return ref.Kind }, Equal("MCPServer")),
+		))
 
 		for _, name := range []string{headlessName, mcpName} {
 			svc := &corev1.Service{}
@@ -201,34 +240,64 @@ var _ = Describe("Proxy-runner under OwnerReferencesPermissionEnforcement", Orde
 		}
 	})
 
-	It("rejects a Service owned by the StatefulSet with blockOwnerDeletion for the same Role", func() {
-		sts := &appsv1.StatefulSet{}
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: mcpServerName, Namespace: namespace}, sts)).To(Succeed())
-
+	It("denies the runner creating a Service or patching another one", func() {
 		impersonated, err := client.New(impersonate(runnerSA), client.Options{Scheme: scheme.Scheme})
 		Expect(err).NotTo(HaveOccurred())
 
 		err = impersonated.Create(ctx, &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      mcpName + "-control",
-				Namespace: namespace,
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion:         appsv1.SchemeGroupVersion.String(),
-					Kind:               "StatefulSet",
-					Name:               sts.Name,
-					UID:                sts.UID,
-					BlockOwnerDeletion: ptr.To(true),
-					Controller:         ptr.To(true),
-				}},
-			},
+			ObjectMeta: metav1.ObjectMeta{Name: mcpName + "-extra", Namespace: namespace},
 			Spec: corev1.ServiceSpec{
 				Selector: map[string]string{"app": mcpServerName},
 				Ports:    []corev1.ServicePort{{Name: "http", Port: 8080}},
 			},
 		})
 		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden, got: %v", err)
-		// RBAC already allows creating Services (waited for in BeforeAll), so
-		// this Forbidden comes from the admission plugin.
-		Expect(err.Error()).To(ContainSubstring("cannot set blockOwnerDeletion"))
+
+		other := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-app", Namespace: namespace},
+			Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": "other-app"},
+				Ports:    []corev1.ServicePort{{Name: "http", Port: 80}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		err = impersonated.Patch(ctx, other, client.RawPatch(types.MergePatchType,
+			[]byte(`{"spec":{"selector":{"app":"`+mcpServerName+`"}}}`)))
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden, got: %v", err)
+	})
+
+	It("rejects an owner reference change on the runner's Service for the same Role", func() {
+		sts := &appsv1.StatefulSet{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: mcpServerName, Namespace: namespace}, sts)).To(Succeed())
+
+		impersonated, err := client.New(impersonate(runnerSA), client.Options{Scheme: scheme.Scheme})
+		Expect(err).NotTo(HaveOccurred())
+
+		patch := fmt.Sprintf(`{"metadata":{"ownerReferences":[{"apiVersion":%q,"kind":"StatefulSet","name":%q,`+
+			`"uid":%q,"controller":true,"blockOwnerDeletion":true}]}}`,
+			appsv1.SchemeGroupVersion.String(), sts.Name, sts.UID)
+		svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: mcpName, Namespace: namespace}}
+		err = impersonated.Patch(ctx, svc, client.RawPatch(types.MergePatchType, []byte(patch)))
+		Expect(apierrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden, got: %v", err)
+		// RBAC already allows patching this Service (waited for in BeforeAll),
+		// so this Forbidden comes from the admission plugin.
+		Expect(err.Error()).To(ContainSubstring("cannot set an ownerRef on a resource you can't delete"))
+
+		admin, err := kubernetes.NewForConfig(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		for _, attrs := range []authorizationv1.ResourceAttributes{
+			{Namespace: namespace, Verb: "delete", Resource: "services", Name: mcpName},
+			{Namespace: namespace, Verb: "update", Group: "apps", Resource: "statefulsets", Subresource: "finalizers",
+				Name: mcpServerName},
+		} {
+			review, err := admin.AuthorizationV1().SubjectAccessReviews().Create(ctx,
+				&authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+					User:               fmt.Sprintf("system:serviceaccount:%s:%s", namespace, runnerSA),
+					ResourceAttributes: &attrs,
+				}}, metav1.CreateOptions{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(review.Status.Allowed).To(BeFalse(), "%s must not be allowed to %s %s/%s",
+				runnerSA, attrs.Verb, attrs.Resource, attrs.Subresource)
+		}
 	})
 })

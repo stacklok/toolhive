@@ -723,6 +723,11 @@ func TestValidateEndpointURL(t *testing.T) {
 			expectError: true,
 		},
 		{
+			name:        "javascript URL with encoded newline on loopback",
+			endpoint:    "javascript://localhost/%0aalert(1)",
+			expectError: true,
+		},
+		{
 			name:        "data URL",
 			endpoint:    "data:text/html,<script>alert(1)</script>",
 			expectError: true,
@@ -733,28 +738,27 @@ func TestValidateEndpointURL(t *testing.T) {
 			expectError: true,
 		},
 		{
+			name:        "file URL with an absolute path",
+			endpoint:    "file://localhost/etc/passwd",
+			expectError: true,
+		},
+		{
 			name:        "non-HTTP scheme on localhost",
 			endpoint:    "ftp://localhost:21",
 			expectError: true,
 		},
 
-		// The development opt-out relaxes only the HTTPS requirement.
+		// The development opt-out bypasses endpoint validation; structural
+		// checks for these inputs live with the callers that still need them.
 		{
-			name:           "remote HTTP with opt-out",
-			endpoint:       "http://idp.example.test/authorize",
+			name:           "HTTP URL with validation skipped",
+			endpoint:       "http://example.com",
 			skipValidation: true,
 		},
 		{
-			name:           "non-HTTP scheme with opt-out",
-			endpoint:       "sample://localhost/authorize",
+			name:           "invalid URL with validation skipped",
+			endpoint:       "not-a-url",
 			skipValidation: true,
-			expectError:    true,
-		},
-		{
-			name:           "missing hostname with opt-out",
-			endpoint:       "https:///authorize",
-			skipValidation: true,
-			expectError:    true,
 		},
 	}
 

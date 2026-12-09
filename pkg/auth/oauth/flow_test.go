@@ -1583,7 +1583,9 @@ func TestValidateBrowserURL(t *testing.T) {
 		{name: "HTTPS with a port but no hostname", rawURL: "https://:443/authorize", expectError: true},
 		{name: "unsupported scheme on loopback", rawURL: "ftp://localhost/authorize", expectError: true},
 		{name: "javascript URL on loopback", rawURL: "javascript://localhost/", expectError: true},
+		{name: "javascript URL with encoded newline on loopback", rawURL: "javascript://localhost/%0aalert(1)", expectError: true},
 		{name: "file URL", rawURL: "file://localhost/unused", expectError: true},
+		{name: "file URL with an absolute path", rawURL: "file://localhost/etc/passwd", expectError: true},
 		{name: "malformed URL", rawURL: "https://[invalid/authorize", expectError: true},
 	}
 

@@ -296,8 +296,8 @@ The validated and normalized resource parameter is sent in both:
 
 ### HTTPS Enforcement
 - OAuth endpoints must have a hostname and use HTTPS by default. HTTP is also accepted on loopback hosts for local development.
-- An explicit development opt-out (such as `INSECURE_DISABLE_URL_VALIDATION=true`) lets endpoint validation accept HTTP on other hosts. It does not permit a missing hostname or a scheme other than HTTP or HTTPS.
-- The same scheme and hostname checks apply before ToolHive opens an authorization link or prints it for headless login.
+- An explicit development opt-out (such as `INSECURE_DISABLE_URL_VALIDATION=true`) skips endpoint validation so remote HTTP endpoints can be used in development. Callers that need structural checks, such as the JWT bearer and XAA token-endpoint validators, still apply them after the opt-out.
+- Before ToolHive opens an authorization link or prints it for headless login, the link must be `http` or `https` with a hostname. This check does not depend on the opt-out.
 
 ### PKCE by Default
 - Automatically enabled for all OAuth flows

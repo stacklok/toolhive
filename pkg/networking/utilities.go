@@ -291,17 +291,29 @@ func ValidateEndpointURLWithInsecure(endpoint string, insecureAllowHTTP bool) er
 	return validateEndpointURLWithSkip(endpoint, skipValidation || insecureAllowHTTP)
 }
 
-// The development opt-out permits remote HTTP, not other schemes or missing hostnames.
-func validateEndpointURLWithSkip(endpoint string, allowHTTP bool) error {
+// validateEndpointURLWithSkip requires an absolute HTTP or HTTPS URL with a
+// hostname. HTTPS is mandatory except for plain HTTP on a loopback host, which
+// is useful for local development. skipValidation is the explicit development
+// opt-out and bypasses this check entirely; callers that still need structural
+// checks apply them after this returns.
+func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
+	if skipValidation {
+		return nil // Skip validation
+	}
 	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
 		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-	if allowHTTP || u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
 		return nil
 	}
 	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")
 }
+
+// ErrURLHostRequired reports a URL that has no hostname. Callers that phrase
+// their own host errors, such as the token-endpoint validators, match it with
+// errors.Is so the message stays attributable to the field they validate.
+var ErrURLHostRequired = errors.New("URL must include a hostname")
 
 // ParseHTTPURL parses an absolute HTTP or HTTPS URL with a hostname.
 // Errors omit the input URL because it may contain sensitive parameters.
@@ -314,7 +326,7 @@ func ParseHTTPURL(rawURL string) (*url.URL, error) {
 		return nil, errors.New("URL must use HTTP or HTTPS")
 	}
 	if u.Hostname() == "" {
-		return nil, errors.New("URL must include a hostname")
+		return nil, ErrURLHostRequired
 	}
 	return u, nil
 }

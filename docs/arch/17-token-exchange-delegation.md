@@ -622,7 +622,7 @@ RFC 8693 also defines an optional `actor_token`/`actor_token_type` pair,
 which `resolveActorIdentity` (`handler.go`) supports for self-issued actor
 tokens only — an `actor_token` validated against any other issuer is
 rejected. An `actor_token` can confirm who the caller is, but it cannot name
-anyone else, so it never changes the result; it is accepted for compatibility.
+anyone else, so it never changes the resolved actor; it is accepted for compatibility (an authorization-details hook still sees `ActorTokenPresent` in `ExchangeContext`).
 No token ToolHive issues has a client that is not a SPIFFE client as its
 `sub`, so in practice every `actor_token` from such a client is rejected. Two
 claims on it are checked:

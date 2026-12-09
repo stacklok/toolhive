@@ -672,13 +672,13 @@ func TestEmbeddedAuthServer_SPIFFETokenExchangeOverTLS(t *testing.T) {
 			assert.Equal(t, tt.wantIssued, claims["client_id"])
 			assert.Equal(t, []any{"openid"}, claims["scp"])
 			assert.Equal(t, []any{resource}, claims["aud"])
-			act, hasAct := claims["act"].(map[string]any)
 			if tt.wantActSub == "" {
-				assert.False(t, hasAct, "claims: %v", claims)
+				assert.NotContains(t, claims, "act", "claims: %v", claims)
 				assert.Equal(t, true, claims[claimnames.NoUpstreamSessionKey], "claims: %v", claims)
 				assert.Equal(t, spiffeX509TestPrincipal, claims["sub"])
 				return
 			}
+			act, hasAct := claims["act"].(map[string]any)
 			require.True(t, hasAct, "claims: %v", claims)
 			// A SPIFFE client's act.sub names the workload, not the client ID
 			// shared by every workload of the association.

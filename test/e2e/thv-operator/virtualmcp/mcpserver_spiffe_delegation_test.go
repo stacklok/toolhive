@@ -620,13 +620,14 @@ var _ = ginkgo.Describe("MCPServer SPIFFE token exchange delegation", ginkgo.Ord
 				return mint(otherPort, subjectTokenOptions{subject: endUserSubject, actor: externalActor})
 			},
 			nil, "invalid_grant", "not authorized to exchange subject tokens from the external actor's issuer"),
-		// Changes: the resource is not in the server allowlist. The operator
-		// derives that list as exactly the resource URL, so the association-only
-		// check cannot be reached end to end.
-		ginkgo.Entry("returns invalid_target for a resource the server allowlist rejects",
+		// Changes: the resource is not in the association's permitted resources.
+		// GrantSingleResource checks the association's resources before the server
+		// allowlist, and the operator derives the allowlist as exactly the resource
+		// URL, so the server-allowlist-only branch cannot be reached end to end.
+		ginkgo.Entry("returns invalid_target for a resource the association does not permit",
 			func() string { return delegable(subjectTokenOptions{}) },
 			func(p *exchangeParams) { p.resources = []string{"http://elsewhere.example.com/mcp"} },
-			"invalid_target", ""),
+			"invalid_target", "not permitted for this client"),
 		// Changes: the same valid resource is sent twice, so only the count check rejects.
 		ginkgo.Entry("returns invalid_target when the same resource is sent twice",
 			func() string { return delegable(subjectTokenOptions{}) },

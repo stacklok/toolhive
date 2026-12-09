@@ -783,7 +783,7 @@ func TestPopulateScalingConfigForRemoteProxy(t *testing.T) {
 			},
 		},
 		{
-			name: "redis — address/db/keyPrefix written to SessionRedis",
+			name: "redis — address/db and workload-scoped keyPrefix written to SessionRedis",
 			storage: &mcpv1beta1.SessionStorageConfig{
 				Provider:  mcpv1beta1.SessionStorageProviderRedis,
 				Address:   "redis.default.svc:6379",
@@ -796,7 +796,7 @@ func TestPopulateScalingConfigForRemoteProxy(t *testing.T) {
 				require.NotNil(t, sc.SessionRedis)
 				assert.Equal(t, "redis.default.svc:6379", sc.SessionRedis.Address)
 				assert.Equal(t, int32(2), sc.SessionRedis.DB)
-				assert.Equal(t, "thv:", sc.SessionRedis.KeyPrefix)
+				assert.Equal(t, "thv:{mcpremoteproxy:team-a:remote}:", sc.SessionRedis.KeyPrefix)
 				assert.Nil(t, sc.SessionRedis.TLS, "omitted tls must keep the existing plaintext behavior")
 			},
 		},
@@ -844,10 +844,10 @@ func TestPopulateScalingConfigForRemoteProxy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			runConfig := &runner.RunConfig{}
-			proxy := v1beta1test.NewMCPRemoteProxy("", "",
+			proxy := v1beta1test.NewMCPRemoteProxy("remote", "team-a",
 				v1beta1test.WithRemoteProxySessionStorage(tt.storage),
 			)
-			populateScalingConfigForRemoteProxy(runConfig, proxy, nil)
+			require.NoError(t, populateScalingConfigForRemoteProxy(runConfig, proxy, nil))
 			tt.expected(t, runConfig.ScalingConfig)
 		})
 	}
@@ -858,17 +858,22 @@ func TestPopulateScalingConfigForRemoteProxy_GlobalDefault(t *testing.T) {
 	defaults := &ctrlutil.DefaultRedisConfig{Addr: "global-redis:6379"}
 
 	proxy := &mcpv1beta1.MCPRemoteProxy{
-		Spec: mcpv1beta1.MCPRemoteProxySpec{
+		ObjectMeta: metav1.ObjectMeta{Name: "github", Namespace: "team-a"},
+		Spec:       mcpv1beta1.MCPRemoteProxySpec{
 			// SessionStorage is nil
 		},
 	}
 	runConfig := &runner.RunConfig{
 		ScalingConfig: &runner.ScalingConfig{},
 	}
-	populateScalingConfigForRemoteProxy(runConfig, proxy, defaults)
+	require.NoError(t, populateScalingConfigForRemoteProxy(runConfig, proxy, defaults))
 
 	require.NotNil(t, runConfig.ScalingConfig.SessionRedis)
 	assert.Equal(t, "global-redis:6379", runConfig.ScalingConfig.SessionRedis.Address)
+	// Every workload on the shared default Redis gets its own session key space,
+	// distinct from an MCPServer with the same namespace and name.
+	assert.Equal(t, "thv:proxy:session:{mcpremoteproxy:team-a:github}:",
+		runConfig.ScalingConfig.SessionRedis.KeyPrefix)
 }
 
 func TestPopulateScalingConfigForRemoteProxy_NonRedisProviderNotOverriddenByGlobal(t *testing.T) {
@@ -883,7 +888,7 @@ func TestPopulateScalingConfigForRemoteProxy_NonRedisProviderNotOverriddenByGlob
 		},
 	}
 	runConfig := &runner.RunConfig{ScalingConfig: &runner.ScalingConfig{}}
-	populateScalingConfigForRemoteProxy(runConfig, proxy, defaults)
+	require.NoError(t, populateScalingConfigForRemoteProxy(runConfig, proxy, defaults))
 	assert.Nil(t, runConfig.ScalingConfig.SessionRedis, "non-Redis provider should not be overridden by global default")
 }
 
@@ -900,7 +905,7 @@ func TestPopulateScalingConfigForRemoteProxy_SpecTakesPrecedence(t *testing.T) {
 		},
 	}
 	runConfig := &runner.RunConfig{ScalingConfig: &runner.ScalingConfig{}}
-	populateScalingConfigForRemoteProxy(runConfig, proxy, defaults)
+	require.NoError(t, populateScalingConfigForRemoteProxy(runConfig, proxy, defaults))
 
 	assert.Equal(t, "local-redis:6379", runConfig.ScalingConfig.SessionRedis.Address)
 }

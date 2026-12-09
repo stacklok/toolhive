@@ -3802,9 +3802,9 @@ ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
 **Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. Only the token validator sets it. It is
-internal provenance and is left out of `PrincipalInfo` and the JSON form of the
-identity.
+token in `Identity.AdmissionRoute`. `auth.AdmissionPolicy.Identity` sets it, and
+the token validator calls that method. It is internal provenance and is left out
+of `PrincipalInfo` and the JSON form of the identity.
 
 | Value | Meaning |
 | --- | --- |
@@ -3815,7 +3815,8 @@ identity.
 The validator classifies a route only when all of these hold:
 
 - It is bound to the embedded authorization server, meaning its own issuer is
-  the embedded server's issuer.
+  the embedded server's issuer, and the token's `iss` and `aud` match the
+  issuer and audience the policy names.
 - The JWT was verified with the embedded server's in-process signing keys. A
   key found only through the HTTP JWKS fallback, or an introspection response,
   gets no route. A validator bound to the embedded server but given no
@@ -3825,9 +3826,45 @@ The validator classifies a route only when all of these hold:
   for another resource on the same authorization server would otherwise be
   given a route.
 
-`SessionlessGrant` is looser on one point: any verified JWT signature counts,
-but claims from an introspection response never do, because they are the
-introspection endpoint's word, not a signature this validator checked.
+An external verifier can use the same admission policy by passing its verified
+claims and key source to `auth.AdmissionPolicy.Identity`, with the policy set to
+reflect the issuer and audience the verifier enforces. `Identity` sets the route,
+`SessionlessGrant`, and `AdmittedAfterExpiry`. On a policy bound to the embedded
+issuer, it refuses a token with the delegated-access marker that does not qualify
+for the delegated route. The caller maps `PlatformUserID` if it needs a value
+other than `sub`, then calls `auth.AdmissionPolicy.LoadUpstreamTokens` if it has
+an upstream token reader. Publishing the identity for audit remains the caller's job.
+
+The reader gets the token session ID (`tsid`). For user-keyed storage, the policy
+and route determine which user the reader sees:
+
+- **Bound, interactive:** `PlatformUserID` must be non-empty and takes precedence
+  over any user already on the context.
+- **Bound, any other route:** the reader sees no canonical user, so user-keyed
+  storage loads nothing.
+- **Unbound:** the context is left alone. An existing canonical user wins; if
+  none is set, readers using `auth.CanonicalUserFromContext` fall back to
+  `PlatformUserID`, while embedded user-keyed storage sees no user.
+
+See the Go doc comments for `auth.AdmissionPolicy.Identity` in
+[`pkg/auth/admission.go`](../../pkg/auth/admission.go) and
+`auth.AdmissionPolicy.LoadUpstreamTokens` in
+[`pkg/auth/upstream_load.go`](../../pkg/auth/upstream_load.go) for error types,
+nil-map and reauthentication semantics, expired-admission handling, and
+`SessionlessGrant` clearing rules. `LoadUpstreamTokens` does not cover delegated
+credentials, which are read per request, or user-keyed loading without a session.
+
+A token whose `iss` or `aud` does not match the policy gets no route and no
+`SessionlessGrant`.
+
+`SessionlessGrant` requires a verified JWT signature (not introspection), a bound
+issuer that matches `iss`, a matching `aud` if configured, and proof of a
+session-less mint (a well-formed `act` chain or `no_upstream_session: true`).
+Unlike a route, it needs neither the in-process key nor a configured audience.
+Passing a non-`KeySourceNone` key source (including `KeySourceOther`) with a bound
+`EmbeddedIssuer` asserts that the verifier trusts the verifying key specifically
+for `EmbeddedIssuer`. Checking `iss` after verification with an unpartitioned
+multi-issuer key set is not enough.
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a

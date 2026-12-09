@@ -2256,7 +2256,7 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "key_prefix": {
-                        "description": "KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.",
+                        "description": "KeyPrefix is the Redis key prefix of this workload's MCP session records,\nused as-is. Workloads that set the same prefix share sessions. When empty,\nthe proxy runner uses \"thv:proxy:session:{workload:\u003cnamespace\u003e:\u003cname\u003e}:\",\nwhere namespace is the pod's namespace in Kubernetes and empty elsewhere,\nand fails to start if the name is empty or contains ':', '{' or '}', or,\nin Kubernetes, the pod namespace cannot be read. The operator always sets\na prefix scoped to the MCPServer or MCPRemoteProxy.",
                         "type": "string"
                     },
                     "tls": {

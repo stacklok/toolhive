@@ -260,6 +260,14 @@ func (r *Runner) Run(ctx context.Context) error {
 		return parseErr
 	}
 
+	// Resolve the Redis session key prefix before the workload is deployed, so a
+	// runner that cannot scope its session keys refuses to start without having
+	// created the backend first.
+	sessionKeyPrefix, prefixErr := redisSessionKeyPrefix(r.Config)
+	if prefixErr != nil {
+		return prefixErr
+	}
+
 	// Create transport with runtime
 	transportConfig := types.Config{
 		Type:                     r.Config.Transport,
@@ -553,10 +561,6 @@ func (r *Runner) Run(ctx context.Context) error {
 	// so sessions are shared across proxy replicas instead of being pod-local.
 	if r.Config.ScalingConfig != nil && r.Config.ScalingConfig.SessionRedis != nil {
 		redisCfg := r.Config.ScalingConfig.SessionRedis
-		keyPrefix := redisCfg.KeyPrefix
-		if keyPrefix == "" {
-			keyPrefix = "thv:proxy:session:"
-		}
 		tlsCfg, err := tlsload.Load(redisCfg.TLS)
 		if err != nil {
 			return fmt.Errorf("redis session storage TLS configuration: %w", err)
@@ -566,7 +570,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			Password: os.Getenv(session.RedisPasswordEnvVar),
 			DB:       int(redisCfg.DB),
 			TLS:      tlsCfg,
-		}, keyPrefix, effectiveSessionTTL)
+		}, sessionKeyPrefix, effectiveSessionTTL)
 		if err != nil {
 			return fmt.Errorf("failed to create Redis session storage: %w", err)
 		}
@@ -574,7 +578,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			"store", redisCfg.Address,
 			"address", redisCfg.Address,
 			"db", redisCfg.DB,
-			"key_prefix", keyPrefix,
+			"key_prefix", sessionKeyPrefix,
 		)
 		transportConfig.SessionStorage = storage
 	}

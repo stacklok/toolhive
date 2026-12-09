@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/stacklok/toolhive-core/redisconn"
@@ -92,8 +93,28 @@ func validateSessionInvariants(keyPrefix string, ttl time.Duration) error {
 	return nil
 }
 
-func (s *RedisStorage) key(id string) string {
-	return s.keyPrefix + id
+// errNonCanonicalSessionID rejects a session ID that is not in canonical UUID
+// form. Every proxy and vMCP mints its IDs with uuid.UUID.String().
+var errNonCanonicalSessionID = errors.New("session ID must be a canonical lowercase UUID")
+
+// sessionKey returns the Redis key of a session under keyPrefix. Only the
+// canonical form of a UUID (uuid.UUID.String(),
+// "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" in lowercase) is accepted. uuid.Parse
+// also accepts "{...}" and "urn:uuid:..." forms, which would let a
+// client-supplied ID such as "{workload::a}:<uuid>" spell a key under another
+// workload's prefix when one prefix starts another. Callers on read and delete
+// paths treat a rejected ID as a missing session. Both the proxy store and the
+// vMCP store build their keys here.
+func sessionKey(keyPrefix, id string) (string, error) {
+	parsed, err := uuid.Parse(id)
+	if err != nil || parsed.String() != id {
+		return "", errNonCanonicalSessionID
+	}
+	return keyPrefix + id, nil
+}
+
+func (s *RedisStorage) key(id string) (string, error) {
+	return sessionKey(s.keyPrefix, id)
 }
 
 // Create persists the complete session atomically with SET NX and an expiry.
@@ -101,11 +122,15 @@ func (s *RedisStorage) Create(ctx context.Context, session transportsession.Sess
 	if session == nil || session.ID() == "" {
 		return fmt.Errorf("cannot create nil session or empty ID")
 	}
+	key, err := s.key(session.ID())
+	if err != nil {
+		return err
+	}
 	data, err := transportsession.SerializeSession(session)
 	if err != nil {
 		return fmt.Errorf("failed to serialize session: %w", err)
 	}
-	created, err := s.client.SetNX(ctx, s.key(session.ID()), data, s.ttl).Result()
+	created, err := s.client.SetNX(ctx, key, data, s.ttl).Result()
 	if err != nil {
 		return err
 	}
@@ -123,13 +148,17 @@ func (s *RedisStorage) Store(ctx context.Context, session transportsession.Sessi
 	if session.ID() == "" {
 		return fmt.Errorf("cannot store session with empty ID")
 	}
+	key, err := s.key(session.ID())
+	if err != nil {
+		return err
+	}
 
 	data, err := transportsession.SerializeSession(session)
 	if err != nil {
 		return fmt.Errorf("failed to serialize session: %w", err)
 	}
 
-	return s.client.Set(ctx, s.key(session.ID()), data, s.ttl).Err()
+	return s.client.Set(ctx, key, data, s.ttl).Err()
 }
 
 // Load retrieves a session by ID. Returns ErrSessionNotFound when the key does not exist.
@@ -146,8 +175,12 @@ func (s *RedisStorage) Load(ctx context.Context, id string) (transportsession.Se
 	if id == "" {
 		return nil, fmt.Errorf("cannot load session with empty ID")
 	}
+	key, err := s.key(id)
+	if err != nil {
+		return nil, transportsession.ErrSessionNotFound
+	}
 
-	data, err := s.client.GetEx(ctx, s.key(id), s.ttl).Bytes()
+	data, err := s.client.GetEx(ctx, key, s.ttl).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, transportsession.ErrSessionNotFound
@@ -168,7 +201,11 @@ func (s *RedisStorage) LoadIfOwner(ctx context.Context, id, expectedOwner string
 	if id == "" {
 		return nil, fmt.Errorf("cannot load session with empty ID")
 	}
-	result, err := loadIfOwnerScript.Run(ctx, s.client, []string{s.key(id)},
+	key, err := s.key(id)
+	if err != nil {
+		return nil, transportsession.ErrSessionNotFound
+	}
+	result, err := loadIfOwnerScript.Run(ctx, s.client, []string{key},
 		transportsession.MetadataKeyIdentityBinding, expectedOwner, max(s.ttl.Milliseconds(), 1)).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
@@ -192,7 +229,11 @@ func (s *RedisStorage) LoadMetadata(ctx context.Context, id string) (map[string]
 	if id == "" {
 		return nil, fmt.Errorf("cannot load session metadata with empty ID")
 	}
-	data, err := s.client.Get(ctx, s.key(id)).Bytes()
+	key, err := s.key(id)
+	if err != nil {
+		return nil, transportsession.ErrSessionNotFound
+	}
+	data, err := s.client.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, transportsession.ErrSessionNotFound
@@ -211,12 +252,16 @@ func (s *RedisStorage) StoreIfOwner(ctx context.Context, session transportsessio
 	if session == nil || session.ID() == "" {
 		return false, fmt.Errorf("cannot store nil session or empty ID")
 	}
+	key, err := s.key(session.ID())
+	if err != nil {
+		return false, err
+	}
 	data, err := transportsession.SerializeSession(session)
 	if err != nil {
 		return false, fmt.Errorf("failed to serialize session: %w", err)
 	}
 	ttlMilliseconds := max(s.ttl.Milliseconds(), 1)
-	result, err := storeIfOwnerScript.Run(ctx, s.client, []string{s.key(session.ID())},
+	result, err := storeIfOwnerScript.Run(ctx, s.client, []string{key},
 		transportsession.MetadataKeyIdentityBinding, expectedOwner, data, ttlMilliseconds).Int()
 	if err != nil {
 		return false, fmt.Errorf("failed to conditionally store session: %w", err)
@@ -229,8 +274,12 @@ func (s *RedisStorage) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("cannot delete session with empty ID")
 	}
+	key, err := s.key(id)
+	if err != nil {
+		return nil // No session can exist under a non-canonical ID.
+	}
 
-	if err := s.client.Del(ctx, s.key(id)).Err(); err != nil {
+	if err := s.client.Del(ctx, key).Err(); err != nil {
 		return fmt.Errorf("failed to delete session: %w", err)
 	}
 
@@ -242,7 +291,11 @@ func (s *RedisStorage) DeleteIfOwner(ctx context.Context, id, expectedOwner stri
 	if id == "" {
 		return false, fmt.Errorf("cannot delete session with empty ID")
 	}
-	result, err := deleteIfOwnerScript.Run(ctx, s.client, []string{s.key(id)},
+	key, err := s.key(id)
+	if err != nil {
+		return false, nil
+	}
+	result, err := deleteIfOwnerScript.Run(ctx, s.client, []string{key},
 		transportsession.MetadataKeyIdentityBinding, expectedOwner).Int()
 	if err != nil {
 		return false, fmt.Errorf("failed to conditionally delete session: %w", err)

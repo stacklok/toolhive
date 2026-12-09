@@ -364,6 +364,51 @@ actually absent identity uses the unauthenticated sentinel. Non-nil identities
 `iss` and `sub` claims without NUL bytes. Ownership never comes from outbound
 Authorization headers. Shared metadata does not replace live-stream affinity.
 
+Ownership alone does not tie a session to a workload: one principal may use
+several workloads that share a Redis server, and a proxy record carries the
+backend it routes to. The operator therefore always derives the session key
+prefix from the resource kind, namespace and name,
+`<keyPrefix or default>{mcpserver|mcpremoteproxy|virtualmcpserver:<ns>:<name>}:`
+(`runner.ScopedSessionKeyPrefix` in `pkg/runner/session_key_prefix.go`; the
+default is `thv:proxy:session:` for proxies and `thv:vmcp:session:` for vMCP),
+matching the auth server (`thv:auth:{ns:name}:`) and rate limiter
+(`thv:rl:{ns:name}:`) layouts. Replicas of one resource share sessions; a
+session ID presented to a different resource is looked up under that
+resource's prefix, is not found, and gets the usual 404. The scope has no UID,
+so a resource recreated under the same name reaches sessions still inside their
+TTL. `ScopedSessionKeyPrefix` refuses a namespace or name containing `:`, `{`
+or `}`, so one scoped prefix never starts another, and a base prefix containing
+`{` or `}`, so the per-resource segment stays the key's Redis Cluster hash tag. Both Redis session stores,
+the proxy's (`redisstore.RedisStorage`) and vMCP's
+(`redisstore.RedisSessionDataStorage`), only build a key from the canonical
+`uuid.String()` form of an ID and treat any other spelling (`{...}`,
+`urn:uuid:...`, upper case) as a missing session, so no client-supplied ID can
+name a key under a nested prefix, whichever proxy or vMCP passes it in. This
+matters for vMCP in particular, which checks ownership only after reading a
+record. The transparent proxy keeps an upstream ID that is already canonical and
+maps every other spelling to a UUID v5 of its exact bytes
+(`normalizeSessionID`), so distinct upstream tokens stay distinct sessions.
+The client still sees the upstream ID as issued. An upstream that issues IDs in
+another form (the Python MCP SDK's 32 hex characters, upper case) therefore had
+its records stored under the raw ID before this mapping and under the v5 UUID
+after it, which resets those sessions once on upgrade, and again on a rollback
+of the proxy runner alone.
+
+A RunConfig without `scaling_config.session_redis.key_prefix`, such as a
+hand-written one passed to `thv run --from-config`, gets the same protection:
+the proxy runner defaults to `thv:proxy:session:{workload:<ns>:<name>}:`, with
+an empty namespace outside Kubernetes (`proxySessionKeyPrefix`). In Kubernetes
+the namespace must come from the service account mount or `POD_NAMESPACE`
+(`k8s.GetPodNamespace`), and the runner refuses to start when it cannot read it
+or the workload has no name, instead of deriving a prefix that another workload
+could derive too. It resolves the prefix before deploying the workload, so a
+refused start leaves no backend behind. The `workload` kind is never written by the operator, whose
+configs always carry an explicit, already-scoped prefix and are used unchanged.
+An explicit prefix is never extended, so workloads given the same explicit
+prefix share sessions by the user's choice. User-facing effects, including the
+one-time session reset on upgrade, are in
+[Redis session storage](../session-storage.md).
+
 vMCP applies the same check (`sessionbinding.Validate`) to every Legacy request
 carrying `Mcp-Session-Id`, with the shared carrier parsing. Its 404 is a plain-text
 `Session terminated` rather than the proxies' JSON-RPC body, so go-sdk clients

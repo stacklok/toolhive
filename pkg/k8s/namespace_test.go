@@ -4,9 +4,12 @@
 package k8s
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/client-go/tools/clientcmd/api"
 )
@@ -172,4 +175,29 @@ func TestExtractNamespaceFromKubeconfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPodNamespace checks that the pod namespace comes only from the service
+// account file or the environment variable, never from a fallback.
+//
+//nolint:paralleltest // Uses t.Setenv.
+func TestPodNamespace(t *testing.T) {
+	const envVar = "THV_TEST_POD_NAMESPACE"
+	dir := t.TempDir()
+	saFile := filepath.Join(dir, "namespace")
+	require.NoError(t, os.WriteFile(saFile, []byte("from-file\n"), 0o600))
+	missing := filepath.Join(dir, "missing")
+
+	t.Setenv(envVar, "")
+	ns, err := podNamespace(saFile, envVar)
+	require.NoError(t, err)
+	assert.Equal(t, "from-file", ns)
+
+	_, err = podNamespace(missing, envVar)
+	assert.Error(t, err, "no service account file and no env var must not fall back to a default")
+
+	t.Setenv(envVar, "from-env")
+	ns, err = podNamespace(missing, envVar)
+	require.NoError(t, err)
+	assert.Equal(t, "from-env", ns)
 }

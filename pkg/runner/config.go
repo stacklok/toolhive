@@ -360,7 +360,13 @@ type SessionRedisConfig struct {
 	// DB is the Redis database number.
 	DB int32 `json:"db,omitempty" yaml:"db,omitempty"`
 
-	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
+	// KeyPrefix is the Redis key prefix of this workload's MCP session records,
+	// used as-is. Workloads that set the same prefix share sessions. When empty,
+	// the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+	// where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+	// and fails to start if the name is empty or contains ':', '{' or '}', or,
+	// in Kubernetes, the pod namespace cannot be read. The operator always sets
+	// a prefix scoped to the MCPServer or MCPRemoteProxy.
 	KeyPrefix string `json:"key_prefix,omitempty" yaml:"key_prefix,omitempty"`
 
 	// TLS enables TLS for session storage and rate limiting. An empty

@@ -119,16 +119,26 @@ func TestLoadUpstreamTokens_SkipsAndSessionlessGrant(t *testing.T) {
 		nilReader  bool
 		tsid       any // nil means absent
 		admittedAt time.Time
-		wantRead   bool
-		wantGrant  bool
-		wantTokens bool
+		// identityAdmittedAt is set on the identity, not on the token.
+		identityAdmittedAt time.Time
+		nilIdentity        bool
+		wantErr            error
+		wantRead           bool
+		wantGrant          bool
+		wantTokens         bool
 	}{
 		{name: "nil reader changes nothing", nilReader: true, tsid: "t", wantGrant: true},
+		{name: "nil reader with nil identity does nothing", nilReader: true, nilIdentity: true, tsid: "t"},
+		{name: "reader with nil identity is an error and reads nothing", nilIdentity: true, tsid: "t", wantErr: ErrNilIdentity},
 		{name: "no tsid reads nothing and keeps the grant", wantGrant: true},
 		{name: "empty tsid reads nothing and keeps the grant", tsid: "", wantGrant: true},
 		{name: "non-string tsid reads nothing and keeps the grant", tsid: 42, wantGrant: true},
 		{name: "usable tsid loads and clears the grant", tsid: "t", wantRead: true, wantTokens: true},
 		{name: "expired admission skips the load but still clears the grant", tsid: "t", admittedAt: expired},
+		{
+			name: "expired admission on the identity alone skips the load and clears the grant",
+			tsid: "t", identityAdmittedAt: expired,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,8 +151,12 @@ func TestLoadUpstreamTokens_SkipsAndSessionlessGrant(t *testing.T) {
 				claims[claimnames.TokenSessionIDKey] = tt.tsid
 			}
 			identity := &Identity{
-				PrincipalInfo:    PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
-				SessionlessGrant: true,
+				PrincipalInfo:       PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+				SessionlessGrant:    true,
+				AdmittedAfterExpiry: tt.identityAdmittedAt,
+			}
+			if tt.nilIdentity {
+				identity = nil
 			}
 			var reader upstreamtoken.TokenReader
 			if !tt.nilReader {
@@ -157,7 +171,14 @@ func TestLoadUpstreamTokens_SkipsAndSessionlessGrant(t *testing.T) {
 			err := AdmissionPolicy{}.LoadUpstreamTokens(context.Background(), reader,
 				VerifiedToken{Claims: claims, AdmittedAfterExpiry: tt.admittedAt}, identity)
 
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
 			require.NoError(t, err)
+			if identity == nil {
+				return
+			}
 			require.Equal(t, tt.wantGrant, identity.SessionlessGrant)
 			require.Equal(t, tt.wantTokens, identity.UpstreamTokens != nil)
 		})
@@ -210,17 +231,46 @@ func TestLoadUpstreamTokens_PlatformUserOnContext(t *testing.T) {
 
 	const tsid = "session-abc"
 	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+	unbound := AdmissionPolicy{}
+	blankIssuer := AdmissionPolicy{EmbeddedIssuer: "  \t", Audience: admissionAudience}
 	token := VerifiedToken{Claims: map[string]any{"sub": "alice", claimnames.TokenSessionIDKey: tsid}}
 
 	tests := []struct {
 		name       string
+		policy     AdmissionPolicy
+		route      AdmissionRoute
 		userID     string
 		wantErr    error
 		wantReader string
 	}{
-		{name: "empty user fails closed despite inherited user", userID: "", wantErr: ErrNoPlatformUser},
-		{name: "whitespace user is read as given", userID: "  ", wantReader: "  "},
-		{name: "mapped user wins over inherited user", userID: "platform-alice", wantReader: "platform-alice"},
+		{
+			name: "empty user fails closed despite inherited user", policy: bound,
+			route: AdmissionRouteInteractive, wantErr: ErrNoPlatformUser,
+		},
+		{
+			name: "whitespace user is read as given", policy: bound,
+			route: AdmissionRouteInteractive, userID: "  ", wantReader: "  ",
+		},
+		{
+			name: "mapped user wins over inherited user", policy: bound,
+			route: AdmissionRouteInteractive, userID: "platform-alice", wantReader: "platform-alice",
+		},
+		{
+			name: "empty user on a bound non-interactive route is read as the shadowed empty user", policy: bound,
+			route: AdmissionRouteUnspecified, wantReader: "",
+		},
+		{
+			name: "empty user on an unbound interactive route leaves the context alone", policy: unbound,
+			route: AdmissionRouteInteractive, wantReader: "bob",
+		},
+		{
+			name: "unbound policy keeps the inherited user over the mapped user", policy: unbound,
+			route: AdmissionRouteInteractive, userID: "platform-alice", wantReader: "bob",
+		},
+		{
+			name: "whitespace-only issuer is unbound and keeps the inherited user", policy: blankIssuer,
+			route: AdmissionRouteInteractive, userID: "platform-alice", wantReader: "bob",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -232,16 +282,20 @@ func TestLoadUpstreamTokens_PlatformUserOnContext(t *testing.T) {
 						user, ok := PlatformUserFromContext(ctx)
 						require.True(t, ok)
 						require.Equal(t, tt.wantReader, user)
+						canonical, ok := CanonicalUserFromContext(ctx)
+						require.True(t, ok)
+						require.Equal(t, tt.wantReader, canonical)
 						return nil, nil, nil
 					})
 			}
 			identity := &Identity{
-				PrincipalInfo:  PrincipalInfo{Subject: "alice", PlatformUserID: tt.userID},
-				AdmissionRoute: AdmissionRouteInteractive,
+				PrincipalInfo:    PrincipalInfo{Subject: "alice", PlatformUserID: tt.userID},
+				AdmissionRoute:   tt.route,
+				SessionlessGrant: true,
 			}
 			ctx := WithPlatformUser(context.Background(), "bob")
 
-			err := bound.LoadUpstreamTokens(ctx, reader, token, identity)
+			err := tt.policy.LoadUpstreamTokens(ctx, reader, token, identity)
 
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
@@ -251,6 +305,7 @@ func TestLoadUpstreamTokens_PlatformUserOnContext(t *testing.T) {
 			}
 			require.Nil(t, identity.UpstreamTokens)
 			require.Nil(t, identity.UpstreamIDTokens)
+			require.False(t, identity.SessionlessGrant, "cleared for a usable tsid, also on error")
 		})
 	}
 }

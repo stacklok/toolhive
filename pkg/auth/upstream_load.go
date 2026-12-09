@@ -23,6 +23,11 @@ import (
 // own error is wrapped too. TokenValidator answers HTTP 503.
 var ErrUpstreamStorageUnavailable = errors.New("load upstream credentials")
 
+// ErrNilIdentity is returned by AdmissionPolicy.LoadUpstreamTokens when it is
+// given a reader and a nil identity. It is a caller bug, so answer with a server
+// error.
+var ErrNilIdentity = errors.New("nil identity passed to LoadUpstreamTokens")
+
 // ErrNoPlatformUser is matched (errors.Is) by the error
 // AdmissionPolicy.LoadUpstreamTokens returns, without calling the reader, when
 // the policy is bound to the embedded issuer, the identity's route is
@@ -68,15 +73,16 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // identity.UpstreamIDTokens. TokenValidator calls it with the same effect.
 //
 // Call order: Identity, then overwrite identity.PlatformUserID if the caller
-// maps users differently from the sub claim, then LoadUpstreamTokens. Call it on
-// the same AdmissionPolicy value and the same VerifiedToken given to Identity.
-// identity must be the non-nil value Identity returned, with only PlatformUserID
-// changed; AdmissionRoute is read as is. A caller without a reader skips this
-// function, and then the SessionlessGrant that Identity set stands. The function
-// changes identity in place, so call it before the identity is placed in a
-// context that other code can reach. The tsid is read from t.Claims, the raw
-// verified claims, because Identity.Claims has it stripped. A nil reader makes
-// the function do nothing and return nil.
+// maps users differently from the sub claim, then LoadUpstreamTokens. Call it
+// on the same AdmissionPolicy value and the same VerifiedToken given to
+// Identity. identity must be the non-nil value Identity returned, with only
+// PlatformUserID changed; AdmissionRoute is read as is. A caller without a
+// reader skips this function, and then the SessionlessGrant that Identity set
+// stands. The function changes identity in place, so call it before the
+// identity is placed in a context that other code can reach. The tsid is read
+// from t.Claims, the raw verified claims, because Identity.Claims has it
+// stripped. A nil reader makes the function do nothing and return nil, whatever
+// identity is.
 //
 // The reader always receives the tsid; user-keyed storage resolves the user
 // from the reader's context. Three cases decide that user:
@@ -100,35 +106,38 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // is the caller's job (see WithIdentity).
 //
 // It returns nil on success, including when nothing was loaded: the token has
-// no usable tsid, the reader returned a nil credentials map, AdmittedAfterExpiry is
-// set (such an identity may only continue a call already running and needs no
-// new credential), or a bound policy's non-interactive route got
-// upstreamtoken.ErrNoCanonicalUser from the reader, which there means "no
-// session of the embedded server". On any other route or policy
-// ErrNoCanonicalUser is a storage failure.
+// no usable tsid, the reader returned a nil credentials map,
+// AdmittedAfterExpiry is set on t or on identity (such an identity may only
+// continue a call already running and needs no new credential; either one is
+// enough, because skipping is the safe direction), or a bound policy's
+// non-interactive route got upstreamtoken.ErrNoCanonicalUser from the reader,
+// which there means "no session of the embedded server". On any other route or
+// policy ErrNoCanonicalUser is a storage failure.
 //
 // A non-nil credentials map with no usable access token, an empty map included,
 // is an *UpstreamReauthRequiredError, not success.
 //
-// AdmittedAfterExpiry is read from t as given. A verifier that admits an expired
+// t.AdmittedAfterExpiry is read as given. A verifier that admits an expired
 // token must set it to the token's exact exp; Identity does not infer it.
 //
-// It returns an error that matches ErrNoPlatformUser in the case described
-// above. It returns an error that matches ErrUpstreamStorageUnavailable when the reader
-// fails; TokenValidator answers 503. It returns an *UpstreamReauthRequiredError,
-// which matches ErrUpstreamReauthRequired, when any provider failed to refresh,
-// or when the session holds no usable access token for any provider;
-// TokenValidator answers 401 with an invalid_token challenge. The function never
-// writes a response and never chooses a challenge. The tsid appears only in
-// DEBUG logs; this function never adds it to a returned error or a WARN line.
+// With a reader, a nil identity returns ErrNilIdentity. It returns an error
+// that matches ErrNoPlatformUser in the case described above. It returns an
+// error that matches ErrUpstreamStorageUnavailable when the reader fails;
+// TokenValidator answers 503. It returns an *UpstreamReauthRequiredError, which
+// matches ErrUpstreamReauthRequired, when any provider failed to refresh, or
+// when the session holds no usable access token for any provider;
+// TokenValidator answers 401 with an invalid_token challenge. The function
+// never writes a response and never chooses a challenge. The tsid appears only
+// in DEBUG logs; this function never adds it to a returned error or a WARN
+// line.
 //
 // UpstreamTokens holds the providers with an access token and UpstreamIDTokens
 // the providers with an ID token. Both maps are non-nil after a load that found
 // credentials.
 //
 // With a reader, SessionlessGrant is final when the function returns, whatever
-// the error: it is cleared if UpstreamTokens is already filled or the token has a
-// usable tsid, whether or not the load runs. A caller that loads credentials
+// the error: it is cleared if UpstreamTokens is already filled or the token has
+// a usable tsid, whether or not the load runs. A caller that loads credentials
 // another way must do this itself.
 //
 // Out of scope: the delegated route, whose credentials strategies read per
@@ -140,6 +149,9 @@ func (p AdmissionPolicy) LoadUpstreamTokens(
 	if reader == nil {
 		return nil
 	}
+	if identity == nil {
+		return ErrNilIdentity
+	}
 	claims := jwt.MapClaims(t.Claims)
 
 	// Cleared before the load so it holds on every return: a map the load fills
@@ -147,7 +159,7 @@ func (p AdmissionPolicy) LoadUpstreamTokens(
 	if identity.UpstreamTokens != nil || hasUsableTSID(claims) {
 		identity.SessionlessGrant = false
 	}
-	if !t.AdmittedAfterExpiry.IsZero() {
+	if !t.AdmittedAfterExpiry.IsZero() || !identity.AdmittedAfterExpiry.IsZero() {
 		return nil
 	}
 	return p.loadUpstreamCredentials(ctx, reader, claims, identity)

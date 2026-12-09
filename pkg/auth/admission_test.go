@@ -297,6 +297,20 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 		}
 	})
 
+	t.Run("whitespace-only issuer is unbound", func(t *testing.T) {
+		t.Parallel()
+		policy := AdmissionPolicy{EmbeddedIssuer: "  \t", Audience: admissionAudience}
+		for name, shape := range map[string]func(map[string]any){
+			"interactive": interactive, "sessionless": sessionless, "marked": delegated,
+		} {
+			claims := withClaims(validClaims(), shape)
+			id, err := policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+			require.NoError(t, err, name)
+			assert.Equal(t, AdmissionRouteUnspecified, id.AdmissionRoute, name)
+			assert.False(t, id.SessionlessGrant, name)
+		}
+	})
+
 	t.Run("whitespace-only audience is unconfigured", func(t *testing.T) {
 		t.Parallel()
 		policy := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: "  \t"}
@@ -365,25 +379,42 @@ func TestAdmissionPolicyIdentity_IssuerAndAudienceGates(t *testing.T) {
 		tests := []struct {
 			name       string
 			policy     AdmissionPolicy
+			keySource  KeySource
 			mutate     func(map[string]any)
 			wantReason string
 		}{
 			{
+				"not_verified_with_in_process_key over no_audience",
+				AdmissionPolicy{EmbeddedIssuer: admissionIssuer},
+				KeySourceOther,
+				func(map[string]any) {},
+				"not_verified_with_in_process_key",
+			},
+			{
+				"issuer_mismatch over audience_mismatch",
+				boundPolicy(),
+				KeySourceEmbedded,
+				func(c map[string]any) { c["iss"] = "https://other.example"; c["aud"] = "https://other.example" },
+				"issuer_mismatch",
+			},
+			{
 				"no_audience over token_session_present",
 				AdmissionPolicy{EmbeddedIssuer: admissionIssuer},
+				KeySourceEmbedded,
 				func(c map[string]any) { c[claimnames.TokenSessionIDKey] = "tsid-1" },
 				"no_audience",
 			},
 			{
 				"token_session_present over issuer_mismatch",
 				boundPolicy(),
+				KeySourceEmbedded,
 				func(c map[string]any) { c[claimnames.TokenSessionIDKey] = "tsid-1"; c["iss"] = "https://other.example" },
 				"token_session_present",
 			},
 		}
 		for _, tt := range tests {
 			claims := withClaims(validClaims(), func(c map[string]any) { delegated(c); tt.mutate(c) })
-			_, err := tt.policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: KeySourceEmbedded})
+			_, err := tt.policy.Identity(VerifiedToken{Raw: "raw", Claims: claims, KeySource: tt.keySource})
 			var markerErr *UndelegatedMarkerError
 			require.ErrorAs(t, err, &markerErr, tt.name)
 			assert.Equal(t, tt.wantReason, markerErr.Reason, tt.name)
@@ -408,6 +439,7 @@ func TestAdmissionPolicyIdentity_AdmittedAfterExpiry(t *testing.T) {
 		wantErr  bool
 	}{
 		{"zero is not admitted after expiry", expClaims(future), time.Time{}, false},
+		{"zero is not inferred from a past exp", expClaims(past), time.Time{}, false},
 		{"equals past exp", expClaims(past), past, false},
 		{"differs from exp", expClaims(past), past.Add(time.Second), true},
 		{"exp missing", noExp, past, true},

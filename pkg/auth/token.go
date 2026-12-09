@@ -1766,43 +1766,47 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 		// mutated afterwards (see the UpstreamTokens doc comment in identity.go).
 		// LoadUpstreamTokens also clears SessionlessGrant where it must.
 		if v.upstreamTokenReader != nil {
-			logCtx := WithIdentity(r.Context(), identity)
 			loadErr := v.admissionPolicy().LoadUpstreamTokens(r.Context(), v.upstreamTokenReader, VerifiedToken{
 				Raw:                 tokenString,
 				Claims:              claims,
 				KeySource:           keySource,
 				AdmittedAfterExpiry: expiredAt,
 			}, identity)
-			var reauthErr *UpstreamReauthRequiredError
-			switch {
-			case errors.Is(loadErr, ErrUpstreamStorageUnavailable):
-				slog.WarnContext(logCtx, "upstream token storage unavailable",
-					"error", loadErr,
-				)
-				http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
-				return
-			case errors.As(loadErr, &reauthErr):
-				if len(reauthErr.FailedProviders) > 0 {
-					slog.WarnContext(logCtx, "upstream token refresh failed; returning 401",
-						"providers", reauthErr.FailedProviders)
-				} else {
-					// Debug, unlike the refresh-failure WARN above: an expired row
-					// is ordinary lifecycle rather than an upstream fault, a client
-					// retrying on a stale token sets the rate, and the audit
-					// middleware records the 401. The tsid stays at Debug.
-					tsid, _ := claims[claimnames.TokenSessionIDKey].(string)
-					slog.DebugContext(logCtx, "token session holds no upstream access token; returning 401",
-						"tsid", tsid, "stored_providers", reauthErr.StoredProviders)
+			if loadErr != nil {
+				// Publish the identity to the audit holder before any response is
+				// written, now that the in-place mutation is done.
+				logCtx := WithIdentity(r.Context(), identity)
+				var reauthErr *UpstreamReauthRequiredError
+				switch {
+				case errors.Is(loadErr, ErrUpstreamStorageUnavailable):
+					slog.WarnContext(logCtx, "upstream token storage unavailable",
+						"error", loadErr,
+					)
+					http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
+					return
+				case errors.As(loadErr, &reauthErr):
+					if len(reauthErr.FailedProviders) > 0 {
+						slog.WarnContext(logCtx, "upstream token refresh failed; returning 401",
+							"providers", reauthErr.FailedProviders)
+					} else {
+						// Debug, unlike the refresh-failure WARN above: an expired row
+						// is ordinary lifecycle rather than an upstream fault, a client
+						// retrying on a stale token sets the rate, and the audit
+						// middleware records the 401. The tsid stays at Debug.
+						tsid, _ := claims[claimnames.TokenSessionIDKey].(string)
+						slog.DebugContext(logCtx, "token session holds no upstream access token; returning 401",
+							"tsid", tsid, "stored_providers", reauthErr.StoredProviders)
+					}
+					markInvalidToken(r)
+					v.writeUpstreamReauthRequired(w)
+					return
+				default:
+					// Not reachable today; an error of an unknown kind must never
+					// serve the request.
+					slog.WarnContext(logCtx, "upstream token load failed", "error", loadErr)
+					http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
+					return
 				}
-				markInvalidToken(r)
-				v.writeUpstreamReauthRequired(w)
-				return
-			case loadErr != nil:
-				// Not reachable today; an error of an unknown kind must never
-				// serve the request.
-				slog.WarnContext(logCtx, "upstream token load failed", "error", loadErr)
-				http.Error(w, "authentication service temporarily unavailable", http.StatusServiceUnavailable)
-				return
 			}
 		}
 

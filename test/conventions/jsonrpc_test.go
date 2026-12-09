@@ -6,12 +6,10 @@
 package conventions
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,10 +35,14 @@ func TestJSONRPCEnvelopes(t *testing.T) {
 	t.Parallel()
 
 	root := repoRoot(t)
-	targets := packagesImporting(t, root, jsonrpc2Path)
-	require.NotEmpty(t, targets, "no package imports %s; the check would be vacuous", jsonrpc2Path)
+	pkgs := modulePackages(t)
+	require.True(t, slices.ContainsFunc(pkgs, importsJSONRPC2),
+		"no loaded package imports %s; the encoding/json check would be vacuous", jsonrpc2Path)
 
-	findings := checkJSONRPCEnvelopes(t, root, targets...)
+	// The null-id check runs on every package, not only jsonrpc2 importers:
+	// most hand-built envelopes (middleware and session error responders)
+	// never import jsonrpc2.
+	findings := checkJSONRPCEnvelopes(root, pkgs)
 	assert.Empty(t, findings, "malformed JSON-RPC envelope construction:\n%s", strings.Join(findings, "\n"))
 }
 
@@ -50,26 +52,27 @@ func TestJSONRPCEnvelopesCatchesViolations(t *testing.T) {
 	t.Parallel()
 
 	root := repoRoot(t)
-	findings := checkJSONRPCEnvelopes(t, root, "./test/conventions/testdata/jsonrpcbad")
+	pkgs, err := loadPackages(root, "./test/conventions/testdata/jsonrpcbad")
+	require.NoError(t, err)
+	findings := checkJSONRPCEnvelopes(root, pkgs)
 	require.Len(t, findings, 4, strings.Join(findings, "\n"))
 	for i, want := range []string{"*jsonrpc2.Response", "jsonrpc2.ID", "jsonrpc2.Message", `"id": nil`} {
 		assert.Contains(t, findings[i], want)
 	}
 }
 
-func checkJSONRPCEnvelopes(t *testing.T, root string, patterns ...string) []string {
-	t.Helper()
-	cfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
-			packages.NeedTypes | packages.NeedTypesInfo,
-		Dir: root,
+func importsJSONRPC2(pkg *packages.Package) bool {
+	if pkg.Types == nil {
+		return false
 	}
-	pkgs, err := packages.Load(cfg, patterns...)
-	require.NoError(t, err)
+	return slices.ContainsFunc(pkg.Types.Imports(), func(p *types.Package) bool {
+		return p.Path() == jsonrpc2Path
+	})
+}
 
+func checkJSONRPCEnvelopes(root string, pkgs []*packages.Package) []string {
 	var findings []string
 	for _, pkg := range pkgs {
-		require.Empty(t, pkg.Errors, "loading %s", pkg.PkgPath)
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
 				switch n := n.(type) {
@@ -152,43 +155,4 @@ func isNullIDEnvelope(lit *ast.CompositeLit) bool {
 		}
 	}
 	return hasJSONRPC && nullID
-}
-
-// packagesImporting lists the module's non-test packages that import path
-// directly, so the typed load stays small.
-func packagesImporting(t *testing.T, root, path string) []string {
-	t.Helper()
-	cmd := exec.Command("go", "list", "-f", `{{.ImportPath}}{{range .Imports}} {{.}}{{end}}`, "./...")
-	cmd.Dir = root
-	out, err := cmd.Output()
-	require.NoError(t, err)
-
-	var pkgs []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		fields := strings.Fields(line)
-		for _, imp := range fields[1:] {
-			if imp == path {
-				pkgs = append(pkgs, fields[0])
-				break
-			}
-		}
-	}
-	return pkgs
-}
-
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	require.NoError(t, err)
-	require.FileExists(t, filepath.Join(root, "go.mod"))
-	return root
-}
-
-func position(root string, fset *token.FileSet, pos token.Pos) string {
-	p := fset.Position(pos)
-	rel, err := filepath.Rel(root, p.Filename)
-	if err != nil {
-		rel = p.Filename
-	}
-	return fmt.Sprintf("%s:%d", rel, p.Line)
 }

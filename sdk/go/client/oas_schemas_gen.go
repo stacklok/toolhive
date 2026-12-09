@@ -2761,7 +2761,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptS
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -2772,6 +2776,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedRes
 // GetClaim returns the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -2787,6 +2796,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetAllowedRes
 // SetClaim sets the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -22481,7 +22495,11 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 type TokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -22492,6 +22510,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 // GetClaim returns the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -22507,6 +22530,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string)
 // SetClaim sets the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.

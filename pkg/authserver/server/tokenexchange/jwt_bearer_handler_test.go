@@ -874,6 +874,11 @@ func TestCheckBindings(t *testing.T) {
 	}
 	subjectBinding := JWTBearerSubjectBinding{Subject: "agent", AllowedResources: []string{resourceA}}
 	rolesBinding := claimBinding("roles", "db", resourceA)
+	scopedBinding := func(name, value string, scopes []string, resources ...string) JWTBearerSubjectBinding {
+		b := claimBinding(name, value, resources...)
+		b.Scopes = scopes
+		return b
+	}
 
 	tests := []struct {
 		name       string
@@ -883,6 +888,7 @@ func TestCheckBindings(t *testing.T) {
 		resource   string
 		allowClaim bool
 		want       error
+		wantScopes []string
 	}{
 		{name: "subject binding lists the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceA, allowClaim: true},
 		{name: "subject binding without the resource", subject: "agent", bindings: []JWTBearerSubjectBinding{subjectBinding}, resource: resourceB, allowClaim: true, want: errResourceUnbound},
@@ -925,6 +931,43 @@ func TestCheckBindings(t *testing.T) {
 			resource: resourceB, allowClaim: true, want: errResourceUnbound,
 		},
 		{name: "subject binding still matches without allowClaim", subject: "agent", bindings: []JWTBearerSubjectBinding{rolesBinding, subjectBinding}, resource: resourceA},
+		{
+			name:   "ceiling is the scopes of the binding listing the resource, never another resource's",
+			claims: map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				scopedBinding("roles", "db", []string{"tickets:read", "comments:write"}, resourceA),
+				scopedBinding("roles", "db", []string{"logs:read"}, resourceB),
+			},
+			resource: resourceA, allowClaim: true, wantScopes: []string{"tickets:read", "comments:write"},
+		},
+		{
+			name:   "ceiling unions overlapping scopes in binding order without duplicates",
+			claims: map[string]any{"roles": []any{"db", "closers"}},
+			bindings: []JWTBearerSubjectBinding{
+				scopedBinding("roles", "db", []string{"tickets:read", "comments:write"}, resourceA),
+				scopedBinding("roles", "closers", []string{"comments:write", "tickets:close"}, resourceA),
+			},
+			resource: resourceA, allowClaim: true, wantScopes: []string{"tickets:read", "comments:write", "tickets:close"},
+		},
+		{
+			name:   "a non-matching binding's scopes are never included",
+			claims: map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				scopedBinding("roles", "db", []string{"tickets:read"}, resourceA),
+				scopedBinding("roles", "closers", []string{"tickets:close"}, resourceA),
+			},
+			resource: resourceA, allowClaim: true, wantScopes: []string{"tickets:read"},
+		},
+		{
+			name:   "a matching binding without the resource contributes no scopes",
+			claims: map[string]any{"roles": "db"},
+			bindings: []JWTBearerSubjectBinding{
+				scopedBinding("roles", "db", []string{"tickets:read"}, resourceA),
+				scopedBinding("roles", "db", []string{"tickets:close"}, resourceB),
+			},
+			resource: resourceB, allowClaim: true, wantScopes: []string{"tickets:close"},
+		},
+		{name: "bindings without scopes give an empty ceiling", claims: map[string]any{"roles": "db"}, bindings: []JWTBearerSubjectBinding{rolesBinding}, resource: resourceA, allowClaim: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -932,12 +975,14 @@ func TestCheckBindings(t *testing.T) {
 			claims := &ValidatedClaims{Subject: tt.subject, Claims: tt.claims}
 			policy := &JWTBearerGrantPolicy{SubjectBindings: tt.bindings}
 
-			err := checkBindings(claims, policy, tt.resource, tt.allowClaim)
+			ceiling, err := checkBindings(claims, policy, tt.resource, tt.allowClaim)
 
 			if tt.want == nil {
 				require.NoError(t, err)
+				assert.Equal(t, tt.wantScopes, ceiling)
 				return
 			}
+			assert.Empty(t, ceiling)
 			require.ErrorIs(t, err, tt.want)
 		})
 	}

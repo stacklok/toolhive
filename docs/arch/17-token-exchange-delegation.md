@@ -1569,6 +1569,7 @@ validator answer such a token with `401 invalid_token`.
 ```yaml
 issuer: https://tickets-as.example.com
 allowed_audiences: [https://tickets.mcp.example.com/mcp]
+scopes_supported: [openid, offline_access, tickets:read, comments:write, tickets:close]
 trusted_issuers:
   - name: platform-a
     issuer_url: https://agents.platform-a.example
@@ -1583,6 +1584,7 @@ inbound_grants:
         subject_bindings:
           - claim: {name: roles, value: databases-team}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
+            scopes: [tickets:read, comments:write]
           - claim: {name: team, value: sre}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
 ```
@@ -1688,6 +1690,48 @@ instead of a subject: `claim: {name, value}`. A binding sets exactly one of
   white space.
 - Plain `subject` bindings still work on a WAG issuer.
 
+**Scopes.** A binding in a `[wag]` policy may list `scopes`, each of which
+must be in `scopes_supported`. They apply to every resource the binding lists.
+A redemption is granted scopes by these rules:
+
+- The ceiling is the union, in binding order without duplicates, of the
+  `scopes` of the matching bindings that list the requested resource. A
+  binding that matches but does not list the resource adds nothing.
+- If the WAG has a `scope` claim, it must be a string of space-separated
+  scopes, and the ceiling is narrowed to the scopes it names. Treating the
+  claim as a ceiling that can only remove scopes is this server's design
+  choice. draft-carleton-workload-authz-grant-02 (section 5.1) says only that
+  the server decides under its own policy and may grant a subset of the
+  asserted scopes; it does not make the claim a ceiling or forbid adding
+  scopes. `scp` is never read for a WAG.
+- With no `scope` request parameter, the whole (narrowed) ceiling is granted.
+  With a `scope` parameter, each requested scope must be in the ceiling and
+  only the requested scopes are granted. A requested scope outside it is
+  refused with `invalid_scope`. This includes any `scope` parameter sent when
+  the matching bindings list no scopes. When the ceiling is not empty but the
+  `scope` claim leaves nothing of it and no scope is requested, the redemption
+  is refused with `invalid_scope` too, because an empty grant cannot be
+  written as a valid `scope` value. When the bindings list no scopes and none
+  is requested, the redemption succeeds with an empty grant, as before.
+- The granted scopes appear in the response `scope` member and in the access
+  token's `scp` claim.
+
+For example, with bindings `roles=dbteam -> [tickets] scopes [tickets:read,
+comments:write]` and `roles=dbteam -> [logs] scopes [logs:read]`, a WAG with
+`roles: ["dbteam"]` redeemed for the tickets resource and no `scope` parameter
+is granted `tickets:read comments:write`, never `logs:read`. The same WAG with
+the claim `"scope": "tickets:read logs:read"` is granted `tickets:read`. With
+`scope=tickets:close` it is refused with `invalid_scope`. With the claim
+`"scope": ["tickets:read"]` it is refused with `invalid_grant`.
+
+An agent whose claims match several bindings for the same resource gets the
+union of their scopes: `roles: ["dbteam", "closers"]` with a second binding
+`closers -> [tickets] scopes [tickets:close]` is granted all three scopes.
+Bindings only add scopes; there are no deny bindings. Because a binding's scopes
+apply to each resource it lists, give each resource its own binding when the
+scopes should differ. Plain JWT-bearer and ID-JAG redemptions are unchanged:
+they accept no binding scopes and grant none.
+
 **Assertion rules.** These are the ID-JAG rules, shared through one code path:
 the `aud` must hold exactly one value, which is this server's issuer
 identifier or its token endpoint URL (or a value in a configured
@@ -1733,12 +1777,16 @@ too:
 | `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
 | Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
 | No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
+| `scope` claim present but not a string | `invalid_assertion: The WAG assertion scope claim must be a string.` |
 | `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
 | `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |
 | `authorization_details` request parameter, repeated (empty values included) | `400 invalid_request`, `The authorization_details parameter must not be repeated.` |
 | Lifetime above `max_assertion_age`, replay, expired | the existing `invalid_assertion` hints |
 | `resource` missing or repeated | `400 invalid_request` |
 | No binding matches, or none lists the resource | `400 invalid_target`, `resource_denied` |
+| `scope` request parameter repeated (empty values included) | `400 invalid_request`, `The scope parameter must not be repeated.` |
+| Requested scope outside the ceiling, including any requested scope when the matching bindings list no scopes | `400 invalid_scope`, text naming the scope |
+| No scope requested, the ceiling is not empty, and the `scope` claim leaves nothing of it | `400 invalid_scope`, `The WAG scope claim leaves no scope to grant.` |
 | JWKS unavailable | `503 temporarily_unavailable`, `issuer_unavailable` |
 
 **Security.**
@@ -1760,11 +1808,12 @@ too:
   ID-JAG, in any spelling (RFC 8725 Section 3.12). This is what makes it safe
   to accept the issuer as a WAG `aud`.
 - **Cedar and permit-all.** Authorization policies see the subject
-  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants no
-  scopes, and the policies do not see the platform's claims. A permit-all
-  policy on a resource therefore admits every agent whose claims match a
-  binding. The `no_upstream_session` claim and the client prefix mark a class
-  of tokens that have no upstream session and came from the JWT-bearer grant.
+  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants
+  only the scopes its bindings list (see Scopes above), and the policies do
+  not see the platform's claims. A permit-all policy on a resource therefore
+  admits every agent whose claims match a binding. The `no_upstream_session`
+  claim and the client prefix mark a class of tokens that have no upstream
+  session and came from the JWT-bearer grant.
   Plain JWT-bearer tokens carry both too, so they do not show that a token
   came from a WAG. Write policies on the subject if the claim binding is too
   coarse.

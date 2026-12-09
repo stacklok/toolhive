@@ -685,7 +685,7 @@ func (c *RunConfig) Validate() error {
 	); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	if err := c.validateResolveIssuers(normalized.TrustedIssuers); err != nil {
@@ -2673,7 +2673,7 @@ func (c *Config) validateDelegationConfig() error {
 	if err := c.validateActorProfilesRegistered(); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	return validateResolveIssuerUpstream(c.TrustedIssuers, c.signInUpstream())
@@ -2865,9 +2865,15 @@ func (c *Config) validateDelegationTokenLifespan() error {
 // so both this path and MCPExternalAuthConfig's admission-time
 // ValidateInboundGrants get it from the one place, rather than each
 // re-implementing the same check.
-func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences []string) error {
+func validateTrustedIssuers(
+	issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences, scopesSupported []string,
+) error {
 	if err := tokenexchange.ValidateTrustedIssuers(issuers, selfIssuer, allowedAudiences); err != nil {
 		return fmt.Errorf("trusted_issuers: %w", err)
+	}
+	effectiveScopes := scopesSupported
+	if len(effectiveScopes) == 0 {
+		effectiveScopes = registration.DefaultScopes
 	}
 	for _, issuer := range issuers {
 		if issuer.JWTBearerGrant == nil {
@@ -2880,6 +2886,11 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
 						issuer.IssuerURL, binding.Label(), resource)
 				}
+			}
+			scopesLabel := fmt.Sprintf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant %s scopes", issuer.IssuerURL, binding.Label())
+			if err := registration.ValidateScopeSubset(binding.Scopes, effectiveScopes, scopesLabel); err != nil {
+				return err
 			}
 		}
 	}

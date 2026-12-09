@@ -182,7 +182,7 @@ var _ = ginkgo.Describe("MCPExternalAuthConfig JWT-bearer grant", ginkgo.Ordered
 		endpoint := fmt.Sprintf("http://localhost:%d", port)
 
 		ginkgo.By("waiting for the proxy's /mcp route to be reachable before minting a short-lived assertion")
-		requireMCPRouteReachable(endpoint, timeout, pollInterval,
+		requireMCPRouteReachable(endpoint,
 			"the proxy's /mcp route must be reachable before minting an assertion — /health readiness alone "+
 				"does not guarantee the backend MCP server behind it has finished registering, and the "+
 				"assertion's short expiry must not be spent waiting on that warm-up")
@@ -437,10 +437,19 @@ func mintAssertion(oidcLocalPort int, params url.Values) string {
 // tryRequestJWTBearerGrant POSTs the jwt-bearer grant to endpoint's
 // /oauth/token and returns the raw status and body.
 func tryRequestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte, error) {
+	return tryRequestJWTBearerGrantWithScope(endpoint, assertion, resource, "")
+}
+
+// tryRequestJWTBearerGrantWithScope is tryRequestJWTBearerGrant that sends a
+// scope parameter when scope is non-empty.
+func tryRequestJWTBearerGrantWithScope(endpoint, assertion, resource, scope string) (int, []byte, error) {
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		"assertion":  {assertion},
 		"resource":   {resource},
+	}
+	if scope != "" {
+		form.Set("scope", scope)
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint+"/oauth/token", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -455,6 +464,15 @@ func tryRequestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte
 func requestJWTBearerGrant(endpoint, assertion, resource string) (int, []byte) {
 	ginkgo.GinkgoHelper()
 	status, body, err := tryRequestJWTBearerGrant(endpoint, assertion, resource)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return status, body
+}
+
+// requestJWTBearerGrantWithScope is tryRequestJWTBearerGrantWithScope that
+// fails the spec on a transport error.
+func requestJWTBearerGrantWithScope(endpoint, assertion, resource, scope string) (int, []byte) {
+	ginkgo.GinkgoHelper()
+	status, body, err := tryRequestJWTBearerGrantWithScope(endpoint, assertion, resource, scope)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	return status, body
 }
@@ -477,7 +495,7 @@ func doRaw(req *http.Request) (int, []byte, error) {
 // middleware before it reaches the backend, so this shows that the proxy and
 // the port-forward are up, not that the backend is ready. description is the
 // failure message.
-func requireMCPRouteReachable(endpoint string, timeout, pollInterval time.Duration, description string) {
+func requireMCPRouteReachable(endpoint, description string) {
 	ginkgo.GinkgoHelper()
 	gomega.Eventually(func() error {
 		resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(endpoint + "/mcp")
@@ -485,8 +503,14 @@ func requireMCPRouteReachable(endpoint string, timeout, pollInterval time.Durati
 			return err
 		}
 		return resp.Body.Close()
-	}, timeout, pollInterval).Should(gomega.Succeed(), description)
+	}, mcpRouteReachableTimeout, mcpRouteReachablePoll).Should(gomega.Succeed(), description)
 }
+
+// mcpRouteReachableTimeout and mcpRouteReachablePoll bound requireMCPRouteReachable.
+const (
+	mcpRouteReachableTimeout = 5 * time.Minute
+	mcpRouteReachablePoll    = 2 * time.Second
+)
 
 // createAuthServerKeySecrets creates the RSA signing-key Secret (key
 // "private-key") and the HMAC Secret (key "hmac") an embedded auth server

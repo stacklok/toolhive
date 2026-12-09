@@ -485,6 +485,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -1789,6 +1805,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -6898,6 +6930,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -8202,6 +8250,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.

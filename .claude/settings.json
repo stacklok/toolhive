@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "f=$(jq -r '.tool_input.file_path // empty' 2>/dev/null); case \"$f\" in \"$CLAUDE_PROJECT_DIR\"/*.go) ;; *) exit 0 ;; esac; case \"$f\" in */testdata/*|*/mocks/*|*/vendor/*|*.pb.go|*/zz_generated*.go) exit 0 ;; esac; cd \"$CLAUDE_PROJECT_DIR\" && { golangci-lint fmt \"$f\" >/dev/null 2>&1; addlicense -f .github/license-header.txt \"$f\" >/dev/null 2>&1; }; exit 0"
+            "command": "in=$(cat); if ! command -v jq >/dev/null 2>&1; then case \"$in\" in *'.go\"'*) echo \"format hook: jq not found, so gofmt and addlicense did not run\" >&2; exit 1 ;; esac; exit 0; fi; f=$(printf %s \"$in\" | jq -r '.tool_input.file_path // empty' | tr '\\\\' /); d=$(printf %s \"$CLAUDE_PROJECT_DIR\" | tr '\\\\' /); case \"$f\" in \"$d\"/*.go) ;; *) exit 0 ;; esac; case \"$f\" in */testdata/*|*/mocks/*|*/vendor/*|*.pb.go|*/zz_generated*.go) exit 0 ;; esac; cd \"$CLAUDE_PROJECT_DIR\" && { golangci-lint fmt \"$f\" >/dev/null 2>&1; addlicense -f .github/license-header.txt \"$f\" >/dev/null 2>&1; }; exit 0"
           }
         ]
       }

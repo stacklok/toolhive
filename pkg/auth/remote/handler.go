@@ -768,7 +768,7 @@ func (h *Handler) tryDiscoverFromResourceMetadata(
 
 // maxAuthorizationServers bounds how many entries of a protected resource's
 // authorization_servers list are tried. The list is server-supplied and each
-// entry costs up to two discovery requests, so an unbounded list could hold up
+// entry costs up to four discovery requests, so an unbounded list could hold up
 // the start of sign-in for minutes.
 const maxAuthorizationServers = 5
 

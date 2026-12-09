@@ -155,6 +155,78 @@ func TestHandler_TryRestoreFromCachedTokens(t *testing.T) {
 		assert.Equal(t, prmServer.URL, receivedResource)
 	})
 
+	t.Run("upgrade from realm issuer A to PRM issuer B rejects cached token bound to A for one-time re-login", func(t *testing.T) {
+		t.Parallel()
+
+		var tokenHits atomic.Int32
+		makeAS := func() *httptest.Server {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration":
+					_, err := w.Write([]byte(`{` +
+						`"issuer":"` + srv.URL + `",` +
+						`"authorization_endpoint":"` + srv.URL + `/oauth/authorize",` +
+						`"token_endpoint":"` + srv.URL + `/oauth/token",` +
+						`"jwks_uri":"` + srv.URL + `/.well-known/jwks.json",` +
+						`"scopes_supported":["openid","offline_access"],` +
+						`"grant_types_supported":["authorization_code","refresh_token"]` +
+						`}`))
+					require.NoError(t, err)
+				case "/oauth/token":
+					tokenHits.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			return srv
+		}
+
+		realmIssuerA := makeAS()
+		prmIssuerB := makeAS()
+
+		prmServer := createMockResourceMetadataServerWithScopes(t, []string{prmIssuerB.URL}, []string{"openid"})
+		t.Cleanup(prmServer.Close)
+
+		// Previously cached refresh token was bound to the old realm issuer A.
+		cachedToken, err := encodeCachedRefreshToken("old-realm-refresh-token", realmIssuerA.URL, realmIssuerA.URL+"/oauth/token")
+		require.NoError(t, err)
+
+		ctrl := gomock.NewController(t)
+		provider := secretmocks.NewMockProvider(ctrl)
+		provider.EXPECT().GetSecret(gomock.Any(), "refresh-token-ref").Return(cachedToken, nil)
+
+		handler := &Handler{
+			config: &Config{
+				CachedClientID:        "old-dcr-client",
+				CachedRefreshTokenRef: "refresh-token-ref",
+			},
+			secretProvider: provider,
+		}
+
+		authInfo := &discovery.AuthInfo{
+			Type:             "Bearer",
+			Realm:            realmIssuerA.URL,
+			ResourceMetadata: prmServer.URL + resourceMetadataPath,
+		}
+		issuer, scopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+			t.Context(), authInfo, prmServer.URL,
+		)
+		require.NoError(t, err)
+		assert.Equal(t, prmIssuerB.URL, issuer, "PRM issuer B must take precedence over realm issuer A")
+
+		// Cached restore must refuse the issuer-A token against issuer B without
+		// redeeming it, so Authenticate clears cached session state and runs a
+		// one-time fresh login against issuer B.
+		tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), issuer, scopes, authServerInfo, allowPrivateIPs)
+		require.Error(t, err)
+		assert.Nil(t, tokenSource)
+		assert.Zero(t, tokenHits.Load(), "mismatched cached refresh token must never be sent to either token endpoint")
+	})
+
 	tests := []struct {
 		name             string
 		envelopeIssuer   string

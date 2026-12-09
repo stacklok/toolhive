@@ -653,19 +653,29 @@ func (h *Handler) discoverIssuerAndScopes(
 	// Priority 2: Fetch from resource metadata (RFC 9728).
 	// Per MCP authorization and RFC 9728, resource_metadata takes precedence over
 	// WWW-Authenticate realm because it provides authoritative authorization_servers
-	// and scopes_supported. Validate PRM resource against remoteURL (the resource
-	// ToolHive contacted per RFC 9728 §3.3), keeping h.config.Resource solely for
-	// the RFC 8707 resource indicator. A resource identity mismatch is a hard error
-	// and must not fall back silently to realm.
+	// and scopes_supported. Accept PRM resource matching remoteURL (the endpoint
+	// ToolHive contacted per RFC 9728 §3.3) or an explicit h.config.Resource
+	// override (supporting port-forwards, ingresses, or alternate hostnames while
+	// keeping RFC 8707 audiences such as origin-only or api:// URIs working).
+	// A resource identity mismatch is a hard error and must not fall back silently
+	// to realm.
 	if authInfo.ResourceMetadata != "" {
+		expectedResources := []string{remoteURL}
+		if h.config.Resource != "" {
+			expectedResources = append(expectedResources, h.config.Resource)
+		}
 		issuer, scopes, authServerInfo, err := h.tryDiscoverFromResourceMetadata(
-			ctx, authInfo.ResourceMetadata, remoteURL, challengeScopes, blockPrivateIPs,
+			ctx, authInfo.ResourceMetadata, expectedResources, challengeScopes, blockPrivateIPs,
 		)
 		if err == nil {
 			return issuer, scopes, authServerInfo, allowPrivateIPs, nil
 		}
 		if errors.Is(err, discovery.ErrResourceMismatch) {
-			return "", nil, nil, false, err
+			return "", nil, nil, false, fmt.Errorf(
+				"%w (if connecting through a proxy, ingress, or alternate hostname, "+
+					"set --remote-auth-resource to the server's expected resource URI or configure --remote-auth-issuer)",
+				err,
+			)
 		}
 		slog.Debug("Resource metadata discovery failed, falling back to realm or well-known discovery", "error", err)
 	}
@@ -708,13 +718,13 @@ func (h *Handler) discoverIssuerAndScopes(
 func (h *Handler) tryDiscoverFromResourceMetadata(
 	ctx context.Context,
 	resourceMetadataURL string,
-	expectedResource string,
+	expectedResources []string,
 	challengeScopes []string,
 	blockPrivateIPs bool,
 ) (string, []string, *discovery.AuthServerInfo, error) {
 	slog.Debug("Fetching resource metadata", "url", resourceMetadataURL)
 
-	metadata, err := discovery.FetchResourceMetadata(ctx, resourceMetadataURL, expectedResource, blockPrivateIPs)
+	metadata, err := discovery.FetchResourceMetadata(ctx, resourceMetadataURL, blockPrivateIPs, expectedResources...)
 	if err != nil {
 		if errors.Is(err, discovery.ErrResourceMismatch) {
 			return "", nil, nil, err
@@ -845,9 +855,13 @@ func (h *Handler) resolveBaseScopes(challengeScopes, fallbackScopes []string) []
 // token refresh (tryRestoreFromCachedTokens), so upgrading ToolHive does not
 // widen an existing cached grant on refresh (RFC 6749 §6).
 //
-// Note: strict OIDC Core §11 servers may also require prompt=consent (which
-// operators can pass via --remote-auth-oauth-params prompt=consent) before
-// issuing a refresh token even when offline_access is requested.
+// Note: strict OIDC Core §11 servers may also require prompt=consent before
+// issuing a refresh token even when offline_access is requested. Operators can
+// configure oauth_params (for example {"prompt": "consent"}) via registry
+// oauth_config or the API's oauth_params field when endpoints are configured
+// or discovered from authorization server metadata / DCR (there is no CLI flag
+// for oauth_params today, and the OIDC-discovery fallback in
+// CreateOAuthConfigFromOIDC does not forward OAuthParams).
 func (h *Handler) augmentScopesForFreshAuth(
 	baseScopes []string,
 	authServerInfo *discovery.AuthServerInfo,

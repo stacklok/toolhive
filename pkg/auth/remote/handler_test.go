@@ -4,12 +4,14 @@
 package remote
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,7 +26,7 @@ import (
 )
 
 const (
-	resourceMetadataPath = "/.well-known/resource-metadata"
+	resourceMetadataPath = "/.well-known/oauth-protected-resource"
 )
 
 func TestDiscoverIssuerAndScopes(t *testing.T) {
@@ -49,7 +51,7 @@ func TestDiscoverIssuerAndScopes(t *testing.T) {
 			expectError:    false,
 		},
 
-		// Priority 2: Realm-derived issuer
+		// Priority 3: Realm-derived issuer (when resource_metadata is absent or fails)
 		{
 			name:   "valid realm URL derives issuer",
 			config: &Config{},
@@ -75,7 +77,7 @@ func TestDiscoverIssuerAndScopes(t *testing.T) {
 			expectError:    false,
 		},
 
-		// Priority 3: Resource metadata
+		// Priority 2: Resource metadata (preferred over realm per RFC 9728)
 		// These tests use dynamic setup to create properly linked servers
 		{
 			name:   "valid resource metadata",
@@ -678,7 +680,7 @@ func TestTryDiscoverFromResourceMetadata_EmptyScopes(t *testing.T) {
 
 			// Call tryDiscoverFromResourceMetadata
 			issuer, scopes, authServerInfo, err := handler.tryDiscoverFromResourceMetadata(
-				ctx, metadataURL, metadataServer.URL, nil, false,
+				ctx, metadataURL, []string{metadataServer.URL}, nil, false,
 			)
 
 			// Verify results
@@ -1802,6 +1804,7 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			t.Parallel()
 
 			asServer := createMockAuthServerWithMetadata(t, tc.asScopes, tc.asGrantTypes)
+			var realmShadowAS *httptest.Server
 
 			var (
 				prmServer *httptest.Server
@@ -1826,8 +1829,9 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 					// Realm points to our working AS so realm path succeeds.
 					authInfo.Realm = asServer.URL
 				} else {
-					// Valid HTTPS realm URL that must NOT shadow resource_metadata.
-					authInfo.Realm = "https://realm-should-not-win.example.com"
+					// Working distinct AS in realm that must NOT shadow resource_metadata.
+					realmShadowAS = createMockAuthServerWithMetadata(t, []string{"realm:only"}, []string{"authorization_code"})
+					authInfo.Realm = realmShadowAS.URL
 				}
 			}
 
@@ -1847,6 +1851,15 @@ func TestDiscoverIssuerAndScopes_ResourceMetadataPriorityAndOfflineAccess(t *tes
 			)
 			require.NoError(t, err)
 			assert.Equal(t, asServer.URL, issuer, "expected issuer from authorization server")
+			if tc.wantIssuerFromPRM {
+				require.True(t, tc.includePRM && !tc.prmFails, "test case expects PRM issuer")
+				if realmShadowAS != nil {
+					assert.NotEqual(t, realmShadowAS.URL, issuer, "PRM issuer must take precedence over realm issuer")
+				}
+			} else {
+				assert.False(t, tc.includePRM && !tc.prmFails && !tc.useConfiguredIss,
+					"test case did not expect PRM issuer")
+			}
 			assert.Equal(t, tc.wantBaseScopes, baseScopes, "base scopes mismatch")
 			require.NotNil(t, authServerInfo)
 			assert.Equal(t, tc.asScopes, authServerInfo.ScopesSupported)
@@ -1909,17 +1922,51 @@ func TestDiscoverIssuerAndScopes_ResourceMismatchIsHardError(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, discovery.ErrResourceMismatch)
+	assert.Contains(t, err.Error(), "--remote-auth-resource")
+	assert.Contains(t, err.Error(), "--remote-auth-issuer")
 	assert.Empty(t, issuer)
 	assert.Nil(t, scopes)
 	assert.Nil(t, authServerInfo)
+
+	t.Run("missing resource field in PRM is also a hard error without realm fallback", func(t *testing.T) {
+		t.Parallel()
+
+		missingResourceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == resourceMetadataPath {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"authorization_servers": []string{asServer.URL},
+					"scopes_supported":      []string{"admin:write"},
+				})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(missingResourceServer.Close)
+
+		ai := &discovery.AuthInfo{
+			Type:             "Bearer",
+			Realm:            asServer.URL,
+			ResourceMetadata: missingResourceServer.URL + resourceMetadataPath,
+		}
+		iss, sc, info, _, discoverErr := NewHandler(&Config{}).discoverIssuerAndScopes(
+			t.Context(), ai, missingResourceServer.URL+"/api-a/mcp",
+		)
+		require.Error(t, discoverErr)
+		assert.ErrorIs(t, discoverErr, discovery.ErrResourceMismatch)
+		assert.Empty(t, iss)
+		assert.Nil(t, sc)
+		assert.Nil(t, info)
+	})
 }
 
 // TestDiscoverIssuerAndScopes_ExplicitResourceOverrideValidatesAgainstRemoteURL
-// verifies that --remote-auth-resource (RFC 8707 resource indicator) does not
-// override RFC 9728 §3.3 PRM resource validation: when the operator targets
-// https://host/api and passes --remote-auth-resource https://host, a PRM with
-// resource="https://host/api" still validates against remoteURL while
-// flowConfig.Resource keeps the explicit override.
+// verifies that PRM resource validation accepts either remoteURL or a non-empty
+// --remote-auth-resource, so:
+//   - origin-only or non-HTTP RFC 8707 audiences still succeed when PRM matches remoteURL,
+//   - port-forward / alternate-hostname setups succeed when --remote-auth-resource
+//     matches the PRM's published resource URI,
+//   - flowConfig.Resource preserves the explicit RFC 8707 override.
 func TestDiscoverIssuerAndScopes_ExplicitResourceOverrideValidatesAgainstRemoteURL(t *testing.T) {
 	t.Parallel()
 
@@ -1929,39 +1976,70 @@ func TestDiscoverIssuerAndScopes_ExplicitResourceOverrideValidatesAgainstRemoteU
 		[]string{"authorization_code", "refresh_token"},
 	)
 
-	var mcpServer *httptest.Server
-	mcpServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == resourceMetadataPath {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"resource":              mcpServer.URL + "/api",
-				"authorization_servers": []string{asServer.URL},
-				"scopes_supported":      []string{"openid"},
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(mcpServer.Close)
-
-	authInfo := &discovery.AuthInfo{
-		Type:             "Bearer",
-		ResourceMetadata: mcpServer.URL + resourceMetadataPath,
+	tests := []struct {
+		name           string
+		prmResource    func(serverURL string) string
+		configResource func(serverURL string) string
+		remotePath     string
+	}{
+		{
+			name:           "origin-only --remote-auth-resource succeeds when PRM matches remoteURL",
+			prmResource:    func(u string) string { return u + "/api" },
+			configResource: func(u string) string { return u },
+			remotePath:     "/api",
+		},
+		{
+			name:           "vendor api:// audience succeeds when PRM matches remoteURL",
+			prmResource:    func(u string) string { return u + "/api" },
+			configResource: func(string) string { return "api://vendor-mcp-audience" },
+			remotePath:     "/api",
+		},
+		{
+			name:           "port-forward remoteURL succeeds when --remote-auth-resource matches PRM resource",
+			prmResource:    func(string) string { return "https://mcp.internal.example/mcp" },
+			configResource: func(string) string { return "https://mcp.internal.example/mcp" },
+			remotePath:     "/mcp",
+		},
 	}
 
-	// Operator configured a broader RFC 8707 resource indicator (origin only)
-	// while targeting the /api endpoint.
-	handler := NewHandler(&Config{Resource: mcpServer.URL})
-	issuer, baseScopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
-		t.Context(), authInfo, mcpServer.URL+"/api",
-	)
-	require.NoError(t, err)
-	assert.Equal(t, asServer.URL, issuer)
-	assert.Equal(t, []string{"openid"}, baseScopes)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	flowConfig := handler.buildOAuthFlowConfig(baseScopes, authServerInfo, allowPrivateIPs)
-	assert.Equal(t, mcpServer.URL, flowConfig.Resource,
-		"explicit RFC 8707 resource override must still be preserved on OAuthFlowConfig")
+			var mcpServer *httptest.Server
+			mcpServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == resourceMetadataPath {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"resource":              tc.prmResource(mcpServer.URL),
+						"authorization_servers": []string{asServer.URL},
+						"scopes_supported":      []string{"openid"},
+					})
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(mcpServer.Close)
+
+			authInfo := &discovery.AuthInfo{
+				Type:             "Bearer",
+				ResourceMetadata: mcpServer.URL + resourceMetadataPath,
+			}
+
+			cfgRes := tc.configResource(mcpServer.URL)
+			handler := NewHandler(&Config{Resource: cfgRes})
+			issuer, baseScopes, authServerInfo, allowPrivateIPs, err := handler.discoverIssuerAndScopes(
+				t.Context(), authInfo, mcpServer.URL+tc.remotePath,
+			)
+			require.NoError(t, err)
+			assert.Equal(t, asServer.URL, issuer)
+			assert.Equal(t, []string{"openid"}, baseScopes)
+
+			flowConfig := handler.buildOAuthFlowConfig(baseScopes, authServerInfo, allowPrivateIPs)
+			assert.Equal(t, cfgRes, flowConfig.Resource,
+				"explicit RFC 8707 resource override must still be preserved on OAuthFlowConfig")
+		})
+	}
 }
 
 // TestDiscoverIssuerAndScopes_SSRFInvariantsPreserved verifies that prioritizing
@@ -2069,6 +2147,182 @@ func TestAugmentScopesForFreshAuth(t *testing.T) {
 			got, autoAdded := handler.augmentScopesForFreshAuth(tc.baseScopes, tc.authServerInfo)
 			assert.Equal(t, tc.want, got)
 			assert.Equal(t, tc.wantAutoAdded, autoAdded)
+		})
+	}
+}
+
+// TestAuthenticate_AuthorizeURLScopes drives Handler.Authenticate end-to-end
+// (detection -> PRM -> AS discovery -> performOAuthFlow -> DCR -> oauth.Flow)
+// and inspects the actual authorize URL scope query parameter emitted by the
+// OAuth flow. This verifies the live wiring for:
+//   - auto-appending offline_access for DCR clients,
+//   - NOT auto-appending offline_access for pre-registered clients,
+//   - stripping only auto-added offline_access when DCR omits it from its
+//     RFC 7591 registration response while preserving other requested scopes.
+//
+//nolint:paralleltest // redirects process-wide os.Stderr to capture the printed authorize URL
+func TestAuthenticate_AuthorizeURLScopes(t *testing.T) {
+	tests := []struct {
+		name               string
+		clientID           string
+		prmScopes          []string
+		dcrRespScope       string
+		wantDCRReqScope    string
+		wantAuthorizeScope string
+	}{
+		{
+			name:               "DCR client requests PRM scope plus auto-added offline_access on authorize URL",
+			prmScopes:          []string{"openid"},
+			dcrRespScope:       "openid offline_access",
+			wantDCRReqScope:    "openid offline_access",
+			wantAuthorizeScope: "openid offline_access",
+		},
+		{
+			name:               "pre-registered client omits auto-added offline_access on authorize URL",
+			clientID:           "pre-registered-client",
+			prmScopes:          []string{"openid"},
+			wantAuthorizeScope: "openid",
+		},
+		{
+			name:               "DCR server omitting auto-added offline_access strips only offline_access on authorize URL",
+			prmScopes:          []string{"openid", "mcp:read"},
+			dcrRespScope:       "openid",
+			wantDCRReqScope:    "openid mcp:read offline_access",
+			wantAuthorizeScope: "openid mcp:read",
+		},
+	}
+
+	for _, tc := range tests {
+		//nolint:paralleltest // shares process-wide os.Stderr capture with parent test
+		t.Run(tc.name, func(t *testing.T) {
+			var gotDCRScope atomic.Value
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/mcp":
+					w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+resourceMetadataPath+`"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				case resourceMetadataPath:
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"resource":              server.URL + "/mcp",
+						"authorization_servers": []string{server.URL},
+						"scopes_supported":      tc.prmScopes,
+					})
+				case "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"issuer":                                server.URL,
+						"authorization_endpoint":                server.URL + "/authorize",
+						"token_endpoint":                        server.URL + "/token",
+						"registration_endpoint":                 server.URL + "/register",
+						"jwks_uri":                              server.URL + "/jwks",
+						"code_challenge_methods_supported":      []string{"S256"},
+						"scopes_supported":                      []string{"openid", "mcp:read", "offline_access"},
+						"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
+						"response_types_supported":              []string{"code"},
+						"token_endpoint_auth_methods_supported": []string{"none"},
+					})
+				case "/register":
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					if s, ok := body["scope"].(string); ok {
+						gotDCRScope.Store(s)
+					}
+					resp := map[string]any{
+						"client_id":                  "dcr-client-id",
+						"token_endpoint_auth_method": "none",
+						"redirect_uris":              body["redirect_uris"],
+					}
+					if tc.dcrRespScope != "" {
+						resp["scope"] = tc.dcrRespScope
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(resp)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			callbackPort := networking.FindAvailable()
+			require.NotZero(t, callbackPort)
+
+			// Capture the authorize URL printed to os.Stderr when SkipBrowser is true.
+			origStderr := os.Stderr
+			rPipe, wPipe, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stderr = wPipe
+
+			authURLCh := make(chan string, 1)
+			scanDone := make(chan struct{})
+			go func() {
+				defer close(scanDone)
+				const prefix = "Please open this URL in your browser: "
+				scanner := bufio.NewScanner(rPipe)
+				for scanner.Scan() {
+					line := scanner.Text()
+					if idx := strings.Index(line, prefix); idx != -1 {
+						select {
+						case authURLCh <- strings.TrimSpace(line[idx+len(prefix):]):
+						default:
+						}
+					}
+				}
+			}()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			handler := NewHandler(&Config{
+				ClientID:     tc.clientID,
+				CallbackPort: callbackPort,
+				SkipBrowser:  true,
+				Timeout:      10 * time.Second,
+			})
+
+			authDone := make(chan error, 1)
+			go func() {
+				_, authErr := handler.Authenticate(ctx, server.URL+"/mcp")
+				authDone <- authErr
+			}()
+
+			var capturedAuthURL string
+			select {
+			case capturedAuthURL = <-authURLCh:
+			case authErr := <-authDone:
+				cancel()
+				os.Stderr = origStderr
+				_ = wPipe.Close()
+				<-scanDone
+				_ = rPipe.Close()
+				t.Fatalf("Authenticate returned before emitting authorize URL: %v", authErr)
+			case <-time.After(10 * time.Second):
+				cancel()
+				<-authDone
+				os.Stderr = origStderr
+				_ = wPipe.Close()
+				<-scanDone
+				_ = rPipe.Close()
+				t.Fatal("timed out waiting for authorize URL")
+			}
+
+			// Cancel the waiting callback server and cleanly restore os.Stderr.
+			cancel()
+			<-authDone
+			os.Stderr = origStderr
+			_ = wPipe.Close()
+			<-scanDone
+			_ = rPipe.Close()
+
+			parsed, err := url.Parse(capturedAuthURL)
+			require.NoError(t, err, "captured authorize URL must parse: %q", capturedAuthURL)
+			assert.Equal(t, tc.wantAuthorizeScope, parsed.Query().Get("scope"),
+				"authorize URL scope query parameter mismatch")
+
+			if tc.wantDCRReqScope != "" {
+				dcrScope, _ := gotDCRScope.Load().(string)
+				assert.Equal(t, tc.wantDCRReqScope, dcrScope, "DCR registration scope mismatch")
+			}
 		})
 	}
 }

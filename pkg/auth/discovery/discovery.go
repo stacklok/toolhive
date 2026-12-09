@@ -455,21 +455,22 @@ func DeriveIssuerFromURL(remoteURL string) string {
 	return issuer
 }
 
-// ExtractParameter extracts a parameter value from an authentication header
-// Handles both quoted and unquoted values according to RFC 2617 and RFC 6750
+// ExtractParameter extracts a parameter value from an authentication header.
+// Handles both quoted and unquoted values according to RFC 2617 and RFC 6750,
+// matching parameter names only outside double-quoted values and at parameter
+// boundaries (start of string or after a comma or whitespace).
 func ExtractParameter(params, paramName string) string {
-	// Parameters can be separated by comma or space
-	// Handle both paramName=value and paramName="value" formats
+	if paramName == "" {
+		return ""
+	}
 
-	// First try to find the parameter with equals sign
-	searchStr := paramName + "="
-	idx := strings.Index(params, searchStr)
+	idx := findParameterIndex(params, paramName)
 	if idx == -1 {
 		return ""
 	}
 
 	// Extract the value after the equals sign
-	valueStart := idx + len(searchStr)
+	valueStart := idx + len(paramName) + 1
 	if valueStart >= len(params) {
 		return ""
 	}
@@ -504,6 +505,41 @@ func ExtractParameter(params, paramName string) string {
 	}
 
 	return strings.TrimSpace(remainder[:endIdx])
+}
+
+// findParameterIndex locates the starting index of paramName+"=" in params,
+// ignoring occurrences inside double-quoted values and requiring paramName to
+// appear at the start of params or immediately after a comma or whitespace.
+func findParameterIndex(params, paramName string) int {
+	searchStr := paramName + "="
+	inQuotes := false
+	escaped := false
+
+	for i := 0; i < len(params); i++ {
+		ch := params[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			continue
+		}
+		if (i == 0 || params[i-1] == ',' || params[i-1] == ' ' || params[i-1] == '\t') &&
+			strings.HasPrefix(params[i:], searchStr) {
+			return i
+		}
+	}
+	return -1
 }
 
 // DeriveIssuerFromRealm attempts to derive the OAuth issuer from the realm parameter
@@ -1192,9 +1228,10 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 // FetchResourceMetadata fetches RFC 9728 protected-resource metadata from a
 // server-supplied URL.
 //
-// When expectedResource is non-empty, the document's "resource" field is
-// validated against expectedResource per RFC 9728 §3.3 before the metadata is
-// returned; a mismatch returns an error wrapping ErrResourceMismatch.
+// The document's "resource" field must be non-empty, and when one or more
+// non-empty expectedResources are provided it must match at least one of them
+// per RFC 9728 §3.3 before the metadata is returned; a missing or non-matching
+// resource returns an error wrapping ErrResourceMismatch.
 //
 // The metadataURL originates from untrusted remote-server discovery (the
 // WWW-Authenticate resource_metadata parameter), so the client refuses
@@ -1206,8 +1243,8 @@ func newResourceMetadataTransport(blockPrivateIPs bool) *http.Transport {
 func FetchResourceMetadata(
 	ctx context.Context,
 	metadataURL string,
-	expectedResource string,
 	blockPrivateIPs bool,
+	expectedResources ...string,
 ) (*oauthproto.RFC9728AuthInfo, error) {
 	if metadataURL == "" {
 		return nil, fmt.Errorf("metadata URL is empty")
@@ -1267,17 +1304,47 @@ func FetchResourceMetadata(
 		return nil, fmt.Errorf("failed to parse metadata: %w", err)
 	}
 
-	// RFC 9728 Section 3.3: Validate that the resource value is present and
-	// matches the expected resource before exposing any metadata fields.
-	if metadata.Resource == "" {
-		return nil, fmt.Errorf("metadata missing required 'resource' field")
-	}
-	if expectedResource != "" && !resourceMatches(expectedResource, metadata.Resource) {
-		return nil, fmt.Errorf("%w: metadata resource %q does not match %q",
-			ErrResourceMismatch, metadata.Resource, expectedResource)
+	if err := validateResourceMetadata(parsedURL, &metadata, expectedResources); err != nil {
+		return nil, err
 	}
 
 	return &metadata, nil
+}
+
+// validateResourceMetadata enforces RFC 9728 §3.3 on a parsed metadata document.
+func validateResourceMetadata(
+	parsedURL *url.URL,
+	metadata *oauthproto.RFC9728AuthInfo,
+	expectedResources []string,
+) error {
+	if metadata.Resource == "" {
+		return fmt.Errorf("%w: metadata missing required 'resource' field", ErrResourceMismatch)
+	}
+	var targets []string
+	for _, r := range expectedResources {
+		if r != "" {
+			targets = append(targets, r)
+		}
+	}
+	allowRootMatch := isRootWellKnownResourceMetadataURL(parsedURL)
+	if len(targets) > 0 && !matchesAnyExpectedResource(targets, metadata.Resource, allowRootMatch) {
+		return fmt.Errorf("%w: metadata resource %q does not match %v",
+			ErrResourceMismatch, metadata.Resource, targets)
+	}
+	return nil
+}
+
+func isRootWellKnownResourceMetadataURL(u *url.URL) bool {
+	return u != nil && strings.TrimSuffix(u.Path, "/") == "/.well-known/oauth-protected-resource"
+}
+
+func matchesAnyExpectedResource(expectedResources []string, metadataResource string, allowRootMatch bool) bool {
+	for _, expected := range expectedResources {
+		if resourceMatches(expected, metadataResource, allowRootMatch) {
+			return true
+		}
+	}
+	return false
 }
 
 // removeScope returns a copy of scopes with all occurrences of target removed,
@@ -1295,12 +1362,11 @@ func removeScope(scopes []string, target string) []string {
 // resourceMatches reports whether metadataResource identifies expectedResource
 // per RFC 9728 §3.3 and MCP canonical resource URI rules: scheme and host/port
 // must match (normalizing case and default ports 80/443), metadataResource must
-// not carry a fragment or ".." path segments, and metadataResource's path must
-// equal expectedResource's path or be a path-segment prefix of it (so a
-// root-level PRM with resource="https://host" covers "https://host/api/mcp",
-// whereas sibling resources such as "https://host/other/mcp" or
-// "https://host/api2" are rejected).
-func resourceMatches(expectedResource, metadataResource string) bool {
+// not carry a fragment or ".." path segments, and paths must match (normalizing
+// a single trailing slash). As a deliberate trade-off for host-wide root PRMs
+// fetched from /.well-known/oauth-protected-resource, allowRootMatch permits an
+// origin-only metadataResource (empty path) to cover subpaths on the same host.
+func resourceMatches(expectedResource, metadataResource string, allowRootMatch bool) bool {
 	expURL, expScheme, expHost, ok := parseResourceURL(expectedResource)
 	if !ok {
 		return false
@@ -1315,7 +1381,7 @@ func resourceMatches(expectedResource, metadataResource string) bool {
 	if expScheme != metaScheme || expHost != metaHost {
 		return false
 	}
-	return resourcePathMatches(expURL, metaURL)
+	return resourcePathMatches(expURL, metaURL, allowRootMatch)
 }
 
 func parseResourceURL(raw string) (*url.URL, string, string, bool) {
@@ -1327,16 +1393,16 @@ func parseResourceURL(raw string) (*url.URL, string, string, bool) {
 	return u, scheme, normalizeResourceHost(scheme, u), true
 }
 
-func resourcePathMatches(expURL, metaURL *url.URL) bool {
+func resourcePathMatches(expURL, metaURL *url.URL, allowRootMatch bool) bool {
 	expPath := strings.TrimSuffix(expURL.Path, "/")
 	metaPath := strings.TrimSuffix(metaURL.Path, "/")
 	if metaURL.RawQuery != "" {
 		return metaPath == expPath && metaURL.RawQuery == expURL.RawQuery
 	}
-	if metaPath == "" || metaPath == expPath {
+	if metaPath == expPath {
 		return true
 	}
-	return strings.HasPrefix(expPath, metaPath+"/")
+	return allowRootMatch && metaPath == ""
 }
 
 func normalizeResourceHost(scheme string, u *url.URL) string {

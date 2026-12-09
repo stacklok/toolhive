@@ -6,9 +6,11 @@ package audit
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -53,12 +55,20 @@ func BackendInfoFromContext(ctx context.Context) (*BackendInfo, bool) {
 	return info, ok
 }
 
-// NewAuditLogger creates a new structured audit logger that writes to the specified writer.
+// NewAuditLogger creates a new structured audit logger that writes to the
+// specified writer, or to stdout when w is nil. It is toolhive-core's
+// audit.NewAuditLogger: its lines carry level AUDIT but no logger=audit key,
+// unlike the default logger of the Auditor and the WorkflowAuditor, and a
+// logger given with WithLogger does not replace it.
 func NewAuditLogger(w io.Writer) *slog.Logger {
 	return coreaudit.NewAuditLogger(w)
 }
 
 // Auditor handles audit logging for HTTP requests.
+//
+// It builds its events in identity mode by default, and in builder mode when
+// constructed with WithActorResolver; see WithActorResolver for the
+// difference.
 type Auditor struct {
 	config        *Config
 	auditLogger   *slog.Logger
@@ -67,46 +77,55 @@ type Auditor struct {
 	// subjectEnricher adds embedder-supplied subjects to each event; nil
 	// leaves events unchanged.
 	subjectEnricher SubjectEnricher
+	// builder is set in builder mode and nil in identity mode.
+	builder *eventBuilder
+	// refusalLimiter bounds the refusals of builder mode; nil writes each.
+	refusalLimiter *coreaudit.RefusalLimiter
 }
 
 // NewAuditorWithTransport creates a new Auditor with the given configuration and transport information.
 // opts set behavior that is configured from Go rather than the serialized Config,
-// such as WithSubjectEnricher.
+// such as WithSubjectEnricher, WithLogger and WithActorResolver.
+//
+// Without WithLogger the auditor writes to stdout, or to config.LogFile, and
+// every line carries level AUDIT and logger=audit. With WithLogger every event
+// goes to the caller's logger, and a config that sets LogFile is rejected.
 func NewAuditorWithTransport(config *Config, transportType string, opts ...Option) (*Auditor, error) {
-	var logWriter io.Writer = os.Stdout // default to stdout
-
-	if config != nil {
-		w, err := config.GetLogWriter()
-		if err != nil {
-			// Log error and fall back to stdout
-			slog.Error("failed to open audit log file, falling back to stdout",
-				"error", err)
-			return nil, err
-		}
-		logWriter = w
+	o := buildOptions(opts)
+	if config == nil {
+		config = DefaultConfig()
+	}
+	if o.refusalLimiter != nil && o.actorResolver == nil {
+		return nil, errors.New("WithRefusalLimiter needs WithActorResolver: an auditor in identity mode writes no refusals")
 	}
 
-	o := buildOptions(opts)
+	auditLogger, logWriter, err := auditLoggerFor(config, o.logger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create audit logger: %w", err)
+	}
 
 	return &Auditor{
 		config:          config,
-		auditLogger:     NewAuditLogger(logWriter),
+		auditLogger:     auditLogger,
 		transportType:   transportType,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
+		builder:         newEventBuilder(cmp.Or(config.Component, ComponentToolHive), o),
+		refusalLimiter:  o.refusalLimiter,
 	}, nil
 }
 
 // Close releases the auditor's log writer if it implements io.Closer. For a
 // log file this releases the auditor's handle; the file itself closes when the
-// last auditor writing to that path is closed.
+// last auditor writing to that path is closed. An auditor built with
+// WithLogger owns no writer, so Close releases nothing.
 // This should be called when the auditor is no longer needed to properly release resources.
 func (a *Auditor) Close() error {
 	return closeLogWriter(a.logWriter)
 }
 
 func closeLogWriter(logWriter io.Writer) error {
-	if logWriter == os.Stdout || logWriter == os.Stderr {
+	if logWriter == nil || logWriter == os.Stdout || logWriter == os.Stderr {
 		return nil
 	}
 
@@ -206,8 +225,10 @@ func (*Auditor) isMCPStreamOpenRequest(r *http.Request) bool {
 // (identity attached by an auth middleware running INSIDE audit), an
 // mcp.ParsedRequestHolder (parsed MCP data from a parser running INSIDE
 // audit), and an mcp.AuthzDenialMarker (refusals flagged by a check running
-// INSIDE audit: the authz middleware, or the vMCP's call binding). Each is
-// only injected when absent so nested auditors share carriers.
+// INSIDE audit: the token validator's 401s, the authz middleware's 400 and
+// policy 403s, and the vMCP's authorization gates and call binding; see
+// mcp.AuthzDenialMarker). Each is only injected when absent so nested
+// auditors share carriers.
 func ensureAuditContext(r *http.Request) *http.Request {
 	ctx := r.Context()
 	changed := false
@@ -234,9 +255,23 @@ func ensureAuditContext(r *http.Request) *http.Request {
 }
 
 // Middleware creates an HTTP middleware that logs audit events.
+//
+// Each event is logged with the request context the middleware was given, so it
+// carries only a request id set outside it. To record one, generate the id in a
+// middleware that wraps this one and store it with toolhive-core's
+// audit.ContextWithRequestID; it is then written to metadata.extra.request_id,
+// on the events of requests an inner middleware refused too. An id set inside
+// this middleware is never seen. The client's X-Request-ID header is never used
+// as that id; it is recorded separately, as the client's claim, in
+// source.extra.request_id.
 func (a *Auditor) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r = ensureAuditContext(r)
+
+		// Read the source now: inner middleware can rewrite the request
+		// headers (header forwarding sets configured ones), and the event must
+		// record what the request arrived with.
+		source := a.extractSource(r)
 
 		// Handle MCP stream opens (SSE endpoint, streamable GET) specially:
 		// these connections are long-lived, so instead of waiting for the
@@ -244,7 +279,7 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		// write. By then any inner auth middleware has run, so the event
 		// carries the authenticated identity (or records the 401/403 denial).
 		if a.isMCPStreamOpenRequest(r) {
-			sw := &streamOpenWriter{ResponseWriter: w, auditor: a, req: r}
+			sw := &streamOpenWriter{ResponseWriter: w, auditor: a, req: r, source: source}
 			// Deferred BEFORE ServeHTTP so a panic in an inner handler still
 			// produces the connection event during unwinding — some chains run
 			// the recovery middleware OUTSIDE audit (e.g. the vMCP Serve path),
@@ -300,10 +335,10 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					outcome = OutcomeFailure
 				}
-				a.logAuditEvent(r, rw, requestData, requestOversized, duration, outcome)
+				a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, outcome)
 				panic(rec)
 			}
-			a.logAuditEvent(r, rw, requestData, requestOversized, duration, "")
+			a.logAuditEvent(r, source, rw, requestData, requestOversized, duration, "")
 		}()
 
 		// Process the request
@@ -314,26 +349,16 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 // logAuditEvent creates and logs an audit event for the HTTP request.
 // When outcomeOverride is non-empty (e.g. a panic or aborted response), it
 // replaces the status-derived outcome so a cut-short 200 response is not
-// recorded as a success.
+// recorded as a success. source is the event source read when the request
+// entered the auditor.
 func (a *Auditor) logAuditEvent(
-	r *http.Request, rw *responseWriter, requestData []byte, requestOversized bool,
+	r *http.Request, source EventSource, rw *responseWriter, requestData []byte, requestOversized bool,
 	duration time.Duration, outcomeOverride string,
 ) {
 	// Determine event type based on the request
 	eventType := a.determineEventType(r)
 
-	// Determine outcome based on status code, unless overridden by a panic/abort
-	outcome := outcomeOverride
-	var denialReason string
-	if outcome == "" {
-		outcome = a.determineOutcome(rw.statusCode)
-
-		// A refusal flagged on the marker is a denial whatever its status: the
-		// authz middleware's 400 for a request it refuses before message-level
-		// authorization could run, which determineOutcome would map to a generic
-		// failure, or a vMCP call-binding refusal, which also names its reason.
-		outcome, denialReason = markedDenial(r, outcome)
-	}
+	outcome, refused, denialReason := a.requestOutcome(r, rw.statusCode, outcomeOverride)
 
 	// When HTTP status indicates success, check for JSON-RPC errors
 	// hidden inside HTTP 200 responses.
@@ -350,17 +375,9 @@ func (a *Auditor) logAuditEvent(
 		return
 	}
 
-	// Extract source information
-	source := a.extractSource(r)
-
-	// Extract subject information
-	subjects := a.extractSubjects(r, eventType)
-
-	// Determine component name
-	component := a.determineComponent(r)
-
-	// Create the audit event
-	event := NewAuditEvent(eventType, source, outcome, subjects, component)
+	// Create the audit event. Its subjects are set last: builder mode takes
+	// them from the actor instead.
+	event := NewAuditEvent(eventType, source, outcome, nil, a.determineComponent(r))
 
 	// Attach the RFC 8693 delegation chain, if the caller used a delegated token
 	event.WithDelegationChain(a.extractDelegationChain(r))
@@ -401,8 +418,40 @@ func (a *Auditor) logAuditEvent(
 	// Add request/response data if configured
 	a.addEventData(event, r, rw, requestData)
 
+	if a.builder != nil {
+		// The target id is the MCP resource id when there is one, otherwise
+		// the endpoint path.
+		a.logBuilt(r, event, cmp.Or(target[TargetKeyName], target[TargetKeyEndpoint]), refused, denialReason)
+		return
+	}
+
 	// Log the audit event
+	event.Subjects = a.extractSubjects(r, eventType)
 	event.LogTo(r.Context(), a.auditLogger, LevelAudit)
+}
+
+// requestOutcome returns the outcome for a request answered with statusCode,
+// unless outcomeOverride (a panic or aborted response) replaces it, and
+// whether a check inside the audit middleware marked it refused, with the
+// reason it gave.
+//
+// A refusal flagged on the marker is a denial whatever its status: a 401 or
+// 403 from a check inside the auditor (the token validator, an authorization
+// policy, the vMCP's call binding), or the authz middleware's 400 for a
+// request it refuses before message-level authorization could run, which
+// determineOutcome would map to a generic failure. mcp.AuthzDenialMarker lists
+// the checks that mark.
+func (a *Auditor) requestOutcome(
+	r *http.Request, statusCode int, outcomeOverride string,
+) (outcome string, refused bool, reason string) {
+	if outcomeOverride != "" {
+		return outcomeOverride, false, ""
+	}
+	refused, reason = markedRefusal(r)
+	if refused {
+		return OutcomeDenied, true, reason
+	}
+	return a.determineOutcome(statusCode), false, ""
 }
 
 // mcpMethodFor returns the parsed MCP method for the request, whether the
@@ -524,30 +573,52 @@ func (a *Auditor) extractSource(r *http.Request) EventSource {
 		source.Extra[SourceExtraKeyUserAgent] = userAgent
 	}
 
-	// Add request ID if available
+	// The client's X-Request-ID is recorded as its claim, like the user agent.
+	// Behind a proxy that forwards its own id in this header, it is the value
+	// that joins the event to the proxy's access log.
 	if requestID := r.Header.Get("X-Request-ID"); requestID != "" {
 		source.Extra[SourceExtraKeyRequestID] = requestID
+	}
+
+	// X-Forwarded-For is recorded as the client's claim too, never as
+	// source.value. A reader who knows how many hops their proxies append can
+	// read the client from the right end, so a long value keeps its tail.
+	if forwardedFor := forwardedForClaim(r.Header); forwardedFor != "" {
+		source.Extra[SourceExtraKeyForwardedFor] = forwardedFor
 	}
 
 	return source
 }
 
-// getClientIP extracts the client IP address from the request.
+// maxForwardedForLength caps the X-Forwarded-For value recorded in
+// source.extra, in bytes.
+const maxForwardedForLength = 512
+
+// forwardedForClaim returns the request's X-Forwarded-For entries, every
+// header line joined with ", ". A value over maxForwardedForLength keeps its
+// last bytes, starting at the first whole entry within them, since the
+// entries a trusted proxy appends are at the end.
+func forwardedForClaim(h http.Header) string {
+	value := strings.Join(h.Values("X-Forwarded-For"), ", ")
+	if len(value) <= maxForwardedForLength {
+		return value
+	}
+	tail := value[len(value)-maxForwardedForLength:]
+	if i := strings.IndexByte(tail, ','); i >= 0 {
+		return strings.TrimLeft(tail[i+1:], " ")
+	}
+	return tail
+}
+
+// getClientIP returns the address of the connection the request arrived on,
+// from RemoteAddr. Behind a proxy that is the proxy's address.
+//
+// X-Forwarded-For and X-Real-IP are never used here: a client can set both, so
+// they cannot be trusted as the source of an audit event. X-Forwarded-For is
+// recorded as the client's claim in source.extra.forwarded_for instead. To
+// find the original client behind a proxy that sets X-Request-ID, join the
+// event's source.extra.request_id to the proxy's access log.
 func (*Auditor) getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For header first
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Take the first IP in the list
-		if ips := strings.Split(xff, ","); len(ips) > 0 {
-			return strings.TrimSpace(ips[0])
-		}
-	}
-
-	// Check X-Real-IP header
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-
-	// Fall back to RemoteAddr
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
@@ -624,7 +695,7 @@ func extractDelegationChainFromIdentity(identity *auth.Identity, maxDepth int) *
 // dropped by this re-binding.
 func rebindDelegationChain(chain *coreaudit.DelegationChain, maxDepth int) *coreaudit.DelegationChain {
 	if maxDepth <= 0 {
-		maxDepth = auth.DefaultMaxDelegationDepth
+		maxDepth = coreaudit.DefaultMaxDelegationDepth
 	}
 	bound := *chain
 	if len(bound.Chain) > maxDepth {
@@ -755,6 +826,7 @@ func (a *Auditor) addMetadata(event *AuditEvent, r *http.Request, duration time.
 
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
+	stampRequestID(r.Context(), event)
 }
 
 // stampAdmittedAfterExpiry marks the event of a request whose access token the
@@ -800,6 +872,22 @@ func stampTraceContext(ctx context.Context, event *AuditEvent) {
 	}
 	event.Metadata.Extra[MetadataExtraKeyTraceID] = sc.TraceID().String()
 	event.Metadata.Extra[MetadataExtraKeySpanID] = sc.SpanID().String()
+}
+
+// stampRequestID records the request id ctx carries, set with toolhive-core's
+// audit.ContextWithRequestID, as metadata.extra.request_id. It adds nothing
+// when ctx carries none. The id is never taken from the request: the program
+// that embeds the auditor generates it. A client-sent X-Request-ID goes to
+// source.extra.request_id instead (see extractSource).
+func stampRequestID(ctx context.Context, event *AuditEvent) {
+	requestID, ok := coreaudit.RequestIDFromContext(ctx)
+	if !ok {
+		return
+	}
+	if event.Metadata.Extra == nil {
+		event.Metadata.Extra = make(map[string]any)
+	}
+	event.Metadata.Extra[MetadataExtraKeyRequestID] = requestID
 }
 
 // addEventData adds request/response data to the audit event if configured.
@@ -848,7 +936,9 @@ type streamOpenWriter struct {
 	http.ResponseWriter
 	auditor *Auditor
 	req     *http.Request
-	logged  bool
+	// source is the event source read when the request entered the auditor.
+	source EventSource
+	logged bool
 }
 
 func (sw *streamOpenWriter) WriteHeader(statusCode int) {
@@ -891,29 +981,22 @@ func (sw *streamOpenWriter) logOnce(statusCode int) {
 		return
 	}
 	sw.logged = true
-	sw.auditor.logSSEConnectionEvent(sw.req, statusCode)
+	sw.auditor.logSSEConnectionEvent(sw.req, sw.source, statusCode)
 }
 
 // logSSEConnectionEvent logs an audit event for SSE connection initiation.
-func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
+// source is the event source read when the request entered the auditor.
+func (a *Auditor) logSSEConnectionEvent(r *http.Request, source EventSource, statusCode int) {
 	// Honor the configured event-type filter, like logAuditEvent does.
 	if !a.config.ShouldAuditEvent(EventTypeSSEConnection) {
 		return
 	}
 
-	// Extract source information
-	source := a.extractSource(r)
-
-	// Extract subject information
-	subjects := a.extractSubjects(r, EventTypeSSEConnection)
-
-	// Determine component name
-	component := a.determineComponent(r)
-
 	// Create the audit event for SSE connection. A stream open refused by a
-	// check that marks its refusals is a denial with its reason.
-	outcome, denialReason := markedDenial(r, a.determineOutcome(statusCode))
-	event := NewAuditEvent(EventTypeSSEConnection, source, outcome, subjects, component)
+	// check that marks its refusals is a denial with its reason. Its subjects
+	// are set last: builder mode takes them from the actor instead.
+	outcome, refused, denialReason := a.requestOutcome(r, statusCode, "")
+	event := NewAuditEvent(EventTypeSSEConnection, source, outcome, nil, a.determineComponent(r))
 
 	// Attach the RFC 8693 delegation chain, if the caller used a delegated token
 	event.WithDelegationChain(a.extractDelegationChain(r))
@@ -936,17 +1019,69 @@ func (a *Auditor) logSSEConnectionEvent(r *http.Request, statusCode int) {
 	}
 	stampAdmittedAfterExpiry(r, event)
 	stampTraceContext(r.Context(), event)
+	stampRequestID(r.Context(), event)
+
+	if a.builder != nil {
+		a.logBuilt(r, event, r.URL.Path, refused, denialReason)
+		return
+	}
 
 	// Log the event
+	event.Subjects = a.extractSubjects(r, EventTypeSSEConnection)
 	event.LogTo(r.Context(), a.auditLogger, LevelAudit)
 }
 
-// markedDenial returns OutcomeDenied and the marked reason when a check inside
-// the audit middleware flagged the request as refused on its
-// mcp.AuthzDenialMarker, and outcome with no reason otherwise.
-func markedDenial(r *http.Request, outcome string) (string, string) {
+// markedRefusal reports whether a check inside the audit middleware flagged
+// the request as refused on its mcp.AuthzDenialMarker, and the reason it gave.
+func markedRefusal(r *http.Request) (bool, string) {
 	if marker, ok := mcp.AuthzDenialMarkerFromContext(r.Context()); ok && marker.Denied {
-		return OutcomeDenied, marker.Reason
+		return true, marker.Reason
 	}
-	return outcome, ""
+	return false, ""
+}
+
+// logBuilt logs event in builder mode. event was assembled by identity mode's
+// rules, without subjects; targetID is its target's id. refused reports
+// whether a check inside the audit middleware marked the request as refused,
+// and reason is the reason it gave.
+//
+// A refusal is built for the resolved actor, or for an anonymous one when
+// there is none, and written through the refusal limiter when there is one.
+// Any other event with no actor is built for an anonymous actor when the
+// request has no identity and failed with outcome error, and otherwise for no
+// actor, which the builder refuses and counts as no_actor. Every event but a
+// refusal is written directly to the auditor's logger.
+//
+// A build error writes nothing: the builder counts every event it fails to
+// build, and logging each would let callers flood the operator log.
+func (a *Auditor) logBuilt(r *http.Request, event *AuditEvent, targetID string, refused bool, reason string) {
+	identity, hasIdentity := identityFromRequest(r)
+	ctx := eventContext(r.Context(), identity, event.Type)
+	actor, hasActor := a.builder.actor(ctx)
+
+	if refused {
+		if !hasActor {
+			actor = coreaudit.NewAnonymousActor()
+		}
+		events, err := a.builder.newRefusal(ctx, event, targetID, actor, reason)
+		if err != nil {
+			return // counted by the builder; see the doc comment
+		}
+		if a.refusalLimiter != nil {
+			a.refusalLimiter.LogEvents(ctx, events)
+			return
+		}
+		coreaudit.LogEvents(ctx, a.auditLogger, events)
+		return
+	}
+
+	// The service failed before it could verify the caller.
+	if !hasActor && !hasIdentity && event.Outcome == OutcomeError {
+		actor = coreaudit.NewAnonymousActor()
+	}
+	events, err := a.builder.newEvent(ctx, event, targetID, actor)
+	if err != nil {
+		return // counted by the builder, as no_actor when there is no actor
+	}
+	coreaudit.LogEvents(ctx, a.auditLogger, events)
 }

@@ -294,15 +294,152 @@ The validated and normalized resource parameter is sent in both:
 
 ## Security Features
 
+### Private Network Targets
+
+Discovery fetches named by the remote server (the realm issuer,
+`resource_metadata`, `authorization_servers`, well-known metadata, dynamic
+client registration) and RFC 7592 client secret renewal refuse to connect to
+private, loopback and link-local addresses, unless the operator pointed
+ToolHive at an internal server. ToolHive treats the remote server as internal
+when:
+
+- the remote URL's host is `localhost` or a private, loopback or link-local IP
+  literal, or
+- the host name resolves only to such addresses, and the detection request
+  that received the `401` also connected to one. A name that resolves to any
+  public address, or a server that answered from a public address, does not
+  count, so a public server cannot opt in through its own DNS records.
+  This includes dual-stack hosts: an internal name with a private `A` record
+  and a global `AAAA` record is treated as public.
+
+Teredo addresses (`2001::/32`) and NAT64 local-use addresses outside
+`64:ff9b:1::/96` never make a remote internal. ToolHive cannot tell which IPv4
+address they stand for, so it refuses to dial them as private but does not
+trust them as internal either.
+
+**Internal identity providers need `--remote-auth-issuer`.** The exception
+above covers discovery, registration and renewal, but not the token
+exchange and refresh. Those requests may reach a private, loopback or
+link-local token endpoint only when the operator named its host, through
+`--remote-auth-issuer` (or the registry `oauth_config.issuer`) or
+`--remote-auth-token-url`. An internal MCP server whose internal identity
+provider is only auto-discovered therefore gets through discovery and the
+browser login, then fails at the code exchange. Set `--remote-auth-issuer`
+to that identity provider's issuer.
+
+An internal remote that no longer counts as internal under the rules above (a
+name with any public address, including a global `AAAA` record) needs one of
+these workarounds:
+
+- With `thv run`, set `--remote-auth-issuer` as above: the
+  operator-configured issuer's metadata discovery and token exchange are not
+  guarded. Dynamic client registration against an issuer on a private (not
+  loopback) address still follows the remote's classification, so in that
+  case also configure a pre-registered client with `--remote-auth-client-id`.
+- With `thv proxy --remote-auth`, the issuer's metadata discovery follows the
+  remote's classification, so `--remote-auth-issuer` does not help. Pin both
+  `--remote-auth-authorize-url` and `--remote-auth-token-url` instead, with a
+  pre-registered `--remote-auth-client-id`; no discovery runs then.
+- With either command, use the remote's private IP address as the remote URL.
+
+Secret renewal is also allowed to reach a private address when the operator
+configured an issuer (`--remote-auth-issuer` or the registry
+`oauth_config.issuer`) that is itself internal. The issuer named in discovered
+metadata is never used for this decision. Renewal sends the registration
+access token only to a `registration_client_uri` on the host of the
+authorization server the session is bound to (or of the operator-configured
+issuer). If the stored URI is on another host, renewal fails, and once the
+secret has expired ToolHive starts a new login.
+
 ### HTTPS Enforcement
 - All OAuth endpoints must use HTTPS
 - Exception for localhost/127.0.0.1 for development
 - Validates all discovered URLs
 
+### Trust in Discovered Endpoints and Client Secrets
+
+The remote MCP server controls discovery: the `WWW-Authenticate` realm, the
+`resource_metadata` URL, its `authorization_servers` list, and its own
+well-known metadata. ToolHive therefore limits what that metadata can decide:
+
+- **A client secret goes only to an operator-chosen token endpoint.** A
+  static client secret (`--remote-auth-client-secret`,
+  `--remote-auth-client-secret-file`, or the
+  `TOOLHIVE_REMOTE_OAUTH_CLIENT_SECRET` environment variable of `thv proxy`)
+  requires either an issuer or a token URL from the operator. Without one,
+  `thv run` refuses to authenticate and `thv proxy` auto-detection refuses to
+  start the OAuth flow, and the error names the flags and fields to set.
+- **Pinned endpoints win.** `--remote-auth-authorize-url` and
+  `--remote-auth-token-url` are used as given, even when only one is set,
+  including during dynamic client registration. With one pinned, the other
+  is discovered from the issuer's metadata and, if no scopes are configured
+  or advertised, ToolHive requests `openid profile email` as it always has
+  for that configuration. This applies to every client type. With only
+  `--remote-auth-token-url` pinned, the authorization endpoint may still come
+  from the remote server's metadata, but the secret, the authorization code,
+  and the PKCE verifier are posted only to the pinned token endpoint, which
+  may be on a different host from the issuer (as with Google).
+- **Registry entries count as operator configuration.** The `issuer`,
+  `authorize_url` and `token_url` of a registry entry's `oauth_config` are
+  treated as pinned, exactly like the flags. A workload created from a
+  registry entry therefore sends your static client secret to the token
+  endpoint that entry names, directly or through its issuer. That is a trust decision about the registry,
+  not about the remote server: whoever writes the entry already chooses the
+  remote URL. Use registries you trust, or override the values with the
+  flags.
+- **Public clients are unchanged.** A client ID without a secret, dynamic
+  client registration, or CIMD follow the discovered endpoints as before, so
+  providers that split their endpoints across hosts, such as Google or AWS
+  Cognito, keep working without extra configuration.
+
+**Migrating a configuration that stops working:** if a workload has a client
+ID and secret but no issuer, set the issuer of the authorization server the
+client is registered with (`--remote-auth-issuer`, `oauth_config.issuer` in
+the API), or pin its token endpoint (`--remote-auth-token-url`,
+`oauth_config.token_url`). Flags cannot be added to an existing workload:
+remove it with `thv rm` and run it again with the flag; API users can edit
+the workload instead. For example, with a GitHub OAuth app:
+
+```bash
+thv run https://api.githubcopilot.com/mcp/ \
+  --remote-auth-client-id <client-id> \
+  --remote-auth-client-secret-file <file> \
+  --remote-auth-token-url https://github.com/login/oauth/access_token
+```
+
+Pinning the token URL keeps the scopes advertised in the server's resource
+metadata. With `--remote-auth-issuer` instead, ToolHive requests only the
+scopes set with `--remote-auth-scopes`.
+
+With `thv proxy`, use `--remote-auth` with `--remote-auth-issuer` (or both
+endpoint URLs). Adding `--remote-auth-token-url` to the auto-detection command
+also passes the check, but auto-detection can only discover the authorization
+endpoint from a `realm` in the server's `WWW-Authenticate` header, not from
+`resource_metadata`. A public client (client ID without a secret) needs no
+change.
+
 ### PKCE by Default
 - Automatically enabled for all OAuth flows
 - Required for public clients (no client_secret)
 - Provides protection against authorization code interception
+
+### Authorization Server Mix-Up Defense (RFC 9207)
+
+A remote MCP server picks the authorization server, and with a client ID metadata document ToolHive presents the same `client_id` and redirect URI to every one of them. A hostile server could therefore name itself as the authorization server, send the browser on to a different, genuine authorization server with ToolHive's own request, and receive that server's authorization code and PKCE verifier at its token endpoint. To prevent this, the OAuth callback checks the `iss` parameter (RFC 9207) of every authorization response, error responses included, before it acts on it.
+
+Which issuer a response must name:
+
+- **Endpoints discovered from metadata the remote MCP server pointed at.** The expected issuer is the metadata's `issuer` when that issuer is the URL the metadata was discovered at, so the document came from the issuer's own well-known location. When the metadata names another issuer, ToolHive fetches that issuer's own metadata, which must name the same issuer (RFC 8414 section 3.3), and expects the claimed issuer only if that document lists exactly the same authorization and token endpoints. This is the case for servers that republish their authorization server's metadata on their own origin. Otherwise, or if that fetch fails, the expected issuer is the URL the metadata was discovered at. The extra fetch follows the same HTTPS, redirect and private-address rules as the rest of discovery.
+- **Metadata of a `--remote-auth-issuer` you configured.** The metadata's `issuer`, as published. No other server is contacted to check it.
+- **Only one of `--remote-auth-authorize-url` and `--remote-auth-token-url` set, without `--remote-auth-issuer`.** The other endpoint is discovered from the metadata of the issuer the remote server names, fetched from that issuer and required to name it, and responses are checked against that issuer. The configured endpoint may be on another host than that issuer (for example a token endpoint on `oauth2.googleapis.com` next to the issuer `accounts.google.com`). When the configured endpoint is the authorization endpoint, `iss` is not required, because it may front another server.
+- **Both endpoints configured.** `iss` is compared only when `--remote-auth-issuer` is set as well. Otherwise it is not checked.
+
+How the response is checked:
+
+- If `iss` is present it must equal the expected issuer. Comparison is exact, except that an issuer with no path may differ by a trailing slash. Otherwise the sign-in fails, the code is not sent anywhere, the browser shows a generic error, and ToolHive logs a warning naming the expected issuer. The received value is not logged.
+- If the metadata advertises `authorization_response_iss_parameter_supported: true`, a response without `iss` is refused too. With both endpoints configured, `iss` is never required.
+
+Limits: the `iss` check only detects a mix-up when the authorization server sends `iss`. ToolHive cannot tell which server answered when a server omits it. Many widely used authorization servers do not send it, so for them this is a partial mitigation. Metadata that names another issuer whose own metadata cannot be fetched or lists different endpoints still works with a server that omits `iss`, but fails with one that sends it. The same applies to metadata that claims a genuine server's issuer and points at that server's real endpoints with extra request parameters (such as `resource`) in their query: it does not match the issuer's own metadata, so it is refused only when that server sends `iss`. Configure `--remote-auth-issuer` for servers you rely on.
 
 ### Token Handling
 - Secure token storage in memory
@@ -377,7 +514,7 @@ Remote servers can be configured in the registry with OAuth settings:
 
 The `oauth_config` section supports:
 - `issuer`: OIDC issuer URL for discovery
-- `authorize_url` & `token_url`: Manual OAuth endpoints (when not using OIDC)
+- `authorize_url` & `token_url`: Manual OAuth endpoints (when not using OIDC). Either one can be set on its own; the other is then discovered. A client secret requires `issuer` or `token_url`
 - `client_id`: Pre-configured client ID (optional, will use dynamic registration if not provided)
 - `scopes`: OAuth scopes to request
 - `callback_port`: Specific port for OAuth callback

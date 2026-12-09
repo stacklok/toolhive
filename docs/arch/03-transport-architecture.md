@@ -493,10 +493,16 @@ Remote MCP servers can require OAuth 2.0 authentication. The architecture uses:
 4. **Token injection middleware** - Bearer token added to Authorization header
 5. **Client credentials storage** - Only OAuth client secrets stored in secrets provider (not access tokens)
 
+**Endpoint trust:** the remote MCP server drives discovery, so `pkg/auth/remote` and `pkg/auth/discovery` do not let its metadata choose where a static client secret goes. A static client secret is only used when the operator configured the issuer or the token URL. Operator-pinned endpoints are never replaced by discovered ones. Public clients (no secret, DCR, CIMD) follow discovered endpoints unchanged. See [Remote MCP Authentication](../remote-mcp-authentication.md#trust-in-discovered-endpoints-and-client-secrets).
+
 **Implementation:**
 - `pkg/runner/config.go` - `RemoteAuthConfig` struct
 - `pkg/transport/http.go` - `SetTokenSource` method
 - `pkg/auth/oauth/flow.go` - OAuth flow and TokenSource creation
+
+**Private targets:** discovery and renewal requests whose URLs the remote server supplies are refused on private addresses unless the configured remote is internal: an IP literal or `localhost`, or a name whose every DNS answer is private and whose detection request was answered from a private address (`networking.TargetIsPrivate`, `discovery.AuthInfo.ReachedPublicAddress`). See [Remote MCP Authentication](../remote-mcp-authentication.md#private-network-targets).
+
+**Authorization server mix-up defense (RFC 9207):** the callback of the authorization code flow checks the `iss` parameter of the authorization response, error responses included, before it reads the code, so a code issued by one authorization server is never posted to another one's token endpoint (RFC 9700 section 4.4). `state` cannot do this: the server the flow starts at sees it and can replay it in a request to any other server. The expected issuer (`oauth.Config.Issuer`) for endpoints from metadata that a remote MCP server points at is the metadata's `issuer` when that is the URL the metadata was discovered at. When the metadata names another issuer, that issuer's own metadata is fetched with the same discovery client and private-address policy, must name it (RFC 8414 section 3.3), and must list identical authorization and token endpoints; otherwise, or if the fetch fails, responses must name the metadata URL (`discovery.AuthServerInfo.ResponseIssuer`). Metadata of an operator-configured issuer is taken as published (`discovery.DiscoverConfiguredAuthServer`). A missing `iss` is refused only when the metadata advertises `authorization_response_iss_parameter_supported`. With both endpoints pinned by the operator, `iss` is compared only when an issuer is configured as well, and is never required. With only one pinned and no operator issuer, the other endpoint is discovered from the issuer the remote server names, from that issuer's own verified metadata, and responses are checked against that issuer (required only when the pinned endpoint is the token endpoint and the issuer advertises it); the pinned endpoint itself may be on any host. An authorization server that does not send `iss` is not protected by this check.
 
 ### TLS and CA trust
 

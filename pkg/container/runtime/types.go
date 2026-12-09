@@ -277,6 +277,10 @@ type PermissionConfig struct {
 	ReadOnlyRootfs bool
 }
 
+// IngressTokenHeader carries DeployWorkloadOptions.IngressToken from the proxy
+// runner to the ingress proxy of a network-isolated workload.
+const IngressTokenHeader = "X-ToolHive-Ingress-Token" //nolint:gosec // G101: a header name, not a credential
+
 // DeployWorkloadOptions represents configuration options for deploying a workload.
 // These options control how the workload is deployed, including networking,
 // platform-specific configurations, and communication settings.
@@ -321,6 +325,13 @@ type DeployWorkloadOptions struct {
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
 	AllowDockerGateway bool
+
+	// IngressToken is set by DeployWorkload when it puts an ingress proxy in
+	// front of the workload. The ingress refuses every request that does not
+	// carry it in IngressTokenHeader, so only the caller, the proxy runner, can
+	// use the ingress. Empty means there is no ingress. It is a secret: never
+	// log or persist it.
+	IngressToken string
 
 	// ReadOnlyRootfs mounts the workload's root filesystem as read-only.
 	// Only applicable to Docker/Podman deployments; the Kubernetes runtime

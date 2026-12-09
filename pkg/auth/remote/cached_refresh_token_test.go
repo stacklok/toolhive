@@ -81,7 +81,7 @@ func TestHandler_TryRestoreFromCachedTokens(t *testing.T) {
 			secretProvider: provider,
 		}
 
-		tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), "https://issuer.example", nil, nil)
+		tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), "https://issuer.example", nil, nil, false)
 		require.NoError(t, err)
 		require.NotNil(t, tokenSource)
 		assert.Equal(t, "refresh-token", receivedRefreshToken)
@@ -140,7 +140,7 @@ func TestHandler_TryRestoreFromCachedTokens(t *testing.T) {
 				secretProvider: provider,
 			}
 
-			tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), tt.discoveredIssuer, nil, nil)
+			tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), tt.discoveredIssuer, nil, nil, false)
 			require.Error(t, err)
 			assert.Nil(t, tokenSource)
 			assert.Zero(t, attackerRequests)
@@ -202,7 +202,7 @@ func TestHandler_TryRestoreFromCachedTokens_RejectsUnsafeEnvelopeBeforeCredentia
 
 			tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), "https://issuer.example", nil, &discovery.AuthServerInfo{
 				TokenURL: "https://issuer.example/token",
-			})
+			}, false)
 			require.Error(t, err)
 			assert.Nil(t, tokenSource)
 			assert.Contains(t, err.Error(), "cached refresh token")
@@ -246,7 +246,7 @@ func TestHandler_TryRestoreFromCachedTokens_MigratesLegacyToken(t *testing.T) {
 			},
 		}
 
-		tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), "https://issuer.example", nil, nil)
+		tokenSource, err := handler.tryRestoreFromCachedTokens(t.Context(), "https://issuer.example", nil, nil, false)
 		require.NoError(t, err)
 		require.NotNil(t, tokenSource)
 		assert.Equal(t, "legacy-refresh-token", receivedRefreshToken)

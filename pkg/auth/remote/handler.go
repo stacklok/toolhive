@@ -86,6 +86,15 @@ func (h *Handler) Authenticate(ctx context.Context, remoteURL string) (oauth2.To
 		return nil, nil
 	}
 
+	// Checked before discovery and before either credential path below, so it
+	// covers every place the static secret could be sent: the cached-token
+	// refresh (resolveClientCredentials falls back to the static secret even
+	// with a cached DCR client ID), the fresh flow including its OIDC fallback,
+	// and the CIMD-to-DCR retry (CIMD and DCR only run without a secret).
+	if err := h.checkStaticClientSecretDestination(); err != nil {
+		return nil, err
+	}
+
 	// Discover OAuth endpoints once (used by both cached token restore and fresh OAuth)
 	issuer, scopes, authServerInfo, allowPrivateIPs, err := h.discoverIssuerAndScopes(ctx, authInfo, remoteURL)
 	if err != nil {
@@ -94,7 +103,7 @@ func (h *Handler) Authenticate(ctx context.Context, remoteURL string) (oauth2.To
 
 	// Priority 2: Try to use cached OAuth tokens (if available)
 	if h.config.HasValidCachedTokens() {
-		tokenSource, err := h.tryRestoreFromCachedTokens(ctx, issuer, scopes, authServerInfo)
+		tokenSource, err := h.tryRestoreFromCachedTokens(ctx, issuer, scopes, authServerInfo, allowPrivateIPs)
 		if err != nil {
 			slog.Warn("Failed to restore from cached tokens, will perform fresh OAuth flow", "error", err)
 			h.clearCachedSessionMetadata()
@@ -191,7 +200,9 @@ func (h *Handler) buildOAuthFlowConfig(
 	}
 
 	// If we have discovered endpoints from the authorization server metadata,
-	// use them instead of trying to discover them again
+	// use them instead of trying to discover them again. When the operator
+	// pinned one endpoint, the flow discovers the other from the issuer and
+	// keeps the pinned one (see discovery.PerformOAuthFlow).
 	if authServerInfo != nil && h.config.AuthorizeURL == "" && h.config.TokenURL == "" {
 		flowConfig.AuthorizeURL = authServerInfo.AuthorizationURL
 		flowConfig.TokenURL = authServerInfo.TokenURL
@@ -205,8 +216,61 @@ func (h *Handler) buildOAuthFlowConfig(
 	// Derived after the override above so the flag describes the URL that will
 	// actually be dialed, not the one the operator may have been overridden out of.
 	flowConfig.TokenEndpointTrusted = h.tokenEndpointTrusted(flowConfig.TokenURL)
+	flowConfig.ResponseIssuer, flowConfig.ResponseIssuerRequired = h.responseIssuer(authServerInfo)
 
 	return flowConfig
+}
+
+// checkStaticClientSecretDestination refuses a statically configured client
+// secret unless the operator also chose where it is sent: an issuer, whose own
+// metadata names the token endpoint, or the token endpoint itself. Without
+// either, the token endpoint comes from discovery that the remote MCP server
+// controls, and the flow would post the secret (and the authorization code
+// and PKCE verifier) to wherever the server pointed it.
+func (h *Handler) checkStaticClientSecretDestination() error {
+	if h.config.clientSecret() == "" || h.config.Issuer != "" || h.config.TokenURL != "" {
+		return nil
+	}
+	return errors.New("a remote auth client secret is configured without an issuer or token URL; " +
+		"ToolHive does not send a client secret to a token endpoint chosen by the remote server. " +
+		"Set the issuer (--remote-auth-issuer; oauth_config.issuer in the API and registry) or the token URL " +
+		"(--remote-auth-token-url; oauth_config.token_url) of the authorization server the client is " +
+		"registered with. Flags cannot be added to an existing workload: remove it and run it again with " +
+		"one of them, or edit it through the API")
+}
+
+// responseIssuer returns the issuer that the flow's authorization responses
+// must name in their RFC 9207 iss parameter, and whether iss is required.
+//
+// With discovered endpoints it is the issuer of the metadata they came from.
+// Metadata fetched from an operator-configured issuer may name its issuer
+// freely; metadata a remote MCP server pointed at is limited to
+// AuthServerInfo.ResponseIssuer. That also holds when the operator pinned only
+// one endpoint and no issuer, because the other one is the server's choice;
+// the pinned endpoint itself may be on any host. With pinned endpoints next to an operator-configured issuer,
+// iss is compared but never required, since the pins may front another
+// authorization server. With both endpoints pinned and no issuer there is no
+// authorization server the remote MCP server could have substituted, and
+// nothing to compare against.
+func (h *Handler) responseIssuer(authServerInfo *discovery.AuthServerInfo) (string, bool) {
+	anyPinned := h.config.AuthorizeURL != "" || h.config.TokenURL != ""
+	bothPinned := h.config.AuthorizeURL != "" && h.config.TokenURL != ""
+	switch {
+	case anyPinned && h.config.Issuer != "":
+		if authServerInfo != nil && authServerInfo.Issuer != "" {
+			return authServerInfo.Issuer, false
+		}
+		return h.config.Issuer, false
+	case bothPinned || authServerInfo == nil:
+		// With nothing discovered yet, endpoints are discovered later from the
+		// issuer itself, and the verified discovery document supplies the
+		// issuer (see discovery.PerformOAuthFlow).
+		return "", false
+	case h.config.Issuer != "":
+		return authServerInfo.Issuer, authServerInfo.AuthorizationResponseIssParameterSupported
+	default:
+		return authServerInfo.ResponseIssuer, authServerInfo.AuthorizationResponseIssParameterSupported
+	}
 }
 
 // tokenEndpointTrusted reports whether tokenURL's authority was supplied by the
@@ -351,6 +415,15 @@ func (h *Handler) restoreCachedRefreshToken(
 		// operator-configured issuer when authServerInfo is unavailable, and
 		// to the issuer validated against the operator-configured metadata
 		// URL otherwise — never to a bare-token-time guess.
+		//
+		// With only TokenURL pinned, effectiveIssuer does come from discovery
+		// the remote server controls. That is still safe: tokenURL is the
+		// pinned one, so the refresh token (and the client credentials) are
+		// only ever sent to the operator's endpoint. The issuer is recorded in
+		// the bound envelope as a label, and every later restore must match
+		// both envelope.Issuer and envelope.TokenURL (checked below), so a
+		// server that changes its advertised issuer afterwards only forces a
+		// fresh login; it cannot move where the token goes.
 		if h.config.Issuer != "" || h.config.TokenURL != "" {
 			return refreshTokenValue, effectiveIssuer, tokenURL, true, nil
 		}
@@ -404,12 +477,15 @@ func (h *Handler) resolveClientCredentials(ctx context.Context) (clientID, clien
 	return clientID, clientSecret
 }
 
-// tryRestoreFromCachedTokens attempts to create a TokenSource from cached tokens
+// tryRestoreFromCachedTokens attempts to create a TokenSource from cached tokens.
+// targetPrivate is the remote target's private-IP decision made once in
+// discoverIssuerAndScopes; it feeds the guard on client secret renewal.
 func (h *Handler) tryRestoreFromCachedTokens(
 	ctx context.Context,
 	issuer string,
 	scopes []string,
 	authServerInfo *discovery.AuthServerInfo,
+	targetPrivate bool,
 ) (oauth2.TokenSource, error) {
 	// Resolve the refresh token from the secret manager
 	if h.secretProvider == nil {
@@ -428,7 +504,8 @@ func (h *Handler) tryRestoreFromCachedTokens(
 	if h.isSecretExpiredOrExpiringSoon() {
 		slog.Debug("Cached client secret is expiring or expired; attempting renewal before token restore",
 			"expiry", h.config.CachedSecretExpiry)
-		if renewErr := h.renewClientSecret(ctx, effectiveIssuer); renewErr != nil {
+		allowPrivateIPs := h.renewalMayReachPrivate(ctx, targetPrivate)
+		if renewErr := h.renewClientSecret(ctx, effectiveIssuer, allowPrivateIPs); renewErr != nil {
 			slog.Warn("Client secret renewal failed", "error", renewErr)
 			// Hard-fail only when the secret is already past its expiry.
 			// If we are still in the buffer window the existing secret may work.
@@ -545,8 +622,10 @@ func (h *Handler) discoverIssuerAndScopes(
 	// Callers also thread this decision into the DCR flow (see performOAuthFlow),
 	// so it's computed exactly once per Authenticate call rather than being
 	// re-derived from a second, later TargetIsPrivate DNS lookup that could
-	// disagree with this one.
-	allowPrivateIPs := networking.TargetIsPrivate(ctx, remoteURL)
+	// disagree with this one. TargetIsPrivate's own DNS lookup is separate from
+	// the connection that returned authInfo, so a target that actually answered
+	// from a public address never gets the exception, whatever its DNS says now.
+	allowPrivateIPs := !authInfo.ReachedPublicAddress && networking.TargetIsPrivate(ctx, remoteURL)
 	blockPrivateIPs := !allowPrivateIPs
 
 	// Priority 1: Use configured issuer if available. Fetch discovery to populate
@@ -554,7 +633,7 @@ func (h *Handler) discoverIssuerAndScopes(
 	// issuer is pre-configured, so CIMD detection works on this path.
 	if h.config.Issuer != "" {
 		slog.Debug("Using configured issuer", "issuer", h.config.Issuer)
-		authServerInfo, _ := discovery.ValidateAndDiscoverAuthServer(ctx, h.config.Issuer, false)
+		authServerInfo, _ := discovery.DiscoverConfiguredAuthServer(ctx, h.config.Issuer)
 		return h.config.Issuer, h.config.Scopes, authServerInfo, allowPrivateIPs, nil
 	}
 

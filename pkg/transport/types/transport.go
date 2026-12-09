@@ -299,6 +299,12 @@ type Config struct {
 	// from reaching the MCP backend. Only set when the embedded AS is mounted.
 	StripConsentCookie bool
 
+	// IngressToken is the secret sent in runtime.IngressTokenHeader on every
+	// request to a network-isolated workload's ingress proxy, which refuses
+	// requests without it. Empty for workloads without an ingress proxy.
+	// Never log it.
+	IngressToken string
+
 	// SessionStorage overrides the default in-memory session store when set.
 	// Used for Redis-backed session sharing across replicas.
 	// When nil, transports use their default in-memory LocalStorage.

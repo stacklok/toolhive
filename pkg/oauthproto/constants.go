@@ -143,11 +143,17 @@ const (
 	GrantTypeDeviceCode = "urn:ietf:params:oauth:grant-type:device_code"
 )
 
-// GrantProfileWAG is the Workload Authorization Grant profile URN advertised in
-// authorization_grant_profiles_supported (draft-carleton-workload-authz-grant-02,
-// Sections 8 and 11.2). The metadata member itself is defined by
-// draft-ietf-oauth-identity-assertion-authz-grant-06, Section 7.2.
-const GrantProfileWAG = "urn:ietf:params:oauth:grant-profile:wag"
+// JWT authorization grant profile URNs advertised in authorization_grant_profiles_supported
+// (draft-ietf-oauth-identity-assertion-authz-grant-06, Section 7.2).
+const (
+	// GrantProfileIDJAG is the Identity Assertion JWT Authorization Grant profile URN
+	// (draft-ietf-oauth-identity-assertion-authz-grant-06, Sections 7.2 and 11.2).
+	GrantProfileIDJAG = "urn:ietf:params:oauth:grant-profile:id-jag"
+
+	// GrantProfileWAG is the Workload Authorization Grant profile URN
+	// (draft-carleton-workload-authz-grant-02, Sections 8 and 11.2).
+	GrantProfileWAG = "urn:ietf:params:oauth:grant-profile:wag"
+)
 
 // HTTP client constants.
 const (

@@ -51,6 +51,7 @@ func (s *Server) scopeChallengeMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if errors.Is(checkErr, vmcp.ErrAuthorizationFailed) {
+			markAuthorizationDenial(r.Context(), checkErr)
 			writeModernDenied(w, parsed.ID, vmcp.DenyMessageToolCall)
 			return
 		}

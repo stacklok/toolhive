@@ -75,12 +75,20 @@ func NewSDKElicitationAdapter(mcpServer *server.MCPServer) vmcp.ElicitationReque
 // Per MCP 2025-06-18 spec: Elicitation is a synchronous request/response protocol.
 // The server sends a request and blocks until the client responds.
 //
+// A RequestedSchema outside the MCP elicitation subset is refused before
+// anything is sent (see vmcp.ValidateElicitationSchema), so an embedder calling
+// this directly cannot crash the process with a self-referencing schema.
+//
 // Returns the domain ElicitationResult or error if the request fails, times out,
 // or the user declines/cancels.
 func (a *sdkElicitationAdapter) RequestElicitation(
 	ctx context.Context,
 	req vmcp.ElicitationRequest,
 ) (*vmcp.ElicitationResult, error) {
+	if err := vmcp.ValidateElicitationSchema(req.RequestedSchema); err != nil {
+		return nil, err
+	}
+
 	// Translate the domain request to the SDK request type (form-mode only).
 	mcpReq := mcp.ElicitationRequest{
 		Params: mcp.ElicitationParams{

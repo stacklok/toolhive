@@ -238,6 +238,14 @@ linters:
           - forbidigo
         text: \[operator\]
         path-except: ^cmd/thv-operator/
+      # createWorkloadObjectIfMissing writes the workload placeholder with
+      # server-side apply under the proxy runner's field manager. A merge patch
+      # cannot write under another manager's name, so this call is the one
+      # named exception to the no-server-side-apply rule.
+      - linters:
+          - forbidigo
+        text: no server-side apply
+        path: ^cmd/thv-operator/controllers/mcpserver_statefulset\.go$
       - linters:
           - forbidigo
         text: reconcilers never sleep

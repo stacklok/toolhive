@@ -87,7 +87,10 @@ jobs:
           anthropic_api_key: ${{ secrets.STACKLOK_GATEWAY_KEY_CLAUDE_TAG }}
           # Limit preapproved tools; these commands can execute repository code
           # and are not a sandbox against prompt injection. The agent reads
-          # issue and pull request text written by anyone, so its GitHub tools
-          # are read-only; it publishes work by pushing commits with git.
+          # issue and pull request text written by anyone, so its GitHub MCP
+          # tools are read-only and it publishes work by pushing commits with
+          # git. This removes the direct write path only: code run through
+          # Bash(go *) or Bash(git *) can still read the app token in
+          # .git/config, and that token can write issues and pull requests.
           claude_args: >-
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__issue_read,mcp__github__pull_request_read,mcp__github__get_issue,mcp__github__get_issue_comments,mcp__github__get_pull_request,mcp__github__get_pull_request_files,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_comments,mcp__github__get_pull_request_review_comments,mcp__github__get_pull_request_reviews,mcp__github__get_pull_request_status,mcp__github__get_commit,mcp__github__get_file_contents,mcp__github__list_commits,mcp__github__search_code,mcp__github__search_issues,mcp__github__search_pull_requests"

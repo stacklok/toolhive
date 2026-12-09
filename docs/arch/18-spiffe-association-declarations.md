@@ -257,9 +257,7 @@ Configuration and loaded bundles are not authentication by themselves. A client 
 
 Both client-authentication paths (JWT-SVID, [#6203](https://github.com/stacklok/toolhive/issues/6203), and X.509-SVID, [#6202](https://github.com/stacklok/toolhive/issues/6202)) are implemented and enforced for trust domains that use a `file` bundle source. `newServer` (`pkg/authserver/server_impl.go`) constructs the multi-domain bundle source and wires it into both the JWT and X.509 verification interfaces. The auth-server TLS listener (proxy runner and vMCP) is documented above.
 
-Still pending: bundle-endpoint and Workload API loaders; RFC 8705 discovery metadata ([#6204](https://github.com/stacklok/toolhive/issues/6204)); and deploying SPIRE or mounting Workload API sockets ([#6205](https://github.com/stacklok/toolhive/issues/6205)).
-
-For [#6205](https://github.com/stacklok/toolhive/issues/6205), `workloadapi.X509Source` implements both `x509svid.Source` and `x509bundle.Source`, so one Workload API connection can also provide the authorization server's own certificate when deployment wiring is added. The v1alpha1 `ClientCASecretRef` plus `subPath` shape cannot support a rotating bundle and must not be reused for this purpose.
+The supported Kubernetes bundle-delivery path is `type: file`: SPIRE publishes its trust bundle to a ConfigMap (`k8s_configmap` `BundlePublisher`), the operator mounts it read-only, and the auth server polls the file without holding a Workload API socket or an SVID of its own. `bundle_endpoint` and `workload_api` remain reserved source types that fail validation; non-Kubernetes bundle-endpoint fetching and RFC 8705 `mtls_endpoint_aliases` metadata are out of scope (discovery advertises `spiffe_x509` and `spiffe_jwt` directly in `token_endpoint_auth_methods_supported`).
 
 Both paths establish identity only from validated SVIDs and then resolve that identity through the association registry. They fail closed for missing associations, client-ID ownership mismatches, unknown trust domains, and methods not enabled by policy.
 

@@ -34,6 +34,7 @@ import (
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/test/integration/authserver/helpers"
 )
@@ -236,7 +237,7 @@ func newRedisStorage(t *testing.T, mr *miniredis.Miniredis) storage.Storage {
 	t.Helper()
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	return storage.NewRedisStorageWithClient(client, "cfgclient:{test}:")
+	return storageredis.NewRedisStorageWithClient(client, "cfgclient:{test}:")
 }
 
 func newStorageForBackend(t *testing.T, backend string) storage.Storage {
@@ -440,6 +441,14 @@ func runConfiguredClientFlows(t *testing.T, backend string) {
 			oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
 		}, metadata.TokenEndpointAuthMethodsSupported)
 		assert.Contains(t, metadata.TokenEndpointAuthSigningAlgValuesSupported, "ES256")
+	})
+
+	t.Run("discovery advertises ID-JAG grant profile on both endpoints", func(t *testing.T) {
+		for _, path := range []string{oauthproto.WellKnownOAuthServerPath, oauthproto.WellKnownOIDCPath} {
+			metadata := fetchDiscoveryAt(t, srv.URL+path)
+			assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer, path)
+			assert.Equal(t, []string{oauthproto.GrantProfileIDJAG}, metadata.AuthorizationGrantProfilesSupported, path)
+		}
 	})
 
 	t.Run("authorize fails before upstream login without authorization_code", func(t *testing.T) {

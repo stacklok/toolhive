@@ -5,13 +5,18 @@ package server
 
 import (
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/runner"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
@@ -228,4 +233,109 @@ func TestReportStatus(t *testing.T) {
 	require.NotNil(t, reporter.lastStatus)
 	assert.Equal(t, vmcp.PhaseReady, reporter.lastStatus.Phase)
 	assert.Equal(t, "Health monitoring disabled", reporter.lastStatus.Message)
+}
+
+// TestReportStatus_OptionalUpstreamUnavailable checks that reportStatus adds
+// the UpstreamDiscoveryFailed condition from the embedded auth server.
+func TestReportStatus_OptionalUpstreamUnavailable(t *testing.T) {
+	t.Parallel()
+
+	// A closed port: discovery fails at once, without waiting for a timeout.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unreachable := "https://" + listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	const issuer = "https://vmcp.example.com"
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { assert.NoError(t, stor.Close()) })
+	optional := false
+	as, err := runner.NewEmbeddedAuthServerWithStorage(t.Context(), &authserver.RunConfig{
+		SchemaVersion: authserver.CurrentSchemaVersion, Issuer: issuer,
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		Upstreams: []authserver.UpstreamRunConfig{
+			{
+				Name: "primary", Type: authserver.UpstreamProviderTypeOAuth2,
+				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+					AuthorizationEndpoint: "https://upstream.example/authorize",
+					TokenEndpoint:         "https://upstream.example/token",
+					ClientID:              "login-client", RedirectURI: issuer + "/oauth/callback",
+				},
+			},
+			{
+				Name: "secondary", Type: authserver.UpstreamProviderTypeOIDC, Required: &optional,
+				OIDCConfig: &authserver.OIDCUpstreamRunConfig{
+					IssuerURL: unreachable, ClientID: "secondary-client", RedirectURI: issuer + "/oauth/callback",
+				},
+			},
+		},
+	}, stor)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, as.Close()) })
+
+	reporter := &mockReporter{}
+	server := &Server{config: &Config{AuthServer: as}}
+	server.reportStatus(t.Context(), reporter)
+
+	require.Equal(t, 1, reporter.getCallCount())
+	require.Len(t, reporter.lastStatus.Conditions, 1)
+	cond := reporter.lastStatus.Conditions[0]
+	assert.Equal(t, vmcp.ConditionTypeUpstreamDiscoveryFailed, cond.Type)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Contains(t, cond.Message, "secondary")
+}
+
+func TestUpstreamDiscoveryCondition(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		optional    []authserver.UpstreamAvailability
+		wantOK      bool
+		wantStatus  metav1.ConditionStatus
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name:     "no optional upstreams reports no condition",
+			optional: nil,
+			wantOK:   false,
+		},
+		{
+			name:        "all optional upstreams available",
+			optional:    []authserver.UpstreamAvailability{{Name: "test-idp", Available: true}},
+			wantOK:      true,
+			wantStatus:  metav1.ConditionFalse,
+			wantReason:  vmcp.ReasonUpstreamDiscoverySucceeded,
+			wantMessage: "All optional upstream identity providers are available",
+		},
+		{
+			name: "unavailable upstreams are named",
+			optional: []authserver.UpstreamAvailability{
+				{Name: "idp-a", Available: false},
+				{Name: "idp-b", Available: true},
+				{Name: "idp-c", Available: false},
+			},
+			wantOK:      true,
+			wantStatus:  metav1.ConditionTrue,
+			wantReason:  vmcp.ReasonUpstreamDiscoveryFailed,
+			wantMessage: "Optional upstream identity providers unavailable, retrying in the background: idp-a, idp-c",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cond, ok := upstreamDiscoveryCondition(tt.optional)
+			require.Equal(t, tt.wantOK, ok)
+			if !ok {
+				return
+			}
+			assert.Equal(t, vmcp.ConditionTypeUpstreamDiscoveryFailed, cond.Type)
+			assert.Equal(t, tt.wantStatus, cond.Status)
+			assert.Equal(t, tt.wantReason, cond.Reason)
+			assert.Equal(t, tt.wantMessage, cond.Message)
+			assert.False(t, cond.LastTransitionTime.IsZero())
+		})
+	}
 }

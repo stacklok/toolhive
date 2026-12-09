@@ -2970,6 +2970,59 @@ func TestOAuth2Config_AllowPrivateIPs(t *testing.T) {
 	})
 }
 
+// TestOAuth2Config_TokenEndpointServerSupplied pins that a token endpoint the
+// upstream's metadata named is dialed under the server-supplied policy: its
+// loopback host does not by itself permit the loopback dial; only
+// AllowPrivateIPs does.
+func TestOAuth2Config_TokenEndpointServerSupplied(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		serverSupplied  bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"operator-configured loopback endpoint is reached": {wantReached: true},
+		"server-supplied loopback endpoint is refused":     {serverSupplied: true},
+		"server-supplied loopback endpoint with AllowPrivateIPs is reached": {
+			serverSupplied: true, allowPrivateIPs: true, wantReached: true,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			provider, err := NewOAuth2Provider(&OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint:       srv.URL + "/authorize",
+				TokenEndpoint:               srv.URL + "/token",
+				AllowPrivateIPs:             tc.allowPrivateIPs,
+				TokenEndpointServerSupplied: tc.serverSupplied,
+			})
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
+		})
+	}
+}
+
 // TestOAuth2Config_InsecureAllowHTTPCoversUserInfo verifies that the provider's
 // InsecureAllowHTTP admits a plain-HTTP userinfo endpoint on a non-loopback
 // host, through both OAuth2Config.Validate and NewOAuth2Provider. The mock

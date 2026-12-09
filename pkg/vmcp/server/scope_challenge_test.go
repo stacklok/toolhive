@@ -51,6 +51,7 @@ func TestScopeChallengeProtocolPaths(t *testing.T) {
 				require.True(t, fc.checkCalled)
 				require.False(t, fc.callCalled, "refusal must happen before execution")
 				require.True(t, marker.Denied, "HTTP200 compatibility refusal must still audit as denied")
+				require.Empty(t, marker.Reason, "a scope challenge is not a policy denial")
 				require.Contains(t, rec.Header().Get("Cache-Control"), "no-store")
 				var envelope struct {
 					ID     int             `json:"id"`
@@ -104,6 +105,27 @@ func TestScopeChallengeOrdinaryDenialAndPostCheck(t *testing.T) {
 	s.dispatchModernToolCall(t.Context(), rec, parsed, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Body.String(), "mcp/www_authenticate", "call-path refusals use the same encoding as preflight")
+}
+
+// TestScopeChallengeMiddlewareMarksPolicyDenial pins that a Legacy tools/call
+// that the scope-challenge middleware refuses for policy, before the call gate
+// sees it, is marked policy_denied like the gate's own denials.
+func TestScopeChallengeMiddlewareMarksPolicyDenial(t *testing.T) {
+	t.Parallel()
+	fc := &modernFakeCore{checkToolErr: fmt.Errorf("%w: policy said no", vmcp.ErrAuthorizationFailed)}
+	s := &Server{core: fc, config: scopeChallengeFixture("http")}
+	marker := &mcpparser.AuthzDenialMarker{}
+	h := s.scopeChallengeMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Fatal("refused call reached the SDK")
+	}))
+	req := httptest.NewRequest(http.MethodPost, "/mcp",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}`))
+	req = req.WithContext(mcpparser.WithAuthzDenialMarker(req.Context(), marker))
+	rec := httptest.NewRecorder()
+	mcpparser.ParsingMiddleware(h).ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.Equal(t, mcpparser.AuthzDenialMarker{Denied: true, Reason: mcpparser.DenialReasonPolicyDenied}, *marker)
 }
 
 func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {

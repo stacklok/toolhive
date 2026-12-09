@@ -29,7 +29,8 @@ type installSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients,omitempty"`
-	// Force allows overwriting unmanaged skill directories
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source
 	Force bool `json:"force,omitempty"`
 	// AllowUnsigned permits installing a project-scoped skill without a
 	// verified signature; the exception is recorded in the project's lock

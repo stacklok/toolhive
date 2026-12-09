@@ -24,6 +24,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -215,7 +216,7 @@ func TestConfiguredDelegateClientPolicyChangeAcrossRestarts(t *testing.T) {
 	// 5. A SPIFFE placeholder at the same Redis: the first claim succeeds, a
 	// changed association policy at the same client ID replaces it with a WARN.
 	redisClient := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	base := storage.NewRedisStorageWithClient(redisClient, restartKeyPrefix)
+	base := storageredis.NewRedisStorageWithClient(redisClient, restartKeyPrefix)
 	t.Cleanup(func() { _ = base.Close() })
 	ctx := t.Context()
 

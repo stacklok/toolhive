@@ -375,7 +375,7 @@ A **session** tracks state for MCP client connections, particularly for transpor
 **Implementation:**
 - Session manager: `pkg/transport/session/manager.go`
 - Session implementations: `pkg/transport/session/sse_session.go`, `streamable_session.go`, `proxy_session.go`
-- Storage abstraction: `pkg/transport/session/storage.go`
+- Storage abstraction: `pkg/transport/session/types/types.go`
 
 **Related concepts:** Transport, Proxy
 
@@ -405,6 +405,8 @@ Runtimes are registered with a numeric `Priority` (lower wins) in the runtime re
 
 - **Docker runtime** (`Priority: 100`, registered in `pkg/container/docker/register.go`) — covers Docker, Podman, Colima, Rancher Desktop, and OrbStack via per-runtime socket discovery (Podman → Docker → Colima).
 - **Kubernetes runtime** (`Priority: 200`, registered in `pkg/container/kubernetes/register.go`) — activated when running in-cluster (via `KUBERNETES_SERVICE_HOST`) or when `TOOLHIVE_RUNTIME=kubernetes` is set.
+
+`pkg/container` does not import either runtime: the ToolHive binaries blank-import `pkg/container/builtin`, which registers both. Library embedders must import it or a single runtime package such as `pkg/container/docker`.
 
 **Implementation:**
 - Interface: `pkg/container/runtime/types.go`

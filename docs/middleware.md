@@ -662,6 +662,14 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
+- The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
+
+  ```json
+  {
+    "metadata": {"extra": {"request_body_omitted_reason": "max_data_size_exceeded"}},
+    "data": {"response": {"result": "ok"}}
+  }
+  ```
 - Log files are created with restrictive permissions (0600) for security
 - Logs are written in newline-delimited JSON format for easy parsing
 
@@ -680,7 +688,30 @@ ToolHive installs no signal handler for this; the embedding program calls `Reope
 
 #### Log Output Format
 
-Audit events are logged as structured JSON objects:
+Audit events are logged as structured JSON objects, one per line. Each line
+the audit middleware and the composite-tool workflow auditor write also
+carries `"level": "AUDIT"`, `"logger": "audit"`, `"msg": "audit_event"` and a
+`time` key, which the example below leaves out; select those records in a log
+pipeline with `logger=audit`. The lines are written by toolhive-core's audit
+handler middleware (`audit.HandlerMiddleware`), unless an embedder routes the
+events through its own logger (see
+[Embedder-supplied logger](#embedder-supplied-logger) below).
+
+The `obo_token_exchange` events of the On-Behalf-Of middleware and the vMCP
+OBO auth strategy are written by a separate logger: they go to stdout with
+`"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
+logger, and carry no `metadata.extra.request_id`. Select them with
+`type=obo_token_exchange`.
+
+The default logger of the audit middleware and the workflow auditor counts
+every audit line it fails to write, in full or in part, on the `stacklok.audit.write.failures` counter (no attributes;
+Prometheus exports it as `stacklok_audit_write_failures_total`). It is
+registered on the process's global OpenTelemetry meter provider, so `thv`,
+the proxy runner and the vMCP export it whenever telemetry is enabled. A
+failed write is not logged and does not fail the request, so alert on any
+increase of this counter to detect lost audit records. An embedder-supplied
+logger is not counted, unless its handler counts its own failures (see
+[Observability](observability.md#audit-metrics)).
 
 ```json
 {
@@ -694,7 +725,8 @@ Audit events are logged as structured JSON objects:
     "value": "192.168.1.100",
     "extra": {
       "user_agent": "mcp-client/1.0",
-      "request_id": "req-12345"
+      "request_id": "5d2c1a9e3b7f4e8a",
+      "forwarded_for": "203.0.113.9"
     }
   },
   "subjects": {
@@ -722,7 +754,8 @@ Audit events are logged as structured JSON objects:
     "extra": {
       "duration_ms": 150,
       "transport": "streamable-http",
-      "response_size_bytes": 1024
+      "response_size_bytes": 1024,
+      "request_id": "0b6f6f0e-8f8e-4c1e-9a43-6a1f6f3c2d7b"
     }
   },
   "data": {
@@ -732,7 +765,9 @@ Audit events are logged as structured JSON objects:
 }
 ```
 
-**Field Descriptions**:
+**Field Descriptions** (identity mode, the default; an auditor in builder
+mode writes the differences described in
+[Builder mode](#builder-mode-embedder-supplied-actor)):
 
 - `audit_id`: Unique identifier for the audit event (UUID format)
 - `type`: Event type (one of the event types listed above)
@@ -746,12 +781,42 @@ Audit events are logged as structured JSON objects:
   `includeResponseData` and `maxDataSize`: an error is found whenever the
   `error` key and the opening `{` of its object fall within them, and the code
   and message are recorded when they too were read in full, otherwise they are
-  `0` and empty. Bodies on an SSE stream are not inspected.
+  `0` and empty. Bodies on an SSE stream are not inspected. When a response is
+  cut short by a handler panic (including `http.ErrAbortHandler` when a client
+  disconnects mid-response), the audit middleware still records the event in a
+  `defer` — with outcome `failure` for `http.ErrAbortHandler` and `error` for
+  any other panic — before re-panicking so `net/http` or an outer recovery
+  middleware handles it as usual.
 - `component`: Service/component that generated the event
 - `source`: Information about the request source
   - `type`: Source type (`network` for HTTP requests)
-  - `value`: Source identifier (client IP address)
-  - `extra`: Additional source metadata (user agent, request ID, etc.)
+  - `value`: Address of the connection the request arrived on (from the
+    connection's remote address). Behind a proxy or load balancer this is the
+    proxy's address. `X-Forwarded-For` and `X-Real-IP` are never used for it,
+    because a client can set them. To find the original client behind a
+    proxy, either:
+    - join the event's `source.extra.request_id` to the proxy's access log.
+      This works only when the proxy sets `X-Request-ID`, forwards it
+      upstream, and logs it, and keeps its access log as long as the audit
+      log. Envoy does this by default; nginx needs
+      `proxy_set_header X-Request-ID $request_id;` and `$request_id` in its
+      `log_format`. Some load balancers, such as the AWS Application Load
+      Balancer and the Google Cloud load balancers, set no `X-Request-ID`.
+    - or read `source.extra.forwarded_for`. When the proxies in front of
+      ToolHive are known to append one entry each, the client is the entry
+      that many places from the right end
+  - `extra`: Additional source metadata, as the request arrived at the audit
+    middleware (an inner middleware that rewrites these headers, such as
+    header forwarding to a remote server, does not change them):
+    - `user_agent`: The `User-Agent` header
+    - `request_id`: The `X-Request-ID` header. It is the client's claim: a
+      client can set it to any value, unless a proxy in front of ToolHive
+      replaces it. It is never used as `metadata.extra.request_id`
+    - `forwarded_for`: The `X-Forwarded-For` header, every header line
+      joined with `, `. It is the client's claim: a client can put any
+      entries in it, and only the entries a trusted proxy appended, at the
+      right end, can be relied on. A value over 512 bytes keeps its last 512
+      bytes, starting at the first whole entry within them
 - `subjects`: Information about the authenticated user/client
   - `user_id`: User subject identifier from JWT
   - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
@@ -774,9 +839,21 @@ Audit events are logged as structured JSON objects:
       (data minimization per RFC 8693 §6); per OpenID Connect Core §5.7 the
       (`iss`, `sub`) pair is the stable actor identifier
   - `truncated`: `true` when the chain exceeded the configured maximum depth
-    (`maxDelegationDepth` in the audit config, default 10) and inner hops
-    were dropped; the outermost hops — including `chain[0]`, the current
-    actor — are always kept. Always present
+    (`maxDelegationDepth` in the audit config, default 16, toolhive-core's
+    default) and inner hops were dropped; the outermost hops — including
+    `chain[0]`, the current actor — are always kept. Always present. The
+    default is above ToolHive's own minting cap of 10 hops, so a recorded
+    chain longer than 10 hops was not minted by ToolHive. The default was 10
+    before, so with the default `truncated: true` now means more than 16 hops
+    rather than more than 10: an alert on `truncated` as the "longer than
+    ToolHive mints" signal no longer fires for chains of 11 to 16 hops, which
+    are recorded in full; alert on the chain length instead. The CRD default
+    was 10 before too. The API server writes a CRD default into an object
+    when it is created or updated, and fills a missing field with the current
+    default when it reads the object. So an existing `VirtualMCPServer`
+    whose `audit` block was written with the old default keeps a stored
+    `maxDelegationDepth` of 10 until the field is edited or removed, while
+    one whose stored `audit` block has no `maxDelegationDepth` gets 16
   - `omitted`: Number of well-formed hops dropped due to the depth cap.
     Always present; `0` when nothing was dropped
   - `malformed`: `true` when the token's `act` claim violated RFC 8693
@@ -797,8 +874,21 @@ Audit events are logged as structured JSON objects:
   - `duration_ms`: Request duration in milliseconds
   - `transport`: Transport type (`sse`, `streamable-http`, `http`)
   - `response_size_bytes`: Response body size (when capturing response data)
+  - `request_id`: The request id the request context carries, present only
+    when one was set. A program that embeds the audit middleware generates it
+    and stores it with toolhive-core's `audit.ContextWithRequestID` in a
+    middleware that wraps the audit middleware; an id set inside the audit
+    middleware is never seen. Composite-tool workflow and step events carry
+    the request id of the context they are logged with. `thv`, the proxy
+    runner and the vMCP set none, and a client-sent `X-Request-ID` is never
+    used as this id (it is in `source.extra.request_id`)
   - `trace_id`, `span_id`: W3C trace and span IDs of the request (present only when the request carries a valid span context, such as an inbound `traceparent` with tracing enabled)
-  - `denial_reason`: Why an inner check refused the request, when it names a reason (for example a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403). A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET
+  - `denial_reason`: Why an inner check refused the request, when it names a reason. A fixed string that never carries request data. Present only on denied events, including the `sse_connection` event of a refused stream-opening GET. The values are:
+    - `invalid_token`: the token validator answered 401, for a missing token, a token it did not accept, or a token session whose upstream credentials are unusable. Recorded when the audit middleware wraps the authentication middleware, as in the vMCP
+    - `policy_denied`: the authorization middleware, or the vMCP's authorization gate, refused the request with 403. A request the authorization middleware refuses with 400, because it carries no parsed MCP message or because the arguments it would authorize hold a number a float64 round trip changes, is denied with no reason, and so is a vMCP insufficient-scope refusal (the scope challenge), including the tool-result rendering that answers HTTP 200
+    - a vMCP call-binding refusal: `token_reused` or `token_expired`, answered with 401, or `arguments_mismatch`, answered with 403
+
+    The vMCP loopback Host guard's 403 is denied with no reason too. A 401 or 403 that a backend returned has no `denial_reason`: the call reached the backend.
   - `admitted_after_expiry`: `true` when the token validator accepted the request's access token after it expired, as a message of a vMCP call that outlived its token. Present only on such events, whether the vMCP then admitted or refused the request, including the stream-open (`sse_connection`) event of a GET
   - `operation_id`: on an `admitted_after_expiry` event, the operation ID from the token's `mcp_tool_call` entry, which names the call the message belongs to
 - `data`: Captured request/response data (only present if enabled)
@@ -838,13 +928,175 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
   different one.
 - It must be fast, must not block, and must be safe for concurrent use:
   composite-tool workflow steps call it from parallel goroutines. A panic is
-  recovered and logged at ERROR with the event type and a stack trace, and
-  the event is still written without the enricher's subjects.
+  recovered, and the event is still written without the enricher's subjects.
+  In identity mode every panic is logged at ERROR with the event type and a
+  stack trace. In [builder mode](#builder-mode-embedder-supplied-actor) the
+  first panic of each auditor is logged that way and later ones at DEBUG,
+  bounded separately from the actor resolver's panics. The logged panic value
+  is cut to 256 bytes.
 - Returned keys are added to `subjects`. Empty keys and values are dropped.
   The keys the auditor writes itself (`user`, `user_id`, `client_name`,
   `client_version`) are reserved: the enricher can neither overwrite nor
   supply them.
 - With no enricher set, events are unchanged.
+
+#### Embedder-supplied logger
+
+A program that embeds ToolHive can route the events of the audit middleware
+and the composite-tool workflow auditor through its own `*slog.Logger`, for
+example one whose handler is built with toolhive-core's
+`audit.HandlerMiddleware`, so that ToolHive's audit events and its own reach
+the same audit handler. Pass `audit.WithLogger(logger)` to
+`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
+vMCP, set `AuditLogger` on `server.Config`, or on both `server.ServerConfig`
+and `core.Config` when it calls `core.New` and `server.Serve` directly.
+
+- It is set from Go only. It has no key in the audit configuration file.
+- Every event of those auditors, including the `sse_connection` event of a
+  stream and every composite-tool workflow and step event, is logged to it at
+  `audit.LevelAudit`. The `obo_token_exchange` events are not (see
+  [Log Output Format](#log-output-format)). The logger's handler decides where the event is written
+  and how it is marked: ToolHive adds no `logger=audit` key of its own.
+- The auditor then opens no log writer, so closing it releases nothing.
+- An audit configuration that sets `logFile` is rejected when a logger is
+  given, and no file is opened: the logger decides where events go.
+- On the vMCP it has no effect when `AuditConfig` is nil.
+
+#### Builder mode: embedder-supplied actor
+
+By default the audit middleware and the workflow auditor build their events
+in **identity mode**, as described above: `subjects` come from the request's
+identity, and `user` is `anonymous` when there is none. `thv`, the proxy
+runner, the operator and the vMCP's own entry points always use identity
+mode.
+
+A program that embeds ToolHive can switch an auditor to **builder mode** by
+giving it an actor resolver: `audit.WithActorResolver(resolver)` on
+`audit.NewAuditorWithTransport` or `audit.NewWorkflowAuditor`, or, for the
+vMCP, `AuditActorResolver` on `server.Config`, or on both
+`server.ServerConfig` and `core.Config` when it calls `core.New` and
+`server.Serve` directly. The resolver, toolhive-core's
+`coreaudit.ActorResolver func(ctx context.Context) (coreaudit.Actor, bool)`,
+maps the caller to a toolhive-core audit `Actor`:
+
+```go
+cfg.AuditActorResolver = func(ctx context.Context) (coreaudit.Actor, bool) {
+	id, ok := auth.IdentityFromContext(ctx)
+	if !ok {
+		return coreaudit.Actor{}, false
+	}
+	iss, _ := id.Claims["iss"].(string)
+	return coreaudit.NewUserActor(id.Subject, iss), true
+}
+```
+
+ToolHive does not map identities to an `Actor` itself, because only the
+embedder knows which claim its users are keyed on. The auditor attaches the
+identity it resolved to `ctx` before calling the resolver, so the resolver
+works when the audit middleware wraps the authentication middleware, as in
+the vMCP. There, an `Actor` that the authentication middleware stores in its
+own context never reaches the auditor. An embedder whose authentication
+middleware runs outside the audit middleware and stores the `Actor` with
+toolhive-core's `coreaudit.ContextWithActor` can use toolhive-core's
+`coreaudit.ContextActorResolver`.
+
+In builder mode every event is built with toolhive-core's
+`audit.EventBuilder` and passes toolhive-core's `audittest` conformance
+checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
+`http_request`, `vmcp_workflow_*`) as its shipped legacy types:
+
+- `subjects` hold the actor keys of the resolver's `Actor`
+  (`principal_kind`, `user_id`, `issuer`, and `user`, `client_id`,
+  `client_name`, `client_version` or `token_fingerprint` only when the `Actor`
+  sets them) and nothing taken from the identity. The resolver is the only
+  actor source: an `Actor` the context carries is ignored unless the resolver
+  returns it. A subject enricher adds only keys outside that set.
+- `metadata.extra.schema_version` is `1`, and `target.id` is the MCP resource
+  id when there is one, otherwise the endpoint path, or the step or workflow
+  id of a workflow event. Every other target, source and `metadata.extra` key
+  of identity mode is kept, `trace_id` and `span_id` among them, except
+  `denial_reason`.
+- A request that a check inside the audit middleware refused and marked (the
+  token validator's 401s, `invalid_token`; the authorization middleware's and
+  the vMCP gate's policy denials, `policy_denied`; the vMCP call binding's
+  refusals; the vMCP scope challenge and loopback Host guard, with no reason)
+  is a **refusal**: one
+  event with outcome `denied`, the marked reason in `metadata.extra.reason`
+  (absent for a refusal with no reason), and a `local` source, since behind a
+  proxy the connection address does not tell callers apart. It is built for
+  the resolved `Actor`, or for an anonymous one (`principal_kind:
+  anonymous`, no `user_id`) when there is none.
+- A 401 or 403 that a backend returned is not a refusal, since the call ran:
+  it is recorded every time with outcome `denied` and the network source.
+- A JSON-RPC error inside a 2xx response has outcome `failure` and
+  `metadata.extra.reason` `application_error`, since builder mode keeps the
+  outcome set closed. `jsonrpc_error_code` and `jsonrpc_error_message` stay.
+- A request with no authenticated identity that fails with outcome `error`,
+  such as a 5xx, is written for an anonymous actor.
+- Any other request with no valid `Actor` writes **no event**. toolhive-core's
+  `stacklok.audit.event.errors` counter counts it with reason `no_actor`, and
+  nothing is logged per request: an unresolved actor is a resolver defect,
+  which the embedder's own tests should catch. An `Actor` for which toolhive-core's
+  `Actor.Valid` reports false (the zero `Actor`, or a non-anonymous one with
+  no user id) counts as none, and so
+  does a resolver panic, which is recovered: the first is logged at ERROR with
+  the event type and a stack trace, and later ones at DEBUG, so a resolver
+  that always panics cannot flood the operator log. A resolver that returns an
+  anonymous `Actor` gets events only for denied and error outcomes; any other
+  event is not written and is counted with reason
+  `anonymous_invalid_outcome`, so a resolver should report no actor for a
+  caller it cannot name. The request is served either way.
+- Besides the identity-mode keys, `metadata.extra` can carry `schema_version`
+  (always), `reason`, `request_id` (from the context, as in identity mode),
+  `truncated` (each value toolhive-core's builder cut or dropped to keep the
+  line within its size limit, with its field and original length), and on
+  refusal summaries `suppressed` and `suppressed_by_type` (see the limiter
+  below). A non-refusal event that toolhive-core splits because its
+  delegation chain does not fit in one line carries `part`, `parts` and
+  `hop_offset` on every event of the set, and `cause`, the first event's
+  audit id, on each continuation. A refusal is never split.
+- The resolver runs once per event, on the request path: it must be fast,
+  must not block, and must be safe for concurrent use.
+
+Any caller, an unauthenticated one included, can cause refusals, so an
+embedder can bound them with toolhive-core's `audit.RefusalLimiter`:
+`audit.WithRefusalLimiter(limiter)` on `audit.NewAuditorWithTransport`, or
+`AuditRefusalLimiter` on the vMCP's `server.Config` or `server.ServerConfig`.
+Without a limiter, every refusal is written. Either way every other event,
+the anonymous `error` events among them, is written directly to the
+auditor's logger every time, so a flood of 401s cannot suppress it.
+
+With a limiter:
+
+- Refusals by one actor of one type and reason on one target (its type and
+  `id`, the MCP resource id or the endpoint path) within a minute are written
+  once, followed, when the minute ends, by one summary of the same type whose
+  `metadata.extra.suppressed` counts the rest. A caller refused on many
+  targets, such as many endpoint paths, gets one event per target: an
+  authenticated caller is accountable, so every target appears. The limiter
+  holds windows for at most 10,000 keys (`audit.MaxRefusalKeys`); while it
+  holds that many, refusals for new keys are written with no bound.
+- Anonymous refusals share one budget of 100 lines a minute: at most 99
+  refusal events, then one overflow summary when the minute ends that counts
+  the rest. The summary has type `audit.anonymous_refusal.overflow`, outcome
+  `denied` and an anonymous actor, with `metadata.extra.suppressed` (the
+  total) and `suppressed_by_type` (the count per event type, naming at most
+  32 types and counting the rest under `other`).
+
+Setting up the limiter:
+
+- The embedder builds one limiter per process, on the same logger it passes
+  as the audit logger (the limiter writes refusals and summaries with its own
+  logger), with the auditor's component name (the audit config's
+  `component`, or `toolhive-api` when it is empty) and the default source
+  name, the host name, which the auditor's own events use, so the summaries
+  carry the same values. It shares the limiter across every auditor and
+  closes it on shutdown, which writes the pending summaries. Stopping a
+  server or closing an auditor does not close it.
+- The limiter needs an actor resolver: an auditor in identity mode writes no
+  refusals, so `audit.NewAuditorWithTransport`, and the vMCP's handler, refuse
+  a limiter without one. The workflow auditor writes no refusals and ignores
+  it.
 
 #### CLI Usage
 
@@ -1393,7 +1645,7 @@ The middleware chain execution order is critical and controlled by the order in 
 
 **Important Ordering Rules**:
 - Audit wraps the whole chain (directly inside the body-size limit): every request that passes the size cap produces an audit event no matter which middleware rejects it. It does not need to run inside auth or the parser — those publish the identity and parsed MCP data back to it via `auth.IdentityHolder` and `mcp.ParsedRequestHolder`.
-  - Tradeoff: with `includeRequestData` enabled (default off), audit buffers the request body (up to `maxDataSize`, itself capped by the body-size limit) *before* authentication, so unauthenticated requests that will 401 also pay the buffer cost. This is inherent to auditing rejected requests — the body must be read before the outcome is known — and is bounded per-request.
+  - Tradeoff: with `includeRequestData` enabled (default off), audit reads the request body *before* authentication, so unauthenticated requests that will 401 also pay the buffer cost. It checks `maxDataSize` after reading. Configure the request body-size limit to bound that memory use.
 - Authentication must come before the other middlewares to establish client identity
 - Upstream Token Swap must come after Authentication (requires `tsid` claim) and before Token Exchange (so it can read the original JWT)
 - Token Exchange must come after Upstream Swap if both are used (can further transform the upstream IdP token)

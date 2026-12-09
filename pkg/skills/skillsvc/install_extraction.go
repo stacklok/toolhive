@@ -53,7 +53,18 @@ func (s *service) dispatchExtraction(
 	clientTypes []string,
 	clientDirs map[string]string,
 ) (*skills.InstallResult, error) {
-	if !opts.SyncRestore && isExtractionNoOp(existing, storeErr, opts, clientTypes) {
+	// Checked before the no-op and same-digest paths too: the same digest
+	// from another repository would otherwise re-point the record's source.
+	// A forced source change skips those paths and takes the upgrade path,
+	// so the record and every client directory move to the new source.
+	sourceChange := false
+	if storeErr == nil {
+		if err := s.checkReplaceSource(ctx, existing, opts); err != nil {
+			return nil, err
+		}
+		sourceChange = s.forcedSourceChange(ctx, existing, opts)
+	}
+	if !opts.SyncRestore && !sourceChange && isExtractionNoOp(existing, storeErr, opts, clientTypes) {
 		if !opts.RefreshMetadata {
 			return &skills.InstallResult{Skill: existing}, nil
 		}
@@ -66,7 +77,7 @@ func (s *service) dispatchExtraction(
 	}
 
 	digestMatches := storeErr == nil && existing.Digest == opts.Digest
-	if digestMatches && storeErr == nil && !opts.SyncRestore {
+	if digestMatches && storeErr == nil && !opts.SyncRestore && !sourceChange {
 		return s.installExtractionSameDigestNewClients(ctx, opts, scope, existing, clientTypes, clientDirs)
 	}
 

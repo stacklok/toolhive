@@ -130,6 +130,9 @@ func (s *Sandbox) execute(
 		if done.StepLimit {
 			return nil, &causeError{msg: done.Error, cause: ErrStepLimitExceeded}
 		}
+		if ctx.Err() != nil {
+			return nil, &causeError{msg: done.Error, cause: ctx.Err()}
+		}
 		return nil, errors.New(done.Error)
 	}
 	var result mcp.CallToolResult

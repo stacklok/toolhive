@@ -228,16 +228,23 @@ const (
 	ConditionTypeBackendsDiscovered = "BackendsDiscovered"
 	ConditionTypeReady              = "Ready"
 	ConditionTypeAuthConfigured     = "AuthConfigured"
+	// ConditionTypeUpstreamDiscoveryFailed is True while an optional upstream
+	// identity provider of the embedded auth server is unavailable because its
+	// discovery failed at startup. It is reported only when optional upstreams
+	// are configured.
+	ConditionTypeUpstreamDiscoveryFailed = "UpstreamDiscoveryFailed"
 )
 
 // Reason constants for condition reasons.
 const (
-	ReasonBackendDiscoverySucceeded = "BackendDiscoverySucceeded"
-	ReasonBackendDiscoveryFailed    = "BackendDiscoveryFailed"
-	ReasonServerReady               = "ServerReady"
-	ReasonServerStarting            = "ServerStarting"
-	ReasonServerDegraded            = "ServerDegraded"
-	ReasonServerFailed              = "ServerFailed"
+	ReasonBackendDiscoverySucceeded  = "BackendDiscoverySucceeded"
+	ReasonBackendDiscoveryFailed     = "BackendDiscoveryFailed"
+	ReasonServerReady                = "ServerReady"
+	ReasonServerStarting             = "ServerStarting"
+	ReasonServerDegraded             = "ServerDegraded"
+	ReasonServerFailed               = "ServerFailed"
+	ReasonUpstreamDiscoveryFailed    = "UpstreamDiscoveryFailed"
+	ReasonUpstreamDiscoverySucceeded = "UpstreamDiscoverySucceeded"
 )
 
 // DiscoveredBackend represents a backend server discovered by vMCP runtime.
@@ -736,6 +743,15 @@ type RoutingTable struct {
 
 	// Prompts maps prompt names to their backend targets.
 	Prompts map[string]*BackendTarget
+
+	// WorkloadIDs holds the ID of every known workload: the core fills it with
+	// every registry backend, including unhealthy ones and ones that
+	// contributed no capabilities, and every configured member the registry
+	// holds as reserved (ReservingRegistry.Reserve). The router uses it to tell a
+	// "{workloadID}.{toolName}" step reference apart from a tool name that
+	// merely contains a dot. May be nil, in which case only the workload IDs
+	// of the targets in Tools are known.
+	WorkloadIDs map[string]struct{}
 }
 
 // ConflictResolutionStrategy defines how to handle capability name conflicts.

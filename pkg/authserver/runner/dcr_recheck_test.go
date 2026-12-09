@@ -29,6 +29,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
@@ -46,8 +47,8 @@ func TestEmbeddedAuthServer_DCRRecheckRecoversWithoutRestart(t *testing.T) {
 	downstreamRedis := miniredis.RunT(t)
 	downstream := newIndirectServer(t)
 
-	newStore := func() *storage.RedisStorage {
-		store := storage.NewRedisStorageWithClient(
+	newStore := func() *storageredis.RedisStorage {
+		store := storageredis.NewRedisStorageWithClient(
 			redis.NewClient(&redis.Options{Addr: downstreamRedis.Addr()}), "downstream:")
 		t.Cleanup(func() { assert.NoError(t, store.Close()) })
 		return store
@@ -377,7 +378,7 @@ func TestEmbeddedAuthServer_DCRRecheckFollowsMovedTokenEndpoint(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "initial-access-token")
 	require.NoError(t, os.WriteFile(tokenFile, []byte("iat-1"), 0o600))
 
-	store := storage.NewRedisStorageWithClient(
+	store := storageredis.NewRedisStorageWithClient(
 		redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()}), "downstream:")
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
 	client, err := registration.New(registration.Config{
@@ -458,7 +459,7 @@ func TestEmbeddedAuthServer_DCRRegistrationReusedAfterClose(t *testing.T) {
 	ctx := t.Context()
 	up := newResettingUpstream(t)
 	downstream := newIndirectServer(t)
-	store := storage.NewRedisStorageWithClient(
+	store := storageredis.NewRedisStorageWithClient(
 		redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()}), "downstream:")
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	client, err := registration.New(registration.Config{

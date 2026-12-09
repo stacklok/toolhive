@@ -21,7 +21,9 @@ package core
 import (
 	"context"
 	"errors"
+	"log/slog"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -365,8 +367,8 @@ type VMCP interface {
 // declared here as the contract; New's body (which wires them into a concrete
 // *coreVMCP) lands in a later change.
 //
-// Cross-cutting TelemetryProvider/AuditConfig/AuditSubjectEnricher are consumed by both New and Serve
-// (not a clean partition). HealthMonitorConfig is the backend health monitoring
+// Cross-cutting TelemetryProvider/AuditConfig/AuditSubjectEnricher/AuditLogger/AuditActorResolver
+// are consumed by both New and Serve (not a clean partition). HealthMonitorConfig is the backend health monitoring
 // configuration; the core builds, starts, and stops the monitor from it (a nil config
 // disables monitoring, including all backends — matching today's no-monitor behavior).
 type Config struct {
@@ -417,6 +419,21 @@ type Config struct {
 	// On workflow events the enricher (and the built-in subjects) see the
 	// identity passed to CallTool, not any identity the context carries.
 	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the composite-tool workflow audit events
+	// instead of the workflow auditor's own stdout or log file logger. Set the
+	// same logger on the transport's ServerConfig so per-request MCP events go
+	// to it too. It has no effect when AuditConfig is nil, and is rejected
+	// together with AuditConfig.LogFile. See audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts the composite-tool workflow auditor
+	// in builder mode: each workflow and step event is built for the
+	// toolhive-core audit Actor the resolver maps the identity passed to
+	// CallTool to. Set the same resolver on the transport's ServerConfig so
+	// per-request MCP events are built for it too. It has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
 
 	// HealthMonitorConfig configures backend health monitoring. The core builds, starts, and
 	// (via Close) stops the monitor from it, filters capabilities with it, and exposes it via

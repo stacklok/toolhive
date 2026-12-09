@@ -13,7 +13,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/networking/loopback"
 )
 
 // AuthorityMatchesAny reports whether endpointURL's authority (host and port)
@@ -83,11 +83,27 @@ func canonicalAuthority(rawURL string) string {
 // discovery fetches derived from untrusted server input may also be allowed to
 // reach internal addresses for that deployment.
 //
-// IP literals and "localhost" are classified without DNS. Hostnames are resolved
-// and reported private if ANY resolved address is private. Unparsable input or
-// resolution failure returns false (treat as public — the SSRF guard then stays
-// engaged, failing secure).
+// Addresses are classified with IsInternalIP, not IsPrivateIP. IP literals and
+// "localhost" are classified without DNS. Hostnames are resolved
+// and reported private only if EVERY resolved address is private: the owner of
+// the name controls its DNS answers, so a public server must not be able to
+// claim the exception by publishing one private record next to its public ones.
+// Unparsable input, resolution failure, or an empty answer returns false (treat
+// as public — the SSRF guard then stays engaged, failing secure).
+//
+// A hostname answer can still change between this lookup and a later
+// connection. Callers that also connect to the target should veto the result
+// when that connection reached a public address.
 func TargetIsPrivate(ctx context.Context, rawURL string) bool {
+	return targetIsPrivate(ctx, rawURL, net.DefaultResolver.LookupIPAddr)
+}
+
+// targetIsPrivate implements TargetIsPrivate with an injectable resolver.
+func targetIsPrivate(
+	ctx context.Context,
+	rawURL string,
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
+) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
@@ -100,18 +116,18 @@ func TargetIsPrivate(ctx context.Context, rawURL string) bool {
 		return true
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return IsPrivateIP(ip)
+		return IsInternalIP(ip)
 	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
+	addrs, err := lookup(ctx, host)
+	if err != nil || len(addrs) == 0 {
 		return false
 	}
 	for _, a := range addrs {
-		if IsPrivateIP(a.IP) {
-			return true
+		if !IsInternalIP(a.IP) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 const (
@@ -137,6 +153,12 @@ const (
 // suffix bytes and misclassify an internal target as public, so that remainder
 // is blocked wholesale via privateIPBlocks to avoid a false-negative bypass.
 var low32EmbeddingPrefixes []*net.IPNet
+
+// undecodableEmbeddingBlocks are the privateIPBlocks entries whose addresses
+// carry an IPv4 address that cannot be decoded (Teredo, and NAT64 local-use
+// outside its /96 sub-prefix). Blocking a dial to them is the safe answer, but
+// they may stand for any public IPv4, so IsInternalIP does not count them.
+var undecodableEmbeddingBlocks []*net.IPNet
 
 // sixToFourPrefix is the 6to4 prefix 2002::/16 (RFC 3056, deprecated by
 // RFC 7526). A 6to4 address embeds a full IPv4 address in bits 16-47
@@ -184,6 +206,14 @@ func init() {
 		"224.0.0.0/4",     // IPv4 multicast
 		"240.0.0.0/4",     // RFC1112 reserved (Class E), incl. 255.255.255.255 broadcast
 		"ff00::/8",        // IPv6 multicast
+	} {
+		_, block, err := net.ParseCIDR(cidr)
+		if err != nil {
+			panic(fmt.Errorf("parse error on %q: %w", cidr, err))
+		}
+		privateIPBlocks = append(privateIPBlocks, block)
+	}
+	for _, cidr := range []string{
 		// NAT64 local-use range (RFC 8215). The 64:ff9b:1::/96 subset is decoded
 		// to its embedded IPv4 below; this catch-all blocks the remaining
 		// non-/96 embeddings, which cannot be decoded from the address alone.
@@ -199,6 +229,7 @@ func init() {
 			panic(fmt.Errorf("parse error on %q: %w", cidr, err))
 		}
 		privateIPBlocks = append(privateIPBlocks, block)
+		undecodableEmbeddingBlocks = append(undecodableEmbeddingBlocks, block)
 	}
 	for _, cidr := range []string{
 		"64:ff9b::/96",    // NAT64 well-known prefix, /96 embedding (RFC 6052)
@@ -252,6 +283,23 @@ func IsPrivateIP(ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// IsInternalIP reports whether ip is an internal address for the purpose of
+// trusting a target, rather than refusing to dial it. It is IsPrivateIP minus
+// the addresses IsPrivateIP counts as private only because their embedded IPv4
+// cannot be decoded (see undecodableEmbeddingBlocks): a Teredo or non-/96
+// NAT64 local-use address may reach a public host, so it must not mark a
+// target as internal.
+func IsInternalIP(ip net.IP) bool {
+	if embeddedIPv4(ip) == nil {
+		for _, block := range undecodableEmbeddingBlocks {
+			if block.Contains(ip) {
+				return false
+			}
+		}
+	}
+	return IsPrivateIP(ip)
 }
 
 // AddressReferencesPrivateIp returns an error if the "host:port" address does
@@ -361,11 +409,8 @@ func ValidateLoopbackAddress(addr string) error {
 }
 
 // IsLocalhost checks if a host is a loopback address (for development).
-// The canonical implementation lives in pkg/oauthproto.IsLoopbackHost;
-// this function is a thin wrapper that preserves backward compatibility for
-// all callers in this package and beyond.
 func IsLocalhost(host string) bool {
-	return oauthproto.IsLoopbackHost(host)
+	return loopback.IsHost(host)
 }
 
 // IsNumericHost reports whether host (without port or brackets) is not an

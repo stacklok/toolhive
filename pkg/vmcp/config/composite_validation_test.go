@@ -6,8 +6,13 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -772,6 +777,336 @@ func TestOutputPropertyDecodeDepth(t *testing.T) {
 				prop = prop.Properties["n"]
 			}
 			assert.Equal(t, leaf, prop.Value)
+		})
+	}
+}
+
+// schemaFetchTargets stands up the places a schema $ref could make the
+// validator read from, and counts every request that reaches the servers.
+type schemaFetchTargets struct {
+	httpURL  string
+	httpsURL string
+	filePath string
+	hits     *atomic.Int32
+}
+
+// secretSchemaContent is what every fetch target serves, so a test can tell
+// whether fetched content reached an error message.
+const secretSchemaContent = `{"type":"string","description":"fetched-secret-content"}`
+
+func newSchemaFetchTargets(t *testing.T) schemaFetchTargets {
+	t.Helper()
+
+	hits := &atomic.Int32{}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(secretSchemaContent))
+	})
+	httpSrv := httptest.NewServer(handler)
+	t.Cleanup(httpSrv.Close)
+	httpsSrv := httptest.NewTLSServer(handler)
+	t.Cleanup(httpsSrv.Close)
+
+	filePath := filepath.Join(t.TempDir(), "secret.json")
+	require.NoError(t, os.WriteFile(filePath, []byte(secretSchemaContent), 0o600))
+
+	return schemaFetchTargets{
+		httpURL:  httpSrv.URL,
+		httpsURL: httpsSrv.URL,
+		filePath: filepath.ToSlash(filePath),
+		hits:     hits,
+	}
+}
+
+// expand fills the fetch target placeholders in schema.
+func (f schemaFetchTargets) expand(schema string) string {
+	return strings.NewReplacer(
+		"{{HTTP}}", f.httpURL,
+		"{{HTTPS}}", f.httpsURL,
+		"{{NETPATH}}", strings.TrimPrefix(f.httpURL, "http:"),
+		"{{PATH}}", f.filePath,
+	).Replace(schema)
+}
+
+func TestValidateJSONSchemaRefusesNonLocalRefs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		schema  string
+		wantErr string // empty means the schema is accepted
+	}{
+		{
+			name:    "http ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"{{HTTP}}/schema.json"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "https ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"{{HTTPS}}/schema.json"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "file ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"file://{{PATH}}"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "absolute path ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"{{PATH}}"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "relative ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"secret.json#/definitions/x"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "network-path ref",
+			schema:  `{"type":"object","properties":{"a":{"$ref":"{{NETPATH}}/schema.json"}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "root ref",
+			schema:  `{"$ref":"{{HTTP}}/schema.json"}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "ref nested in items",
+			schema:  `{"type":"object","properties":{"a":{"type":"array","items":{"$ref":"{{HTTP}}/schema.json"}}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "ref nested in allOf",
+			schema:  `{"type":"object","allOf":[{"type":"object"},{"$ref":"{{HTTP}}/schema.json"}]}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name:    "ref nested in definitions",
+			schema:  `{"type":"object","definitions":{"d":{"properties":{"x":{"$ref":"{{HTTP}}/schema.json"}}}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name: "ref nested in additionalProperties, patternProperties and not",
+			schema: `{"type":"object","additionalProperties":` +
+				`{"patternProperties":{"^a":{"not":{"$ref":"{{HTTP}}/schema.json"}}}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			// The $id is pooled with its fragment, so a local ref under it
+			// resolves to a base the pool does not hold, which the default
+			// loader would fetch.
+			name: "local ref under an http $id with a fragment",
+			schema: `{"type":"object","properties":{"a":{"$id":"{{HTTP}}/x.json#anchor",` +
+				`"properties":{"b":{"$ref":"#/definitions/d"}}}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name: "local ref under a file $id with a fragment",
+			schema: `{"type":"object","properties":{"a":{"$id":"file://{{PATH}}#anchor",` +
+				`"properties":{"b":{"$ref":"#/definitions/d"}}}}}`,
+			wantErr: errNonLocalSchemaRef.Error(),
+		},
+		{
+			name: "local ref under an http root $id",
+			schema: `{"$id":"{{HTTP}}/root.json","type":"object","properties":{"a":{"$ref":"#/definitions/d"}},` +
+				`"definitions":{"d":{"type":"string"}}}`,
+		},
+		{
+			name:   "http $schema",
+			schema: `{"$schema":"{{HTTP}}/meta.json","type":"object"}`,
+		},
+		{
+			// enum values are data, never resolved as references.
+			name:   "ref-shaped object in enum data",
+			schema: `{"type":"object","enum":[{"$ref":"{{HTTP}}/schema.json"}]}`,
+		},
+		{
+			name: "local definitions ref",
+			schema: `{"type":"object","properties":{"a":{"$ref":"#/definitions/d"},` +
+				`"b":{"type":"array","items":{"$ref":"#/definitions/d"}}},"definitions":{"d":{"type":"string"}}}`,
+		},
+		{
+			name:   "recursive root ref",
+			schema: `{"type":"object","properties":{"child":{"$ref":"#"}}}`,
+		},
+		// The self-referencing cases below never bottom out when a document
+		// is validated against them, so validation must only compile.
+		{
+			name:   "root that is only a self ref",
+			schema: `{"$ref":"#"}`,
+		},
+		{
+			name:   "self ref in allOf",
+			schema: `{"type":"object","allOf":[{"$ref":"#"}]}`,
+		},
+		{
+			name:   "self ref in anyOf",
+			schema: `{"type":"object","anyOf":[{"$ref":"#"}]}`,
+		},
+		{
+			name:   "self ref in not",
+			schema: `{"type":"object","not":{"$ref":"#"}}`,
+		},
+		{
+			name: "mutually referencing definitions",
+			schema: `{"type":"object","allOf":[{"$ref":"#/definitions/a"}],` +
+				`"definitions":{"a":{"allOf":[{"$ref":"#/definitions/b"}]},"b":{"allOf":[{"$ref":"#/definitions/a"}]}}}`,
+		},
+		{
+			name:   "property named $ref",
+			schema: `{"type":"object","properties":{"$ref":{"type":"string"}}}`,
+		},
+		{
+			name:    "oversize",
+			schema:  `{"type":"object","description":"` + strings.Repeat("x", maxJSONSchemaSize) + `"}`,
+			wantErr: "schema is too large",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			targets := newSchemaFetchTargets(t)
+
+			err := ValidateJSONSchema([]byte(targets.expand(tt.schema)))
+
+			assert.Zero(t, targets.hits.Load(), "validation must not fetch anything")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.NotContains(t, err.Error(), "fetched-secret-content")
+			assert.NotContains(t, err.Error(), targets.filePath)
+		})
+	}
+}
+
+// TestValidateJSONSchemaRedactsReferences checks that an invalid $ref, $id or
+// $schema, or a $ref that names nothing, is reported without its text.
+func TestValidateJSONSchemaRedactsReferences(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		schema  string
+		wantErr error
+	}{
+		{name: "malformed root $ref", schema: `{"$ref":"http://[secret-host"}`, wantErr: errMalformedSchemaRef},
+		{
+			name:    "malformed nested $ref",
+			schema:  `{"properties":{"a":{"$ref":"http://[secret-host"}}}`,
+			wantErr: errMalformedSchemaRef,
+		},
+		{
+			name:    "malformed $id",
+			schema:  `{"properties":{"a":{"$id":"http://[secret-host"}}}`,
+			wantErr: errMalformedSchemaRef,
+		},
+		{name: "malformed $schema", schema: `{"$schema":"http://[secret-host"}`, wantErr: errMalformedSchemaRef},
+		{
+			name:    "missing key",
+			schema:  `{"properties":{"a":{"$ref":"#/definitions/secret"}}}`,
+			wantErr: errUnresolvedSchemaRef,
+		},
+		{
+			name:    "invalid index",
+			schema:  `{"allOf":[{}],"properties":{"a":{"$ref":"#/allOf/secret"}}}`,
+			wantErr: errUnresolvedSchemaRef,
+		},
+		{
+			name:    "index out of range",
+			schema:  `{"allOf":[{}],"properties":{"a":{"$ref":"#/allOf/7"}}}`,
+			wantErr: errUnresolvedSchemaRef,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := ValidateJSONSchema([]byte(tt.schema))
+
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.NotContains(t, err.Error(), "secret")
+		})
+	}
+}
+
+// TestValidateCompositeToolConfigSchemaRefs checks that parameter and
+// elicitation schemas are both validated without fetching, and that a rejected
+// $ref is reported against the composite tool field it was found in.
+func TestValidateCompositeToolConfigSchemaRefs(t *testing.T) {
+	t.Parallel()
+
+	targets := newSchemaFetchTargets(t)
+	// Runs after the parallel subtests and before the servers close.
+	t.Cleanup(func() { assert.Zero(t, targets.hits.Load(), "validation must not fetch anything") })
+	remoteURL := targets.httpURL + "/schema.json"
+	remoteRef := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"a": map[string]any{"$ref": remoteURL}},
+	}
+	selfRef := map[string]any{
+		"type":  "object",
+		"allOf": []any{map[string]any{"$ref": "#"}},
+	}
+	toolWithParameters := func(schema map[string]any) *CompositeToolConfig {
+		return &CompositeToolConfig{
+			Name:        "test-tool",
+			Description: "A test tool",
+			Parameters:  thvjson.NewMap(schema),
+			Steps:       []WorkflowStepConfig{{ID: "step1", Type: "tool", Tool: "backend.echo"}},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		tool    *CompositeToolConfig
+		wantErr string // empty means the tool is accepted
+	}{
+		{
+			name:    "remote ref in parameters",
+			tool:    toolWithParameters(remoteRef),
+			wantErr: `spec.parameters: invalid JSON Schema: ` + errNonLocalSchemaRef.Error(),
+		},
+		{
+			name: "remote ref in elicitation schema",
+			tool: &CompositeToolConfig{
+				Name:        "test-tool",
+				Description: "A test tool",
+				Steps: []WorkflowStepConfig{{
+					ID:      "ask",
+					Type:    WorkflowStepTypeElicitation,
+					Message: "Confirm?",
+					Schema:  thvjson.NewMap(remoteRef),
+				}},
+			},
+			// Only the field: the elicitation subset check may refuse the $ref
+			// before ValidateJSONSchema sees it.
+			wantErr: `spec.steps[0].schema: `,
+		},
+		{
+			name: "self ref in parameters",
+			tool: toolWithParameters(selfRef),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := ValidateCompositeToolConfig("spec", tt.tool)
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.NotContains(t, err.Error(), remoteURL)
+			assert.NotContains(t, err.Error(), "invalid JSON Schema: invalid JSON Schema")
 		})
 	}
 }

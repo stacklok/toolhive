@@ -215,8 +215,8 @@ func TestSandbox_Limits(t *testing.T) {
 	t.Run("result over the message limit", func(t *testing.T) {
 		t.Parallel()
 		ex := New(nil, &Config{Sandbox: sandbox})
-		// 2 MiB passes the conversion's size estimate, but each NUL byte
-		// encodes as \u0000, so the result outgrows the message.
+		// 2 MiB passes the raw size check, but each NUL byte encodes as
+		// \u0000 and then as \\u0000, so the result outgrows the message.
 		_, err := ex.Execute(context.Background(), `return "\x00" * (2 << 20)`, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "script result is larger than")

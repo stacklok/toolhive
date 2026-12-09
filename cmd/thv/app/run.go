@@ -19,6 +19,7 @@ import (
 
 	httpval "github.com/stacklok/toolhive-core/validation/http"
 	"github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/groups"
 	"github.com/stacklok/toolhive/pkg/networking"
@@ -96,7 +97,10 @@ You can specify the network mode for the container using the --network flag:
 - Custom network: $ thv run --network my-network <image>
 - Default (bridge): $ thv run <image>
 
-The --network flag accepts any Docker-compatible network mode.
+The --network flag accepts a Docker-compatible network mode, except one that
+joins a container or network ToolHive manages: "container:<name>" naming a
+ToolHive container, or a ToolHive network (toolhive-external, or any network
+whose name starts with "toolhive-").
 
 Examples:
   # Run a server from the registry

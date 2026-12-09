@@ -71,9 +71,15 @@ func (h *Handler) isSecretExpiredOrExpiringSoon() bool {
 // On success the handler's config is updated with the new secret, expiry, and
 // (if rotated) the new registration_access_token.
 //
+// issuer is the authorization server the cached refresh token is bound to. The
+// registration_client_uri must be on that issuer's host (or the operator-configured
+// issuer's), so the registration access token cannot be sent to another server.
+// allowPrivateIPs comes from renewalMayReachPrivate and decides whether the
+// request may dial a private address.
+//
 // Callers should log a warning and continue if renewal fails — the existing
 // secret may still be valid for some time, or the provider may not support renewal.
-func (h *Handler) renewClientSecret(ctx context.Context, issuer string) error {
+func (h *Handler) renewClientSecret(ctx context.Context, issuer string, allowPrivateIPs bool) error {
 	if err := h.validateRenewalPrerequisites(); err != nil {
 		return err
 	}
@@ -90,6 +96,12 @@ func (h *Handler) renewClientSecret(ctx context.Context, issuer string) error {
 	// Validate the registration_client_uri before using it
 	if err := validateRegistrationClientURI(h.config.CachedRegClientURI); err != nil {
 		return fmt.Errorf("invalid registration_client_uri: %w", err)
+	}
+	// The registration access token belongs to the authorization server that
+	// issued it; never send it to a management endpoint on another host.
+	if !networking.AuthorityMatchesAny(h.config.CachedRegClientURI, issuer, h.config.Issuer) {
+		return fmt.Errorf("registration_client_uri %s is not on the authorization server's host (issuer %s)",
+			h.config.CachedRegClientURI, issuer)
 	}
 
 	// Build the update request body with the current client metadata.
@@ -126,7 +138,7 @@ func (h *Handler) renewClientSecret(ctx context.Context, issuer string) error {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+regAccessToken)
 
-	resp, err := newRenewalHTTPClient(ctx, issuer).Do(req)
+	resp, err := newRenewalHTTPClient(allowPrivateIPs).Do(req)
 	if err != nil {
 		return fmt.Errorf("client update request failed: %w", err)
 	}
@@ -295,17 +307,28 @@ func effectivePort(parsedURL *url.URL) string {
 	return ""
 }
 
+// renewalMayReachPrivate decides whether the RFC 7592 renewal request may dial
+// a private address. Internal IdPs are an intentional deployment mode, so the
+// exception holds when the operator-configured remote target is internal
+// (targetPrivate, decided once in discoverIssuerAndScopes) or when the
+// operator configured an internal issuer for a public remote. The issuer named
+// in discovered metadata is deliberately not consulted: the remote server
+// chooses that string, and an issuer such as https://127.0.0.1 would otherwise
+// switch the guard off.
+func (h *Handler) renewalMayReachPrivate(ctx context.Context, targetPrivate bool) bool {
+	return targetPrivate || (h.config.Issuer != "" && networking.TargetIsPrivate(ctx, h.config.Issuer))
+}
+
 // newRenewalHTTPClient derives renewal transport behavior from the shared
 // OAuth client while adding protections required for a bearer-authenticated
-// request to an endpoint supplied by an authorization server.
-func newRenewalHTTPClient(ctx context.Context, issuer string) *http.Client {
+// request to an endpoint supplied by an authorization server. Unless
+// allowPrivateIPs is set, it refuses to dial private addresses.
+func newRenewalHTTPClient(allowPrivateIPs bool) *http.Client {
 	baseClient := oauthproto.DefaultHTTPClient()
 	client := *baseClient
 	client.CheckRedirect = networking.SameHostRedirectPolicy()
 
-	// Internal IdPs are an intentional deployment mode. Base the exception on
-	// the configured issuer rather than the server-returned management URI.
-	if networking.TargetIsPrivate(ctx, issuer) {
+	if allowPrivateIPs {
 		return &client
 	}
 
@@ -313,8 +336,8 @@ func newRenewalHTTPClient(ctx context.Context, issuer string) *http.Client {
 		protectedTransport := transport.Clone()
 		// A proxy resolves and connects to the destination on ToolHive's behalf,
 		// bypassing the destination-IP check below. Public management endpoints
-		// therefore use direct dials; trusted private issuers retain base-client
-		// proxy behavior through the branch above.
+		// therefore use direct dials; internal deployments (allowPrivateIPs)
+		// retain base-client proxy behavior through the branch above.
 		protectedTransport.Proxy = nil
 		protectedTransport.DialContext = networking.NewPrivateIPBlockingDialContext()
 		protectedTransport.DisableKeepAlives = true

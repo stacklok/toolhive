@@ -73,6 +73,15 @@ type proxySpec struct {
 	AllowDockerGateway bool
 	// GatewayIPs is the canonical set of bridge gateways and runtime host-alias addresses.
 	GatewayIPs []netip.Addr
+	// InternalSubnets are the subnets of the workload's internal network. The
+	// egress proxy admits clients only from them, where the workload is, so
+	// that no other container can use the proxy to reach the workload's MCP
+	// container or relay through its policy.
+	InternalSubnets []netip.Prefix
+	// IngressToken is the per-deployment secret the ingress requires in
+	// runtime.IngressTokenHeader on every request and strips before the MCP
+	// server (see runtime.DeployWorkloadOptions.IngressToken). Never log it.
+	IngressToken string
 	// TransportType is the MCP transport in use (e.g. "stdio", "sse",
 	// "streamable-http"). A value of "stdio" suppresses ingress proxy creation.
 	TransportType string

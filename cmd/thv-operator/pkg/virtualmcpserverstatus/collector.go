@@ -13,6 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 // StatusCollector collects status changes during reconciliation
@@ -61,7 +62,9 @@ func (s *StatusCollector) projectRuntimeStatus() {
 		conditionTypes[condition.Type] = struct{}{}
 		s.SetCondition(condition.Type, condition.Reason, condition.Message, condition.Status)
 	}
-	for _, conditionType := range []string{"Ready", "Degraded", "BackendsDiscovered"} {
+	for _, conditionType := range []string{
+		"Ready", "Degraded", "BackendsDiscovered", vmcptypes.ConditionTypeUpstreamDiscoveryFailed,
+	} {
 		if _, exists := conditionTypes[conditionType]; !exists {
 			s.conditions[conditionType] = metav1.Condition{Type: conditionType}
 			s.hasChanges = true

@@ -546,7 +546,7 @@ func matchesAsLoopback(requestedURI, registeredURI string) bool {
 	// requested URI could reach storage/token-issuance unvalidated.
 	//
 	// The registered side gets the same userinfo check: registration
-	// validation (oauthproto.ValidateRedirectURI, backed by fosite's
+	// validation (oauthproto.ValidateRedirectURI, mirroring fosite's
 	// IsValidRedirectURI) only rejects a missing fragment, not userinfo, so a
 	// registered "http://user:pass@localhost/callback" would otherwise match
 	// a dynamic-port request for "http://localhost:54321/callback" -- the

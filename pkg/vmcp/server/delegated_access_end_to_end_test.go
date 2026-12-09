@@ -41,6 +41,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	actormocks "github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	vmcpauth "github.com/stacklok/toolhive/pkg/vmcp/auth"
@@ -497,7 +498,7 @@ func newDelegatedStorage(t *testing.T, backend string) storage.Storage {
 	if backend == "redis" {
 		client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
 		t.Cleanup(func() { assert.NoError(t, client.Close()) })
-		return storage.NewRedisStorageWithClient(client, "delegated:{as2}:")
+		return storageredis.NewRedisStorageWithClient(client, "delegated:{as2}:")
 	}
 	require.Equal(t, "memory", backend)
 	stor := storage.NewMemoryStorage()

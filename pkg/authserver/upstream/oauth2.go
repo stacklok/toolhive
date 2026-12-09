@@ -219,21 +219,39 @@ type OAuth2Config struct {
 	// restrictions are unchanged — HTTPS is still required for non-localhost hosts.
 	// Defaults to false.
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
+
+	// TokenEndpointServerSupplied reports that TokenEndpoint was read out of
+	// the upstream's metadata during Dynamic Client Registration and is on an
+	// authority the operator did not configure. The provider then dials it
+	// with networking.NewServerSuppliedHostClientBuilder, where a loopback
+	// host does not by itself permit loopback or private dialing; only
+	// AllowPrivateIPs does. Set at runtime by the embedded auth server, never
+	// read from configuration.
+	TokenEndpointServerSupplied bool `json:"-" yaml:"-"`
 }
 
 // TokenResponseMapping configures extraction of token fields from non-standard
 // OAuth token endpoint responses using gjson dot-notation paths.
 type TokenResponseMapping struct {
 	// AccessTokenPath is the gjson path to the access token (required).
+	// The authorization code exchange fails when nothing exists at this path;
+	// a refresh response without it is read from its top-level access_token
+	// and refresh_token.
 	AccessTokenPath string
 
-	// ScopePath is the gjson path to the scope. Defaults to "scope".
+	// ScopePath is the gjson path to the scope. Defaults to "scope" next to the
+	// access token (see mappedFieldPath). Falls back to the top-level scope.
 	ScopePath string
 
-	// RefreshTokenPath is the gjson path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the gjson path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath string
 
-	// ExpiresInPath is the gjson path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the gjson path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. Falls back to the top-level
+	// expires_in.
 	ExpiresInPath string
 }
 
@@ -361,6 +379,12 @@ var ErrCABundleWithInjectedClient = errors.New("caFilePath cannot be combined wi
 // resolves the race once the winner's write has landed, but not before.
 var ErrGrantRejected = errors.New("invalid_grant")
 
+// ErrUpstreamUnavailable is returned by a provider that cannot serve requests
+// yet: an optional upstream whose OIDC discovery failed at startup and is still
+// being retried in the background. Callers can map it to a transient error with
+// errors.Is instead of treating it as a configuration or protocol failure.
+var ErrUpstreamUnavailable = errors.New("upstream identity provider is unavailable")
+
 // IdleConnectionCloser is an optional capability an OAuth2Provider may implement
 // to release the idle keep-alive connections held by its HTTP client. It is the
 // provider-level analogue of networking.IdleConnectionCloser, and is optional
@@ -424,7 +448,11 @@ func newBaseOAuth2Provider(
 	}
 
 	if p.httpClient == nil {
-		httpClient, err := newHTTPClientForHost(
+		newClient := newHTTPClientForHost
+		if config.TokenEndpointServerSupplied {
+			newClient = newHTTPClientForServerSuppliedHost
+		}
+		httpClient, err := newClient(
 			hostForClient, config.AllowPrivateIPs, config.InsecureAllowHTTP, config.CAFilePath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create HTTP client: %w", err)
@@ -908,6 +936,13 @@ func (p *BaseOAuth2Provider) exchangeCodeForTokensWith(
 	httpClient, rewriter := wrapHTTPClientForTokenExchange(
 		p.httpClient, p.config.TokenResponseMapping, p.config.IdentityFromToken, tokenURL,
 	)
+	if p.config.TokenResponseMapping != nil {
+		// The authorization request passes through the user's browser, so the
+		// user can change what the provider issues. The tokens come only from
+		// their mapped paths here: an access token path that does not resolve
+		// fails the exchange instead of using a top-level token.
+		rewriter.strictMapping = true
+	}
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
 	// Build exchange options
@@ -985,6 +1020,11 @@ func (p *BaseOAuth2Provider) refreshTokensWith(ctx context.Context, state *clien
 	// in the initial auth-code response and is omitted on refresh. Identity is
 	// cached at auth-code time and read from session storage on subsequent requests.
 	// The rewriter is discarded because refresh does not produce identity.
+	// A missing access token path is tolerated here: the refresh token already
+	// fixes whose token comes back, and providers may answer a refresh with the
+	// standard top-level shape. When the access token path does resolve, the
+	// refresh token comes only from its mapped path, and the presented one is
+	// kept below when none comes back.
 	httpClient, _ := wrapHTTPClientForTokenExchange(p.httpClient, p.config.TokenResponseMapping, nil, client.Endpoint.TokenURL)
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, httpClient)
 
@@ -1221,6 +1261,23 @@ func (e *tokenRequestError) Unwrap() []error { return []error{e.msg, e.cause} }
 // JWKS, userinfo and the token endpoint are all served by the same IdP.
 func newHTTPClientForHost(host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string) (*http.Client, error) {
 	builder := networking.NewHostScopedClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
+		WithResponseHeaderTimeout(0)
+	if caFilePath != "" {
+		builder.WithSystemRootsPlusCABundle(caFilePath)
+	}
+	return builder.Build()
+}
+
+// newHTTPClientForServerSuppliedHost is newHTTPClientForHost for a token
+// endpoint the upstream's metadata named on an authority the operator did not
+// configure (see OAuth2Config.TokenEndpointServerSupplied). Only
+// allowPrivateIPs permits private, loopback or link-local dialing, and the
+// check runs on every dial, so a redirect cannot carry the request to such an
+// address either.
+func newHTTPClientForServerSuppliedHost(
+	host string, allowPrivateIPs, insecureAllowHTTP bool, caFilePath string,
+) (*http.Client, error) {
+	builder := networking.NewServerSuppliedHostClientBuilder(host, allowPrivateIPs, insecureAllowHTTP).
 		WithResponseHeaderTimeout(0)
 	if caFilePath != "" {
 		builder.WithSystemRootsPlusCABundle(caFilePath)

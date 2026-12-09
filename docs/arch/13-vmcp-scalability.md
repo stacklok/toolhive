@@ -84,7 +84,7 @@ aggregation.
 ### Redis sliding-window TTL
 
 When Redis session storage is enabled, every `Load` call issues a `GETEX` that
-resets the key's TTL atomically (see `pkg/transport/session/storage_redis.go`,
+resets the key's TTL atomically (see `pkg/transport/session/redisstore/storage.go`,
 `NewRedisStorage` and the `Load` function docstring). This means:
 
 - Active sessions are preserved indefinitely as long as they receive at least
@@ -393,7 +393,7 @@ for session affinity design details.
 
 - `pkg/vmcp/server/sessionmanager/factory.go` — LRU cache and `FactoryConfig`
 - `pkg/vmcp/server/server.go` — `defaultSessionTTL`, `Config.SessionTTL`
-- `pkg/transport/session/storage_redis.go` — sliding-window TTL via `GETEX`
+- `pkg/transport/session/redisstore/storage.go` — sliding-window TTL via `GETEX`
 - `github.com/stacklok/toolhive-core/redis/config.go` — Redis client config and timeout defaults
 - `docs/arch/10-virtual-mcp-architecture.md` — overall vMCP architecture
 - `docs/arch/11-auth-server-storage.md` — Redis Sentinel for auth server sessions

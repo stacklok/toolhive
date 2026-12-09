@@ -2049,7 +2049,7 @@ func TestResolveDCRCredentials_CachePutFailureWrapped(t *testing.T) {
 // durable claim. PutIfAbsent returns winner regardless of the resolution the
 // caller tried to store, exactly as a real "someone else already claimed
 // this key" response would. With an expired winner it mirrors
-// dcrClaimOrReturnWinner (pkg/authserver/storage/redis.go) when both the
+// dcrClaimOrReturnWinner (pkg/authserver/storage/redisstore/redis.go) when both the
 // existing stored row and the incoming registration are already expired: it
 // deliberately returns the existing row without error rather than retrying
 // forever.
@@ -2543,7 +2543,7 @@ func TestSanitizeErrorForLog(t *testing.T) {
 			expected: "GET https://as.example.com/register failed",
 		},
 		// Redis scheme coverage — the embedded-authserver DCR path
-		// persists through pkg/authserver/storage/redis.go, and a
+		// persists through pkg/authserver/storage/redisstore/redis.go, and a
 		// redis-go error chain on the Get/Put critical path can embed a
 		// sentinel/cluster URL with credentials. Without these the
 		// sanitiser would leave the password in the slog.Error attribute.

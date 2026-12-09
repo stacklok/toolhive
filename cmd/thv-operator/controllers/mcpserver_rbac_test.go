@@ -89,7 +89,7 @@ func expectedRoleRules(name, mcpTransport string) []rbacv1.PolicyRule {
 			APIGroups:     []string{""},
 			Resources:     []string{"services"},
 			ResourceNames: []string{"mcp-" + name, "mcp-" + name + "-headless"},
-			Verbs:         []string{"get", "patch"},
+			Verbs:         []string{"get", "patch", "delete"},
 		},
 		{
 			APIGroups: []string{""},

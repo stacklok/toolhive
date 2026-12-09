@@ -575,8 +575,8 @@ The operator binary's `main` package delegates to `cmd/thv-operator/app/app.go`.
 
 The proxy-runner builds the workload StatefulSet and backend Services from the RunConfig and server-side applies them, but it cannot create them. RBAC cannot limit `create` by object name, so a `create` grant would cover every StatefulSet and Service in the namespace. Instead:
 
-1. Before it creates the proxy Deployment, the operator creates each missing workload object as a minimal placeholder: a StatefulSet with zero replicas, the selector and `serviceName` the runner applies, and the `mcpserver.toolhive.stacklok.dev/workload-placeholder` annotation, plus Services with the selector and MCP port. It applies them under the runner's field manager (`toolhive-container-manager`) and never changes an object that already exists.
-2. The StatefulSet gets its MCPServer controller reference in a separate patch, outside the runner's field manager. The Services are owned by the StatefulSet exactly as the runner sets them. So the runner's apply never changes owner references, which under the `OwnerReferencesPermissionEnforcement` admission plugin (on by default on OpenShift) would need `delete` on the object.
+1. Before it creates the proxy Deployment, the operator creates each missing workload object as a minimal placeholder: a StatefulSet with zero replicas, the selector and `serviceName` the runner applies, and the `mcpserver.toolhive.stacklok.dev/workload-placeholder` annotation, plus Services with the selector and MCP port. The placeholder's pod template also carries the values the runner will apply for the fields admission policies on pod templates usually check: the pod and `mcp` container security contexts (the `podTemplateSpec` settings merged with the platform defaults by the same `SecurityContextBuilder` methods the runner uses), and the `mcp` container's resources and the image pull secrets from `podTemplateSpec`. It applies them under the runner's field manager (`toolhive-container-manager`) and never changes an object that already exists. If this fails, the MCPServer goes to `Failed` with `Ready=False`.
+2. The StatefulSet gets its MCPServer controller reference in a separate patch, outside the runner's field manager. The Services are owned by the StatefulSet exactly as the runner sets them, so the runner's apply normally leaves owner references unchanged. When the StatefulSet has been recreated, the Services still carry the old StatefulSet's owner reference (while the garbage collector catches up) or none (after `kubectl delete --cascade=orphan`), and the runner's apply moves them to the new one. The `OwnerReferencesPermissionEnforcement` admission plugin (on by default on OpenShift) requires `delete` on an object to change its owner references, so the Role grants `delete` on the two Services by name. The runner never deletes them.
 3. The runner's apply, under the same field manager as the placeholder, replaces the placeholder fields instead of merging with them. Fields it does not set are dropped: the zero replica count (so the StatefulSet defaults to one replica unless `backendReplicas` is set) and the placeholder annotation.
 
 While the StatefulSet still carries the placeholder annotation, the MCPServer stays `Pending`, and once the proxy Deployment is available the operator bounces it (at most every two minutes) so the runner applies again. This is also how a deleted StatefulSet is recreated.
@@ -586,9 +586,9 @@ The `<name>-proxy-runner` Role therefore grants only:
 | Resource | Verbs | Limited to |
 | --- | --- | --- |
 | `statefulsets` | get, watch, patch | `<name>` |
-| `services` | get, patch | `mcp-<name>`, `mcp-<name>-headless` |
+| `services` | get, patch, delete | `mcp-<name>`, `mcp-<name>-headless` |
 | `pods` | get, list, watch | (namespace; the runner finds its pod by label) |
-| `pods/attach` (stdio only) | create, get | `<name>-0` |
+| `pods/attach` (stdio only) | create, get | `<name>-0` (the runner attaches to this pod even with more than one backend replica) |
 
 It has no access to ConfigMaps, Secrets or pod logs: the RunConfig is a mounted volume. The `<name>-remote-proxy-runner` Role that an MCPRemoteProxy gets without `spec.serviceAccount` has no rules, because the remote proxy makes no Kubernetes API calls; its RunConfig is a mounted volume and its header Secrets arrive as `secretKeyRef` environment variables. A custom `spec.serviceAccount` on an MCPRemoteProxy needs no Role. On upgrade, the operator rewrites the rules of existing Roles on the next reconcile.
 

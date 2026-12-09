@@ -75,8 +75,18 @@ type MCPServerReconciler struct {
 // The proxy runner server-side applies the workload StatefulSet and Services
 // that ensureWorkloadObjects creates, so it gets get, watch and patch on those
 // objects by name and no create: RBAC cannot limit create by resourceNames, so a
-// create grant would cover every StatefulSet and Service in the namespace. Pods
-// stay read-only and unnamed, because the runner finds its pod by label. The
+// create grant would cover every StatefulSet and Service in the namespace.
+//
+// The two Services also get delete, still by name. The runner's apply sets each
+// Service's owner reference to the current StatefulSet, and with the
+// OwnerReferencesPermissionEnforcement admission plugin any change to an owner
+// reference needs delete on the object. Without it the runner cannot re-own a
+// Service whose owner reference is stale or gone, for example after the
+// StatefulSet was deleted with --cascade=orphan and recreated. The runner never
+// deletes either Service. The StatefulSet's owner reference is set by the
+// operator, so the StatefulSet gets no delete.
+//
+// Pods stay read-only and unnamed, because the runner finds its pod by label. The
 // runner reads its RunConfig from a mounted volume and never reads pod logs
 // (it looks up pods by the StatefulSet name, which matches no pod), so it gets
 // no ConfigMap, Secret or pods/log access.
@@ -99,7 +109,7 @@ func proxyRunnerRBACRules(name, mcpTransport string) []rbacv1.PolicyRule {
 			APIGroups:     []string{""},
 			Resources:     []string{"services"},
 			ResourceNames: []string{workloadServiceName(name), workloadHeadlessServiceName(name)},
-			Verbs:         []string{"get", "patch"},
+			Verbs:         []string{"get", "patch", "delete"},
 		},
 		{
 			APIGroups: []string{""},

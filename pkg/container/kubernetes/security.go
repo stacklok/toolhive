@@ -166,3 +166,79 @@ func (b *SecurityContextBuilder) BuildContainerSecurityContextApplyConfiguration
 
 	return applyConfig
 }
+
+// MergePodSecurityContextApplyConfiguration returns the pod security context the
+// runner applies: existing with the platform defaults filled into its unset
+// fields, or the defaults when existing is nil. On OpenShift it clears
+// RunAsUser, RunAsGroup and FSGroup so the platform assigns them.
+func (b *SecurityContextBuilder) MergePodSecurityContextApplyConfiguration(
+	existing *corev1apply.PodSecurityContextApplyConfiguration,
+) *corev1apply.PodSecurityContextApplyConfiguration {
+	defaults := b.BuildPodSecurityContextApplyConfiguration()
+	if existing == nil {
+		return defaults
+	}
+	if existing.RunAsNonRoot == nil {
+		existing.RunAsNonRoot = defaults.RunAsNonRoot
+	}
+	if existing.RunAsUser == nil {
+		existing.RunAsUser = defaults.RunAsUser
+	}
+	if existing.RunAsGroup == nil {
+		existing.RunAsGroup = defaults.RunAsGroup
+	}
+	if existing.FSGroup == nil {
+		existing.FSGroup = defaults.FSGroup
+	}
+	if existing.SeccompProfile == nil {
+		existing.SeccompProfile = defaults.SeccompProfile
+	}
+	if b.platform == PlatformOpenShift {
+		existing.RunAsUser = nil
+		existing.RunAsGroup = nil
+		existing.FSGroup = nil
+	}
+	return existing
+}
+
+// MergeContainerSecurityContextApplyConfiguration returns the container
+// security context the runner applies: existing with the platform defaults
+// filled into its unset fields, or the defaults when existing is nil. On
+// OpenShift it clears RunAsUser and RunAsGroup so the platform assigns them.
+func (b *SecurityContextBuilder) MergeContainerSecurityContextApplyConfiguration(
+	existing *corev1apply.SecurityContextApplyConfiguration,
+) *corev1apply.SecurityContextApplyConfiguration {
+	defaults := b.BuildContainerSecurityContextApplyConfiguration()
+	if existing == nil {
+		return defaults
+	}
+	if existing.Privileged == nil {
+		existing.Privileged = defaults.Privileged
+	}
+	if existing.RunAsNonRoot == nil {
+		existing.RunAsNonRoot = defaults.RunAsNonRoot
+	}
+	if existing.RunAsUser == nil {
+		existing.RunAsUser = defaults.RunAsUser
+	}
+	if existing.RunAsGroup == nil {
+		existing.RunAsGroup = defaults.RunAsGroup
+	}
+	if existing.AllowPrivilegeEscalation == nil {
+		existing.AllowPrivilegeEscalation = defaults.AllowPrivilegeEscalation
+	}
+	if existing.ReadOnlyRootFilesystem == nil {
+		existing.ReadOnlyRootFilesystem = defaults.ReadOnlyRootFilesystem
+	}
+	if existing.SeccompProfile == nil {
+		existing.SeccompProfile = defaults.SeccompProfile
+	}
+	if existing.Capabilities == nil {
+		existing.Capabilities = defaults.Capabilities
+	}
+	if b.platform == PlatformOpenShift {
+		existing.RunAsUser = nil
+		existing.RunAsGroup = nil
+	}
+	return existing
+}

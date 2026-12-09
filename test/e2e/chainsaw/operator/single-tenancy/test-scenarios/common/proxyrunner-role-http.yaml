@@ -1,7 +1,8 @@
 # Proxy-runner Role for the HTTP transports (sse, streamable-http).
 # The proxy reaches such an MCP server over the network, so it is not granted
 # pods/attach. Its writes are limited by name to the workload's StatefulSet and
-# Services, which the operator creates. Keep in step with proxyRunnerRBACRules
+# Services, which the operator creates. Delete on the Services lets the runner
+# change their owner reference. Keep in step with proxyRunnerRBACRules
 # in cmd/thv-operator/controllers/mcpserver_controller.go; chainsaw matches the
 # rules positionally, so order matters.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -30,6 +31,7 @@ rules:
   verbs:
   - get
   - patch
+  - delete
 - apiGroups:
   - ""
   resources:

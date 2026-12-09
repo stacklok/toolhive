@@ -161,6 +161,12 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 	if !errors.IsNotFound(err) {
 		return false, fmt.Errorf("failed to get workload %T %s: %w", obj, key.Name, err)
 	}
+	// Server-side apply is required here, as a named exception to the operator's
+	// merge-patch rule (.claude/rules/operator.md): the placeholder only works if
+	// it is written under the runner's field manager, so that the runner's own
+	// apply takes over its fields and drops the ones it does not set (replicas: 0,
+	// the placeholder annotation). A merge patch cannot write under another
+	// manager's name.
 	if err := r.Apply(ctx, placeholder, client.FieldOwner(kubernetes.WorkloadFieldManager)); err != nil {
 		return false, fmt.Errorf("failed to create workload %T %s: %w", obj, key.Name, err)
 	}
@@ -172,34 +178,35 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 // and match what the runner applies. Zero replicas keep the placeholder
 // container from running.
 //
-// The pod template carries the same security context the runner applies, and the
-// resources and image pull secrets of the MCPServer's podTemplateSpec, so that an
-// admission policy that checks StatefulSet pod templates (Kyverno, Gatekeeper)
-// accepts the placeholder as it accepts the runner's own spec. The runner's apply
+// The pod template carries what the runner's own spec has for the fields that
+// admission policies on StatefulSet pod templates (Kyverno, Gatekeeper) check
+// most: the pod and MCP container security contexts, merged with the platform
+// defaults the same way the runner merges them, and the MCP container's
+// resources and the image pull secrets from the MCPServer's podTemplateSpec,
+// which the runner applies from its pod template patch. The runner's apply
 // replaces all of these fields.
 func workloadStatefulSetPlaceholder(
 	m *mcpv1beta1.MCPServer,
 	platform kubernetes.Platform,
 ) *appsv1apply.StatefulSetApplyConfiguration {
 	selector := map[string]string{"app": m.Name}
-	securityBuilder := kubernetes.NewSecurityContextBuilder(platform)
-	container := corev1apply.Container().
-		WithName(mcpContainerName).
-		WithImage(m.Spec.Image).
-		WithSecurityContext(securityBuilder.BuildContainerSecurityContextApplyConfiguration())
-	podSpec := corev1apply.PodSpec().
-		WithSecurityContext(securityBuilder.BuildPodSecurityContextApplyConfiguration())
+	container := corev1apply.Container().WithName(mcpContainerName).WithImage(m.Spec.Image)
+	podSpec := corev1apply.PodSpec()
 
-	if user := userPodTemplate(m); user != nil {
-		for _, c := range user.Spec.Containers {
-			if c.Name == mcpContainerName {
-				container.WithResources(resourceRequirementsApply(c.Resources))
+	if user := userPodTemplate(m); user != nil && user.Spec != nil {
+		podSpec.SecurityContext = user.Spec.SecurityContext
+		podSpec.ImagePullSecrets = user.Spec.ImagePullSecrets
+		for i := range user.Spec.Containers {
+			if c := &user.Spec.Containers[i]; c.Name != nil && *c.Name == mcpContainerName {
+				container.SecurityContext = c.SecurityContext
+				container.Resources = c.Resources
 			}
 		}
-		for _, ref := range user.Spec.ImagePullSecrets {
-			podSpec.WithImagePullSecrets(corev1apply.LocalObjectReference().WithName(ref.Name))
-		}
 	}
+
+	securityBuilder := kubernetes.NewSecurityContextBuilder(platform)
+	podSpec.SecurityContext = securityBuilder.MergePodSecurityContextApplyConfiguration(podSpec.SecurityContext)
+	container.SecurityContext = securityBuilder.MergeContainerSecurityContextApplyConfiguration(container.SecurityContext)
 
 	return appsv1apply.StatefulSet(m.Name, m.Namespace).
 		WithLabels(workloadPlaceholderLabels(m.Name)).
@@ -213,29 +220,19 @@ func workloadStatefulSetPlaceholder(
 				WithSpec(podSpec.WithContainers(container))))
 }
 
-// userPodTemplate parses the MCPServer's podTemplateSpec, or returns nil when it
-// is unset or cannot be parsed. An invalid template is reported by the
-// controller's own validation, so the placeholder just leaves it out.
-func userPodTemplate(m *mcpv1beta1.MCPServer) *corev1.PodTemplateSpec {
+// userPodTemplate parses the MCPServer's podTemplateSpec the way the runner
+// reads its pod template patch, or returns nil when it is unset or cannot be
+// parsed. An invalid template is reported by the controller's own validation,
+// so the placeholder just leaves it out.
+func userPodTemplate(m *mcpv1beta1.MCPServer) *corev1apply.PodTemplateSpecApplyConfiguration {
 	if m.Spec.PodTemplateSpec == nil || m.Spec.PodTemplateSpec.Raw == nil {
 		return nil
 	}
-	var tmpl corev1.PodTemplateSpec
+	var tmpl corev1apply.PodTemplateSpecApplyConfiguration
 	if err := json.Unmarshal(m.Spec.PodTemplateSpec.Raw, &tmpl); err != nil {
 		return nil
 	}
 	return &tmpl
-}
-
-func resourceRequirementsApply(rr corev1.ResourceRequirements) *corev1apply.ResourceRequirementsApplyConfiguration {
-	out := corev1apply.ResourceRequirements()
-	if len(rr.Limits) > 0 {
-		out.WithLimits(rr.Limits)
-	}
-	if len(rr.Requests) > 0 {
-		out.WithRequests(rr.Requests)
-	}
-	return out
 }
 
 // placeholderPlatform returns the detected platform for the placeholder's

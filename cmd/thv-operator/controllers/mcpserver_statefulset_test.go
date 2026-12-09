@@ -5,6 +5,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -14,15 +15,21 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	appsv1apply "k8s.io/client-go/applyconfigurations/apps/v1"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
 	"github.com/stacklok/toolhive/pkg/container/kubernetes"
 )
@@ -225,6 +232,96 @@ func TestEnsureWorkloadObjects_PlaceholderPassesPodTemplatePolicies(t *testing.T
 	assert.Equal(t, []corev1.Capability{"ALL"}, container.SecurityContext.Capabilities.Drop)
 	assert.Equal(t, "500m", container.Resources.Limits.Cpu().String())
 	assert.Equal(t, "64Mi", container.Resources.Requests.Memory().String())
+}
+
+// TestWorkloadStatefulSetPlaceholder_MergesUserSecurityContext pins that the
+// placeholder's security contexts are the ones the runner applies: the
+// podTemplateSpec's own settings win, the platform defaults fill the rest, and
+// on OpenShift the user and group IDs are left to the platform.
+func TestWorkloadStatefulSetPlaceholder_MergesUserSecurityContext(t *testing.T) {
+	t.Parallel()
+
+	mcpServer := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
+		Spec: mcpv1beta1.MCPServerSpec{
+			Image: "example/fetch:1",
+			PodTemplateSpec: &runtime.RawExtension{Raw: []byte(`{"spec":{` +
+				`"securityContext":{"runAsUser":20000,"fsGroup":20000},` +
+				`"containers":[{"name":"mcp","securityContext":{"runAsUser":20000,"readOnlyRootFilesystem":false}}]}}`)},
+		},
+	}
+
+	tests := []struct {
+		name          string
+		platform      kubernetes.Platform
+		wantRunAsUser *int64
+		wantFSGroup   *int64
+	}{
+		{name: "kubernetes", platform: kubernetes.PlatformKubernetes,
+			wantRunAsUser: ptr.To(int64(20000)), wantFSGroup: ptr.To(int64(20000))},
+		{name: "openshift", platform: kubernetes.PlatformOpenShift},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			podSpec := workloadStatefulSetPlaceholder(mcpServer, tt.platform).Spec.Template.Spec
+
+			require.NotNil(t, podSpec.SecurityContext)
+			assert.Equal(t, tt.wantRunAsUser, podSpec.SecurityContext.RunAsUser)
+			assert.Equal(t, tt.wantFSGroup, podSpec.SecurityContext.FSGroup)
+			assert.Equal(t, ptr.To(true), podSpec.SecurityContext.RunAsNonRoot, "default fills an unset field")
+
+			require.Len(t, podSpec.Containers, 1)
+			sc := podSpec.Containers[0].SecurityContext
+			require.NotNil(t, sc)
+			assert.Equal(t, tt.wantRunAsUser, sc.RunAsUser)
+			assert.Equal(t, ptr.To(false), sc.ReadOnlyRootFilesystem, "the podTemplateSpec setting wins")
+			assert.Equal(t, ptr.To(false), sc.AllowPrivilegeEscalation, "default fills an unset field")
+		})
+	}
+}
+
+// TestReconcile_WorkloadObjectFailureSetsFailedStatus pins that when the
+// operator cannot create the placeholder StatefulSet, for example because an
+// admission policy rejects it, the MCPServer reports it as Failed and not
+// Ready instead of only logging it.
+func TestReconcile_WorkloadObjectFailureSetsFailedStatus(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	scheme := testutil.NewScheme(t)
+
+	mcpServer := v1beta1test.NewMCPServer("fetch", "default")
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(mcpServer).
+		WithStatusSubresource(mcpServer).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Apply: func(
+				ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption,
+			) error {
+				if _, ok := obj.(*appsv1apply.StatefulSetApplyConfiguration); ok {
+					return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "statefulsets"},
+						"fetch", errors.New("denied by policy"))
+				}
+				return c.Apply(ctx, obj, opts...)
+			},
+		}).
+		Build()
+	r := newTestMCPServerReconciler(k8sClient, scheme, kubernetes.PlatformKubernetes)
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(mcpServer)})
+	require.Error(t, err)
+
+	got := &mcpv1beta1.MCPServer{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(mcpServer), got))
+	assert.Equal(t, mcpv1beta1.MCPServerPhaseFailed, got.Status.Phase)
+	assert.Contains(t, got.Status.Message, "denied by policy")
+	ready := meta.FindStatusCondition(got.Status.Conditions, mcpv1beta1.ConditionTypeReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+
+	err = k8sClient.Get(ctx, client.ObjectKeyFromObject(mcpServer), &appsv1.Deployment{})
+	assert.True(t, apierrors.IsNotFound(err), "no proxy Deployment without the workload objects")
 }
 
 // TestEnsureWorkloadObjects_LeavesExistingObjectsAlone pins that the operator

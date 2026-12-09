@@ -96,7 +96,7 @@ const (
 	CopilotCli ClientApp = "copilot-cli"
 	// Qoder represents the Qoder IDE.
 	Qoder ClientApp = "qoder"
-	// Kilo represents the Kilo Desktop App/ CLI/ Extention for IDE.
+	// Kilo represents the Kilo Desktop App/ CLI/ Extension for IDE.
 	Kilo ClientApp = "kilo"
 	// Pi represents the Pi coding agent.
 	Pi ClientApp = "pi"

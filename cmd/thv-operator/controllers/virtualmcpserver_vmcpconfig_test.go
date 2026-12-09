@@ -70,13 +70,21 @@ func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		resource    string
+		header      string
+		noPolicy    bool
 		optimizer   bool
 		wantFailure bool
 	}{
 		{name: "explicit gateway resource", resource: "https://gateway.example.com/mcp"},
-		{name: "operator default gateway resource"},
+		{name: "operator default resource rejected with policy", wantFailure: true},
+		{name: "blank explicit resource", resource: " \t", wantFailure: true},
+		{name: "explicit internal gateway resource", resource: "http://scope-vmcp.default.svc.cluster.local:8080/mcp"},
+		{name: "legacy default resource without policy", noPolicy: true},
+		{name: "custom header with policy", resource: "https://gateway.example.com/mcp", header: "Cf-Access-Jwt-Assertion", wantFailure: true},
+		{name: "mixed case authorization header", resource: "https://gateway.example.com/mcp", header: "aUtHoRiZaTiOn"},
+		{name: "custom header without policy", noPolicy: true, header: "Cf-Access-Jwt-Assertion"},
 		{name: "invalid resolved gateway resource", resource: "ftp://gateway.example.com", wantFailure: true},
-		{name: "materialized optimizer", optimizer: true, wantFailure: true},
+		{name: "materialized optimizer", resource: "https://gateway.example.com/mcp", optimizer: true, wantFailure: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -86,7 +94,7 @@ func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
 				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
 					Type: "oidc",
 					OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
-						Name: "test-oidc", Audience: "gateway", ResourceURL: tc.resource,
+						Name: "test-oidc", Audience: "gateway", ResourceURL: tc.resource, TokenHeader: tc.header,
 					},
 					ScopeAuthorization: &vmcpconfig.ScopeAuthorizationConfig{
 						ScopeAuthorizationConfig: vmcp.ScopeAuthorizationConfig{
@@ -96,6 +104,9 @@ func TestEnsureVmcpConfigConfigMap_ScopeAuthorization(t *testing.T) {
 					},
 				}),
 			)
+			if tc.noPolicy {
+				server.Spec.IncomingAuth.ScopeAuthorization = nil
+			}
 			server.Generation = 3
 			objects := []client.Object{
 				&mcpv1beta1.MCPGroup{ObjectMeta: metav1.ObjectMeta{Name: "test-group", Namespace: "default"}},

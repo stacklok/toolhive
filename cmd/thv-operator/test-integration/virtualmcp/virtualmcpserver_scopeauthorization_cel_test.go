@@ -21,7 +21,7 @@ func newVirtualMCPServerWithScopeAuthorization(name string) *mcpv1beta1.VirtualM
 		v1beta1test.WithVMCPGroupRef("test-group"),
 		v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
 			Type:          "oidc",
-			OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: "scope-oidc", Audience: "scope-gateway"},
+			OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{Name: "scope-oidc", Audience: "scope-gateway", ResourceURL: "https://gateway.example/mcp"},
 			ScopeAuthorization: &vmcpconfig.ScopeAuthorizationConfig{
 				ScopeAuthorizationConfig: vmcp.ScopeAuthorizationConfig{
 					Tools:             map[string]vmcp.OAuthScopeSet{"backend_write": {"write"}},
@@ -52,11 +52,68 @@ var _ = Describe("CEL and schema validation for VirtualMCPServer scope authoriza
 			Expect(k8sClient.Create(ctx, server)).To(Succeed())
 		})
 
+		It("accepts an explicitly chosen internal resource and standard header", func() {
+			server := newVirtualMCPServerWithScopeAuthorization("scope-internal-resource")
+			server.Spec.IncomingAuth.OIDCConfigRef.ResourceURL = "http://scope.default.svc.cluster.local:8080/mcp"
+			server.Spec.IncomingAuth.OIDCConfigRef.TokenHeader = "aUtHoRiZaTiOn"
+			Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		})
+
+		It("preserves default resources and proxy headers without a policy", func() {
+			server := newVirtualMCPServerWithScopeAuthorization("scope-proxy-no-policy")
+			server.Spec.IncomingAuth.ScopeAuthorization = nil
+			server.Spec.IncomingAuth.OIDCConfigRef.ResourceURL = ""
+			server.Spec.IncomingAuth.OIDCConfigRef.TokenHeader = "Cf-Access-Jwt-Assertion"
+			Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		})
+
+		It("counts Unicode client profile boundaries in characters", func() {
+			server := newVirtualMCPServerWithScopeAuthorization("scope-unicode-boundary")
+			server.Spec.IncomingAuth.ScopeAuthorization.ToolResultClients = []vmcpconfig.ScopeClientProfile{
+				{Name: strings.Repeat("界", 128), Version: strings.Repeat("é", 128)},
+				{Name: strings.Repeat("界", 50), Version: "1"},
+			}
+			Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		})
+
 		for i, tc := range []struct {
 			name   string
 			mutate func(*mcpv1beta1.VirtualMCPServer)
 			want   string
 		}{
+			{
+				name:   "omitted resource with scope authorization",
+				mutate: func(s *mcpv1beta1.VirtualMCPServer) { s.Spec.IncomingAuth.OIDCConfigRef.ResourceURL = "" },
+				want:   "scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl",
+			},
+			{
+				name: "custom proxy token header",
+				mutate: func(s *mcpv1beta1.VirtualMCPServer) {
+					s.Spec.IncomingAuth.OIDCConfigRef.TokenHeader = "Cf-Access-Jwt-Assertion"
+				},
+				want: "scope authorization requires the Authorization token header",
+			},
+			{
+				name: "overlong Unicode name",
+				mutate: func(s *mcpv1beta1.VirtualMCPServer) {
+					s.Spec.IncomingAuth.ScopeAuthorization.ToolResultClients = []vmcpconfig.ScopeClientProfile{{Name: strings.Repeat("界", 129), Version: "1"}}
+				},
+				want: "128",
+			},
+			{
+				name: "overlong Unicode version",
+				mutate: func(s *mcpv1beta1.VirtualMCPServer) {
+					s.Spec.IncomingAuth.ScopeAuthorization.ToolResultClients = []vmcpconfig.ScopeClientProfile{{Name: "client", Version: strings.Repeat("é", 129)}}
+				},
+				want: "128",
+			},
+			{
+				name: "Unicode whitespace client name",
+				mutate: func(s *mcpv1beta1.VirtualMCPServer) {
+					s.Spec.IncomingAuth.ScopeAuthorization.ToolResultClients = []vmcpconfig.ScopeClientProfile{{Name: "\u0085\u00a0", Version: "1"}}
+				},
+				want: "toolResultClients[0].name",
+			},
 			{
 				name: "unknown response mode",
 				mutate: func(s *mcpv1beta1.VirtualMCPServer) {

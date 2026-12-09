@@ -806,8 +806,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ | Name is the exact clientInfo.name value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
-| `version` _string_ | Version is the exact clientInfo.version value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `\S` <br />Required: \{\} <br /> |
+| `name` _string_ | Name is the exact clientInfo.name value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `[^\s\x0b\x85\p\{Z\}]` <br />Required: \{\} <br /> |
+| `version` _string_ | Version is the exact clientInfo.version value of a verified client release. |  | MaxLength: 128 <br />MinLength: 1 <br />Pattern: `[^\s\x0b\x85\p\{Z\}]` <br />Required: \{\} <br /> |
 
 
 #### vmcp.config.SessionStorageConfig
@@ -2553,7 +2553,7 @@ _Appears in:_
 | `oidcConfigRef` _[api.v1beta1.MCPOIDCConfigReference](#apiv1beta1mcpoidcconfigreference)_ | OIDCConfigRef references a shared MCPOIDCConfig resource for OIDC authentication.<br />The referenced MCPOIDCConfig must exist in the same namespace as this VirtualMCPServer.<br />Per-server overrides (audience, scopes) are specified here; shared provider config<br />lives in the MCPOIDCConfig resource. |  | Optional: \{\} <br /> |
 | `authzConfig` _[api.v1beta1.AuthzConfigRef](#apiv1beta1authzconfigref)_ | AuthzConfig defines authorization policy configuration.<br />Reuses MCPServer authz patterns.<br />AuthzConfig and AuthzConfigRef are mutually exclusive. |  | Optional: \{\} <br /> |
 | `authzConfigRef` _[api.v1beta1.MCPAuthzConfigReference](#apiv1beta1mcpauthzconfigreference)_ | AuthzConfigRef references a shared MCPAuthzConfig resource for authorization.<br />The referenced MCPAuthzConfig must exist in the same namespace as this VirtualMCPServer.<br />Mutually exclusive with authzConfig.<br />Only cedarv1 MCPAuthzConfig resources are supported for VirtualMCPServer<br />today; referencing a non-Cedar config fails reconciliation with a clear<br />error because the vMCP runtime authz middleware is Cedar-only. |  | Optional: \{\} <br /> |
-| `scopeAuthorization` _[vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)_ | ScopeAuthorization optionally requires incoming-token scopes for direct tools.<br />Omitted configuration preserves existing authorization behavior. The gateway<br />resource URL comes from the resolved OIDC configuration, and must be HTTP(S). |  | Optional: \{\} <br /> |
+| `scopeAuthorization` _[vmcp.config.ScopeAuthorizationConfig](#vmcpconfigscopeauthorizationconfig)_ | ScopeAuthorization optionally requires incoming-token scopes for direct tools.<br />Omitted configuration preserves existing authorization behavior. Requires an<br />explicit HTTP(S) oidcConfigRef.resourceUrl and the Authorization token header. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.InlineAuthzConfig

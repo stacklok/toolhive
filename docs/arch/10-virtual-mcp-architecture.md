@@ -2365,17 +2365,28 @@ core never forwards backend authentication headers or determines which
 authorization server grants new scopes.
 
 The unified configuration embeds the core policy and adds `responseMode` and
-`toolResultClients`. `config.ValidateScopeAuthorization` checks the assembled
-policy, OIDC authentication, canonical gateway resource URL, and unsupported
-execution paths. CLI `scopeServerConfig` validates before acquiring resources,
-including optimizer/embedding flag overrides, then copies the policy and response
-settings into `server.Config`. Scope challenges use the same explicit
+`toolResultClients`. Its own `Validate` method checks the complete policy and
+response settings; `config.ValidateScopeAuthorization` additionally checks OIDC
+authentication, the canonical gateway resource URL, and unsupported execution
+paths. Configuration and transport use the same resource URL parser. The CLI
+resolves optimizer/embedding flags into the effective configuration before
+validation, then `scopeServerConfig` copies the validated policy and response
+settings into `server.Config`. Side effects such as starting TEI occur later.
+Independent core and transport constructors retain validation and ownership
+copies for embedders. Scope challenges use the same explicit
 `incomingAuth.oidc.resource` as incoming authentication and protected-resource
-metadata; there is no audience fallback.
+metadata; there is no audience fallback. This feature requires a direct bearer
+token in `Authorization`; `oidc.tokenHeader` must be unset or `Authorization`
+(case insensitive).
+Custom proxy token headers are unsupported because the proxy owns sign-in;
+configurations without scope authorization retain that mode.
 
 The operator exposes the policy at `spec.incomingAuth.scopeAuthorization`. Its
-converter deep-copies the policy and resolves `oidcConfigRef.resourceUrl` into the
-runtime OIDC resource. Admission rejects unsupported combinations and the ignored
+converter deep-copies the policy and resolves an explicitly configured
+`oidcConfigRef.resourceUrl` into the runtime OIDC resource. Scope authorization
+cannot use the operator's default service URL. Explicit internal URLs are allowed
+when intended clients can access them; syntax validation cannot establish
+reachability. Admission rejects unsupported combinations and the ignored
 `spec.config.incomingAuth.scopeAuthorization` location. Reconciliation validates
 the resolved configuration before creating the ConfigMap; an invalid policy or
 resource sets `AuthConfigured=False` and returns a terminal specification error.
@@ -2383,10 +2394,17 @@ The existing configuration checksum rolls out policy changes through the normal
 deployment path. Optimizer, embedding optimization, enabled code mode, and
 composite tools/references are unsupported while scope authorization is enabled.
 
+After a successful aggregation refresh, a grouped warning identifies configured
+scope keys absent from the current aggregated view. The observer runs inside the
+aggregation cache, so cache hits and tool calls do not repeat the diagnostic.
+Identity or health filtering can explain absent tools; known pending backends or
+failed tool listings suppress the warning. It does not alter authorization or
+mark the operator resource as failed.
+
 ### Scope challenge rendering
 
 The transport owns `ScopeChallengeConfig`, independently of the core scope policy.
-It validates the canonical public resource URL, authentication/metadata handlers,
+It validates the canonical resource URL, authentication/metadata handlers,
 response mode, and configured client profiles before allocating transport
 resources. Core refusal remains authoritative: changing response encoding never
 changes Cedar precedence, the current-request scope decision, or whether a tool
@@ -2408,6 +2426,8 @@ client information through the existing factory decorator before the manager
 persists or caches the session. Restoration preserves
 those keys, and lookup after ownership neither refreshes the TTL nor restores
 backend connections. Modern requests use their per-request client information.
+Both configured profiles and runtime hints limit each name and version to 128
+Unicode code points; the profile table allows at most 64 distinct pairs.
 There is no user/token-keyed profile cache or separate global client map.
 
 Client information is a self-reported formatting hint, never authorization

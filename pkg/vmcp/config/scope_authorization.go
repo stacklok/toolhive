@@ -7,14 +7,28 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp"
 )
 
 // Valid reports whether a profile can safely select a scope-refusal encoding.
 func (c ScopeClientProfile) Valid() bool {
-	return strings.TrimSpace(c.Name) != "" && len(c.Name) <= 128 &&
-		strings.TrimSpace(c.Version) != "" && len(c.Version) <= 128
+	return strings.TrimSpace(c.Name) != "" && utf8.RuneCountInString(c.Name) <= 128 &&
+		strings.TrimSpace(c.Version) != "" && utf8.RuneCountInString(c.Version) <= 128
+}
+
+// Validate checks the complete policy and refusal encoding. Enclosing OIDC and
+// execution settings are checked separately by ValidateScopeAuthorization.
+func (c *ScopeAuthorizationConfig) Validate() error {
+	if c == nil {
+		return nil
+	}
+	if err := c.ScopeAuthorizationConfig.Validate(); err != nil {
+		return err
+	}
+	return ValidateScopeResponse(c.ResponseMode, c.ToolResultClients)
 }
 
 // ValidateScopeResponse validates the response selection shared by configuration
@@ -31,7 +45,7 @@ func ValidateScopeResponse(mode string, clients []ScopeClientProfile) error {
 	seen := map[ScopeClientProfile]bool{}
 	for _, client := range clients {
 		if !client.Valid() || seen[client] {
-			return fmt.Errorf("%w: scope client profiles require distinct names and versions of 1–128 bytes", vmcp.ErrInvalidConfig)
+			return fmt.Errorf("%w: scope client profiles require distinct names and versions of 1–128 characters", vmcp.ErrInvalidConfig)
 		}
 		seen[client] = true
 	}
@@ -44,29 +58,33 @@ func ValidateScopeAuthorization(cfg *Config) error {
 	if cfg == nil || cfg.IncomingAuth == nil || cfg.IncomingAuth.ScopeAuthorization == nil {
 		return nil
 	}
-	auth := cfg.IncomingAuth
-	if auth.Type != IncomingAuthTypeOIDC || auth.OIDC == nil {
+	incoming := cfg.IncomingAuth
+	if incoming.Type != IncomingAuthTypeOIDC || incoming.OIDC == nil {
 		return fmt.Errorf("incomingAuth.scopeAuthorization requires OIDC authentication")
 	}
-	if err := validateScopeResource(auth.OIDC.Resource); err != nil {
-		return err
+	if !auth.IsAuthorizationHeader(incoming.OIDC.TokenHeader) {
+		return fmt.Errorf("incomingAuth.scopeAuthorization requires the Authorization token header")
+	}
+	if _, err := ParseScopeResourceURL(incoming.OIDC.Resource); err != nil {
+		return fmt.Errorf("incomingAuth.oidc.resource: %w", err)
 	}
 	if cfg.Optimizer != nil || (cfg.CodeMode != nil && cfg.CodeMode.Enabled) ||
 		len(cfg.CompositeTools) > 0 || len(cfg.CompositeToolRefs) > 0 {
 		return fmt.Errorf("incomingAuth.scopeAuthorization does not support optimizer, code mode, or composite tools")
 	}
-	policy := auth.ScopeAuthorization
-	if err := policy.Validate(); err != nil {
+	if err := incoming.ScopeAuthorization.Validate(); err != nil {
 		return fmt.Errorf("incomingAuth.scopeAuthorization: %w", err)
 	}
-	return ValidateScopeResponse(policy.ResponseMode, policy.ToolResultClients)
+	return nil
 }
 
-func validateScopeResource(resource string) error {
+// ParseScopeResourceURL validates the canonical gateway resource URL and returns
+// an independently owned URL for transport-specific metadata path construction.
+func ParseScopeResourceURL(resource string) (*url.URL, error) {
 	u, err := url.Parse(resource)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("incomingAuth.scopeAuthorization requires incomingAuth.oidc.resource to be a canonical HTTP(S) gateway URL")
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("scope authorization requires a canonical HTTP(S) gateway resource URL")
 	}
-	return nil
+	return u, nil
 }

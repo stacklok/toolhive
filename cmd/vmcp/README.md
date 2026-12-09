@@ -142,9 +142,11 @@ per-tool incoming-token scope requirements. The default insufficient-scope
 response is HTTP 403. Use `responseMode: auto` with tested exact client name/version
 pairs to also serve clients that require tool-result authentication metadata on
 the same gateway URL; unknown clients fall back to HTTP 403.
+Clients must send bearer tokens directly in `Authorization`; custom proxy token
+headers are unsupported with this policy.
 
 See [incoming scope authorization](../../docs/authz.md#incoming-scope-authorization-for-vmcp)
-for YAML and operator examples, the required public OIDC resource URL, and
+for YAML and operator examples, the required explicit OIDC resource URL, and
 unsupported execution modes. Configure it in YAML and use the existing validate
 and serve commands; no additional CLI flags are required.
 

@@ -578,7 +578,7 @@ func New(
 	// tools/list per tool call. The cache is keyed on the session binding, platform user ID,
 	// forwarded headers and backend IDs, so it does not serve one caller's view to a caller with
 	// a different issuer, subject or delegated client. It does not key on the caller's tokens.
-	cachedAgg := aggregator.NewCachingAggregator(cfg.Aggregator, cfg.cacheTTL())
+	cachedAgg := aggregator.NewCachingAggregator(withScopeToolDiagnostics(cfg.Aggregator, cfg.ScopeAuthorization), cfg.cacheTTL())
 
 	if err := cfg.validateScopeExecution(); err != nil {
 		return nil, err

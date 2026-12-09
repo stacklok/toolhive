@@ -22,6 +22,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/virtualmcpserverstatus"
 	operatorvmcpconfig "github.com/stacklok/toolhive/cmd/thv-operator/pkg/vmcpconfig"
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/groups"
 	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
@@ -43,6 +44,10 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 	telemetryCfg *mcpv1beta1.MCPTelemetryConfig,
 	statusManager virtualmcpserverstatus.StatusManager,
 ) error {
+	// Mirror admission before OIDC resolution can replace an omitted resource URL.
+	if err := validateScopeAuthReference(vmcp.Spec.IncomingAuth); err != nil {
+		return invalidScopeAuthorization(vmcp, statusManager, err)
+	}
 	// Create OIDC resolver and converter for CRD-to-config transformation
 	oidcResolver := oidc.NewResolver(r.Client)
 	converter, err := operatorvmcpconfig.NewConverter(oidcResolver, r.Client,
@@ -60,24 +65,17 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 	// from an inline MCPOIDCConfig) and unusable proxy token header settings
 	// before they reach the ConfigMap. vMCP also checks them at startup, but a
 	// failure there shows up only as a crash loop.
-	if config.IncomingAuth != nil {
-		if err := func() error {
-			if err := vmcpconfig.ValidateOIDCFilePaths(config.IncomingAuth.OIDC); err != nil {
-				return err
-			}
-			return vmcpconfig.ValidateProxyTokenHeader(config)
-		}(); err != nil {
-			message := fmt.Sprintf("invalid incoming OIDC configuration: %v", err)
-			statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
-			statusManager.SetMessage(message)
-			statusManager.SetAuthConfiguredCondition(
-				mcpv1beta1.ConditionReasonAuthInvalid,
-				message,
-				metav1.ConditionFalse,
-			)
-			statusManager.SetObservedGeneration(vmcp.Generation)
-			return &SpecValidationError{Message: message}
-		}
+	if err := validateIncomingOIDCConfig(config); err != nil {
+		message := fmt.Sprintf("invalid incoming OIDC configuration: %v", err)
+		statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
+		statusManager.SetMessage(message)
+		statusManager.SetAuthConfiguredCondition(
+			mcpv1beta1.ConditionReasonAuthInvalid,
+			message,
+			metav1.ConditionFalse,
+		)
+		statusManager.SetObservedGeneration(vmcp.Generation)
+		return &SpecValidationError{Message: message}
 	}
 
 	// Process outgoing auth configuration for both inline and discovered modes
@@ -93,14 +91,7 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 	// Validate the assembled policy after resolving OIDC references and optimizer
 	// configuration. Admission cannot validate the referenced gateway resource URL.
 	if err := vmcpconfig.ValidateScopeAuthorization(config); err != nil {
-		message := fmt.Sprintf("invalid scope authorization configuration: %v", err)
-		statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
-		statusManager.SetMessage(message)
-		statusManager.SetAuthConfiguredCondition(
-			mcpv1beta1.ConditionReasonAuthInvalid, message, metav1.ConditionFalse,
-		)
-		statusManager.SetObservedGeneration(vmcp.Generation)
-		return &SpecValidationError{Message: message}
+		return invalidScopeAuthorization(vmcp, statusManager, err)
 	}
 
 	// Validate the vmcp Config before creating the ConfigMap
@@ -172,6 +163,40 @@ func (r *VirtualMCPServerReconciler) ensureVmcpConfigConfigMap(
 	}
 
 	return nil
+}
+
+func validateIncomingOIDCConfig(config *vmcpconfig.Config) error {
+	if config.IncomingAuth == nil {
+		return nil
+	}
+	if err := vmcpconfig.ValidateOIDCFilePaths(config.IncomingAuth.OIDC); err != nil {
+		return err
+	}
+	return vmcpconfig.ValidateProxyTokenHeader(config)
+}
+
+func validateScopeAuthReference(incoming *mcpv1beta1.IncomingAuthConfig) error {
+	if incoming == nil || incoming.ScopeAuthorization == nil {
+		return nil
+	}
+	if incoming.OIDCConfigRef == nil || strings.TrimSpace(incoming.OIDCConfigRef.ResourceURL) == "" {
+		return fmt.Errorf("scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl")
+	}
+	if !auth.IsAuthorizationHeader(incoming.OIDCConfigRef.TokenHeader) {
+		return fmt.Errorf("scope authorization requires the Authorization token header")
+	}
+	return nil
+}
+
+func invalidScopeAuthorization(
+	vmcp *mcpv1beta1.VirtualMCPServer, statusManager virtualmcpserverstatus.StatusManager, err error,
+) error {
+	message := fmt.Sprintf("invalid scope authorization configuration: %v", err)
+	statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
+	statusManager.SetMessage(message)
+	statusManager.SetAuthConfiguredCondition(mcpv1beta1.ConditionReasonAuthInvalid, message, metav1.ConditionFalse)
+	statusManager.SetObservedGeneration(vmcp.Generation)
+	return &SpecValidationError{Message: message}
 }
 
 // handleConvertError records why the vmcp Config could not be built from vmcp

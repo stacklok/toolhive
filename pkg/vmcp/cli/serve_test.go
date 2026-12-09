@@ -525,7 +525,7 @@ aggregation:
 				require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
 			}
 
-			cfg, err := loadAndValidateConfig(path)
+			cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
 			if tc.wantErr {
 				require.Error(t, err)
 				require.ErrorContains(t, err, tc.errContains)
@@ -595,7 +595,7 @@ backends:
     transport: sse
 `), 0o600))
 
-	cfg, err := loadAndValidateConfig(path)
+	cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 

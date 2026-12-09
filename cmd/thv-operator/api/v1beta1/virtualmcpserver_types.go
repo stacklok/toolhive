@@ -219,6 +219,8 @@ type EmbeddingServerRef struct {
 // +kubebuilder:validation:XValidation:rule="self.type == 'oidc' ? has(self.oidcConfigRef) : true",message="spec.incomingAuth.oidcConfigRef is required when type is oidc"
 // +kubebuilder:validation:XValidation:rule="!(has(self.authzConfig) && has(self.authzConfigRef))",message="authzConfig and authzConfigRef are mutually exclusive; use authzConfigRef to reference a shared MCPAuthzConfig"
 // +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || self.type == 'oidc'",message="scope authorization requires incomingAuth.type oidc"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || (has(self.oidcConfigRef) && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith('http://') || self.oidcConfigRef.resourceUrl.startsWith('https://')))",message="scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || !has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader == ” || self.oidcConfigRef.tokenHeader.matches('(?i)^authorization$')",message="scope authorization requires the Authorization token header"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type IncomingAuthConfig struct {
@@ -252,8 +254,8 @@ type IncomingAuthConfig struct {
 	AuthzConfigRef *MCPAuthzConfigReference `json:"authzConfigRef,omitempty"`
 
 	// ScopeAuthorization optionally requires incoming-token scopes for direct tools.
-	// Omitted configuration preserves existing authorization behavior. The gateway
-	// resource URL comes from the resolved OIDC configuration, and must be HTTP(S).
+	// Omitted configuration preserves existing authorization behavior. Requires an
+	// explicit HTTP(S) oidcConfigRef.resourceUrl and the Authorization token header.
 	// +optional
 	ScopeAuthorization *config.ScopeAuthorizationConfig `json:"scopeAuthorization,omitempty"`
 }

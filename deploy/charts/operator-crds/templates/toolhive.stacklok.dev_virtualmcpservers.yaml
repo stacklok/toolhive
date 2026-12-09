@@ -2190,12 +2190,12 @@ spec:
                                 name:
                                   maxLength: 128
                                   minLength: 1
-                                  pattern: \S
+                                  pattern: '[^\s\x0b\x85\p{Z}]'
                                   type: string
                                 version:
                                   maxLength: 128
                                   minLength: 1
-                                  pattern: \S
+                                  pattern: '[^\s\x0b\x85\p{Z}]'
                                   type: string
                               required:
                               - name
@@ -3034,12 +3034,12 @@ spec:
                             name:
                               maxLength: 128
                               minLength: 1
-                              pattern: \S
+                              pattern: '[^\s\x0b\x85\p{Z}]'
                               type: string
                             version:
                               maxLength: 128
                               minLength: 1
-                              pattern: \S
+                              pattern: '[^\s\x0b\x85\p{Z}]'
                               type: string
                           required:
                           - name
@@ -3083,6 +3083,14 @@ spec:
                   rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
                 - message: scope authorization requires incomingAuth.type oidc
                   rule: '!has(self.scopeAuthorization) || self.type == ''oidc'''
+                - message: scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl
+                  rule: '!has(self.scopeAuthorization) || (has(self.oidcConfigRef)
+                    && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith(''http://'')
+                    || self.oidcConfigRef.resourceUrl.startsWith(''https://'')))'
+                - message: scope authorization requires the Authorization token header
+                  rule: '!has(self.scopeAuthorization) || !has(self.oidcConfigRef)
+                    || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader
+                    == '''' || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
               instructions:
                 properties:
                   mode:
@@ -7672,14 +7680,14 @@ spec:
                                     of a verified client release.
                                   maxLength: 128
                                   minLength: 1
-                                  pattern: \S
+                                  pattern: '[^\s\x0b\x85\p{Z}]'
                                   type: string
                                 version:
                                   description: Version is the exact clientInfo.version
                                     value of a verified client release.
                                   maxLength: 128
                                   minLength: 1
-                                  pattern: \S
+                                  pattern: '[^\s\x0b\x85\p{Z}]'
                                   type: string
                               required:
                               - name
@@ -9314,8 +9322,8 @@ spec:
                   scopeAuthorization:
                     description: |-
                       ScopeAuthorization optionally requires incoming-token scopes for direct tools.
-                      Omitted configuration preserves existing authorization behavior. The gateway
-                      resource URL comes from the resolved OIDC configuration, and must be HTTP(S).
+                      Omitted configuration preserves existing authorization behavior. Requires an
+                      explicit HTTP(S) oidcConfigRef.resourceUrl and the Authorization token header.
                     properties:
                       claimName:
                         description: ClaimName selects the validated incoming claim,
@@ -9358,14 +9366,14 @@ spec:
                                 of a verified client release.
                               maxLength: 128
                               minLength: 1
-                              pattern: \S
+                              pattern: '[^\s\x0b\x85\p{Z}]'
                               type: string
                             version:
                               description: Version is the exact clientInfo.version
                                 value of a verified client release.
                               maxLength: 128
                               minLength: 1
-                              pattern: \S
+                              pattern: '[^\s\x0b\x85\p{Z}]'
                               type: string
                           required:
                           - name
@@ -9416,6 +9424,14 @@ spec:
                   rule: '!(has(self.authzConfig) && has(self.authzConfigRef))'
                 - message: scope authorization requires incomingAuth.type oidc
                   rule: '!has(self.scopeAuthorization) || self.type == ''oidc'''
+                - message: scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl
+                  rule: '!has(self.scopeAuthorization) || (has(self.oidcConfigRef)
+                    && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith(''http://'')
+                    || self.oidcConfigRef.resourceUrl.startsWith(''https://'')))'
+                - message: scope authorization requires the Authorization token header
+                  rule: '!has(self.scopeAuthorization) || !has(self.oidcConfigRef)
+                    || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader
+                    == '''' || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
               instructions:
                 description: |-
                   Instructions sets the instructions clients receive in the result of a successful

@@ -151,9 +151,16 @@ func TestScopeResponseClientValidation(t *testing.T) {
 		{name: "duplicate exact pair", clients: []ScopeClientProfile{{Name: "client", Version: "1"}, {Name: "client", Version: "1"}}},
 		{name: "missing name", clients: []ScopeClientProfile{{Version: "1"}}},
 		{name: "blank version", clients: []ScopeClientProfile{{Name: "client", Version: " \t"}}},
-		{name: "maximum bytes", clients: []ScopeClientProfile{{Name: strings.Repeat("a", 128), Version: strings.Repeat("1", 128)}}, valid: true},
+		{name: "Unicode blank name", clients: []ScopeClientProfile{{Name: "\u0085\u00a0", Version: "1"}}},
+		{name: "Unicode blank version", clients: []ScopeClientProfile{{Name: "client", Version: "\u0085\u00a0"}}},
+		{name: "maximum ASCII characters", clients: []ScopeClientProfile{{Name: strings.Repeat("a", 128), Version: strings.Repeat("1", 128)}}, valid: true},
 		{name: "long name", clients: []ScopeClientProfile{{Name: strings.Repeat("a", 129), Version: "1"}}},
-		{name: "long version in bytes", clients: []ScopeClientProfile{{Name: "client", Version: strings.Repeat("é", 65)}}},
+		{name: "multibyte version", clients: []ScopeClientProfile{{Name: "client", Version: strings.Repeat("é", 65)}}, valid: true},
+		{name: "CJK fifty characters", clients: []ScopeClientProfile{{Name: strings.Repeat("界", 50), Version: "1"}}, valid: true},
+		{name: "maximum Unicode name", clients: []ScopeClientProfile{{Name: strings.Repeat("界", 128), Version: "1"}}, valid: true},
+		{name: "long Unicode name", clients: []ScopeClientProfile{{Name: strings.Repeat("界", 129), Version: "1"}}},
+		{name: "maximum Unicode version", clients: []ScopeClientProfile{{Name: "client", Version: strings.Repeat("é", 128)}}, valid: true},
+		{name: "long Unicode version", clients: []ScopeClientProfile{{Name: "client", Version: strings.Repeat("é", 129)}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -164,6 +171,84 @@ func TestScopeResponseClientValidation(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, vmcp.ErrInvalidConfig)
 			}
+		})
+	}
+}
+
+func TestScopeAuthorizationTokenHeader(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"", "http", "tool-result", "auto"} {
+		t.Run("custom header rejected in "+mode, func(t *testing.T) {
+			t.Parallel()
+			cfg := scopeTestConfig()
+			cfg.IncomingAuth.ScopeAuthorization.ResponseMode = mode
+			cfg.IncomingAuth.OIDC.TokenHeader = "Cf-Access-Jwt-Assertion"
+			require.ErrorContains(t, ValidateScopeAuthorization(cfg), "requires the Authorization token header")
+			require.ErrorContains(t, NewValidator().Validate(cfg), "requires the Authorization token header")
+		})
+	}
+	for _, header := range []string{"", "Authorization", "authorization", "aUtHoRiZaTiOn"} {
+		t.Run("standard header "+header, func(t *testing.T) {
+			t.Parallel()
+			cfg := scopeTestConfig()
+			cfg.IncomingAuth.OIDC.TokenHeader = header
+			require.NoError(t, NewValidator().Validate(cfg))
+		})
+	}
+	cfg := scopeTestConfig()
+	cfg.IncomingAuth.ScopeAuthorization = nil
+	cfg.IncomingAuth.OIDC.TokenHeader = "Cf-Access-Jwt-Assertion"
+	require.NoError(t, NewValidator().Validate(cfg), "proxy JWT headers remain supported without scope authorization")
+}
+
+func TestScopeAuthorizationConfigValidate(t *testing.T) {
+	t.Parallel()
+	var absent *ScopeAuthorizationConfig
+	require.NoError(t, absent.Validate())
+	for _, tc := range []struct {
+		name   string
+		change func(*ScopeAuthorizationConfig)
+		want   string
+	}{
+		{name: "complete valid policy"},
+		{name: "core policy", change: func(c *ScopeAuthorizationConfig) { c.Tools = nil }, want: "tool"},
+		{name: "response mode", change: func(c *ScopeAuthorizationConfig) { c.ResponseMode = "unknown" }, want: "response mode"},
+		{name: "client profiles", change: func(c *ScopeAuthorizationConfig) {
+			c.ToolResultClients = []ScopeClientProfile{{Name: "client", Version: "1"}, {Name: "client", Version: "1"}}
+		}, want: "distinct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := scopeTestConfig().IncomingAuth.ScopeAuthorization
+			if tc.change != nil {
+				tc.change(policy)
+			}
+			err := policy.Validate()
+			if tc.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseScopeResourceURL(t *testing.T) {
+	t.Parallel()
+	for _, resource := range []string{"https://gateway.example/mcp", "http://localhost:8080", "https://[::1]:8443/mcp", "https://gateway.example/a%20b/"} {
+		t.Run(resource, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := ParseScopeResourceURL(resource)
+			require.NoError(t, err)
+			require.Equal(t, resource, parsed.String())
+		})
+	}
+	for _, resource := range []string{"", "gateway", "/mcp", "//gateway.example/mcp", "ftp://gateway.example/mcp", "https:///mcp", "https://user:pass@gateway.example/mcp", "https://gateway.example/mcp?", "https://gateway.example/mcp?x=1", "https://gateway.example/mcp#part", "https://gateway.example/%zz", " https://gateway.example/mcp"} {
+		t.Run("reject "+resource, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := ParseScopeResourceURL(resource)
+			require.ErrorContains(t, err, "canonical HTTP(S)")
+			require.Nil(t, parsed)
 		})
 	}
 }

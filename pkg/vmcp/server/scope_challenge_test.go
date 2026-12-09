@@ -131,8 +131,10 @@ func TestScopeChallengeMiddlewareMarksPolicyDenial(t *testing.T) {
 func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {
 	t.Parallel()
 	for resource, expected := range map[string]string{
-		"https://gateway.example/":     "https://gateway.example/.well-known/oauth-protected-resource",
-		"https://gateway.example/mcp/": "https://gateway.example/.well-known/oauth-protected-resource/mcp/",
+		"https://gateway.example/":      "https://gateway.example/.well-known/oauth-protected-resource",
+		"https://gateway.example/mcp/":  "https://gateway.example/.well-known/oauth-protected-resource/mcp/",
+		"https://gateway.example/a%20b": "https://gateway.example/.well-known/oauth-protected-resource/a%20b",
+		"http://[::1]:8080/mcp":         "http://[::1]:8080/.well-known/oauth-protected-resource/mcp",
 	} {
 		got, err := scopeMetadataURL(resource)
 		require.NoError(t, err)

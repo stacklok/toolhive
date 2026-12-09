@@ -53,18 +53,14 @@ func (c *ScopeChallengeConfig) sessionManagerConfig(cfg *sessionmanager.FactoryC
 
 func (c *ScopeChallengeConfig) toolResult(client ScopeClientProfile) bool {
 	return c.ResponseMode == "tool-result" ||
-		(c.ResponseMode == "auto" && validScopeClient(client) && slices.Contains(c.ToolResultClients, client))
-}
-
-func validScopeClient(client ScopeClientProfile) bool {
-	return client.Valid()
+		(c.ResponseMode == "auto" && client.Valid() && slices.Contains(c.ToolResultClients, client))
 }
 
 func scopeClientInfo(info map[string]interface{}) ScopeClientProfile {
 	name, _ := info["name"].(string)
 	version, _ := info["version"].(string)
 	client := ScopeClientProfile{Name: name, Version: version}
-	if !validScopeClient(client) {
+	if !client.Valid() {
 		return ScopeClientProfile{}
 	}
 	return client

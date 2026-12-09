@@ -284,9 +284,13 @@ for details.
 
 Configure `incomingAuth.scopeAuthorization` to require incoming-token scopes for
 individual direct tools. Omitting the field preserves existing authorization
-behavior. The feature requires OIDC incoming authentication; it cannot be combined
-with optimizer, embedding optimization, enabled code mode, composite tools, or
-composite tool references.
+behavior. The feature requires OIDC incoming authentication with the client's
+bearer token in the `Authorization` header. Leave `oidc.tokenHeader` unset or set
+it to `Authorization` (case insensitive). Custom token headers used by an
+authenticating proxy are unsupported because the proxy owns sign-in in that mode.
+Configurations without scope authorization can still use custom token headers.
+Scope authorization cannot be combined with optimizer, embedding optimization,
+enabled code mode, composite tools, or composite tool references.
 
 Add the following to an existing standalone vMCP YAML configuration, then validate
 and serve it with `thv vmcp validate --config vmcp.yaml` and
@@ -320,17 +324,25 @@ hierarchy: in this example `issues.admin` satisfies `issues.write`. Implications
 are transitive, must be acyclic, and never follow naming prefixes automatically.
 Configure only implications guaranteed by your issuer.
 
+After an aggregation refresh, vMCP logs one grouped warning for configured tool
+names absent from the current view. Check prefixes, renames, backend availability,
+and caller access: the view can be filtered by identity or health, so absence does
+not prove a typo. Known pending backends or failed tool listings suppress this
+warning. Cache hits do not repeat it, and the diagnostic does not change
+authorization or fail the deployment.
+
 `oidc.scopes` advertises scopes in discovery and authentication challenges; it
 does not replace the per-tool requirements in `scopeAuthorization.tools`. Configure
 the issuer to grant those scopes and advertise the supported scopes. These are
 scopes on the token presented to the gateway; they do not change outgoing backend
 credentials or forward backend authentication challenges.
 
-Set `oidc.resource` explicitly to the canonical public HTTP(S) gateway resource
-URL, without credentials, query, or fragment. It has no audience fallback for
-this feature. Authentication metadata and both the HTTP 401 and scope-refusal
-challenges use this same resource, so clients can discover the gateway's
-authorization server.
+Set `oidc.resource` explicitly to the canonical HTTP(S) gateway resource URL,
+without credentials, query, or fragment. Choose a URL your clients can reach;
+an internal URL is valid when those clients can access it. URL validation checks
+syntax, not reachability. There is no audience fallback for this feature.
+Authentication metadata and both the HTTP 401 and scope-refusal challenges use
+this same resource, so clients can discover the gateway's authorization server.
 
 `responseMode` defaults to `http`, returning HTTP 403 for insufficient scope.
 `tool-result` always uses an HTTP 200 error tool result with authentication
@@ -343,7 +355,7 @@ and retry behavior you have tested. See the [response contracts below](#incoming
 for wire formats, profile limits, and session behavior.
 
 For Kubernetes, place the policy at `spec.incomingAuth.scopeAuthorization` and
-set the gateway's public resource on `oidcConfigRef.resourceUrl`:
+explicitly set the gateway resource on `oidcConfigRef.resourceUrl`:
 
 ```yaml
 apiVersion: toolhive.stacklok.dev/v1beta1
@@ -371,7 +383,10 @@ spec:
 This example references an existing `MCPOIDCConfig` and `MCPGroup`. All policy and
 response fields are shared with standalone YAML. The operator resolves the OIDC
 reference, validates the assembled policy, and writes the runtime configuration
-consumed by vMCP. Setting `spec.config.incomingAuth.scopeAuthorization` is rejected:
+consumed by vMCP. Scope authorization requires an explicit
+`oidcConfigRef.resourceUrl`; it does not use the operator's default service URL.
+The URL must be reachable by the intended clients. Setting
+`spec.config.incomingAuth.scopeAuthorization` is rejected:
 the authoritative operator field is `spec.incomingAuth.scopeAuthorization`.
 
 ### Incoming scope challenges for vMCP embedders
@@ -409,13 +424,14 @@ cfg.ScopeChallenge = &server.ScopeChallengeConfig{
 The example client name and version are illustrative, not a verified product
 profile. Add only client versions whose authentication behavior you have tested.
 Matching is case sensitive. The table accepts at most 64 distinct name/version
-pairs, with each name and version containing 1–128 bytes and not being blank.
-`ResourceURL` must be the canonical public HTTP(S) gateway resource URL, without
-credentials, query, or fragment. Authentication middleware and a protected-resource
-metadata handler must also be configured. `server.New` wires the policy into the
-core; applications using `core.New` and `server.Serve` separately must supply the
-same policy to both. Composite workflows, optimizer, and code mode cannot be
-combined with this feature.
+pairs, with each name and version containing 1–128 Unicode characters (code points)
+and not being blank. Runtime client information uses the same bounds.
+`ResourceURL` must be the canonical HTTP(S) gateway resource URL reachable by
+clients, without credentials, query, or fragment. Authentication middleware and a
+protected-resource metadata handler must also be configured. `server.New` wires
+the policy into the core; applications using `core.New` and `server.Serve`
+separately must supply the same policy to both. Composite workflows, optimizer,
+and code mode cannot be combined with this feature.
 
 | `ResponseMode` | Insufficient-scope response |
 | --- | --- |

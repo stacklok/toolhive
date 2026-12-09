@@ -133,23 +133,11 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Load and validate configuration — file path takes precedence over group quick mode.
-	vmcpCfg, err := func() (*config.Config, error) {
-		switch {
-		case cfg.ConfigPath != "":
-			return loadAndValidateConfig(cfg.ConfigPath)
-		case cfg.GroupRef != "":
-			return generateQuickModeConfig(cfg.GroupRef)
-		default:
-			return nil, fmt.Errorf("either --config or --group must be specified")
-		}
-	}()
+	vmcpCfg, err := loadAndValidateConfig(cfg)
 	if err != nil {
 		return err
 	}
-	scopePolicy, scopeChallenge, err := scopeServerConfig(vmcpCfg, cfg)
-	if err != nil {
-		return err
-	}
+	scopePolicy, scopeChallenge := scopeServerConfig(vmcpCfg)
 
 	// Apply --enable-audit flag when the config has no audit section.
 	if cfg.EnableAudit && vmcpCfg.Audit == nil {
@@ -539,26 +527,19 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	return srv.Start(ctx)
 }
 
-// scopeServerConfig resolves scope settings before startup acquires resources.
-// CLI optimizer flags must be checked here because they are applied after YAML validation.
-func scopeServerConfig(vmcpCfg *config.Config, cfg ServeConfig) (
-	*vmcp.ScopeAuthorizationConfig, *vmcpserver.ScopeChallengeConfig, error,
+// scopeServerConfig copies scope settings from the validated effective configuration.
+func scopeServerConfig(vmcpCfg *config.Config) (
+	*vmcp.ScopeAuthorizationConfig, *vmcpserver.ScopeChallengeConfig,
 ) {
-	if err := config.ValidateScopeAuthorization(vmcpCfg); err != nil {
-		return nil, nil, err
-	}
 	if vmcpCfg == nil || vmcpCfg.IncomingAuth == nil || vmcpCfg.IncomingAuth.ScopeAuthorization == nil {
-		return nil, nil, nil
-	}
-	if cfg.EnableOptimizer || cfg.EnableEmbedding {
-		return nil, nil, fmt.Errorf("incomingAuth.scopeAuthorization does not support --enable-optimizer or --enable-embedding")
+		return nil, nil
 	}
 	policy := vmcpCfg.IncomingAuth.ScopeAuthorization
 	return policy.ScopeAuthorizationConfig.DeepCopy(), &vmcpserver.ScopeChallengeConfig{
 		ResourceURL:       vmcpCfg.IncomingAuth.OIDC.Resource,
 		ResponseMode:      policy.ResponseMode,
 		ToolResultClients: slices.Clone(policy.ToolResultClients),
-	}, nil
+	}
 }
 
 // embeddingManager is the minimal interface over *EmbeddingServiceManager needed
@@ -695,16 +676,26 @@ func listChangedFilter(cfg *config.Config) func(workloadID string) bool {
 	}
 }
 
-// loadAndValidateConfig loads and validates the vMCP configuration file.
-func loadAndValidateConfig(configPath string) (*config.Config, error) {
-	slog.Info(fmt.Sprintf("Loading configuration from: %s", configPath))
-
-	envReader := &env.OSReader{}
-	loader := config.NewYAMLLoader(configPath, envReader)
-	cfg, err := loader.Load()
+// loadAndValidateConfig resolves flag-implied features before validating the
+// effective configuration, without starting any dependent services.
+func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
+	cfg, err := func() (*config.Config, error) {
+		switch {
+		case flags.ConfigPath != "":
+			slog.Info(fmt.Sprintf("Loading configuration from: %s", flags.ConfigPath))
+			return config.NewYAMLLoader(flags.ConfigPath, &env.OSReader{}).Load()
+		case flags.GroupRef != "":
+			return generateQuickModeConfig(flags.GroupRef)
+		default:
+			return nil, fmt.Errorf("either --config or --group must be specified")
+		}
+	}()
 	if err != nil {
 		slog.Error(fmt.Sprintf("Failed to load configuration: %v", err))
 		return nil, fmt.Errorf("configuration loading failed: %w", err)
+	}
+	if (flags.EnableOptimizer || flags.EnableEmbedding) && cfg.Optimizer == nil {
+		cfg.Optimizer = &config.OptimizerConfig{}
 	}
 
 	validator := config.NewValidator()
@@ -727,8 +718,8 @@ func loadAndValidateConfig(configPath string) (*config.Config, error) {
 // generateQuickModeConfig constructs a minimal in-memory config for zero-config
 // quick mode (thv vmcp serve --group <name>). It sets groupRef from groupRef,
 // incomingAuth to anonymous, and outgoingAuth.source to "inline" so no
-// Kubernetes API access is required. The generated config is validated before
-// being returned; returns an error if groupRef is empty or validation fails.
+// Kubernetes API access is required. loadAndValidateConfig validates it after
+// resolving flag-implied features; an empty groupRef is rejected here.
 func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 	if groupRef == "" {
 		return nil, fmt.Errorf("--group must not be empty")
@@ -748,9 +739,6 @@ func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 				PrefixFormat: "{workload}_",
 			},
 		},
-	}
-	if err := config.NewValidator().Validate(cfg); err != nil {
-		return nil, fmt.Errorf("quick-mode config validation failed: %w", err)
 	}
 	return cfg, nil
 }

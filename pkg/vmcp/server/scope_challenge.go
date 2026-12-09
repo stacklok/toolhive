@@ -7,9 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
@@ -19,6 +19,8 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	transportsession "github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
+	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
 // Legacy SDK handlers cannot set HTTP headers, so scope refusals are rendered
@@ -118,10 +120,9 @@ func (s *Server) annotateScopeTool(tool *mcp.Tool) {
 }
 
 func scopeMetadataURL(resource string) (string, error) {
-	u, err := url.Parse(resource)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("scope authorization requires a canonical HTTP(S) gateway resource URL")
+	u, err := config.ParseScopeResourceURL(resource)
+	if err != nil {
+		return "", err
 	}
 	path := u.Path
 	if path == "/" {
@@ -129,4 +130,59 @@ func scopeMetadataURL(resource string) (string, error) {
 	}
 	u.Path, u.RawPath = oauthproto.WellKnownOAuthResourcePath+path, ""
 	return u.String(), nil
+}
+
+// Observe real aggregation sweeps inside the cache so tool calls and cache hits
+// do not repeat diagnostics. The configured names are copied before publication.
+func withScopeToolDiagnostics(inner aggregator.Aggregator, policy *vmcp.ScopeAuthorizationConfig) aggregator.Aggregator {
+	if inner == nil || policy == nil {
+		return inner
+	}
+	return &scopeToolObserver{Aggregator: inner, names: slices.Sorted(maps.Keys(policy.Tools))}
+}
+
+type scopeToolObserver struct {
+	aggregator.Aggregator
+	names []string
+}
+
+func (a *scopeToolObserver) MergeCapabilities(
+	ctx context.Context, resolved *aggregator.ResolvedCapabilities, registry vmcp.BackendRegistry,
+) (*aggregator.AggregatedCapabilities, error) {
+	result, err := a.Aggregator.MergeCapabilities(ctx, resolved, registry)
+	a.warnMissing(ctx, result, err)
+	return result, err
+}
+
+func (a *scopeToolObserver) AggregateCapabilities(
+	ctx context.Context, backends []vmcp.Backend,
+) (*aggregator.AggregatedCapabilities, error) {
+	result, err := a.Aggregator.AggregateCapabilities(ctx, backends)
+	a.warnMissing(ctx, result, err)
+	return result, err
+}
+
+func (a *scopeToolObserver) warnMissing(ctx context.Context, result *aggregator.AggregatedCapabilities, err error) {
+	if err != nil || ctx.Err() != nil || result == nil || len(result.Pending) > 0 {
+		return
+	}
+	for _, unavailable := range result.UnavailableLists {
+		if slices.Contains(unavailable, "tools/list") {
+			return
+		}
+	}
+	available := make(map[string]bool, len(result.Tools))
+	for _, tool := range result.Tools {
+		available[tool.Name] = true
+	}
+	var missing []string
+	for _, name := range a.names {
+		if !available[name] {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		slog.WarnContext(ctx, "configured scope rules are not present in the current aggregated view", "tools", missing,
+			"hint", "check final advertised names and backend availability or caller access")
+	}
 }

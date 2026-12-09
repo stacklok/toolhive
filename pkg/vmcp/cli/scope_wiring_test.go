@@ -5,8 +5,10 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,10 +53,9 @@ func writeScopeConfig(t *testing.T) string {
 
 func TestScopeServerConfig(t *testing.T) {
 	t.Parallel()
-	cfg, err := loadAndValidateConfig(writeScopeConfig(t))
+	cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: writeScopeConfig(t)})
 	require.NoError(t, err)
-	policy, challenge, err := scopeServerConfig(cfg, ServeConfig{})
-	require.NoError(t, err)
+	policy, challenge := scopeServerConfig(cfg)
 	require.Equal(t, &cfg.IncomingAuth.ScopeAuthorization.ScopeAuthorizationConfig, policy)
 	require.Equal(t, cfg.IncomingAuth.OIDC.Resource, challenge.ResourceURL)
 	require.NotEqual(t, cfg.IncomingAuth.OIDC.Audience, challenge.ResourceURL)
@@ -70,14 +71,12 @@ func TestScopeServerConfig(t *testing.T) {
 
 	for _, mode := range []string{"", "http", "tool-result"} {
 		cfg.IncomingAuth.ScopeAuthorization.ResponseMode = mode
-		_, challenge, err = scopeServerConfig(cfg, ServeConfig{})
-		require.NoError(t, err)
+		_, challenge = scopeServerConfig(cfg)
 		require.Equal(t, mode, challenge.ResponseMode)
 	}
 
 	for _, legacy := range []*config.Config{nil, {}, {IncomingAuth: &config.IncomingAuthConfig{Type: config.IncomingAuthTypeAnonymous}}} {
-		policy, challenge, err := scopeServerConfig(legacy, ServeConfig{EnableOptimizer: true, EnableEmbedding: true})
-		require.NoError(t, err)
+		policy, challenge := scopeServerConfig(legacy)
 		require.Nil(t, policy)
 		require.Nil(t, challenge)
 	}
@@ -101,18 +100,73 @@ func TestScopeServeRejectsOptimizerFlagsBeforeStartup(t *testing.T) {
 			// The issuer and backend group are deliberately unresolved: neither
 			// authentication discovery nor backend/container setup may run first.
 			err := Serve(ctx, cfg)
-			require.ErrorContains(t, err, "incomingAuth.scopeAuthorization does not support --enable-optimizer or --enable-embedding")
+			require.ErrorContains(t, err, "incomingAuth.scopeAuthorization does not support optimizer")
 		})
 	}
 }
 
-func TestScopeServerConfigRejectsInvalidRuntimeConfig(t *testing.T) {
+func TestScopeLoaderRejectsInvalidRuntimeConfig(t *testing.T) {
 	t.Parallel()
-	cfg, err := loadAndValidateConfig(writeScopeConfig(t))
-	require.NoError(t, err)
-	cfg.IncomingAuth.OIDC.Resource = ""
-	policy, challenge, err := scopeServerConfig(cfg, ServeConfig{})
+	path := writeScopeConfig(t)
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(scopeWiringYAML,
+		"resource: https://gateway.example/mcp", "resource: ''", 1)), 0600))
+	cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
 	require.ErrorContains(t, err, "incomingAuth.oidc.resource")
-	require.Nil(t, policy)
-	require.Nil(t, challenge)
+	require.Nil(t, cfg)
+}
+
+func TestLoadEffectiveConfigOptimizerFlags(t *testing.T) {
+	t.Parallel()
+	for _, quick := range []bool{false, true} {
+		for _, flags := range []ServeConfig{{}, {EnableOptimizer: true}, {EnableEmbedding: true}} {
+			t.Run(fmt.Sprintf("quick=%v optimizer=%v embedding=%v", quick, flags.EnableOptimizer, flags.EnableEmbedding), func(t *testing.T) {
+				t.Parallel()
+				cfg := flags
+				if quick {
+					cfg.GroupRef = "backends"
+				} else {
+					path := writeScopeConfig(t)
+					withoutPolicy := strings.Replace(scopeWiringYAML, scopeWiringYAML[strings.Index(scopeWiringYAML, "  scopeAuthorization:"):strings.Index(scopeWiringYAML, "outgoingAuth:")], "", 1)
+					require.NoError(t, os.WriteFile(path, []byte(withoutPolicy), 0600))
+					cfg.ConfigPath = path
+				}
+				loaded, err := loadAndValidateConfig(cfg)
+				require.NoError(t, err)
+				if flags.EnableOptimizer || flags.EnableEmbedding {
+					require.NotNil(t, loaded.Optimizer)
+					require.Empty(t, loaded.Optimizer.EmbeddingService, "loading must not start TEI")
+				} else {
+					require.Nil(t, loaded.Optimizer)
+				}
+			})
+		}
+	}
+}
+
+func TestLoadEffectiveConfigPreservesConfiguredOptimizer(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`name: gateway
+groupRef: backends
+incomingAuth:
+  type: anonymous
+outgoingAuth:
+  source: inline
+aggregation:
+  conflictResolution: prefix
+  conflictResolutionConfig:
+    prefixFormat: "{workload}_"
+optimizer:
+  maxToolsToReturn: 5
+`), 0600))
+	cfg, err := loadAndValidateConfig(ServeConfig{ConfigPath: path, EnableOptimizer: true, EnableEmbedding: true})
+	require.NoError(t, err)
+	require.Equal(t, 5, cfg.Optimizer.MaxToolsToReturn)
+	require.Empty(t, cfg.Optimizer.EmbeddingService)
+	cfg.Optimizer.MaxToolsToReturn = 100
+	cfg.Aggregation.ConflictResolutionConfig.PrefixFormat = "changed"
+	reloaded, err := loadAndValidateConfig(ServeConfig{ConfigPath: path})
+	require.NoError(t, err)
+	require.Equal(t, 5, reloaded.Optimizer.MaxToolsToReturn)
+	require.Equal(t, "{workload}_", reloaded.Aggregation.ConflictResolutionConfig.PrefixFormat)
 }

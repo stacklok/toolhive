@@ -278,13 +278,13 @@ type ScopeClientProfile struct {
 	// Name is the exact clientInfo.name value of a verified client release.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`\S`
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
 	// +required
 	Name string `json:"name" yaml:"name"`
 	// Version is the exact clientInfo.version value of a verified client release.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`\S`
+	// +kubebuilder:validation:Pattern=`[^\s\x0b\x85\p{Z}]`
 	// +required
 	Version string `json:"version" yaml:"version"`
 }

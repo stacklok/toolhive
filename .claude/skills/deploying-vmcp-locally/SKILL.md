@@ -1,5 +1,4 @@
 ---
-disable-model-invocation: true
 name: deploying-vmcp-locally
 description: Deploys a VirtualMCPServer configuration locally for manual testing and verification
 ---

@@ -33,9 +33,9 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // token from the authenticated Identity the vMCP incoming-auth layer placed in
 // the request context, exchanges it through a cached Entra Exchanger for a
 // backend-scoped token, and sets Authorization: Bearer <backend token> on the
-// outgoing request. The subject is the inbound token the client presented
-// (Identity.Token, the default) or, when OBOConfig.SubjectTokenProviderName is
-// set, that upstream provider's token (Identity.UpstreamTokens[name]).
+// outgoing request. With no named subject provider, it exchanges Identity.Token
+// on every route. With a named provider, delegated requests read the access token
+// through the credential reader; other routes use Identity.UpstreamTokens.
 //
 // It is the vMCP counterpart of the proxy middleware in pkg/auth/obo: both
 // derive the exchange target with exchange.Target, so identical config sends
@@ -48,6 +48,7 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // caching is handled inside that cache. Safe for concurrent use.
 type OBOStrategy struct {
 	envReader env.Reader
+	creds     upstreamCredentials
 
 	// auditEnabled gates the strategy's audit event; auditLogger receives it.
 	auditEnabled bool
@@ -79,8 +80,21 @@ type oboExchangerEntry struct {
 	exchanger exchange.Exchanger
 }
 
-// OBOOption configures an OBOStrategy.
-type OBOOption func(*OBOStrategy)
+// OBOOption configures an OBOStrategy. Shared strategy options (such as
+// WithUserCredentialReader) also satisfy OBOOption.
+type OBOOption interface {
+	applyOBO(*OBOStrategy)
+}
+
+type oboOptionFunc func(*OBOStrategy)
+
+func (f oboOptionFunc) applyOBO(s *OBOStrategy) { f(s) }
+
+func (o Option) applyOBO(s *OBOStrategy) {
+	if o != nil {
+		o(&s.creds)
+	}
+}
 
 // WithOBOAudit sets whether the strategy writes its audit event, and the logger
 // it writes it to. Without the option the strategy writes no audit event, the
@@ -89,12 +103,12 @@ type OBOOption func(*OBOStrategy)
 // which writes to stdout; an embedder passes its own so that the event reaches
 // the audit handler it already uses for the server's other audit events.
 func WithOBOAudit(logger *slog.Logger, enabled bool) OBOOption {
-	return func(s *OBOStrategy) {
+	return oboOptionFunc(func(s *OBOStrategy) {
 		s.auditEnabled = enabled
 		if logger != nil {
 			s.auditLogger = logger
 		}
-	}
+	})
 }
 
 // NewOBOStrategy returns a Strategy using the default Entra+cache Exchanger builder.
@@ -122,7 +136,9 @@ func newOBOStrategy(
 		exchangers:     make(map[string]oboExchangerEntry),
 	}
 	for _, opt := range opts {
-		opt(s)
+		if opt != nil {
+			opt.applyOBO(s)
+		}
 	}
 	return s
 }
@@ -159,9 +175,9 @@ func (s *OBOStrategy) Authenticate(
 		return fmt.Errorf("obo: no identity found in context")
 	}
 
-	userToken, err := oboSubjectToken(identity, cfg.SubjectTokenProviderName)
+	userToken, err := s.creds.subjectToken(ctx, identity, cfg.SubjectTokenProviderName)
 	if err != nil {
-		return err
+		return fmt.Errorf("obo: %w", err)
 	}
 
 	exchanger, err := s.getOrCreateExchanger(cfg, clientSecret)
@@ -392,24 +408,6 @@ func parseOBOConfig(strategy *authtypes.BackendAuthStrategy) (*authtypes.OBOConf
 // sends Entra the same scope and uses the same cache partition key.
 func oboExchangeTarget(cfg *authtypes.OBOConfig) string {
 	return exchange.Target(cfg.Audience, cfg.Scopes)
-}
-
-// oboSubjectToken resolves the OBO subject (assertion) token from the authenticated
-// Identity. With an empty providerName it uses the inbound token the client
-// presented (Identity.Token); with a providerName set it uses that upstream
-// provider's token (Identity.UpstreamTokens[name]).
-func oboSubjectToken(identity *auth.Identity, providerName string) (string, error) {
-	if providerName != "" {
-		token := identity.UpstreamTokens[providerName] // nil map read is safe
-		if token == "" {
-			return "", fmt.Errorf("obo: provider %q: %w", providerName, authtypes.ErrUpstreamTokenNotFound)
-		}
-		return token, nil
-	}
-	if identity.Token == "" {
-		return "", fmt.Errorf("obo: identity has no token")
-	}
-	return identity.Token, nil
 }
 
 // oboExchangerCacheKey identifies the per-backend Exchanger by the fields that

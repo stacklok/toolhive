@@ -105,6 +105,20 @@ func (c *upstreamCredentials) accessToken(ctx context.Context, identity *auth.Id
 	return token, nil
 }
 
+// subjectToken uses the incoming token on every route when no provider is named.
+func (c *upstreamCredentials) subjectToken(ctx context.Context, identity *auth.Identity, provider string) (string, error) {
+	if provider != "" {
+		return c.accessToken(ctx, identity, provider)
+	}
+	if identity == nil {
+		return "", errors.New("no identity for subject token lookup")
+	}
+	if identity.Token == "" {
+		return "", errors.New("identity has no token")
+	}
+	return identity.Token, nil
+}
+
 func (c *upstreamCredentials) readDelegatedCredential(
 	ctx context.Context, identity *auth.Identity, provider string,
 ) (*upstreamtoken.UpstreamCredential, error) {

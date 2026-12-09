@@ -234,6 +234,146 @@ func TestUpstreamCredentialsNonDelegated(t *testing.T) {
 	}
 }
 
+func TestUpstreamCredentialsSubjectToken(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range subjectTokenRouteCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, reader := tt.setup(t)
+			identity, ok := auth.IdentityFromContext(ctx)
+			require.True(t, ok)
+			creds := upstreamCredentials{reader: reader}
+			token, err := creds.subjectToken(ctx, identity, tt.provider())
+			tt.checkError(t, err)
+			require.Equal(t, tt.wantToken, token)
+		})
+	}
+
+	t.Run("nil identity and missing inbound token", func(t *testing.T) {
+		t.Parallel()
+
+		creds := upstreamCredentials{reader: unexpectedCredentialReader(t)}
+		for _, provider := range []string{"", "upstream-provider"} {
+			token, err := creds.subjectToken(t.Context(), nil, provider)
+			require.ErrorContains(t, err, "no identity")
+			require.Empty(t, token)
+		}
+		token, err := creds.subjectToken(t.Context(), &auth.Identity{
+			AdmissionRoute: auth.AdmissionRouteDelegated,
+		}, "")
+		require.ErrorContains(t, err, "identity has no token")
+		require.Empty(t, token)
+	})
+}
+
+// The resolver and all three strategies enforce the same subject selection contract.
+type subjectTokenRouteCase struct {
+	name       string
+	route      auth.AdmissionRoute
+	noProvider bool
+	noReader   bool
+	noUserID   bool
+	noMapToken bool
+	read       bool
+	cred       *upstreamtoken.UpstreamCredential
+	readerErr  error
+	wantToken  string
+	wantErr    error
+}
+
+func subjectTokenRouteCases() []subjectTokenRouteCase {
+	const delegated = auth.AdmissionRouteDelegated
+	unavailable := authtypes.ErrDelegatedCredentialUnavailable
+	needsAuthorization := upstreamtoken.ErrNeedsAuthorization
+	return []subjectTokenRouteCase{
+		{name: "delegated-reader-token", route: delegated, read: true, wantToken: "reader-access-token",
+			cred: &upstreamtoken.UpstreamCredential{AccessToken: "reader-access-token", IDToken: "reader-id-token"}},
+		{name: "delegated-no-provider", route: delegated, noProvider: true, wantToken: "identity-token"},
+		{name: "delegated-no-reader", route: delegated, noReader: true, wantErr: unavailable},
+		{name: "delegated-needs-authorization", route: delegated, read: true, readerErr: needsAuthorization, wantErr: needsAuthorization},
+		{name: "delegated-empty-access-token", route: delegated, read: true, wantErr: unavailable,
+			cred: &upstreamtoken.UpstreamCredential{IDToken: "reader-id-token"}},
+		{name: "delegated-invalid-binding", route: delegated, read: true, readerErr: upstreamtoken.ErrInvalidBinding, wantErr: unavailable},
+		{name: "delegated-no-canonical-user", route: delegated, read: true, readerErr: upstreamtoken.ErrNoCanonicalUser, wantErr: unavailable},
+		{name: "delegated-empty-platform-user-id", route: delegated, noUserID: true, wantErr: unavailable},
+		{name: "delegated-session-not-found", route: delegated, read: true, readerErr: upstreamtoken.ErrSessionNotFound, wantErr: unavailable},
+		{name: "delegated-storage-error", route: delegated, read: true, readerErr: errors.New("storage failure"), wantErr: unavailable},
+		{name: "delegated-reader-canceled", route: delegated, read: true, readerErr: context.Canceled, wantErr: unavailable},
+		{name: "delegated-reader-timed-out", route: delegated, read: true, readerErr: context.DeadlineExceeded, wantErr: unavailable},
+		{name: "delegated-nil-credential", route: delegated, read: true, wantErr: unavailable},
+		{name: "interactive-no-provider", route: auth.AdmissionRouteInteractive, noProvider: true, wantToken: "identity-token"},
+		{name: "interactive-map-token", route: auth.AdmissionRouteInteractive, wantToken: "map-token"},
+		{name: "unspecified-map-token", route: auth.AdmissionRouteUnspecified, wantToken: "map-token"},
+		{name: "interactive-zero-options", route: auth.AdmissionRouteInteractive, noReader: true, wantToken: "map-token"},
+		{name: "unspecified-zero-options", route: auth.AdmissionRouteUnspecified, noReader: true, wantToken: "map-token"},
+		{name: "interactive-missing-map-token", route: auth.AdmissionRouteInteractive, noMapToken: true,
+			wantErr: authtypes.ErrUpstreamTokenNotFound},
+		// Callers rely on this sentinel mapping to ErrAuthenticationFailed.
+		{name: "unspecified-missing-map-token", route: auth.AdmissionRouteUnspecified, noMapToken: true,
+			wantErr: authtypes.ErrUpstreamTokenNotFound},
+	}
+}
+
+func (tt subjectTokenRouteCase) provider() string {
+	if tt.noProvider {
+		return ""
+	}
+	return "upstream-provider"
+}
+
+func (tt subjectTokenRouteCase) setup(t *testing.T) (context.Context, upstreamtoken.UserCredentialReader) {
+	t.Helper()
+
+	const userID = "canonical-user"
+	identity := createTestIdentity("caller-subject", "identity-token")
+	identity.AdmissionRoute = tt.route
+	identity.Claims = map[string]any{"sub": identity.Subject, "session_name": tt.name}
+	if tt.route == auth.AdmissionRouteDelegated {
+		identity.Claims["act"] = map[string]any{"sub": "agent-subject"}
+	}
+	if !tt.noMapToken {
+		identity.UpstreamTokens = map[string]string{"upstream-provider": "map-token"}
+	}
+	if !tt.noUserID {
+		identity.PlatformUserID = userID
+	}
+	ctx := auth.WithIdentity(t.Context(), identity)
+	if tt.noReader {
+		return ctx, nil
+	}
+
+	calls := 0
+	t.Cleanup(func() {
+		if tt.read {
+			require.Equal(t, 1, calls, "reader calls")
+		} else {
+			require.Zero(t, calls, "reader calls")
+		}
+	})
+	return ctx, delegatedReaderFunc(func(_ context.Context, gotUserID, gotProvider string) (*upstreamtoken.UpstreamCredential, error) {
+		calls++
+		require.Equal(t, userID, gotUserID)
+		require.Equal(t, tt.provider(), gotProvider)
+		return tt.cred, tt.readerErr
+	})
+}
+
+func (tt subjectTokenRouteCase) checkError(t *testing.T, err error) {
+	t.Helper()
+	if tt.wantErr == nil {
+		require.NoError(t, err)
+		return
+	}
+	require.ErrorIs(t, err, tt.wantErr)
+	if tt.wantErr == upstreamtoken.ErrNeedsAuthorization {
+		var authErr *authtypes.DelegatedAuthRequiredError
+		require.ErrorAs(t, err, &authErr)
+		require.Equal(t, tt.provider(), authErr.Provider)
+	}
+}
+
 func captureCredentialLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var output bytes.Buffer

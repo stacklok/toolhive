@@ -1106,34 +1106,58 @@ func validateTokenHeader(token *jwt.Token) (string, error) {
 }
 
 // getKeyFromLocalProvider attempts to find a verification key from the local
-// key provider (embedded auth server). Returns (key, nil) on success,
-// (nil, nil) to signal fallback to HTTP, or (nil, error) for hard failures.
-func (v *TokenValidator) getKeyFromLocalProvider(ctx context.Context, token *jwt.Token) (interface{}, error) {
+// key provider (embedded auth server). Returns the key on success, a nil key
+// to signal fallback to HTTP, or an error for hard failures. notFound reports
+// that the provider's keys were read and none has the token's kid, as opposed
+// to there being no provider or the provider failing.
+func (v *TokenValidator) getKeyFromLocalProvider(
+	ctx context.Context, token *jwt.Token,
+) (key interface{}, notFound bool, err error) {
 	if v.keyProvider == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	kid, err := validateTokenHeader(token)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	pubKeys, err := v.keyProvider.PublicKeys(ctx)
 	if err != nil {
 		slog.Debug("local JWKS provider failed, falling back to HTTP", "error", err)
-		return nil, nil
+		return nil, false, nil
 	}
 
 	for _, k := range pubKeys {
 		if k.KeyID == kid {
 			slog.Debug("resolved JWKS key from embedded auth server", "kid", kid)
-			return k.PublicKey, nil
+			return k.PublicKey, false, nil
 		}
 	}
 
 	// Key not found locally — fall back to HTTP JWKS
 	slog.Debug("key not found in local JWKS provider, falling back to HTTP", "kid", kid)
-	return nil, nil
+	return nil, true, nil
+}
+
+// maxDisplayedKIDLen bounds a kid echoed in an error, which can reach the
+// WWW-Authenticate header.
+const maxDisplayedKIDLen = 64
+
+// displayKID returns a kid taken from an unverified token in a form safe to
+// put in an error description: printable ASCII only, at most
+// maxDisplayedKIDLen bytes plus an ellipsis. It is for display, never for
+// matching keys.
+func displayKID(kid string) string {
+	if len(kid) > maxDisplayedKIDLen {
+		kid = kid[:maxDisplayedKIDLen] + "..."
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r > 0x7e {
+			return '?'
+		}
+		return r
+	}, kid)
 }
 
 // getKeyFromJWKS gets the key from the JWKS. fromLocalProvider reports whether
@@ -1144,10 +1168,19 @@ func (v *TokenValidator) getKeyFromJWKS(
 	// Try local key provider first (embedded auth server in-process keys).
 	// This avoids self-referential HTTP calls when the auth server and
 	// token validator run in the same process.
-	if localKey, err := v.getKeyFromLocalProvider(ctx, token); err != nil {
+	localKey, missedLocally, err := v.getKeyFromLocalProvider(ctx, token)
+	if err != nil {
 		return nil, false, err
-	} else if localKey != nil {
+	}
+	if localKey != nil {
 		return localKey, true, nil
+	}
+	notFoundLocally := func(err error) error {
+		if !missedLocally {
+			return err
+		}
+		kid, _ := token.Header["kid"].(string)
+		return fmt.Errorf("key ID %s not found locally; remote JWKS lookup failed: %w", displayKID(kid), err)
 	}
 
 	// Fall through to HTTP-based JWKS lookup.
@@ -1165,7 +1198,7 @@ func (v *TokenValidator) getKeyFromJWKS(
 
 	// Ensure JWKS is registered before attempting to use it
 	if err := v.ensureJWKSRegistered(ctx); err != nil {
-		return nil, false, fmt.Errorf("JWKS registration failed: %w", err)
+		return nil, false, notFoundLocally(fmt.Errorf("JWKS registration failed: %w", err))
 	}
 
 	kid, err := validateTokenHeader(token)
@@ -1176,7 +1209,7 @@ func (v *TokenValidator) getKeyFromJWKS(
 	// Get the key set from the JWKS.
 	keySet, err := v.jwksClient.Lookup(ctx, v.jwksURL)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to lookup JWKS: %w", err)
+		return nil, false, notFoundLocally(fmt.Errorf("failed to lookup JWKS: %w", err))
 	}
 
 	// Get the key with the matching key ID

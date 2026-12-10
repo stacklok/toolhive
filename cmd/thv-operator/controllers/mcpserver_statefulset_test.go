@@ -31,6 +31,7 @@ import (
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/pkg/container/kubernetes"
 )
 
@@ -42,8 +43,10 @@ func TestEnsureWorkloadStatefulSet_BouncesWhenMissingAndProxyReady(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default", UID: "uid-fetch"},
 	}
 	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
-		Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fetch", Namespace: "default", OwnerReferences: controlledBy(mcpServer, "MCPServer"),
+		},
+		Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
 	}
 
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer, deployment).Build()
@@ -78,8 +81,10 @@ func TestEnsureWorkloadStatefulSet_BouncesWhilePlaceholder(t *testing.T) {
 		},
 	}
 	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
-		Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fetch", Namespace: "default", OwnerReferences: controlledBy(mcpServer, "MCPServer"),
+		},
+		Status: appsv1.DeploymentStatus{AvailableReplicas: 1},
 	}
 
 	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer, deployment, sts).Build()
@@ -93,6 +98,114 @@ func TestEnsureWorkloadStatefulSet_BouncesWhilePlaceholder(t *testing.T) {
 	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "fetch", Namespace: "default"}, updated))
 	assert.NotEmpty(t, updated.Spec.Template.Annotations[RestartedAtAnnotationKey],
 		"a placeholder the running proxy has not applied must bounce the Deployment")
+}
+
+// TestBounceProxyForMissingStatefulSet_RefusesUnownedDeployment verifies the
+// bounce does not write a Deployment the MCPServer does not control.
+func TestBounceProxyForMissingStatefulSet_RefusesUnownedDeployment(t *testing.T) {
+	t.Parallel()
+	scheme := testutil.NewScheme(t)
+
+	mcpServer := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default", UID: "uid-fetch"},
+	}
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
+		Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+	}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer, deployment).Build()
+	r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
+
+	err := r.bounceProxyForMissingStatefulSet(context.Background(), mcpServer, deployment.DeepCopy())
+	require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+
+	updated := &appsv1.Deployment{}
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "fetch", Namespace: "default"}, updated))
+	assert.Empty(t, updated.Spec.Template.Annotations[RestartedAtAnnotationKey])
+}
+
+// TestCheckWorkloadOwnership_BackendServices verifies which existing backend
+// Services the ownership check accepts for the HTTP transports: none, ones the
+// workload StatefulSet controls (as the runner and the placeholders set them),
+// and un-owned ones with the runner labels. Anything else is refused, and the
+// Services are not checked for stdio, which has none.
+func TestCheckWorkloadOwnership_BackendServices(t *testing.T) {
+	t.Parallel()
+
+	runnerLabels := map[string]string{"app": "fetch", "toolhive": "true", "toolhive-name": "fetch"}
+	controlledBySTS := func(name string) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: name, UID: "any-sts-uid", Controller: ptr.To(true),
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		transport string
+		services  []*corev1.Service
+		wantErr   bool
+	}{
+		{name: "no backend Services", transport: "sse"},
+		{
+			name:      "Services controlled by the workload StatefulSet",
+			transport: "streamable-http",
+			services: []*corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch", OwnerReferences: controlledBySTS("fetch")}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch-headless", OwnerReferences: controlledBySTS("fetch")}},
+			},
+		},
+		{
+			name:      "un-owned Services with the runner labels",
+			transport: "sse",
+			services: []*corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch", Labels: runnerLabels}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch-headless", Labels: runnerLabels}},
+			},
+		},
+		{
+			name:      "un-owned Service without the runner labels",
+			transport: "sse",
+			services:  []*corev1.Service{{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch"}}},
+			wantErr:   true,
+		},
+		{
+			name:      "Service controlled by another StatefulSet",
+			transport: "sse",
+			services: []*corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch-headless", OwnerReferences: controlledBySTS("other")}},
+			},
+			wantErr: true,
+		},
+		{
+			name:      "stdio does not check backend Services",
+			transport: "stdio",
+			services:  []*corev1.Service{{ObjectMeta: metav1.ObjectMeta{Name: "mcp-fetch"}}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			scheme := testutil.NewScheme(t)
+
+			mcpServer := v1beta1test.NewMCPServer("fetch", "default", v1beta1test.WithTransport(tt.transport))
+			mcpServer.UID = "uid-fetch"
+			objs := []client.Object{mcpServer}
+			for _, svc := range tt.services {
+				svc.Namespace = "default"
+				objs = append(objs, svc)
+			}
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+			r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
+
+			err := r.checkWorkloadOwnership(context.Background(), mcpServer)
+			if tt.wantErr {
+				assert.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestEnsureWorkloadObjects_CreatesPlaceholders(t *testing.T) {
@@ -464,37 +577,76 @@ func TestEnsureWorkloadStatefulSet_DoesNotBounceBeforeProxyIsAvailable(t *testin
 		"first boot must not bounce the proxy before it has created the StatefulSet")
 }
 
-func TestEnsureWorkloadStatefulSet_AdoptsExisting(t *testing.T) {
+// TestEnsureWorkloadStatefulSet_Adoption verifies the operator adopts only the
+// StatefulSet the proxy-runner created for this MCPServer (no controller, with
+// the runner's toolhive labels) and leaves any other StatefulSet alone.
+func TestEnsureWorkloadStatefulSet_Adoption(t *testing.T) {
 	t.Parallel()
-	scheme := testutil.NewScheme(t)
 
-	mcpServer := &mcpv1beta1.MCPServer{
-		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default", UID: "uid-fetch"},
-	}
-	sts := &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "fetch",
-			Namespace: "default",
-			Labels:    map[string]string{"toolhive": "true", "toolhive-name": "fetch"},
+	runnerLabels := map[string]string{"toolhive": "true", "toolhive-name": "fetch"}
+	other := &mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "default", UID: "uid-other"}}
+
+	tests := []struct {
+		name          string
+		labels        map[string]string
+		ownerRefs     []metav1.OwnerReference
+		wantAdopted   bool
+		wantOwnerRefs int
+	}{
+		{name: "runner-created StatefulSet is adopted", labels: runnerLabels, wantAdopted: true, wantOwnerRefs: 1},
+		{name: "un-owned StatefulSet without runner labels is refused", labels: map[string]string{"app": "fetch"}},
+		{
+			name:   "runner labels for another MCPServer are refused",
+			labels: map[string]string{"toolhive": "true", "toolhive-name": "other"},
+		},
+		{
+			name:          "StatefulSet controlled by another object is refused",
+			labels:        runnerLabels,
+			ownerRefs:     controlledBy(other, "MCPServer"),
+			wantOwnerRefs: 1,
 		},
 	}
-	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
-		Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			scheme := testutil.NewScheme(t)
+
+			mcpServer := &mcpv1beta1.MCPServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default", UID: "uid-fetch"},
+			}
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "fetch", Namespace: "default", Labels: tt.labels, OwnerReferences: tt.ownerRefs,
+				},
+			}
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "fetch", Namespace: "default"},
+				Status:     appsv1.DeploymentStatus{AvailableReplicas: 1},
+			}
+
+			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer, deployment, sts).Build()
+			r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
+
+			result, err := r.ensureWorkloadStatefulSet(context.Background(), mcpServer, deployment)
+			if tt.wantAdopted {
+				require.NoError(t, err)
+				assert.Zero(t, result.RequeueAfter)
+			} else {
+				require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+			}
+
+			updated := &appsv1.StatefulSet{}
+			require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "fetch", Namespace: "default"}, updated))
+			require.Len(t, updated.OwnerReferences, tt.wantOwnerRefs)
+			if tt.wantAdopted {
+				assert.Equal(t, mcpServer.UID, updated.OwnerReferences[0].UID)
+				assert.Equal(t, ptr.To(true), updated.OwnerReferences[0].Controller)
+			} else if tt.wantOwnerRefs > 0 {
+				assert.Equal(t, other.UID, updated.OwnerReferences[0].UID)
+			}
+		})
 	}
-
-	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(mcpServer, deployment, sts).Build()
-	r := &MCPServerReconciler{Client: k8sClient, Scheme: scheme}
-
-	result, err := r.ensureWorkloadStatefulSet(context.Background(), mcpServer, deployment)
-	require.NoError(t, err)
-	assert.Zero(t, result.RequeueAfter)
-
-	updated := &appsv1.StatefulSet{}
-	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "fetch", Namespace: "default"}, updated))
-	require.Len(t, updated.OwnerReferences, 1)
-	assert.Equal(t, mcpServer.UID, updated.OwnerReferences[0].UID)
-	assert.Equal(t, ptr.To(true), updated.OwnerReferences[0].Controller)
 }
 
 func TestMapStatefulSetToMCPServer(t *testing.T) {

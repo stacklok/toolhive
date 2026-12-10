@@ -852,14 +852,16 @@ func TestMCPRemoteProxyEnsureRBACResources_Update(t *testing.T) {
 	// Pre-create RBAC resources with the rules earlier versions granted
 	existingSA := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 	}
 	existingRole := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -871,8 +873,9 @@ func TestMCPRemoteProxyEnsureRBACResources_Update(t *testing.T) {
 	}
 	existingRB := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",

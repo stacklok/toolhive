@@ -34,6 +34,7 @@ type testContext struct {
 func setupTest(t *testing.T, name, namespace string) *testContext {
 	t.Helper()
 	mcpServer := createTestMCPServer(name, namespace)
+	mcpServer.UID = types.UID(name + "-uid")
 	testScheme := testutil.NewScheme(t)
 	fakeClient := fake.NewClientBuilder().WithScheme(testScheme).Build()
 	proxyRunnerNameForRBAC := fmt.Sprintf("%s-proxy-runner", name)
@@ -164,9 +165,10 @@ func TestEnsureRBACResources_ServiceAccount_Update(t *testing.T) {
 
 	existingSA := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
-			Labels:    map[string]string{"old": "label"},
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
+			Labels:          map[string]string{"old": "label"},
 		},
 	}
 	err := tc.client.Create(context.TODO(), existingSA)
@@ -194,8 +196,9 @@ func TestEnsureRBACResources_Role_Update(t *testing.T) {
 
 	existingRole := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
@@ -230,13 +233,14 @@ func TestEnsureRBACResources_RoleBinding_Update(t *testing.T) {
 
 	existingRB := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "Role",
-			Name:     "different-role",
+			Name:     tc.proxyRunnerNameForRBAC,
 		},
 		Subjects: []rbacv1.Subject{
 			{
@@ -306,8 +310,9 @@ func TestEnsureRBACResources_NoChangesNeeded(t *testing.T) {
 
 	sa := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 	}
 	err := tc.client.Create(context.TODO(), sa)
@@ -315,8 +320,9 @@ func TestEnsureRBACResources_NoChangesNeeded(t *testing.T) {
 
 	role := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		Rules: proxyRunnerRBACRules(tc.mcpServer.Name, tc.mcpServer.Spec.Transport),
 	}
@@ -325,8 +331,9 @@ func TestEnsureRBACResources_NoChangesNeeded(t *testing.T) {
 
 	rb := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      tc.proxyRunnerNameForRBAC,
-			Namespace: tc.mcpServer.Namespace,
+			Name:            tc.proxyRunnerNameForRBAC,
+			Namespace:       tc.mcpServer.Namespace,
+			OwnerReferences: controlledBy(tc.mcpServer, "MCPServer"),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",

@@ -18,6 +18,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 func TestGetRegistryAPIImage(t *testing.T) {
@@ -544,6 +545,7 @@ func TestUpsertDeployment_RemovesStalePodTemplateSpecHash(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-registry",
 			Namespace: "test-namespace",
+			UID:       "test-uid",
 		},
 		Spec: mcpv1beta1.MCPRegistrySpec{
 			ConfigYAML: "sources:\n  - name: k8s\n    kubernetes: {}\n",
@@ -562,6 +564,7 @@ func TestUpsertDeployment_RemovesStalePodTemplateSpecHash(t *testing.T) {
 	staleDeployment.Annotations = map[string]string{
 		podTemplateSpecHashAnnotation: "stale-hash",
 	}
+	staleDeployment.OwnerReferences = ownedByRegistry(mcpRegistry)
 
 	mgr.client = fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -758,4 +761,33 @@ func TestBuildRegistryAPIDeployment_ImagePullSecrets(t *testing.T) {
 			assert.Equal(t, tt.expected, deployment.Spec.Template.Spec.ImagePullSecrets)
 		})
 	}
+}
+
+// TestUpsertDeployment_RefusesDeploymentNotControlled verifies an existing
+// Deployment the MCPRegistry does not control is neither updated nor adopted,
+// and that the failure maps to the ResourceNotOwned condition reason.
+func TestUpsertDeployment_RefusesDeploymentNotControlled(t *testing.T) {
+	t.Parallel()
+
+	scheme := testutil.NewScheme(t)
+	mcpRegistry := &mcpv1beta1.MCPRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-registry", Namespace: "test-namespace", UID: "test-uid"},
+		Spec:       mcpv1beta1.MCPRegistrySpec{ConfigYAML: "sources:\n  - name: k8s\n    kubernetes: {}\n"},
+	}
+	mgr := &manager{scheme: scheme}
+	desired, err := mgr.buildRegistryAPIDeployment(context.Background(), mcpRegistry, "test-registry-registry-server-config")
+	require.NoError(t, err)
+
+	foreign := desired.DeepCopy()
+	foreign.Spec.Template.Spec.Containers[0].Image = "team/app:1"
+	mgr.client = fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).Build()
+
+	_, err = mgr.upsertDeployment(context.Background(), mcpRegistry, desired.DeepCopy())
+	require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+	assert.Equal(t, mcpv1beta1.ConditionReasonResourceNotOwned, conditionReason(err, "DeploymentFailed"))
+
+	got := &appsv1.Deployment{}
+	require.NoError(t, mgr.client.Get(context.Background(), client.ObjectKeyFromObject(foreign), got))
+	assert.Equal(t, "team/app:1", got.Spec.Template.Spec.Containers[0].Image)
+	assert.Empty(t, got.OwnerReferences)
 }

@@ -17,11 +17,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 // ensureService creates or updates the registry-api Service for the MCPRegistry.
 // This function handles the Kubernetes API operations (Get, Create, Update) and delegates
-// service configuration to buildRegistryAPIService.
+// service configuration to buildRegistryAPIService. An existing service that the
+// MCPRegistry does not control is neither updated nor adopted; ensureService returns
+// an *ownership.NotControlledError instead.
 func (m *manager) ensureService(
 	ctx context.Context,
 	mcpRegistry *mcpv1beta1.MCPRegistry,
@@ -61,6 +64,10 @@ func (m *manager) ensureService(
 		return fmt.Errorf("failed to get service %s: %w", serviceName, err)
 	}
 
+	if err := ownership.RequireControlledBy(existing, mcpRegistry); err != nil {
+		return err
+	}
+
 	// Service exists, check if update is needed
 	ctxLogger.V(1).Info("Service already exists, checking for updates", "service", serviceName)
 
@@ -80,12 +87,6 @@ func (m *manager) ensureService(
 	existing.Spec.Selector = service.Spec.Selector
 	existing.Spec.Ports = service.Spec.Ports
 	existing.Labels = service.Labels
-
-	// Ensure owner reference is set
-	if err := controllerutil.SetControllerReference(mcpRegistry, existing, m.scheme); err != nil {
-		ctxLogger.Error(err, "Failed to set controller reference for existing service")
-		return fmt.Errorf("failed to set controller reference for existing service: %w", err)
-	}
 
 	if err := m.client.Update(ctx, existing); err != nil {
 		ctxLogger.Error(err, "Failed to update service")

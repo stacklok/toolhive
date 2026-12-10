@@ -42,6 +42,7 @@ import (
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/validation"
@@ -334,6 +335,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Check if the restart annotation has been updated and trigger a rolling restart if needed
 	if shouldTriggerRestart, err := r.handleRestartAnnotation(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to handle restart annotation")
 		return ctrl.Result{}, err
 	} else if shouldTriggerRestart {
@@ -480,14 +484,21 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	// Update the MCPServer status with the pod status
-	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
-		ctxLogger.Error(err, "Failed to update MCPServer status")
+	// Every ownership check (the workload children here; RBAC objects and
+	// ConfigMaps below) runs before the pod-based status pass, so a conflict is
+	// reported by a single status write instead of alternating with the phase
+	// that pass computes.
+	if err := r.checkWorkloadOwnership(ctx, mcpServer); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
 		return ctrl.Result{}, err
 	}
 
 	// check if the RBAC resources are in place for the MCP server
 	if err := r.ensureRBACResources(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure RBAC resources")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure RBAC resources: %s", err.Error())
@@ -500,6 +511,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure authorization ConfigMap for inline configuration
 	if err := r.ensureAuthzConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		ctxLogger.Error(err, "Failed to ensure authorization ConfigMap")
 		mcpServer.Status.Phase = mcpv1beta1.MCPServerPhaseFailed
 		mcpServer.Status.Message = fmt.Sprintf("Failed to ensure authorization ConfigMap: %s", err.Error())
@@ -512,6 +526,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 
 	// Ensure RunConfig ConfigMap exists and is up to date
 	if err := r.ensureRunConfigConfigMap(ctx, mcpServer); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, mcpServer, err)
+		}
 		var invalidConfigErr *ctrlutil.InvalidEmbeddedAuthServerConfigError
 		if stderrors.As(err, &invalidConfigErr) {
 			if statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, mcpServer, invalidConfigErr); statusErr != nil {
@@ -528,6 +545,12 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if statusErr := r.Status().Update(ctx, mcpServer); statusErr != nil {
 			ctxLogger.Error(statusErr, "Failed to update MCPServer status after RunConfig error")
 		}
+		return ctrl.Result{}, err
+	}
+
+	// Update the MCPServer status with the pod status
+	if err := r.updateMCPServerStatus(ctx, mcpServer); err != nil {
+		ctxLogger.Error(err, "Failed to update MCPServer status")
 		return ctrl.Result{}, err
 	}
 
@@ -598,6 +621,10 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
 	}
+	// Every update below writes this Deployment, so check the object actually read.
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	}
 
 	// Enforce stdio transport replica cap: stdio requires 1:1 proxy-to-backend
 	// connections and cannot scale beyond 1. Other transports are hands-off
@@ -647,6 +674,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
 		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, mcpServer); err != nil {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
 	}
 
 	// Update the MCPServer status with the service URL including transport-specific path
@@ -726,7 +756,9 @@ func (r *MCPServerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	if result, err := r.ensureWorkloadStatefulSet(ctx, mcpServer, deployment); err != nil {
+	if result, err := r.ensureWorkloadStatefulSet(ctx, mcpServer, deployment); ownership.IsNotControlled(err) {
+		return r.handleResourceNotOwned(ctx, mcpServer, err)
+	} else if err != nil {
 		ctxLogger.Error(err, "Failed to ensure workload StatefulSet")
 		return ctrl.Result{}, err
 	} else if result.RequeueAfter > 0 {
@@ -1083,6 +1115,9 @@ func (r *MCPServerReconciler) performRollingRestart(ctx context.Context, mcpServ
 			return nil
 		}
 		return fmt.Errorf("failed to get deployment for rolling restart: %w", err)
+	}
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return err
 	}
 
 	// Update the deployment's pod template annotation to trigger a rolling restart
@@ -1933,21 +1968,43 @@ func (r *MCPServerReconciler) statusIfWorkloadStatefulSetMissing(ctx context.Con
 	return true, r.Status().Update(ctx, m)
 }
 
-// deleteIfExists fetches a Kubernetes object by name and namespace, and deletes it if it exists.
-// Returns nil if the object was not found or was successfully deleted.
-func (r *MCPServerReconciler) deleteIfExists(ctx context.Context, obj client.Object, name, namespace, kind string) error {
+// deleteIfExists deletes the object of the given name in m's namespace if it
+// belongs to m: m controls it, or it is a workload StatefulSet or backend
+// Service with no controller and the runner labels for m
+// (isUnownedRunnerObject). Child names derive from the MCPServer name, which
+// the namespace user chooses, so an object of that name that belongs to
+// anything else is left alone. Objects the workload StatefulSet controls, such
+// as the backend Services the runner applies, are left to garbage collection,
+// which removes them with the StatefulSet.
+// Returns nil if the object was not found, was left alone, or was deleted.
+func (r *MCPServerReconciler) deleteIfExists(
+	ctx context.Context, m *mcpv1beta1.MCPServer, obj client.Object, name, kind string,
+) error {
 	ctxLogger := log.FromContext(ctx)
-	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, obj)
-	if err == nil {
-		if delErr := r.Delete(ctx, obj); delErr != nil && !errors.IsNotFound(delErr) {
-			return fmt.Errorf("failed to delete %s %s: %w", kind, name, delErr)
-		}
-		ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", namespace)
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: m.Namespace}, obj)
+	if errors.IsNotFound(err) {
 		return nil
 	}
-	if !errors.IsNotFound(err) {
+	if err != nil {
 		return fmt.Errorf("failed to check %s %s: %w", kind, name, err)
 	}
+	if isControlledByWorkloadStatefulSet(obj, m) {
+		ctxLogger.V(1).Info("Leaving resource to garbage collection with the workload StatefulSet",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	if !metav1.IsControlledBy(obj, m) && !isUnownedRunnerObject(obj, m) {
+		ctxLogger.Info("Not deleting resource that does not belong to the MCPServer",
+			"kind", kind, "name", name, "namespace", m.Namespace)
+		return nil
+	}
+	// The UID precondition stops a same-named object created after the Get
+	// from being deleted.
+	uid := obj.GetUID()
+	if err := r.Delete(ctx, obj, client.Preconditions{UID: &uid}); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete %s %s: %w", kind, name, err)
+	}
+	ctxLogger.V(1).Info("deleted resource", "kind", kind, "name", name, "namespace", m.Namespace)
 	return nil
 }
 
@@ -1962,20 +2019,20 @@ func (r *MCPServerReconciler) finalizeMCPServer(ctx context.Context, m *mcpv1bet
 	}
 
 	// Delete associated StatefulSet
-	if err := r.deleteIfExists(ctx, &appsv1.StatefulSet{}, m.Name, m.Namespace, "StatefulSet"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &appsv1.StatefulSet{}, m.Name, "StatefulSet"); err != nil {
 		return err
 	}
 
 	// Delete associated services
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s-headless", m.Name), "Service"); err != nil {
 		return err
 	}
-	if err := r.deleteIfExists(ctx, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), m.Namespace, "Service"); err != nil {
+	if err := r.deleteIfExists(ctx, m, &corev1.Service{}, fmt.Sprintf("mcp-%s", m.Name), "Service"); err != nil {
 		return err
 	}
 
 	// Delete associated RunConfig ConfigMap
-	return r.deleteIfExists(ctx, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), m.Namespace, "ConfigMap")
+	return r.deleteIfExists(ctx, m, &corev1.ConfigMap{}, fmt.Sprintf("%s-runconfig", m.Name), "ConfigMap")
 }
 
 // deploymentNeedsUpdate checks if the deployment needs to be updated

@@ -646,12 +646,16 @@ func TestEnsureDeployment(t *testing.T) {
 			expectRequeue:      true,
 		},
 		{
-			name:  "deployment exists - no update to allow HPA",
-			proxy: v1beta1test.NewMCPRemoteProxy("replica-proxy", "default"),
+			name: "deployment exists - no update to allow HPA",
+			proxy: v1beta1test.NewMCPRemoteProxy("replica-proxy", "default",
+				v1beta1test.MutateRemoteProxy(func(p *mcpv1beta1.MCPRemoteProxy) { p.UID = "replica-proxy-uid" })),
 			existingDeployment: &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "replica-proxy",
 					Namespace: "default",
+					OwnerReferences: controlledBy(&mcpv1beta1.MCPRemoteProxy{
+						ObjectMeta: metav1.ObjectMeta{Name: "replica-proxy", UID: "replica-proxy-uid"},
+					}, "MCPRemoteProxy"),
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: int32Ptr(3),
@@ -774,14 +778,16 @@ func TestMCPRemoteProxyEnsureService_PreservesExternalAnnotations(t *testing.T) 
 	t.Parallel()
 
 	proxy := v1beta1test.NewMCPRemoteProxy("ext-annot-proxy", "default")
+	proxy.UID = "ext-annot-proxy-uid"
 
 	// Existing Service co-owned by GKE (external annotation) with an operator-owned field
 	// drifted (empty session affinity) so serviceNeedsUpdate fires.
 	existing := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      createProxyServiceName(proxy.Name),
-			Namespace: proxy.Namespace,
-			Labels:    labelsForMCPRemoteProxy(proxy.Name),
+			Name:            createProxyServiceName(proxy.Name),
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
+			Labels:          labelsForMCPRemoteProxy(proxy.Name),
 			Annotations: map[string]string{
 				"cloud.google.com/neg-status": `{"network_endpoint_groups":{"8080":"k8s1-abc"}}`,
 			},

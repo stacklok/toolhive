@@ -790,8 +790,10 @@ func TestEnsureRunConfigConfigMap(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			testScheme := testutil.NewScheme(t)
+			tt.mcpServer.UID = types.UID(tt.mcpServer.Name + "-uid")
 			objects := []runtime.Object{tt.mcpServer}
 			if tt.existingCM != nil {
+				tt.existingCM.OwnerReferences = controlledBy(tt.mcpServer, "MCPServer")
 				objects = append(objects, tt.existingCM)
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(testScheme).WithRuntimeObjects(objects...).Build()

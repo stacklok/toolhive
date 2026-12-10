@@ -103,14 +103,16 @@ func TestReplicaBehavior(t *testing.T) {
 			namespace := testNamespaceDefault
 
 			mcpServer := v1beta1test.NewMCPServer(name, namespace, v1beta1test.WithTransport(tt.transport))
+			mcpServer.UID = "replica-test-uid"
 
 			testScheme := testutil.NewScheme(t)
 
 			// Create a deployment with the desired replica count
 			deployment := &appsv1.Deployment{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      name,
-					Namespace: namespace,
+					Name:            name,
+					Namespace:       namespace,
+					OwnerReferences: controlledBy(mcpServer, "MCPServer"),
 				},
 				Spec: appsv1.DeploymentSpec{
 					Replicas: int32Ptr(tt.currentReplicas),
@@ -136,8 +138,9 @@ func TestReplicaBehavior(t *testing.T) {
 			// Create a service so reconcile doesn't bail early
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
-					Name:      fmt.Sprintf("mcp-%s-proxy", name),
-					Namespace: namespace,
+					Name:            fmt.Sprintf("mcp-%s-proxy", name),
+					Namespace:       namespace,
+					OwnerReferences: controlledBy(mcpServer, "MCPServer"),
 				},
 				Spec: corev1.ServiceSpec{
 					Ports: []corev1.ServicePort{
@@ -189,14 +192,16 @@ func TestConfigUpdatePreservesReplicas(t *testing.T) {
 	mcpServer := v1beta1test.NewMCPServer(name, namespace,
 		v1beta1test.WithImage("new-image:v2"),
 		v1beta1test.WithTransport("sse"))
+	mcpServer.UID = "config-update-test-uid"
 
 	testScheme := testutil.NewScheme(t)
 
 	// Create deployment with 3 replicas and an old image
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
+			Name:            name,
+			Namespace:       namespace,
+			OwnerReferences: controlledBy(mcpServer, "MCPServer"),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: int32Ptr(3),
@@ -221,8 +226,9 @@ func TestConfigUpdatePreservesReplicas(t *testing.T) {
 
 	service := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("mcp-%s-proxy", name),
-			Namespace: namespace,
+			Name:            fmt.Sprintf("mcp-%s-proxy", name),
+			Namespace:       namespace,
+			OwnerReferences: controlledBy(mcpServer, "MCPServer"),
 		},
 		Spec: corev1.ServiceSpec{
 			Ports: []corev1.ServicePort{

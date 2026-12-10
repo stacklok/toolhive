@@ -11,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -24,6 +25,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
+	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/pkg/container/kubernetes"
 	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 )
@@ -67,7 +70,7 @@ func (r *MCPServerReconciler) ensureWorkloadStatefulSet(
 		// The runner applies the StatefulSet on start. Bounce the proxy only
 		// once it is already Available — otherwise we interrupt the first boot.
 		if deployment != nil && deployment.Status.AvailableReplicas > 0 {
-			if err := r.bounceProxyForMissingStatefulSet(ctx, deployment); err != nil {
+			if err := r.bounceProxyForMissingStatefulSet(ctx, mcpServer, deployment); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -283,13 +286,19 @@ func workloadPlaceholderLabels(name string) map[string]string {
 }
 
 // bounceProxyForMissingStatefulSet triggers a rolling restart of the proxy
-// Deployment so the runner re-runs DeployWorkload and recreates the STS.
+// Deployment so the runner re-runs DeployWorkload and recreates the STS. It
+// returns an *ownership.NotControlledError, without updating, when mcpServer
+// does not control the Deployment.
 func (r *MCPServerReconciler) bounceProxyForMissingStatefulSet(
 	ctx context.Context,
+	mcpServer *mcpv1beta1.MCPServer,
 	deployment *appsv1.Deployment,
 ) error {
 	ctxLogger := log.FromContext(ctx)
 
+	if err := ownership.RequireControlledBy(deployment, mcpServer); err != nil {
+		return err
+	}
 	if recentlyBounced(deployment) {
 		ctxLogger.V(1).Info("Proxy already bounced recently; waiting for StatefulSet to reappear",
 			"Deployment", deployment.Name)
@@ -325,15 +334,23 @@ func recentlyBounced(deployment *appsv1.Deployment) bool {
 
 // adoptWorkloadStatefulSet sets a controller owner-reference from the
 // MCPServer onto the runner-created StatefulSet when missing.
+//
+// The proxy-runner creates the StatefulSet without an owner reference, so an
+// un-owned StatefulSet is adopted, but only when it carries the labels the
+// runner sets for this MCPServer (toolhive=true, toolhive-name=<name>). A
+// StatefulSet controlled by something else, or an un-owned one without those
+// labels, is neither updated nor adopted: an *ownership.NotControlledError is
+// returned instead.
 func (r *MCPServerReconciler) adoptWorkloadStatefulSet(
 	ctx context.Context,
 	mcpServer *mcpv1beta1.MCPServer,
 	sts *appsv1.StatefulSet,
 ) error {
-	for _, ref := range sts.OwnerReferences {
-		if ref.UID == mcpServer.UID && ref.Controller != nil && *ref.Controller {
-			return nil
-		}
+	if metav1.IsControlledBy(sts, mcpServer) {
+		return nil
+	}
+	if !isUnownedRunnerObject(sts, mcpServer) {
+		return ownership.RequireControlledBy(sts, mcpServer)
 	}
 	if err := controllerutil.SetControllerReference(mcpServer, sts, r.Scheme); err != nil {
 		return fmt.Errorf("failed to set MCPServer owner on StatefulSet: %w", err)
@@ -343,6 +360,95 @@ func (r *MCPServerReconciler) adoptWorkloadStatefulSet(
 	}
 	log.FromContext(ctx).Info("Adopted workload StatefulSet under MCPServer",
 		"StatefulSet", sts.Name, "MCPServer", mcpServer.Name)
+	return nil
+}
+
+// isUnownedRunnerObject reports whether obj is a workload StatefulSet or
+// backend Service the proxy-runner created for mcpServer without an owner
+// reference: it has no controller and carries the runner's toolhive=true and
+// toolhive-name=<name> labels. Such a StatefulSet is adopted, such a Service is
+// accepted as the workload's, and finalizeMCPServer deletes such objects.
+//
+// Only those two kinds qualify. The runner never creates the RunConfig
+// ConfigMap or any other child, so those are recognised by their MCPServer
+// controller reference alone.
+//
+// The labels are the only signal: anyone who can create objects in the
+// namespace can set them, so an object named for mcpServer and labelled this
+// way is treated as the runner's. That is narrower than deleting children by
+// name alone, which finalization did before ownership was checked. The
+// runner's field manager would be no stronger, since any client can claim it.
+func isUnownedRunnerObject(obj client.Object, mcpServer *mcpv1beta1.MCPServer) bool {
+	switch obj.(type) {
+	case *appsv1.StatefulSet, *corev1.Service:
+	default:
+		return false
+	}
+	return metav1.GetControllerOf(obj) == nil && isToolhiveStatefulSet(obj) &&
+		obj.GetLabels()["toolhive-name"] == mcpServer.Name
+}
+
+// isControlledByWorkloadStatefulSet reports whether obj's controller is a
+// StatefulSet named after mcpServer, which is how the proxy-runner, and the
+// operator's placeholders, own the backend Services. The UID is not compared:
+// the StatefulSet itself is checked on its own, and a reference to an earlier
+// StatefulSet of that name lasts only until the garbage collector removes the
+// Service.
+func isControlledByWorkloadStatefulSet(obj client.Object, mcpServer *mcpv1beta1.MCPServer) bool {
+	ref := metav1.GetControllerOf(obj)
+	return ref != nil && ref.Kind == "StatefulSet" &&
+		ref.APIVersion == appsv1.SchemeGroupVersion.String() && ref.Name == mcpServer.Name
+}
+
+// checkWorkloadOwnership returns an *ownership.NotControlledError when the
+// Deployment, proxy Service or workload StatefulSet named for mcpServer exists
+// but is not controlled by it, or, for the HTTP transports, when a backend
+// Service (mcp-<name>, mcp-<name>-headless) exists that is not the workload's.
+//
+// The runner-created StatefulSet the operator adopts in
+// adoptWorkloadStatefulSet is accepted. A backend Service is the workload's
+// when the workload StatefulSet controls it, or when it has no controller and
+// carries the runner labels. The proxy-runner force-applies both Services and
+// sets the StatefulSet as their controller, so any other Service of those names
+// is refused here, before the Deployment that runs the runner is created or
+// updated.
+func (r *MCPServerReconciler) checkWorkloadOwnership(ctx context.Context, mcpServer *mcpv1beta1.MCPServer) error {
+	type child struct {
+		obj        client.Object
+		name       string
+		runnerKind bool
+	}
+	children := []child{
+		{obj: &appsv1.Deployment{}, name: mcpServer.Name},
+		{obj: &corev1.Service{}, name: ctrlutil.CreateProxyServiceName(mcpServer.Name)},
+		{obj: &appsv1.StatefulSet{}, name: mcpServer.Name, runnerKind: true},
+	}
+	if transport := mcpServer.Spec.Transport; transport == string(transporttypes.TransportTypeSSE) ||
+		transport == string(transporttypes.TransportTypeStreamableHTTP) {
+		children = append(children,
+			child{obj: &corev1.Service{}, name: workloadServiceName(mcpServer.Name), runnerKind: true},
+			child{obj: &corev1.Service{}, name: workloadHeadlessServiceName(mcpServer.Name), runnerKind: true},
+		)
+	}
+	for _, c := range children {
+		key := types.NamespacedName{Name: c.name, Namespace: mcpServer.Namespace}
+		if err := r.Get(ctx, key, c.obj); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("failed to get %s: %w", key, err)
+		}
+		if c.runnerKind && isUnownedRunnerObject(c.obj, mcpServer) {
+			continue
+		}
+		if _, isService := c.obj.(*corev1.Service); c.runnerKind && isService &&
+			isControlledByWorkloadStatefulSet(c.obj, mcpServer) {
+			continue
+		}
+		if err := ownership.RequireControlledBy(c.obj, mcpServer); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -40,6 +40,9 @@ const (
 	// issClaim is the claim that holds the issuer of a token.
 	issClaim = "iss"
 
+	// tidClaim is the Entra claim that holds the tenant id of a token.
+	tidClaim = "tid"
+
 	// otherOAuthError is recorded for an OAuth error code that the exchanger
 	// does not classify, so the audit event never holds a value the provider
 	// chose.
@@ -96,10 +99,11 @@ type auditEventOptions struct {
 }
 
 // WithExpectedIssuer names the issuer of the Entra tenant the exchange runs
-// against (see entra.IssuerFromTokenURL). A token that ToolHive's own
-// authorization server issued names its user through an upstream_subject claim,
-// and the event uses that claim for user_id only when its iss is this issuer.
-// Without the option no upstream_subject claim is used.
+// against (see entra.IssuerFromTokenURL). The event builds its issuer from it,
+// and uses it to accept an upstream_subject claim: a token that ToolHive's own
+// authorization server issued names its user through that claim, and the event
+// uses the claim for user_id only when its iss is this issuer. Without the
+// option no upstream_subject claim is used and the event records no issuer.
 func WithExpectedIssuer(issuer string) AuditEventOption {
 	return func(o *auditEventOptions) { o.expectedIssuer = issuer }
 }
@@ -154,12 +158,15 @@ func boundedOAuthError(code string) string {
 //     the value of its upstream_subject claim when that claim is keyed on oid
 //     and issued by expectedIssuer. An object id is a GUID, recorded in lower
 //     case, so any other value is not recorded;
-//   - issuer, the issuer whose tenant the object id belongs to, recorded only
-//     with a user_id: the iss claim of the token that holds the oid, or the iss
-//     of the upstream_subject claim. An object id is unique only within its
-//     tenant, so the issuer and user_id together identify the user. An absent
-//     or empty issuer, or one that is not a string, is not recorded, and a
-//     recorded one is cut to maxIssuerLen characters;
+//   - issuer, the one canonical v2.0 issuer of the tenant the object id belongs
+//     to (see entra.IssuerForTenant), recorded only with a user_id: for an oid
+//     claim, expectedIssuer's authority with the tenant of the token's tid
+//     claim; for an upstream_subject claim, expectedIssuer. An object id is
+//     unique only within its tenant, so the issuer and user_id together identify
+//     the user, and the issuer is built rather than copied from the token's iss,
+//     which differs between token versions (a v1 token's names sts.windows.net).
+//     Without an expectedIssuer, or for a token without a valid tid, there is no
+//     issuer. A recorded issuer is cut to maxIssuerLen characters;
 //   - user, the display name the audit middleware uses, cut to
 //     maxDisplayNameLen characters.
 //
@@ -183,23 +190,25 @@ func auditSubjects(identity *auth.Identity, expectedIssuer string) map[string]st
 	return subjects
 }
 
-// entraObjectID returns the identity's Entra object id and the issuer it belongs
-// to, or "" for the id when the identity has none or the value is not a GUID (the
-// issuer is then "" too). An oid claim takes precedence over upstream_subject.
-// For an oid claim the issuer is the token's iss claim, "" when it has none.
+// entraObjectID returns the identity's Entra object id and the canonical issuer
+// of its tenant (see auditSubjects), or "" for both when the identity has no
+// object id or the value is not a GUID. An oid claim takes precedence over
+// upstream_subject. The issuer is "" when it cannot be built.
 func entraObjectID(identity *auth.Identity, expectedIssuer string) (oid, issuer string) {
 	if claim, ok := identity.Claims[oidClaim].(string); ok && claim != "" {
 		if oid = validObjectID(claim); oid == "" {
 			return "", ""
 		}
-		issuer, _ = identity.Claims[issClaim].(string)
-		return oid, issuer
+		tid, _ := identity.Claims[tidClaim].(string)
+		if tid == "" {
+			return oid, ""
+		}
+		return oid, entra.IssuerForTenant(expectedIssuer, tid)
 	}
-	value, iss := upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer)
-	if oid = validObjectID(value); oid == "" {
+	if oid = validObjectID(upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer)); oid == "" {
 		return "", ""
 	}
-	return oid, iss
+	return oid, entra.IssuerForTenant(expectedIssuer, "")
 }
 
 // validObjectID returns value in lower case when it is a GUID in its canonical
@@ -217,13 +226,13 @@ func validObjectID(value string) string {
 }
 
 // upstreamObjectID returns the value of an upstream_subject claim, which holds
-// {iss, claim, value}, and its iss, when the claim is keyed on the oid claim and
-// issued by expectedIssuer, and "" for both otherwise (including when
-// expectedIssuer is empty). It reads both the decoded JSON form and a string map,
-// the two forms a claims map holds. Issuers are compared without a trailing slash
-// and without regard to case.
-func upstreamObjectID(raw any, expectedIssuer string) (value, iss string) {
-	var claim string
+// {iss, claim, value}, when it is keyed on the oid claim and issued by
+// expectedIssuer, and "" otherwise (including when expectedIssuer is empty). It
+// reads both the decoded JSON form and a string map, the two forms a claims map
+// holds. Issuers are compared without a trailing slash and without regard to
+// case.
+func upstreamObjectID(raw any, expectedIssuer string) string {
+	var iss, claim, value string
 	switch m := raw.(type) {
 	case map[string]any:
 		iss, _ = m[issClaim].(string)
@@ -233,9 +242,9 @@ func upstreamObjectID(raw any, expectedIssuer string) (value, iss string) {
 		iss, claim, value = m[issClaim], m["claim"], m["value"]
 	}
 	if claim != oidClaim || !sameIssuer(iss, expectedIssuer) {
-		return "", ""
+		return ""
 	}
-	return value, iss
+	return value
 }
 
 // sameIssuer reports whether two issuer URLs are the same issuer, and false when

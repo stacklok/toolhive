@@ -866,7 +866,7 @@ func TestOBOAuditFollowsAuditConfigFilter(t *testing.T) {
 
 	const (
 		objectID = "00000000-0000-0000-0000-0000000000f6"
-		issuer   = "https://login.microsoftonline.com/tenant-id/v2.0"
+		tenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
 	)
 	tests := []struct {
 		name      string
@@ -936,7 +936,7 @@ func TestOBOAuditFollowsAuditConfigFilter(t *testing.T) {
 
 			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
 			req = req.WithContext(auth.WithIdentity(req.Context(), &auth.Identity{
-				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "iss": issuer}},
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "tid": tenantID}},
 				Token:         "user-token",
 			}))
 			rec := httptest.NewRecorder()
@@ -950,7 +950,7 @@ func TestOBOAuditFollowsAuditConfigFilter(t *testing.T) {
 			if tt.wantEvent {
 				assert.Contains(t, string(data), obo.AuditEventType)
 				assert.Contains(t, string(data), objectID)
-				assert.Contains(t, string(data), `"issuer":"`+issuer+`"`)
+				assert.Contains(t, string(data), `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
 			} else {
 				assert.NotContains(t, string(data), obo.AuditEventType)
 			}

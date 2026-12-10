@@ -32,8 +32,10 @@ const (
 	oboTestClientID = "client-123"
 	oboTestSubject  = "user-123"
 	oboTestOID      = "00000000-0000-0000-0000-0000000000b2"
-	oboTestIssuer   = "https://login.microsoftonline.com/contoso.onmicrosoft.com/v2.0"
-	oboTestScope    = "api://backend/.default"
+	oboTestTenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	// oboTestIssuer is the v2.0 issuer of oboTestTenantID on the authority of oboTestTokenURL.
+	oboTestIssuer = "https://login.microsoftonline.com/" + oboTestTenantID + "/v2.0"
+	oboTestScope  = "api://backend/.default"
 )
 
 // oboStubExchanger is a configurable exchange.Exchanger test double recording the last
@@ -97,7 +99,9 @@ func validOBOStrategy() *authtypes.BackendAuthStrategy {
 func oboInboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
 		PrincipalInfo: auth.PrincipalInfo{
-			Subject: oboTestSubject, Claims: map[string]any{"oid": oboTestOID, "iss": oboTestIssuer},
+			Subject: oboTestSubject, Claims: map[string]any{
+				"oid": oboTestOID, "tid": oboTestTenantID, "iss": "https://sts.windows.net/" + oboTestTenantID + "/",
+			},
 		},
 		Token: token,
 	}

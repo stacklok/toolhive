@@ -222,3 +222,76 @@ func TestIssuerFromTokenURL_MatchesTokenURL(t *testing.T) {
 
 	assert.Equal(t, "https://login.microsoftonline.com/"+testTenant+"/v2.0", entra.IssuerFromTokenURL(tokenURL))
 }
+
+func TestIssuerForTenant(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tenantA = "0a1b2c3d-0000-4000-8000-0123456789ab"
+		tenantB = "0a1b2c3d-0000-4000-8000-0123456789cd"
+	)
+	tests := []struct {
+		name     string
+		expected string
+		tid      string
+		want     string
+	}{
+		{
+			name:     "v2 form of the same tenant",
+			expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+			tid:      tenantA,
+			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+		},
+		{
+			name:     "a different tenant on the same authority",
+			expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+			tid:      tenantB,
+			want:     "https://login.microsoftonline.com/" + tenantB + "/v2.0",
+		},
+		{
+			name:     "upper case tid is lower-cased",
+			expected: "https://login.microsoftonline.com/domain.example/v2.0",
+			tid:      strings.ToUpper(tenantA),
+			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+		},
+		{
+			name:     "authority with a path prefix",
+			expected: "https://gateway.example.com/entra/" + tenantA + "/v2.0",
+			tid:      tenantB,
+			want:     "https://gateway.example.com/entra/" + tenantB + "/v2.0",
+		},
+		{
+			name:     "sovereign cloud host",
+			expected: "https://login.microsoftonline.us/" + tenantA + "/v2.0",
+			tid:      tenantB,
+			want:     "https://login.microsoftonline.us/" + tenantB + "/v2.0",
+		},
+		{
+			name:     "scheme and host in lower case, no trailing slash",
+			expected: "HTTPS://Login.MicrosoftOnline.com/" + tenantA + "/v2.0/",
+			tid:      tenantB,
+			want:     "https://login.microsoftonline.com/" + tenantB + "/v2.0",
+		},
+		{
+			name:     "empty tid keeps the tenant, canonically spelled",
+			expected: "HTTPS://Login.MicrosoftOnline.com/" + tenantA + "/v2.0/",
+			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+		},
+		{name: "tid that is not a GUID", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: "contoso"},
+		{name: "tid without hyphens", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: strings.ReplaceAll(tenantB, "-", "")},
+		{name: "tid in braces", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: "{" + tenantB + "}"},
+		{name: "tid with a path in it", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: tenantB + "/x"},
+		{name: "empty expected issuer", tid: tenantB},
+		{name: "expected issuer without v2.0", expected: "https://login.microsoftonline.com/" + tenantA, tid: tenantB},
+		{name: "expected issuer without a tenant", expected: "https://login.microsoftonline.com/v2.0", tid: tenantB},
+		{name: "expected issuer without a host", expected: "/" + tenantA + "/v2.0", tid: tenantB},
+		{name: "expected issuer that is not a URL", expected: "://", tid: tenantB},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, entra.IssuerForTenant(tt.expected, tt.tid))
+		})
+	}
+}

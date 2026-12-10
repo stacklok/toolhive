@@ -224,7 +224,7 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 // testOBOObjectID is the Entra object id of the user in the OBO audit tests.
 const (
 	testOBOObjectID = "00000000-0000-0000-0000-0000000000d4"
-	testOBOIssuer   = "https://login.microsoftonline.com/tenant-id/v2.0"
+	testOBOTenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
 )
 
 // TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit proves the registry
@@ -272,7 +272,7 @@ func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
 			require.NoError(t, err)
 
 			identity := &auth.Identity{
-				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": testOBOObjectID, "iss": testOBOIssuer}},
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": testOBOObjectID, "tid": testOBOTenantID, "iss": "https://sts.windows.net/" + testOBOTenantID + "/"}},
 				Token:         "user-token",
 			}
 			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
@@ -293,7 +293,7 @@ func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
 			if tt.wantEvent {
 				assert.Contains(t, auditBuf.String(), "obo_token_exchange")
 				assert.Contains(t, auditBuf.String(), testOBOObjectID)
-				assert.Contains(t, auditBuf.String(), `"issuer":"`+testOBOIssuer+`"`)
+				assert.Contains(t, auditBuf.String(), `"issuer":"`+entra.URL+"/"+testOBOTenantID+`/v2.0"`)
 			} else {
 				assert.Empty(t, auditBuf.String())
 			}

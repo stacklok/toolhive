@@ -126,8 +126,11 @@ func serve(t *testing.T, mw *middleware, req *http.Request) (*httptest.ResponseR
 // token — the inbound-mode subject source.
 func inboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject, Claims: map[string]any{"oid": testOID, "iss": testIssuer}},
-		Token:         token,
+		PrincipalInfo: auth.PrincipalInfo{
+			Subject: testSubject,
+			Claims:  map[string]any{"oid": testOID, "tid": testTenantID, "iss": testV1Issuer},
+		},
+		Token: token,
 	}
 }
 
@@ -348,7 +351,8 @@ func refusingEntra(t *testing.T) string {
 //nolint:paralleltest // The helper sets an environment variable.
 func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "audit.log")
-	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{LogFile: logFile}}, refusingEntra(t))
+	tokenURL := refusingEntra(t)
+	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{LogFile: logFile}}, tokenURL)
 
 	rec, spy := serve(t, installed, request(t, inboundIdentity("user-token")))
 	assert.Equal(t, http.StatusForbidden, rec.Code)
@@ -362,7 +366,10 @@ func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
 	require.NoError(t, json.Unmarshal(lines[0], &event))
 	assert.Equal(t, AuditEventType, event["type"])
 	assert.Equal(t, "denied", event["outcome"])
-	assert.Equal(t, map[string]any{"user_id": testOID, "issuer": testIssuer, "principal_kind": "user"}, event["subjects"])
+	// The issuer is the tenant of the token's tid on the authority of the token URL.
+	wantIssuer := entra.IssuerForTenant(entra.IssuerFromTokenURL(tokenURL), testTenantID)
+	require.NotEmpty(t, wantIssuer)
+	assert.Equal(t, map[string]any{"user_id": testOID, "issuer": wantIssuer, "principal_kind": "user"}, event["subjects"])
 
 	require.NoError(t, audit.ReopenLogFile(logFile), "the middleware holds the log file open")
 	require.NoError(t, installed.Close())

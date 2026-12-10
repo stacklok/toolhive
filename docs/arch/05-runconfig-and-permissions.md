@@ -561,10 +561,24 @@ When `isolate_network: true` in RunConfig:
 **Egress proxy implementation:**
 - Standard HTTP/HTTPS forward proxy (Squid)
 - Configured via HTTP_PROXY/HTTPS_PROXY environment variables
-- DNS resolution controlled via custom DNS container
+- DNS served to the workload by a `<name>-dns` sidecar (dnsmasq)
 - ACL-based filtering of hosts and ports
 
 **Implementation**: `pkg/container/docker/squid.go`, `pkg/networking/`
+
+##### DNS is not restricted by the permission profile
+
+On Docker and Podman, an isolated workload's only resolver is the `<name>-dns` sidecar
+(`createDnsContainer` in `pkg/container/docker/client.go`). The sidecar is
+attached to the workload's internal network and to `toolhive-external`, and it
+is created the same way for every permission profile: only the egress proxy
+reads `permissionProfile.Network`. As a result, `--permission-profile none`, a
+custom profile, and a registry entry's `allow_host` list restrict HTTP(S)
+egress through the proxy but not DNS. The workload can still resolve arbitrary
+names, and DNS queries can carry data to an outside name server (DNS
+tunnelling). These queries do not pass through the egress proxy and do not
+appear in its access log. See
+[#7537](https://github.com/stacklok/toolhive/issues/7537).
 
 ##### Host isolation of the internal network
 

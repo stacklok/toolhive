@@ -294,6 +294,12 @@ come later once the backend is stable.
   `HTTP_PROXY`) is contained by the internal network, not Envoy. True
   non-bypassable enforcement requires iptables TPROXY + an init container with
   `CAP_NET_ADMIN` — this is Phase 2 and requires its own architecture doc.
+- **DNS is outside the policy.** The workload resolves names through the
+  `<name>-dns` sidecar, which has a leg on `toolhive-external` and does not read
+  the permission profile. DNS queries, including any data tunnelled over them,
+  bypass Envoy's RBAC and access log. See
+  [DNS is not restricted by the permission profile](05-runconfig-and-permissions.md#dns-is-not-restricted-by-the-permission-profile)
+  and [#7537](https://github.com/stacklok/toolhive/issues/7537).
 - **IPv4-only DFP DNS.** The `dynamic_forward_proxy` cluster's DNS lookup is
   hardcoded to `V4_ONLY`. A host that resolves only to IPv6 addresses is
   unreachable through the Envoy egress path even if it is allowlisted.

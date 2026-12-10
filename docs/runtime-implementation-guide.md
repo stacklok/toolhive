@@ -31,7 +31,7 @@ Contents
   - SSE
   - Streamable HTTP
 - Permission profile: A JSON-level description of allowed file-system access, process privileges, and network policy for a workload. The CLI resolves profiles and passes an effective configuration to the runtime.
-- Isolation: When enabled, ToolHive enforces outbound network ACLs via an egress proxy, restricts DNS via a DNS service, and, for non-stdio transports, exposes ingress only through a controlled proxy.
+- Isolation: When enabled, ToolHive enforces outbound network ACLs via an egress proxy, serves DNS to the workload from a DNS sidecar, and, for non-stdio transports, exposes ingress only through a controlled proxy.
 
 ## 2. Runtime contract
 
@@ -284,7 +284,7 @@ Defaults
 - Avoid host network, host PID/IPC, or other host-level sharing by default.
 
 Isolation
-- Enforce egress policy via HTTP/HTTPS proxy and DNS control.
+- Enforce egress policy via HTTP/HTTPS proxy and DNS control. The Docker runtime does not yet apply the network profile to DNS; see [#7537](https://github.com/stacklok/toolhive/issues/7537).
 - Ensure the proxy images are pulled from trusted registries and are version-pinned where feasible.
 - Consider name-resolution bypass mitigations (e.g., prevent /etc/hosts injection by workloads if supported by the platform).
 

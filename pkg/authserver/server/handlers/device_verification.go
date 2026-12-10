@@ -111,6 +111,15 @@ func (h *Handler) DeviceVerificationSubmitHandler(w http.ResponseWriter, req *ht
 		return
 	}
 
+	// Spend a token only now, when every check has passed and a pending
+	// login is about to be stored, so rejected submissions do not drain the
+	// per-process bucket.
+	if h.deviceLoginLimiter != nil && !h.deviceLoginLimiter.Allow() {
+		w.Header().Set("Retry-After", "1")
+		renderError(w, http.StatusTooManyRequests, "Too many sign-in attempts right now. Please wait a moment and try again.")
+		return
+	}
+
 	secrets := newUpstreamAuthSecrets()
 	binding := newBrowserBinding()
 	pending := &storage.PendingDeviceLogin{

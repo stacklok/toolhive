@@ -73,7 +73,7 @@ require (
 	github.com/stacklok/toolhive-core v0.0.65
 	github.com/stacklok/toolhive-core/redisconn v0.0.65
 	github.com/stretchr/testify v1.12.1
-	github.com/swaggo/swag/v2 v2.0.0-rc5
+	github.com/swaggo/swag/v2 v2.0.0-rc6
 	github.com/tailscale/hujson v0.0.0-20261128205455-cb690bbf4833
 	github.com/testcontainers/testcontainers-go v0.45.0
 	github.com/tidwall/gjson v1.20.7

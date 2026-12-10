@@ -140,7 +140,7 @@ func TestCachingAggregator_DirectIdentity(t *testing.T) {
 		{"unspecified vs direct", cacheTestIdentity(auth.AdmissionRouteUnspecified, cacheTestIssuer, user, "", ""), base, false},
 		{"different direct providers", base, direct(user, "provider-b"), false},
 		{"same direct provider", base, direct(user, "provider-a"), true},
-		{"platform user ID and direct provider boundary", direct("usera", "b"), direct("user", "ab"), false},
+		{"platform user ID and direct provider boundary", direct("user1", "2"), direct("user", "12"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

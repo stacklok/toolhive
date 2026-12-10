@@ -1668,8 +1668,9 @@ an embedded auth server, an omitted `subjectTokenProviderName` defaults to
 the auth server's upstream (`authtypes.DefaultSubjectProviderName`), and is
 rejected with `ErrAmbiguousSubjectProvider` when there is more than one
 upstream. Health-check probes carry no user and skip the exchange. A conditional-access
-or claims challenge fails the backend request and writes an
-`obo_token_exchange` audit event. The error returned to the MCP client names
+or claims challenge fails the backend request and, when audit is enabled,
+writes an `obo_token_exchange` audit event (see `docs/middleware.md`). The
+error returned to the MCP client names
 at most the failure class (denied, invalid grant, or transient); a rejected
 client credential reads as a plain "token exchange failed", since it is the
 operator's problem. Entra's error code and description go to the vMCP log

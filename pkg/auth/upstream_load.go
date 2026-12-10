@@ -126,7 +126,9 @@ func (*UpstreamReauthRequiredError) Is(target error) bool {
 // t.AdmittedAfterExpiry is read as given. A verifier that admits an expired
 // token must set it to the token's exact exp; Identity does not infer it.
 //
-// With a reader, a nil identity returns ErrNilIdentity. If t.Claims["sub"] is
+// With a reader, a nil identity returns ErrNilIdentity, and a direct identity
+// (AdmissionRouteDirect) is refused without mutating identity or calling the
+// reader. If t.Claims["sub"] is
 // not a non-empty string matching identity.Subject, the function fails closed:
 // it returns ErrTokenIdentityMismatch without mutating identity or calling the
 // reader. It returns an error that matches ErrNoPlatformUser in the case
@@ -160,6 +162,9 @@ func (p AdmissionPolicy) LoadUpstreamTokens(
 	}
 	if identity == nil {
 		return ErrNilIdentity
+	}
+	if identity.AdmissionRoute == AdmissionRouteDirect {
+		return errors.New("cannot load upstream tokens for a direct identity")
 	}
 	claims := jwt.MapClaims(t.Claims)
 	if sub, ok := claims["sub"].(string); !ok || sub == "" || sub != identity.Subject {

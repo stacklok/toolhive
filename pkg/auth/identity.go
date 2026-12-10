@@ -98,6 +98,10 @@ const (
 	// AdmissionRouteDirect marks an identity whose bearer token is a third-party
 	// access token verified by an embedder. It is set only through
 	// Identity.AdmitDirect, never by AdmissionPolicy.Identity or TokenValidator.
+	// Consumers checking for a direct identity must use Identity.DirectProvider
+	// rather than comparing AdmissionRoute == AdmissionRouteDirect, and consumers
+	// switching on AdmissionRoute must fail closed if DirectProvider reports no
+	// provider.
 	AdmissionRouteDirect AdmissionRoute = "direct"
 )
 

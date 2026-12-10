@@ -58,13 +58,18 @@ func Parse(value string) (iss, sub string, ok bool) {
 //
 // The binding depends on the admission route. Interactive and unspecified
 // identities, including sessionless grants without the delegated-access marker,
-// bind two fields: issuer and subject. Direct identities use the same binding,
-// but return ErrInvalidBinding if DirectProvider does not report a provider.
-// A delegated identity binds four fields (issuer, subject, route, client_id),
-// or six when it carries an actor (plus the outermost act issuer and subject).
-// A missing or invalid client_id or a malformed, incomplete or explicitly null
-// act returns ErrInvalidBinding for delegated identities. An absent act is not
-// an error. An unknown admission route always returns ErrInvalidBinding.
+// bind two fields: issuer and subject. Direct identities deliberately share the
+// same two-field iss/sub binding (same principal, avoiding a new parseBinding
+// shape) while returning ErrInvalidBinding if DirectProvider does not report a
+// provider; outgoing auth resolves per request from the current identity rather
+// than from the session, and the vMCP discovery cache key frames direct status
+// and provider separately, so resuming a session across routes still applies the
+// current route's rules. A delegated identity binds four fields (issuer,
+// subject, route, client_id), or six when it carries an actor (plus the
+// outermost act issuer and subject). A missing or invalid client_id or a
+// malformed, incomplete or explicitly null act returns ErrInvalidBinding for
+// delegated identities. An absent act is not an error. An unknown admission
+// route always returns ErrInvalidBinding.
 func FromIdentity(identity *auth.Identity) (string, error) {
 	if identity == nil {
 		return UnauthenticatedSentinel, nil

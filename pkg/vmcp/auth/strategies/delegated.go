@@ -123,15 +123,12 @@ func (c *upstreamCredentials) resolve(
 		if !ok {
 			return "", errors.New("direct identity has no admitted provider")
 		}
-		// With no provider named on the direct route, the incoming token is
-		// used as the subject token, matching the other routes.
-		if use == useSubject && provider == "" {
+		// With no provider named or the direct identity's own provider,
+		// exchange strategies use the incoming token as the subject token.
+		if use == useSubject && (provider == "" || provider == ownProvider) {
 			return inboundSubjectToken(identity)
 		}
 		if provider == ownProvider {
-			if use == useSubject {
-				return inboundSubjectToken(identity)
-			}
 			return "", fmt.Errorf("provider %q: %w", provider, authtypes.ErrDirectCredentialNotForwardable)
 		}
 		return mapCredential(identity, provider, use)

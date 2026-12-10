@@ -3955,10 +3955,11 @@ without reading the maps. Other named providers read the appropriate upstream
 token map. Unknown routes fail closed for every use, including unnamed subjects.
 
 These rules apply to the built-in resolver; out-of-tree strategies can still
-read `Identity` directly. Embedders must not call `LoadUpstreamTokens` for a
-direct identity or configure Cedar's `primaryUpstreamProvider` to be the direct
-provider. STS accepts the token only when the IAM OIDC provider trusts its
-audience, and STS does not preserve `act`.
+read `Identity` directly. `AdmissionPolicy.LoadUpstreamTokens` rejects direct
+identities with an error when a reader is configured. Embedders must not
+configure Cedar's `primaryUpstreamProvider` to be the direct provider. STS
+accepts the token only when the IAM OIDC provider trusts its audience, and STS
+does not preserve `act`.
 
 ### Delegated upstream credentials in vMCP
 

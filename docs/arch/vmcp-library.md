@@ -211,8 +211,9 @@ a third-party access token and before publishing the identity to the request
 context. Check the returned error: `AdmitDirect` leaves the identity unchanged
 on error, so stop without publishing it if admission fails. Keep the direct
 provider out of both `UpstreamTokens` and `UpstreamIDTokens`. Do not call
-`AdmissionPolicy.LoadUpstreamTokens` for a direct identity or set Cedar's
-`primaryUpstreamProvider` to the direct provider.
+`AdmissionPolicy.LoadUpstreamTokens` for a direct identity (with a reader it
+returns an error) or set Cedar's `primaryUpstreamProvider` to the direct
+provider.
 See [Direct admission for embedders](17-token-exchange-delegation.md#direct-admission-for-embedders).
 
 ### Sign-in tools for pending backends

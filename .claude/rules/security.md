@@ -111,7 +111,9 @@ kind of flaw.
 - When citing precedent outside the private advisory, use only published advisories.
 - A report that defeats any control ToolHive enforces (container isolation, network or
   egress policy, authentication, authorization, secret or credential handling, audit
-  logging) is never a public hardening issue, even when it needs a malicious MCP server.
+  logging, or the memory and CPU bounds applied to backend-supplied data) is never a
+  public hardening issue, even when it needs a malicious MCP server. A backend that
+  exhausts a shared vMCP process is such a case (GHSA-2f8h).
   Keep it in the private advisory flow. Score it against the closest class anchor above,
   or from the CVSS guide when none fits, and say why in the advisory.
 

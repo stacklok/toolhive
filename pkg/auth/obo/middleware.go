@@ -173,30 +173,15 @@ type AuditConfigured interface {
 	GetAuditConfig() *audit.Config
 }
 
-// openAudit resolves where the middleware writes its audit event. The event is
-// written when the runner has audit configured and the configuration's event
-// filter (EventTypes, ExcludeEventTypes) lets it through, to the destination the
-// audit middleware writes to: the configured log file, or stdout. A runner
-// configuration that cannot report its audit configuration counts as not
-// configured. The returned closer, nil unless a log file is open, releases it.
+// openAudit resolves where the middleware writes its audit event, from the
+// runner's audit configuration (see OpenAudit). A runner configuration that
+// cannot report its audit configuration counts as not configured.
 func openAudit(runner types.MiddlewareRunner) (*slog.Logger, io.Closer, bool, error) {
 	reporter, ok := runner.GetConfig().(AuditConfigured)
 	if !ok {
 		return nil, nil, false, nil
 	}
-	cfg := reporter.GetAuditConfig()
-	if cfg == nil || !cfg.ShouldAuditEvent(AuditEventType) {
-		return nil, nil, false, nil
-	}
-	writer, err := cfg.GetLogWriter()
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("open audit log: %w", err)
-	}
-	var closer io.Closer
-	if cfg.LogFile != "" {
-		closer, _ = writer.(io.Closer)
-	}
-	return audit.NewAuditLogger(writer), closer, true, nil
+	return OpenAudit(reporter.GetAuditConfig())
 }
 
 // newMiddleware constructs the middleware from an already-built Exchanger. An

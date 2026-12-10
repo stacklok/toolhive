@@ -793,27 +793,6 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 	return &rc, nil
 }
 
-// oboAudit returns the logger the OBO auth strategy writes its audit event to,
-// whether it writes it, and a closer for the audit log file the logger holds
-// open, nil when there is none. The event follows the audit block the vMCP audit
-// middleware follows: it is written when the block is present and its event
-// filter (eventTypes, excludeEventTypes) lets it through, to the same
-// destination, the configured log file or stdout.
-func oboAudit(cfg *config.Config) (*slog.Logger, bool, io.Closer, error) {
-	if cfg.Audit == nil || !cfg.Audit.ShouldAuditEvent(obo.AuditEventType) {
-		return nil, false, nil, nil
-	}
-	writer, err := cfg.Audit.GetLogWriter()
-	if err != nil {
-		return nil, false, nil, fmt.Errorf("failed to open the audit log for OBO events: %w", err)
-	}
-	var closer io.Closer
-	if cfg.Audit.LogFile != "" {
-		closer, _ = writer.(io.Closer)
-	}
-	return audit.NewAuditLogger(writer), true, closer, nil
-}
-
 // discoverBackends initializes managers, discovers backends, and creates the
 // backend client. Returns an empty backends list (with no error) when
 // discovery succeeds but finds no backends (static or dynamic mode).
@@ -831,12 +810,25 @@ func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
 ) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
-	oboAuditLogger, oboAuditEnabled, oboAuditCloser, err := oboAudit(cfg)
+	return discoverBackendsUsing(ctx, cfg, discoverBackendsWithAudit)
+}
+
+// discoverBackendsUsing is discoverBackends with the discovery given. It opens
+// the audit log the OBO audit event is written to (see obo.OpenAudit), which
+// validates the audit configuration first, so an invalid one opens no file. The
+// event follows the audit block the vMCP audit middleware follows. It releases
+// the log when discover fails.
+func discoverBackendsUsing(
+	ctx context.Context,
+	cfg *config.Config,
+	discover func(context.Context, *config.Config, *slog.Logger, bool) (
+		[]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error),
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	oboAuditLogger, oboAuditCloser, oboAuditEnabled, err := obo.OpenAudit(cfg.Audit)
 	if err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to set up the OBO audit event: %w", err)
 	}
-	backends, unregistered, backendClient, outgoingRegistry, err :=
-		discoverBackendsWithAudit(ctx, cfg, oboAuditLogger, oboAuditEnabled)
+	backends, unregistered, backendClient, outgoingRegistry, err := discover(ctx, cfg, oboAuditLogger, oboAuditEnabled)
 	if err != nil {
 		if oboAuditCloser != nil {
 			if closeErr := oboAuditCloser.Close(); closeErr != nil {

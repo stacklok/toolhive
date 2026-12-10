@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/obo/entra"
@@ -392,4 +396,98 @@ func TestNewInteractionRequiredAuditEvent_UnknownOAuthErrorIsOther(t *testing.T)
 			assert.Equal(t, tt.want, event.Metadata.Extra["oauth_error"])
 		})
 	}
+}
+
+// TestOpenAudit verifies the audit configuration decides whether the OBO event is
+// written and where: not without a configuration or when its event filter leaves
+// the event out, otherwise to the configured log file, which the closer
+// releases, or to stdout, which it never closes.
+func TestOpenAudit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		cfg         func(logFile string) *audit.Config
+		wantEnabled bool
+		wantCloser  bool
+	}{
+		{name: "no audit configuration", cfg: func(string) *audit.Config { return nil }},
+		{name: "log file", cfg: func(f string) *audit.Config { return &audit.Config{LogFile: f} }, wantEnabled: true, wantCloser: true},
+		{name: "stdout", cfg: func(string) *audit.Config { return &audit.Config{} }, wantEnabled: true},
+		{
+			name: "event type excluded",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{AuditEventType}}
+			},
+		},
+		{
+			name: "other event types selected",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{audit.EventTypeMCPToolCall}}
+			},
+		},
+		{
+			name: "event type selected",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{AuditEventType}}
+			},
+			wantEnabled: true,
+			wantCloser:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			logger, closer, enabled, err := OpenAudit(tt.cfg(logFile))
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantEnabled, enabled)
+			assert.Equal(t, tt.wantEnabled, logger != nil)
+			assert.Equal(t, tt.wantCloser, closer != nil, "a closer only for a log file")
+			if !tt.wantCloser {
+				_, statErr := os.Stat(logFile)
+				assert.ErrorIs(t, statErr, os.ErrNotExist, "no log file is opened")
+				return
+			}
+			logger.Log(t.Context(), coreaudit.LevelAudit, "obo event")
+			data, readErr := os.ReadFile(logFile)
+			require.NoError(t, readErr)
+			assert.Contains(t, string(data), "obo event", "the event goes to the audit log file")
+			require.NoError(t, closer.Close())
+			assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "Close releases the log file")
+		})
+	}
+}
+
+// TestOpenAudit_Errors verifies an invalid audit configuration opens no log file,
+// and a log file that cannot be opened is an error.
+func TestOpenAudit_Errors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid configuration", func(t *testing.T) {
+		t.Parallel()
+
+		logFile := filepath.Join(t.TempDir(), "audit.log")
+		_, closer, enabled, err := OpenAudit(&audit.Config{LogFile: logFile, EventTypes: []string{"not_an_event_type"}})
+
+		require.Error(t, err)
+		assert.Nil(t, closer)
+		assert.False(t, enabled)
+		_, statErr := os.Stat(logFile)
+		assert.ErrorIs(t, statErr, os.ErrNotExist, "no log file is created")
+	})
+
+	t.Run("log file that cannot be opened", func(t *testing.T) {
+		t.Parallel()
+
+		missing := filepath.Join(t.TempDir(), "no-such-dir", "audit.log")
+		_, closer, enabled, err := OpenAudit(&audit.Config{LogFile: missing})
+
+		require.Error(t, err)
+		assert.Nil(t, closer)
+		assert.False(t, enabled)
+	})
 }

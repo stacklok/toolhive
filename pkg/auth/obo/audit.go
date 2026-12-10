@@ -5,6 +5,9 @@ package obo
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -45,6 +48,38 @@ var auditedOAuthErrors = map[string]struct{}{
 	"invalid_grant":        {},
 	"invalid_client":       {},
 	"unauthorized_client":  {},
+}
+
+// OpenAudit resolves where the OBO audit event is written, for the proxy
+// middleware and for an embedder that builds the vMCP OBO strategy. The event is
+// written when cfg is non-nil and its event filter (EventTypes,
+// ExcludeEventTypes) lets AuditEventType through, to the destination the audit
+// middleware writes its events to: cfg.LogFile, or stdout when it is empty. It
+// returns the logger for the event, the closer that releases the log file, and
+// whether the event is written. The closer is nil unless OpenAudit opened a log
+// file, so a caller can always close a non-nil closer and never closes stdout.
+// cfg is validated first, so an invalid configuration opens no file. A nil cfg,
+// or a filter that excludes the event, is not an error: it returns a nil
+// logger, a nil closer and false.
+func OpenAudit(cfg *audit.Config) (*slog.Logger, io.Closer, bool, error) {
+	if cfg == nil {
+		return nil, nil, false, nil
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, nil, false, fmt.Errorf("invalid audit configuration: %w", err)
+	}
+	if !cfg.ShouldAuditEvent(AuditEventType) {
+		return nil, nil, false, nil
+	}
+	writer, err := cfg.GetLogWriter()
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("open audit log: %w", err)
+	}
+	var closer io.Closer
+	if cfg.LogFile != "" {
+		closer, _ = writer.(io.Closer)
+	}
+	return audit.NewAuditLogger(writer), closer, true, nil
 }
 
 // AuditEventOption configures NewInteractionRequiredAuditEvent.

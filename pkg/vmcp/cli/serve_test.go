@@ -4,10 +4,12 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,7 +24,6 @@ import (
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
-	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/obo"
@@ -745,42 +746,18 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 	}
 }
 
-// TestOBOAudit verifies the OBO audit event follows the vMCP audit block: it is
-// written when the block is present and its event filter lets the event through,
-// to the audit log file the block names.
-func TestOBOAudit(t *testing.T) {
+// TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure verifies that a
+// failing discovery releases the audit log file the OBO audit event is written
+// to, and that a successful one hands it to the caller.
+func TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		audit       func(logFile string) *audit.Config
-		wantEnabled bool
+		name       string
+		discoverOK bool
 	}{
-		{name: "no audit block", audit: func(string) *audit.Config { return nil }},
-		{
-			name:        "audit block",
-			audit:       func(f string) *audit.Config { return &audit.Config{LogFile: f} },
-			wantEnabled: true,
-		},
-		{
-			name: "event type excluded",
-			audit: func(f string) *audit.Config {
-				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{obo.AuditEventType}}
-			},
-		},
-		{
-			name: "other event types selected",
-			audit: func(f string) *audit.Config {
-				return &audit.Config{LogFile: f, EventTypes: []string{"mcp_tool_call"}}
-			},
-		},
-		{
-			name: "event type selected",
-			audit: func(f string) *audit.Config {
-				return &audit.Config{LogFile: f, EventTypes: []string{obo.AuditEventType}}
-			},
-			wantEnabled: true,
-		},
+		{name: "discovery fails"},
+		{name: "discovery succeeds", discoverOK: true},
 	}
 
 	for _, tt := range tests {
@@ -788,36 +765,51 @@ func TestOBOAudit(t *testing.T) {
 			t.Parallel()
 
 			logFile := filepath.Join(t.TempDir(), "audit.log")
-			logger, enabled, closer, err := oboAudit(&config.Config{Audit: tt.audit(logFile)})
-			require.NoError(t, err)
-			if closer != nil {
-				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			cfg := &config.Config{Audit: &audit.Config{LogFile: logFile}}
+			var sawEnabled bool
+			discover := func(
+				_ context.Context, _ *config.Config, logger *slog.Logger, enabled bool,
+			) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
+				sawEnabled = enabled && logger != nil
+				require.NoError(t, audit.ReopenLogFile(logFile), "the log file is open while discovery runs")
+				if !tt.discoverOK {
+					return nil, nil, nil, nil, errors.New("discovery failed")
+				}
+				return nil, nil, nil, nil, nil
 			}
 
-			assert.Equal(t, tt.wantEnabled, enabled)
-			if !tt.wantEnabled {
-				assert.Nil(t, logger)
+			_, _, _, _, closer, err := discoverBackendsUsing(t.Context(), cfg, discover)
+
+			assert.True(t, sawEnabled, "discovery gets the audit logger and its setting")
+			if tt.discoverOK {
+				require.NoError(t, err)
+				require.NotNil(t, closer)
+				require.NoError(t, audit.ReopenLogFile(logFile), "the caller holds the log file")
+				require.NoError(t, closer.Close())
+			} else {
+				require.Error(t, err)
 				assert.Nil(t, closer)
-				return
 			}
-			require.NotNil(t, closer, "the log file is held open")
-			require.NotNil(t, logger)
-			logger.Log(t.Context(), coreaudit.LevelAudit, "obo event")
-			data, err := os.ReadFile(logFile)
-			require.NoError(t, err)
-			assert.Contains(t, string(data), "obo event", "the event goes to the audit log file")
+			assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "the log file is released")
 		})
 	}
 }
 
-// TestOBOAudit_UnwritableLogFile verifies an audit log file that cannot be
-// opened is an error, as it is for the audit middleware.
-func TestOBOAudit_UnwritableLogFile(t *testing.T) {
+// TestDiscoverBackends_InvalidAuditConfigOpensNoFile verifies an invalid audit
+// configuration fails before the audit log file is created.
+func TestDiscoverBackends_InvalidAuditConfigOpensNoFile(t *testing.T) {
 	t.Parallel()
 
-	missing := filepath.Join(t.TempDir(), "no-such-dir", "audit.log")
-	_, _, _, err := oboAudit(&config.Config{Audit: &audit.Config{LogFile: missing}})
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	cfg := &config.Config{Audit: &audit.Config{LogFile: logFile, EventTypes: []string{"not_an_event_type"}}}
+
+	_, _, _, _, closer, err := discoverBackends(t.Context(), cfg)
+
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not_an_event_type")
+	assert.Nil(t, closer)
+	_, statErr := os.Stat(logFile)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "no audit log file is created")
 }
 
 // TestUnregisteredMembers covers the group members dynamic discovery left out

@@ -109,9 +109,11 @@ kind of flaw.
   large headers. Such a bug makes an outage cheaper; it does not make one possible.
 - When a score departs from its class anchor, say why in the advisory.
 - When citing precedent outside the private advisory, use only published advisories.
-- A report that breaks container isolation, network or egress policy, authentication or
-  authorization is never a public hardening issue, even when it needs a malicious MCP
-  server. Score it against the isolation or auth class and keep it in the private advisory flow.
+- A report that defeats any control ToolHive enforces (container isolation, network or
+  egress policy, authentication, authorization, secret or credential handling, audit
+  logging) is never a public hardening issue, even when it needs a malicious MCP server.
+  Keep it in the private advisory flow. Score it against the closest class anchor above,
+  or from the CVSS guide when none fits, and say why in the advisory.
 
 ## Preserve Access Across Security Migrations
 

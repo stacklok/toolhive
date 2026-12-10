@@ -189,6 +189,14 @@ func embeddedIPv4(ip net.IP) net.IP {
 }
 
 func init() {
+	// Non-globally-reachable blocks from the IANA special-purpose registries,
+	// plus multicast and deprecated site-local, which IANA lists elsewhere:
+	// https://www.iana.org/assignments/iana-ipv4-special-registry
+	// https://www.iana.org/assignments/iana-ipv6-special-registry
+	//
+	// 2001::/23 is blocked whole: the children IANA marks globally reachable
+	// (anycast services, AMT, AS112, HIP identifiers) are not public web
+	// hosts, so one entry replaces a list of exceptions.
 	for _, cidr := range []string{
 		"0.0.0.0/8",       // RFC1122 "this host" (incl. 0.0.0.0 unspecified)
 		"127.0.0.0/8",     // IPv4 loopback
@@ -206,6 +214,16 @@ func init() {
 		"224.0.0.0/4",     // IPv4 multicast
 		"240.0.0.0/4",     // RFC1112 reserved (Class E), incl. 255.255.255.255 broadcast
 		"ff00::/8",        // IPv6 multicast
+		"192.0.0.0/24",    // RFC6890 IETF protocol assignments (incl. PCP/TURN anycast)
+		"192.88.99.0/24",  // RFC7526 deprecated 6to4 relay anycast
+		"198.18.0.0/15",   // RFC2544 benchmarking
+		"100::/64",        // RFC6666 discard-only
+		"100:0:0:1::/64",  // RFC9780 dummy IPv6 prefix
+		"2001::/23",       // RFC2928 IETF protocol assignments (whole block, see above)
+		"2001:db8::/32",   // RFC3849 documentation
+		"3fff::/20",       // RFC9637 documentation
+		"5f00::/16",       // RFC9602 segment routing (SRv6) SIDs
+		"fec0::/10",       // RFC3879 deprecated site-local
 	} {
 		_, block, err := net.ParseCIDR(cidr)
 		if err != nil {

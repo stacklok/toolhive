@@ -130,6 +130,25 @@ func TokenURL(tenantID, authority string) (string, error) {
 	return tokenURL, nil
 }
 
+// IssuerFromTokenURL returns the issuer that tokens of the tenant a token
+// endpoint belongs to carry in their iss claim: the endpoint
+// <authority>/<tenant>/oauth2/v2.0/token with its path replaced by /v2.0, for
+// example https://login.microsoftonline.com/<tenant>/v2.0. It returns "" when
+// tokenURL does not have that shape. A tenant named by a verified domain name in
+// the token URL yields an issuer that names the domain, which differs from the
+// tenant GUID that issued tokens carry.
+func IssuerFromTokenURL(tokenURL string) string {
+	u, err := url.Parse(tokenURL)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	tenantPath, found := strings.CutSuffix(strings.TrimRight(u.Path, "/"), "/"+tokenEndpointPath)
+	if !found || tenantPath == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + tenantPath + "/v2.0"
+}
+
 // NewFromTokenURL returns an Exchanger that posts the OBO exchange to a
 // fully-formed tenant token endpoint. Callers that hold a tenant + authority pair
 // derive the endpoint with TokenURL first; the proxy-runtime middleware receives

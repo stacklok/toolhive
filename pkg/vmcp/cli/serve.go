@@ -24,6 +24,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -784,6 +785,23 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 	return &rc, nil
 }
 
+// oboAudit returns the logger the OBO auth strategy writes its audit event to,
+// and whether it writes it. The event follows the audit block the vMCP audit
+// middleware follows: it is written when the block is present and its event
+// filter (eventTypes, excludeEventTypes) lets it through, to the same
+// destination, the configured log file or stdout. The log file handle is held
+// until the process exits, as the strategy lives that long.
+func oboAudit(cfg *config.Config) (*slog.Logger, bool, error) {
+	if cfg.Audit == nil || !cfg.Audit.ShouldAuditEvent(obo.AuditEventType) {
+		return nil, false, nil
+	}
+	writer, err := cfg.Audit.GetLogWriter()
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to open the audit log for OBO events: %w", err)
+	}
+	return audit.NewAuditLogger(writer), true, nil
+}
+
 // discoverBackends initializes managers, discovers backends, and creates the
 // backend client. Returns an empty backends list (with no error) when
 // discovery succeeds but finds no backends (static or dynamic mode).
@@ -799,7 +817,12 @@ func discoverBackends(
 ) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader, authfactory.WithAudit(nil, cfg.Audit != nil))
+	oboAuditLogger, oboAuditEnabled, err := oboAudit(cfg)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
+		ctx, envReader, authfactory.WithAudit(oboAuditLogger, oboAuditEnabled))
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}

@@ -35,6 +35,11 @@ import (
 	"github.com/stacklok/toolhive/pkg/webhook/validating"
 )
 
+// RunConfig reports its audit configuration to the OBO middleware through this
+// interface, so a change to GetAuditConfig fails the build instead of silently
+// turning the middleware's audit event off.
+var _ obo.AuditConfigured = (*RunConfig)(nil)
+
 // GetSupportedMiddlewareFactories returns a map of supported middleware types to their factory functions
 func GetSupportedMiddlewareFactories() map[string]types.MiddlewareFactory {
 	return map[string]types.MiddlewareFactory{
@@ -90,7 +95,7 @@ func PopulateMiddlewareConfigs(config *RunConfig) error {
 	// "failure" (see audit.determineOutcome). Identity and parsed MCP data are
 	// read back from the inner auth/parser middlewares via the holder
 	// carriers (see auth.IdentityHolder, mcp.ParsedRequestHolder).
-	if config.AuditEnabled() {
+	if config.GetAuditConfig() != nil {
 		auditParams := audit.MiddlewareParams{
 			ConfigPath:    config.AuditConfigPath, // Keep for backwards compatibility
 			ConfigData:    config.AuditConfig,     // Use the loaded config data

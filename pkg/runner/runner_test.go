@@ -21,6 +21,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -120,19 +121,20 @@ func TestRunner_SetPrometheusHandler(t *testing.T) {
 	assert.NotNil(t, runner.prometheusHandler)
 }
 
-// TestRunner_GetConfig_ReportsAuditEnabled verifies the configuration a runner
-// hands to its middleware says whether audit is configured, the same setting
-// that adds the audit middleware to the chain.
-func TestRunner_GetConfig_ReportsAuditEnabled(t *testing.T) {
+// TestRunner_GetConfig_ReportsAuditConfig verifies the configuration a runner
+// hands to its middleware carries the run's audit configuration, nil when audit
+// is not configured: the same setting that adds the audit middleware to the
+// chain.
+func TestRunner_GetConfig_ReportsAuditConfig(t *testing.T) {
 	t.Parallel()
 
+	configured := &audit.Config{LogFile: "/var/log/audit.log"}
 	tests := []struct {
 		name        string
 		auditConfig *audit.Config
-		want        bool
 	}{
-		{name: "audit configured", auditConfig: &audit.Config{}, want: true},
-		{name: "audit not configured", want: false},
+		{name: "audit configured", auditConfig: configured},
+		{name: "audit not configured"},
 	}
 
 	for _, tt := range tests {
@@ -143,9 +145,9 @@ func TestRunner_GetConfig_ReportsAuditEnabled(t *testing.T) {
 			runConfig.AuditConfig = tt.auditConfig
 			runner := NewRunner(runConfig, statusesmocks.NewMockStatusManager(gomock.NewController(t)))
 
-			reporter, ok := runner.GetConfig().(interface{ AuditEnabled() bool })
-			require.True(t, ok, "the runner configuration reports whether audit is configured")
-			assert.Equal(t, tt.want, reporter.AuditEnabled())
+			reporter, ok := runner.GetConfig().(obo.AuditConfigured)
+			require.True(t, ok, "the runner configuration reports its audit configuration")
+			assert.Same(t, tt.auditConfig, reporter.GetAuditConfig())
 		})
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/obo/cache"
 	"github.com/stacklok/toolhive/pkg/auth/obo/entra"
@@ -243,55 +246,174 @@ func TestCreateMiddleware_InstallsUpstreamProviderMode(t *testing.T) {
 	assert.Equal(t, testProvider, installed.providerName)
 }
 
-// auditRunnerConfig is a runner configuration that reports whether audit is
-// configured, as the runner's does.
+// auditRunnerConfig is a runner configuration that reports the run's audit
+// configuration, as the runner's does.
 type auditRunnerConfig struct {
 	types.RunnerConfig
-	audit bool
+	cfg *audit.Config
 }
 
-func (c auditRunnerConfig) AuditEnabled() bool { return c.audit }
+func (c auditRunnerConfig) GetAuditConfig() *audit.Config { return c.cfg }
+
+var _ AuditConfigured = auditRunnerConfig{}
+
+// createWithRunnerConfig installs the OBO middleware through CreateMiddleware
+// for a runner whose configuration is config, with the token endpoint at
+// tokenURL, and returns what it installed.
+func createWithRunnerConfig(t *testing.T, config types.RunnerConfig, tokenURL string) *middleware {
+	t.Helper()
+	t.Setenv("TEST_OBO_SECRET_GATE", "the-client-secret")
+
+	cfg, err := types.NewMiddlewareConfig(MiddlewareType, map[string]any{
+		"tokenUrl":           tokenURL,
+		"clientId":           "client-id",
+		"scopes":             []string{testTarget},
+		"clientSecretEnvVar": "TEST_OBO_SECRET_GATE",
+	})
+	require.NoError(t, err)
+
+	var captured types.Middleware
+	mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
+	mockRunner.EXPECT().GetConfig().Return(config).AnyTimes()
+	mockRunner.EXPECT().
+		AddMiddleware(MiddlewareType, gomock.Any()).
+		Do(func(_ string, mw types.Middleware) { captured = mw }).
+		Times(1)
+
+	require.NoError(t, CreateMiddleware(cfg, mockRunner))
+	installed, ok := captured.(*middleware)
+	require.True(t, ok)
+	return installed
+}
 
 // TestCreateMiddleware_AuditGateFollowsRunnerAudit verifies the installed
-// middleware writes its audit event only when the runner has audit configured,
-// and not when the runner configuration cannot say.
+// middleware writes its audit event only when the runner has audit configured
+// and the audit configuration's event filter lets the event through, and not
+// when the runner configuration cannot say.
+//
+//nolint:paralleltest // The helper sets an environment variable.
 func TestCreateMiddleware_AuditGateFollowsRunnerAudit(t *testing.T) {
 	tests := []struct {
 		name   string
 		config types.RunnerConfig
 		want   bool
 	}{
-		{name: "audit configured", config: auditRunnerConfig{audit: true}, want: true},
-		{name: "audit not configured", config: auditRunnerConfig{audit: false}, want: false},
+		{name: "audit configured", config: auditRunnerConfig{cfg: &audit.Config{}}, want: true},
+		{name: "audit not configured", config: auditRunnerConfig{}, want: false},
 		{name: "runner configuration does not report audit", config: nil, want: false},
+		{
+			name:   "event type excluded",
+			config: auditRunnerConfig{cfg: &audit.Config{ExcludeEventTypes: []string{AuditEventType}}},
+			want:   false,
+		},
+		{
+			name:   "other event types selected",
+			config: auditRunnerConfig{cfg: &audit.Config{EventTypes: []string{"mcp_tool_call"}}},
+			want:   false,
+		},
+		{
+			name:   "event type selected",
+			config: auditRunnerConfig{cfg: &audit.Config{EventTypes: []string{AuditEventType}}},
+			want:   true,
+		},
 	}
 
+	//nolint:paralleltest // The subtests share the process environment.
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("TEST_OBO_SECRET_GATE", "the-client-secret")
-
-			cfg, err := types.NewMiddlewareConfig(MiddlewareType, map[string]any{
-				"tokenUrl":           "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
-				"clientId":           "client-id",
-				"scopes":             []string{testTarget},
-				"clientSecretEnvVar": "TEST_OBO_SECRET_GATE",
-			})
-			require.NoError(t, err)
-
-			var captured types.Middleware
-			mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
-			mockRunner.EXPECT().GetConfig().Return(tt.config).AnyTimes()
-			mockRunner.EXPECT().
-				AddMiddleware(MiddlewareType, gomock.Any()).
-				Do(func(_ string, mw types.Middleware) { captured = mw }).
-				Times(1)
-
-			require.NoError(t, CreateMiddleware(cfg, mockRunner))
-			installed, ok := captured.(*middleware)
-			require.True(t, ok)
+			installed := createWithRunnerConfig(t, tt.config, "https://login.microsoftonline.com/tenant/oauth2/v2.0/token")
 			assert.Equal(t, tt.want, installed.auditEnabled)
 		})
 	}
+}
+
+// refusingEntra serves a token endpoint that answers every exchange with a
+// conditional-access challenge, and returns its token URL.
+func refusingEntra(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"interaction_required","error_description":"AADSTS50079: free text"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/tenant-id/oauth2/v2.0/token"
+}
+
+// TestCreateMiddleware_AuditEventGoesToTheAuditLogFile verifies the event is
+// written to the log file the audit configuration names, the destination of the
+// audit middleware's events, and to nowhere else, and that Close releases it.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{LogFile: logFile}}, refusingEntra(t))
+
+	rec, spy := serve(t, installed, request(t, inboundIdentity("user-token")))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.False(t, spy.called)
+
+	require.NoError(t, installed.Close())
+	data, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	require.Len(t, lines, 1)
+	var event map[string]any
+	require.NoError(t, json.Unmarshal(lines[0], &event))
+	assert.Equal(t, AuditEventType, event["type"])
+	assert.Equal(t, "denied", event["outcome"])
+	assert.Equal(t, map[string]any{"user_id": testOID, "principal_kind": "user"}, event["subjects"])
+	assert.ErrorIs(t, installed.Close(), os.ErrClosed, "the log file handle is released once")
+}
+
+// TestCreateMiddleware_AuditEventFilterApplies verifies an event type the audit
+// configuration filters out is not written to its log file.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditEventFilterApplies(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  func(logFile string) *audit.Config
+	}{
+		{
+			name: "excluded",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{AuditEventType}}
+			},
+		},
+		{
+			name: "not selected",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{"mcp_tool_call"}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the process environment.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: tt.cfg(logFile)}, refusingEntra(t))
+
+			rec, _ := serve(t, installed, request(t, inboundIdentity("user-token")))
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			require.NoError(t, installed.Close())
+
+			_, err := os.Stat(logFile)
+			assert.ErrorIs(t, err, os.ErrNotExist, "no log file is opened for an event that is filtered out")
+		})
+	}
+}
+
+// TestCreateMiddleware_AuditIssuerFollowsTheTokenURL verifies a token that ToolHive's
+// own authorization server issued names its user only through an upstream_subject
+// claim issued by the tenant of the exchange's token endpoint.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditIssuerFollowsTheTokenURL(t *testing.T) {
+	tokenURL := "https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token"
+	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{}}, tokenURL)
+	assert.Equal(t, "https://login.microsoftonline.com/tenant-id/v2.0", installed.auditIssuer)
 }
 
 // TestCreateMiddleware_InvalidParameters verifies the factory fails

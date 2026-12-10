@@ -172,7 +172,7 @@ func (s *OBOStrategy) Authenticate(
 	target := oboExchangeTarget(cfg)
 	backendToken, err := exchanger.Exchange(ctx, userToken, target)
 	if err != nil {
-		return s.mapExchangeError(ctx, identity, target, err)
+		return s.mapExchangeError(ctx, identity, target, cfg.TokenURL, err)
 	}
 
 	// Overwrite Authorization with the backend-scoped token so the raw subject
@@ -261,13 +261,13 @@ func (s *OBOStrategy) getOrCreateExchanger(cfg *authtypes.OBOConfig, clientSecre
 // otherwise. A cancelled context propagates as-is so it is not misreported as a
 // backend failure.
 func (s *OBOStrategy) mapExchangeError(
-	ctx context.Context, identity *auth.Identity, target string, err error,
+	ctx context.Context, identity *auth.Identity, target, tokenURL string, err error,
 ) error {
 	switch {
 	case errors.Is(err, entra.ErrInteractionRequired):
 		// The audit record is built from the original error so it keeps the
 		// ExchangeError's safe-to-log fields.
-		s.auditInteractionRequired(ctx, identity, target, err)
+		s.auditInteractionRequired(ctx, identity, target, tokenURL, err)
 		return fmt.Errorf("obo: token exchange denied: %w", entra.ErrInteractionRequired)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
@@ -332,14 +332,14 @@ func (s *OBOStrategy) logExchangeFailure(ctx context.Context, level slog.Level, 
 // therefore recorded as local to this component; the denied principal is carried
 // by the subjects map.
 func (s *OBOStrategy) auditInteractionRequired(
-	ctx context.Context, identity *auth.Identity, target string, err error,
+	ctx context.Context, identity *auth.Identity, target, tokenURL string, err error,
 ) {
 	if !s.auditEnabled {
 		return
 	}
 	event := obo.NewInteractionRequiredAuditEvent(
 		audit.EventSource{Type: audit.SourceTypeLocal, Value: oboAuditComponent},
-		oboAuditComponent, identity, target, err)
+		oboAuditComponent, identity, target, err, obo.WithExpectedIssuer(entra.IssuerFromTokenURL(tokenURL)))
 	event.LogTo(ctx, s.auditLogger, audit.LevelAudit)
 }
 

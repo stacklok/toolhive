@@ -397,6 +397,58 @@ func TestOBOAuthenticate_ConditionalAccess_FailsFastWithAudit(t *testing.T) {
 	assert.NotContains(t, out, claims, "the audit record must not contain the raw claims challenge")
 }
 
+// TestOBOAuthenticate_ConditionalAccess_AuditIssuerFollowsTokenURL proves a token
+// that ToolHive's own authorization server issued names its user through an
+// upstream_subject claim only when the claim was issued by the tenant of the
+// backend's token endpoint.
+func TestOBOAuthenticate_ConditionalAccess_AuditIssuerFollowsTokenURL(t *testing.T) {
+	t.Parallel()
+
+	const tenantIssuer = "https://login.microsoftonline.com/contoso.onmicrosoft.com/v2.0"
+	tests := []struct {
+		name       string
+		issuer     string
+		wantUserID bool
+	}{
+		{name: "issuer of the tenant", issuer: tenantIssuer, wantUserID: true},
+		{name: "issuer of another tenant", issuer: "https://login.microsoftonline.com/other/v2.0"},
+		{name: "no issuer"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			upstream := map[string]any{"claim": "oid", "value": oboTestOID}
+			if tt.issuer != "" {
+				upstream["iss"] = tt.issuer
+			}
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{
+					Subject: oboTestSubject,
+					Claims:  map[string]any{"https://toolhive.dev/upstream_subject": upstream},
+				},
+				Token: "user-token",
+			}
+			exErr := &entra.ExchangeError{Kind: entra.KindInteractionRequired, OAuthError: "interaction_required"}
+
+			var auditBuf bytes.Buffer
+			auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s := oboStrategyWithStub(&oboStubExchanger{err: exErr}, auditLogger)
+
+			_, err := oboServeAuthenticate(auth.WithIdentity(t.Context(), identity), t, s, validOBOStrategy())
+			require.ErrorIs(t, err, entra.ErrInteractionRequired)
+
+			assert.Contains(t, auditBuf.String(), obo.AuditEventType, "the event is written either way")
+			if tt.wantUserID {
+				assert.Contains(t, auditBuf.String(), oboTestOID)
+			} else {
+				assert.NotContains(t, auditBuf.String(), oboTestOID)
+			}
+		})
+	}
+}
+
 // TestOBOAuthenticate_ConditionalAccess_AuditGatedOff proves that without audit
 // enabled a conditional-access denial still fails fast and writes no audit event.
 func TestOBOAuthenticate_ConditionalAccess_AuditGatedOff(t *testing.T) {

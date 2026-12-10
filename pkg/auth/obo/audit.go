@@ -5,6 +5,10 @@ package obo
 
 import (
 	"errors"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -22,6 +26,12 @@ const (
 	// is the same in every application, and it never changes for a user.
 	oidClaim = "oid"
 
+	// objectIDLen is the length of an object id in its canonical hyphenated form.
+	objectIDLen = 36
+
+	// maxDisplayNameLen bounds the display name an event records, in characters.
+	maxDisplayNameLen = 256
+
 	// otherOAuthError is recorded for an OAuth error code that the exchanger
 	// does not classify, so the audit event never holds a value the provider
 	// chose.
@@ -38,6 +48,22 @@ var auditedOAuthErrors = map[string]struct{}{
 	"unauthorized_client":  {},
 }
 
+// AuditEventOption configures NewInteractionRequiredAuditEvent.
+type AuditEventOption func(*auditEventOptions)
+
+type auditEventOptions struct {
+	expectedIssuer string
+}
+
+// WithExpectedIssuer names the issuer of the Entra tenant the exchange runs
+// against (see entra.IssuerFromTokenURL). A token that ToolHive's own
+// authorization server issued names its user through an upstream_subject claim,
+// and the event uses that claim for user_id only when its iss is this issuer.
+// Without the option no upstream_subject claim is used.
+func WithExpectedIssuer(issuer string) AuditEventOption {
+	return func(o *auditEventOptions) { o.expectedIssuer = issuer }
+}
+
 // NewInteractionRequiredAuditEvent builds the audit event for an OBO exchange
 // that Entra refused with a conditional-access or claims challenge. It names
 // the denied user by the Entra object id (see auditSubjects) and records only
@@ -50,8 +76,14 @@ var auditedOAuthErrors = map[string]struct{}{
 // the same record shape. identity may be nil.
 func NewInteractionRequiredAuditEvent(
 	source audit.EventSource, component string, identity *auth.Identity, target string, err error,
+	opts ...AuditEventOption,
 ) *audit.AuditEvent {
-	event := audit.NewAuditEvent(AuditEventType, source, audit.OutcomeDenied, auditSubjects(identity), component).
+	var options auditEventOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	event := audit.NewAuditEvent(
+		AuditEventType, source, audit.OutcomeDenied, auditSubjects(identity, options.expectedIssuer), component).
 		WithTarget(map[string]string{"audience": target})
 
 	extra := map[string]any{"reason": "interaction_required"}
@@ -79,51 +111,78 @@ func boundedOAuthError(code string) string {
 //
 //   - user_id, the user's Entra object id: the identity's oid claim, or, for a
 //     token that ToolHive's own authorization server issued (it has no oid),
-//     the value of its upstream_subject claim when that claim is keyed on oid;
-//   - user, the display name the audit middleware uses.
+//     the value of its upstream_subject claim when that claim is keyed on oid
+//     and issued by expectedIssuer. An object id is a GUID, so any other value
+//     is not recorded;
+//   - user, the display name the audit middleware uses, cut to
+//     maxDisplayNameLen characters.
 //
 // The sub claim is not recorded: Entra issues a different sub for each
 // application, so it does not identify the user across them. An identity with
 // no object id still gets an event, without a user_id.
-func auditSubjects(identity *auth.Identity) map[string]string {
+func auditSubjects(identity *auth.Identity, expectedIssuer string) map[string]string {
 	if identity == nil {
 		return nil
 	}
 	subjects := map[string]string{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser)}
-	if oid := entraObjectID(identity); oid != "" {
+	if oid := entraObjectID(identity, expectedIssuer); oid != "" {
 		subjects[audit.SubjectKeyUserID] = oid
 	}
 	if name := displayName(identity); name != "" {
-		subjects[audit.SubjectKeyUser] = name
+		subjects[audit.SubjectKeyUser] = truncate(name, maxDisplayNameLen)
 	}
 	return subjects
 }
 
-// entraObjectID returns the identity's Entra object id, or "" when it has none.
-func entraObjectID(identity *auth.Identity) string {
+// entraObjectID returns the identity's Entra object id, or "" when it has none
+// or the value is not a GUID. An oid claim takes precedence over upstream_subject.
+func entraObjectID(identity *auth.Identity, expectedIssuer string) string {
 	if oid, ok := identity.Claims[oidClaim].(string); ok && oid != "" {
-		return oid
+		return validObjectID(oid)
 	}
-	return upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey])
+	return validObjectID(upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer))
 }
 
-// upstreamObjectID returns the value of an upstream_subject claim, which holds
-// {iss, claim, value}, when it is keyed on the oid claim, and "" otherwise. It
-// reads both the decoded JSON form and a string map, the two forms a claims
-// map holds.
-func upstreamObjectID(raw any) string {
-	var claim, value string
-	switch m := raw.(type) {
-	case map[string]any:
-		claim, _ = m["claim"].(string)
-		value, _ = m["value"].(string)
-	case map[string]string:
-		claim, value = m["claim"], m["value"]
+// validObjectID returns value when it is a GUID in its canonical hyphenated
+// form, and "" otherwise, so the event never records an unbounded or malformed
+// identifier.
+func validObjectID(value string) string {
+	if len(value) != objectIDLen {
+		return ""
 	}
-	if claim != oidClaim {
+	if _, err := uuid.Parse(value); err != nil {
 		return ""
 	}
 	return value
+}
+
+// upstreamObjectID returns the value of an upstream_subject claim, which holds
+// {iss, claim, value}, when it is keyed on the oid claim and issued by
+// expectedIssuer, and "" otherwise (including when expectedIssuer is empty). It
+// reads both the decoded JSON form and a string map, the two forms a claims map
+// holds. Issuers are compared without a trailing slash and without regard to
+// case.
+func upstreamObjectID(raw any, expectedIssuer string) string {
+	var iss, claim, value string
+	switch m := raw.(type) {
+	case map[string]any:
+		iss, _ = m["iss"].(string)
+		claim, _ = m["claim"].(string)
+		value, _ = m["value"].(string)
+	case map[string]string:
+		iss, claim, value = m["iss"], m["claim"], m["value"]
+	}
+	if claim != oidClaim || !sameIssuer(iss, expectedIssuer) {
+		return ""
+	}
+	return value
+}
+
+// sameIssuer reports whether two issuer URLs are the same issuer, and false when
+// either is empty.
+func sameIssuer(a, b string) bool {
+	a, b = strings.TrimRight(a, "/"), strings.TrimRight(b, "/")
+	return a != "" && strings.EqualFold(a, b)
 }
 
 // displayName returns the identity's name for the audit event, in the order the
@@ -136,4 +195,12 @@ func displayName(identity *auth.Identity) string {
 		return username
 	}
 	return identity.Email
+}
+
+// truncate cuts s to at most limit characters.
+func truncate(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	return string([]rune(s)[:limit])
 }

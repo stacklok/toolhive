@@ -698,27 +698,38 @@ events through its own logger (see
 [Embedder-supplied logger](#embedder-supplied-logger) below).
 
 The `obo_token_exchange` events of the On-Behalf-Of middleware and the vMCP
-OBO auth strategy are written by a separate logger: they go to stdout with
+OBO auth strategy are written by a separate logger: they carry
 `"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
 logger, and carry no `metadata.extra.request_id`. Select them with
 `type=obo_token_exchange`.
 
 Like every audit event, they are written only when audit is enabled: for the
 proxy middleware, when the run configuration has audit configured; for the vMCP
-strategy, when the vMCP configuration has an `audit` block. An embedder that
-builds the strategy itself, or the outgoing-auth registry, turns them on with
-`strategies.WithOBOAudit` or `factory.WithAudit`, which also take the logger
-to write them to. Each event is written for a conditional-access or claims
-challenge, with outcome `denied`:
+strategy, when the vMCP configuration has an `audit` block. The gate is the
+presence of the block, as for the audit middleware, so `audit: {enabled: false}`
+still turns it on. The event goes where the audit middleware's events go, to the
+configured `logFile` or to stdout, and follows the same event filter: it is not
+written when `excludeEventTypes` lists `obo_token_exchange`, or when `eventTypes`
+is set and omits it. An embedder that builds the strategy itself, or the
+outgoing-auth registry, turns the event on with `strategies.WithOBOAudit` or
+`factory.WithAudit`, which also take the logger to write it to; it then applies
+the audit configuration's event filter itself. Each event is written for a
+conditional-access or claims challenge, with outcome `denied`:
 
-- `subjects.user_id` is the user's Entra object id, the `oid` claim. For a token
-  that ToolHive's own authorization server issued, which has no `oid`, it is the
-  value of the token's `https://toolhive.dev/upstream_subject` claim when that
-  claim is keyed on `oid`. `subjects.principal_kind` is `user`, and
-  `subjects.user` is the display name, when the identity has one. The `sub`
-  claim is not recorded, because Entra issues a different `sub` to each
-  application. An identity with no object id is still recorded, without a
-  `user_id`.
+- `subjects.user_id` is the user's Entra object id, the `oid` claim, and is
+  recorded only when it is a GUID. For a token that ToolHive's own authorization
+  server issued, which has no `oid`, it is the value of the token's
+  `https://toolhive.dev/upstream_subject` claim when that claim is keyed on `oid`
+  and its `iss` is the issuer of the tenant in the exchange's token URL
+  (`<authority>/<tenant>/v2.0`, as `entra.IssuerFromTokenURL` derives it); a
+  tenant named by a domain name in the token URL does not match the tenant GUID
+  that issued tokens carry, so such a token gets no `user_id`.
+  `subjects.principal_kind` is `user`, and `subjects.user` is the display name,
+  cut to 256 characters, when the identity has one. The `sub` claim is not
+  recorded, because Entra issues a different `sub` to each application. An
+  identity with no object id is still recorded, without a `user_id`. The audit
+  middleware's events for the same request name the user by the token's `sub`,
+  so `user_id` differs between the two event types for one user.
 - `metadata.extra` holds `reason` (`interaction_required`), `http_status`,
   `claims_challenge_present`, and `oauth_error`, which is one of
   `interaction_required`, `invalid_grant`, `invalid_client` and

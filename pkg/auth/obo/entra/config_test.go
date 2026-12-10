@@ -167,3 +167,56 @@ func TestNewFromTokenURL_Invalid(t *testing.T) {
 		})
 	}
 }
+
+func TestIssuerFromTokenURL(t *testing.T) {
+	t.Parallel()
+
+	const tenantGUID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	tests := []struct {
+		name     string
+		tokenURL string
+		want     string
+	}{
+		{
+			name:     "public authority and GUID tenant",
+			tokenURL: "https://login.microsoftonline.com/" + tenantGUID + "/oauth2/v2.0/token",
+			want:     "https://login.microsoftonline.com/" + tenantGUID + "/v2.0",
+		},
+		{
+			name:     "sovereign cloud authority",
+			tokenURL: "https://login.microsoftonline.us/tenant-id/oauth2/v2.0/token",
+			want:     "https://login.microsoftonline.us/tenant-id/v2.0",
+		},
+		{
+			name:     "authority with a path prefix",
+			tokenURL: "https://gateway.example.com/entra/tenant-id/oauth2/v2.0/token",
+			want:     "https://gateway.example.com/entra/tenant-id/v2.0",
+		},
+		{
+			name:     "trailing slash",
+			tokenURL: "https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token/",
+			want:     "https://login.microsoftonline.com/tenant-id/v2.0",
+		},
+		{name: "not a token endpoint", tokenURL: "https://login.microsoftonline.com/tenant-id/oauth2/token"},
+		{name: "no tenant", tokenURL: "https://login.microsoftonline.com/oauth2/v2.0/token"},
+		{name: "no host", tokenURL: "/tenant-id/oauth2/v2.0/token"},
+		{name: "empty", tokenURL: ""},
+		{name: "not a URL", tokenURL: "://"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, entra.IssuerFromTokenURL(tt.tokenURL))
+		})
+	}
+}
+
+func TestIssuerFromTokenURL_MatchesTokenURL(t *testing.T) {
+	t.Parallel()
+
+	tokenURL, err := entra.TokenURL(testTenant, "")
+	require.NoError(t, err)
+
+	assert.Equal(t, "https://login.microsoftonline.com/"+testTenant+"/v2.0", entra.IssuerFromTokenURL(tokenURL))
+}

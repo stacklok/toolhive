@@ -27,6 +27,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -102,7 +103,12 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 		return fmt.Errorf("obo middleware: %w", err)
 	}
 
-	mw := newMiddleware(exchanger, params.SubjectTokenProviderName, params.ExchangeTarget(), nil, auditEnabled(runner))
+	auditLogger, auditCloser, auditOn, err := openAudit(runner)
+	if err != nil {
+		return fmt.Errorf("obo middleware: %w", err)
+	}
+	mw := newMiddleware(exchanger, params.SubjectTokenProviderName, params.ExchangeTarget(), auditLogger, auditOn,
+		withAuditIssuer(entra.IssuerFromTokenURL(params.TokenURL)), withAuditCloser(auditCloser))
 	runner.AddMiddleware(config.Type, mw)
 	return nil
 }
@@ -136,21 +142,59 @@ type middleware struct {
 	exchangeTarget string
 	auditLogger    *slog.Logger
 	auditEnabled   bool
+	// auditIssuer is the issuer of the tenant the exchange runs against, which
+	// the event requires of an upstream_subject claim before it names the user
+	// by it. auditCloser releases the audit log file the event is written to.
+	auditIssuer string
+	auditCloser io.Closer
 }
 
-// auditConfigured is implemented by the runner configuration that reports
-// whether the runner has audit configured, the setting that adds its audit
-// middleware to the chain.
-type auditConfigured interface {
-	AuditEnabled() bool
+// middlewareOption configures a middleware beyond its required arguments.
+type middlewareOption func(*middleware)
+
+// withAuditIssuer sets the issuer an upstream_subject claim must carry.
+func withAuditIssuer(issuer string) middlewareOption {
+	return func(m *middleware) { m.auditIssuer = issuer }
 }
 
-// auditEnabled reports whether the runner has audit configured. A runner
-// configuration that cannot say counts as not configured, so the middleware
-// writes no audit event.
-func auditEnabled(runner types.MiddlewareRunner) bool {
-	reporter, ok := runner.GetConfig().(auditConfigured)
-	return ok && reporter.AuditEnabled()
+// withAuditCloser sets what Close releases.
+func withAuditCloser(closer io.Closer) middlewareOption {
+	return func(m *middleware) { m.auditCloser = closer }
+}
+
+// AuditConfigured is implemented by the runner configuration that reports the
+// run's audit configuration, the setting that adds its audit middleware to the
+// chain. The runner's configuration type asserts at compile time that it
+// implements it, so renaming the method cannot turn the middleware's audit
+// event off without a build failure.
+type AuditConfigured interface {
+	GetAuditConfig() *audit.Config
+}
+
+// openAudit resolves where the middleware writes its audit event. The event is
+// written when the runner has audit configured and the configuration's event
+// filter (EventTypes, ExcludeEventTypes) lets it through, to the destination the
+// audit middleware writes to: the configured log file, or stdout. A runner
+// configuration that cannot report its audit configuration counts as not
+// configured. The returned closer, nil unless a log file is open, releases it.
+func openAudit(runner types.MiddlewareRunner) (*slog.Logger, io.Closer, bool, error) {
+	reporter, ok := runner.GetConfig().(AuditConfigured)
+	if !ok {
+		return nil, nil, false, nil
+	}
+	cfg := reporter.GetAuditConfig()
+	if cfg == nil || !cfg.ShouldAuditEvent(AuditEventType) {
+		return nil, nil, false, nil
+	}
+	writer, err := cfg.GetLogWriter()
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("open audit log: %w", err)
+	}
+	var closer io.Closer
+	if cfg.LogFile != "" {
+		closer, _ = writer.(io.Closer)
+	}
+	return audit.NewAuditLogger(writer), closer, true, nil
 }
 
 // newMiddleware constructs the middleware from an already-built Exchanger. An
@@ -160,17 +204,22 @@ func auditEnabled(runner types.MiddlewareRunner) bool {
 // logger.
 func newMiddleware(
 	exchanger exchange.Exchanger, providerName, exchangeTarget string, auditLogger *slog.Logger, auditEnabled bool,
+	opts ...middlewareOption,
 ) *middleware {
 	if auditLogger == nil {
 		auditLogger = audit.NewAuditLogger(nil)
 	}
-	return &middleware{
+	m := &middleware{
 		exchanger:      exchanger,
 		providerName:   providerName,
 		exchangeTarget: exchangeTarget,
 		auditLogger:    auditLogger,
 		auditEnabled:   auditEnabled,
 	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
 }
 
 // Handler returns a MiddlewareFunction that performs the per-request OBO
@@ -200,9 +249,15 @@ func (m *middleware) Handler() types.MiddlewareFunction {
 	}
 }
 
-// Close is a no-op: the cache holds no resource that needs releasing (it runs
-// no background goroutine beyond the per-exchange flight).
-func (*middleware) Close() error { return nil }
+// Close releases the audit log file, when the event is written to one. The cache
+// holds no resource that needs releasing (it runs no background goroutine
+// beyond the per-exchange flight).
+func (m *middleware) Close() error {
+	if m.auditCloser == nil {
+		return nil
+	}
+	return m.auditCloser.Close()
+}
 
 // subjectToken resolves the OBO subject (assertion) from the request's
 // authenticated Identity. Inbound mode uses Identity.Token; upstream-provider
@@ -312,7 +367,7 @@ func (m *middleware) auditInteractionRequired(r *http.Request, err error) {
 	identity, _ := auth.IdentityFromContext(r.Context())
 	event := NewInteractionRequiredAuditEvent(
 		audit.EventSource{Type: audit.SourceTypeNetwork, Value: clientAddr(r)},
-		auditComponent, identity, m.exchangeTarget, err)
+		auditComponent, identity, m.exchangeTarget, err, WithExpectedIssuer(m.auditIssuer))
 	event.LogTo(r.Context(), m.auditLogger, audit.LevelAudit)
 }
 

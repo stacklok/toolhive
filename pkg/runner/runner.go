@@ -22,6 +22,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive-core/redisconn"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
@@ -208,12 +209,13 @@ func (c *RunConfig) GetPort() int {
 	return c.Port
 }
 
-// AuditEnabled reports whether audit is configured for the run, the setting
-// that adds the audit middleware to the chain. Other middleware read it through
-// types.MiddlewareRunner.GetConfig to apply the same gate to the audit events
-// they write themselves.
-func (c *RunConfig) AuditEnabled() bool {
-	return c.AuditConfig != nil
+// GetAuditConfig returns the run's audit configuration, nil when audit is not
+// configured: the setting that adds the audit middleware to the chain. Other
+// middleware read it through types.MiddlewareRunner.GetConfig to write the audit
+// events they produce themselves to the same destination, under the same
+// event filter, as the audit middleware.
+func (c *RunConfig) GetAuditConfig() *audit.Config {
+	return c.AuditConfig
 }
 
 // parseProxyTimeout parses an optional Go duration string from RunConfig. An

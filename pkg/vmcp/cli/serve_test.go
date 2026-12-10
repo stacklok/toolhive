@@ -4,9 +4,11 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +22,10 @@ import (
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -606,6 +612,179 @@ backends:
 	// Static mode: one backend discovered, and every configured backend is registered.
 	assert.Len(t, backends, 1)
 	assert.Empty(t, unregistered)
+}
+
+// TestDiscoverBackends_OBOAuditFollowsTheAuditBlock verifies the outgoing
+// authentication discoverBackends builds writes the OBO audit event as the vMCP
+// audit configuration says: not without an audit block, and otherwise to the
+// audit log file it names, or to stdout, unless its event filter excludes the
+// event. The event goes to stdout when no file is named, which the test
+// redirects, so it does not run in parallel.
+//
+//nolint:paralleltest // Redirects os.Stdout.
+func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
+	const objectID = "00000000-0000-0000-0000-0000000000e5"
+
+	tests := []struct {
+		name       string
+		audit      func(logFile string) *audit.Config
+		wantStdout bool
+		wantFile   bool
+	}{
+		{name: "no audit block", audit: func(string) *audit.Config { return nil }},
+		{name: "audit block without a log file", audit: func(string) *audit.Config { return &audit.Config{} }, wantStdout: true},
+		{
+			name:     "audit block with a log file",
+			audit:    func(f string) *audit.Config { return &audit.Config{LogFile: f} },
+			wantFile: true,
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{obo.AuditEventType}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests redirect os.Stdout.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+			}))
+			t.Cleanup(entra.Close)
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			cfg := &config.Config{
+				Name:     "test-vmcp",
+				Audit:    tt.audit(logFile),
+				Backends: []config.StaticBackendConfig{{Name: "backend-one", URL: "http://127.0.0.1:9001/sse", Transport: "sse"}},
+			}
+
+			// The OBO strategy builds its audit logger over os.Stdout when the
+			// registry is created, so redirect it around discoverBackends.
+			stdout := os.Stdout
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writer
+			_, _, _, registry, discoverErr := discoverBackends(t.Context(), cfg)
+			os.Stdout = stdout
+			require.NoError(t, discoverErr)
+
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID}},
+				Token:         "user-token",
+			}
+			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
+				http.MethodGet, "http://backend.example/mcp", nil)
+			require.NoError(t, err)
+
+			authErr := strategy.Authenticate(req.Context(), req, &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeOBO,
+				OBO: &authtypes.OBOConfig{
+					TokenURL:     entra.URL + "/tenant/oauth2/v2.0/token",
+					ClientID:     "client-id",
+					ClientSecret: "client-secret",
+					Scopes:       []string{"api://backend/.default"},
+				},
+			})
+			require.Error(t, authErr)
+
+			require.NoError(t, writer.Close())
+			var out bytes.Buffer
+			_, err = io.Copy(&out, reader)
+			require.NoError(t, err)
+			if tt.wantStdout {
+				assert.Contains(t, out.String(), obo.AuditEventType)
+				assert.Contains(t, out.String(), objectID)
+			} else {
+				assert.Empty(t, out.String())
+			}
+
+			data, readErr := os.ReadFile(logFile)
+			if tt.wantFile {
+				require.NoError(t, readErr)
+				assert.Contains(t, string(data), obo.AuditEventType)
+				assert.Contains(t, string(data), objectID)
+			} else {
+				assert.ErrorIs(t, readErr, os.ErrNotExist, "no event reaches a log file it is not written to")
+			}
+		})
+	}
+}
+
+// TestOBOAudit verifies the OBO audit event follows the vMCP audit block: it is
+// written when the block is present and its event filter lets the event through,
+// to the audit log file the block names.
+func TestOBOAudit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		audit       func(logFile string) *audit.Config
+		wantEnabled bool
+	}{
+		{name: "no audit block", audit: func(string) *audit.Config { return nil }},
+		{
+			name:        "audit block",
+			audit:       func(f string) *audit.Config { return &audit.Config{LogFile: f} },
+			wantEnabled: true,
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{obo.AuditEventType}}
+			},
+		},
+		{
+			name: "other event types selected",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{"mcp_tool_call"}}
+			},
+		},
+		{
+			name: "event type selected",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{obo.AuditEventType}}
+			},
+			wantEnabled: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			logger, enabled, err := oboAudit(&config.Config{Audit: tt.audit(logFile)})
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantEnabled, enabled)
+			if !tt.wantEnabled {
+				assert.Nil(t, logger)
+				return
+			}
+			require.NotNil(t, logger)
+			logger.Log(t.Context(), coreaudit.LevelAudit, "obo event")
+			data, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			assert.Contains(t, string(data), "obo event", "the event goes to the audit log file")
+		})
+	}
+}
+
+// TestOBOAudit_UnwritableLogFile verifies an audit log file that cannot be
+// opened is an error, as it is for the audit middleware.
+func TestOBOAudit_UnwritableLogFile(t *testing.T) {
+	t.Parallel()
+
+	missing := filepath.Join(t.TempDir(), "no-such-dir", "audit.log")
+	_, _, err := oboAudit(&config.Config{Audit: &audit.Config{LogFile: missing}})
+	require.Error(t, err)
 }
 
 // TestUnregisteredMembers covers the group members dynamic discovery left out

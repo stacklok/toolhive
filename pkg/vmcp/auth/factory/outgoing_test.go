@@ -221,6 +221,9 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 	})
 }
 
+// testOBOObjectID is the Entra object id of the user in the OBO audit tests.
+const testOBOObjectID = "00000000-0000-0000-0000-0000000000d4"
+
 // TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit proves the registry
 // hands the audit setting to the OBO strategy: its conditional-access event is
 // written to the given logger when audit is enabled, and not otherwise.
@@ -266,7 +269,7 @@ func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
 			require.NoError(t, err)
 
 			identity := &auth.Identity{
-				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": "oid-1"}},
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": testOBOObjectID}},
 				Token:         "user-token",
 			}
 			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
@@ -286,7 +289,7 @@ func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
 			require.Error(t, err)
 			if tt.wantEvent {
 				assert.Contains(t, auditBuf.String(), "obo_token_exchange")
-				assert.Contains(t, auditBuf.String(), "oid-1")
+				assert.Contains(t, auditBuf.String(), testOBOObjectID)
 			} else {
 				assert.Empty(t, auditBuf.String())
 			}

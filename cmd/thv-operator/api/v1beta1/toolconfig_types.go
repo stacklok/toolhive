@@ -32,7 +32,7 @@ type MCPToolConfigSpec struct {
 	ToolsFilter []string `json:"toolsFilter,omitempty"`
 
 	// ToolsOverride is a map from actual tool names to their overridden configuration.
-	// This allows renaming tools and/or changing their descriptions.
+	// This allows renaming tools and overriding their descriptions or annotations.
 	// +optional
 	ToolsOverride map[string]ToolOverride `json:"toolsOverride,omitempty"`
 }
@@ -63,8 +63,7 @@ type ToolAnnotationsOverride struct {
 }
 
 // ToolOverride represents a tool override configuration.
-// Both Name and Description can be overridden independently, but
-// they can't be both empty.
+// Name, description, and annotations can be overridden independently.
 type ToolOverride struct {
 	// Name is the redefined name of the tool
 	// +optional

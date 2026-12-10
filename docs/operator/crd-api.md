@@ -3804,7 +3804,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `toolsFilter` _string array_ | ToolsFilter is a list of tool names to filter (allow list).<br />Only tools in this list will be exposed by the MCP server.<br />If empty, all tools are exposed. |  | Optional: \{\} <br /> |
-| `toolsOverride` _object (keys:string, values:[api.v1beta1.ToolOverride](#apiv1beta1tooloverride))_ | ToolsOverride is a map from actual tool names to their overridden configuration.<br />This allows renaming tools and/or changing their descriptions. |  | Optional: \{\} <br /> |
+| `toolsOverride` _object (keys:string, values:[api.v1beta1.ToolOverride](#apiv1beta1tooloverride))_ | ToolsOverride is a map from actual tool names to their overridden configuration.<br />This allows renaming tools and overriding their descriptions or annotations. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.MCPToolConfigStatus
@@ -4846,8 +4846,7 @@ _Appears in:_
 
 
 ToolOverride represents a tool override configuration.
-Both Name and Description can be overridden independently, but
-they can't be both empty.
+Name, description, and annotations can be overridden independently.
 
 
 

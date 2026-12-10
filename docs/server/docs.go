@@ -2267,6 +2267,9 @@ const docTemplate = `{
             },
             "github_com_stacklok_toolhive_pkg_runner.ToolOverride": {
                 "properties": {
+                    "annotations": {
+                        "$ref": "#/components/schemas/mcp.ToolAnnotationsOverride"
+                    },
                     "description": {
                         "description": "Description is the redefined description of the tool",
                         "type": "string"
@@ -3006,6 +3009,27 @@ const docTemplate = `{
                     },
                     "value": {
                         "description": "Value is the text that mode combines with the server's instructions.\nLeading and trailing ASCII white space (tab, LF, FF, CR, space) is\ndropped, and a value that is only such white space is rejected.\n+kubebuilder:validation:Required\n+kubebuilder:validation:MinLength=1\n+kubebuilder:validation:MaxLength=65536\n+kubebuilder:validation:Pattern=` + "`" + `\\S` + "`" + `",
+                        "type": "string"
+                    }
+                },
+                "type": "object"
+            },
+            "mcp.ToolAnnotationsOverride": {
+                "description": "Annotations replaces only the specified backend annotation fields.",
+                "properties": {
+                    "destructiveHint": {
+                        "type": "boolean"
+                    },
+                    "idempotentHint": {
+                        "type": "boolean"
+                    },
+                    "openWorldHint": {
+                        "type": "boolean"
+                    },
+                    "readOnlyHint": {
+                        "type": "boolean"
+                    },
+                    "title": {
                         "type": "string"
                     }
                 },

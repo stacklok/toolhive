@@ -90,6 +90,26 @@ Anthropic tracks whether enrolled projects act on its findings by these IDs.
 
 Precedent: `5d2fd9a27` (GHSA-q656).
 
+## Score Advisory Severity Against Published Precedent
+
+Score a report's CVSS 3.1 vector against ToolHive's published advisories of the
+same class, not a strict reading of the CVSS user guide. Using the guide alone,
+for example raising AC to L because an opt-in feature is "the vulnerable
+configuration", inflates scores past what the project has published for the same
+kind of flaw.
+
+| Class | Anchor vector | Score | Precedent |
+|---|---|---|---|
+| Pre-auth memory or CPU exhaustion in the auth server or vMCP | `AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H` | 5.9 | GHSA-9g36, GHSA-5qvc, GHSA-w35h, GHSA-wj8j |
+| Cedar tool-annotation (hint) bypass that stays within the caller's own session | `AV:N/AC:H/PR:L/UI:N/S:U/C:N/I:L/A:N` | 3.1 | GHSA-f3jp |
+| Container reaching services on the host | `AV:A/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N` | 5.2 | GHSA-v7q7 |
+| Needs a malicious backend or MCP server the operator chose to run | low, or a public hardening issue | — | #7538 |
+
+- The DoS anchor uses AC:H because these services already fall to a plain flood of
+  large headers. Such a bug makes an outage cheaper; it does not make one possible.
+- When a score departs from its class anchor, say why in the advisory.
+- When citing precedent outside the private advisory, use only published advisories.
+
 ## Preserve Access Across Security Migrations
 
 Security migrations may be automatic, but must preserve access for supported

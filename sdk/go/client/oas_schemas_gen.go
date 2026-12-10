@@ -4342,6 +4342,8 @@ type CreateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`
@@ -18752,6 +18754,9 @@ type RunnerRunConfig struct {
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// AllowedOrigins is the allowlist of values accepted on the HTTP Origin header,
 	// used for DNS-rebinding protection per MCP 2025-11-25 §"Security Warning".
@@ -23028,6 +23033,8 @@ type UpdateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`

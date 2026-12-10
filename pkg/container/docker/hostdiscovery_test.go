@@ -210,7 +210,8 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 				Permissions: &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{
 					AllowHost: []string{podmanGatewayHostname}, AllowPort: []int{443},
 				}}}
-			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses, testInternalSubnets)
+			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses, testInternalSubnets,
+				spec.blockedDestinations(squidNilProfileAllowsAll))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, os.Remove(file)) })
 			data, err := os.ReadFile(file)
@@ -244,6 +245,9 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 			} else {
 				require.Equal(t, &envoyAddressMatcher{Ranges: []envoyCIDRRange{
 					{AddressPrefix: "192.0.2.9", PrefixLen: 32}, {AddressPrefix: "2001:db8::9", PrefixLen: 128},
+					// The IPv6 forms that embed the IPv4 address.
+					{AddressPrefix: "::ffff:192.0.2.9", PrefixLen: 128}, {AddressPrefix: "64:ff9b::c000:209", PrefixLen: 128},
+					{AddressPrefix: "2002:c000:209::", PrefixLen: 48},
 				}}, cache.ResolvedAddressFilter)
 			}
 		})
@@ -296,7 +300,7 @@ func TestPodmanHostDiscoveryNative(t *testing.T) {
 	addresses, err := c.discoverHostAliases(ctx, id)
 	require.NoError(t, err)
 	require.NotEmpty(t, addresses)
-	gateways, err := c.discoverBridgeGateways(ctx)
+	gateways, _, err := c.discoverBridgeGateways(ctx)
 	require.NoError(t, err)
 	t.Logf("running DNS sidecar: host aliases %v; all bridge gateways %v", addresses, gateways)
 }

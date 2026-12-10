@@ -36,6 +36,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/healthcheck"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/proxy/socket"
 	"github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -273,12 +274,18 @@ func WithIngressToken(token string) Option {
 }
 
 // upstreamTransport returns the round tripper for every request to the target:
-// http.DefaultTransport, wrapped to add the ingress token when one is set.
+// http.DefaultTransport, or when an ingress token is set, a copy of it that
+// adds the token and never uses an HTTP proxy from the environment
+// (HTTP_PROXY), so the token goes only to the ingress. When an embedder has
+// replaced http.DefaultTransport with a wrapper, the copy is a fresh transport
+// with the standard library's settings instead.
 func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
 	if p.ingressToken == "" {
 		return http.DefaultTransport
 	}
-	return &ingressTokenTransport{base: http.DefaultTransport, token: p.ingressToken}
+	base := networking.CloneDefaultTransportWithDialControl(nil)
+	base.Proxy = nil
+	return &ingressTokenTransport{base: base, token: p.ingressToken}
 }
 
 // ingressTokenTransport sets the ingress token header on a copy of each

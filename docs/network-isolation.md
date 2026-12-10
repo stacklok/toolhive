@@ -11,24 +11,107 @@ served by the workload's proxy runner, which applies authentication,
 authorization, tool filtering and audit.
 
 The ingress proxy of an isolated HTTP workload (`<name>-ingress` with Squid,
-`<name>-egress` with Envoy) admits only that workload's proxy runner, which
-sends a per-deployment token. Every other request to the ingress, from a local
-process, from another container, or through another workload's egress proxy,
-gets `403 Forbidden`:
+`<name>-egress` with Envoy) admits only requests that carry a per-deployment
+token, which ToolHive gives only to that workload's proxy runner. The ingress
+checks that the token is present, not which process sent the request, so a
+process that can read the token (one running as the same user, for example)
+gets through too. Every other request to the ingress, from a local process,
+from another container, or through another workload's egress proxy, gets
+`403 Forbidden`:
 
 - Squid: a one-line static page, `Internal Error: Missing Template
-  ERR_ACCESS_DENIED`.
+  ERR_ACCESS_DENIED`, with an `X-Squid-Error` header.
 - Envoy: `RBAC: access denied`.
+
+Both mark these refusals with an `X-ToolHive-Ingress-Refused: true` header and
+strip that header from the MCP server's responses. If the ingress refuses the
+proxy runner's own requests, because its token is stale or does not match (say
+another proxy runner recreated the ingress), the runner's health check sees the
+header, fails, and `/health` reports the workload unhealthy. A `403` from the
+MCP server itself, including one from a Squid or Envoy in front of it, still
+counts as healthy.
 
 `network.inbound.allow_host` in a permission profile has no effect. It used to
 let other containers call the MCP server through the ingress; nothing but the
 proxy runner can now.
 
-A workload's egress proxy admits only that workload. Other containers that send
-requests through it get `403 Forbidden`.
+A workload's egress proxy admits only clients on that workload's internal
+network, where its MCP container runs: both Squid and Envoy check the client's
+source subnet. Anything else that sends requests through it, such as another
+workload's container, gets `403 Forbidden`.
 
-A workload without network isolation has no ingress proxy. Its container port
-stays reachable from other containers on the `toolhive-external` network.
+A workload without network isolation has no ingress proxy. In bridge mode (the
+default) it joins the `toolhive-external` network, and its container port stays
+reachable from other containers on that network.
+
+## Private and metadata destinations
+
+A permission profile that allows any host (`insecure_allow_all`, as the
+built-in `network` profile does, or `allow_port` without `allow_host`) lets the
+workload reach private networks: LAN hosts, VPN and split-horizon names,
+Tailscale nodes and anything else in `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. Allow-any-host is not an SSRF
+boundary for the LAN; to limit what a workload can reach, list the hosts it
+needs in `allow_host`. ToolHive logs a `WARN` saying so when it deploys such a
+workload: `thv run` prints it, and it is in the proxy runner log
+(`thv logs <name> --proxy`).
+
+Under such a profile, and for the hosts a wildcard `allow_host` entry
+(`.example.com`, `*.example.com`) matches, the egress proxy refuses the
+destinations no workload has a reason to reach:
+
+- Loopback and "this network": `127.0.0.0/8`, `::1`, `0.0.0.0/8`, `::`.
+- Link-local, which holds the cloud instance metadata and task credential
+  services: `169.254.0.0/16`, `fe80::/10`.
+- Cloud metadata services outside link-local: `100.100.100.200` (Alibaba),
+  `168.63.129.16` (Azure WireServer), `192.0.0.192` (Oracle), `fd00:ec2::254`
+  (AWS over IPv6).
+- The container runtime's own networks: the subnets of every bridge network
+  on the host (`toolhive-external`, the workloads' internal networks, the
+  default bridge, and networks other tools created, such as Docker Compose
+  networks and kind's `172.18.0.0/16`), read from the runtime when the
+  workload is deployed. These hold other workloads' containers. A VPN or LAN
+  route inside one of these subnets is refused too; name the host in
+  `allow_host`, or use `--allow-docker-gateway`, to reach it. On Podman,
+  netavark does not isolate bridge networks from each other by default, so a
+  workload that reached containers on the `podman` network (`10.88.0.0/16`) by
+  address can no longer; this has not been verified on Podman.
+
+IPv4 ranges are also refused in their IPv6 forms (NAT64 `64:ff9b::/96`, 6to4
+`2002::/16`, and IPv4-mapped or IPv4-compatible addresses). `0.0.0.0/8` is the
+unspecified address, not the host as a whole: the host stays reachable on its
+LAN address, as does anything that publishes a port on `0.0.0.0`.
+
+`--allow-docker-gateway` (API field `allow_docker_gateway`) lifts the refusal of
+the runtime's networks along with the gateways; loopback, link-local and
+metadata stay refused, also for a name that resolves to a gateway and to one of
+them. A gateway inside a refused range, such as Podman's `169.254.1.2`, stays
+reachable. On Envoy, a profile with a wildcard entry also applies
+the list to the exact host names it lists; IP literals are exempt.
+
+A host named exactly in `allow_host`, in a profile without `insecure_allow_all`
+and (on Envoy) without wildcard entries, is not checked against this list at
+all, whatever it resolves to: naming the host is the decision to allow it. So
+`allow_host: ["169.254.169.254"]`, or a name that resolves there, reaches the
+metadata service.
+
+How a refusal looks:
+
+- Squid: `403` with an `ERR_TOOLHIVE_PRIVATE_ADDRESS` page that says why and
+  names `--allow-docker-gateway`. For HTTPS the client sends `CONNECT` and
+  only sees that the `CONNECT` got `403`, not the page. If you pin an older
+  Squid image with `TOOLHIVE_EGRESS_IMAGE`, it may not parse the page or the
+  `reply_header_add` the ingress uses.
+- Envoy: `503` with `DNS resolution failure`, which does not name the cause.
+
+**Squid can be bypassed by DNS rebinding.** Squid, the default backend,
+checks a host name's addresses when it resolves the name and connects with the
+cached answer, so a server that controls a name's DNS can time its requests to
+the cache expiry (about once a minute) and reach a refused address. Envoy
+checks the address it connects to. Run workloads where this matters with
+`TOOLHIVE_NETWORK_PROXY=envoy`. See
+[Private and metadata destinations](arch/05-runconfig-and-permissions.md#private-and-metadata-destinations)
+for the details of each backend.
 
 ## Refused network modes
 

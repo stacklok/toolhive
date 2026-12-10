@@ -116,7 +116,7 @@ HTTP_PROXY / HTTPS_PROXY → Envoy :3128
         ├── RBAC ALLOW            — clients on the workload's internal network
         ├── [optional] RBAC DENY  — docker gateway (:authority: IP literal + hostnames)
         ├── RBAC ALLOW            — outbound allowlist (or allow-all)
-        ├── dynamic_forward_proxy — DNS cache filters resolved gateway IPs
+        ├── dynamic_forward_proxy — DNS cache filters resolved gateway and blocked IPs
         └── router
 ```
 
@@ -148,11 +148,22 @@ DFP resolved-address filter unchanged. See
 for the runtime-managed hosts prerequisite and deployment-time snapshot limitations.
 Redeploy after runtime host mappings or bridge networks change.
 
-The DNS cache uses exact `/32` address ranges. Exact `/128` ranges are generated
-for configuration parity but remain dormant while DFP DNS is `V4_ONLY`; IPv6
-literals are enforced by authority RBAC. If every IPv4 answer is filtered,
-resolution fails; a previously approved cached address may remain, but
-a gateway address never becomes eligible for a new connection. The filter and
+The DNS cache filters exact `/32` ranges for the gateways. When the profile
+allows any host or has a wildcard `allow_host` entry, it also filters the
+loopback, link-local and cloud metadata ranges and the runtime's bridge subnets
+(the subnets only without `--allow-docker-gateway`; see
+[Private and metadata destinations](05-runconfig-and-permissions.md#private-and-metadata-destinations)).
+Every IPv4 range is also filtered in the IPv6 forms that embed it
+(IPv4-mapped, NAT64, 6to4).
+The cache is shared by every request, so for a profile with a wildcard entry
+the filter also covers its exact host names; IP-literal entries are cut out of
+the ranges.
+The filter applies to IP-literal authorities too, including short and decimal
+IPv4 forms (`127.1`, `2130706433`), which the cache resolves like names. IPv6
+ranges are generated for configuration parity but remain dormant while DFP DNS
+is `V4_ONLY`; gateway IPv6 literals are enforced by authority RBAC. If every
+IPv4 answer is filtered, resolution fails; a previously approved cached address
+may remain, but a filtered address never becomes eligible for a new connection. The filter and
 cluster use the same named cache configuration, as required by Envoy.
 
 The ALLOW filter implements the permission profile's `Outbound` rules:
@@ -168,8 +179,9 @@ The ALLOW filter implements the permission profile's `Outbound` rules:
 This preserves parity with the existing Squid backend so that permission
 profiles written for Squid's `dstdomain` syntax behave identically under Envoy.
 
-When `--allow-docker-gateway` is set, ToolHive omits both the gateway DENY
-filter and the DNS-cache address filter, then injects explicit ALLOW policies for
+When `--allow-docker-gateway` is set, ToolHive omits the gateway DENY filter,
+cuts the gateway addresses out of the DNS-cache address filter (splitting any
+range that holds one), then injects explicit ALLOW policies for
 the same protected IP snapshot and all three Docker/Podman hostnames, without
 port restrictions. This is
 required because the ALLOW filter is default-deny: under a non-permissive profile
@@ -198,7 +210,12 @@ and on Docker Desktop, Podman machine and Colima/Lima the host aliases forward
 to the host loopback where the port is published. The RBAC filter
 therefore refuses every request without the deployment's ingress token, which
 only the proxy runner sends; the virtual host removes the header
-(`request_headers_to_remove`) before the MCP server. See
+(`request_headers_to_remove`) before the MCP server. The HCM's
+`local_reply_config` adds `X-ToolHive-Ingress-Refused: true` to the ingress's
+own `403` (a local reply, which an upstream response never is), and the virtual
+host removes that header from the MCP server's responses
+(`response_headers_to_remove`), so the proxy runner's health check can tell an
+ingress refusal from a `403` of the MCP server. See
 [Ingress token](05-runconfig-and-permissions.md#ingress-token).
 
 The upstream STRICT_DNS cluster resolves the MCP container's hostname inside the

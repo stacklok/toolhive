@@ -107,17 +107,17 @@ func (f *fakeDeployOps) createNetwork(_ context.Context, name string, labels map
 	return f.errCreateNetwork
 }
 
-func (f *fakeDeployOps) discoverBridgeGateways(_ context.Context) ([]netip.Addr, error) {
+func (f *fakeDeployOps) discoverBridgeGateways(_ context.Context) ([]netip.Addr, []netip.Prefix, error) {
 	if f.callOrder != nil {
 		*f.callOrder = append(*f.callOrder, "discoverBridgeGateways")
 	}
 	if f.errGateways != nil {
-		return nil, f.errGateways
+		return nil, nil, f.errGateways
 	}
 	if f.gatewayIPs == nil {
-		return []netip.Addr{netip.MustParseAddr("172.17.0.1")}, nil
+		return []netip.Addr{netip.MustParseAddr("172.17.0.1")}, testBridgeSubnets, nil
 	}
-	return f.gatewayIPs, nil
+	return f.gatewayIPs, testBridgeSubnets, nil
 }
 
 func (f *fakeDeployOps) networkSubnets(_ context.Context, name string) ([]netip.Prefix, error) {
@@ -757,6 +757,8 @@ func TestDeployWorkload_IsolatedGatewaySnapshotAndProxyOrdering(t *testing.T) {
 	require.Equal(t, []netip.Addr{internalGateway, testDockerHostAlias}, fproxy.capturedSpec.GatewayIPs,
 		"the post-create gateway snapshot and the Docker host-gateway address must reach generated proxy policy")
 	require.Equal(t, testInternalSubnets, fproxy.capturedSpec.InternalSubnets)
+	require.Equal(t, testBridgeSubnets, fproxy.capturedSpec.BridgeSubnets,
+		"the bridge subnets snapshotted with the gateways must reach generated proxy policy")
 
 	require.Equal(t, []string{"createExternalNetworks", "createNetwork", "createDnsContainer", "discoverBridgeGateways",
 		"networkSubnets toolhive-app-internal", "SetupEgress", "createMcpContainer", "SetupIngress"}, callOrder,

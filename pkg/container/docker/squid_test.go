@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -94,7 +95,7 @@ func TestCreateSquidContainer_Basics(t *testing.T) {
 func TestCreateTempEgressSquidConf_AllowAllWhenNil(t *testing.T) {
 	t.Parallel()
 
-	fp, err := createTempEgressSquidConf(nil, "server", false, testGatewayIPs, testInternalSubnets)
+	fp, err := createTempEgressSquidConf(nil, "server", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(fp) })
 
@@ -129,7 +130,7 @@ func TestCreateTempEgressSquidConf_AllowAllWhenInsecure(t *testing.T) {
 			InsecureAllowAll: true,
 		},
 	}
-	fp, err := createTempEgressSquidConf(cfg, "server", false, testGatewayIPs, testInternalSubnets)
+	fp, err := createTempEgressSquidConf(cfg, "server", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(fp) })
 
@@ -166,7 +167,7 @@ func TestCreateTempEgressSquidConf_WithACLs(t *testing.T) {
 			AllowHost:        []string{"example.com", "api.github.com"},
 		},
 	}
-	fp, err := createTempEgressSquidConf(cfg, "edge", false, testGatewayIPs, testInternalSubnets)
+	fp, err := createTempEgressSquidConf(cfg, "edge", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(fp) })
 
@@ -242,7 +243,7 @@ func TestCreateTempEgressSquidConf_AllowACLsDisableReverseLookup(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			fp, err := createTempEgressSquidConf(tt.permissions, "edge", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets)
+			fp, err := createTempEgressSquidConf(tt.permissions, "edge", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = os.Remove(fp) })
 
@@ -427,7 +428,7 @@ func TestCreateTempEgressSquidConf_DockerGatewayBlocking(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			fp, err := createTempEgressSquidConf(tt.permissions, "server", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets)
+			fp, err := createTempEgressSquidConf(tt.permissions, "server", tt.allowDockerGateway, testGatewayIPs, testInternalSubnets, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = os.Remove(fp) })
 
@@ -514,7 +515,7 @@ func TestGetSquidImage(t *testing.T) {
 func TestTempFilesWrittenToSystemTempDir(t *testing.T) {
 	t.Parallel()
 
-	fp1, err := createTempEgressSquidConf(nil, "s1", false, testGatewayIPs, testInternalSubnets)
+	fp1, err := createTempEgressSquidConf(nil, "s1", false, testGatewayIPs, testInternalSubnets, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(fp1) })
 
@@ -529,7 +530,7 @@ func TestEgressSquidConfigRendersEveryGatewayBeforeProfileAllows(t *testing.T) {
 		netip.MustParseAddr("10.0.0.1"),
 		netip.MustParseAddr("2001:db8::1"),
 	}
-	path, err := createTempEgressSquidConf(nil, "server", false, gateways, testInternalSubnets)
+	path, err := createTempEgressSquidConf(nil, "server", false, gateways, testInternalSubnets, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.Remove(path) })
 
@@ -552,7 +553,7 @@ func TestEgressSquidAdmitsOnlyTheWorkload(t *testing.T) {
 		Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true},
 	}
 	for _, allowGateway := range []bool{false, true} {
-		path, err := createTempEgressSquidConf(allowAll, "server", allowGateway, testGatewayIPs, testInternalSubnets)
+		path, err := createTempEgressSquidConf(allowAll, "server", allowGateway, testGatewayIPs, testInternalSubnets, nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = os.Remove(path) })
 		contents, err := os.ReadFile(path)
@@ -566,26 +567,201 @@ func TestEgressSquidAdmitsOnlyTheWorkload(t *testing.T) {
 	}
 }
 
+// TestEgressSquidBlockedDestinationRules verifies that the egress proxy
+// refuses the blocked destinations after the gateway rules, so that
+// --allow-docker-gateway still reaches a gateway in a blocked range, and before
+// every allow, for every request under a profile that allows any host and only
+// for wildcard matches otherwise.
+func TestEgressSquidBlockedDestinationRules(t *testing.T) {
+	t.Parallel()
+
+	outbound := func(out permissions.OutboundNetworkPermissions) *permissions.NetworkPermissions {
+		return &permissions.NetworkPermissions{Outbound: &out}
+	}
+	allowAll := outbound(permissions.OutboundNetworkPermissions{InsecureAllowAll: true})
+	portsOnly := outbound(permissions.OutboundNetworkPermissions{AllowPort: []int{443}})
+	namedHosts := outbound(permissions.OutboundNetworkPermissions{AllowHost: []string{"db.lan"}})
+	wildcard := outbound(permissions.OutboundNetworkPermissions{AllowHost: []string{".nip.io", "db.lan", "10.1.2.3"}})
+	wildcardOnly := outbound(permissions.OutboundNetworkPermissions{AllowHost: []string{"*.ngrok.app"}})
+	bridgeSubnets := []netip.Prefix{netip.MustParsePrefix("172.17.0.0/16"), netip.MustParsePrefix("172.30.0.0/16")}
+	const refused = "0.0.0.0/8 127.0.0.0/8 169.254.0.0/16 100.100.100.200/32 168.63.129.16/32 192.0.0.192/32 " +
+		"::/128 ::1/128 fe80::/10 fd00:ec2::254/128"
+	const withContainers = refused + " 172.17.0.0/16 172.30.0.0/16"
+	const anyRule = "http_access deny toolhive_blocked_dst\n"
+	tests := []struct {
+		name         string
+		perm         *permissions.NetworkPermissions
+		allowGateway bool
+		wantBlocked  string
+		wantRule     string
+		wantACLs     []string
+	}{
+		{name: "nil profile", wantBlocked: withContainers, wantRule: anyRule},
+		{name: "allow-all", perm: allowAll, wantBlocked: withContainers, wantRule: anyRule},
+		{name: "port-only", perm: portsOnly, wantBlocked: withContainers, wantRule: anyRule},
+		{name: "allow-docker-gateway lifts the containers", perm: allowAll, allowGateway: true, wantBlocked: refused,
+			wantRule: anyRule},
+		{name: "empty outbound section", perm: outbound(permissions.OutboundNetworkPermissions{})},
+		{name: "named hosts", perm: namedHosts},
+		{name: "wildcard and exact hosts", perm: wildcard, wantBlocked: withContainers,
+			wantRule: "http_access deny toolhive_wildcard_dsts !toolhive_exact_dsts toolhive_blocked_dst\n",
+			wantACLs: []string{"acl toolhive_wildcard_dsts dstdomain -n .nip.io\n",
+				"acl toolhive_exact_dsts dstdomain -n db.lan 10.1.2.3\n"}},
+		{name: "wildcard hosts only, with allow-docker-gateway", perm: wildcardOnly, allowGateway: true,
+			wantBlocked: refused,
+			wantRule:    "http_access deny toolhive_wildcard_dsts toolhive_blocked_dst\n",
+			wantACLs:    []string{"acl toolhive_wildcard_dsts dstdomain -n .ngrok.app\n"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			spec := proxySpec{Permissions: tt.perm, AllowDockerGateway: tt.allowGateway, BridgeSubnets: bridgeSubnets}
+			path, err := createTempEgressSquidConf(tt.perm, "server", tt.allowGateway, testGatewayIPs,
+				testInternalSubnets, spec.blockedDestinations(squidNilProfileAllowsAll))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.Remove(path) })
+			contents, err := os.ReadFile(path)
+			require.NoError(t, err)
+			config := string(contents)
+
+			if tt.wantBlocked == "" {
+				assert.NotContains(t, config, "toolhive_blocked_dst")
+				return
+			}
+			// The IPv4 ranges follow in their NAT64, 6to4 and IPv4-compatible
+			// forms, a few entries per line.
+			blockedList := strings.Join(squidBlockedEntries(config), " ") + " "
+			require.True(t, strings.HasPrefix(blockedList, tt.wantBlocked+" 64:ff9b::/104 "), blockedList)
+			assert.Contains(t, blockedList, " 2002:a9fe::/32 ")
+			assert.Contains(t, blockedList, " ::a9fe:0/112 ")
+			assert.NotContains(t, config, "::ffff:", "Squid matches IPv4-mapped addresses against the IPv4 ranges")
+			require.Contains(t, config, "\ndeny_info "+squidBlockedPageName+" toolhive_blocked_dst\n")
+			for _, acl := range tt.wantACLs {
+				assert.Contains(t, config, acl)
+			}
+			require.Contains(t, config, tt.wantRule)
+			if tt.allowGateway {
+				assert.Less(t, strings.Index(config, tt.wantRule),
+					strings.Index(config, "http_access allow docker_gateway_hosts\n"),
+					"a name resolving to a gateway and a refused address is refused before the gateway allow")
+			} else {
+				assert.Less(t, strings.Index(config, tt.wantRule),
+					strings.Index(config, "http_access deny docker_gateway_hosts\n"),
+					"a blocked address is refused before the gateway hostname ACL looks up its name")
+			}
+			for _, allow := range []string{"http_access allow all", "http_access allow allowed_"} {
+				if i := strings.Index(config, allow); i >= 0 {
+					assert.Less(t, strings.Index(config, tt.wantRule), i, "blocked destinations precede %q", allow)
+				}
+			}
+		})
+	}
+}
+
+// squidBlockedEntries returns the entries of the toolhive_blocked_dst ACL,
+// which is split across lines.
+func squidBlockedEntries(config string) []string {
+	var entries []string
+	for _, line := range strings.Split(config, "\n") {
+		if rest, ok := strings.CutPrefix(line, "acl toolhive_blocked_dst dst "); ok {
+			entries = append(entries, strings.Fields(rest)...)
+		}
+	}
+	return entries
+}
+
+// TestEgressSquidAllowedGatewayIsCutOutOfBlocked verifies that under
+// --allow-docker-gateway a gateway inside a refused range (Podman's
+// 169.254.1.2) is cut out of the refused list, which still holds the rest of
+// the range and the metadata address, so the refusal can come first.
+func TestEgressSquidAllowedGatewayIsCutOutOfBlocked(t *testing.T) {
+	t.Parallel()
+
+	gateways := []netip.Addr{netip.MustParseAddr("169.254.1.2"), netip.MustParseAddr("172.17.0.1")}
+	path, err := createTempEgressSquidConf(nil, "server", true, gateways, testInternalSubnets, refusedDestinations)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(path) })
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err)
+	config := string(contents)
+
+	var blocked []netip.Prefix
+	for _, entry := range squidBlockedEntries(config) {
+		blocked = append(blocked, netip.MustParsePrefix(entry))
+	}
+	require.NotEmpty(t, blocked)
+	contains := func(addr string) bool {
+		return slices.ContainsFunc(blocked, func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr(addr)) })
+	}
+	assert.False(t, contains("169.254.1.2"), "the Podman gateway stays reachable")
+	for _, addr := range []string{"169.254.169.254", "169.254.1.1", "169.254.1.3", "127.0.0.1", "64:ff9b::a9fe:a9fe"} {
+		assert.True(t, contains(addr), "%s stays refused", addr)
+	}
+	assert.Less(t, strings.Index(config, "http_access deny toolhive_blocked_dst\n"),
+		strings.Index(config, "http_access allow docker_gateway_hosts\n"), "the refusal precedes the gateway allow")
+}
+
+// TestEgressSquidWritesWildcardHostsAsDomains verifies that a "*.example.com"
+// allow_host entry is written as the ".example.com" form Squid's dstdomain
+// matches subdomains with, in the allow ACL and in the wildcard ACL that
+// selects the refused list.
+func TestEgressSquidWritesWildcardHostsAsDomains(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, []string{".example.com", "exact.test", ".example.org"},
+		squidDomains([]string{"*.example.com", "exact.test", ".example.com", ".example.org"}))
+
+	perm := &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{
+		AllowHost: []string{"*.example.com", "exact.test"},
+		AllowPort: []int{443},
+	}}
+	spec := proxySpec{Permissions: perm}
+	path, err := createTempEgressSquidConf(perm, "server", false, testGatewayIPs, testInternalSubnets,
+		spec.blockedDestinations(squidNilProfileAllowsAll))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.Remove(path) })
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err)
+	config := string(contents)
+
+	assert.Contains(t, config, "acl allowed_dsts dstdomain -n .example.com exact.test\n")
+	assert.Contains(t, config, "acl toolhive_wildcard_dsts dstdomain -n .example.com\n")
+	assert.NotContains(t, config, "*.")
+}
+
 func TestEgressSquidIPv6ConfigValidatesAgainstRealSquid(t *testing.T) {
 	t.Parallel()
 
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not available; skipping real-Squid validation")
 	}
-	path, err := createTempEgressSquidConf(nil, "server", false, []netip.Addr{
-		netip.MustParseAddr("10.0.0.1"),
-		netip.MustParseAddr("2001:db8::1"),
-	}, testInternalSubnets)
+	gateways := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("2001:db8::1")}
+	wildcard := &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{
+		AllowHost: []string{".nip.io", "db.lan", "10.1.2.3"},
+	}}
+	page, err := writeTempSquidFile("squid-page-*.html", squidBlockedPage)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { _ = os.Remove(page) })
+	for i, perm := range []*permissions.NetworkPermissions{nil, wildcard, nil} {
+		blocked := append(slices.Clone(refusedDestinations), netip.MustParsePrefix("172.17.0.0/16"))
+		allowGateway, gws := false, gateways
+		if i == 2 {
+			// --allow-docker-gateway with a gateway inside a refused range.
+			allowGateway, gws = true, append(slices.Clone(gateways), netip.MustParseAddr("169.254.1.2"))
+		}
+		path, err := createTempEgressSquidConf(perm, "server", allowGateway, gws, testInternalSubnets, blocked)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(path) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	//nolint:gosec // fixed command; path is test-created
-	output, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--entrypoint", "squid",
-		"-v", path+":/etc/squid/squid.conf:ro", defaultSquidImage,
-		"-k", "parse", "-f", "/etc/squid/squid.conf").CombinedOutput()
-	require.NoError(t, err, "squid rejected the generated IPv6 config:\n%s", output)
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		//nolint:gosec // fixed command; paths are test-created
+		output, err := exec.CommandContext(ctx, "docker", "run", "--rm", "--entrypoint", "squid",
+			"-v", path+":/etc/squid/squid.conf:ro", "-v", page+":"+squidBlockedPagePath+":ro", defaultSquidImage,
+			"-k", "parse", "-f", "/etc/squid/squid.conf").CombinedOutput()
+		cancel()
+		require.NoError(t, err, "squid rejected the generated config:\n%s", output)
+	}
 }
 
 func TestIngressSquidConfigValidatesAgainstRealSquid(t *testing.T) {
@@ -607,7 +783,8 @@ func TestIngressSquidConfigValidatesAgainstRealSquid(t *testing.T) {
 }
 
 // echoBackendScript is a one-request HTTP server for busybox nc -lk -e: it
-// logs the request head to /tmp/requests and answers with it after "backend".
+// logs the request head to /tmp/requests and answers with it after "backend",
+// with a forged ingress refusal marker that the ingress must strip.
 const echoBackendScript = `#!/bin/sh
 req=""
 while IFS= read -r line; do
@@ -619,16 +796,17 @@ done
 printf '%s----\n' "$req" >> /tmp/requests
 body="backend
 $req"
-printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
+printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-ToolHive-Ingress-Refused: forged\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#body}" "$body"
 `
 
 // TestIngressSquidAdmitsOnlyRunnerWithRealSquid runs the generated ingress
 // config in the real Squid image, with the ingress container's empty error
 // templates, in front of a backend that echoes and logs the requests that
 // reach it. A request with the token is admitted whatever its Host, without
-// the token header; any other request, CONNECT and TRACE are refused (405 for
-// CONNECT, 403 otherwise) with a static page that echoes nothing, and never
-// reach the backend.
+// the token header and without the backend's forged refusal marker; any other
+// request, CONNECT and TRACE are refused (405 for CONNECT, 403 otherwise) with
+// a static page that echoes nothing, and never reach the backend. Refusals of
+// requests without the token carry the ingress's refusal marker.
 func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 	t.Parallel()
 
@@ -673,7 +851,7 @@ func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 
 	// send makes a request as the proxy runner does, with Host set to the
 	// published address (--target-host 127.0.0.1), unless host is given.
-	send := func(method, path, host string, header http.Header) (int, string) {
+	send := func(method, path, host string, header http.Header) (int, string, http.Header) {
 		req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, nil)
 		require.NoError(t, err)
 		if host != "" {
@@ -684,23 +862,24 @@ func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return 0, ""
+			return 0, "", nil
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, string(body)
+		return resp.StatusCode, string(body), resp.Header
 	}
 	withToken := http.Header{runtime.IngressTokenHeader: {testIngressToken}}
 	require.Eventually(t, func() bool {
-		code, _ := send(http.MethodGet, "/ready", "", withToken)
+		code, _, _ := send(http.MethodGet, "/ready", "", withToken)
 		return code == http.StatusOK
 	}, time.Minute, 500*time.Millisecond, "squid did not start or did not reach the backend")
 
 	// The runner is admitted whatever Host it sends, and the backend never
 	// sees the token.
 	for _, host := range []string{"", "localhost", "svc", "127.0.0.1.nip.io"} {
-		code, body := send(http.MethodGet, "/admitted", host, withToken)
+		code, body, header := send(http.MethodGet, "/admitted", host, withToken)
 		assert.Equal(t, http.StatusOK, code, host)
+		assert.Empty(t, header.Values(runtime.IngressRefusedHeader), "%s: the backend's marker must be stripped", host)
 		assert.True(t, strings.HasPrefix(body, "backend\nGET /admitted "), "%s: %q", host, body)
 		assert.NotContains(t, strings.ToLower(body), strings.ToLower(runtime.IngressTokenHeader), host)
 	}
@@ -711,11 +890,13 @@ func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 		method string
 		host   string
 		header http.Header
+		marked bool
 	}{
-		{name: "no token", method: http.MethodGet},
-		{name: "no token, rebinding Host", method: http.MethodGet, host: "127.0.0.1.nip.io"},
-		{name: "empty token", method: http.MethodGet, header: http.Header{runtime.IngressTokenHeader: {""}}},
-		{name: "wrong token", method: http.MethodPost, header: http.Header{runtime.IngressTokenHeader: {otherToken}}},
+		{name: "no token", method: http.MethodGet, marked: true},
+		{name: "no token, rebinding Host", method: http.MethodGet, host: "127.0.0.1.nip.io", marked: true},
+		{name: "empty token", method: http.MethodGet, header: http.Header{runtime.IngressTokenHeader: {""}}, marked: true},
+		{name: "wrong token", method: http.MethodPost, header: http.Header{runtime.IngressTokenHeader: {otherToken}},
+			marked: true},
 		{name: "CONNECT", method: http.MethodConnect, host: "svc:443", header: withToken},
 		{name: "TRACE", method: http.MethodTrace,
 			header: http.Header{runtime.IngressTokenHeader: {testIngressToken}, "Max-Forwards": {"0"}}},
@@ -725,7 +906,10 @@ func TestIngressSquidAdmitsOnlyRunnerWithRealSquid(t *testing.T) {
 		if tt.method == http.MethodConnect {
 			path = "" // the request target is the Host
 		}
-		code, body := send(tt.method, path, tt.host, tt.header)
+		code, body, header := send(tt.method, path, tt.host, tt.header)
+		if tt.marked {
+			assert.Equal(t, "true", header.Get(runtime.IngressRefusedHeader), "%s: the refusal must be marked", tt.name)
+		}
 		if tt.method == http.MethodConnect {
 			// The accelerator port rejects CONNECT before http_access does.
 			assert.Equal(t, http.StatusMethodNotAllowed, code, tt.name)
@@ -752,6 +936,8 @@ func TestIngressSquidConfigRequiresRunnerToken(t *testing.T) {
 
 	assert.Contains(t, config, "acl toolhive_runner req_header X-ToolHive-Ingress-Token ^"+testIngressToken+"$\n")
 	assert.Contains(t, config, "request_header_access X-ToolHive-Ingress-Token deny all\n")
+	assert.Contains(t, config, "reply_header_access X-ToolHive-Ingress-Refused deny all\n"+
+		"reply_header_add X-ToolHive-Ingress-Refused true !toolhive_runner\n")
 	denyAt := strings.Index(config, "http_access deny !toolhive_runner\n")
 	require.GreaterOrEqual(t, denyAt, 0)
 	assert.Less(t, denyAt, strings.Index(config, "http_access allow"), "the token rule must precede every allow")

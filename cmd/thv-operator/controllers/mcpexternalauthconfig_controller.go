@@ -93,7 +93,7 @@ func (r *MCPExternalAuthConfigReconciler) Reconcile(ctx context.Context, req ctr
 	// Add finalizer if it doesn't exist.
 	// MutateAndPatchSpec wraps an optimistic-lock merge patch: any concurrent
 	// finalizer additions land on the live object via the apiserver, and our
-	// patch only carries the field we changed. See .claude/rules/operator.md.
+	// patch only carries the field we changed.
 	if !controllerutil.ContainsFinalizer(externalAuthConfig, ExternalAuthConfigFinalizerName) {
 		if err := ctrlutil.MutateAndPatchSpec(ctx, r.Client, externalAuthConfig, func(c *mcpv1beta1.MCPExternalAuthConfig) {
 			controllerutil.AddFinalizer(c, ExternalAuthConfigFinalizerName)

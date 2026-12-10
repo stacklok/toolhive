@@ -141,7 +141,7 @@ type StorageVersionMigratorReconciler struct {
 	// mutex because the two maps are independent: the cache holds per-CR
 	// (UID, RV) entries, while conflictPasses holds per-CRD counters. No
 	// operation needs to be atomic across both, so each data structure owns
-	// its own lock (.claude/rules/go-style.md: one primitive per data set).
+	// its own lock (one primitive per data set).
 	conflictMu     sync.Mutex
 	conflictPasses map[string]int
 	// initOnce guards ensureInitialized so the lazy-default writes to PageSize,
@@ -485,8 +485,8 @@ func (r *StorageVersionMigratorReconciler) restoreOne(
 // [storageVersion], using an optimistic lock on the CRD's resourceVersion so
 // a concurrent API-server write rejects the patch and triggers a requeue.
 //
-// Does NOT use controllerutil.MutateAndPatchStatus (the operator-wide helper
-// mandated by .claude/rules/operator.md): the target CRD is an
+// Does NOT use controllerutil.MutateAndPatchStatus (the operator-wide helper,
+// enforced by forbidigo in .golangci.yml): the target CRD is an
 // apiextensions.k8s.io type co-owned by kube-apiserver — the apiserver
 // appends to storedVersions on first write at each version — so the
 // optimistic lock is load-bearing here. The helper's plain MergeFrom would
@@ -496,8 +496,8 @@ func (r *StorageVersionMigratorReconciler) patchStoredVersions(
 	crd *apiextensionsv1.CustomResourceDefinition,
 	storageVersion string,
 ) error {
-	// Mutate a copy, not the caller's CRD — per .claude/rules/go-style.md
-	// "Copy Before Mutating Caller Input". The original serves as the
+	// Mutate a copy, not the caller's CRD, so the caller's object stays
+	// unchanged if the patch fails. The original serves as the
 	// merge-patch base; the copy carries the desired state.
 	updated := crd.DeepCopy()
 	updated.Status.StoredVersions = []string{storageVersion}

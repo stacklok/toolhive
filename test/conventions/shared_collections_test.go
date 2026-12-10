@@ -11,8 +11,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"golang.org/x/tools/go/packages"
 )
 
 // legacySharedReturns predate TestNoSharedCollectionReturns. Remove an entry
@@ -20,6 +18,8 @@ import (
 var legacySharedReturns = []string{
 	"cmd/thv-operator/controllers/virtualmcpserver_controller.go:vmcpDiscoveredRBACRules",
 	"cmd/thv-operator/controllers/virtualmcpserver_controller.go:vmcpInlineRBACRules",
+	// Found when the check learned qualified names (pkg.Var); predates it.
+	"pkg/authserver/spiffe_trust.go:DefaultScopes",
 	"pkg/authserver/upstream/userinfo_config.go:DefaultEmailFields",
 	"pkg/authserver/upstream/userinfo_config.go:DefaultNameFields",
 	"pkg/authserver/upstream/userinfo_config.go:DefaultSubjectFields",
@@ -36,17 +36,8 @@ func TestNoSharedCollectionReturns(t *testing.T) {
 	t.Parallel()
 
 	root := repoRoot(t)
-	cfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
-			packages.NeedTypes | packages.NeedTypesInfo,
-		Dir: root,
-	}
-	pkgs, err := packages.Load(cfg, "./pkg/...", "./cmd/...")
-	require.NoError(t, err)
-
 	var found []string
-	for _, pkg := range pkgs {
-		require.Empty(t, pkg.Errors, "loading %s", pkg.PkgPath)
+	for _, pkg := range modulePackages(t) {
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
 				ret, ok := n.(*ast.ReturnStmt)
@@ -76,10 +67,20 @@ func TestNoSharedCollectionReturns(t *testing.T) {
 }
 
 // sharedCollection returns the variable's name when expr is a package-level
-// variable of slice or map type.
+// variable of slice or map type: a bare name, a qualified name from another
+// package (pkg.Var), or a full reslice (Var[:]) of one. A partial reslice
+// (Var[1:]) still shares the backing array but is rare enough to leave out.
 func sharedCollection(info *types.Info, expr ast.Expr) string {
-	id, ok := expr.(*ast.Ident)
-	if !ok {
+	if sl, ok := expr.(*ast.SliceExpr); ok && sl.Low == nil && sl.High == nil && sl.Max == nil {
+		expr = sl.X
+	}
+	var id *ast.Ident
+	switch e := expr.(type) {
+	case *ast.Ident:
+		id = e
+	case *ast.SelectorExpr:
+		id = e.Sel
+	default:
 		return ""
 	}
 	v, ok := info.Uses[id].(*types.Var)

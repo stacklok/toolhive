@@ -40,10 +40,11 @@ jobs:
 
             // Drop template guidance so only what the author wrote is checked.
             const body = (pr.body || '').replace(/<!--[\s\S]*?-->/g, '');
+            // Only top-level headings start a section: a "## ..." line inside
+            // a fenced code block or a <details> block (such as a pasted plan)
+            // belongs to the section around it.
             const sections = {};
             let current = null;
-            // A "##" line inside a fenced code block or <details> block is
-            // content, not a section heading.
             let fence = null;
             let detailsDepth = 0;
             for (const line of body.split(/\r?\n/)) {
@@ -56,12 +57,16 @@ jobs:
                 } else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && marker[2].trim() === '') {
                   fence = null;
                 }
-              }
-              if (fence === null && !marker) {
-                const bare = line.replace(/`[^`]*`/g, '');
-                detailsDepth += (bare.match(/<details[\s>]/gi) || []).length;
-                detailsDepth -= (bare.match(/<\/details>/gi) || []).length;
-                detailsDepth = Math.max(detailsDepth, 0);
+              } else if (fence === null) {
+                // Count only real block tags that open a line, outside inline
+                // code, so prose that mentions `<details>` changes nothing.
+                const tag = line.replace(/`[^`]*`/g, '').trim();
+                if (/^<details\b/i.test(tag)) {
+                  detailsDepth++;
+                }
+                if (/<\/details>\s*$/i.test(tag)) {
+                  detailsDepth = Math.max(0, detailsDepth - 1);
+                }
               }
               const heading = fence === null && detailsDepth === 0 && !marker && line.match(/^##\s+(.+?)\s*$/);
               if (heading) {

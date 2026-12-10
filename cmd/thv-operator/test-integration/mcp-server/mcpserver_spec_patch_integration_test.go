@@ -94,8 +94,8 @@ var _ = Describe("MCPServer spec Patch survival (issue #4767)", func() {
 			original := fresh.DeepCopy()
 			fresh.Finalizers = nil
 			// Test-only teardown: no concurrent writers, so a plain MergeFrom
-			// is sufficient. Do not copy this pattern into reconciler code —
-			// see .claude/rules/operator.md "Spec / metadata patching".
+			// is sufficient. Do not copy this pattern into reconciler code,
+			// which patches through controllerutil.MutateAndPatchSpec.
 			if err := k8sClient.Patch(ctx, fresh, client.MergeFrom(original)); err != nil {
 				GinkgoWriter.Printf("cleanupServer: failed to strip finalizer from %s: %v\n", key, err)
 			}

@@ -187,8 +187,7 @@ var authMethodPreference = []string{
 // removing a field here. The two converters are the seam between this
 // dcr-package type and the persisted *dcrstore.Credentials shape; a
 // field added here without a paired converter update will silently fail
-// to round-trip across an authserver restart, the exact "parallel types
-// drift" failure mode .claude/rules/go-style.md warns about. The
+// to round-trip across an authserver restart (parallel types drift). The
 // round-trip behaviour is pinned by TestResolutionCredentialsRoundTrip
 // in pkg/auth/dcr/storage_store_test.go.
 type Resolution struct {

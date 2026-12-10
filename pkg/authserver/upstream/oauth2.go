@@ -630,9 +630,8 @@ func checkInjectedClientCABundle(caFilePath string) error {
 //
 // An unrecognised, non-empty method (e.g. private_key_jwt or tls_client_auth,
 // which the DCR resolver can negotiate but this client cannot fulfil) returns
-// an error rather than silently degrading to POST-body credentials, per the
-// "fail loudly on unrecognised enum values" convention in
-// .claude/rules/go-style.md. Silently falling back would send an unusable
+// an error rather than silently degrading to POST-body credentials: an
+// unrecognised enum value fails loudly. Silently falling back would send an unusable
 // credential and reproduce the opaque invalid_client symptom class issue #5865
 // was written to eliminate.
 func authStyleFromMethod(method string) (oauth2.AuthStyle, error) {

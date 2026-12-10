@@ -1,8 +1,7 @@
 ---
-disable-model-invocation: true
 name: deploy-otel
 description: Deploy the OpenTelemetry observability stack (Prometheus, Grafana, OTEL Collector) to a Kind cluster for testing toolhive telemetry. Use when you need to set up monitoring, metrics collection, or observability infrastructure.
-allowed-tools: Bash, Read
+allowed-tools: Bash(kind *), Bash(helm *), Bash(kubectl *), Bash(task *), Read
 ---
 
 # Deploy OTEL Observability Stack

@@ -79,7 +79,7 @@ func (r *MCPAuthzConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	// Add finalizer if it doesn't exist.
 	// MutateAndPatchSpec wraps an optimistic-lock merge patch: any concurrent
 	// finalizer additions land on the live object via the apiserver, and our
-	// patch only carries the field we changed. See .claude/rules/operator.md.
+	// patch only carries the field we changed.
 	if !controllerutil.ContainsFinalizer(authzConfig, AuthzConfigFinalizerName) {
 		if err := ctrlutil.MutateAndPatchSpec(ctx, r.Client, authzConfig, func(c *mcpv1beta1.MCPAuthzConfig) {
 			controllerutil.AddFinalizer(c, AuthzConfigFinalizerName)
@@ -134,8 +134,8 @@ func (r *MCPAuthzConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	canonicalSpec := canonicalizeSpecForHash(authzConfig.Spec)
 	configHash := ctrlutil.CalculateConfigHash(canonicalSpec)
 	if authzConfig.Status.ConfigHash != configHash {
-		// Routine spec transitions log at DEBUG per the silent-success rule
-		// in .claude/rules/go-style.md.
+		// Routine spec transitions log at DEBUG: success is silent at the
+		// default level.
 		logger.V(1).Info("MCPAuthzConfig configuration changed",
 			"oldHash", authzConfig.Status.ConfigHash,
 			"newHash", configHash)

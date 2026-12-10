@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,35 +20,26 @@ import (
 )
 
 // alwaysLoadedBudget caps the bytes of agent instructions loaded into every
-// session: CLAUDE.md plus every .claude/rules file without a paths: scope.
-// Text in that set costs context on every task, so it must stay limited to
-// what no test, lint, or type can check. Raise the budget only with evidence
-// that the new text changes outcomes.
+// session: CLAUDE.md, every .claude/rules file without a paths: scope, and
+// the descriptions of subagents and model-invocable skills, which Claude Code
+// lists up front. Text in that set costs context on every task, so it must
+// stay limited to what no test, lint, or type can check. Raise the budget only
+// with evidence that the new text changes outcomes.
 const alwaysLoadedBudget = 4096
 
-// agentTextFiles lists the instruction files agents load: CLAUDE.md and every
-// markdown file under .claude/.
+// agentTextFiles lists the instruction files agents load, as slash-separated
+// repository paths: CLAUDE.md and every markdown file under .claude/. It asks
+// git, so ignored trees such as Claude Code worktrees (.claude/worktrees/) are
+// skipped while new, untracked files are still checked.
 func agentTextFiles(t *testing.T, root string) []string {
 	t.Helper()
-	files := []string{"CLAUDE.md"}
-	err := filepath.WalkDir(filepath.Join(root, ".claude"), func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
+	var files []string
+	for _, f := range gitFiles(t, root, "--cached", "--others", "--exclude-standard", "--", "CLAUDE.md", ".claude") {
+		// An unstaged delete stays in the index; skip what is gone from disk.
+		if strings.HasSuffix(f, ".md") && exists(root, f) {
+			files = append(files, f)
 		}
-		// .claude/worktrees holds gitignored checkouts of other branches.
-		if d.IsDir() && path == filepath.Join(root, ".claude", "worktrees") {
-			return filepath.SkipDir
-		}
-		if !d.IsDir() && strings.HasSuffix(path, ".md") {
-			rel, err := filepath.Rel(root, path)
-			if err != nil {
-				return err
-			}
-			files = append(files, rel)
-		}
-		return nil
-	})
-	require.NoError(t, err)
+	}
 	return files
 }
 
@@ -58,13 +50,21 @@ var (
 		`^(\.claude|\.github|cmd|pkg|docs|deploy|test|hack|examples|skills|config|containers)/[A-Za-z0-9_./-]+$` +
 			`|^[A-Za-z0-9_-]+\.(md|ya?ml|json|go)$`)
 	declaration    = `(?m)^(func( \([^)]*\))? %[1]s\b|type %[1]s\b|\t?%[1]s\s*=|(var|const) %[1]s\b)`
-	taskInvocation = regexp.MustCompile("`task (-d (\\S+) )?([a-z][a-z0-9-]*)")
+	taskInvocation = regexp.MustCompile("`task (-d (\\S+) )?([a-z][a-z0-9:-]*[a-z0-9])")
 	pkgSymbol      = regexp.MustCompile(`^(.+)\.([A-Z][A-Za-z0-9_]*)$`)
+	// agentMention matches a backticked name next to the word agent or
+	// subagent, or a subagent_type value: the ways text names a subagent.
+	agentMention = regexp.MustCompile(
+		"`([a-z][a-z0-9-]*)` (?:sub)?agent\\b|\\b(?:sub)?agent `([a-z][a-z0-9-]*)`|subagent_type\\W+([a-z][a-z0-9-]*)")
 )
 
+// builtinAgents are the subagent types Claude Code provides without a file
+// under .claude/agents/.
+var builtinAgents = map[string]bool{"general-purpose": true, "Explore": true, "Plan": true}
+
 // TestAgentTextReferencesExist fails when instructions name a repository
-// path or Task target that does not exist, which is how prose about code
-// drifts from the code.
+// path, Task target, or subagent that does not exist, which is how prose about
+// code drifts from the code.
 func TestAgentTextReferencesExist(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
@@ -75,7 +75,11 @@ func TestAgentTextReferencesExist(t *testing.T) {
 	}
 	basenames := map[string]bool{}
 	for _, f := range trackedFiles(t, root) {
-		basenames[filepath.Base(f)] = true
+		basenames[path.Base(f)] = true
+	}
+	agents := map[string]bool{}
+	for _, f := range agentFiles(t, root) {
+		agents[strings.TrimSuffix(filepath.Base(f), ".md")] = true
 	}
 
 	for _, file := range agentTextFiles(t, root) {
@@ -92,24 +96,28 @@ func TestAgentTextReferencesExist(t *testing.T) {
 			if strings.Contains(target, "://") || strings.HasPrefix(target, "#") || !strings.ContainsAny(target, "./") {
 				continue
 			}
-			resolved, err := filepath.Rel(root, filepath.Join(root, filepath.Dir(file), target))
-			require.NoError(t, err)
-			refs = append(refs, resolved)
+			refs = append(refs, path.Join(path.Dir(file), target))
 		}
 		for _, ref := range refs {
-			path := normalizeRef(ref)
+			target := normalizeRef(ref)
 			switch {
-			case path == "":
-			case !strings.Contains(path, "/"):
-				assert.True(t, basenames[path], "%s names file %q, which no tracked file is called", file, ref)
-			case pkgSymbol.MatchString(path) && !strings.HasSuffix(path, ".go"):
-				m := pkgSymbol.FindStringSubmatch(path)
+			case target == "":
+			case !strings.Contains(target, "/"):
+				assert.True(t, basenames[target], "%s names file %q, which no tracked file is called", file, ref)
+			case exists(root, target):
+			case pkgSymbol.MatchString(target) && !strings.HasSuffix(target, ".go"):
+				m := pkgSymbol.FindStringSubmatch(target)
 				assert.True(t, declares(t, filepath.Join(root, m[1]), m[2]),
 					"%s names %q, but package %s does not declare %s", file, ref, m[1], m[2])
 			default:
-				_, err := os.Stat(filepath.Join(root, path))
-				assert.NoError(t, err, "%s names %q, which does not exist", file, ref)
+				assert.Fail(t, "missing reference", "%s names %q, which does not exist", file, ref)
 			}
+		}
+
+		for _, m := range agentMention.FindAllStringSubmatch(text, -1) {
+			name := m[1] + m[2] + m[3]
+			assert.True(t, agents[name] || builtinAgents[name],
+				"%s names subagent %q, which is neither built in nor defined under .claude/agents/", file, name)
 		}
 
 		for _, m := range taskInvocation.FindAllStringSubmatch(text, -1) {
@@ -193,7 +201,8 @@ func declares(t *testing.T, dir, name string) bool {
 }
 
 // TestRuleScopesMatchFiles fails when a path-scoped rule's globs match no
-// tracked file, which silently stops the rule from ever loading.
+// tracked file, which silently stops the rule from ever loading. There are no
+// rules today; it guards any rule added later.
 func TestRuleScopesMatchFiles(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
@@ -267,32 +276,74 @@ func TestAlwaysLoadedTextBudget(t *testing.T) {
 		total += len(body)
 		loaded = append(loaded, filepath.Base(rule))
 	}
+
+	// Claude Code lists every subagent, and every skill Claude may invoke
+	// itself, by name and description in each session.
+	agents, err := filepath.Glob(filepath.Join(root, ".claude/agents/*.md"))
+	require.NoError(t, err)
+	skills, err := filepath.Glob(filepath.Join(root, ".claude/skills/*/SKILL.md"))
+	require.NoError(t, err)
+	for _, file := range append(agents, skills...) {
+		fm, _ := frontmatter(t, file)
+		if userOnly, _ := fm["disable-model-invocation"].(bool); userOnly {
+			continue
+		}
+		name, _ := fm["name"].(string)
+		desc, _ := fm["description"].(string)
+		total += len(name) + len(desc)
+		loaded = append(loaded, name)
+	}
 	assert.LessOrEqual(t, total, alwaysLoadedBudget,
 		"always-loaded agent instructions (%s) are %d bytes; move checkable rules into lints or tests",
 		strings.Join(loaded, ", "), total)
 }
 
-func frontmatter(t *testing.T, path string) (map[string]any, []byte) {
+func frontmatter(t *testing.T, file string) (map[string]any, []byte) {
 	t.Helper()
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(file)
 	require.NoError(t, err)
+	data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
 	fm := map[string]any{}
 	if !bytes.HasPrefix(data, []byte("---\n")) {
 		return fm, data
 	}
 	end := bytes.Index(data[4:], []byte("\n---"))
-	require.GreaterOrEqual(t, end, 0, "%s: unterminated frontmatter", path)
-	require.NoError(t, yaml.Unmarshal(data[4:4+end], &fm), path)
+	require.GreaterOrEqual(t, end, 0, "%s: unterminated frontmatter", file)
+	require.NoError(t, yaml.Unmarshal(data[4:4+end], &fm), file)
 	return fm, data[4+end+4:]
 }
 
 func trackedFiles(t *testing.T, root string) []string {
 	t.Helper()
-	cmd := exec.Command("git", "ls-files")
+	return gitFiles(t, root)
+}
+
+// agentFiles lists the subagent definitions under .claude/agents/.
+func agentFiles(t *testing.T, root string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(root, ".claude", "agents", "*.md"))
+	require.NoError(t, err)
+	return files
+}
+
+// gitFiles runs git ls-files with args and returns slash-separated paths.
+func gitFiles(t *testing.T, root string, args ...string) []string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"ls-files"}, args...)...)
 	cmd.Dir = root
 	out, err := cmd.Output()
 	require.NoError(t, err)
-	return strings.Split(strings.TrimSpace(string(out)), "\n")
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+// exists reports whether the slash-separated repository path exists.
+func exists(root, rel string) bool {
+	_, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+	return err == nil
 }
 
 // globRegexp translates the gitignore-style globs Claude Code accepts in

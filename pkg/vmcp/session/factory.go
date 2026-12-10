@@ -278,8 +278,7 @@ func WithListChangedFilter(allowed func(workloadID string) bool) MultiSessionFac
 // today's behaviour exactly — every backend gets an unconditional connect
 // attempt.
 //
-// A func value, not an interface, per the option-pattern rule in
-// .claude/rules/go-style.md: it stays compile-time safe without exposing
+// A func value, not an interface: it stays compile-time safe without exposing
 // CachedRevision on vmcp.BackendClient for every implementation to satisfy.
 //
 // Concurrency: lookup is called from the per-backend init goroutines started

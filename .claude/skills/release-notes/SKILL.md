@@ -1,7 +1,7 @@
 ---
 disable-model-invocation: true
 name: release-notes
-description: Generates polished GitHub release notes for a ToolHive release by analyzing every merged PR, cross-referencing linked issues, dispatching expert agents to assess breaking changes, and producing a formatted release body. Use when the user provides a GitHub release URL, tag name, or says "release notes".
+description: Generates polished GitHub release notes for a ToolHive release by analyzing every merged PR, cross-referencing linked issues, dispatching subagents with expert briefs to assess breaking changes, and producing a formatted release body. Use when the user provides a GitHub release URL, tag name, or says "release notes".
 ---
 
 # Release Notes Generator
@@ -146,35 +146,39 @@ gh pr diff <number> --stat
 
 ## Phase 3: Expert Breaking-Change Assessment
 
-### Step 1: Map PRs to expert agents
+### Step 1: Map PRs to expert briefs
 
-For flagged PRs and confirmed breaking PRs, dispatch the appropriate expert
-agent to assess impact and write migration guidance.
+For flagged PRs and confirmed breaking PRs, dispatch a general-purpose
+subagent per PR to assess impact and write migration guidance. Each brief in
+[experts/](experts/) says what counts as breaking in its area and where to
+look; the subagent reads it first.
 
-| Change Area | Agent | What to ask |
+| Change Area | Brief | What to ask |
 |-------------|-------|-------------|
-| CRD types, operator, Helm | `kubernetes-expert` | Is this a breaking CRD change? What manifests break? What's the migration path? |
-| MCP transport, protocol messages | `mcp-protocol-expert` | Does this break MCP clients or change wire behavior? |
-| Auth flows, OIDC, tokens, Cedar | `oauth-expert` | Does this break existing auth configurations? |
-| API endpoints, CLI commands | `toolhive-expert` | Does this break CLI users or API consumers? |
-| Observability, metrics, tracing | `site-reliability-engineer` | Does this change metric names, trace attributes, or dashboard contracts? |
+| CRD types, operator, Helm | [experts/kubernetes.md](experts/kubernetes.md) | Is this a breaking CRD change? What manifests break? What's the migration path? |
+| MCP transport, protocol messages | [experts/mcp-protocol.md](experts/mcp-protocol.md) | Does this break MCP clients or change wire behavior? |
+| Auth flows, OIDC, tokens, Cedar | [experts/oauth.md](experts/oauth.md) | Does this break existing auth configurations? |
+| API endpoints, CLI commands | [experts/cli-api.md](experts/cli-api.md) | Does this break CLI users or API consumers? |
+| Observability, metrics, tracing | [experts/observability.md](experts/observability.md) | Does this change metric names, trace attributes, or dashboard contracts? |
 
-### Step 2: Launch agents in parallel
+A PR that spans areas gets one subagent with every matching brief, not one
+per brief.
 
-For each flagged PR, include in the agent prompt:
+### Step 2: Launch subagents in parallel
+
+For each flagged PR, include in the subagent prompt:
+- The path of the brief (or briefs) to read first
 - The PR title, number, and full body
 - The linked issue title and body (if any)
 - The diff summary (`gh pr diff <number> --stat`)
 - The question: "Is this a breaking change? If yes, who is affected and what is
   the migration path? If no, explain why it's safe."
 
-**When a PR has no labels, no checkbox, no migration guide, and no issue
-references** — the agent MUST read the actual code changes to make a
-determination. Tell the agent to examine the PR diff and the affected source
-files directly rather than relying on metadata. This is the fallback for
-under-documented PRs.
+When a PR has no labels, no checkbox, no migration guide, and no issue
+references, metadata can't settle it: tell the subagent to read the PR diff
+and the affected source files.
 
-**Launch all agents in a single message** so they run in parallel.
+Launch the subagents in a single message so they run in parallel.
 
 ### Step 3: Collect verdicts
 
@@ -238,8 +242,9 @@ gh release edit <CURRENT_TAG> --notes-file release-notes-<tag>.md
 - **Cross-reference issues** — issue labels and descriptions often contain
   context that the PR body lacks (e.g., an issue labeled `breaking` when the PR
   isn't).
-- **Trust expert agents** for domain-specific breaking-change assessments. If
-  the kubernetes-expert says a CRD change is breaking, it is breaking.
+- **Trust the expert verdicts** for domain-specific breaking-change
+  assessments. If the Kubernetes assessment says a CRD change is breaking, it
+  is breaking.
 - **When in doubt, flag it** — it's better to ask the user about a potentially
   breaking change than to miss it. Present the evidence and let them decide.
 - **Preserve the auto-generated changelog verbatim** — do not reformat, reorder,

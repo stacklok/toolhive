@@ -156,6 +156,27 @@ in front of the vMCP put the entry into that client's access tokens; otherwise e
 call from it is refused. See
 [Call-bound access tokens](10-virtual-mcp-architecture.md#call-bound-access-tokens).
 
+### Requiring at+jwt access tokens
+
+Two independent options cover the RFC 9068 `typ` of an access token. One goes on
+the issuer, the other on the validator in front of the vMCP:
+
+```go
+// Issuer: the embedded auth server signs its access tokens with typ at+jwt.
+authServer, err := runner.NewEmbeddedAuthServer(ctx, authCfg,
+	runner.WithAccessTokenType("at+jwt"))
+
+// Validator: the vMCP accepts only access tokens typed at+jwt.
+authMw, authzMw, authInfo, err := factory.NewIncomingAuthMiddleware(ctx, incomingCfg,
+	name, passThroughTools, upstreamReader, keyProvider, issuer,
+	factory.WithRequiredAccessTokenType())
+```
+
+Keep them apart when moving to `at+jwt`. Turn the issuer option on first, wait
+until every token issued before it has expired, then turn the validator option
+on. With the validator option on, a token typed `JWT`, or with no `typ`, gets 401
+with `error="invalid_token"`. See [Access token type](11-auth-server-storage.md#access-token-type-typ).
+
 ### Delegated upstream credentials
 
 If you build your own outgoing auth registry with

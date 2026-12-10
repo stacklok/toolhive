@@ -339,22 +339,44 @@ func ValidateEndpointURLWithInsecure(endpoint string, insecureAllowHTTP bool) er
 	return validateEndpointURLWithSkip(endpoint, skipValidation || insecureAllowHTTP)
 }
 
-// validateEndpointURLWithSkip validates that an endpoint URL is secure, with an option to skip validation
+// validateEndpointURLWithSkip requires an absolute HTTP or HTTPS URL with a
+// hostname. HTTPS is mandatory except for plain HTTP on a loopback host, which
+// is useful for local development. skipValidation is the explicit development
+// opt-out and bypasses this check entirely; callers that still need structural
+// checks apply them after this returns.
 func validateEndpointURLWithSkip(endpoint string, skipValidation bool) error {
 	if skipValidation {
 		return nil // Skip validation
 	}
-	u, err := url.Parse(endpoint)
+	u, err := ParseHTTPURL(endpoint)
 	if err != nil {
-		return fmt.Errorf("invalid URL: %w", err)
+		return fmt.Errorf("endpoint must use HTTPS (or HTTP for localhost): %w", err)
 	}
-
-	// Ensure HTTPS for security (except localhost for development)
-	if u.Scheme != HttpsScheme && !IsLocalhost(u.Host) {
-		return fmt.Errorf("endpoint must use HTTPS: %s", endpoint)
+	if u.Scheme == HttpsScheme || IsLocalhost(u.Host) {
+		return nil
 	}
+	return errors.New("endpoint must use HTTPS (or HTTP for localhost)")
+}
 
-	return nil
+// ErrURLHostRequired reports a URL that has no hostname. Callers that phrase
+// their own host errors, such as the token-endpoint validators, match it with
+// errors.Is so the message stays attributable to the field they validate.
+var ErrURLHostRequired = errors.New("URL must include a hostname")
+
+// ParseHTTPURL parses an absolute HTTP or HTTPS URL with a hostname.
+// Errors omit the input URL because it may contain sensitive parameters.
+func ParseHTTPURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("invalid URL")
+	}
+	if u.Scheme != HttpScheme && u.Scheme != HttpsScheme {
+		return nil, errors.New("URL must use HTTP or HTTPS")
+	}
+	if u.Hostname() == "" {
+		return nil, ErrURLHostRequired
+	}
+	return u, nil
 }
 
 // ValidateHTTPSURL checks that rawURL is a valid URL using the https scheme.

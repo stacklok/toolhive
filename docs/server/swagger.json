@@ -1337,6 +1337,7 @@
                     "factory",
                     "copilot-cli",
                     "qoder",
+                    "kilo",
                     "pi"
                 ],
                 "type": "string",
@@ -1366,6 +1367,7 @@
                     "Factory",
                     "CopilotCli",
                     "Qoder",
+                    "Kilo",
                     "Pi"
                 ]
             },

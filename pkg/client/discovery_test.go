@@ -398,6 +398,26 @@ func TestQoderConfigPathsResolveCorrectly(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestKiloConfigPathsResolveCorrectly(t *testing.T) {
+	t.Parallel()
+
+	cfg := NewTestClientManager(t.TempDir(), nil, supportedClientIntegrations, nil).lookupClientAppConfig(Kilo)
+	require.NotNil(t, cfg, "Kilo config should exist")
+	require.Empty(t, cfg.PlatformPrefix, "Kilo uses a cross-platform RelPath")
+	require.Equal(t, []string{".config", "kilo"}, cfg.RelPath, "Kilo config dir is .config/kilo on all platforms")
+
+	home := t.TempDir()
+
+	// Kilo's global config lives at ~/.config/kilo/kilo.jsonc on every platform.
+	wantDir := filepath.Join(home, ".config", "kilo")
+	gotDir := buildConfigDirectoryPath(cfg.RelPath, cfg.PlatformPrefix, []string{home})
+	assert.Equal(t, wantDir, gotDir)
+
+	wantFile := filepath.Join(wantDir, "kilo.jsonc")
+	gotFile := buildConfigFilePath(cfg.SettingsFile, cfg.RelPath, cfg.PlatformPrefix, []string{home})
+	assert.Equal(t, wantFile, gotFile)
+}
+
 func TestAntigravityConfigPathsResolveCorrectly(t *testing.T) {
 	t.Parallel()
 

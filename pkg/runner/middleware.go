@@ -90,7 +90,7 @@ func PopulateMiddlewareConfigs(config *RunConfig) error {
 	// "failure" (see audit.determineOutcome). Identity and parsed MCP data are
 	// read back from the inner auth/parser middlewares via the holder
 	// carriers (see auth.IdentityHolder, mcp.ParsedRequestHolder).
-	if config.AuditConfig != nil {
+	if config.AuditEnabled() {
 		auditParams := audit.MiddlewareParams{
 			ConfigPath:    config.AuditConfigPath, // Keep for backwards compatibility
 			ConfigData:    config.AuditConfig,     // Use the loaded config data

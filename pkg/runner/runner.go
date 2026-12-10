@@ -208,6 +208,14 @@ func (c *RunConfig) GetPort() int {
 	return c.Port
 }
 
+// AuditEnabled reports whether audit is configured for the run, the setting
+// that adds the audit middleware to the chain. Other middleware read it through
+// types.MiddlewareRunner.GetConfig to apply the same gate to the audit events
+// they write themselves.
+func (c *RunConfig) AuditEnabled() bool {
+	return c.AuditConfig != nil
+}
+
 // parseProxyTimeout parses an optional Go duration string from RunConfig. An
 // empty string yields 0, which the proxy treats as "use the package default".
 // Negative durations and unparsable values are rejected.

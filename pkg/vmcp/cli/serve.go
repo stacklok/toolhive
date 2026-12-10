@@ -799,7 +799,7 @@ func discoverBackends(
 ) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader)
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader, authfactory.WithAudit(nil, cfg.Audit != nil))
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}

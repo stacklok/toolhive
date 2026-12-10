@@ -564,7 +564,7 @@ body that does not disclose the provider error:
 | Named upstream provider token missing | 401 with `WWW-Authenticate: Bearer error="invalid_token"` and a re-authentication `error_description` |
 | Entra `invalid_grant` (subject token rejected), subject is the inbound token | 401 with `WWW-Authenticate: Bearer error="invalid_token"` |
 | Entra `invalid_grant` (subject token rejected), subject is a named upstream provider's token | 401 with `WWW-Authenticate: Bearer error="invalid_token"` and the re-authentication `error_description` |
-| Conditional access, MFA, or claims challenge (`interaction_required`, a `claims` value, AADSTS50076/50079) | 403, plus an `obo_token_exchange` audit event with outcome `denied` |
+| Conditional access, MFA, or claims challenge (`interaction_required`, a `claims` value, AADSTS50076/50079) | 403, plus an `obo_token_exchange` audit event with outcome `denied` when audit is enabled |
 | Entra HTTP 5xx, 429 or 408, whatever the body says (transient) | 502 |
 | Entra `temporarily_unavailable` on another status, unless the reply is also a claims challenge (transient) | 502 |
 | Token endpoint unreachable or timed out (transient) | 502 |
@@ -702,6 +702,29 @@ OBO auth strategy are written by a separate logger: they go to stdout with
 `"level": "AUDIT"` but no `logger` key, are not routed to an embedder-supplied
 logger, and carry no `metadata.extra.request_id`. Select them with
 `type=obo_token_exchange`.
+
+Like every audit event, they are written only when audit is enabled: for the
+proxy middleware, when the run configuration has audit configured; for the vMCP
+strategy, when the vMCP configuration has an `audit` block. An embedder that
+builds the strategy itself, or the outgoing-auth registry, turns them on with
+`strategies.WithOBOAudit` or `factory.WithAudit`, which also take the logger
+to write them to. Each event is written for a conditional-access or claims
+challenge, with outcome `denied`:
+
+- `subjects.user_id` is the user's Entra object id, the `oid` claim. For a token
+  that ToolHive's own authorization server issued, which has no `oid`, it is the
+  value of the token's `https://toolhive.dev/upstream_subject` claim when that
+  claim is keyed on `oid`. `subjects.principal_kind` is `user`, and
+  `subjects.user` is the display name, when the identity has one. The `sub`
+  claim is not recorded, because Entra issues a different `sub` to each
+  application. An identity with no object id is still recorded, without a
+  `user_id`.
+- `metadata.extra` holds `reason` (`interaction_required`), `http_status`,
+  `claims_challenge_present`, and `oauth_error`, which is one of
+  `interaction_required`, `invalid_grant`, `invalid_client` and
+  `unauthorized_client`, or `other` for any code the exchanger does not
+  classify. It never holds the provider's error description, the user token,
+  the client secret, or the claims challenge itself.
 
 The default logger of the audit middleware and the workflow auditor counts
 every audit line it fails to write, in full or in part, on the `stacklok.audit.write.failures` counter (no attributes;

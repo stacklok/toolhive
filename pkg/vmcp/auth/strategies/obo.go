@@ -47,8 +47,11 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // configuration, so the token cache survives across requests; per-user token
 // caching is handled inside that cache. Safe for concurrent use.
 type OBOStrategy struct {
-	envReader   env.Reader
-	auditLogger *slog.Logger
+	envReader env.Reader
+
+	// auditEnabled gates the strategy's audit event; auditLogger receives it.
+	auditEnabled bool
+	auditLogger  *slog.Logger
 
 	// logger receives the diagnostic log of exchange failures. nil means
 	// slog.Default(), read at log time; tests set it to capture the output.
@@ -76,33 +79,52 @@ type oboExchangerEntry struct {
 	exchanger exchange.Exchanger
 }
 
-// NewOBOStrategy returns a Strategy using the default Entra+cache Exchanger builder
-// and the default JSON audit logger. envReader resolves a client secret supplied
-// via ClientSecretEnv (the operator-managed config path); the discovered-auth
-// path supplies the resolved secret on the config directly.
-func NewOBOStrategy(envReader env.Reader) *OBOStrategy {
-	return newOBOStrategy(envReader, nil, nil)
+// OBOOption configures an OBOStrategy.
+type OBOOption func(*OBOStrategy)
+
+// WithOBOAudit sets whether the strategy writes its audit event, and the logger
+// it writes it to. Without the option the strategy writes no audit event, the
+// same as a server that has audit disabled: pass enabled only for a server
+// whose audit is enabled. A nil logger keeps the default JSON audit logger,
+// which writes to stdout; an embedder passes its own so that the event reaches
+// the audit handler it already uses for the server's other audit events.
+func WithOBOAudit(logger *slog.Logger, enabled bool) OBOOption {
+	return func(s *OBOStrategy) {
+		s.auditEnabled = enabled
+		if logger != nil {
+			s.auditLogger = logger
+		}
+	}
 }
 
-// newOBOStrategy is the test-friendly constructor. A nil auditLogger gets the
-// default JSON audit logger; a nil build gets defaultBuildOBOExchanger.
+// NewOBOStrategy returns a Strategy using the default Entra+cache Exchanger builder.
+// envReader resolves a client secret supplied via ClientSecretEnv (the
+// operator-managed config path); the discovered-auth path supplies the resolved
+// secret on the config directly. Audit is off unless WithOBOAudit enables it.
+func NewOBOStrategy(envReader env.Reader, opts ...OBOOption) *OBOStrategy {
+	return newOBOStrategy(envReader, nil, opts...)
+}
+
+// newOBOStrategy is the test-friendly constructor. A nil build gets
+// defaultBuildOBOExchanger.
 func newOBOStrategy(
 	envReader env.Reader,
-	auditLogger *slog.Logger,
 	build func(cfg *authtypes.OBOConfig, clientSecret string) (exchange.Exchanger, error),
+	opts ...OBOOption,
 ) *OBOStrategy {
-	if auditLogger == nil {
-		auditLogger = audit.NewAuditLogger(nil)
-	}
 	if build == nil {
 		build = defaultBuildOBOExchanger
 	}
-	return &OBOStrategy{
+	s := &OBOStrategy{
 		envReader:      envReader,
-		auditLogger:    auditLogger,
+		auditLogger:    audit.NewAuditLogger(nil),
 		buildExchanger: build,
 		exchangers:     make(map[string]oboExchangerEntry),
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // Name returns the strategy identifier ("obo"), matching the dispatch key the
@@ -301,8 +323,8 @@ func (s *OBOStrategy) logExchangeFailure(ctx context.Context, level slog.Level, 
 }
 
 // auditInteractionRequired emits the audit record for a fail-fast
-// conditional-access or claims challenge (see obo.NewInteractionRequiredAuditEvent
-// for what it does and does not record).
+// conditional-access or claims challenge, when audit is enabled (see
+// obo.NewInteractionRequiredAuditEvent for what it does and does not record).
 //
 // Unlike the proxy middleware, which runs on the inbound server request and
 // records the client IP as a network source, this strategy runs on the
@@ -312,6 +334,9 @@ func (s *OBOStrategy) logExchangeFailure(ctx context.Context, level slog.Level, 
 func (s *OBOStrategy) auditInteractionRequired(
 	ctx context.Context, identity *auth.Identity, target string, err error,
 ) {
+	if !s.auditEnabled {
+		return
+	}
 	event := obo.NewInteractionRequiredAuditEvent(
 		audit.EventSource{Type: audit.SourceTypeLocal, Value: oboAuditComponent},
 		oboAuditComponent, identity, target, err)

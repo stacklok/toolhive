@@ -33,6 +33,7 @@ const (
 	testTarget   = "api://backend/.default"
 	testProvider = "entra"
 	testSubject  = "user-123"
+	testOID      = "00000000-0000-0000-0000-0000000000a1"
 )
 
 const (
@@ -122,7 +123,7 @@ func serve(t *testing.T, mw *middleware, req *http.Request) (*httptest.ResponseR
 // token — the inbound-mode subject source.
 func inboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject},
+		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject, Claims: map[string]any{"oid": testOID}},
 		Token:         token,
 	}
 }
@@ -192,6 +193,7 @@ func TestCreateMiddleware_InstallsOBOMiddleware(t *testing.T) {
 
 	var captured types.Middleware
 	mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
+	mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 	mockRunner.EXPECT().
 		AddMiddleware(MiddlewareType, gomock.Any()).
 		Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -229,6 +231,7 @@ func TestCreateMiddleware_InstallsUpstreamProviderMode(t *testing.T) {
 
 	var captured types.Middleware
 	mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
+	mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 	mockRunner.EXPECT().
 		AddMiddleware(MiddlewareType, gomock.Any()).
 		Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -238,6 +241,57 @@ func TestCreateMiddleware_InstallsUpstreamProviderMode(t *testing.T) {
 	installed, ok := captured.(*middleware)
 	require.True(t, ok)
 	assert.Equal(t, testProvider, installed.providerName)
+}
+
+// auditRunnerConfig is a runner configuration that reports whether audit is
+// configured, as the runner's does.
+type auditRunnerConfig struct {
+	types.RunnerConfig
+	audit bool
+}
+
+func (c auditRunnerConfig) AuditEnabled() bool { return c.audit }
+
+// TestCreateMiddleware_AuditGateFollowsRunnerAudit verifies the installed
+// middleware writes its audit event only when the runner has audit configured,
+// and not when the runner configuration cannot say.
+func TestCreateMiddleware_AuditGateFollowsRunnerAudit(t *testing.T) {
+	tests := []struct {
+		name   string
+		config types.RunnerConfig
+		want   bool
+	}{
+		{name: "audit configured", config: auditRunnerConfig{audit: true}, want: true},
+		{name: "audit not configured", config: auditRunnerConfig{audit: false}, want: false},
+		{name: "runner configuration does not report audit", config: nil, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TEST_OBO_SECRET_GATE", "the-client-secret")
+
+			cfg, err := types.NewMiddlewareConfig(MiddlewareType, map[string]any{
+				"tokenUrl":           "https://login.microsoftonline.com/tenant/oauth2/v2.0/token",
+				"clientId":           "client-id",
+				"scopes":             []string{testTarget},
+				"clientSecretEnvVar": "TEST_OBO_SECRET_GATE",
+			})
+			require.NoError(t, err)
+
+			var captured types.Middleware
+			mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
+			mockRunner.EXPECT().GetConfig().Return(tt.config).AnyTimes()
+			mockRunner.EXPECT().
+				AddMiddleware(MiddlewareType, gomock.Any()).
+				Do(func(_ string, mw types.Middleware) { captured = mw }).
+				Times(1)
+
+			require.NoError(t, CreateMiddleware(cfg, mockRunner))
+			installed, ok := captured.(*middleware)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, installed.auditEnabled)
+		})
+	}
 }
 
 // TestCreateMiddleware_InvalidParameters verifies the factory fails
@@ -391,6 +445,7 @@ func TestCreateMiddleware_WiresCacheSkew(t *testing.T) {
 
 			var captured types.Middleware
 			mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
+			mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 			mockRunner.EXPECT().
 				AddMiddleware(MiddlewareType, gomock.Any()).
 				Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -442,7 +497,7 @@ func TestMiddleware_Success_Inbound(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "backend-token"}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	// A pre-existing inbound Authorization header must be overwritten, not
 	// forwarded — the backend sees only the exchanged token.
@@ -464,7 +519,7 @@ func TestMiddleware_Success_UpstreamProvider(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "backend-token"}
-	mw := newMiddleware(stub, testProvider, testTarget, nil)
+	mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, upstreamIdentity(testProvider, "upstream-entra-token")))
 
@@ -486,7 +541,7 @@ func TestMiddleware_NoIdentity_401(t *testing.T) {
 		t.Run("provider="+providerName, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{token: "unused"}
-			mw := newMiddleware(stub, providerName, testTarget, nil)
+			mw := newMiddleware(stub, providerName, testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, nil))
 
@@ -505,7 +560,7 @@ func TestMiddleware_InboundIdentityWithoutToken_401(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "unused"}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity("")))
 
@@ -539,7 +594,7 @@ func TestMiddleware_UpstreamProviderTokenMissing_401Challenge(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{token: "unused"}
-			mw := newMiddleware(stub, testProvider, testTarget, nil)
+			mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, tt.identity))
 
@@ -573,7 +628,8 @@ func TestMiddleware_InteractionRequired_403AndAudit(t *testing.T) {
 
 	var auditBuf bytes.Buffer
 	stub := &stubExchanger{err: exErr}
-	mw := newMiddleware(stub, "", testTarget, slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	mw := newMiddleware(stub, "", testTarget,
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), true)
 
 	req := request(t, inboundIdentity(userToken))
 	req.RemoteAddr = "203.0.113.7:54321"
@@ -605,9 +661,32 @@ func TestMiddleware_InteractionRequired_403AndAudit(t *testing.T) {
 	assert.Contains(t, auditOut, AuditEventType)
 	assert.Contains(t, auditOut, "denied")
 	assert.Contains(t, auditOut, "interaction_required")
-	assert.Contains(t, auditOut, testSubject, "the audit record identifies the denied subject")
+	assert.Contains(t, auditOut, testOID, "the audit record identifies the denied user by object id")
 	assert.NotContains(t, auditOut, userToken, "the audit record must not contain the user token")
 	assert.NotContains(t, auditOut, claims, "the audit record must not contain the raw claims challenge")
+}
+
+// TestMiddleware_InteractionRequired_AuditGatedOff verifies that with audit not
+// enabled the conditional-access refusal is still a 403 that never reaches the
+// backend, and writes no audit event.
+func TestMiddleware_InteractionRequired_AuditGatedOff(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubExchanger{err: &entra.ExchangeError{
+		Kind:       entra.KindInteractionRequired,
+		OAuthError: "interaction_required",
+		HTTPStatus: http.StatusUnauthorized,
+	}}
+
+	var auditBuf bytes.Buffer
+	mw := newMiddleware(stub, "", testTarget,
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), false)
+
+	rec, spy := serve(t, mw, request(t, inboundIdentity("USER-TOKEN")))
+
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.False(t, spy.called)
+	assert.Empty(t, auditBuf.String(), "audit is not enabled, so no audit event is written")
 }
 
 // TestMiddleware_ExchangeErrors_StatusMapping verifies the error→status mapping
@@ -653,7 +732,7 @@ func TestMiddleware_ExchangeErrors_StatusMapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{err: tt.err}
-			mw := newMiddleware(stub, "", testTarget, nil)
+			mw := newMiddleware(stub, "", testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, inboundIdentity("user-token")))
 
@@ -673,7 +752,7 @@ func TestMiddleware_InvalidGrant_UpstreamProvider_ReauthChallenge(t *testing.T) 
 	t.Parallel()
 
 	stub := &stubExchanger{err: &entra.ExchangeError{Kind: entra.KindInvalidGrant, OAuthError: "invalid_grant"}}
-	mw := newMiddleware(stub, testProvider, testTarget, nil)
+	mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, upstreamIdentity(testProvider, "expired-upstream-token")))
 
@@ -700,7 +779,7 @@ func TestMiddleware_UnclassifiedError_NotLoggedToDefault(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	stub := &stubExchanger{err: errors.New(sentinel)}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity("user-token")))
 
@@ -737,7 +816,7 @@ func TestMiddleware_ContextErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{err: tt.err}
-			mw := newMiddleware(stub, "", testTarget, nil)
+			mw := newMiddleware(stub, "", testTarget, nil, false)
 
 			req := request(t, inboundIdentity("user-token"))
 			if tt.cancelRequest {
@@ -770,7 +849,7 @@ func TestMiddleware_CachesAcrossRequests(t *testing.T) {
 	counting := &countingTokenExchanger{now: clk.now}
 	mw := newMiddleware(
 		cache.New(counting, cache.WithClock(clk.now), cache.WithSkew(60*time.Second)),
-		"", testTarget, nil,
+		"", testTarget, nil, false,
 	)
 
 	// Two requests for the same session, within the TTL → one exchange.
@@ -825,7 +904,7 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 
 	var auditBuf bytes.Buffer
 	mw := newMiddleware(cache.New(ex), "", testTarget,
-		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), true)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity(userToken)))
 
@@ -841,6 +920,8 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 	assert.NotContains(t, auditOut, claimsBlob, "the audit record must not contain the raw claims challenge")
 	assert.NotContains(t, auditOut, userToken)
 	assert.NotContains(t, auditOut, clientSecret)
+	assert.NotContains(t, auditOut, "configuration change made by your administrator",
+		"the provider's free-text description does not belong in the audit event")
 
 	// The audit Extra carries exactly the expected safe keys — locking the record
 	// shape so a future change that widened it (e.g. dumping the claims blob or
@@ -861,7 +942,7 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 		gotKeys = append(gotKeys, k)
 	}
 	assert.ElementsMatch(t,
-		[]string{"reason", "oauth_error", "description", "http_status", "claims_challenge_present"},
+		[]string{"reason", "oauth_error", "http_status", "claims_challenge_present"},
 		gotKeys)
 	assert.Equal(t, "interaction_required", record.Metadata.Extra["reason"])
 	assert.Equal(t, true, record.Metadata.Extra["claims_challenge_present"])

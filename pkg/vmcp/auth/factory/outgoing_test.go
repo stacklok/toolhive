@@ -4,13 +4,18 @@
 package factory
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive-core/env"
+	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
@@ -214,4 +219,77 @@ func TestNewOutgoingAuthRegistry(t *testing.T) {
 				"strategy type %s should have name %s", tc.strategyType, tc.expectedName)
 		}
 	})
+}
+
+// TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit proves the registry
+// hands the audit setting to the OBO strategy: its conditional-access event is
+// written to the given logger when audit is enabled, and not otherwise.
+func TestNewOutgoingAuthRegistry_OBOAuditFollowsWithAudit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		opts      func(*slog.Logger) []OutgoingAuthOption
+		wantEvent bool
+	}{
+		{
+			name:      "audit enabled",
+			opts:      func(l *slog.Logger) []OutgoingAuthOption { return []OutgoingAuthOption{WithAudit(l, true)} },
+			wantEvent: true,
+		},
+		{
+			name: "audit disabled",
+			opts: func(l *slog.Logger) []OutgoingAuthOption { return []OutgoingAuthOption{WithAudit(l, false)} },
+		},
+		{
+			name: "no option",
+			opts: func(*slog.Logger) []OutgoingAuthOption { return nil },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+			}))
+			t.Cleanup(entra.Close)
+
+			var auditBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			registry, err := NewOutgoingAuthRegistry(t.Context(), &env.OSReader{}, tt.opts(logger)...)
+			require.NoError(t, err)
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": "oid-1"}},
+				Token:         "user-token",
+			}
+			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
+				http.MethodGet, "http://backend.example/mcp", nil)
+			require.NoError(t, err)
+
+			err = strategy.Authenticate(req.Context(), req, &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeOBO,
+				OBO: &authtypes.OBOConfig{
+					TokenURL:     entra.URL + "/tenant/oauth2/v2.0/token",
+					ClientID:     "client-id",
+					ClientSecret: "client-secret",
+					Scopes:       []string{"api://backend/.default"},
+				},
+			})
+
+			require.Error(t, err)
+			if tt.wantEvent {
+				assert.Contains(t, auditBuf.String(), "obo_token_exchange")
+				assert.Contains(t, auditBuf.String(), "oid-1")
+			} else {
+				assert.Empty(t, auditBuf.String())
+			}
+		})
+	}
 }

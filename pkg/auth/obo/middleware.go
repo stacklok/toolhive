@@ -102,7 +102,7 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 		return fmt.Errorf("obo middleware: %w", err)
 	}
 
-	mw := newMiddleware(exchanger, params.SubjectTokenProviderName, params.ExchangeTarget(), nil)
+	mw := newMiddleware(exchanger, params.SubjectTokenProviderName, params.ExchangeTarget(), nil, auditEnabled(runner))
 	runner.AddMiddleware(config.Type, mw)
 	return nil
 }
@@ -135,13 +135,32 @@ type middleware struct {
 	providerName   string
 	exchangeTarget string
 	auditLogger    *slog.Logger
+	auditEnabled   bool
+}
+
+// auditConfigured is implemented by the runner configuration that reports
+// whether the runner has audit configured, the setting that adds its audit
+// middleware to the chain.
+type auditConfigured interface {
+	AuditEnabled() bool
+}
+
+// auditEnabled reports whether the runner has audit configured. A runner
+// configuration that cannot say counts as not configured, so the middleware
+// writes no audit event.
+func auditEnabled(runner types.MiddlewareRunner) bool {
+	reporter, ok := runner.GetConfig().(auditConfigured)
+	return ok && reporter.AuditEnabled()
 }
 
 // newMiddleware constructs the middleware from an already-built Exchanger. An
 // empty providerName selects the inbound-token source; a non-empty one selects
-// that upstream provider's token. A nil auditLogger gets the default JSON
-// audit logger.
-func newMiddleware(exchanger exchange.Exchanger, providerName, exchangeTarget string, auditLogger *slog.Logger) *middleware {
+// that upstream provider's token. The middleware writes its audit event only
+// when auditEnabled is set; a nil auditLogger gets the default JSON audit
+// logger.
+func newMiddleware(
+	exchanger exchange.Exchanger, providerName, exchangeTarget string, auditLogger *slog.Logger, auditEnabled bool,
+) *middleware {
 	if auditLogger == nil {
 		auditLogger = audit.NewAuditLogger(nil)
 	}
@@ -150,6 +169,7 @@ func newMiddleware(exchanger exchange.Exchanger, providerName, exchangeTarget st
 		providerName:   providerName,
 		exchangeTarget: exchangeTarget,
 		auditLogger:    auditLogger,
+		auditEnabled:   auditEnabled,
 	}
 }
 
@@ -284,8 +304,11 @@ func (m *middleware) writeExchangeError(w http.ResponseWriter, r *http.Request, 
 }
 
 // auditInteractionRequired emits the audit record for a fail-fast
-// conditional-access or claims challenge.
+// conditional-access or claims challenge, when audit is enabled.
 func (m *middleware) auditInteractionRequired(r *http.Request, err error) {
+	if !m.auditEnabled {
+		return
+	}
 	identity, _ := auth.IdentityFromContext(r.Context())
 	event := NewInteractionRequiredAuditEvent(
 		audit.EventSource{Type: audit.SourceTypeNetwork, Value: clientAddr(r)},

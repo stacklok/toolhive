@@ -120,6 +120,36 @@ func TestRunner_SetPrometheusHandler(t *testing.T) {
 	assert.NotNil(t, runner.prometheusHandler)
 }
 
+// TestRunner_GetConfig_ReportsAuditEnabled verifies the configuration a runner
+// hands to its middleware says whether audit is configured, the same setting
+// that adds the audit middleware to the chain.
+func TestRunner_GetConfig_ReportsAuditEnabled(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		auditConfig *audit.Config
+		want        bool
+	}{
+		{name: "audit configured", auditConfig: &audit.Config{}, want: true},
+		{name: "audit not configured", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			runConfig := NewRunConfig()
+			runConfig.AuditConfig = tt.auditConfig
+			runner := NewRunner(runConfig, statusesmocks.NewMockStatusManager(gomock.NewController(t)))
+
+			reporter, ok := runner.GetConfig().(interface{ AuditEnabled() bool })
+			require.True(t, ok, "the runner configuration reports whether audit is configured")
+			assert.Equal(t, tt.want, reporter.AuditEnabled())
+		})
+	}
+}
+
 func TestRunner_GetConfig(t *testing.T) {
 	t.Parallel()
 

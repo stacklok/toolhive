@@ -126,7 +126,7 @@ func serve(t *testing.T, mw *middleware, req *http.Request) (*httptest.ResponseR
 // token — the inbound-mode subject source.
 func inboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject, Claims: map[string]any{"oid": testOID}},
+		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject, Claims: map[string]any{"oid": testOID, "iss": testIssuer}},
 		Token:         token,
 	}
 }
@@ -362,7 +362,7 @@ func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
 	require.NoError(t, json.Unmarshal(lines[0], &event))
 	assert.Equal(t, AuditEventType, event["type"])
 	assert.Equal(t, "denied", event["outcome"])
-	assert.Equal(t, map[string]any{"user_id": testOID, "principal_kind": "user"}, event["subjects"])
+	assert.Equal(t, map[string]any{"user_id": testOID, "issuer": testIssuer, "principal_kind": "user"}, event["subjects"])
 
 	require.NoError(t, audit.ReopenLogFile(logFile), "the middleware holds the log file open")
 	require.NoError(t, installed.Close())

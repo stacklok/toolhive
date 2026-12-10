@@ -32,6 +32,7 @@ const (
 	oboTestClientID = "client-123"
 	oboTestSubject  = "user-123"
 	oboTestOID      = "00000000-0000-0000-0000-0000000000b2"
+	oboTestIssuer   = "https://login.microsoftonline.com/contoso.onmicrosoft.com/v2.0"
 	oboTestScope    = "api://backend/.default"
 )
 
@@ -95,8 +96,10 @@ func validOBOStrategy() *authtypes.BackendAuthStrategy {
 // oboInboundIdentity returns an Identity carrying token as the inbound subject.
 func oboInboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: oboTestSubject, Claims: map[string]any{"oid": oboTestOID}},
-		Token:         token,
+		PrincipalInfo: auth.PrincipalInfo{
+			Subject: oboTestSubject, Claims: map[string]any{"oid": oboTestOID, "iss": oboTestIssuer},
+		},
+		Token: token,
 	}
 }
 
@@ -392,6 +395,7 @@ func TestOBOAuthenticate_ConditionalAccess_FailsFastWithAudit(t *testing.T) {
 	assert.Contains(t, out, "interaction_required")
 	assert.Contains(t, out, oboAuditComponent, "the audit source is local to this outgoing-auth component")
 	assert.Contains(t, out, oboTestOID, "the audit record identifies the denied user by object id")
+	assert.Contains(t, out, oboTestIssuer, "the audit record names the issuer of the object id")
 	assert.NotContains(t, out, "AADSTS50076", "the provider's free-text description is not recorded")
 	assert.NotContains(t, out, userToken, "the audit record must not contain the user token")
 	assert.NotContains(t, out, claims, "the audit record must not contain the raw claims challenge")
@@ -442,8 +446,10 @@ func TestOBOAuthenticate_ConditionalAccess_AuditIssuerFollowsTokenURL(t *testing
 			assert.Contains(t, auditBuf.String(), obo.AuditEventType, "the event is written either way")
 			if tt.wantUserID {
 				assert.Contains(t, auditBuf.String(), oboTestOID)
+				assert.Contains(t, auditBuf.String(), `"issuer":"`+tt.issuer+`"`, "the issuer of the upstream_subject claim")
 			} else {
 				assert.NotContains(t, auditBuf.String(), oboTestOID)
+				assert.NotContains(t, auditBuf.String(), `"issuer"`, "no issuer without a user_id")
 			}
 		})
 	}

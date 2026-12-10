@@ -655,7 +655,10 @@ func redirectStdout(t *testing.T) func() string {
 //
 //nolint:paralleltest // Redirects os.Stdout.
 func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
-	const objectID = "00000000-0000-0000-0000-0000000000e5"
+	const (
+		objectID = "00000000-0000-0000-0000-0000000000e5"
+		issuer   = "https://login.microsoftonline.com/tenant-id/v2.0"
+	)
 
 	tests := []struct {
 		name       string
@@ -708,7 +711,7 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
 			require.NoError(t, err)
 			identity := &auth.Identity{
-				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID}},
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "iss": issuer}},
 				Token:         "user-token",
 			}
 			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
@@ -730,6 +733,7 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 			if tt.wantStdout {
 				assert.Contains(t, out, obo.AuditEventType)
 				assert.Contains(t, out, objectID)
+				assert.Contains(t, out, `"issuer":"`+issuer+`"`)
 			} else {
 				assert.Empty(t, out)
 			}
@@ -739,6 +743,7 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 				require.NoError(t, readErr)
 				assert.Contains(t, string(data), obo.AuditEventType)
 				assert.Contains(t, string(data), objectID)
+				assert.Contains(t, string(data), `"issuer":"`+issuer+`"`)
 			} else {
 				assert.ErrorIs(t, readErr, os.ErrNotExist, "no event reaches a log file it is not written to")
 			}

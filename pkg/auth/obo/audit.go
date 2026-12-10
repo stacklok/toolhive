@@ -34,6 +34,12 @@ const (
 	// maxDisplayNameLen bounds the display name an event records, in characters.
 	maxDisplayNameLen = 256
 
+	// maxIssuerLen bounds the issuer an event records, in characters.
+	maxIssuerLen = 256
+
+	// issClaim is the claim that holds the issuer of a token.
+	issClaim = "iss"
+
 	// otherOAuthError is recorded for an OAuth error code that the exchanger
 	// does not classify, so the audit event never holds a value the provider
 	// chose.
@@ -148,19 +154,28 @@ func boundedOAuthError(code string) string {
 //     the value of its upstream_subject claim when that claim is keyed on oid
 //     and issued by expectedIssuer. An object id is a GUID, recorded in lower
 //     case, so any other value is not recorded;
+//   - issuer, the issuer whose tenant the object id belongs to, recorded only
+//     with a user_id: the iss claim of the token that holds the oid, or the iss
+//     of the upstream_subject claim. An object id is unique only within its
+//     tenant, so the issuer and user_id together identify the user. An absent
+//     or empty issuer, or one that is not a string, is not recorded, and a
+//     recorded one is cut to maxIssuerLen characters;
 //   - user, the display name the audit middleware uses, cut to
 //     maxDisplayNameLen characters.
 //
 // The sub claim is not recorded: Entra issues a different sub for each
 // application, so it does not identify the user across them. An identity with
-// no object id still gets an event, without a user_id.
+// no object id still gets an event, without a user_id or issuer.
 func auditSubjects(identity *auth.Identity, expectedIssuer string) map[string]string {
 	if identity == nil {
 		return nil
 	}
 	subjects := map[string]string{coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindUser)}
-	if oid := entraObjectID(identity, expectedIssuer); oid != "" {
+	if oid, issuer := entraObjectID(identity, expectedIssuer); oid != "" {
 		subjects[audit.SubjectKeyUserID] = oid
+		if issuer != "" {
+			subjects[coreaudit.SubjectKeyIssuer] = truncate(issuer, maxIssuerLen)
+		}
 	}
 	if name := displayName(identity); name != "" {
 		subjects[audit.SubjectKeyUser] = truncate(name, maxDisplayNameLen)
@@ -168,13 +183,23 @@ func auditSubjects(identity *auth.Identity, expectedIssuer string) map[string]st
 	return subjects
 }
 
-// entraObjectID returns the identity's Entra object id, or "" when it has none
-// or the value is not a GUID. An oid claim takes precedence over upstream_subject.
-func entraObjectID(identity *auth.Identity, expectedIssuer string) string {
-	if oid, ok := identity.Claims[oidClaim].(string); ok && oid != "" {
-		return validObjectID(oid)
+// entraObjectID returns the identity's Entra object id and the issuer it belongs
+// to, or "" for the id when the identity has none or the value is not a GUID (the
+// issuer is then "" too). An oid claim takes precedence over upstream_subject.
+// For an oid claim the issuer is the token's iss claim, "" when it has none.
+func entraObjectID(identity *auth.Identity, expectedIssuer string) (oid, issuer string) {
+	if claim, ok := identity.Claims[oidClaim].(string); ok && claim != "" {
+		if oid = validObjectID(claim); oid == "" {
+			return "", ""
+		}
+		issuer, _ = identity.Claims[issClaim].(string)
+		return oid, issuer
 	}
-	return validObjectID(upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer))
+	value, iss := upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer)
+	if oid = validObjectID(value); oid == "" {
+		return "", ""
+	}
+	return oid, iss
 }
 
 // validObjectID returns value in lower case when it is a GUID in its canonical
@@ -192,25 +217,25 @@ func validObjectID(value string) string {
 }
 
 // upstreamObjectID returns the value of an upstream_subject claim, which holds
-// {iss, claim, value}, when it is keyed on the oid claim and issued by
-// expectedIssuer, and "" otherwise (including when expectedIssuer is empty). It
-// reads both the decoded JSON form and a string map, the two forms a claims map
-// holds. Issuers are compared without a trailing slash and without regard to
-// case.
-func upstreamObjectID(raw any, expectedIssuer string) string {
-	var iss, claim, value string
+// {iss, claim, value}, and its iss, when the claim is keyed on the oid claim and
+// issued by expectedIssuer, and "" for both otherwise (including when
+// expectedIssuer is empty). It reads both the decoded JSON form and a string map,
+// the two forms a claims map holds. Issuers are compared without a trailing slash
+// and without regard to case.
+func upstreamObjectID(raw any, expectedIssuer string) (value, iss string) {
+	var claim string
 	switch m := raw.(type) {
 	case map[string]any:
-		iss, _ = m["iss"].(string)
+		iss, _ = m[issClaim].(string)
 		claim, _ = m["claim"].(string)
 		value, _ = m["value"].(string)
 	case map[string]string:
-		iss, claim, value = m["iss"], m["claim"], m["value"]
+		iss, claim, value = m[issClaim], m["claim"], m["value"]
 	}
 	if claim != oidClaim || !sameIssuer(iss, expectedIssuer) {
-		return ""
+		return "", ""
 	}
-	return value
+	return value, iss
 }
 
 // sameIssuer reports whether two issuer URLs are the same issuer, and false when

@@ -48,8 +48,8 @@ func TestNewInteractionRequiredAuditEvent(t *testing.T) {
 		"http_status":              http.StatusBadRequest,
 		"claims_challenge_present": true,
 	}
-	withOID := identityWithClaims(map[string]any{"oid": testOID})
-	wantUser := map[string]string{"principal_kind": "user", "user_id": testOID}
+	withOID := identityWithClaims(map[string]any{"oid": testOID, "iss": testIssuer})
+	wantUser := map[string]string{"principal_kind": "user", "user_id": testOID, "issuer": testIssuer}
 
 	tests := []struct {
 		name         string
@@ -102,7 +102,9 @@ func TestNewInteractionRequiredAuditEvent(t *testing.T) {
 func TestNewInteractionRequiredAuditEvent_UserIDFromOID(t *testing.T) {
 	t.Parallel()
 
-	identity := identityWithClaims(map[string]any{"oid": testOID, "preferred_username": "ada@example.com"})
+	identity := identityWithClaims(map[string]any{
+		"oid": testOID, "iss": testIssuer, "preferred_username": "ada@example.com",
+	})
 	identity.Name = "Ada Lovelace"
 
 	event := NewInteractionRequiredAuditEvent(
@@ -110,6 +112,7 @@ func TestNewInteractionRequiredAuditEvent_UserIDFromOID(t *testing.T) {
 
 	assert.Equal(t, map[string]string{
 		"user_id":        testOID,
+		"issuer":         testIssuer,
 		"principal_kind": "user",
 		"user":           "Ada Lovelace",
 	}, event.Subjects)
@@ -162,6 +165,11 @@ func TestNewInteractionRequiredAuditEvent_UserIDFromUpstreamSubject(t *testing.T
 
 			assert.Equal(t, tt.wantUserID, event.Subjects["user_id"])
 			assert.Equal(t, "user", event.Subjects["principal_kind"])
+			if tt.wantUserID != "" {
+				assert.Equal(t, testIssuer, event.Subjects["issuer"], "the issuer of the upstream_subject claim")
+			} else {
+				assert.NotContains(t, event.Subjects, "issuer")
+			}
 		})
 	}
 }
@@ -184,13 +192,21 @@ func TestNewInteractionRequiredAuditEvent_UpstreamSubjectIssuerMustMatch(t *test
 		claims         map[string]any
 		expectedIssuer string
 		wantUserID     string
+		wantIssuer     string
 	}{
-		{name: "matching issuer", claims: claim(testIssuer), expectedIssuer: testIssuer, wantUserID: testOID},
+		{
+			name:           "matching issuer",
+			claims:         claim(testIssuer),
+			expectedIssuer: testIssuer,
+			wantUserID:     testOID,
+			wantIssuer:     testIssuer,
+		},
 		{
 			name:           "matching issuer with a trailing slash and another case",
 			claims:         claim("HTTPS://login.microsoftonline.com/tenant-id/v2.0/"),
 			expectedIssuer: testIssuer,
 			wantUserID:     testOID,
+			wantIssuer:     "HTTPS://login.microsoftonline.com/tenant-id/v2.0/",
 		},
 		{
 			name:           "issuer of another tenant",
@@ -224,8 +240,135 @@ func TestNewInteractionRequiredAuditEvent_UpstreamSubjectIssuerMustMatch(t *test
 			assert.Equal(t, audit.OutcomeDenied, event.Outcome)
 			assert.Equal(t, "user", event.Subjects["principal_kind"])
 			assert.Equal(t, tt.wantUserID, event.Subjects["user_id"])
+			if tt.wantIssuer == "" {
+				assert.NotContains(t, event.Subjects, "issuer")
+			} else {
+				assert.Equal(t, tt.wantIssuer, event.Subjects["issuer"], "the issuer of the upstream_subject claim")
+			}
 		})
 	}
+}
+
+// TestNewInteractionRequiredAuditEvent_IssuerAccompaniesUserID verifies the event
+// records the issuer whose tenant the object id belongs to, exactly with the
+// user_id: the token's iss for an oid claim, the claim's iss for upstream_subject,
+// and no issuer when there is no user_id or the issuer is absent, empty or not a
+// string.
+func TestNewInteractionRequiredAuditEvent_IssuerAccompaniesUserID(t *testing.T) {
+	t.Parallel()
+
+	longIssuer := "https://login.microsoftonline.com/" + strings.Repeat("a", 400) + "/v2.0"
+	upstream := func(iss any) map[string]any {
+		return map[string]any{claimnames.UpstreamSubjectKey: map[string]any{
+			"iss": iss, "claim": "oid", "value": testOID,
+		}}
+	}
+	tests := []struct {
+		name           string
+		claims         map[string]any
+		expectedIssuer string
+		want           map[string]string
+	}{
+		{
+			name:   "oid claim with the token's iss",
+			claims: map[string]any{"oid": testOID, "iss": testIssuer},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID, "issuer": testIssuer},
+		},
+		{
+			name:           "upstream_subject claim with its iss",
+			claims:         upstream(testIssuer),
+			expectedIssuer: testIssuer,
+			want:           map[string]string{"principal_kind": "user", "user_id": testOID, "issuer": testIssuer},
+		},
+		{
+			name:   "oid claim without iss",
+			claims: map[string]any{"oid": testOID},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID},
+		},
+		{
+			name:   "oid claim with an empty iss",
+			claims: map[string]any{"oid": testOID, "iss": ""},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID},
+		},
+		{
+			name:   "oid claim with an iss that is not a string",
+			claims: map[string]any{"oid": testOID, "iss": 42},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID},
+		},
+		{
+			name:   "oid claim with an iss that is a list",
+			claims: map[string]any{"oid": testOID, "iss": []string{testIssuer}},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID},
+		},
+		{
+			name:   "iss without an oid",
+			claims: map[string]any{"iss": testIssuer},
+			want:   map[string]string{"principal_kind": "user"},
+		},
+		{
+			name:   "oid that is not a GUID records no issuer",
+			claims: map[string]any{"oid": "oid-1", "iss": testIssuer},
+			want:   map[string]string{"principal_kind": "user"},
+		},
+		{
+			name:   "oid of the wrong type records no issuer",
+			claims: map[string]any{"oid": 42, "iss": testIssuer},
+			want:   map[string]string{"principal_kind": "user"},
+		},
+		{
+			name:           "upstream_subject value that is not a GUID records no issuer",
+			claims:         map[string]any{claimnames.UpstreamSubjectKey: map[string]any{"iss": testIssuer, "claim": "oid", "value": "obj-1"}},
+			expectedIssuer: testIssuer,
+			want:           map[string]string{"principal_kind": "user"},
+		},
+		{
+			name:           "upstream_subject iss that is not a string",
+			claims:         upstream(42),
+			expectedIssuer: testIssuer,
+			want:           map[string]string{"principal_kind": "user"},
+		},
+		{
+			name:   "over-long iss on an oid claim is cut",
+			claims: map[string]any{"oid": testOID, "iss": longIssuer},
+			want:   map[string]string{"principal_kind": "user", "user_id": testOID, "issuer": longIssuer[:256]},
+		},
+		{
+			name:           "over-long upstream_subject iss is cut",
+			claims:         upstream(longIssuer),
+			expectedIssuer: longIssuer,
+			want:           map[string]string{"principal_kind": "user", "user_id": testOID, "issuer": longIssuer[:256]},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var opts []AuditEventOption
+			if tt.expectedIssuer != "" {
+				opts = append(opts, WithExpectedIssuer(tt.expectedIssuer))
+			}
+			event := NewInteractionRequiredAuditEvent(
+				audit.EventSource{Type: audit.SourceTypeLocal, Value: "c"}, "c",
+				identityWithClaims(tt.claims), testTarget, nil, opts...)
+
+			assert.Equal(t, tt.want, event.Subjects)
+		})
+	}
+}
+
+// TestEntraObjectID_IssuerOnlyWithAnObjectID verifies the issuer returned with an
+// object id is empty whenever the object id is.
+func TestEntraObjectID_IssuerOnlyWithAnObjectID(t *testing.T) {
+	t.Parallel()
+
+	oid, issuer := entraObjectID(identityWithClaims(map[string]any{"oid": "oid-1", "iss": testIssuer}), testIssuer)
+	assert.Empty(t, oid)
+	assert.Empty(t, issuer)
+
+	oid, issuer = entraObjectID(identityWithClaims(map[string]any{"oid": testOID, "iss": testIssuer}), testIssuer)
+	assert.Equal(t, testOID, oid)
+	assert.Equal(t, testIssuer, issuer)
 }
 
 // TestNewInteractionRequiredAuditEvent_OIDNeedsNoIssuer verifies an oid claim on

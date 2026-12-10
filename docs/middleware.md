@@ -730,13 +730,20 @@ conditional-access or claims challenge, with outcome `denied`:
   issues the tokens: a tenant named by a domain name, `common` or
   `organizations`, or a token URL behind a path-prefixed gateway, derives an
   issuer that no token carries, so such a token gets no `user_id` from
-  `upstream_subject`. `subjects.principal_kind` is `user`, and `subjects.user` is
-  the display name, cut to 256 characters, when the identity has one. The `sub`
-  claim is not recorded, because Entra issues a different `sub` to each
-  application. An identity with no object id is still recorded, without a
-  `user_id`. The audit middleware's events for the same request name the user by
-  the token's `sub`, so `user_id` differs between the two event types for one
-  user.
+  `upstream_subject`.
+- `subjects.issuer` is the issuer whose tenant the `user_id` belongs to, and is
+  recorded only together with a `user_id`: the `iss` claim of the token that
+  holds the `oid`, or the `iss` of the `upstream_subject` claim. An object id is
+  unique only within its tenant (a guest user has a different `oid` in each
+  tenant), so `issuer` and `user_id` together identify the user. A token with no
+  `iss` claim, an empty one, or one that is not a string gets no `issuer`, and
+  the value is cut to 256 characters.
+- `subjects.principal_kind` is `user`, and `subjects.user` is the display name,
+  cut to 256 characters, when the identity has one. The `sub` claim is not
+  recorded, because Entra issues a different `sub` to each application. An
+  identity with no object id is still recorded, without a `user_id` or `issuer`.
+  The audit middleware's events for the same request name the user by the
+  token's `sub`, so `user_id` differs between the two event types for one user.
 - `metadata.extra` holds `reason` (`interaction_required`), `http_status`,
   `claims_challenge_present`, and `oauth_error`, which is one of
   `interaction_required`, `invalid_grant`, `invalid_client` and

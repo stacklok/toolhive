@@ -23,7 +23,7 @@ import (
 
 // CIMD discovery must not skip a usable metadata document in search of a DCR
 // endpoint. The existing DCR entry point retains its opposite preference.
-func TestFetchCIMDAuthorizationServerMetadataDoesNotPreferDCR(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDDoesNotPreferDCR(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
@@ -45,7 +45,7 @@ func TestFetchCIMDAuthorizationServerMetadataDoesNotPreferDCR(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	metadata, err := FetchCIMDAuthorizationServerMetadata(context.Background(), issuer, server.Client(), false)
+	metadata, err := DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, server.Client(), false)
 	require.NoError(t, err)
 	require.Equal(t, issuer+"/cimd-token", metadata.TokenEndpoint)
 	require.True(t, metadata.ClientIDMetadataDocumentSupported)
@@ -57,7 +57,7 @@ func TestFetchCIMDAuthorizationServerMetadataDoesNotPreferDCR(t *testing.T) {
 	require.Equal(t, issuer+"/dcr-token", legacy.TokenEndpoint, "existing DCR discovery must retain its preference")
 }
 
-func TestFetchCIMDAuthorizationServerMetadataFromURL(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDFromURL(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
@@ -93,7 +93,7 @@ func TestFetchCIMDAuthorizationServerMetadataFromURL(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(tc.body(issuer)))
 			})
-			metadata, err := FetchCIMDAuthorizationServerMetadataFromURL(
+			metadata, err := DiscoverUpstreamMetadataForCIMDFromURL(
 				context.Background(), server.URL+"/explicit-metadata", issuer, server.Client(), false)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
@@ -108,7 +108,98 @@ func TestFetchCIMDAuthorizationServerMetadataFromURL(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataHTTPPolicy(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDIssuerCompatibility(t *testing.T) {
+	t.Parallel()
+	for _, fromURL := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit URL=%t", fromURL), func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name           string
+				configuredPath string
+				documentPath   string
+				wantError      bool
+			}{
+				{name: "origin document adds slash", documentPath: "/"},
+				{name: "origin document omits slash", configuredPath: "/"},
+				{name: "tenant document adds slash", configuredPath: "/tenant", documentPath: "/tenant/", wantError: true},
+				{name: "tenant document omits slash", configuredPath: "/tenant/", documentPath: "/tenant", wantError: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					server := httptest.NewServer(http.NotFoundHandler())
+					t.Cleanup(server.Close)
+					documentIssuer := server.URL + tc.documentPath
+					server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						writeJSONMetadata(w, AuthorizationServerMetadata{
+							Issuer: documentIssuer, ClientIDMetadataDocumentSupported: true,
+						})
+					})
+					issuer := server.URL + tc.configuredPath
+					var md *AuthorizationServerMetadata
+					var err error
+					if fromURL {
+						md, err = DiscoverUpstreamMetadataForCIMDFromURL(
+							context.Background(), server.URL+"/metadata", issuer, server.Client(), false)
+					} else {
+						md, err = DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, server.Client(), false)
+					}
+					if tc.wantError {
+						require.ErrorContains(t, err, "issuer mismatch")
+						require.Nil(t, md)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, documentIssuer, md.Issuer, "preserve the issuer spelling supplied by the primary document")
+				})
+			}
+		})
+	}
+}
+
+func TestDiscoverUpstreamMetadataForCIMDSupplementsRootIssuer(t *testing.T) {
+	t.Parallel()
+	for _, trailingSlash := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configured trailing slash=%t", trailingSlash), func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(server.Close)
+			issuer := server.URL
+			otherSpelling := server.URL + "/"
+			if trailingSlash {
+				issuer, otherSpelling = otherSpelling, issuer
+			}
+			var requests atomic.Int32
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch r.URL.Path {
+				case WellKnownOAuthServerPath:
+					writeJSONMetadata(w, AuthorizationServerMetadata{
+						Issuer: issuer, AuthorizationEndpoint: server.URL + "/authorize-primary",
+						TokenEndpoint: server.URL + "/token-primary", CodeChallengeMethodsSupported: []string{PKCEMethodS256},
+					})
+				case WellKnownOIDCPath:
+					writeJSONMetadata(w, AuthorizationServerMetadata{
+						Issuer: otherSpelling, AuthorizationEndpoint: server.URL + "/authorize-secondary",
+						TokenEndpoint: server.URL + "/token-secondary", CodeChallengeMethodsSupported: []string{"plain"},
+						ClientIDMetadataDocumentSupported: true,
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			md, err := DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, server.Client(), false)
+			require.NoError(t, err)
+			require.True(t, md.ClientIDMetadataDocumentSupported)
+			require.Equal(t, issuer, md.Issuer)
+			require.Equal(t, server.URL+"/authorize-primary", md.AuthorizationEndpoint)
+			require.Equal(t, server.URL+"/token-primary", md.TokenEndpoint)
+			require.Equal(t, []string{PKCEMethodS256}, md.CodeChallengeMethodsSupported)
+			require.EqualValues(t, 2, requests.Load())
+		})
+	}
+}
+
+func TestDiscoverUpstreamMetadataForCIMDHTTPPolicy(t *testing.T) {
 	t.Parallel()
 	client := &http.Client{Transport: errSentinelTransport{}}
 	for _, entry := range []struct {
@@ -116,10 +207,10 @@ func TestFetchCIMDAuthorizationServerMetadataHTTPPolicy(t *testing.T) {
 		fetch func(string, bool) (*AuthorizationServerMetadata, error)
 	}{
 		{name: "candidate discovery", fetch: func(issuer string, insecure bool) (*AuthorizationServerMetadata, error) {
-			return FetchCIMDAuthorizationServerMetadata(context.Background(), issuer, client, insecure)
+			return DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, client, insecure)
 		}},
 		{name: "exact discovery URL", fetch: func(issuer string, insecure bool) (*AuthorizationServerMetadata, error) {
-			return FetchCIMDAuthorizationServerMetadataFromURL(
+			return DiscoverUpstreamMetadataForCIMDFromURL(
 				context.Background(), issuer+"/metadata", issuer, client, insecure)
 		}},
 	} {
@@ -153,7 +244,7 @@ func TestFetchCIMDAuthorizationServerMetadataHTTPPolicy(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataCandidateSelection(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDCandidateSelection(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
@@ -175,6 +266,8 @@ func TestFetchCIMDAuthorizationServerMetadataCandidateSelection(t *testing.T) {
 		{name: "missing alternatives permit a negative capability result", statuses: []int{200, 404, 404}},
 		{name: "supplementary server error cannot imply DCR", statuses: []int{200, 503, 404}, wantError: true},
 		{name: "supplementary rate limit cannot imply DCR", statuses: []int{200, 429, 404}, wantError: true},
+		{name: "supplementary request timeout cannot imply DCR", statuses: []int{200, 408, 404}, wantError: true},
+		{name: "earlier request timeout cannot imply DCR", statuses: []int{408, 200, 404}, wantError: true},
 		{name: "earlier server error cannot imply DCR", statuses: []int{503, 200, 404}, wantError: true},
 		{name: "positive capability resolves earlier uncertainty", statuses: []int{503, 200},
 			flags: []bool{false, true}, wantPrimary: 1, wantFlag: true},
@@ -221,7 +314,7 @@ func TestFetchCIMDAuthorizationServerMetadataCandidateSelection(t *testing.T) {
 				writeJSONMetadata(w, md)
 			})
 
-			md, err := FetchCIMDAuthorizationServerMetadata(context.Background(), issuer, server.Client(), false)
+			md, err := DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, server.Client(), false)
 			if tc.wantError {
 				require.Error(t, err)
 				require.Nil(t, md)
@@ -241,7 +334,75 @@ func TestFetchCIMDAuthorizationServerMetadataCandidateSelection(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataSupplementaryTimeout(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDSkipsRefusedRedirect(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		target           string
+		checkRedirect    func(*http.Request, []*http.Request) error
+		wantLastResponse bool
+	}{
+		{name: "scheme", target: "http://idp.example.com/refused-target"},
+		{name: "caller", target: "/refused-target", checkRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("caller rejected redirect")
+		}},
+		{name: "redirect limit", target: "/redirect-loop"},
+		{name: "last response", target: "/refused-target", wantLastResponse: true,
+			checkRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewTLSServer(http.NotFoundHandler())
+			t.Cleanup(server.Close)
+			issuer := server.URL + "/tenant"
+			var refusedRequests atomic.Int32
+			var finalLocationRequested atomic.Bool
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server/tenant":
+					writeJSONMetadata(w, AuthorizationServerMetadata{Issuer: issuer, TokenEndpoint: server.URL + "/primary-token"})
+				case "/.well-known/openid-configuration/tenant":
+					http.Redirect(w, r, tc.target, http.StatusFound)
+				case "/redirect-loop":
+					http.Redirect(w, r, "/redirect-loop", http.StatusFound)
+				case "/refused-target":
+					refusedRequests.Add(1)
+					http.Error(w, "redirect target must not be requested", http.StatusInternalServerError)
+				case "/tenant/.well-known/openid-configuration":
+					finalLocationRequested.Store(true)
+					http.NotFound(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			client := server.Client()
+			transport := client.Transport
+			client.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Scheme == "http" {
+					refusedRequests.Add(1)
+					return nil, errSentinelTransportFailure
+				}
+				return transport.RoundTrip(r)
+			})
+			client.CheckRedirect = tc.checkRedirect
+			md, err := DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, client, false)
+			require.NoError(t, err, "a permanent redirect refusal must not leave CIMD support temporarily unknown")
+			require.NotNil(t, md)
+			require.False(t, md.ClientIDMetadataDocumentSupported)
+			require.Equal(t, server.URL+"/primary-token", md.TokenEndpoint)
+			require.True(t, finalLocationRequested.Load(), "discovery must continue after a refused redirect")
+			require.Zero(t, refusedRequests.Load(), "a refused target must not receive a request")
+			if tc.wantLastResponse {
+				_, err = DiscoverUpstreamMetadataForCIMDFromURL(context.Background(),
+					server.URL+"/.well-known/openid-configuration/tenant", issuer, client, false)
+				require.ErrorContains(t, err, "HTTP 302", "ErrUseLastResponse must preserve Go's response-returning behavior")
+				require.NotErrorIs(t, err, http.ErrUseLastResponse)
+			}
+		})
+	}
+}
+
+func TestDiscoverUpstreamMetadataForCIMDSupplementaryTimeout(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
@@ -259,12 +420,12 @@ func TestFetchCIMDAuthorizationServerMetadataSupplementaryTimeout(t *testing.T) 
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
-	md, err := FetchCIMDAuthorizationServerMetadata(ctx, issuer, server.Client(), false)
+	md, err := DiscoverUpstreamMetadataForCIMD(ctx, issuer, server.Client(), false)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Nil(t, md, "a partial lookup must not report unsupported CIMD")
 }
 
-func TestFetchCIMDAuthorizationServerMetadataPreservesEscapedTenant(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDPreservesEscapedTenant(t *testing.T) {
 	t.Parallel()
 	for _, tenant := range []string{"team%2Fblue", "team%252Fblue"} {
 		t.Run(tenant, func(t *testing.T) {
@@ -284,7 +445,7 @@ func TestFetchCIMDAuthorizationServerMetadataPreservesEscapedTenant(t *testing.T
 				}
 				http.NotFound(w, r)
 			})
-			md, err := FetchCIMDAuthorizationServerMetadata(context.Background(), issuer, server.Client(), false)
+			md, err := DiscoverUpstreamMetadataForCIMD(context.Background(), issuer, server.Client(), false)
 			require.NoError(t, err)
 			require.Equal(t, issuer, md.Issuer)
 			requestsMu.Lock()
@@ -298,7 +459,7 @@ func TestFetchCIMDAuthorizationServerMetadataPreservesEscapedTenant(t *testing.T
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataInputValidation(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDInputValidation(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name         string
@@ -326,10 +487,10 @@ func TestFetchCIMDAuthorizationServerMetadataInputValidation(t *testing.T) {
 			var md *AuthorizationServerMetadata
 			var err error
 			if tc.discoveryURL != "" {
-				md, err = FetchCIMDAuthorizationServerMetadataFromURL(
+				md, err = DiscoverUpstreamMetadataForCIMDFromURL(
 					context.Background(), tc.discoveryURL, tc.issuer, client, tc.insecure)
 			} else {
-				md, err = FetchCIMDAuthorizationServerMetadata(context.Background(), tc.issuer, client, tc.insecure)
+				md, err = DiscoverUpstreamMetadataForCIMD(context.Background(), tc.issuer, client, tc.insecure)
 			}
 			require.Error(t, err)
 			require.Nil(t, md)
@@ -338,7 +499,7 @@ func TestFetchCIMDAuthorizationServerMetadataInputValidation(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataEndpointPolicy(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDEndpointPolicy(t *testing.T) {
 	t.Parallel()
 	for _, field := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri"} {
 		t.Run(field, func(t *testing.T) {
@@ -365,7 +526,7 @@ func TestFetchCIMDAuthorizationServerMetadataEndpointPolicy(t *testing.T) {
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = fmt.Fprintf(w, `{"issuer":%q,%q:%q}`, server.URL, field, tc.endpoint)
 					})
-					md, err := FetchCIMDAuthorizationServerMetadataFromURL(
+					md, err := DiscoverUpstreamMetadataForCIMDFromURL(
 						context.Background(), server.URL+"/discovery", server.URL, server.Client(), tc.insecure)
 					if tc.wantError {
 						require.Error(t, err)
@@ -380,7 +541,7 @@ func TestFetchCIMDAuthorizationServerMetadataEndpointPolicy(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataExplicitDiscoveryQuery(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDExplicitDiscoveryQuery(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
@@ -388,13 +549,13 @@ func TestFetchCIMDAuthorizationServerMetadataExplicitDiscoveryQuery(t *testing.T
 		assert.Equal(t, "/metadata?p=signin%2Fblue", r.URL.RequestURI())
 		writeJSONMetadata(w, AuthorizationServerMetadata{Issuer: server.URL})
 	})
-	md, err := FetchCIMDAuthorizationServerMetadataFromURL(context.Background(),
+	md, err := DiscoverUpstreamMetadataForCIMDFromURL(context.Background(),
 		server.URL+"/metadata?p=signin%2Fblue", server.URL, server.Client(), false)
 	require.NoError(t, err)
 	require.Empty(t, md.JWKSURI, "plain OAuth2 discovery does not require OIDC keys")
 }
 
-func TestFetchCIMDAuthorizationServerMetadataRejectsRedirectDowngrade(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDRejectsRedirectDowngrade(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "http://idp.example.com/metadata?policy=blue", http.StatusFound)
@@ -410,14 +571,14 @@ func TestFetchCIMDAuthorizationServerMetadataRejectsRedirectDowngrade(t *testing
 		}
 		return transport.RoundTrip(r)
 	})
-	md, err := FetchCIMDAuthorizationServerMetadataFromURL(
+	md, err := DiscoverUpstreamMetadataForCIMDFromURL(
 		context.Background(), server.URL+"/metadata", server.URL, client, false)
 	require.Error(t, err)
 	require.Nil(t, md)
 	require.Zero(t, insecureRequests.Load(), "the redirected request must be rejected before sending it")
 }
 
-func TestFetchCIMDAuthorizationServerMetadataRedirectPolicy(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDRedirectPolicy(t *testing.T) {
 	t.Parallel()
 	for _, reject := range []bool{false, true} {
 		t.Run(fmt.Sprintf("caller rejects=%t", reject), func(t *testing.T) {
@@ -444,7 +605,7 @@ func TestFetchCIMDAuthorizationServerMetadataRedirectPolicy(t *testing.T) {
 			}
 			client := server.Client()
 			client.CheckRedirect = checkRedirect
-			md, err := FetchCIMDAuthorizationServerMetadataFromURL(
+			md, err := DiscoverUpstreamMetadataForCIMDFromURL(
 				context.Background(), server.URL+"/start", server.URL, client, false)
 			if reject {
 				require.ErrorIs(t, err, callerErr)
@@ -460,7 +621,7 @@ func TestFetchCIMDAuthorizationServerMetadataRedirectPolicy(t *testing.T) {
 	}
 }
 
-func TestFetchCIMDAuthorizationServerMetadataRedirectLimit(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDRedirectLimit(t *testing.T) {
 	t.Parallel()
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -469,7 +630,7 @@ func TestFetchCIMDAuthorizationServerMetadataRedirectLimit(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	client := server.Client()
-	md, err := FetchCIMDAuthorizationServerMetadataFromURL(
+	md, err := DiscoverUpstreamMetadataForCIMDFromURL(
 		context.Background(), server.URL+"/loop", server.URL, client, false)
 	require.Error(t, err)
 	require.Nil(t, md)
@@ -477,7 +638,7 @@ func TestFetchCIMDAuthorizationServerMetadataRedirectLimit(t *testing.T) {
 	require.Nil(t, client.CheckRedirect, "discovery must not install a policy on the caller's client")
 }
 
-func TestFetchCIMDAuthorizationServerMetadataClosesOversizedResponse(t *testing.T) {
+func TestDiscoverUpstreamMetadataForCIMDClosesOversizedResponse(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(server.Close)
@@ -502,7 +663,7 @@ func TestFetchCIMDAuthorizationServerMetadataClosesOversizedResponse(t *testing.
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	md, err := FetchCIMDAuthorizationServerMetadata(ctx, issuer, server.Client(), false)
+	md, err := DiscoverUpstreamMetadataForCIMD(ctx, issuer, server.Client(), false)
 	require.NoError(t, err, "oversized response cleanup must not prevent the next discovery attempt")
 	require.True(t, fallbackRequested.Load())
 	require.True(t, md.ClientIDMetadataDocumentSupported)

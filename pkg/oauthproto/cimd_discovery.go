@@ -16,25 +16,32 @@ import (
 	"strings"
 )
 
-var errCIMDDiscoveryUnavailable = errors.New("CIMD capability lookup unavailable")
+var (
+	errCIMDDiscoveryUnavailable = errors.New("CIMD capability lookup unavailable")
+	errCIMDRedirectRefused      = errors.New("CIMD discovery redirect refused")
+)
 
-// FetchCIMDAuthorizationServerMetadata discovers metadata in MCP order: OAuth
+// DiscoverUpstreamMetadataForCIMD discovers an upstream authorization server's
+// metadata so callers can decide whether to present a CIMD client ID. It does
+// not fetch a client ID metadata document. Discovery follows MCP order: OAuth
 // path insertion, OIDC path insertion, then OIDC path appending. Endpoints and
-// PKCE capabilities come from the first valid, exactly issuer-matching document.
-// If it lacks CIMD support, only ClientIDMetadataDocumentSupported may be
-// supplemented from another valid document with that same issuer.
+// PKCE capabilities come from the first valid issuer-matching document, using
+// IssuersEqual (which permits a trailing slash difference for origin-only
+// issuers). If it lacks CIMD support, only ClientIDMetadataDocumentSupported may
+// be supplemented from another valid document with the same issuer.
 //
 // A successful result need not advertise CIMD. Before using public-client CIMD,
 // callers must check that flag, S256 in CodeChallengeMethodsSupported, and the
 // presence of AuthorizationEndpoint and TokenEndpoint. A registration endpoint
-// is not required. If a transport, body-read, 429 or 5xx failure leaves CIMD
+// is not required. If a transport, body-read, 408, 429 or 5xx failure leaves CIMD
 // support unknown, discovery fails rather than enabling a transient DCR choice.
+// Refused redirects and other permanent failures allow the search to continue.
 //
 // client is required and must enforce the caller's CA and private-address policy.
 // A copy retains its transport and redirect restrictions; the supplied client is
 // never modified. insecureAllowHTTP permits development HTTP, alongside loopback
 // HTTP; it does not relax the HTTPS requirement for client metadata URLs.
-func FetchCIMDAuthorizationServerMetadata(
+func DiscoverUpstreamMetadataForCIMD(
 	ctx context.Context, issuer string, client *http.Client, insecureAllowHTTP bool,
 ) (*AuthorizationServerMetadata, error) {
 	policy := cimdDiscoveryPolicy{allowHTTP: insecureAllowHTTP}
@@ -74,12 +81,13 @@ func FetchCIMDAuthorizationServerMetadata(
 		issuer, errors.Join(attempts...))
 }
 
-// FetchCIMDAuthorizationServerMetadataFromURL fetches only the supplied discovery
-// URL, preserving its query parameters, and requires an exact expectedIssuer
-// match. Unlike candidate discovery, it does not supplement the CIMD flag from
-// other documents. It shares the client, URL security, timeout and caller
-// readiness requirements of FetchCIMDAuthorizationServerMetadata.
-func FetchCIMDAuthorizationServerMetadataFromURL(
+// DiscoverUpstreamMetadataForCIMDFromURL fetches upstream authorization server
+// metadata only from the supplied discovery URL, preserving query parameters.
+// It validates expectedIssuer with IssuersEqual, including its origin-only
+// trailing slash allowance. Unlike candidate discovery, it does not supplement
+// the CIMD flag from other documents. It shares the client, URL security,
+// timeout and caller readiness requirements of DiscoverUpstreamMetadataForCIMD.
+func DiscoverUpstreamMetadataForCIMDFromURL(
 	ctx context.Context, discoveryURL, expectedIssuer string, client *http.Client, insecureAllowHTTP bool,
 ) (*AuthorizationServerMetadata, error) {
 	policy := cimdDiscoveryPolicy{allowHTTP: insecureAllowHTTP}
@@ -145,13 +153,20 @@ func (p cimdDiscoveryPolicy) httpClient(client *http.Client) (*http.Client, erro
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if checkRedirect != nil {
 			if err := checkRedirect(req, via); err != nil {
-				return err
+				// Preserve net/http's special request to return the redirect
+				// response without following it or treating it as an error.
+				if err == http.ErrUseLastResponse {
+					return err
+				}
+				return fmt.Errorf("%w: %w", errCIMDRedirectRefused, err)
 			}
 		} else if len(via) >= 10 {
-			return fmt.Errorf("stopped after 10 redirects")
+			return fmt.Errorf("%w: stopped after 10 redirects", errCIMDRedirectRefused)
 		}
-		_, err := p.scheme(req.URL.String())
-		return err
+		if _, err := p.scheme(req.URL.String()); err != nil {
+			return fmt.Errorf("%w: %w", errCIMDRedirectRefused, err)
+		}
+		return nil
 	}
 	return &copyClient, nil
 }
@@ -188,6 +203,9 @@ func (p cimdDiscoveryPolicy) fetch(
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errCIMDRedirectRefused) {
+			return nil, fmt.Errorf("GET failed: %w", err)
+		}
 		return nil, fmt.Errorf("%w: GET failed: %w", errCIMDDiscoveryUnavailable, err)
 	}
 	defer func() {
@@ -199,7 +217,8 @@ func (p cimdDiscoveryPolicy) fetch(
 	}()
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("HTTP %d", resp.StatusCode)
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode >= http.StatusInternalServerError {
 			return nil, fmt.Errorf("%w: %w", errCIMDDiscoveryUnavailable, err)
 		}
 		return nil, err
@@ -226,7 +245,7 @@ func (p cimdDiscoveryPolicy) fetch(
 }
 
 func (p cimdDiscoveryPolicy) validateMetadata(metadata *AuthorizationServerMetadata, expectedIssuer string) error {
-	if metadata.Issuer != expectedIssuer {
+	if !IssuersEqual(expectedIssuer, metadata.Issuer) {
 		return fmt.Errorf("issuer mismatch (RFC 8414 §3.3): expected %q, got %q", expectedIssuer, metadata.Issuer)
 	}
 	for name, endpoint := range map[string]string{

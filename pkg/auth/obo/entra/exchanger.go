@@ -139,11 +139,11 @@ func TokenURL(tenantID, authority string) (string, error) {
 // tenant GUID that issued tokens carry.
 func IssuerFromTokenURL(tokenURL string) string {
 	u, err := url.Parse(tokenURL)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
 	tenantPath, found := strings.CutSuffix(strings.TrimRight(u.Path, "/"), "/"+tokenEndpointPath)
-	if !found || tenantPath == "" {
+	if !found || strings.Trim(tenantPath, "/") == "" {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host + tenantPath + "/v2.0"

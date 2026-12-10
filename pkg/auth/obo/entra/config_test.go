@@ -202,6 +202,8 @@ func TestIssuerFromTokenURL(t *testing.T) {
 		{name: "no host", tokenURL: "/tenant-id/oauth2/v2.0/token"},
 		{name: "empty", tokenURL: ""},
 		{name: "not a URL", tokenURL: "://"},
+		{name: "no scheme", tokenURL: "//login.microsoftonline.com/tenant-id/oauth2/v2.0/token"},
+		{name: "empty tenant segment", tokenURL: "https://login.microsoftonline.com//oauth2/v2.0/token"},
 	}
 
 	for _, tt := range tests {

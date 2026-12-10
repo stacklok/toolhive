@@ -6,7 +6,6 @@ package obo
 import (
 	"errors"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -198,10 +197,18 @@ func displayName(identity *auth.Identity) string {
 	return identity.Email
 }
 
-// truncate cuts s to at most limit characters.
+// truncate cuts s to at most limit characters. It stops scanning at the limit,
+// so the cost does not grow with the length of s.
 func truncate(s string, limit int) string {
-	if utf8.RuneCountInString(s) <= limit {
+	if len(s) <= limit {
 		return s
 	}
-	return string([]rune(s)[:limit])
+	count := 0
+	for i := range s {
+		if count == limit {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }

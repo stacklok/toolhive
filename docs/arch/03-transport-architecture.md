@@ -344,8 +344,13 @@ direct Streamable HTTP uses `Mcp-Session-Id` and validates a session query
 parameter the same way, as the authz middleware scopes tool hints by it (an unknown
 one gets 404, not sessionless handling); transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
-carriers, including a query key that differs from a known spelling only in case
-(such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for
+carriers, including a query key that a backend's parser may read as a known
+spelling: one that differs only in case or in `_` and `-` (such as `SessionId` or
+`session-id`), a bracket or dot form (`sessionId[]`, `sessionId[0]`, `[sessionId]`,
+`sessionId.x`), a name with `.`, a space or an unmatched `[` inside it, which PHP
+reads as `_` (`session.id`, `session[id`), a Unicode case variant such as the dotless
+`ı` (`sessıonId`), and an empty name (`?=sessionId=...`). Such a request gets 404, and
+the parameter name is logged at DEBUG. Transparent requests that forward a backend SID are checked even for
 Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 

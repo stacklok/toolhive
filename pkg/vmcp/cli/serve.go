@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -198,9 +199,16 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Discover backends and create client.
-	backends, unregistered, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg)
+	backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, err := discoverBackends(ctx, vmcpCfg)
 	if err != nil {
 		return err
+	}
+	if oboAuditCloser != nil {
+		defer func() {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}()
 	}
 
 	// Create conflict resolver based on configuration.
@@ -786,20 +794,24 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 }
 
 // oboAudit returns the logger the OBO auth strategy writes its audit event to,
-// and whether it writes it. The event follows the audit block the vMCP audit
+// whether it writes it, and a closer for the audit log file the logger holds
+// open, nil when there is none. The event follows the audit block the vMCP audit
 // middleware follows: it is written when the block is present and its event
 // filter (eventTypes, excludeEventTypes) lets it through, to the same
-// destination, the configured log file or stdout. The log file handle is held
-// until the process exits, as the strategy lives that long.
-func oboAudit(cfg *config.Config) (*slog.Logger, bool, error) {
+// destination, the configured log file or stdout.
+func oboAudit(cfg *config.Config) (*slog.Logger, bool, io.Closer, error) {
 	if cfg.Audit == nil || !cfg.Audit.ShouldAuditEvent(obo.AuditEventType) {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	writer, err := cfg.Audit.GetLogWriter()
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to open the audit log for OBO events: %w", err)
+		return nil, false, nil, fmt.Errorf("failed to open the audit log for OBO events: %w", err)
 	}
-	return audit.NewAuditLogger(writer), true, nil
+	var closer io.Closer
+	if cfg.Audit.LogFile != "" {
+		closer, _ = writer.(io.Closer)
+	}
+	return audit.NewAuditLogger(writer), true, closer, nil
 }
 
 // discoverBackends initializes managers, discovers backends, and creates the
@@ -811,16 +823,41 @@ func oboAudit(cfg *config.Config) (*slog.Logger, bool, error) {
 // reserve in the registry: they stay unroutable, but a composite step naming
 // one is never resolved to another backend's tool. Static mode lists every
 // configured backend, so it returns none.
+//
+// It also returns a closer for the audit log file the OBO audit event is
+// written to, nil when there is none, which the caller releases once the
+// registry is no longer used. discoverBackends releases it itself when it fails.
 func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	oboAuditLogger, oboAuditEnabled, oboAuditCloser, err := oboAudit(cfg)
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	backends, unregistered, backendClient, outgoingRegistry, err :=
+		discoverBackendsWithAudit(ctx, cfg, oboAuditLogger, oboAuditEnabled)
+	if err != nil {
+		if oboAuditCloser != nil {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}
+		return nil, nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, nil
+}
+
+// discoverBackendsWithAudit is discoverBackends with the OBO audit logger and
+// its setting given.
+func discoverBackendsWithAudit(
+	ctx context.Context,
+	cfg *config.Config,
+	oboAuditLogger *slog.Logger,
+	oboAuditEnabled bool,
 ) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	oboAuditLogger, oboAuditEnabled, err := oboAudit(cfg)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
 	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
 		ctx, envReader, authfactory.WithAudit(oboAuditLogger, oboAuditEnabled))
 	if err != nil {

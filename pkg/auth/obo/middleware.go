@@ -32,6 +32,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/stacklok/toolhive/pkg/audit"
@@ -147,6 +148,7 @@ type middleware struct {
 	// by it. auditCloser releases the audit log file the event is written to.
 	auditIssuer string
 	auditCloser io.Closer
+	closeOnce   sync.Once
 }
 
 // middlewareOption configures a middleware beyond its required arguments.
@@ -249,14 +251,17 @@ func (m *middleware) Handler() types.MiddlewareFunction {
 	}
 }
 
-// Close releases the audit log file, when the event is written to one. The cache
-// holds no resource that needs releasing (it runs no background goroutine
+// Close releases the audit log file, when the event is written to one. Only the
+// first call releases it and reports its error; later calls return nil. The
+// cache holds no resource that needs releasing (it runs no background goroutine
 // beyond the per-exchange flight).
 func (m *middleware) Close() error {
 	if m.auditCloser == nil {
 		return nil
 	}
-	return m.auditCloser.Close()
+	var err error
+	m.closeOnce.Do(func() { err = m.auditCloser.Close() })
+	return err
 }
 
 // subjectToken resolves the OBO subject (assertion) from the request's

@@ -283,6 +283,7 @@ func createWithRunnerConfig(t *testing.T, config types.RunnerConfig, tokenURL st
 	require.NoError(t, CreateMiddleware(cfg, mockRunner))
 	installed, ok := captured.(*middleware)
 	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, installed.Close()) })
 	return installed
 }
 
@@ -342,7 +343,7 @@ func refusingEntra(t *testing.T) string {
 
 // TestCreateMiddleware_AuditEventGoesToTheAuditLogFile verifies the event is
 // written to the log file the audit configuration names, the destination of the
-// audit middleware's events, and to nowhere else, and that Close releases it.
+// audit middleware's events, and that Close releases the file, once.
 //
 //nolint:paralleltest // The helper sets an environment variable.
 func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
@@ -353,7 +354,6 @@ func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.False(t, spy.called)
 
-	require.NoError(t, installed.Close())
 	data, err := os.ReadFile(logFile)
 	require.NoError(t, err)
 	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
@@ -363,7 +363,11 @@ func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
 	assert.Equal(t, AuditEventType, event["type"])
 	assert.Equal(t, "denied", event["outcome"])
 	assert.Equal(t, map[string]any{"user_id": testOID, "principal_kind": "user"}, event["subjects"])
-	assert.ErrorIs(t, installed.Close(), os.ErrClosed, "the log file handle is released once")
+
+	require.NoError(t, audit.ReopenLogFile(logFile), "the middleware holds the log file open")
+	require.NoError(t, installed.Close())
+	assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "Close releases the log file")
+	assert.NoError(t, installed.Close(), "closing again does nothing")
 }
 
 // TestCreateMiddleware_AuditEventFilterApplies verifies an event type the audit

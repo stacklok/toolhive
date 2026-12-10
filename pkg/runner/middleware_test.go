@@ -848,6 +848,112 @@ func TestOBORegistration(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, rec.Code)
 }
 
+// TestOBOAuditFollowsAuditConfigFilter exercises the proxyrunner path with audit
+// configured: the runner's factory map builds the audit middleware, which
+// accepts the OBO event type in the audit configuration, and the OBO middleware,
+// which writes its audit event to the audit log file unless the configuration's
+// event filter leaves it out.
+//
+//nolint:paralleltest // Uses t.Setenv for the client secret the factory reads.
+func TestOBOAuditFollowsAuditConfigFilter(t *testing.T) {
+	entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+	}))
+	t.Cleanup(entra.Close)
+	t.Setenv("TEST_RUNNER_OBO_AUDIT_SECRET", "the-secret")
+
+	const objectID = "00000000-0000-0000-0000-0000000000f6"
+	tests := []struct {
+		name      string
+		audit     func(logFile string) *audit.Config
+		wantEvent bool
+	}{
+		{name: "no filter", audit: func(f string) *audit.Config { return &audit.Config{LogFile: f} }, wantEvent: true},
+		{
+			name: "event type selected",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{audit.EventTypeMCPToolCall, audit.EventTypeOBOTokenExchange}}
+			},
+			wantEvent: true,
+		},
+		{
+			name: "allowlist without the event type",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{audit.EventTypeMCPToolCall, audit.EventTypeHTTPRequest}}
+			},
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{audit.EventTypeOBOTokenExchange}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the process environment.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			injected, err := types.NewMiddlewareConfig(obo.MiddlewareType, obo.MiddlewareParameters{
+				TokenURL:           entra.URL + "/tenant/oauth2/v2.0/token",
+				ClientID:           "client-id",
+				Scopes:             []string{"api://backend/.default"},
+				ClientSecretEnvVar: "TEST_RUNNER_OBO_AUDIT_SECRET",
+			})
+			require.NoError(t, err)
+
+			config := &RunConfig{
+				AuditConfig:                 tt.audit(logFile),
+				AdditionalMiddlewareConfigs: []types.MiddlewareConfig{*injected},
+			}
+			require.NoError(t, PopulateMiddlewareConfigs(config))
+			runner := NewRunner(config, nil)
+			t.Cleanup(func() { require.NoError(t, runner.closeMiddlewares()) })
+
+			// The factories run in the order the runner runs them. The audit
+			// middleware validates the audit configuration, event types included.
+			for _, cfg := range config.MiddlewareConfigs {
+				if cfg.Type != audit.MiddlewareType && cfg.Type != obo.MiddlewareType {
+					continue
+				}
+				factory, ok := runner.supportedMiddleware[cfg.Type]
+				require.True(t, ok)
+				require.NoError(t, factory(&cfg, runner))
+			}
+
+			var oboHandler types.MiddlewareFunction
+			for _, named := range runner.namedMiddlewares {
+				if named.Name == obo.MiddlewareType {
+					oboHandler = named.Function
+				}
+			}
+			require.NotNil(t, oboHandler)
+
+			req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+			req = req.WithContext(auth.WithIdentity(req.Context(), &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID}},
+				Token:         "user-token",
+			}))
+			rec := httptest.NewRecorder()
+			oboHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the denied request must not reach the backend")
+			})).ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+
+			data, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			if tt.wantEvent {
+				assert.Contains(t, string(data), obo.AuditEventType)
+				assert.Contains(t, string(data), objectID)
+			} else {
+				assert.NotContains(t, string(data), obo.AuditEventType)
+			}
+		})
+	}
+}
+
 func TestWithHeaderForwardSecretsBuilderOption(t *testing.T) {
 	t.Parallel()
 

@@ -147,6 +147,10 @@ func TestRunner_GetConfig_ReportsAuditConfig(t *testing.T) {
 
 			reporter, ok := runner.GetConfig().(obo.AuditConfigured)
 			require.True(t, ok, "the runner configuration reports its audit configuration")
+			if tt.auditConfig == nil {
+				assert.Nil(t, reporter.GetAuditConfig())
+				return
+			}
 			assert.Same(t, tt.auditConfig, reporter.GetAuditConfig())
 		})
 	}

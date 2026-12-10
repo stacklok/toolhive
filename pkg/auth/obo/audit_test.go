@@ -273,7 +273,8 @@ func TestNewInteractionRequiredAuditEvent_UserIDMustBeAGUID(t *testing.T) {
 		wantUserID string
 	}{
 		{name: "canonical GUID", claims: map[string]any{"oid": testOID}, wantUserID: testOID},
-		{name: "upper case GUID", claims: map[string]any{"oid": strings.ToUpper(testOID)}, wantUserID: strings.ToUpper(testOID)},
+		{name: "upper case GUID is recorded in lower case", claims: map[string]any{"oid": strings.ToUpper(testOID)}, wantUserID: testOID},
+		{name: "upper case upstream_subject GUID is recorded in lower case", claims: upstream(strings.ToUpper(testOID)), wantUserID: testOID},
 		{name: "not a GUID", claims: map[string]any{"oid": "oid-1"}},
 		{name: "GUID without hyphens", claims: map[string]any{"oid": strings.ReplaceAll(testOID, "-", "")}},
 		{name: "GUID in braces", claims: map[string]any{"oid": "{" + testOID + "}"}},

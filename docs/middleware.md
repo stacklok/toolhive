@@ -622,6 +622,7 @@ request fails with 403 and the decision is audited.
 - `mcp_roots_list_changed` - Roots list change notifications
 - `sse_connection` - SSE connection events (for SSE transport)
 - `http_request` - General HTTP request events (fallback)
+- `obo_token_exchange` - On-Behalf-Of token exchange denials (written by the OBO middleware and strategy, not by the audit middleware)
 
 #### Configuration
 
@@ -661,6 +662,7 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 **Important Notes**:
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
+- The `obo_token_exchange` events of the On-Behalf-Of exchange follow the same filter. An `eventTypes` allowlist that omits `obo_token_exchange` drops them; list it in `eventTypes` to keep them, or in `excludeEventTypes` to drop them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
 - The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:
 
@@ -717,19 +719,24 @@ the audit configuration's event filter itself. Each event is written for a
 conditional-access or claims challenge, with outcome `denied`:
 
 - `subjects.user_id` is the user's Entra object id, the `oid` claim, and is
-  recorded only when it is a GUID. For a token that ToolHive's own authorization
+  recorded only when it is a GUID, written in lower case. The `oid` claim is read
+  from the inbound token that the authentication middleware has validated; only
+  its GUID shape is checked here. For a token that ToolHive's own authorization
   server issued, which has no `oid`, it is the value of the token's
   `https://toolhive.dev/upstream_subject` claim when that claim is keyed on `oid`
   and its `iss` is the issuer of the tenant in the exchange's token URL
-  (`<authority>/<tenant>/v2.0`, as `entra.IssuerFromTokenURL` derives it); a
-  tenant named by a domain name in the token URL does not match the tenant GUID
-  that issued tokens carry, so such a token gets no `user_id`.
-  `subjects.principal_kind` is `user`, and `subjects.user` is the display name,
-  cut to 256 characters, when the identity has one. The `sub` claim is not
-  recorded, because Entra issues a different `sub` to each application. An
-  identity with no object id is still recorded, without a `user_id`. The audit
-  middleware's events for the same request name the user by the token's `sub`,
-  so `user_id` differs between the two event types for one user.
+  (`<authority>/<tenant>/v2.0`, as `entra.IssuerFromTokenURL` derives it). That
+  needs the tenant in the token URL to be the tenant GUID on the authority that
+  issues the tokens: a tenant named by a domain name, `common` or
+  `organizations`, or a token URL behind a path-prefixed gateway, derives an
+  issuer that no token carries, so such a token gets no `user_id` from
+  `upstream_subject`. `subjects.principal_kind` is `user`, and `subjects.user` is
+  the display name, cut to 256 characters, when the identity has one. The `sub`
+  claim is not recorded, because Entra issues a different `sub` to each
+  application. An identity with no object id is still recorded, without a
+  `user_id`. The audit middleware's events for the same request name the user by
+  the token's `sub`, so `user_id` differs between the two event types for one
+  user.
 - `metadata.extra` holds `reason` (`interaction_required`), `http_status`,
   `claims_challenge_present`, and `oauth_error`, which is one of
   `interaction_required`, `invalid_grant`, `invalid_client` and

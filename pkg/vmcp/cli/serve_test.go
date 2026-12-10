@@ -4,7 +4,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -605,13 +605,44 @@ backends:
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 
-	backends, unregistered, client, registry, err := discoverBackends(t.Context(), cfg)
+	backends, unregistered, client, registry, closer, err := discoverBackends(t.Context(), cfg)
 	require.NoError(t, err)
+	assert.Nil(t, closer, "no audit block, no audit log to release")
 	assert.NotNil(t, client)
 	assert.NotNil(t, registry)
 	// Static mode: one backend discovered, and every configured backend is registered.
 	assert.Len(t, backends, 1)
 	assert.Empty(t, unregistered)
+}
+
+// redirectStdout replaces os.Stdout with a pipe until the returned function is
+// called, or the test ends. The function restores os.Stdout, closes both ends of
+// the pipe and returns what was written to it. Code that holds the original
+// os.Stdout keeps writing to the real one, and code that read os.Stdout while it
+// was redirected keeps writing to the pipe until the function is called.
+func redirectStdout(t *testing.T) func() string {
+	t.Helper()
+
+	original := os.Stdout
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writer
+
+	var once sync.Once
+	var captured string
+	finish := func() string {
+		once.Do(func() {
+			os.Stdout = original
+			assert.NoError(t, writer.Close())
+			data, readErr := io.ReadAll(reader)
+			assert.NoError(t, readErr)
+			assert.NoError(t, reader.Close())
+			captured = string(data)
+		})
+		return captured
+	}
+	t.Cleanup(func() { _ = finish() })
+	return finish
 }
 
 // TestDiscoverBackends_OBOAuditFollowsTheAuditBlock verifies the outgoing
@@ -665,13 +696,13 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 
 			// The OBO strategy builds its audit logger over os.Stdout when the
 			// registry is created, so redirect it around discoverBackends.
-			stdout := os.Stdout
-			reader, writer, err := os.Pipe()
+			stdout := redirectStdout(t)
+			_, _, _, registry, closer, err := discoverBackends(t.Context(), cfg)
 			require.NoError(t, err)
-			os.Stdout = writer
-			_, _, _, registry, discoverErr := discoverBackends(t.Context(), cfg)
-			os.Stdout = stdout
-			require.NoError(t, discoverErr)
+			assert.Equal(t, tt.wantFile, closer != nil, "the caller gets a closer for the audit log file it must release")
+			if closer != nil {
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			}
 
 			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
 			require.NoError(t, err)
@@ -694,15 +725,12 @@ func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
 			})
 			require.Error(t, authErr)
 
-			require.NoError(t, writer.Close())
-			var out bytes.Buffer
-			_, err = io.Copy(&out, reader)
-			require.NoError(t, err)
+			out := stdout()
 			if tt.wantStdout {
-				assert.Contains(t, out.String(), obo.AuditEventType)
-				assert.Contains(t, out.String(), objectID)
+				assert.Contains(t, out, obo.AuditEventType)
+				assert.Contains(t, out, objectID)
 			} else {
-				assert.Empty(t, out.String())
+				assert.Empty(t, out)
 			}
 
 			data, readErr := os.ReadFile(logFile)
@@ -760,14 +788,19 @@ func TestOBOAudit(t *testing.T) {
 			t.Parallel()
 
 			logFile := filepath.Join(t.TempDir(), "audit.log")
-			logger, enabled, err := oboAudit(&config.Config{Audit: tt.audit(logFile)})
+			logger, enabled, closer, err := oboAudit(&config.Config{Audit: tt.audit(logFile)})
 			require.NoError(t, err)
+			if closer != nil {
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			}
 
 			assert.Equal(t, tt.wantEnabled, enabled)
 			if !tt.wantEnabled {
 				assert.Nil(t, logger)
+				assert.Nil(t, closer)
 				return
 			}
+			require.NotNil(t, closer, "the log file is held open")
 			require.NotNil(t, logger)
 			logger.Log(t.Context(), coreaudit.LevelAudit, "obo event")
 			data, err := os.ReadFile(logFile)
@@ -783,7 +816,7 @@ func TestOBOAudit_UnwritableLogFile(t *testing.T) {
 	t.Parallel()
 
 	missing := filepath.Join(t.TempDir(), "no-such-dir", "audit.log")
-	_, _, err := oboAudit(&config.Config{Audit: &audit.Config{LogFile: missing}})
+	_, _, _, err := oboAudit(&config.Config{Audit: &audit.Config{LogFile: missing}})
 	require.Error(t, err)
 }
 

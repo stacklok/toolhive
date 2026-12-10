@@ -19,7 +19,7 @@ import (
 
 // AuditEventType is the AuditEvent.Type for an OBO exchange decision. The proxy
 // middleware and the vMCP strategy both emit it.
-const AuditEventType = "obo_token_exchange"
+const AuditEventType = audit.EventTypeOBOTokenExchange
 
 const (
 	// oidClaim is the Entra claim that holds a user's object id. Unlike sub, it
@@ -112,8 +112,8 @@ func boundedOAuthError(code string) string {
 //   - user_id, the user's Entra object id: the identity's oid claim, or, for a
 //     token that ToolHive's own authorization server issued (it has no oid),
 //     the value of its upstream_subject claim when that claim is keyed on oid
-//     and issued by expectedIssuer. An object id is a GUID, so any other value
-//     is not recorded;
+//     and issued by expectedIssuer. An object id is a GUID, recorded in lower
+//     case, so any other value is not recorded;
 //   - user, the display name the audit middleware uses, cut to
 //     maxDisplayNameLen characters.
 //
@@ -143,17 +143,18 @@ func entraObjectID(identity *auth.Identity, expectedIssuer string) string {
 	return validObjectID(upstreamObjectID(identity.Claims[claimnames.UpstreamSubjectKey], expectedIssuer))
 }
 
-// validObjectID returns value when it is a GUID in its canonical hyphenated
-// form, and "" otherwise, so the event never records an unbounded or malformed
-// identifier.
+// validObjectID returns value in lower case when it is a GUID in its canonical
+// hyphenated form, and "" otherwise, so the event never records an unbounded or
+// malformed identifier, and one user is always recorded the same way.
 func validObjectID(value string) string {
 	if len(value) != objectIDLen {
 		return ""
 	}
-	if _, err := uuid.Parse(value); err != nil {
+	id, err := uuid.Parse(value)
+	if err != nil {
 		return ""
 	}
-	return value
+	return id.String()
 }
 
 // upstreamObjectID returns the value of an upstream_subject claim, which holds

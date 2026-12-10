@@ -203,6 +203,27 @@ func TestValidateAllValidEventTypes(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestValidateOBOTokenExchangeEventType(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "obo_token_exchange", EventTypeOBOTokenExchange)
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "selected", config: &Config{EventTypes: []string{EventTypeOBOTokenExchange}}},
+		{name: "selected with others", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeOBOTokenExchange}}},
+		{name: "excluded", config: &Config{ExcludeEventTypes: []string{EventTypeOBOTokenExchange}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
+}
+
 func TestConfigJSONSerialization(t *testing.T) {
 	t.Parallel()
 	originalConfig := &Config{

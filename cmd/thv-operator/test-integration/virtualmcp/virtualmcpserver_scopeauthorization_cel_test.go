@@ -4,11 +4,13 @@
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
@@ -50,6 +52,20 @@ var _ = Describe("CEL and schema validation for VirtualMCPServer scope authoriza
 			server := newVirtualMCPServerWithScopeAuthorization("scope-omitted")
 			server.Spec.IncomingAuth = &mcpv1beta1.IncomingAuthConfig{Type: "anonymous"}
 			Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		})
+
+		It("accepts an explicitly empty token header with scope authorization", func() {
+			server := newVirtualMCPServerWithScopeAuthorization("scope-empty-token-header")
+			raw, err := json.Marshal(server)
+			Expect(err).NotTo(HaveOccurred())
+			obj := &unstructured.Unstructured{}
+			Expect(json.Unmarshal(raw, &obj.Object)).To(Succeed())
+			obj.SetGroupVersionKind(mcpv1beta1.GroupVersion.WithKind("VirtualMCPServer"))
+			// The typed client omits empty strings; keep the field present on the wire.
+			Expect(unstructured.SetNestedField(obj.Object, "",
+				"spec", "incomingAuth", "oidcConfigRef", "tokenHeader")).To(Succeed())
+
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
 		})
 
 		It("accepts an explicitly chosen internal resource and standard header", func() {

@@ -220,7 +220,7 @@ type EmbeddingServerRef struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.authzConfig) && has(self.authzConfigRef))",message="authzConfig and authzConfigRef are mutually exclusive; use authzConfigRef to reference a shared MCPAuthzConfig"
 // +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || self.type == 'oidc'",message="scope authorization requires incomingAuth.type oidc"
 // +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || (has(self.oidcConfigRef) && has(self.oidcConfigRef.resourceUrl) && (self.oidcConfigRef.resourceUrl.startsWith('http://') || self.oidcConfigRef.resourceUrl.startsWith('https://')))",message="scope authorization requires explicit incomingAuth.oidcConfigRef.resourceUrl"
-// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || !has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader == ” || self.oidcConfigRef.tokenHeader.matches('(?i)^authorization$')",message="scope authorization requires the Authorization token header"
+// +kubebuilder:validation:XValidation:rule="!has(self.scopeAuthorization) || !has(self.oidcConfigRef) || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader) == 0 || self.oidcConfigRef.tokenHeader.matches('(?i)^authorization$')",message="scope authorization requires the Authorization token header"
 //
 //nolint:lll // CEL validation rules exceed line length limit
 type IncomingAuthConfig struct {

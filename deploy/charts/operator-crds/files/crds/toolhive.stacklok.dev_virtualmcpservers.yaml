@@ -5951,8 +5951,8 @@ spec:
                     || self.oidcConfigRef.resourceUrl.startsWith(''https://'')))'
                 - message: scope authorization requires the Authorization token header
                   rule: '!has(self.scopeAuthorization) || !has(self.oidcConfigRef)
-                    || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader
-                    == '''' || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
+                    || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader)
+                    == 0 || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
               instructions:
                 description: |-
                   Instructions sets the instructions clients receive in the result of a successful
@@ -12548,8 +12548,8 @@ spec:
                     || self.oidcConfigRef.resourceUrl.startsWith(''https://'')))'
                 - message: scope authorization requires the Authorization token header
                   rule: '!has(self.scopeAuthorization) || !has(self.oidcConfigRef)
-                    || !has(self.oidcConfigRef.tokenHeader) || self.oidcConfigRef.tokenHeader
-                    == '''' || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
+                    || !has(self.oidcConfigRef.tokenHeader) || size(self.oidcConfigRef.tokenHeader)
+                    == 0 || self.oidcConfigRef.tokenHeader.matches(''(?i)^authorization$'')'
               instructions:
                 description: |-
                   Instructions sets the instructions clients receive in the result of a successful

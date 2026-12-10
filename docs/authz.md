@@ -303,7 +303,7 @@ incomingAuth:
     issuer: https://auth.example.com
     audience: vmcp-api
     resource: https://gateway.example/mcp
-    scopes: [issues.read, issues.write, issues.admin]
+    scopes: [issues.read]
   scopeAuthorization:
     claimName: scope
     tools:
@@ -331,11 +331,18 @@ not prove a typo. Known pending backends or failed tool listings suppress this
 warning. Cache hits do not repeat it, and the diagnostic does not change
 authorization or fail the deployment.
 
-`oidc.scopes` advertises scopes in discovery and authentication challenges; it
-does not replace the per-tool requirements in `scopeAuthorization.tools`. Configure
-the issuer to grant those scopes and advertise the supported scopes. These are
-scopes on the token presented to the gateway; they do not change outgoing backend
-credentials or forward backend authentication challenges.
+`oidc.scopes` supplies the scopes advertised in protected-resource metadata and
+the initial HTTP 401 authentication challenge. Set it to baseline scopes such as
+`issues.read`; including write or admin scopes requests those permissions up front.
+The per-tool requirements in `scopeAuthorization.tools` are checked against the
+scopes actually granted on the token presented to the gateway.
+
+Configure the external issuer to support `issues.write` and `issues.admin` and
+grant them when requested and permitted. In this example, a client first signs in
+with `issues.read`. Calling `github_create_issue` then produces an insufficient-scope
+challenge requesting `issues.write`; the client can reauthorize and retry with a
+new token containing that scope. These incoming-token requirements do not change
+outgoing backend credentials or forward backend authentication challenges.
 
 Set `oidc.resource` explicitly to the canonical HTTP(S) gateway resource URL,
 without credentials, query, or fragment. Choose a URL your clients can reach;
@@ -371,7 +378,7 @@ spec:
       name: corporate-idp
       audience: vmcp-api
       resourceUrl: https://gateway.example/mcp
-      scopes: [issues.read, issues.write]
+      scopes: [issues.read]
     scopeAuthorization:
       tools:
         github_create_issue: [issues.write]

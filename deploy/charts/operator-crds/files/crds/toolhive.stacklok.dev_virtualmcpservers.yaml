@@ -636,7 +636,8 @@ spec:
                             clientId:
                               description: |-
                                 ClientID is the explicit OAuth client_id. It is never derived from a
-                                SPIFFE ID.
+                                SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+                                reserved for the SPIFFE IDs of SPIFFE clients.
                               maxLength: 253
                               minLength: 1
                               type: string
@@ -7053,7 +7054,8 @@ spec:
                             clientId:
                               description: |-
                                 ClientID is the explicit OAuth client_id. It is never derived from a
-                                SPIFFE ID.
+                                SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+                                reserved for the SPIFFE IDs of SPIFFE clients.
                               maxLength: 253
                               minLength: 1
                               type: string

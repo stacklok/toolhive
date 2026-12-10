@@ -180,10 +180,10 @@ func TestValidateSPIFFETrust(t *testing.T) {
 		}},
 		{name: "client_id must not start with spiffe:", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].ClientID = "spiffe://example.org/ns/default/agent"
-		}, wantErr: `client_id must not start with "spiffe:"`},
+		}, wantErr: `reserved prefix "spiffe:"`},
 		{name: "client_id must not start with SPIFFE: in any case", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].ClientID = "SpIfFe:agent"
-		}, wantErr: `client_id must not start with "spiffe:"`},
+		}, wantErr: `reserved prefix "spiffe:"`},
 		{name: "scope must be supported", mutate: func(_ []SPIFFETrustDomainRunConfig, grants *InboundGrantsRunConfig) {
 			grants.SPIFFEClientAuth[0].Scopes = []string{"admin"}
 		}, wantErr: "not in scopes_supported"},

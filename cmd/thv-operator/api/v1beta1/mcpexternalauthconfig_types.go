@@ -917,7 +917,8 @@ type SPIFFEClientConfig struct {
 	PrincipalPattern string `json:"principalPattern"`
 
 	// ClientID is the explicit OAuth client_id. It is never derived from a
-	// SPIFFE ID.
+	// SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+	// reserved for the SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253

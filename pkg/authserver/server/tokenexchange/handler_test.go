@@ -3859,6 +3859,27 @@ func TestHandleTokenEndpointRequest_SPIFFEActor(t *testing.T) {
 			},
 		},
 		{
+			name: "self-exchange with a self-naming actor_token still adds no act hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				form := newForm(t, claims, extra)
+				form.Set("actor_token", tj.signToken(t, claims, extra))
+				form.Set("actor_token_type", oauthproto.TokenTypeAccessToken)
+				return form
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
 			name: "exchanging an unmarked token whose subject is the caller adds an act hop and no marker",
 			form: func(t *testing.T) url.Values {
 				t.Helper()

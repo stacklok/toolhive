@@ -308,10 +308,8 @@ func (h *Handler) newDelegatedSession(
 	if isSelfExchange(validatedClaims, client, actorSub) {
 		// No act hop, so the no-upstream-session marker carried over from the
 		// subject token is the only remaining sign that the issued token has no
-		// upstream session.
-		if marker, ok := validatedClaims.Extra[claimnames.NoUpstreamSessionKey]; ok {
-			delegatedSession.JWTClaims.Extra[claimnames.NoUpstreamSessionKey] = marker
-		}
+		// upstream session. isSelfExchange already requires the marker to be true.
+		delegatedSession.JWTClaims.Extra[claimnames.NoUpstreamSessionKey] = true
 	} else {
 		act, err := buildActClaim(validatedClaims, h.issuer, actorSub)
 		if err != nil {

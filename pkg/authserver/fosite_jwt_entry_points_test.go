@@ -46,6 +46,15 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 		strings.Repeat("[", 10000) + strings.Repeat("]", 10000) + `}`
 	unsafeJWT := enc.EncodeToString([]byte(`{"alg":"ES256","kid":"broker-key"}`)) + "." +
 		enc.EncodeToString([]byte(nestedClaims)) + ".c2ln"
+	// A request object travels in the query, which /oauth/authorize caps at
+	// 8 KiB before the guard runs, so the nested claims above cannot reach
+	// the guard there. An embedded key is refused by the guard and fits.
+	claims := enc.EncodeToString([]byte(`{"iss":"` + cfgBrokerID + `","sub":"` + cfgBrokerID + `"}`))
+	unsafeRequestObject := enc.EncodeToString([]byte(`{"alg":"ES256","kid":"broker-key","jwk":{"kty":"EC"}}`)) +
+		"." + claims + ".c2ln"
+	// A protected header just over oauthproto.MaxJWSHeaderLength once encoded.
+	longHeader := `{"alg":"ES256","kid":"` + strings.Repeat("k", oauthproto.MaxJWSHeaderLength/4*3) + `"}`
+	longHeaderJWT := enc.EncodeToString([]byte(longHeader)) + "." + claims + ".c2ln"
 
 	for _, backend := range []string{"memory", "redis"} {
 		t.Run(backend, func(t *testing.T) {
@@ -68,9 +77,21 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 				assert.Contains(t, result.body["error_description"], unsafeJWSHint)
 			})
 
+			t.Run("client assertion with a long header at the token endpoint", func(t *testing.T) {
+				t.Parallel()
+				result := postToken(t, srv.URL, clientAuth{}, url.Values{
+					"grant_type": {oauthproto.GrantTypeAuthorizationCode}, "code": {"code"},
+					"redirect_uri": {cfgRedirectURI}, "client_id": {cfgBrokerID},
+					"client_assertion_type": {cfgAssertionType}, "client_assertion": {longHeaderJWT},
+				})
+				assert.Equal(t, http.StatusUnauthorized, result.status, result.body)
+				assert.Equal(t, "invalid_client", result.body["error"])
+				assert.Contains(t, result.body["error_description"], unsafeJWSHint)
+			})
+
 			t.Run("request object at the authorize endpoint", func(t *testing.T) {
 				t.Parallel()
-				status, body := authorizeError(t, srv.URL, url.Values{"request": {unsafeJWT}})
+				status, body := authorizeError(t, srv.URL, url.Values{"request": {unsafeRequestObject}})
 				assert.Equal(t, http.StatusBadRequest, status, body)
 				assert.Equal(t, "invalid_request_object", body.Get("error"))
 				assert.Contains(t, body.Get("error_description"), unsafeJWSHint)

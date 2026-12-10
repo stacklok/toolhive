@@ -23,6 +23,8 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // compactJWS builds a compact JWS whose protected header is the given JSON.
@@ -44,6 +46,14 @@ func compactJWSWithPayload(header, payload string) string {
 // decoder, so a test never crashes if the guard lets it through.
 func nestedJSON(depth int) string {
 	return `{"sub":"c1","x":` + strings.Repeat("[", depth-1) + strings.Repeat("]", depth-1) + `}`
+}
+
+// headerEncodingTo returns a JWS header whose base64url encoding is exactly n
+// characters long. n must be a multiple of 4 and large enough for the fixed
+// members.
+func headerEncodingTo(n int) string {
+	const prefix, suffix = `{"alg":"RS256","kid":"`, `"}`
+	return prefix + strings.Repeat("k", n/4*3-len(prefix)-len(suffix)) + suffix
 }
 
 // fullKey returns a go-jose v4 key with every field the conversions copy set.
@@ -142,6 +152,13 @@ func TestIsUnsafeJWS(t *testing.T) {
 		{name: "too many segments", token: "e30.e30.e30.e30.e30", want: true},
 		{name: "header not base64", token: "!!!.e30.c2ln", want: true},
 		{name: "header not a JSON object", token: compactJWS(`["jwk"]`), want: true},
+		{name: "header at the length limit", token: compactJWS(headerEncodingTo(oauthproto.MaxJWSHeaderLength)), want: false},
+		{name: "header over the length limit", token: compactJWS(headerEncodingTo(oauthproto.MaxJWSHeaderLength + 4)), want: true},
+		{
+			name:  "header over the length limit after whitespace is removed",
+			token: compactJWS(headerEncodingTo(oauthproto.MaxJWSHeaderLength + 4))[:10] + " \n" + compactJWS(headerEncodingTo(oauthproto.MaxJWSHeaderLength + 4))[10:],
+			want:  true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

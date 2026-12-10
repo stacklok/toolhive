@@ -560,7 +560,7 @@ func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 // "application/" prefix) is a WAG. Every other value is refused, including
 // every spelling of the ID-JAG type.
 func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
-	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
+	parsed, err := parseSignedJWT(assertion)
 	if err != nil {
 		return "", invalidAssertion("The assertion is not a valid signed JWT.")
 	}
@@ -606,7 +606,7 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 // access token. Revisit the ID-JAG exactness if an issuer is found to emit a
 // variant spelling.
 func assertionType(assertion string) string {
-	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
+	parsed, err := parseSignedJWT(assertion)
 	if err != nil || len(parsed.Headers) != 1 {
 		return ""
 	}

@@ -1875,17 +1875,31 @@ level with its `client_id`) and must re-register. Re-registration issues a new
 one.
 
 A `client_assertion` must be a compact JWS whose protected header carries no
-`jwk` member and whose header and payload are JSON nested no deeper than
-10000 levels; otherwise the token and device-authorization endpoints answer
-`invalid_client` before parsing it. An OpenID Connect `request` object on
-`/oauth/authorize` gets the same check, before the client is looked up, and is answered with
-`invalid_request_object`, without a redirect. Keys are always resolved from the
+`jwk` member, is at most 8192 base64url characters long, and whose header and
+payload are JSON nested no deeper than 10000 levels; otherwise the token and
+device-authorization endpoints answer `invalid_client` before parsing it. An
+OpenID Connect `request` object on `/oauth/authorize` gets the same check,
+before the client is looked up and after the 8 KiB query limit, and is
+answered with `invalid_request_object`, without a redirect. A query over
+8 KiB is answered with `invalid_request` first, even when its request object
+would also be refused; a request object whose header is over the limit cannot
+fit in 8 KiB, so it always gets that answer. A JWT-bearer or
+ID-JAG `assertion` and a token-exchange `subject_token` whose protected header
+is longer than 8192 characters are refused as unreadable before go-jose
+decodes them. The header limit bounds the work go-jose does on an `x5c`
+certificate chain before any signature is checked; it fits the usual `alg`,
+`kid`, `typ` and thumbprint members, or an `x5c` chain of a leaf and an
+intermediate certificate. Keys are always resolved from the
 client's registered JWKS, so an embedded key was never used, and JWT claims
 are a JSON object, so conforming tokens pass. The check keeps untrusted JWTs
 away from the go-jose v3 parser inside the pinned fosite version, which has an
 unbounded embedded-key validation (GHSA-mgcc-cww5-fp2q) and an unbounded JSON
 nesting depth (GHSA-vvm8-gf78-28g4). It goes away once fosite moves to go-jose
-v4. Each rejection is logged at warn level. A `request_uri` is never fetched,
+v4, except the header length limit, which stays: go-jose v4 also parses `x5c`
+before any signature is checked, and the JWT-bearer, ID-JAG and token-exchange
+paths already apply the limit on v4. Each rejection of a `client_assertion` or
+request object is logged at warn level; the assertion and subject-token paths
+log the header limit at debug level. A `request_uri` is never fetched,
 because no client can register request URIs.
 
 A `private_key_jwt` DCR registration is restricted to the RFC 8693 token-exchange

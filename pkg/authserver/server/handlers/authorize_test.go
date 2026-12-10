@@ -205,16 +205,41 @@ func TestAuthorizeHandler_RejectsUnsafeRequestObject(t *testing.T) {
 		}.Encode()
 	}
 	embeddedJWK := queryWith(compact(`{"alg":"RS256","jwk":{"kty":"RSA"}}`, `{}`))
+	// A header that encodes to 4 characters over the limit (base64url
+	// lengths grow in steps of 4 for whole 3-byte groups).
+	const headerFixed = len(`{"alg":"RS256","kid":""}`)
+	longHeader := `{"alg":"RS256","kid":"` +
+		strings.Repeat("k", (oauthproto.MaxJWSHeaderLength+4)/4*3-headerFixed) + `"}`
+	require.Len(t, enc.EncodeToString([]byte(longHeader)), oauthproto.MaxJWSHeaderLength+4)
 
 	tests := []struct {
-		name  string
-		query string
+		name      string
+		query     string
+		wantError string
 	}{
-		{name: "embedded jwk", query: embeddedJWK},
+		{name: "embedded jwk", query: embeddedJWK, wantError: "invalid_request_object"},
 		// ParseForm returns an error for the bad escape but keeps the pairs
 		// that parsed, and fosite later reads them from req.Form.
-		{name: "embedded jwk with a malformed pair elsewhere in the query", query: embeddedJWK + "&x=%zz"},
-		{name: "deeply nested claims", query: queryWith(compact(`{"alg":"RS256","kid":"k1"}`, nestedClaims))},
+		{
+			name:      "embedded jwk with a malformed pair elsewhere in the query",
+			query:     embeddedJWK + "&x=%zz",
+			wantError: "invalid_request_object",
+		},
+		// A header over the length limit makes the query longer than
+		// MaxAuthorizeQueryLength, so the query length check refuses it first.
+		{
+			name:      "protected header over the length limit",
+			query:     queryWith(compact(longHeader, `{}`)),
+			wantError: `"invalid_request"`,
+		},
+		// A request object nested past encoding/json's limit cannot fit in
+		// the query, so the query length check refuses it before the request
+		// object is decoded at all.
+		{
+			name:      "deeply nested claims",
+			query:     queryWith(compact(`{"alg":"RS256","kid":"k1"}`, nestedClaims)),
+			wantError: `"invalid_request"`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -229,7 +254,7 @@ func TestAuthorizeHandler_RejectsUnsafeRequestObject(t *testing.T) {
 			// about the client or redirect_uri has been validated yet.
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 			assert.Empty(t, rec.Header().Get("Location"))
-			assert.Contains(t, rec.Body.String(), "invalid_request_object")
+			assert.Contains(t, rec.Body.String(), tt.wantError)
 			// fosite looks the client up before it parses a request object, so
 			// no lookup means fosite's go-jose v3 parser never saw the token.
 			assert.Zero(t, state.getClientCalls)

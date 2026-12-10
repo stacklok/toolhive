@@ -459,6 +459,18 @@ type Server struct {
 	// health change can fan out to every session (#5786). The zero value is
 	// usable; see serve_health_resync.go for registration/pruning lifecycle.
 	healthResync healthResyncRegistry
+
+	// sessionToolBackends records, per session, the backend ID that owns each
+	// advertised tool name. A partial tools resync uses it to reconcile per
+	// backend: it keeps the previous tools owned by failed backends and replaces
+	// the tools owned by backends that answered, so removals propagate for
+	// healthy backends even while another backend keeps failing (#6829). Populated
+	// on registration and every tools resync; the entry is removed by
+	// forgetSessionState on every session-end path (HTTP DELETE, TTL/sweep,
+	// registration failure, binding-failure termination, and a resync that
+	// finds the session gone). Guarded by sessionToolBackendsMu.
+	sessionToolBackendsMu sync.Mutex
+	sessionToolBackends   map[string]map[string]string
 }
 
 // buildSessionDataStorage constructs the DataStorage backend from cfg.
@@ -701,13 +713,13 @@ func New(
 func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// Create Streamable HTTP server with ToolHive session management. The
 	// session-id manager is wrapped so an SDK-initiated termination (HTTP
-	// DELETE) eagerly deregisters the session's health-resync worker (#5786);
-	// see pruneOnTerminateSessionIDManager.
+	// DELETE) eagerly drops the session's health-resync worker (#5786) and
+	// tool→backend map (#6829); see pruneOnTerminateSessionIDManager.
 	streamableOpts := []server.StreamableHTTPOption{
 		server.WithEndpointPath(s.config.EndpointPath),
 		server.WithSessionIdManager(&pruneOnTerminateSessionIDManager{
 			SessionIdManager: s.vmcpSessionMgr,
-			registry:         &s.healthResync,
+			prune:            s.forgetSessionState,
 		}),
 		server.WithHeartbeatInterval(heartbeatInterval(s.config.HeartbeatInterval)),
 		// sessionOwnershipMiddleware answers 404 for an absent or terminated session
@@ -1441,13 +1453,17 @@ func (s *Server) lazyInjectSessionTools(ctx context.Context) {
 	// pods. The call-time binding check (enforceSessionBinding, run before
 	// core.CallTool/ReadResource) remains a second layer for embedders without that middleware.
 	identity, _ := auth.IdentityFromContext(ctx)
-	adaptedTools, err := s.serveSessionTools(ctx, sessionID, identity)
+	adaptedTools, backendByName, err := s.serveSessionTools(ctx, sessionID, identity)
 	if err != nil || len(adaptedTools) == 0 {
 		slog.Debug("lazyInjectSessionTools: no tools available for session", "session_id", sessionID)
 		return
 	}
 	if err := setSessionToolsDirect(sess, adaptedTools); err != nil {
 		slog.Warn("lazyInjectSessionTools: failed to inject tools", "session_id", sessionID, "error", err)
+		return
+	}
+	if backendByName != nil {
+		s.recordSessionToolBackends(sessionID, backendByName)
 	}
 }
 
@@ -1488,7 +1504,7 @@ func (s *Server) handleSessionRegistrationImpl(ctx context.Context, session serv
 	// Defer cleanup: if any error occurs, terminate the session and log failures.
 	defer func() {
 		if retErr != nil {
-			s.healthResync.remove(sessionID)
+			s.forgetSessionState(sessionID)
 			if _, termErr := s.vmcpSessionMgr.Terminate(sessionID); termErr != nil {
 				slog.Warn("failed to clean up session after error",
 					"session_id", sessionID,

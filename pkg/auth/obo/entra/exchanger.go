@@ -152,12 +152,12 @@ func IssuerFromTokenURL(tokenURL string) string {
 // IssuerForTenant returns the v2.0 issuer of the tenant tid on the authority that
 // expectedIssuer names: expectedIssuer (see IssuerFromTokenURL), whose
 // <authority>/<tenant>/v2.0 form it must have, with its tenant replaced by tid.
-// tid must be a GUID, and is returned in lower case; an empty tid keeps the
-// tenant of expectedIssuer. The scheme and host are returned in lower case and
-// the issuer has no trailing slash, so one tenant always yields one string
-// whatever the form of the token that named it (a v1 token's iss names the same
-// tenant as sts.windows.net/<tenant>/). It returns "" when expectedIssuer does
-// not have that form or tid is not a GUID.
+// tid must be a GUID. The tenant is returned in lower case, whether it comes
+// from tid or, for an empty tid, from expectedIssuer. The scheme and host are
+// returned in lower case and the issuer has no trailing slash, so one tenant
+// always yields one string whatever the form of the token that named it (a v1
+// token's iss names the same tenant as sts.windows.net/<tenant>/). It returns ""
+// when expectedIssuer does not have that form or tid is not a GUID.
 func IssuerForTenant(expectedIssuer, tid string) string {
 	if tid != "" && !tenantGUIDPattern.MatchString(tid) {
 		return ""
@@ -176,9 +176,9 @@ func IssuerForTenant(expectedIssuer, tid string) string {
 	}
 	tenant := tenantPath[slash+1:]
 	if tid != "" {
-		tenant = strings.ToLower(tid)
+		tenant = tid
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + tenantPath[:slash] + "/" + tenant + "/v2.0"
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + tenantPath[:slash] + "/" + strings.ToLower(tenant) + "/v2.0"
 }
 
 // NewFromTokenURL returns an Exchanger that posts the OBO exchange to a

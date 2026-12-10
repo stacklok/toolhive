@@ -277,6 +277,17 @@ func TestIssuerForTenant(t *testing.T) {
 			expected: "HTTPS://Login.MicrosoftOnline.com/" + tenantA + "/v2.0/",
 			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
 		},
+		{
+			name:     "empty tid keeps an upper-case tenant in lower case",
+			expected: "https://login.microsoftonline.com/" + strings.ToUpper(tenantA) + "/v2.0",
+			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+		},
+		{
+			name:     "upper-case tenant in the expected issuer and tid give one issuer",
+			expected: "https://login.microsoftonline.com/" + strings.ToUpper(tenantA) + "/v2.0",
+			tid:      tenantA,
+			want:     "https://login.microsoftonline.com/" + tenantA + "/v2.0",
+		},
 		{name: "tid that is not a GUID", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: "contoso"},
 		{name: "tid without hyphens", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: strings.ReplaceAll(tenantB, "-", "")},
 		{name: "tid in braces", expected: "https://login.microsoftonline.com/" + tenantA + "/v2.0", tid: "{" + tenantB + "}"},

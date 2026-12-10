@@ -739,8 +739,9 @@ conditional-access or claims challenge, with outcome `denied`:
   tenant is the token's `tid` claim, written in lower case; a token with no
   `tid`, or a `tid` that is not a GUID, gets no `issuer`. For an
   `upstream_subject` claim the issuer is the one of the token URL, which the
-  claim's `iss` already has to match. The token's own `iss` claim is not copied,
-  because it differs between token versions: a v1 access token names
+  claim's `iss` already has to match, with its tenant also written in lower
+  case. The token's own `iss` claim is not copied, because it differs between
+  token versions: a v1 access token names
   `https://sts.windows.net/<tenant>/` where a v2.0 token names the
   `login.microsoftonline.com` form, so copying it would give one user two
   `issuer` values. An object id is unique only within its tenant (a guest user

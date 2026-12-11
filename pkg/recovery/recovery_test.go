@@ -4,7 +4,9 @@
 package recovery
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -135,6 +137,30 @@ func TestRecoveryMiddleware_LogsPanic(t *testing.T) {
 	assert.Equal(t, http.MethodPost, errs[0]["method"])
 	assert.Equal(t, "/some/path", errs[0]["path"])
 	assert.Contains(t, errs[0]["stack"], "TestRecoveryMiddleware_LogsPanic")
+}
+
+// TestDefaultLogger_ReplaysDerivationsInOrder pins that a logger derived from
+// defaultLogger with With and WithGroup applies those derivations, in call
+// order, on top of the slog default installed after the derivation.
+//
+//nolint:paralleltest // swaps the process-global slog default handler
+func TestDefaultLogger_ReplaysDerivationsInOrder(t *testing.T) {
+	// Not parallel: swaps the process-global slog default handler.
+	derived := defaultLogger.With("a", "1").WithGroup("g").With("b", "2")
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	derived.Info("derived line", "c", "3")
+
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &got), "exactly one JSON line expected, got %q", buf.String())
+	assert.Equal(t, "derived line", got["msg"])
+	assert.Equal(t, "1", got["a"], "an attribute added before the group stays at the top level")
+	assert.Equal(t, map[string]any{"b": "2", "c": "3"}, got["g"],
+		"attributes added after the group, and the call's own, land inside it")
 }
 
 //nolint:paralleltest // swaps the process-global slog default handler

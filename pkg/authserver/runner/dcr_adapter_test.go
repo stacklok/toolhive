@@ -4,8 +4,13 @@
 package runner
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,7 +18,9 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
+	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // Tests in this file pin the embedded-authserver-side adapter that bridges
@@ -22,6 +29,121 @@ import (
 // neutralised the resolver inputs — the helpers moved to runner/dcr_adapter.go
 // so the dcr package no longer imports authserver types, and the tests
 // follow.
+
+// TestBuildUpstreamConfigs_DCRRegistersTheRedirectURIItSends pins that, for
+// DCR upstreams that leave the redirect URI empty, the URI registered at each
+// upstream is the one its provider then sends, {issuer}/oauth/callback. If the
+// registration and the provider picked different defaults, the upstream would
+// refuse every authorization with redirect_uri_mismatch.
+func TestBuildUpstreamConfigs_DCRRegistersTheRedirectURIItSends(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "http://127.0.0.1:8080"
+	names := []string{"corp", "saas", "wiki"}
+	registered := make([]*recordingDCRUpstream, len(names))
+	runConfigs := make([]authserver.UpstreamRunConfig, len(names))
+	for i, name := range names {
+		registered[i] = newRecordingDCRUpstream(t)
+		runConfigs[i] = authserver.UpstreamRunConfig{
+			Name: name,
+			Type: authserver.UpstreamProviderTypeOAuth2,
+			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+				Scopes: []string{"openid"},
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: registered[i].URL + "/.well-known/oauth-authorization-server",
+				},
+			},
+		}
+	}
+	configs, _, err := buildUpstreamConfigs(context.Background(), runConfigs, issuer, newMemoryDCRStore(t), false)
+	require.NoError(t, err)
+	require.Len(t, configs, len(names))
+
+	const want = issuer + "/oauth/callback"
+	for i, name := range names {
+		assert.Equal(t, [][]string{{want}}, registered[i].redirectURIs(), "upstream %q registered", name)
+		require.NotNil(t, configs[i].OAuth2Config)
+		assert.Equal(t, want, configs[i].OAuth2Config.RedirectURI, "upstream %q sends", name)
+	}
+}
+
+// TestNewEmbeddedAuthServer_CallbackConfigCheckedBeforeDCR pins that a
+// redirect URI the callback cannot serve, a per-upstream route followed by a
+// slash, fails as a *authserver.CallbackConfigError before Dynamic Client
+// Registration registers anything at the upstream.
+func TestNewEmbeddedAuthServer_CallbackConfigCheckedBeforeDCR(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "https://thv.example.com"
+	registered := newRecordingDCRUpstream(t)
+	cfg := minimalRunnerConsentConfig(issuer)
+	cfg.Upstreams = append(cfg.Upstreams, authserver.UpstreamRunConfig{
+		Name: "saas",
+		Type: authserver.UpstreamProviderTypeOAuth2,
+		OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+			Scopes:      []string{"openid"},
+			RedirectURI: issuer + "/oauth/callback/saas/",
+			DCRConfig: &authserver.DCRUpstreamConfig{
+				DiscoveryURL: registered.URL + "/.well-known/oauth-authorization-server",
+			},
+		},
+	})
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+
+	_, err := NewEmbeddedAuthServerWithStorage(t.Context(), cfg, stor)
+	var callbackErr *authserver.CallbackConfigError
+	require.ErrorAs(t, err, &callbackErr)
+	assert.Equal(t, "saas", callbackErr.Upstream)
+	assert.Empty(t, registered.redirectURIs(), "nothing is registered at the upstream")
+}
+
+// recordingDCRUpstream is an OAuth 2.0 authorization server that accepts
+// dynamic client registration and records the redirect_uris of each request.
+type recordingDCRUpstream struct {
+	*httptest.Server
+	mu   sync.Mutex
+	uris [][]string
+}
+
+func newRecordingDCRUpstream(t *testing.T) *recordingDCRUpstream {
+	t.Helper()
+	u := &recordingDCRUpstream{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+			Issuer:                            u.URL,
+			AuthorizationEndpoint:             u.URL + "/authorize",
+			TokenEndpoint:                     u.URL + "/token",
+			RegistrationEndpoint:              u.URL + "/register",
+			TokenEndpointAuthMethodsSupported: []string{oauthproto.TokenEndpointAuthMethodClientSecretBasic},
+			CodeChallengeMethodsSupported:     []string{"S256"},
+			ScopesSupported:                   []string{"openid"},
+		})
+	})
+	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
+		var req oauthproto.DynamicClientRegistrationRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		u.mu.Lock()
+		u.uris = append(u.uris, req.RedirectURIs)
+		u.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+			ClientID: "client", ClientSecret: "secret", TokenEndpointAuthMethod: req.TokenEndpointAuthMethod,
+		})
+	})
+	u.Server = httptest.NewServer(mux)
+	t.Cleanup(u.Close)
+	return u
+}
+
+func (u *recordingDCRUpstream) redirectURIs() [][]string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.uris
+}
 
 func TestNewDCRRequest_NoDCR(t *testing.T) {
 	t.Parallel()

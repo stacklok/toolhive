@@ -110,6 +110,8 @@ func DefaultUpstreamFactory(ctx context.Context, cfg *UpstreamConfig) (upstream.
 // providers already built have live connection pools, so they are drained
 // before the error is returned. An optional upstream keeps its slot even when
 // it fails to construct; see buildOneUpstream and UpstreamConfig.Required.
+// Each entry carries the callback route its redirect_uri points at, which the
+// callback handler uses to tell which upstream answered.
 func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, error) {
 	factory := cfg.UpstreamFactory
 	if factory == nil {
@@ -129,6 +131,7 @@ func buildUpstreams(ctx context.Context, cfg Config) ([]handlers.NamedUpstream, 
 		upstreams = append(upstreams, handlers.NamedUpstream{
 			Name: upCfg.Name, DisplayName: upCfg.DisplayName, Provider: provider,
 			Issuer: issuer, SubjectClaim: subjectClaim,
+			CallbackRoute: handlers.CallbackRoute(upCfg.redirectURI()),
 		})
 		slog.Debug("upstream IDP provider configured", "type", upCfg.Type, "name", upCfg.Name)
 	}
@@ -399,6 +402,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	}
 
 	logConfidentialClientStartup(cfg.AllowConfidentialClientRegistration)
+	logUpstreamRedirectURIs(cfg.Upstreams)
 
 	stor, dcrStore, bundleSource, spiffeRegistry, err := prepareServerStorageAndRegisterClients(ctx, cfg, stor)
 	if err != nil {
@@ -430,6 +434,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	if err != nil {
 		return nil, err
 	}
+	warnExposedCallbackRoutes(cfg.Upstreams, upstreams)
 	// trustedIssuerValidator is assigned from buildProvider below; the deferred
 	// cleanup captures it by reference so a failure after it is built releases
 	// its per-issuer JWKS worker pools rather than leaking them.
@@ -1597,6 +1602,25 @@ func logConfidentialClientStartup(allowConfidentialClientRegistration bool) {
 	}
 	slog.Info("confidential-client dynamic registration is enabled: " +
 		"this server issues client secrets over unauthenticated dynamic registration")
+}
+
+// logUpstreamRedirectURIs logs, once at startup, the redirect URI every
+// upstream sends when there are two or more, reduced to scheme, host and path
+// (redirectURIForLog). Each of them returns to the callback route its
+// redirect URI names, so this line is where an operator reads the URI
+// registered at each upstream. A single upstream is not logged: its redirect
+// URI is whatever was configured, as before per-upstream routes.
+func logUpstreamRedirectURIs(upstreams []UpstreamConfig) {
+	if len(upstreams) < 2 {
+		return
+	}
+	uris := make([]string, 0, len(upstreams))
+	for i := range upstreams {
+		uris = append(uris, upstreams[i].Name+"="+redirectURIForLog(upstreams[i].redirectURI()))
+	}
+	slog.Info("upstreams return to the callback routes of their redirect URIs; "+
+		"each redirect URI must be registered at its upstream",
+		"redirect_uris", uris)
 }
 
 // wrapComposeFactory adapts a compose.Factory to a server.Factory.

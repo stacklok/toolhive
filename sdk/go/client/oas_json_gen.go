@@ -2596,6 +2596,12 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) encodeFields(e *jx.Encoder) {
 		}
 	}
 	{
+		if s.Issuer.Set {
+			e.FieldStart("issuer")
+			s.Issuer.Encode(e)
+		}
+	}
+	{
 		if s.OmitScopeOnRefresh.Set {
 			e.FieldStart("omit_scope_on_refresh")
 			s.OmitScopeOnRefresh.Encode(e)
@@ -2643,7 +2649,7 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [18]string{
+var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [19]string{
 	0:  "additional_authorization_params",
 	1:  "additional_token_params",
 	2:  "allow_private_ips",
@@ -2655,13 +2661,14 @@ var jsonFieldsNameOfAuthenticationOAuth2UpstreamRunConfig = [18]string{
 	8:  "dcr_config",
 	9:  "identity_from_token",
 	10: "insecure_allow_http",
-	11: "omit_scope_on_refresh",
-	12: "redirect_uri",
-	13: "scopes",
-	14: "token_endpoint",
-	15: "token_endpoint_auth_method",
-	16: "token_response_mapping",
-	17: "userinfo",
+	11: "issuer",
+	12: "omit_scope_on_refresh",
+	13: "redirect_uri",
+	14: "scopes",
+	15: "token_endpoint",
+	16: "token_endpoint_auth_method",
+	17: "token_response_mapping",
+	18: "userinfo",
 }
 
 // Decode decodes AuthenticationOAuth2UpstreamRunConfig from json.
@@ -2781,6 +2788,16 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) Decode(d *jx.Decoder) error {
 				return nil
 			}(); err != nil {
 				return errors.Wrap(err, "decode field \"insecure_allow_http\"")
+			}
+		case "issuer":
+			if err := func() error {
+				s.Issuer.Reset()
+				if err := s.Issuer.Decode(d); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"issuer\"")
 			}
 		case "omit_scope_on_refresh":
 			if err := func() error {

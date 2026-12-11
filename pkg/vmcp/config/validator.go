@@ -762,7 +762,9 @@ func ValidateAuthServerIntegration(cfg *Config, rc *authserver.RunConfig) error 
 // upstreams must have delegate clients, SPIFFE client associations or a JWT
 // bearer issuer policy, judged on the normalized inbound grants, so errors from
 // NormalizeInboundGrants, such as conflicting legacy and canonical grants, are
-// returned here too.
+// returned here too. It also runs RunConfig.ValidateUpstreamCallbacks, so a
+// redirect URI or OAuth 2.0 issuer the callback cannot use fails validation,
+// not only startup.
 func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 	if rc == nil {
 		return nil
@@ -790,7 +792,7 @@ func validateAuthServerRunConfig(rc *authserver.RunConfig) error {
 	if len(rc.AllowedAudiences) == 0 {
 		return fmt.Errorf("auth server requires at least one allowed audience (MCP clients must send RFC 8707 resource parameter)")
 	}
-	return nil
+	return rc.ValidateUpstreamCallbacks()
 }
 
 // validateUpstreamInjectProviders checks that every upstream_inject strategy

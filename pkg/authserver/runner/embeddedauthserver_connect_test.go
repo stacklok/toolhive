@@ -24,9 +24,13 @@ func twoUpstreamConnectConfig(issuer string) *authserver.RunConfig {
 		AuthorizationEndpoint: "https://github.example.com/authorize",
 		TokenEndpoint:         "https://github.example.com/token",
 		ClientID:              "github-client",
-		RedirectURI:           issuer + "/oauth/callback",
+		RedirectURI:           issuer + "/oauth/callback/github",
 	}
 	cfg.Upstreams = append(cfg.Upstreams, second)
+	// github's route sits under idp's /oauth/callback, so idp proves its issuer.
+	first := *cfg.Upstreams[0].OAuth2Config
+	first.Issuer = "https://upstream.example.com"
+	cfg.Upstreams[0].OAuth2Config = &first
 	return cfg
 }
 

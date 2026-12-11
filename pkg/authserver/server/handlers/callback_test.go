@@ -687,7 +687,7 @@ func TestCallbackHandler_TwoUpstreams_SecondLeg_IssuesCode(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -887,7 +887,7 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1033,7 +1033,7 @@ func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
 		CreatedAt: time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1152,7 +1152,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityFromFirstLeg(t *testing.T) {
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=p2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=p2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1213,7 +1213,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityMismatch_RejectsChain(t *testing.T
 	}
 	cookie := bindPending(t, storState, secondLegState, pending)
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 
 	handler.CallbackHandler(rec, req)
@@ -1506,8 +1506,8 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 	}
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
-		{Name: "provider-2", Provider: p2},
-		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}},
+		{Name: "provider-2", Provider: p2, CallbackRoute: CallbackPath + "/provider-2"},
+		{Name: "provider-3", Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}, CallbackRoute: CallbackPath + "/provider-3"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -1553,7 +1553,7 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1615,7 +1615,7 @@ func TestCallbackHandler_VerifyChainIdentity_StorageFailure_PreservesTokens(t *t
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1713,7 +1713,7 @@ func TestCallbackHandler_StoreUpstreamTokensError_LeavesExistingTokens(t *testin
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1812,7 +1812,7 @@ func TestCallbackHandler_WriteAuthorizationResponseError_OnSatisfiedChain_Preser
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1867,7 +1867,7 @@ func TestCallbackHandler_Cleanup_ContinuesWhenAProviderDeleteFails(t *testing.T)
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	rec := httptest.NewRecorder()
 	handler.CallbackHandler(rec, req)
 
@@ -1927,7 +1927,7 @@ func TestCallbackHandler_TwoUpstreams_StorePendingError_PreservesTokens(t *testi
 
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: mockP1},
-		{Name: "provider-2", Provider: mockP2},
+		{Name: "provider-2", Provider: mockP2, CallbackRoute: CallbackPath + "/provider-2"},
 	}
 	handler, err := NewHandler(provider, oauth2Config, stor, upstreams)
 	require.NoError(t, err)
@@ -2215,7 +2215,7 @@ func TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead(t *testing.T) 
 		CreatedAt:            time.Now(),
 	})
 
-	req := newCallbackRequest("code=provider2-code&state="+secondLegState, cookie)
+	req := newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+secondLegState, cookie)
 	holder := &auth.IdentityHolder{}
 	req = req.WithContext(auth.WithIdentityHolder(req.Context(), holder))
 	rec := httptest.NewRecorder()
@@ -2524,7 +2524,7 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		assert.NotEmpty(t, next.BrowserBindingHash)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState, cookie))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState, cookie))
 		assert.Equal(t, http.StatusSeeOther, rec2.Code, "body: %s", rec2.Body.String())
 		assert.Equal(t, "provider2-code", provider2.capturedCode)
 	})
@@ -2535,7 +2535,7 @@ func TestCallbackHandler_TwoUpstreams_EachLegIsBoundToTheBrowser(t *testing.T) {
 		_, next := runFirstChainLeg(t, handler, storState)
 
 		rec2 := httptest.NewRecorder()
-		handler.CallbackHandler(rec2, newCallbackRequest("code=provider2-code&state="+next.InternalState))
+		handler.CallbackHandler(rec2, newLegCallbackRequest(t, handler, "provider-2", "code=provider2-code&state="+next.InternalState))
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
 		assert.Empty(t, rec2.Header().Get("Location"))
 		assert.Empty(t, provider2.capturedCode, "provider-2's code must not be exchanged")
@@ -2784,7 +2784,7 @@ func TestCallbackHandler_OnlyFirstUpstreamEstablishesUsers(t *testing.T) {
 			cookie := bindPending(t, storState, state, pending)
 
 			rec := httptest.NewRecorder()
-			handler.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+state, cookie))
+			handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, tt.upstream, "code=upstream-code&state="+state, cookie))
 
 			assert.Len(t, storState.users, wantUsers, "no user may be created")
 			assert.Len(t, storState.providerIdentities, wantUsers, "no identity link may be created")
@@ -2834,7 +2834,7 @@ func TestCallbackHandler_BindingMismatchIsAccessDenied(t *testing.T) {
 	cookie := bindPending(t, storState, state, pending)
 
 	rec := httptest.NewRecorder()
-	handler.CallbackHandler(rec, newCallbackRequest("code=upstream-code&state="+state, cookie))
+	handler.CallbackHandler(rec, newLegCallbackRequest(t, handler, "provider-2", "code=upstream-code&state="+state, cookie))
 
 	require.Equal(t, http.StatusSeeOther, rec.Code)
 	location, err := url.Parse(rec.Header().Get("Location"))

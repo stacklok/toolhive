@@ -98,9 +98,10 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
+// serveProviderLeg serves the provider leg's callback on provider-2's route.
 func serveProviderLeg(h *Handler, cookie *http.Cookie, query string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	h.CallbackHandler(rec, newCallbackRequest(query, cookie))
+	h.CallbackHandler(rec, newCallbackRequestAt(h.upstreams[1].callbackRoute(), query, cookie))
 	return rec
 }
 
@@ -288,7 +289,7 @@ func TestConnectCallback_ProviderLeg_RequiresBindingCookie(t *testing.T) {
 			setProviderTokens(idp2, "connect-refresh")
 			cookie := tc.cookie(seedProviderLegPending(t, state))
 
-			req := newCallbackRequest("code=provider-code&state=leg-state")
+			req := newLegCallbackRequest(t, h, "provider-2", "code=provider-code&state=leg-state")
 			if cookie != nil {
 				req.AddCookie(cookie)
 			}
@@ -573,15 +574,23 @@ func TestConnectCallback_SingleLegRequiresConnectableProvider(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(*storage.PendingAuthorization)
+		// route is where the response arrives.
+		route string
+		// wantRefused means no upstream owns the route for the record's
+		// upstream, so the callback answers 400 and keeps the record.
+		wantRefused bool
 	}{
-		{"the leg is the identity provider", func(p *storage.PendingAuthorization) {
+		{name: "the leg is the identity provider", route: CallbackPath, mutate: func(p *storage.PendingAuthorization) {
 			p.UpstreamProviderName = "provider-1"
 			p.Connect.Provider = "provider-1"
 		}},
-		{"the provider is no longer configured", func(p *storage.PendingAuthorization) {
-			p.UpstreamProviderName = "removed"
-			p.Connect.Provider = "removed"
-		}},
+		{
+			name: "the provider is no longer configured", route: CallbackPath + "/provider-2", wantRefused: true,
+			mutate: func(p *storage.PendingAuthorization) {
+				p.UpstreamProviderName = "removed"
+				p.Connect.Provider = "removed"
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -592,9 +601,15 @@ func TestConnectCallback_SingleLegRequiresConnectableProvider(t *testing.T) {
 			cookie := seedProviderLegPending(t, state)
 			tc.mutate(state.pendingAuths["leg-state"])
 
-			rec := serveProviderLeg(h, cookie, "code=provider-code&state=leg-state")
+			rec := httptest.NewRecorder()
+			h.CallbackHandler(rec, newCallbackRequestAt(tc.route, "code=provider-code&state=leg-state", cookie))
 
-			requireConnectEnding(t, rec, false)
+			if tc.wantRefused {
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.Contains(t, state.pendingAuths, "leg-state")
+			} else {
+				requireConnectEnding(t, rec, false)
+			}
 			assert.Empty(t, idp1.capturedCode)
 			assert.Empty(t, idp2.capturedCode, "no code is exchanged")
 			assert.Empty(t, state.upstreamTokens)

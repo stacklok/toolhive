@@ -195,6 +195,20 @@ func TestConfigValidate(t *testing.T) {
 		TokenEndpoint:         "https://idp.example.com/token",
 	}
 	validUpstreams := []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}
+	// A second upstream on its own callback route, and the same route followed
+	// by a slash, which is not served.
+	validSecondUpstream := &upstream.OAuth2Config{
+		CommonOAuthConfig:     upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/oauth/callback/second"},
+		AuthorizationEndpoint: "https://idp.example.com/authorize",
+		TokenEndpoint:         "https://idp.example.com/token",
+	}
+	validSecondUpstreamTrailingSlash := &upstream.OAuth2Config{
+		CommonOAuthConfig: upstream.CommonOAuthConfig{
+			ClientID: "c", RedirectURI: "https://example.com/oauth/callback/second/?x=1",
+		},
+		AuthorizationEndpoint: "https://idp.example.com/authorize",
+		TokenEndpoint:         "https://idp.example.com/token",
+	}
 	detailsRegistry := newTokenExchangeDetailsRegistry(t)
 	validOIDCUpstream := &upstream.OIDCConfig{
 		CommonOAuthConfig: upstream.CommonOAuthConfig{ClientID: "c", RedirectURI: "https://example.com/cb"},
@@ -217,13 +231,17 @@ func TestConfigValidate(t *testing.T) {
 		{name: "delegate access_token_lifespan without the JWT-bearer grant rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, AllowedAudiences: []string{"https://mcp.example.com"}, DelegateClients: []DelegateClient{{ClientID: "delegate", ClientSecret: strings.Repeat("s", minDelegateClientSecretLength), Scopes: []string{"openid"}, Audiences: []string{"https://mcp.example.com"}, AccessTokenLifespan: time.Minute}}}, wantErr: true, errMsg: errAccessTokenLifespanNeedsIDJAGIssuer.Error()},
 		{name: "SPIFFE client_id equal to a delegate client_id rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, AllowedAudiences: []string{"https://mcp.example.com"}, SPIFFETrust: mustNewSPIFFETrustConfig(t), DelegateClients: []DelegateClient{{ClientID: "agent-client", ClientSecret: "delegate-secret-0123456789-abcdefghij", Scopes: []string{"openid"}, Audiences: []string{"https://mcp.example.com"}}}}, wantErr: true, errMsg: `client_id "agent-client" is configured both as a SPIFFE client association and as a delegate client`},
 		{name: "nil upstream config", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "test", Type: UpstreamProviderTypeOAuth2}}}, wantErr: true, errMsg: "oauth2_config is required"},
-		{name: "multiple upstreams", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "multiple upstreams", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validSecondUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
 		{name: "upstream_filter with single upstream rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: validUpstreams, AllowedAudiences: []string{"https://mcp.example.com"}, UpstreamFilter: &stubChainFilter{}}, wantErr: true, errMsg: "upstream_filter is configured but has no effect"},
-		{name: "upstream_filter with multiple upstreams allowed", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}, UpstreamFilter: &stubChainFilter{}}},
-		{name: "upstream_filter with user-keyed upstream storage rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}, UpstreamFilter: &stubChainFilter{}, UserKeyedUpstreamStorage: true}, wantErr: true, errMsg: "cannot be combined with UserKeyedUpstreamStorage"},
+		{name: "upstream_filter with multiple upstreams allowed", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validSecondUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}, UpstreamFilter: &stubChainFilter{}}},
+		{name: "upstream_filter with user-keyed upstream storage rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validSecondUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}, UpstreamFilter: &stubChainFilter{}, UserKeyedUpstreamStorage: true}, wantErr: true, errMsg: "cannot be combined with UserKeyedUpstreamStorage"},
 		{name: "duplicate upstream names", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "same", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "same", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}}, wantErr: true, errMsg: "duplicate upstream name"},
 		{name: "multi-upstream with empty name on second", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}}, wantErr: true, errMsg: "upstream[1]: name must be explicitly set"},
 		{name: "multi-upstream with empty name on first", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}}, wantErr: true, errMsg: "upstream[0]: name must be explicitly set"},
+		{name: "OAuth2 upstreams without issuer sharing a callback route allowed", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "OAuth2 upstream without issuer with another route under its own allowed", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validSecondUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
+		{name: "per-upstream callback route with a trailing slash rejected", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "second", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validSecondUpstreamTrailingSlash}}, AllowedAudiences: []string{"https://mcp.example.com"}}, wantErr: true, errMsg: `upstream "second": the redirect URI (redirect_uri / redirectUri) https://example.com/oauth/callback/second/ ends in a slash`},
+		{name: "OIDC upstreams sharing a callback route allowed", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOIDC, OIDCConfig: validOIDCUpstream}, {Name: "second", Type: UpstreamProviderTypeOIDC, OIDCConfig: validOIDCUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}},
 		{name: "multi-upstream with default name", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "first", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}, {Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}}, wantErr: true, errMsg: `reserved for single-upstream`},
 		{name: "upstream name with uppercase", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "GitHub", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}, wantErr: true, errMsg: "must match"},
 		{name: "upstream name with underscore", config: Config{Issuer: "https://example.com", KeyProvider: validKeyProvider, HMACSecrets: validHMAC, Upstreams: []UpstreamConfig{{Name: "my_provider", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstream}}, AllowedAudiences: []string{"https://mcp.example.com"}}, wantErr: true, errMsg: "must match"},
@@ -1351,6 +1369,126 @@ func TestRunConfigValidate_UpstreamFilter(t *testing.T) {
 			assertError(t, err, tt.wantErr, tt.errMsg)
 		})
 	}
+}
+
+// TestRunConfigValidate_CallbackRoutes pins the redirect URIs and OAuth 2.0
+// issuers the run config accepts before DCR runs. Shared routes and routes
+// under /oauth/callback pass whatever the upstreams' types (the auth server
+// warns about them at startup); a per-upstream route followed by a slash and
+// an issuer that is not a valid URL fail.
+func TestRunConfigValidate_CallbackRoutes(t *testing.T) {
+	t.Parallel()
+
+	const issuer = "https://thv.example.com"
+	dcr := func(name, redirectURI string) UpstreamRunConfig {
+		return UpstreamRunConfig{Name: name, Type: UpstreamProviderTypeOAuth2, OAuth2Config: &OAuth2UpstreamRunConfig{
+			AuthorizationEndpoint: "https://idp.example.com/authorize",
+			TokenEndpoint:         "https://idp.example.com/token",
+			RedirectURI:           redirectURI,
+			DCRConfig:             &DCRUpstreamConfig{RegistrationEndpoint: "https://idp.example.com/register"},
+		}}
+	}
+	oauth2 := func(name, redirectURI, upstreamIssuer string) UpstreamRunConfig {
+		return UpstreamRunConfig{Name: name, Type: UpstreamProviderTypeOAuth2, OAuth2Config: &OAuth2UpstreamRunConfig{
+			AuthorizationEndpoint: "https://github.com/login/oauth/authorize",
+			TokenEndpoint:         "https://github.com/login/oauth/access_token",
+			Issuer:                upstreamIssuer,
+			ClientID:              "c",
+			RedirectURI:           redirectURI,
+		}}
+	}
+	oidc := func(name, redirectURI string) UpstreamRunConfig {
+		return UpstreamRunConfig{Name: name, Type: UpstreamProviderTypeOIDC, OIDCConfig: &OIDCUpstreamRunConfig{
+			IssuerURL: "https://corp.example.com", ClientID: "c", RedirectURI: redirectURI,
+		}}
+	}
+
+	tests := []struct {
+		name         string
+		upstreams    []UpstreamRunConfig
+		insecureHTTP bool
+		errMsg       string
+	}{
+		{
+			name:      "DCR upstreams with empty redirect URIs share the default route",
+			upstreams: []UpstreamRunConfig{oidc("corp", ""), dcr("saas", ""), dcr("wiki", "")},
+		},
+		{
+			name:      "explicit per-upstream routes pass",
+			upstreams: []UpstreamRunConfig{oidc("corp", issuer+"/oauth/callback"), oidc("saas", issuer+"/oauth/callback/saas")},
+		},
+		{
+			name:      "shared redirect URI with an OAuth2 upstream without issuer passes",
+			upstreams: []UpstreamRunConfig{oidc("corp", issuer+"/oauth/callback"), oauth2("github", issuer+"/oauth/callback", "")},
+		},
+		{
+			name:      "route under the route of an OAuth2 upstream without issuer passes",
+			upstreams: []UpstreamRunConfig{oauth2("github", issuer+"/oauth/callback", ""), oidc("saas", issuer+"/oauth/callback/saas")},
+		},
+		{
+			name:      "trailing slash after a per-upstream route is rejected without the query",
+			upstreams: []UpstreamRunConfig{oidc("corp", issuer+"/oauth/callback"), oidc("saas", issuer+"/oauth/callback/saas/?tenant=a")},
+			errMsg:    `upstream "saas": the redirect URI (redirect_uri / redirectUri) https://thv.example.com/oauth/callback/saas/ ends in a slash`,
+		},
+		{
+			// It resolves to /oauth/callback, which a proxy that strips the
+			// slash reaches.
+			name:      "trailing slash after /oauth/callback passes",
+			upstreams: []UpstreamRunConfig{oidc("corp", issuer+"/oauth/callback/"), oidc("saas", issuer+"/oauth/callback/saas")},
+		},
+		{
+			name:      "a single upstream with a trailing slash is never rejected",
+			upstreams: []UpstreamRunConfig{oidc("corp", issuer+"/oauth/callback/corp/")},
+		},
+		{
+			name:      "an OAuth2 issuer over plain HTTP is rejected",
+			upstreams: []UpstreamRunConfig{oauth2("drive", issuer+"/oauth/callback", "http://accounts.example.com")},
+			errMsg:    `upstream "drive": invalid issuer`,
+		},
+		{
+			name:         "an OAuth2 issuer over plain HTTP passes with InsecureAllowHTTP",
+			upstreams:    []UpstreamRunConfig{oauth2("drive", issuer+"/oauth/callback", "http://accounts.example.com")},
+			insecureHTTP: true,
+		},
+		{
+			name:      "an OAuth2 issuer with a query is rejected",
+			upstreams: []UpstreamRunConfig{oauth2("drive", issuer+"/oauth/callback", "https://accounts.example.com?tenant=a")},
+			errMsg:    `upstream "drive": invalid issuer: it must not have a query or fragment`,
+		},
+		{
+			name:      "an OAuth2 issuer with a fragment is rejected",
+			upstreams: []UpstreamRunConfig{oauth2("drive", issuer+"/oauth/callback", "https://accounts.example.com#a")},
+			errMsg:    `upstream "drive": invalid issuer: it must not have a query or fragment`,
+		},
+		{
+			name:         "an OAuth2 issuer with a query is rejected with InsecureAllowHTTP",
+			upstreams:    []UpstreamRunConfig{oauth2("drive", issuer+"/oauth/callback", "http://accounts.example.com?")},
+			insecureHTTP: true,
+			errMsg:       `upstream "drive": invalid issuer: it must not have a query or fragment`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := RunConfig{Issuer: issuer, InsecureAllowHTTP: tt.insecureHTTP, Upstreams: tt.upstreams}
+			err := cfg.validateUpstreams()
+			assertError(t, err, tt.errMsg != "", tt.errMsg)
+			if err != nil {
+				var callbackErr *CallbackConfigError
+				require.ErrorAs(t, err, &callbackErr, "callers such as the operator match the error type")
+				assert.NotEmpty(t, callbackErr.Upstream)
+			}
+		})
+	}
+}
+
+func TestRedirectURIForLog(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, "https://thv.example.com/oauth/callback/saas",
+		redirectURIForLog("https://user:pw@thv.example.com/oauth/callback/saas?tenant=a#frag"))
+	assert.Equal(t, "", redirectURIForLog(""))
+	assert.Equal(t, "<invalid URI>", redirectURIForLog("http://[::1"))
 }
 
 // TestRunConfig_UpstreamFilterRoundTrip verifies that UpstreamFilter survives

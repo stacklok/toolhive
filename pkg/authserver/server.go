@@ -28,7 +28,7 @@ type Server interface {
 	//   - /.well-known/jwks.json (JSON Web Key Set)
 	//   - /oauth/authorize (Authorization endpoint)
 	//   - /oauth/token (Token endpoint)
-	//   - /oauth/callback (Upstream IDP callback)
+	//   - /oauth/callback, /oauth/callback/{upstream} (Upstream IDP callback)
 	//   - /oauth/register (Dynamic Client Registration, RFC 7591)
 	//
 	// The handler uses internal routing - the consumer doesn't need to know

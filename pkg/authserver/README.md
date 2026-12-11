@@ -307,6 +307,7 @@ endpoints are not exposed.
 | `private_key_jwt` Client Auth | [RFC 7523](https://www.rfc-editor.org/rfc/rfc7523.html) | Configured delegate clients and opt-in token-exchange DCR clients. |
 | SPIFFE Workload Client Auth | [Internet-Draft](https://datatracker.ietf.org/doc/draft-ietf-oauth-spiffe-client-auth/) | Opt-in `spiffe_jwt` and `spiffe_x509` (with documented differences) for `client_credentials` and token exchange. |
 | Upstream OAuth 2.0 / OIDC Client | [RFC 6749](https://www.rfc-editor.org/rfc/rfc6749.html), [OIDC Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) | Server acts as the OAuth/OIDC client when federating login to upstream IdPs. |
+| Authorization Server Issuer Identification | [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207.html) | With two or more upstreams, the upstream callback checks `iss` against the issuer an OIDC upstream's discovery document names, or an OAuth 2.0 upstream's configured `issuer`. It requires `iss` with a code when the document advertises `authorization_response_iss_parameter_supported` or the OAuth 2.0 upstream has `issuer` set. |
 
 The optional ID-JAG actor validation hook is inspired by the individual draft
 [`draft-mcguinness-oauth-actor-profile`](https://datatracker.ietf.org/doc/draft-mcguinness-oauth-actor-profile/).
@@ -318,7 +319,7 @@ All Internet-Drafts listed above are works in progress, not RFCs.
 | --- | --- |
 | `GET /oauth/authorize` | Start an interactive authorization request. |
 | `POST /oauth/consent` | Submit the user consent decision. |
-| `GET /oauth/callback` | Handle the upstream IdP callback. |
+| `GET /oauth/callback`, `GET /oauth/callback/{upstream}` | Handle the upstream IdP callback. Upstreams default to `/oauth/callback`; a redirect URI may name `/oauth/callback/{name}`. With two or more upstreams, a response on another upstream's route, or whose RFC 9207 `iss` names another upstream, is refused with 400, and the server logs a WARN at startup for each upstream whose responses it cannot tell apart from another's (a shared route without `iss`), with the redirect URI to register instead. |
 | `GET /oauth/connect?provider=<name>` | Connect one configured upstream provider for whoever signs in at the identity provider. Needs `ConnectEntryPoint` and user-keyed upstream storage; otherwise it answers 404. |
 | `POST /oauth/token` | Issue tokens for enabled grants. |
 | `POST /oauth/register` | Dynamic client registration. |

@@ -100,13 +100,13 @@ type eventBuilder struct {
 
 // newEventBuilder returns the builder-mode state for an auditor whose events
 // name component, or nil when no actor resolver is set (identity mode).
-func newEventBuilder(component string, o options) *eventBuilder {
+func newEventBuilder(component string, o options, claimNames []string) *eventBuilder {
 	if o.actorResolver == nil {
 		return nil
 	}
 	var opts []coreaudit.BuilderOption
-	if o.subjectEnricher != nil {
-		opts = append(opts, coreaudit.WithSubjectEnricher(coreSubjectEnricher(o.subjectEnricher, newBoundedPanicLog())))
+	if o.subjectEnricher != nil || len(claimNames) != 0 {
+		opts = append(opts, coreaudit.WithSubjectEnricher(coreSubjectEnricher(o.subjectEnricher, claimNames, newBoundedPanicLog())))
 	}
 	return &eventBuilder{
 		builder:        coreaudit.NewEventBuilder(component, opts...),
@@ -223,8 +223,8 @@ func builderTarget(target map[string]string, id string) coreaudit.Target {
 // coreSubjectEnricher adapts enricher for the builder, through callEnricher,
 // with its panic log bounded by panics. The builder itself drops every actor
 // key the enricher returns.
-func coreSubjectEnricher(enricher SubjectEnricher, panics *panicLog) coreaudit.SubjectEnricher {
+func coreSubjectEnricher(enricher SubjectEnricher, claimNames []string, panics *panicLog) coreaudit.SubjectEnricher {
 	return func(ctx context.Context) map[string]string {
-		return callEnricher(ctx, enricher, eventTypeFromContext(ctx), panics)
+		return additionalSubjects(ctx, enricher, claimNames, eventTypeFromContext(ctx), panics)
 	}
 }

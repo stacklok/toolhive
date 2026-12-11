@@ -5,6 +5,17 @@ components:
         DEPRECATED: Middleware configuration.
         AuditConfig contains the audit logging configuration
       properties:
+        additionalSubjectClaims:
+          description: |-
+            AdditionalSubjectClaims names top-level claims from the authenticated identity to add
+            to HTTP and workflow audit subjects. Only nonempty string values are recorded, under
+            their original names. Built-in and embedder-supplied subjects take precedence.
+            An omitted or empty list adds nothing.
+            +optional
+          items:
+            type: string
+          type: array
+          uniqueItems: false
         component:
           description: |-
             Component is the component name to use in audit events.

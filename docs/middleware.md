@@ -879,7 +879,8 @@ mode writes the differences described in
   - `user`: User display name (from `name` claim, `preferred_username`, or `email`)
   - `client_name`: MCP client name (from JWT claims)
   - `client_version`: MCP client version (from JWT claims)
-  - Additional keys from a subject enricher, when a vMCP embedder sets one
+  - Additional keys from [configured identity claims](#additional-subject-claims)
+    or from a subject enricher, when a vMCP embedder sets one
     (see [Embedder-supplied subjects](#embedder-supplied-subjects) below)
 - `delegation`: RFC 8693 delegation chain (toolhive-core's canonical schema),
   present only when the caller authenticated with a delegated token (i.e. the
@@ -954,6 +955,38 @@ mode writes the differences described in
   - `request`: Request body (parsed as JSON if possible, otherwise string)
   - `response`: Response body (parsed as JSON if possible, otherwise string)
 
+#### Additional subject claims
+
+Set `additionalSubjectClaims` in the audit configuration to include selected
+claims from the authenticated identity on request and composite-tool workflow
+events. For example, on a `VirtualMCPServer`:
+
+```yaml
+spec:
+  config:
+    audit:
+      enabled: true
+      additionalSubjectClaims: [tenant_id]
+```
+
+If a caller authenticated with `tenant_id: "acme"`, its `tools/call` event
+includes `subjects.tenant_id: "acme"` alongside the tool name in `target.name`.
+This does not require request or response body logging. It does not read tool
+arguments, change authorization, or forward any claims to a backend.
+
+Names match top-level claim keys exactly. Missing, empty, and non-string values
+are omitted, as are claims on requests without an identity. The claim source is
+the gateway's authentication middleware: OIDC supplies validated identity claims;
+local and anonymous auth supply their own synthetic identity fields, not OIDC claims.
+Select identifiers suitable for your audit log: identity mode records the
+values verbatim. In [builder mode](#builder-mode-embedder-supplied-actor),
+each string is capped at 256 encoded bytes, and configured claims share the
+extra-subject key and byte limits with embedder-supplied subjects. Check
+`metadata.extra.truncated` for values that were shortened or omitted.
+An omitted or empty list leaves existing output unchanged. Reserved subject
+keys cannot be supplied this way, even when absent from the event. If an
+embedder supplies a nonempty value for the same extra key, its value wins.
+
 #### Embedder-supplied subjects
 
 A program that embeds vMCP can add its own caller attributes to `subjects`
@@ -997,7 +1030,7 @@ cfg.AuditSubjectEnricher = func(ctx context.Context) map[string]string {
   The keys the auditor writes itself (`user`, `user_id`, `client_name`,
   `client_version`) are reserved: the enricher can neither overwrite nor
   supply them.
-- With no enricher set, events are unchanged.
+- With no enricher set, only the configured additional claims, if any, are added.
 
 #### Embedder-supplied logger
 
@@ -1067,9 +1100,10 @@ checks, with ToolHive's event types (`mcp_*`, `sse_connection`,
 - `subjects` hold the actor keys of the resolver's `Actor`
   (`principal_kind`, `user_id`, `issuer`, and `user`, `client_id`,
   `client_name`, `client_version` or `token_fingerprint` only when the `Actor`
-  sets them) and nothing taken from the identity. The resolver is the only
+  sets them). The resolver is the only
   actor source: an `Actor` the context carries is ignored unless the resolver
-  returns it. A subject enricher adds only keys outside that set.
+  returns it. Configured identity claims and a subject enricher can add only
+  keys outside that set.
 - `metadata.extra.schema_version` is `1`, and `target.id` is the MCP resource
   id when there is one, otherwise the endpoint path, or the step or workflow
   id of a workflow event. Every other target, source and `metadata.extra` key
@@ -1135,6 +1169,10 @@ With a limiter:
   authenticated caller is accountable, so every target appears. The limiter
   holds windows for at most 10,000 keys (`audit.MaxRefusalKeys`); while it
   holds that many, refusals for new keys are written with no bound.
+  Additional subject claims are not part of the grouping key. The summary
+  carries the first refusal's subjects, so the same actor refused under two
+  different `tenant_id` values can produce one summary. Do not attribute its
+  suppressed count to the tenant shown on that summary.
 - Anonymous refusals share one budget of 100 lines a minute: at most 99
   refusal events, then one overflow summary when the minute ends that counts
   the rest. The summary has type `audit.anonymous_refusal.overflow`, outcome

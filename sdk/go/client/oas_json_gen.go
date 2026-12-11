@@ -22,6 +22,16 @@ func (s *AuditConfig) Encode(e *jx.Encoder) {
 // encodeFields encodes fields.
 func (s *AuditConfig) encodeFields(e *jx.Encoder) {
 	{
+		if s.AdditionalSubjectClaims != nil {
+			e.FieldStart("additionalSubjectClaims")
+			e.ArrStart()
+			for _, elem := range s.AdditionalSubjectClaims {
+				e.Str(elem)
+			}
+			e.ArrEnd()
+		}
+	}
+	{
 		if s.Component.Set {
 			e.FieldStart("component")
 			s.Component.Encode(e)
@@ -91,17 +101,18 @@ func (s *AuditConfig) encodeFields(e *jx.Encoder) {
 	}
 }
 
-var jsonFieldsNameOfAuditConfig = [10]string{
-	0: "component",
-	1: "detectApplicationErrors",
-	2: "enabled",
-	3: "eventTypes",
-	4: "excludeEventTypes",
-	5: "includeRequestData",
-	6: "includeResponseData",
-	7: "logFile",
-	8: "maxDataSize",
-	9: "maxDelegationDepth",
+var jsonFieldsNameOfAuditConfig = [11]string{
+	0:  "additionalSubjectClaims",
+	1:  "component",
+	2:  "detectApplicationErrors",
+	3:  "enabled",
+	4:  "eventTypes",
+	5:  "excludeEventTypes",
+	6:  "includeRequestData",
+	7:  "includeResponseData",
+	8:  "logFile",
+	9:  "maxDataSize",
+	10: "maxDelegationDepth",
 }
 
 // Decode decodes AuditConfig from json.
@@ -112,6 +123,25 @@ func (s *AuditConfig) Decode(d *jx.Decoder) error {
 
 	if err := d.ObjBytes(func(d *jx.Decoder, k []byte) error {
 		switch string(k) {
+		case "additionalSubjectClaims":
+			if err := func() error {
+				s.AdditionalSubjectClaims = make([]string, 0)
+				if err := d.Arr(func(d *jx.Decoder) error {
+					var elem string
+					v, err := d.Str()
+					elem = string(v)
+					if err != nil {
+						return err
+					}
+					s.AdditionalSubjectClaims = append(s.AdditionalSubjectClaims, elem)
+					return nil
+				}); err != nil {
+					return err
+				}
+				return nil
+			}(); err != nil {
+				return errors.Wrap(err, "decode field \"additionalSubjectClaims\"")
+			}
 		case "component":
 			if err := func() error {
 				s.Component.Reset()

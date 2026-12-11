@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package authserver provides an embeddable OAuth 2.0 Authorization Server
-// implementation built on ory/fosite for issuing JWT access tokens to clients.
+// implementation built on authelia/oauth2-provider for issuing JWT access tokens to clients.
 //
 // The auth server supports:
 //   - OAuth 2.0 Authorization Code flow with PKCE (RFC 7636) and rotating refresh tokens
@@ -81,5 +81,5 @@
 //   - upstream: Upstream OIDC and OAuth 2.0 provider clients
 //   - upstreamfilter: Multi-upstream authorization chain filtering
 //   - authorizationdetails: RFC 9396 authorization_details parsing and hooks
-//   - server: Fosite provider wiring, keys, registration, handlers, and grant factories
+//   - server: OAuth2 provider wiring, keys, registration, handlers, and grant factories
 package authserver

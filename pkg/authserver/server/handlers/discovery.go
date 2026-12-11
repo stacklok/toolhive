@@ -21,7 +21,7 @@ import (
 	"net/http"
 	"slices"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/crypto"
@@ -200,8 +200,8 @@ func (h *Handler) grantTypesSupported() []string {
 	}
 	if !h.tokenOnly {
 		grantTypes = append(grantTypes,
-			string(fosite.GrantTypeAuthorizationCode),
-			string(fosite.GrantTypeRefreshToken),
+			string(oauth2.GrantTypeAuthorizationCode),
+			string(oauth2.GrantTypeRefreshToken),
 		)
 	}
 	if h.config.JWTBearerGrantEnabled {

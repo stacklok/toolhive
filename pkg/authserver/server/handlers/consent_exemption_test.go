@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/crypto"
@@ -54,7 +54,7 @@ func (p *recordingConsentUpstream) AuthorizationURL(
 	return p.mockIDPProvider.AuthorizationURL(state, challenge, options...)
 }
 
-func newConsentExemptHandler(t *testing.T) (*Handler, *testStorageState, *mockIDPProvider, fosite.Client) {
+func newConsentExemptHandler(t *testing.T) (*Handler, *testStorageState, *mockIDPProvider, oauth2.Client) {
 	t.Helper()
 	h, state, upstream := handlerTestSetup(t)
 	client, err := registration.New(registration.Config{
@@ -77,7 +77,7 @@ func consentExemptAuthorizeParams(redirectURI string) url.Values {
 		"client_id":             {testAuthClientID},
 		"response_type":         {"code"},
 		"state":                 {"downstream-state"},
-		"code_challenge":        {"downstream-challenge"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 	}
 	if redirectURI != "<omitted>" {
@@ -98,7 +98,7 @@ func TestAuthorizeHandler_ConsentExemptionRequiresExplicitExactRedirect(t *testi
 	}{
 		{name: "explicit exact redirect is exempt", redirects: []string{testAuthRedirectURI}, wantKind: "exempt"},
 		{name: "inferred redirect requires consent", redirects: []string{"<omitted>"}, wantKind: "consent"},
-		{name: "repeated redirect requires consent", redirects: []string{testAuthRedirectURI, testAuthRedirectURI}, wantKind: "consent"},
+		{name: "repeated redirect is OAuth error", redirects: []string{testAuthRedirectURI, testAuthRedirectURI}, wantKind: "oauth_error", wantOAuthError: "invalid_request"},
 		{name: "empty redirect requires consent", redirects: []string{""}, wantKind: "consent"},
 		{name: "mismatched redirect is OAuth error", redirects: []string{"https://other.example/callback"}, wantKind: "oauth_error", wantOAuthError: "invalid_request"},
 		{name: "invalid redirect is OAuth error", redirects: []string{"http://["}, wantKind: "oauth_error", wantOAuthError: "invalid_request"},
@@ -234,19 +234,20 @@ func TestAuthorizeHandler_ConsentPromptOverridesExemptionAndRememberedApproval(t
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name    string
-		prompts []string
+		name           string
+		prompts        []string
+		wantInvalidReq bool
 	}{
 		{name: "single prompt parameter", prompts: []string{"consent"}},
-		{name: "repeated prompt parameters", prompts: []string{"login", "consent"}},
+		{name: "repeated prompt parameters", prompts: []string{"login", "consent"}, wantInvalidReq: true},
 		{name: "space-separated prompt", prompts: []string{"login consent"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			h, state, upstream, remembered, cookie := setupRememberedHandler(t)
-			client := state.clients[testAuthClientID].(*fosite.DefaultClient)
+			client := state.clients[testAuthClientID].(*oauth2.DefaultClient)
 			client.Public = false
-			client.Secret = []byte("confidential-client-secret")
+			client.ClientSecret = oauth2.NewPlainTextClientSecret("confidential-client-secret")
 			h.consentExemptClientIDSet = map[string]struct{}{testAuthClientID: {}}
 			reads := &failingConsentReads{RememberedConsentStorage: remembered}
 			h.rememberedStorage = reads
@@ -257,6 +258,16 @@ func TestAuthorizeHandler_ConsentPromptOverridesExemptionAndRememberedApproval(t
 			req.URL.RawQuery = params.Encode()
 			rec := httptest.NewRecorder()
 			h.AuthorizeHandler(rec, req)
+
+			if tt.wantInvalidReq {
+				require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Header().Get("Location"), "error=invalid_request")
+				require.Empty(t, upstream.capturedState, "duplicate prompt must not start upstream authentication")
+				require.Empty(t, state.pendingAuths)
+				require.Zero(t, reads.sessionReads)
+				require.Zero(t, reads.approvalReads)
+				return
+			}
 
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.Contains(t, rec.Body.String(), "Allow this app to sign you in?",
@@ -273,11 +284,11 @@ func TestAuthorizeHandler_ConsentExemptionRuntimeEligibilityLossShowsConsent(t *
 	t.Parallel()
 
 	h, state, upstream, _ := newConsentExemptHandler(t)
-	state.clients[testAuthClientID] = &fosite.DefaultClient{
+	state.clients[testAuthClientID] = &oauth2.DefaultClient{
 		ID:            testAuthClientID,
 		Public:        true,
-		GrantTypes:    fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
-		ResponseTypes: fosite.Arguments{oauthproto.ResponseTypeCode},
+		GrantTypes:    oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
+		ResponseTypes: oauth2.Arguments{oauthproto.ResponseTypeCode},
 		RedirectURIs:  []string{testAuthRedirectURI},
 		Audience:      []string{"https://api.example.com"},
 	}

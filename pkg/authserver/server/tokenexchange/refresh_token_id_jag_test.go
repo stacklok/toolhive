@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -48,7 +48,7 @@ func idJAGHandler(t *testing.T, store storage.ExchangeGrantStorage, required ...
 }
 
 // idJAGRequest asks for an ID-JAG for the test target, presenting token.
-func idJAGRequest(token string) *fosite.AccessRequest {
+func idJAGRequest(token string) *oauth2.AccessRequest {
 	req := refreshRequestForTest(brokerClientForTest())
 	req.Form = url.Values{
 		"grant_type":           {oauthproto.GrantTypeTokenExchange},
@@ -124,7 +124,7 @@ func TestIDJAGCheckOrder(t *testing.T) {
 			store := idJAGStore(records...)
 			h := idJAGHandler(t, store)
 			req := idJAGRequest(tt.token)
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			handleErr := h.HandleTokenEndpointRequest(t.Context(), req)
 			populateErr := h.PopulateTokenEndpointResponse(t.Context(), req, resp)
 			assert.Empty(t, store.created, "minting and refusing write nothing")
@@ -178,7 +178,7 @@ func TestIDJAGMintsFromTheGrantSnapshot(t *testing.T) {
 			req.Form.Set("sub_id", `{"format":"opaque","id":"attacker"}`)
 			jtis := map[string]bool{}
 			for range 2 {
-				resp := fosite.NewAccessResponse()
+				resp := oauth2.NewAccessResponse()
 				require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 				require.NoError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp))
 
@@ -220,7 +220,7 @@ func TestIDJAGRequiresActorTokenForActorProfileClients(t *testing.T) {
 	h.clientPolicies[testRefreshClient] = policy
 
 	req := idJAGRequest("x.ok")
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	handleErr := h.HandleTokenEndpointRequest(t.Context(), req)
 	requireOAuthError(t, handleErr, "invalid_request", "")
 	assert.Equal(t, "The 'actor_token' parameter is required, once, for this client.",
@@ -258,7 +258,7 @@ func TestIDJAGInternalFailuresAreGeneric(t *testing.T) {
 			if tt.setup != nil {
 				tt.setup(h)
 			}
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			err := h.PopulateTokenEndpointResponse(t.Context(), idJAGRequest("x.ok"), resp)
 			oauthErr := unwrapOAuth(t, err)
 			assert.Equal(t, "server_error", oauthErr.ErrorField)
@@ -281,7 +281,7 @@ func TestIDJAGDecidesAgainBeforeMinting(t *testing.T) {
 	revoked := store.grants["ok"]
 	revoked.RevokedAt = time.Now()
 	store.grants["ok"] = revoked
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp), "invalid_request", reasonRevoked)
 	assert.Empty(t, resp.GetAccessToken(), "nothing is minted")
 }
@@ -306,7 +306,7 @@ func TestIDJAGMintUsesGrantExpiryAndMintTime(t *testing.T) {
 	decided, err := h.decide(t.Context(), idJAGRequest("x.ok"), base.Add(200*time.Millisecond))
 	require.NoError(t, err)
 	require.NotNil(t, decided.idJAG)
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, h.issueIDJAG(t.Context(), decided.idJAG, resp))
 	claims := decodeJWTPart(t, resp.GetAccessToken(), 1)
 	assert.Equal(t, json.Number("1800000001"), claims["exp"], "exp is the floor of the grant's expiry")
@@ -316,7 +316,7 @@ func TestIDJAGMintUsesGrantExpiryAndMintTime(t *testing.T) {
 	h = newHandler(t, base.Add(1600*time.Millisecond))
 	decided, err = h.decide(t.Context(), idJAGRequest("x.ok"), base.Add(200*time.Millisecond))
 	require.NoError(t, err)
-	resp = fosite.NewAccessResponse()
+	resp = oauth2.NewAccessResponse()
 	requireOAuthError(t, h.issueIDJAG(t.Context(), decided.idJAG, resp), "invalid_grant", reasonBoundElapsed)
 	assert.Empty(t, resp.GetAccessToken(), "nothing is minted")
 }
@@ -372,7 +372,7 @@ func TestIDJAGMintIsBoundedByTheCurrentCap(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, decided.idJAG)
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			require.NoError(t, h.issueIDJAG(t.Context(), decided.idJAG, resp))
 			assert.Equal(t, tt.wantExp, decodeJWTPart(t, resp.GetAccessToken(), 1)["exp"])
 		})
@@ -432,7 +432,7 @@ func TestRefreshTokenSubjectRequestGating(t *testing.T) {
 
 				req := idJAGRequest("x.ok")
 				req.Form.Set("requested_token_type", requested)
-				resp := fosite.NewAccessResponse()
+				resp := oauth2.NewAccessResponse()
 				handleErr := h.HandleTokenEndpointRequest(t.Context(), req)
 				if want == mint {
 					require.NoError(t, handleErr)
@@ -529,9 +529,9 @@ func TestIDJAGLogs(t *testing.T) {
 				h.signer = tt.signer
 			}
 			req := idJAGRequest(token)
-			req.Client = &fosite.DefaultClient{ID: tt.clientID, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}}
+			req.Client = &oauth2.DefaultClient{ID: tt.clientID, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}}
 
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			err := h.HandleTokenEndpointRequest(t.Context(), req)
 			if err == nil {
 				err = h.PopulateTokenEndpointResponse(t.Context(), req, resp)

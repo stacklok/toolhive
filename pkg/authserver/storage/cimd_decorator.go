@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	lru "github.com/hashicorp/golang-lru/v2"
-	"github.com/ory/fosite"
 	"golang.org/x/sync/singleflight"
 	"golang.org/x/time/rate"
 
@@ -79,7 +79,7 @@ type CIMDStorageDecorator struct {
 }
 
 type cimdCacheEntry struct {
-	client  fosite.Client
+	client  oauth2.Client
 	expires time.Time
 }
 
@@ -180,7 +180,7 @@ func PersistedClientFallbackAllowed(ctx context.Context) bool {
 
 // GetClient intercepts HTTPS client_id values to resolve them via CIMD.
 // Opaque DCR-issued IDs are delegated to the underlying storage unchanged.
-func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	if !oauthproto.IsClientIDMetadataDocumentURL(id) {
 		return d.Storage.GetClient(ctx, id)
 	}
@@ -216,7 +216,7 @@ func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (fosite
 // allowedAudiences (order-insensitive, which is all buildFositeClient puts
 // there) and, when scopesSupported is configured, every row scope must be in
 // scopesSupported or baselineClientScopes. It never mutates the row.
-func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client fosite.Client) bool {
+func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client oauth2.Client) bool {
 	if client.GetID() != id || !client.IsPublic() || !registration.DCRIssued(client) {
 		return false
 	}
@@ -249,7 +249,7 @@ func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client fosit
 // row TTL equal to the time since the last successful fetch, which is the age
 // bound for the persisted-row fallback on the token endpoint on both backends.
 // Opaque DCR and static ids are renewed as before.
-func (d *CIMDStorageDecorator) RenewClientTTL(ctx context.Context, client fosite.Client) error {
+func (d *CIMDStorageDecorator) RenewClientTTL(ctx context.Context, client oauth2.Client) error {
 	if client != nil && oauthproto.IsClientIDMetadataDocumentURL(client.GetID()) {
 		return nil
 	}
@@ -278,9 +278,9 @@ type cimdShapeGuardStorage struct {
 // the wrapped storage, so a stale CIMD-origin row can never be resolved while
 // CIMD is disabled. Opaque DCR-issued and pre-provisioned ids are delegated
 // to the underlying storage unchanged.
-func (g cimdShapeGuardStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (g cimdShapeGuardStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	if oauthproto.IsClientIDMetadataDocumentURL(id) {
-		return nil, fosite.ErrNotFound.WithHint("CIMD is disabled on this server")
+		return nil, oauth2.ErrNotFound.WithHint("CIMD is disabled on this server")
 	}
 	return g.Storage.GetClient(ctx, id)
 }
@@ -333,7 +333,7 @@ func (d *CIMDStorageDecorator) Unwrap() Storage {
 	return d.Storage
 }
 
-func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (oauth2.Client, error) {
 	// Check cache first (outside singleflight to avoid holding the group lock for cache hits)
 	if entry, ok := d.cache.Get(id); ok && time.Now().Before(entry.expires) {
 		return entry.client, nil
@@ -371,7 +371,7 @@ func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (fo
 				return entry.client, nil
 			}
 			slog.DebugContext(ctx, "CIMD document fetch rate limited", "client_id", id)
-			return nil, fosite.ErrNotFound.WithWrap(ErrCIMDRateLimited)
+			return nil, oauth2.ErrNotFound.WithWrap(ErrCIMDRateLimited)
 		}
 		client, err := d.fetch(fetchCtx, id)
 		if err != nil {
@@ -382,7 +382,7 @@ func (d *CIMDStorageDecorator) fetchOrCached(ctx context.Context, id string) (fo
 	if err != nil {
 		return nil, err
 	}
-	client, ok := result.(fosite.Client)
+	client, ok := result.(oauth2.Client)
 	if !ok {
 		return nil, fmt.Errorf("CIMD singleflight returned unexpected type %T", result)
 	}
@@ -399,7 +399,7 @@ func (d *CIMDStorageDecorator) servableStale(entry *cimdCacheEntry, ok bool) boo
 	return ok && d.maxStale > 0 && time.Now().Before(entry.expires.Add(d.maxStale))
 }
 
-func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (oauth2.Client, error) {
 	doc, err := cimd.FetchClientMetadataDocument(ctx, id, d.allowHTTPLoopback)
 	if err != nil {
 		// Logged by fetchFailed once the stale decision is made. Every other
@@ -408,7 +408,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 		// hint dropped by fosite's production error rendering, so without a
 		// server-side log line these failures are undiagnosable (see issue
 		// #6186).
-		return nil, fosite.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(err)
+		return nil, oauth2.ErrNotFound.WithHint("CIMD fetch failed").WithWrap(err)
 	}
 
 	// Negotiate the effective token_endpoint_auth_method rather than rejecting
@@ -420,7 +420,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if !ok {
 		slog.WarnContext(ctx, "CIMD client rejected: unsupported token_endpoint_auth_method",
 			"client_id", id, "token_endpoint_auth_method", doc.TokenEndpointAuthMethod)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s claims token_endpoint_auth_method %q "+
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s claims token_endpoint_auth_method %q "+
 			"but this server only supports %q (token_endpoint_auth_methods_supported: %v)",
 			id, doc.TokenEndpointAuthMethod, defaultCIMDTokenEndpointAuthMethod,
 			doc.TokenEndpointAuthMethodsSupported)
@@ -443,7 +443,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if dcrErr != nil {
 		slog.WarnContext(ctx, "CIMD client rejected: invalid grant_types",
 			"client_id", id, "error", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 	}
 	if len(grantTypes) < len(doc.GrantTypes) {
 		slog.Debug("CIMD: ignoring grant_types this server does not support",
@@ -453,7 +453,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 	if dcrErr != nil {
 		slog.WarnContext(ctx, "CIMD client rejected: invalid response_types",
 			"client_id", id, "error", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+		return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 	}
 	if len(responseTypes) < len(doc.ResponseTypes) {
 		slog.Debug("CIMD: ignoring response_types this server does not support",
@@ -465,7 +465,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 		return nil, err
 	}
 
-	client := registration.MarkDCRIssued(buildFositeClient(fositeClientParams{
+	client := registration.MarkDCRIssued(buildOAuth2Client(oauth2ClientParams{
 		doc:                     doc,
 		resolvedScopes:          resolvedScopes,
 		grantTypes:              grantTypes,
@@ -541,7 +541,7 @@ func (d *CIMDStorageDecorator) fetch(ctx context.Context, id string) (fosite.Cli
 // error rendering, so the line names the wrapped cause (the status or the
 // transport error); without it the failure is undiagnosable (see issue
 // #6186).
-func (d *CIMDStorageDecorator) fetchFailed(ctx context.Context, id string, err error) (fosite.Client, error) {
+func (d *CIMDStorageDecorator) fetchFailed(ctx context.Context, id string, err error) (oauth2.Client, error) {
 	cause := cmp.Or(errors.Unwrap(err), err)
 	entry, ok := d.cache.Get(id)
 	if errors.Is(err, cimd.ErrDocumentUnavailable) && d.servableStale(entry, ok) {
@@ -551,7 +551,7 @@ func (d *CIMDStorageDecorator) fetchFailed(ctx context.Context, id string, err e
 		return entry.client, nil
 	}
 	d.cache.Remove(id)
-	if !errors.Is(err, fosite.ErrInvalidClient) {
+	if !errors.Is(err, oauth2.ErrInvalidClient) {
 		slog.WarnContext(ctx, "CIMD document fetch failed",
 			"client_id", id, "error", cause, "fallback", "none")
 	}
@@ -582,7 +582,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 			if dcrErr != nil {
 				slog.WarnContext(ctx, "CIMD client rejected: invalid scope",
 					"client_id", id, "error", dcrErr.ErrorDescription)
-				return nil, fosite.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
+				return nil, oauth2.ErrInvalidClient.WithHintf("CIMD document at %s: %s", id, dcrErr.ErrorDescription)
 			}
 			resolvedScopes = computed
 		} else {
@@ -592,7 +592,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 			if dcrErr != nil {
 				slog.WarnContext(ctx, "CIMD client rejected: no usable default scopes",
 					"client_id", id, "error", dcrErr.ErrorDescription)
-				return nil, fosite.ErrInvalidClient.WithHint("scope field required")
+				return nil, oauth2.ErrInvalidClient.WithHint("scope field required")
 			}
 			resolvedScopes = computed
 			droppedDefaults = dropped
@@ -657,7 +657,7 @@ func negotiateTokenEndpointAuthMethod(doc *cimd.ClientMetadataDocument) (string,
 // builder applies no validation, filtering, or negotiation of its own. A
 // struct keeps the four []string values from being swapped silently at the
 // call site, for the same reason CIMDDecoratorConfig is one.
-type fositeClientParams struct {
+type oauth2ClientParams struct {
 	doc *cimd.ClientMetadataDocument
 	// resolvedScopes is the already-validated scope list computed by fetch()
 	// via registration.ValidateScopes; when empty, DefaultScopes is used —
@@ -690,7 +690,7 @@ type fositeClientParams struct {
 // RFC 8252 §7.3 loopback dynamic-port matching for a "http://localhost" redirect
 // URI is provided generically by registration.RegisteredLoopbackRedirectURI
 // (keyed on IsPublic() + GetRedirectURIs()), so no wrapper type is needed here.
-func buildFositeClient(p fositeClientParams) fosite.Client {
+func buildOAuth2Client(p oauth2ClientParams) oauth2.Client {
 	// Scopes were computed and validated by fetch() via registration.ValidateScopes,
 	// consistent with the DCR handler. Fall back to DefaultScopes only when the
 	// decorator has no ScopesSupported restriction (unconstrained AS).
@@ -699,7 +699,7 @@ func buildFositeClient(p fositeClientParams) fosite.Client {
 		scopes = slices.Clone(registration.DefaultScopes)
 	}
 
-	defaultClient := &fosite.DefaultClient{
+	defaultClient := &oauth2.DefaultClient{
 		ID:            p.doc.ClientID,
 		RedirectURIs:  p.doc.RedirectURIs,
 		GrantTypes:    p.grantTypes,
@@ -713,7 +713,7 @@ func buildFositeClient(p fositeClientParams) fosite.Client {
 		Public:   true,
 	}
 
-	return &fosite.DefaultOpenIDConnectClient{
+	return &oauth2.DefaultJARClient{
 		DefaultClient:           defaultClient,
 		TokenEndpointAuthMethod: p.tokenEndpointAuthMethod,
 	}

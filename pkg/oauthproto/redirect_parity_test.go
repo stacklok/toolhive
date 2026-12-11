@@ -8,12 +8,12 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestRedirectPredicatesMatchFosite(t *testing.T) {
+func TestRedirectPredicatesMatchProvider(t *testing.T) {
 	t.Parallel()
 
 	uris := []string{
@@ -53,8 +53,8 @@ func TestRedirectPredicatesMatchFosite(t *testing.T) {
 	for _, raw := range uris {
 		u, err := url.Parse(raw)
 		require.NoError(t, err, raw)
-		assert.Equal(t, fosite.IsValidRedirectURI(u), isValidRedirectURI(u), "valid %q", raw)
-		assert.Equal(t, fosite.IsRedirectURISecure(ctx, u), isRedirectURISecure(u), "secure %q", raw)
-		assert.Equal(t, fosite.IsRedirectURISecureStrict(ctx, u), isRedirectURISecureStrict(u), "strict %q", raw)
+		assert.Equal(t, oauth2.IsValidRedirectURI(u), isValidRedirectURI(u), "valid %q", raw)
+		assert.Equal(t, oauth2.IsRedirectURISecure(ctx, u), isRedirectURISecure(u), "secure %q", raw)
+		assert.Equal(t, oauth2.IsRedirectURISecureStrict(u), isRedirectURISecureStrict(u), "strict %q", raw)
 	}
 }

@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"slices"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 )
@@ -18,7 +18,7 @@ import (
 // This error is returned when:
 // - The resource URI format is invalid (not absolute, has fragment, wrong scheme)
 // - The resource is not in the server's allowed audiences list
-var ErrInvalidTarget = &fosite.RFC6749Error{
+var ErrInvalidTarget = &oauth2.RFC6749Error{
 	ErrorField:       "invalid_target",
 	DescriptionField: "The requested resource is invalid, unknown, or malformed.",
 	CodeField:        http.StatusBadRequest,
@@ -105,7 +105,7 @@ func ValidateAudienceAllowed(resource string, allowedAudiences []string) error {
 // permitted exactly (a sub-path of a permitted resource is refused) and to be
 // an allowed audience of the server. Every refusal is ErrInvalidTarget with a
 // hint naming the cause.
-func GrantSingleResource(requester fosite.AccessRequester, permitted, allowedAudiences []string) error {
+func GrantSingleResource(requester oauth2.AccessRequester, permitted, allowedAudiences []string) error {
 	form := requester.GetRequestForm()
 	resources := form["resource"]
 	switch {
@@ -143,7 +143,7 @@ type ResourceScopedClient interface {
 
 // ClientResources returns the resources client may request: its own resource
 // allowlist if it keeps one, otherwise its audiences.
-func ClientResources(client fosite.Client) []string {
+func ClientResources(client oauth2.Client) []string {
 	if rc, ok := client.(ResourceScopedClient); ok {
 		return rc.Resources()
 	}
@@ -153,9 +153,9 @@ func ClientResources(client fosite.Client) []string {
 // ValidateClientAudience checks that resource is one the client itself may
 // request. It applies to every client, including DCR and CIMD clients, and
 // compares resource to the client's resources with match, which callers take
-// from the server's fosite configuration (GetAudienceStrategy). That is the
-// strategy the token exchange path uses and the one fosite applies to the
-// client's audiences at the authorization code callback and in the refresh
+// from the server's OAuth2 provider configuration (GetAudienceStrategy). That is
+// the strategy the token exchange path uses and the one the provider applies to
+// the client's audiences at the authorization code callback and in the refresh
 // grant, so the three cannot drift apart if the configured strategy changes.
 //
 // For a client that keeps no separate resource list, the callback checks the
@@ -166,11 +166,13 @@ func ClientResources(client fosite.Client) []string {
 // clients have no response types and never reach /authorize, so the two never
 // meet today.
 //
-// With fosite's default path-prefix strategy, scheme and host are compared
-// exactly, and the client's path must equal the resource path or be a
+// With the default strategy (oauth2.PrefixResourceStrategy), scheme, host, and
+// query string are compared exactly, requested resources carrying userinfo,
+// fragments, or dot-segments are refused, unparsable allowlist entries are
+// skipped, and the client's path must equal the resource path or be a
 // segment-boundary prefix of it. ValidateAudienceAllowed, which runs first,
 // still requires the resource to be an exact member of the server's list.
-func ValidateClientAudience(resource string, client fosite.Client, match fosite.AudienceMatchingStrategy) error {
+func ValidateClientAudience(resource string, client oauth2.Client, match oauth2.AudienceStrategy) error {
 	if resource == "" {
 		return nil
 	}
@@ -191,7 +193,7 @@ func ValidateClientAudience(resource string, client fosite.Client, match fosite.
 // Every other client is checked, including a client that has no audiences and
 // no resource allowlist: such a client may request nothing. Clients with a
 // resource allowlist, such as SPIFFE clients, are checked against it.
-func ValidateIDJAGClientAudience(resource string, client fosite.Client, match fosite.AudienceMatchingStrategy) error {
+func ValidateIDJAGClientAudience(resource string, client oauth2.Client, match oauth2.AudienceStrategy) error {
 	if IsUnscopedDCRClient(client) {
 		return nil
 	}
@@ -201,7 +203,7 @@ func ValidateIDJAGClientAudience(resource string, client fosite.Client, match fo
 // IsUnscopedDCRClient reports whether client was registered by DCR or CIMD and
 // has no resource allowlist of its own, so no per-client check narrows the
 // resources it may request.
-func IsUnscopedDCRClient(client fosite.Client) bool {
+func IsUnscopedDCRClient(client oauth2.Client) bool {
 	_, scoped := client.(ResourceScopedClient)
 	return !scoped && registration.DCRIssued(client)
 }

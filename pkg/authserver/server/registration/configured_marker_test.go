@@ -6,15 +6,15 @@ package registration
 import (
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// otherClient embeds *fosite.DefaultClient but is not one of the concrete
+// otherClient embeds *oauth2.DefaultClient but is not one of the concrete
 // types MarkConfigured accepts.
 type otherClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 }
 
 func TestMarkConfigured(t *testing.T) {
@@ -22,19 +22,19 @@ func TestMarkConfigured(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		wantOK bool
 	}{
-		{name: "default client", client: &fosite.DefaultClient{ID: "c"}, wantOK: true},
+		{name: "default client", client: &oauth2.DefaultClient{ID: "c"}, wantOK: true},
 		{
-			name: "oidc client",
-			client: &fosite.DefaultOpenIDConnectClient{
-				DefaultClient:           &fosite.DefaultClient{ID: "c"},
+			name: "jar client",
+			client: &oauth2.DefaultJARClient{
+				DefaultClient:           &oauth2.DefaultClient{ID: "c"},
 				TokenEndpointAuthMethod: "client_secret_basic",
 			},
 			wantOK: true,
 		},
-		{name: "unknown concrete type", client: otherClient{DefaultClient: &fosite.DefaultClient{ID: "c"}}},
+		{name: "unknown concrete type", client: otherClient{DefaultClient: &oauth2.DefaultClient{ID: "c"}}},
 		{name: "nil", client: nil},
 	}
 	for _, tt := range tests {

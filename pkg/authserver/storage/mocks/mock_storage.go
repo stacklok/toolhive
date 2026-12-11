@@ -14,7 +14,7 @@ import (
 	reflect "reflect"
 	time "time"
 
-	fosite "github.com/ory/fosite"
+	oauth2 "authelia.com/provider/oauth2"
 	storage "github.com/stacklok/toolhive/pkg/authserver/storage"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -570,24 +570,52 @@ func (m *MockClientRegistry) EXPECT() *MockClientRegistryMockRecorder {
 }
 
 // ClientAssertionJWTValid mocks base method.
-func (m *MockClientRegistry) ClientAssertionJWTValid(ctx context.Context, jti string) error {
+func (m *MockClientRegistry) ClientAssertionJWTValid(ctx context.Context, clientID, jti string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ClientAssertionJWTValid", ctx, jti)
+	ret := m.ctrl.Call(m, "ClientAssertionJWTValid", ctx, clientID, jti)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ClientAssertionJWTValid indicates an expected call of ClientAssertionJWTValid.
-func (mr *MockClientRegistryMockRecorder) ClientAssertionJWTValid(ctx, jti any) *gomock.Call {
+func (mr *MockClientRegistryMockRecorder) ClientAssertionJWTValid(ctx, clientID, jti any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClientAssertionJWTValid", reflect.TypeOf((*MockClientRegistry)(nil).ClientAssertionJWTValid), ctx, jti)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClientAssertionJWTValid", reflect.TypeOf((*MockClientRegistry)(nil).ClientAssertionJWTValid), ctx, clientID, jti)
+}
+
+// CreateClient mocks base method.
+func (m *MockClientRegistry) CreateClient(ctx context.Context, client oauth2.Client) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreateClient", ctx, client)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateClient indicates an expected call of CreateClient.
+func (mr *MockClientRegistryMockRecorder) CreateClient(ctx, client any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateClient", reflect.TypeOf((*MockClientRegistry)(nil).CreateClient), ctx, client)
+}
+
+// DeleteClient mocks base method.
+func (m *MockClientRegistry) DeleteClient(ctx context.Context, id string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteClient", ctx, id)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteClient indicates an expected call of DeleteClient.
+func (mr *MockClientRegistryMockRecorder) DeleteClient(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteClient", reflect.TypeOf((*MockClientRegistry)(nil).DeleteClient), ctx, id)
 }
 
 // GetClient mocks base method.
-func (m *MockClientRegistry) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (m *MockClientRegistry) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetClient", ctx, id)
-	ret0, _ := ret[0].(fosite.Client)
+	ret0, _ := ret[0].(oauth2.Client)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -599,7 +627,7 @@ func (mr *MockClientRegistryMockRecorder) GetClient(ctx, id any) *gomock.Call {
 }
 
 // ReconcileConfiguredClient mocks base method.
-func (m *MockClientRegistry) ReconcileConfiguredClient(ctx context.Context, client fosite.Client) error {
+func (m *MockClientRegistry) ReconcileConfiguredClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReconcileConfiguredClient", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -613,7 +641,7 @@ func (mr *MockClientRegistryMockRecorder) ReconcileConfiguredClient(ctx, client 
 }
 
 // RegisterClient mocks base method.
-func (m *MockClientRegistry) RegisterClient(ctx context.Context, client fosite.Client) error {
+func (m *MockClientRegistry) RegisterClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "RegisterClient", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -627,7 +655,7 @@ func (mr *MockClientRegistryMockRecorder) RegisterClient(ctx, client any) *gomoc
 }
 
 // RenewClientTTL mocks base method.
-func (m *MockClientRegistry) RenewClientTTL(ctx context.Context, client fosite.Client) error {
+func (m *MockClientRegistry) RenewClientTTL(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "RenewClientTTL", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -641,21 +669,35 @@ func (mr *MockClientRegistryMockRecorder) RenewClientTTL(ctx, client any) *gomoc
 }
 
 // SetClientAssertionJWT mocks base method.
-func (m *MockClientRegistry) SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error {
+func (m *MockClientRegistry) SetClientAssertionJWT(ctx context.Context, clientID, jti string, exp time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetClientAssertionJWT", ctx, jti, exp)
+	ret := m.ctrl.Call(m, "SetClientAssertionJWT", ctx, clientID, jti, exp)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SetClientAssertionJWT indicates an expected call of SetClientAssertionJWT.
-func (mr *MockClientRegistryMockRecorder) SetClientAssertionJWT(ctx, jti, exp any) *gomock.Call {
+func (mr *MockClientRegistryMockRecorder) SetClientAssertionJWT(ctx, clientID, jti, exp any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetClientAssertionJWT", reflect.TypeOf((*MockClientRegistry)(nil).SetClientAssertionJWT), ctx, jti, exp)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetClientAssertionJWT", reflect.TypeOf((*MockClientRegistry)(nil).SetClientAssertionJWT), ctx, clientID, jti, exp)
+}
+
+// UpdateClient mocks base method.
+func (m *MockClientRegistry) UpdateClient(ctx context.Context, id string, client oauth2.Client) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateClient", ctx, id, client)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateClient indicates an expected call of UpdateClient.
+func (mr *MockClientRegistryMockRecorder) UpdateClient(ctx, id, client any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateClient", reflect.TypeOf((*MockClientRegistry)(nil).UpdateClient), ctx, id, client)
 }
 
 // UpsertDCRIssuedClient mocks base method.
-func (m *MockClientRegistry) UpsertDCRIssuedClient(ctx context.Context, client fosite.Client) error {
+func (m *MockClientRegistry) UpsertDCRIssuedClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpsertDCRIssuedClient", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -1035,17 +1077,17 @@ func (m *MockStorage) EXPECT() *MockStorageMockRecorder {
 }
 
 // ClientAssertionJWTValid mocks base method.
-func (m *MockStorage) ClientAssertionJWTValid(ctx context.Context, jti string) error {
+func (m *MockStorage) ClientAssertionJWTValid(ctx context.Context, clientID, jti string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ClientAssertionJWTValid", ctx, jti)
+	ret := m.ctrl.Call(m, "ClientAssertionJWTValid", ctx, clientID, jti)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // ClientAssertionJWTValid indicates an expected call of ClientAssertionJWTValid.
-func (mr *MockStorageMockRecorder) ClientAssertionJWTValid(ctx, jti any) *gomock.Call {
+func (mr *MockStorageMockRecorder) ClientAssertionJWTValid(ctx, clientID, jti any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClientAssertionJWTValid", reflect.TypeOf((*MockStorage)(nil).ClientAssertionJWTValid), ctx, jti)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClientAssertionJWTValid", reflect.TypeOf((*MockStorage)(nil).ClientAssertionJWTValid), ctx, clientID, jti)
 }
 
 // Close mocks base method.
@@ -1077,7 +1119,7 @@ func (mr *MockStorageMockRecorder) CompareAndSwapUpstreamTokens(ctx, sessionID, 
 }
 
 // CreateAccessTokenSession mocks base method.
-func (m *MockStorage) CreateAccessTokenSession(ctx context.Context, signature string, request fosite.Requester) error {
+func (m *MockStorage) CreateAccessTokenSession(ctx context.Context, signature string, request oauth2.Requester) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "CreateAccessTokenSession", ctx, signature, request)
 	ret0, _ := ret[0].(error)
@@ -1091,7 +1133,7 @@ func (mr *MockStorageMockRecorder) CreateAccessTokenSession(ctx, signature, requ
 }
 
 // CreateAuthorizeCodeSession mocks base method.
-func (m *MockStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request fosite.Requester) error {
+func (m *MockStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request oauth2.Requester) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "CreateAuthorizeCodeSession", ctx, code, request)
 	ret0, _ := ret[0].(error)
@@ -1104,18 +1146,32 @@ func (mr *MockStorageMockRecorder) CreateAuthorizeCodeSession(ctx, code, request
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateAuthorizeCodeSession", reflect.TypeOf((*MockStorage)(nil).CreateAuthorizeCodeSession), ctx, code, request)
 }
 
-// CreatePKCERequestSession mocks base method.
-func (m *MockStorage) CreatePKCERequestSession(ctx context.Context, signature string, requester fosite.Requester) error {
+// CreateClient mocks base method.
+func (m *MockStorage) CreateClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CreatePKCERequestSession", ctx, signature, requester)
+	ret := m.ctrl.Call(m, "CreateClient", ctx, client)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// CreateClient indicates an expected call of CreateClient.
+func (mr *MockStorageMockRecorder) CreateClient(ctx, client any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateClient", reflect.TypeOf((*MockStorage)(nil).CreateClient), ctx, client)
+}
+
+// CreatePKCERequestSession mocks base method.
+func (m *MockStorage) CreatePKCERequestSession(ctx context.Context, signature string, request oauth2.Requester) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CreatePKCERequestSession", ctx, signature, request)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // CreatePKCERequestSession indicates an expected call of CreatePKCERequestSession.
-func (mr *MockStorageMockRecorder) CreatePKCERequestSession(ctx, signature, requester any) *gomock.Call {
+func (mr *MockStorageMockRecorder) CreatePKCERequestSession(ctx, signature, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreatePKCERequestSession", reflect.TypeOf((*MockStorage)(nil).CreatePKCERequestSession), ctx, signature, requester)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreatePKCERequestSession", reflect.TypeOf((*MockStorage)(nil).CreatePKCERequestSession), ctx, signature, request)
 }
 
 // CreateProviderIdentity mocks base method.
@@ -1133,7 +1189,7 @@ func (mr *MockStorageMockRecorder) CreateProviderIdentity(ctx, identity any) *go
 }
 
 // CreateRefreshTokenSession mocks base method.
-func (m *MockStorage) CreateRefreshTokenSession(ctx context.Context, signature, accessSignature string, request fosite.Requester) error {
+func (m *MockStorage) CreateRefreshTokenSession(ctx context.Context, signature, accessSignature string, request oauth2.Requester) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "CreateRefreshTokenSession", ctx, signature, accessSignature, request)
 	ret0, _ := ret[0].(error)
@@ -1172,6 +1228,20 @@ func (m *MockStorage) DeleteAccessTokenSession(ctx context.Context, signature st
 func (mr *MockStorageMockRecorder) DeleteAccessTokenSession(ctx, signature any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteAccessTokenSession", reflect.TypeOf((*MockStorage)(nil).DeleteAccessTokenSession), ctx, signature)
+}
+
+// DeleteClient mocks base method.
+func (m *MockStorage) DeleteClient(ctx context.Context, id string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteClient", ctx, id)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DeleteClient indicates an expected call of DeleteClient.
+func (mr *MockStorageMockRecorder) DeleteClient(ctx, id any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteClient", reflect.TypeOf((*MockStorage)(nil).DeleteClient), ctx, id)
 }
 
 // DeletePKCERequestSession mocks base method.
@@ -1287,10 +1357,10 @@ func (mr *MockStorageMockRecorder) DeleteUser(ctx, id any) *gomock.Call {
 }
 
 // GetAccessTokenSession mocks base method.
-func (m *MockStorage) GetAccessTokenSession(ctx context.Context, signature string, session fosite.Session) (fosite.Requester, error) {
+func (m *MockStorage) GetAccessTokenSession(ctx context.Context, signature string, session oauth2.Session) (oauth2.Requester, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetAccessTokenSession", ctx, signature, session)
-	ret0, _ := ret[0].(fosite.Requester)
+	ret0, _ := ret[0].(oauth2.Requester)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1317,10 +1387,10 @@ func (mr *MockStorageMockRecorder) GetAllUpstreamTokens(ctx, sessionID any) *gom
 }
 
 // GetAuthorizeCodeSession mocks base method.
-func (m *MockStorage) GetAuthorizeCodeSession(ctx context.Context, code string, session fosite.Session) (fosite.Requester, error) {
+func (m *MockStorage) GetAuthorizeCodeSession(ctx context.Context, code string, session oauth2.Session) (oauth2.Requester, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetAuthorizeCodeSession", ctx, code, session)
-	ret0, _ := ret[0].(fosite.Requester)
+	ret0, _ := ret[0].(oauth2.Requester)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1332,10 +1402,10 @@ func (mr *MockStorageMockRecorder) GetAuthorizeCodeSession(ctx, code, session an
 }
 
 // GetClient mocks base method.
-func (m *MockStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (m *MockStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetClient", ctx, id)
-	ret0, _ := ret[0].(fosite.Client)
+	ret0, _ := ret[0].(oauth2.Client)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1362,10 +1432,10 @@ func (mr *MockStorageMockRecorder) GetLatestUpstreamTokensForUser(ctx, userID, p
 }
 
 // GetPKCERequestSession mocks base method.
-func (m *MockStorage) GetPKCERequestSession(ctx context.Context, signature string, session fosite.Session) (fosite.Requester, error) {
+func (m *MockStorage) GetPKCERequestSession(ctx context.Context, signature string, session oauth2.Session) (oauth2.Requester, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetPKCERequestSession", ctx, signature, session)
-	ret0, _ := ret[0].(fosite.Requester)
+	ret0, _ := ret[0].(oauth2.Requester)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1392,10 +1462,10 @@ func (mr *MockStorageMockRecorder) GetProviderIdentity(ctx, providerID, provider
 }
 
 // GetRefreshTokenSession mocks base method.
-func (m *MockStorage) GetRefreshTokenSession(ctx context.Context, signature string, session fosite.Session) (fosite.Requester, error) {
+func (m *MockStorage) GetRefreshTokenSession(ctx context.Context, signature string, session oauth2.Session) (oauth2.Requester, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "GetRefreshTokenSession", ctx, signature, session)
-	ret0, _ := ret[0].(fosite.Requester)
+	ret0, _ := ret[0].(oauth2.Requester)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
@@ -1525,7 +1595,7 @@ func (mr *MockStorageMockRecorder) LoadPendingDeviceLogin(ctx, state any) *gomoc
 }
 
 // ReconcileConfiguredClient mocks base method.
-func (m *MockStorage) ReconcileConfiguredClient(ctx context.Context, client fosite.Client) error {
+func (m *MockStorage) ReconcileConfiguredClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ReconcileConfiguredClient", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -1539,7 +1609,7 @@ func (mr *MockStorageMockRecorder) ReconcileConfiguredClient(ctx, client any) *g
 }
 
 // RegisterClient mocks base method.
-func (m *MockStorage) RegisterClient(ctx context.Context, client fosite.Client) error {
+func (m *MockStorage) RegisterClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "RegisterClient", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -1553,7 +1623,7 @@ func (mr *MockStorageMockRecorder) RegisterClient(ctx, client any) *gomock.Call 
 }
 
 // RenewClientTTL mocks base method.
-func (m *MockStorage) RenewClientTTL(ctx context.Context, client fosite.Client) error {
+func (m *MockStorage) RenewClientTTL(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "RenewClientTTL", ctx, client)
 	ret0, _ := ret[0].(error)
@@ -1610,31 +1680,45 @@ func (mr *MockStorageMockRecorder) RevokeRefreshToken(ctx, requestID any) *gomoc
 }
 
 // RotateRefreshToken mocks base method.
-func (m *MockStorage) RotateRefreshToken(ctx context.Context, requestID, refreshTokenSignature string) error {
+func (m *MockStorage) RotateRefreshToken(ctx context.Context, requestID, signature string) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RotateRefreshToken", ctx, requestID, refreshTokenSignature)
+	ret := m.ctrl.Call(m, "RotateRefreshToken", ctx, requestID, signature)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // RotateRefreshToken indicates an expected call of RotateRefreshToken.
-func (mr *MockStorageMockRecorder) RotateRefreshToken(ctx, requestID, refreshTokenSignature any) *gomock.Call {
+func (mr *MockStorageMockRecorder) RotateRefreshToken(ctx, requestID, signature any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateRefreshToken", reflect.TypeOf((*MockStorage)(nil).RotateRefreshToken), ctx, requestID, refreshTokenSignature)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RotateRefreshToken", reflect.TypeOf((*MockStorage)(nil).RotateRefreshToken), ctx, requestID, signature)
 }
 
 // SetClientAssertionJWT mocks base method.
-func (m *MockStorage) SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error {
+func (m *MockStorage) SetClientAssertionJWT(ctx context.Context, clientID, jti string, exp time.Time) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SetClientAssertionJWT", ctx, jti, exp)
+	ret := m.ctrl.Call(m, "SetClientAssertionJWT", ctx, clientID, jti, exp)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // SetClientAssertionJWT indicates an expected call of SetClientAssertionJWT.
-func (mr *MockStorageMockRecorder) SetClientAssertionJWT(ctx, jti, exp any) *gomock.Call {
+func (mr *MockStorageMockRecorder) SetClientAssertionJWT(ctx, clientID, jti, exp any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetClientAssertionJWT", reflect.TypeOf((*MockStorage)(nil).SetClientAssertionJWT), ctx, jti, exp)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetClientAssertionJWT", reflect.TypeOf((*MockStorage)(nil).SetClientAssertionJWT), ctx, clientID, jti, exp)
+}
+
+// SetPKCEChallengeUsed mocks base method.
+func (m *MockStorage) SetPKCEChallengeUsed(ctx context.Context, clientID, challenge string, expiresAt time.Time) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetPKCEChallengeUsed", ctx, clientID, challenge, expiresAt)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SetPKCEChallengeUsed indicates an expected call of SetPKCEChallengeUsed.
+func (mr *MockStorageMockRecorder) SetPKCEChallengeUsed(ctx, clientID, challenge, expiresAt any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetPKCEChallengeUsed", reflect.TypeOf((*MockStorage)(nil).SetPKCEChallengeUsed), ctx, clientID, challenge, expiresAt)
 }
 
 // StorePendingAuthorization mocks base method.
@@ -1693,6 +1777,20 @@ func (mr *MockStorageMockRecorder) StoreUpstreamTokens(ctx, sessionID, providerN
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StoreUpstreamTokens", reflect.TypeOf((*MockStorage)(nil).StoreUpstreamTokens), ctx, sessionID, providerName, tokens)
 }
 
+// UpdateClient mocks base method.
+func (m *MockStorage) UpdateClient(ctx context.Context, id string, client oauth2.Client) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateClient", ctx, id, client)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateClient indicates an expected call of UpdateClient.
+func (mr *MockStorageMockRecorder) UpdateClient(ctx, id, client any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateClient", reflect.TypeOf((*MockStorage)(nil).UpdateClient), ctx, id, client)
+}
+
 // UpdateProviderIdentityLastUsed mocks base method.
 func (m *MockStorage) UpdateProviderIdentityLastUsed(ctx context.Context, providerID, providerSubject string, lastUsedAt time.Time) error {
 	m.ctrl.T.Helper()
@@ -1707,8 +1805,22 @@ func (mr *MockStorageMockRecorder) UpdateProviderIdentityLastUsed(ctx, providerI
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateProviderIdentityLastUsed", reflect.TypeOf((*MockStorage)(nil).UpdateProviderIdentityLastUsed), ctx, providerID, providerSubject, lastUsedAt)
 }
 
+// UpdateRefreshTokenSession mocks base method.
+func (m *MockStorage) UpdateRefreshTokenSession(ctx context.Context, signature string, request oauth2.Requester) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateRefreshTokenSession", ctx, signature, request)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UpdateRefreshTokenSession indicates an expected call of UpdateRefreshTokenSession.
+func (mr *MockStorageMockRecorder) UpdateRefreshTokenSession(ctx, signature, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateRefreshTokenSession", reflect.TypeOf((*MockStorage)(nil).UpdateRefreshTokenSession), ctx, signature, request)
+}
+
 // UpsertDCRIssuedClient mocks base method.
-func (m *MockStorage) UpsertDCRIssuedClient(ctx context.Context, client fosite.Client) error {
+func (m *MockStorage) UpsertDCRIssuedClient(ctx context.Context, client oauth2.Client) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "UpsertDCRIssuedClient", ctx, client)
 	ret0, _ := ret[0].(error)

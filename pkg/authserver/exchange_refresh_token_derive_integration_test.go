@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -186,9 +186,9 @@ func runDeriveFlows(t *testing.T, env *xrtEnv) {
 				{func(f url.Values) { f.Del("authorization_details") },
 					"invalid_request", "The authorization_details parameter is required."},
 				{func(f url.Values) { f.Set("actor_token", "x") }, "invalid_request",
-					hinted(fosite.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
+					hinted(oauth2.ErrInvalidRequest, "The 'actor_token' parameter is not supported when requesting a refresh token.")},
 				{func(f url.Values) { f.Set("scope", "openid") }, "invalid_scope",
-					hinted(fosite.ErrInvalidScope, "The 'scope' parameter is not supported when requesting a refresh token.")},
+					hinted(oauth2.ErrInvalidScope, "The 'scope' parameter is not supported when requesting a refresh token.")},
 				{func(f url.Values) { f.Set("resource", cfgAudienceA) }, "invalid_target",
 					hinted(server.ErrInvalidTarget, "The 'resource' and 'audience' parameters are not supported when requesting a refresh token.")},
 			} {
@@ -200,7 +200,7 @@ func runDeriveFlows(t *testing.T, env *xrtEnv) {
 		t.Run("client without exchange_refresh_tokens keeps the subject refusal", func(t *testing.T) {
 			parent := env.grantToken(t, env.broker, oauthproto.TokenTypeRefreshToken, nil).str(t, "access_token")
 			requireError(t, env.derive(t, env.exchange, parent, oauthproto.TokenTypeIDJAG, nil),
-				"invalid_request", hinted(fosite.ErrInvalidRequest, fmt.Sprintf(
+				"invalid_request", hinted(oauth2.ErrInvalidRequest, fmt.Sprintf(
 					"The 'subject_token_type' value %q is not supported. Use %q or %q.",
 					oauthproto.TokenTypeRefreshToken, oauthproto.TokenTypeAccessToken, oauthproto.TokenTypeJWT)))
 		})

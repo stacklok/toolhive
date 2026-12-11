@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -38,7 +38,7 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 	stor := storage.NewMemoryStorage()
 	ctx := context.Background()
 
-	client := &fosite.DefaultClient{
+	client := &oauth2.DefaultClient{
 		ID:         "device-client",
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes:     []string{"openid"},
@@ -60,8 +60,8 @@ func setupDeviceVerificationHandler(t *testing.T) (*Handler, *mockIDPProvider) {
 		},
 	}
 
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 	config := &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
 		ScopesSupported:   []string{"openid"},
@@ -235,7 +235,7 @@ func TestDeviceVerificationSubmitHandler_RequiresExactlyOneUpstream(t *testing.T
 
 	stor := storage.NewMemoryStorage()
 	ctx := context.Background()
-	client := &fosite.DefaultClient{
+	client := &oauth2.DefaultClient{
 		ID:         "device-client",
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes:     []string{"openid"},
@@ -243,8 +243,8 @@ func TestDeviceVerificationSubmitHandler_RequiresExactlyOneUpstream(t *testing.T
 	}
 	require.NoError(t, stor.RegisterClient(ctx, client))
 
-	fositeConfig := &fosite.Config{}
-	provider := fosite.NewOAuth2Provider(stor, fositeConfig)
+	fositeConfig := &oauth2.Config{}
+	provider := oauth2.New(stor, fositeConfig)
 	config := &server.AuthorizationServerConfig{
 		Config:            fositeConfig,
 		ScopesSupported:   []string{"openid"},
@@ -675,7 +675,7 @@ type clientGoneStorage struct {
 	err error
 }
 
-func (c clientGoneStorage) GetClient(context.Context, string) (fosite.Client, error) {
+func (c clientGoneStorage) GetClient(context.Context, string) (oauth2.Client, error) {
 	return nil, c.err
 }
 
@@ -807,7 +807,7 @@ func TestDeviceVerificationConfirmHandler_UpstreamAccountConflict(t *testing.T) 
 
 	mem := storage.NewMemoryStorage()
 	ctx := context.Background()
-	require.NoError(t, mem.RegisterClient(ctx, &fosite.DefaultClient{
+	require.NoError(t, mem.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID: "device-client", GrantTypes: []string{oauthproto.GrantTypeDeviceCode},
 		Scopes: []string{"openid"}, Public: true,
 	}))
@@ -828,11 +828,11 @@ func TestDeviceVerificationConfirmHandler_UpstreamAccountConflict(t *testing.T) 
 		assert.NoError(t, userKeyed.StoreUpstreamTokens(userCtx, "seed", providerName, row("rt-rotated", "someone-else")))
 	}
 
-	fositeConfig := &fosite.Config{}
+	fositeConfig := &oauth2.Config{}
 	config := &server.AuthorizationServerConfig{
 		Config: fositeConfig, ScopesSupported: []string{"openid"}, DeviceFlowEnabled: true,
 	}
-	h, err := NewHandler(fosite.NewOAuth2Provider(stor, fositeConfig), config, stor,
+	h, err := NewHandler(oauth2.New(stor, fositeConfig), config, stor,
 		[]NamedUpstream{{Name: providerName, Provider: &mockIDPProvider{providerType: upstream.ProviderTypeOAuth2}}})
 	require.NoError(t, err)
 

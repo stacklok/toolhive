@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -77,7 +77,7 @@ func TestCallbackHandler_UpstreamError(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -122,7 +122,7 @@ func TestCallbackHandler_UpstreamError_LoopbackLocalhostRedirectsToDynamicPort(t
 		ClientID:             clientID,
 		RedirectURI:          "http://localhost:54321/callback",
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -183,7 +183,7 @@ func TestCallbackHandler_ExchangeCodeFailure(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -223,7 +223,7 @@ func TestCallbackHandler_Success(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        internalState,
@@ -279,7 +279,7 @@ func TestCallbackHandler_SyntheticIdentity_BypassesUserResolver(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        internalState,
@@ -332,7 +332,7 @@ func TestCallbackHandler_ScopeFiltering(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "sneaky_admin"},
 		InternalState:        internalState,
@@ -374,7 +374,7 @@ func TestCallbackHandler_UnknownUpstreamProvider(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -406,7 +406,7 @@ func TestCallbackHandler_ProviderMismatchRejected(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -444,7 +444,7 @@ func TestCallbackHandler_IdentityResolutionFailure(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -487,7 +487,7 @@ func TestCallbackHandler_UserResolutionFailure_UserNotProvisioned_DeniesAccess(t
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -525,7 +525,7 @@ func TestCallbackHandler_UserResolutionFailure_OtherError_ServerError(t *testing
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        internalState,
@@ -560,7 +560,7 @@ func TestCallbackHandler_TwoUpstreams_FirstLeg_RedirectsToSecond(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -625,7 +625,7 @@ func TestRememberedMultiLegCarriesExpectedIdentity(t *testing.T) {
 		UserID: "user", ProviderID: "provider-1", ProviderSubject: "user-from-provider1",
 	}
 	pending := &storage.PendingAuthorization{
-		ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "original", PKCEChallenge: "challenge", PKCEMethod: "S256",
+		ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "original", PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256",
 		Scopes: []string{"openid"}, UpstreamProviderName: "provider-1", SessionID: "session", CreatedAt: time.Now(),
 		ExpectedUserID: "user", ExpectedProviderSubject: "user-from-provider1", ConsentSessionDigest: "digest",
 	}
@@ -671,7 +671,7 @@ func TestCallbackHandler_TwoUpstreams_SecondLeg_IssuesCode(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -726,7 +726,7 @@ func TestCallbackHandler_TwoUpstreams_FilterDropsSecondLeg_IssuesCode(t *testing
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-drop",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -773,7 +773,7 @@ func TestCallbackHandler_TwoUpstreams_FilterKeepsSecondLeg_CarriesChain(t *testi
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-keep",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -819,7 +819,7 @@ func TestCallbackHandler_FilterError_FailsAuthorization(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-error",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -871,7 +871,7 @@ func TestCallbackHandler_SecondLeg_ReusesChain_DoesNotReRunFilter(t *testing.T) 
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-reuse",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -944,7 +944,7 @@ func TestCallbackHandler_Filter_ReceivesFirstUpstreamIdentity(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state-identity",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        firstLegState,
@@ -1018,7 +1018,7 @@ func TestCallbackHandler_SubsequentLeg_MissingChain_FailsClosed(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1067,7 +1067,7 @@ func TestCallbackHandler_SingleLeg_IssuesCodeWithoutChaining(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        legState,
@@ -1136,7 +1136,7 @@ func TestCallbackHandler_TwoUpstreams_IdentityFromFirstLeg(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1303,7 +1303,7 @@ func TestCallbackHandler_RepeatedFirstUpstreamLeg(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        state,
@@ -1347,7 +1347,7 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        firstLegState,
@@ -1394,7 +1394,7 @@ func TestCallbackHandler_TwoUpstreams_FreshSecretsPerLeg(t *testing.T) {
 	assert.Equal(t, testAuthClientID, nextPending.ClientID)
 	assert.Equal(t, testAuthRedirectURI, nextPending.RedirectURI)
 	assert.Equal(t, "client-state", nextPending.State)
-	assert.Equal(t, "client-challenge", nextPending.PKCEChallenge)
+	assert.Equal(t, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", nextPending.PKCEChallenge)
 	assert.Equal(t, "S256", nextPending.PKCEMethod)
 }
 
@@ -1540,7 +1540,7 @@ func TestCallbackHandler_MismatchCleanup_LeavesFilteredOutProvider(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1602,7 +1602,7 @@ func TestCallbackHandler_VerifyChainIdentity_StorageFailure_PreservesTokens(t *t
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1698,7 +1698,7 @@ func TestCallbackHandler_StoreUpstreamTokensError_LeavesExistingTokens(t *testin
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1797,7 +1797,7 @@ func TestCallbackHandler_WriteAuthorizationResponseError_OnSatisfiedChain_Preser
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -1852,7 +1852,7 @@ func TestCallbackHandler_Cleanup_ContinuesWhenAProviderDeleteFails(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        secondLegState,
@@ -2099,7 +2099,7 @@ func TestCallbackHandler_RefreshTokenCarryForward(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -2200,7 +2200,7 @@ func TestCallbackHandler_PlacesCanonicalUserInContext_OnChainRead(t *testing.T) 
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid", "profile"},
 		InternalState:        secondLegState,
@@ -2259,7 +2259,7 @@ func TestCallbackHandler_CanonicalUserContext_ReachesRefresh(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        firstLegState,
@@ -2312,7 +2312,7 @@ func TestCallbackHandler_UpstreamError_LeavesExistingProviderToken(t *testing.T)
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-original-state",
-		PKCEChallenge:        "client-challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        reconnectState,
@@ -2349,7 +2349,7 @@ func newSeededPending(state string) *storage.PendingAuthorization {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge123",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		ConsentStage:         storage.ConsentStageApproved,
@@ -2554,7 +2554,7 @@ type scriptedClientLookup struct {
 	calls   int
 }
 
-func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	s.calls++
 	if s.calls > s.okCalls {
 		return nil, s.err
@@ -2565,7 +2565,7 @@ func (s *scriptedClientLookup) GetClient(ctx context.Context, id string) (fosite
 func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 	t.Parallel()
 
-	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	rateLimited := oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 	errUnexpectedFallback := errors.New("unexpected fallback call")
 	const never = 1 << 20
 
@@ -2638,7 +2638,7 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge123",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        internalState,
@@ -2669,7 +2669,7 @@ func TestCallbackHandler_CIMDRateLimited_ClientLookup(t *testing.T) {
 func TestCallbackClient_ErrorIdentity(t *testing.T) {
 	t.Parallel()
 
-	rateLimited := fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+	rateLimited := oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 	ordinaryErr := errors.New("ordinary unavailable")
 	fallbackErr := errors.New("fallback unavailable")
 
@@ -2706,8 +2706,8 @@ type unwrappingRateLimitedStorage struct {
 	storage.Storage
 }
 
-func (unwrappingRateLimitedStorage) GetClient(context.Context, string) (fosite.Client, error) {
-	return nil, fosite.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
+func (unwrappingRateLimitedStorage) GetClient(context.Context, string) (oauth2.Client, error) {
+	return nil, oauth2.ErrNotFound.WithWrap(storage.ErrCIMDRateLimited)
 }
 
 func (s unwrappingRateLimitedStorage) Unwrap() storage.Storage { return s.Storage }
@@ -2717,11 +2717,11 @@ func TestNewHandler_DefaultContinuationFallback(t *testing.T) {
 
 	base := storage.NewMemoryStorage()
 	t.Cleanup(func() { require.NoError(t, base.Close()) })
-	require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: testAuthClientID, Public: true}))
+	require.NoError(t, base.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: testAuthClientID, Public: true}))
 	admitted, err := storage.NewClientAdmissionStorage(base, nil)
 	require.NoError(t, err)
 
-	h, err := NewHandler(nil, &server.AuthorizationServerConfig{Config: &fosite.Config{}},
+	h, err := NewHandler(nil, &server.AuthorizationServerConfig{Config: &oauth2.Config{}},
 		unwrappingRateLimitedStorage{Storage: admitted}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Close()) })
@@ -2761,7 +2761,7 @@ func TestCallbackHandler_OnlyFirstUpstreamEstablishesUsers(t *testing.T) {
 				ClientID:             testAuthClientID,
 				RedirectURI:          testAuthRedirectURI,
 				State:                "client-state",
-				PKCEChallenge:        "challenge",
+				PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 				PKCEMethod:           "S256",
 				Scopes:               []string{"openid"},
 				InternalState:        state,
@@ -2810,7 +2810,7 @@ func TestCallbackHandler_BindingMismatchIsAccessDenied(t *testing.T) {
 		ClientID:             testAuthClientID,
 		RedirectURI:          testAuthRedirectURI,
 		State:                "client-state",
-		PKCEChallenge:        "challenge",
+		PKCEChallenge:        "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
 		PKCEMethod:           "S256",
 		Scopes:               []string{"openid"},
 		InternalState:        state,

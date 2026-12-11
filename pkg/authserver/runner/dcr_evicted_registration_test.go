@@ -5,6 +5,7 @@ package runner
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"html"
@@ -199,7 +200,10 @@ func authorizeThroughDownstream(
 	noRedirect := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	challenge := sha256.Sum256([]byte("session-code-verifier-0123456789abcdefghijklmnop"))
+	var verifier [32]byte
+	_, err = rand.Read(verifier[:])
+	require.NoError(t, err)
+	challenge := sha256.Sum256([]byte(base64.RawURLEncoding.EncodeToString(verifier[:])))
 	query := url.Values{
 		"client_id":             {sessionClientID},
 		"redirect_uri":          {sessionCallback},

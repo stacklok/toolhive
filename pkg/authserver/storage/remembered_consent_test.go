@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,14 +95,14 @@ func TestMemoryRememberedConsentStoreValidation(t *testing.T) {
 		store func() error
 		want  error
 	}{
-		{name: "empty session digest", store: func() error { return s.StoreConsentSession(ctx, "", &ConsentSession{ExpiresAt: future}) }, want: fosite.ErrInvalidRequest},
-		{name: "nil session", store: func() error { return s.StoreConsentSession(ctx, "digest", nil) }, want: fosite.ErrInvalidRequest},
+		{name: "empty session digest", store: func() error { return s.StoreConsentSession(ctx, "", &ConsentSession{ExpiresAt: future}) }, want: oauth2.ErrInvalidRequest},
+		{name: "nil session", store: func() error { return s.StoreConsentSession(ctx, "digest", nil) }, want: oauth2.ErrInvalidRequest},
 		{name: "expired session", store: func() error {
 			return s.StoreConsentSession(ctx, "digest", &ConsentSession{ExpiresAt: time.Now().Add(-time.Second)})
 		}, want: ErrExpired},
-		{name: "empty approval user ID", store: func() error { return s.StoreClientApproval(ctx, "", "client", &ClientApproval{ExpiresAt: future}) }, want: fosite.ErrInvalidRequest},
-		{name: "empty approval client ID", store: func() error { return s.StoreClientApproval(ctx, "user", "", &ClientApproval{ExpiresAt: future}) }, want: fosite.ErrInvalidRequest},
-		{name: "nil approval", store: func() error { return s.StoreClientApproval(ctx, "user", "client", nil) }, want: fosite.ErrInvalidRequest},
+		{name: "empty approval user ID", store: func() error { return s.StoreClientApproval(ctx, "", "client", &ClientApproval{ExpiresAt: future}) }, want: oauth2.ErrInvalidRequest},
+		{name: "empty approval client ID", store: func() error { return s.StoreClientApproval(ctx, "user", "", &ClientApproval{ExpiresAt: future}) }, want: oauth2.ErrInvalidRequest},
+		{name: "nil approval", store: func() error { return s.StoreClientApproval(ctx, "user", "client", nil) }, want: oauth2.ErrInvalidRequest},
 		{name: "expired approval", store: func() error {
 			return s.StoreClientApproval(ctx, "user", "client", &ClientApproval{ExpiresAt: time.Now().Add(-time.Second)})
 		}, want: ErrExpired},

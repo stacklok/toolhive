@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -87,12 +87,12 @@ func newWAGFixture(t *testing.T, claims *ValidatedClaims, issuers []TrustedIssue
 	return wagFixture{handler: newTestJWTBearerHandler(t, deps), validator: validator, consumer: consumer}
 }
 
-func newWAGRequest(t *testing.T, typ any, resource ...string) *fosite.AccessRequest {
+func newWAGRequest(t *testing.T, typ any, resource ...string) *oauth2.AccessRequest {
 	t.Helper()
 	return newWAGRequestWithForm(t, typ, nil, resource...)
 }
 
-func newWAGRequestWithForm(t *testing.T, typ any, extra url.Values, resource ...string) *fosite.AccessRequest {
+func newWAGRequestWithForm(t *testing.T, typ any, extra url.Values, resource ...string) *oauth2.AccessRequest {
 	t.Helper()
 	form := url.Values{"assertion": {signAssertionWithType(t, newTestJWKS(t), typ)}}
 	for k, v := range extra {
@@ -137,10 +137,10 @@ func TestJWTBearerHandler_WAGIssuesToken(t *testing.T) {
 			for _, name := range []string{"act", "roles", "nickname"} {
 				assert.NotContains(t, issued.JWTClaims.Extra, name, "platform claims are not copied into the token")
 			}
-			assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+			assert.Equal(t, oauth2.Arguments{idJAGTestResource}, req.GetGrantedAudience())
 			assert.Empty(t, req.GetGrantedScopes())
 
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			require.NoError(t, f.handler.PopulateTokenEndpointResponse(context.Background(), req, resp))
 			assert.NotEmpty(t, resp.GetAccessToken())
 			assert.Nil(t, resp.GetExtra("refresh_token"), "a WAG redemption issues no refresh token")
@@ -157,7 +157,7 @@ func TestJWTBearerHandler_WAGMediaTypeIsRedeemed(t *testing.T) {
 	require.NoError(t, f.handler.HandleTokenEndpointRequest(context.Background(), req))
 
 	assert.Equal(t, wagTestJTI, f.consumer.key)
-	assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+	assert.Equal(t, oauth2.Arguments{idJAGTestResource}, req.GetGrantedAudience())
 }
 
 // TestJWTBearerHandler_WAGSubjectBinding pins that a [wag] issuer may still
@@ -205,7 +205,7 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 		form         url.Values
 		requested    []string
 		bindings     []JWTBearerSubjectBinding
-		wantScopes   fosite.Arguments
+		wantScopes   oauth2.Arguments
 		wantCode     string
 		wantDesc     string
 		wantErrIs    error
@@ -276,13 +276,13 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			name:      "missing resource",
 			types:     wagOnly,
 			resource:  []string{},
-			wantErrIs: fosite.ErrInvalidRequest,
+			wantErrIs: oauth2.ErrInvalidRequest,
 		},
 		{
 			name:      "repeated resource is refused rather than taking the first value",
 			types:     wagOnly,
 			resource:  []string{idJAGTestResource, idJAGTestResource},
-			wantErrIs: fosite.ErrInvalidRequest,
+			wantErrIs: oauth2.ErrInvalidRequest,
 		},
 		{
 			name:     "authorization_details parameter",
@@ -371,7 +371,7 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			name:         "no requested scope grants the binding scopes",
 			types:        wagOnly,
 			bindings:     scopedBindings,
-			wantScopes:   fosite.Arguments{"tickets:read", "comments:write"},
+			wantScopes:   oauth2.Arguments{"tickets:read", "comments:write"},
 			wantConsumed: true,
 		},
 		{
@@ -379,7 +379,7 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			types:        wagOnly,
 			bindings:     scopedBindings,
 			mutate:       func(c *ValidatedClaims) { c.Claims["scope"] = "tickets:read logs:read" },
-			wantScopes:   fosite.Arguments{"tickets:read"},
+			wantScopes:   oauth2.Arguments{"tickets:read"},
 			wantConsumed: true,
 		},
 		{
@@ -387,7 +387,7 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			types:        wagOnly,
 			bindings:     scopedBindings,
 			mutate:       func(c *ValidatedClaims) { c.Claims["scp"] = []any{"tickets:read"}; c.Scopes = "tickets:read" },
-			wantScopes:   fosite.Arguments{"tickets:read", "comments:write"},
+			wantScopes:   oauth2.Arguments{"tickets:read", "comments:write"},
 			wantConsumed: true,
 		},
 		{
@@ -395,13 +395,13 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			types:        wagOnly,
 			bindings:     scopedBindings,
 			requested:    []string{"comments:write"},
-			wantScopes:   fosite.Arguments{"comments:write"},
+			wantScopes:   oauth2.Arguments{"comments:write"},
 			wantConsumed: true,
 		},
 		{
 			name:         "replayed assertion",
 			types:        wagOnly,
-			consumerErr:  fosite.ErrJTIKnown,
+			consumerErr:  oauth2.ErrJTIKnown,
 			wantCode:     "invalid_grant",
 			wantDesc:     "invalid_assertion: The JWT bearer assertion has already been used.",
 			wantConsumed: true,
@@ -683,15 +683,15 @@ func TestWAGGrantedScopes(t *testing.T) {
 			got, err := wagGrantedScopes(tt.requested, tt.ceiling, tt.asserted, tt.assertedPresent)
 
 			if tt.wantEmptyGrant {
-				require.ErrorIs(t, err, fosite.ErrInvalidScope)
-				var rfc *fosite.RFC6749Error
+				require.ErrorIs(t, err, oauth2.ErrInvalidScope)
+				var rfc *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfc)
 				assert.Contains(t, rfc.HintField, "leaves no scope")
 				return
 			}
 			if tt.wantScope != "" {
-				require.ErrorIs(t, err, fosite.ErrInvalidScope)
-				var rfc *fosite.RFC6749Error
+				require.ErrorIs(t, err, oauth2.ErrInvalidScope)
+				var rfc *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfc)
 				assert.Contains(t, rfc.HintField, "'"+tt.wantScope+"'")
 				return

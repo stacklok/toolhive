@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -39,10 +39,10 @@ type testSessionSource struct {
 
 func (s testSessionSource) mint(
 	ctx context.Context, clientID string, policy ConfiguredClientPolicy, form url.Values,
-	responder fosite.AccessResponder, now time.Time,
+	responder oauth2.AccessResponder, now time.Time,
 ) (mintedIDJAG, string, error) {
 	if form.Get("subject_token_type") != testSessionTokenType {
-		return mintedIDJAG{}, "", fosite.ErrInvalidRequest.WithHint("The 'subject_token_type' value is not supported.")
+		return mintedIDJAG{}, "", oauth2.ErrInvalidRequest.WithHint("The 'subject_token_type' value is not supported.")
 	}
 	shape, err := checkIDJAGRequest(form, policy)
 	if err != nil {
@@ -50,7 +50,7 @@ func (s testSessionSource) mint(
 	}
 	sess, ok := s.sessions[form.Get("subject_token")]
 	if !ok || sess.owner != clientID {
-		return mintedIDJAG{}, "session_invalid", exactReason(fosite.ErrInvalidRequest.ErrorField, "session_invalid")
+		return mintedIDJAG{}, "session_invalid", exactReason(oauth2.ErrInvalidRequest.ErrorField, "session_invalid")
 	}
 	return respondWithIDJAG(ctx, s.signer, allowAllIDJAGPolicy, idJAGMint{
 		Issuer:             s.issuer,
@@ -88,7 +88,7 @@ func TestIDJAGMintRedeemedByMultiIssuerValidator(t *testing.T) {
 		"audience":             {mintTestTargetIssuer},
 		"resource":             {mintTestResource},
 	}
-	responder := fosite.NewAccessResponse()
+	responder := oauth2.NewAccessResponse()
 	minted, reason, err := source.mint(context.Background(), mintTestRequesting, policy, form, responder, time.Now())
 	require.NoError(t, err)
 	require.Empty(t, reason)
@@ -115,10 +115,10 @@ func TestIDJAGMintRedeemedByMultiIssuerValidator(t *testing.T) {
 	deps.allowedAudiences = []string{mintTestResource}
 	redeemer := newTestIDJAGHandler(t, deps)
 
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = url.Values{"assertion": {minted.Token}, "resource": {mintTestResource}}
-	req.Client = &fosite.DefaultClient{ID: mintTestTargetClient, Audience: []string{mintTestResource}}
+	req.Client = &oauth2.DefaultClient{ID: mintTestTargetClient, Audience: []string{mintTestResource}}
 
 	ctx := context.Background()
 	require.True(t, redeemer.CanHandleTokenEndpointRequest(ctx, req), "the typ header routes the token to IDJAGHandler")
@@ -128,9 +128,9 @@ func TestIDJAGMintRedeemedByMultiIssuerValidator(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, mintTestIssuer+"#"+mintTestSubject, issued.GetSubject())
 	assert.Equal(t, minted.JTI, consumer.key, "the minted jti is the replay key")
-	assert.Equal(t, fosite.Arguments{mintTestResource}, req.GetGrantedAudience())
+	assert.Equal(t, oauth2.Arguments{mintTestResource}, req.GetGrantedAudience())
 
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, redeemer.PopulateTokenEndpointResponse(ctx, req, resp))
 	assert.NotEmpty(t, resp.GetAccessToken())
 }

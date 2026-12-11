@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -56,8 +56,8 @@ func Validate(clientIDs []string, authorizationBase, issuer string, upstreamCoun
 // flow, using the same explicit marker and metadata-shape exclusions at startup
 // and runtime. Any client without the authorization_code grant qualifies, so
 // /authorize answers it exactly like an unknown client ID instead of letting
-// fosite's redirect_uri validation reveal that the ID exists.
-func IsBackChannelOnlyClient(client fosite.Client) bool {
+// the OAuth2 provider's redirect_uri validation reveal that the ID exists.
+func IsBackChannelOnlyClient(client oauth2.Client) bool {
 	return registration.BackChannelOnly(client) ||
 		len(client.GetResponseTypes()) == 0 ||
 		!client.GetGrantTypes().Has(oauthproto.GrantTypeAuthorizationCode)
@@ -65,7 +65,7 @@ func IsBackChannelOnlyClient(client fosite.Client) bool {
 
 // IsEligibleClient reports whether client supports ToolHive's interactive
 // authorization-code flow and can be preauthorized to skip its consent page.
-func IsEligibleClient(client fosite.Client) bool {
+func IsEligibleClient(client oauth2.Client) bool {
 	return client != nil &&
 		!client.IsPublic() &&
 		!IsBackChannelOnlyClient(client) &&

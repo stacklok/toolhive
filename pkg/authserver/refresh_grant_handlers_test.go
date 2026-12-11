@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -26,7 +26,7 @@ import (
 type recordingRefreshHandler struct {
 	mu        sync.Mutex
 	decline   bool
-	handled   []fosite.Arguments
+	handled   []oauth2.Arguments
 	tsids     []string
 	populated int
 	err       error
@@ -38,10 +38,10 @@ func (h *recordingRefreshHandler) setErr(err error) {
 	h.err = err
 }
 
-func (h *recordingRefreshHandler) handledGrants() []fosite.Arguments {
+func (h *recordingRefreshHandler) handledGrants() []oauth2.Arguments {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return append([]fosite.Arguments(nil), h.handled...)
+	return append([]oauth2.Arguments(nil), h.handled...)
 }
 
 func (h *recordingRefreshHandler) seenTSIDs() []string {
@@ -56,15 +56,22 @@ func (h *recordingRefreshHandler) populateCalls() int {
 	return h.populated
 }
 
-func (*recordingRefreshHandler) CanSkipClientAuth(context.Context, fosite.AccessRequester) bool {
+func (*recordingRefreshHandler) GrantTypesSupported(context.Context) []string           { return nil }
+func (*recordingRefreshHandler) CodeChallengeMethodsSupported(context.Context) []string { return nil }
+func (*recordingRefreshHandler) IDTokenSigningAlgValuesSupported(context.Context) []string {
+	return nil
+}
+func (*recordingRefreshHandler) RFC8693TokenTypesSupported(context.Context) []string { return nil }
+
+func (*recordingRefreshHandler) CanSkipClientAuth(context.Context, oauth2.AccessRequester) bool {
 	return true
 }
 
-func (h *recordingRefreshHandler) CanHandleTokenEndpointRequest(context.Context, fosite.AccessRequester) bool {
+func (h *recordingRefreshHandler) CanHandleTokenEndpointRequest(context.Context, oauth2.AccessRequester) bool {
 	return !h.decline
 }
 
-func (h *recordingRefreshHandler) HandleTokenEndpointRequest(_ context.Context, requester fosite.AccessRequester) error {
+func (h *recordingRefreshHandler) HandleTokenEndpointRequest(_ context.Context, requester oauth2.AccessRequester) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.handled = append(h.handled, requester.GetGrantTypes())
@@ -77,7 +84,7 @@ func (h *recordingRefreshHandler) HandleTokenEndpointRequest(_ context.Context, 
 }
 
 func (h *recordingRefreshHandler) PopulateTokenEndpointResponse(
-	context.Context, fosite.AccessRequester, fosite.AccessResponder,
+	context.Context, oauth2.AccessRequester, oauth2.AccessResponder,
 ) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -90,16 +97,16 @@ func TestRefreshGrantValidators_GrantTypes(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		grantTypes fosite.Arguments
+		grantTypes oauth2.Arguments
 		wantRun    bool
 	}{
-		{name: "refresh_token runs", grantTypes: fosite.Arguments{"refresh_token"}, wantRun: true},
-		{name: "authorization_code skipped", grantTypes: fosite.Arguments{"authorization_code"}},
-		{name: "device_code skipped", grantTypes: fosite.Arguments{"urn:ietf:params:oauth:grant-type:device_code"}},
-		{name: "token exchange skipped", grantTypes: fosite.Arguments{"urn:ietf:params:oauth:grant-type:token-exchange"}},
-		{name: "jwt-bearer skipped", grantTypes: fosite.Arguments{string(fosite.GrantTypeJWTBearer)}},
-		{name: "refresh_token alongside another grant skipped", grantTypes: fosite.Arguments{"refresh_token", "authorization_code"}},
-		{name: "no grant type skipped", grantTypes: fosite.Arguments{}},
+		{name: "refresh_token runs", grantTypes: oauth2.Arguments{"refresh_token"}, wantRun: true},
+		{name: "authorization_code skipped", grantTypes: oauth2.Arguments{"authorization_code"}},
+		{name: "device_code skipped", grantTypes: oauth2.Arguments{"urn:ietf:params:oauth:grant-type:device_code"}},
+		{name: "token exchange skipped", grantTypes: oauth2.Arguments{"urn:ietf:params:oauth:grant-type:token-exchange"}},
+		{name: "jwt-bearer skipped", grantTypes: oauth2.Arguments{string(oauth2.GrantTypeJWTBearer)}},
+		{name: "refresh_token alongside another grant skipped", grantTypes: oauth2.Arguments{"refresh_token", "authorization_code"}},
+		{name: "no grant type skipped", grantTypes: oauth2.Arguments{}},
 	}
 
 	for _, tt := range tests {
@@ -107,8 +114,8 @@ func TestRefreshGrantValidators_GrantTypes(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			inner := &recordingRefreshHandler{}
-			v := &refreshGrantValidators{handlers: []fosite.TokenEndpointHandler{inner}}
-			req := fosite.NewAccessRequest(nil)
+			v := &refreshGrantValidators{handlers: []oauth2.TokenEndpointHandler{inner}}
+			req := oauth2.NewAccessRequest(nil)
 			req.GrantTypes = tt.grantTypes
 
 			assert.False(t, v.CanSkipClientAuth(ctx, req), "client auth must never be skipped")
@@ -116,14 +123,14 @@ func TestRefreshGrantValidators_GrantTypes(t *testing.T) {
 
 			handleErr := v.HandleTokenEndpointRequest(ctx, req)
 			// The response phase is never delegated, whatever the grant.
-			require.ErrorIs(t, v.PopulateTokenEndpointResponse(ctx, req, fosite.NewAccessResponse()), fosite.ErrUnknownRequest)
+			require.ErrorIs(t, v.PopulateTokenEndpointResponse(ctx, req, oauth2.NewAccessResponse()), oauth2.ErrUnknownRequest)
 			assert.Zero(t, inner.populateCalls())
 			if tt.wantRun {
 				require.NoError(t, handleErr)
 				assert.Len(t, inner.handledGrants(), 1)
 				return
 			}
-			require.ErrorIs(t, handleErr, fosite.ErrUnknownRequest)
+			require.ErrorIs(t, handleErr, oauth2.ErrUnknownRequest)
 			assert.Empty(t, inner.handledGrants())
 		})
 	}
@@ -132,7 +139,7 @@ func TestRefreshGrantValidators_GrantTypes(t *testing.T) {
 func TestRefreshGrantValidators_HandlerChain(t *testing.T) {
 	t.Parallel()
 
-	refusal := fosite.ErrInvalidGrant.WithHint("refused")
+	refusal := oauth2.ErrInvalidGrant.WithHint("refused")
 	tests := []struct {
 		name     string
 		handlers []*recordingRefreshHandler
@@ -147,13 +154,13 @@ func TestRefreshGrantValidators_HandlerChain(t *testing.T) {
 		{
 			name:     "second refuses",
 			handlers: []*recordingRefreshHandler{{}, {err: refusal}},
-			wantErr:  fosite.ErrInvalidGrant,
+			wantErr:  oauth2.ErrInvalidGrant,
 			wantRuns: []int{1, 1},
 		},
 		{
 			name:     "first refuses, later handlers do not run",
 			handlers: []*recordingRefreshHandler{{err: refusal}, {}},
-			wantErr:  fosite.ErrInvalidGrant,
+			wantErr:  oauth2.ErrInvalidGrant,
 			wantRuns: []int{1, 0},
 		},
 		{
@@ -163,7 +170,7 @@ func TestRefreshGrantValidators_HandlerChain(t *testing.T) {
 		},
 		{
 			name:     "ErrUnknownRequest is no objection",
-			handlers: []*recordingRefreshHandler{{err: fosite.ErrUnknownRequest}, {}},
+			handlers: []*recordingRefreshHandler{{err: oauth2.ErrUnknownRequest}, {}},
 			wantRuns: []int{1, 1},
 		},
 	}
@@ -171,13 +178,13 @@ func TestRefreshGrantValidators_HandlerChain(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			handlers := make([]fosite.TokenEndpointHandler, len(tt.handlers))
+			handlers := make([]oauth2.TokenEndpointHandler, len(tt.handlers))
 			for i, h := range tt.handlers {
 				handlers[i] = h
 			}
 			v := &refreshGrantValidators{handlers: handlers}
-			req := fosite.NewAccessRequest(nil)
-			req.GrantTypes = fosite.Arguments{"refresh_token"}
+			req := oauth2.NewAccessRequest(nil)
+			req.GrantTypes = oauth2.Arguments{"refresh_token"}
 
 			err := v.HandleTokenEndpointRequest(context.Background(), req)
 			if tt.wantErr != nil {
@@ -196,10 +203,10 @@ func TestRefreshGrantValidators_HandlerChain(t *testing.T) {
 		// The handlers must not be registered for revocation, introspection or
 		// the authorize endpoint: NewAuthorizationServer dispatches on this type.
 		var wrapped any = &refreshGrantValidators{}
-		_, isRevocation := wrapped.(fosite.RevocationHandler)
-		_, isIntrospector := wrapped.(fosite.TokenIntrospector)
-		_, isAuthorize := wrapped.(fosite.AuthorizeEndpointHandler)
-		_, isPAR := wrapped.(fosite.PushedAuthorizeEndpointHandler)
+		_, isRevocation := wrapped.(oauth2.RevocationHandler)
+		_, isIntrospector := wrapped.(oauth2.TokenIntrospector)
+		_, isAuthorize := wrapped.(oauth2.AuthorizeEndpointHandler)
+		_, isPAR := wrapped.(oauth2.PushedAuthorizeEndpointHandler)
 		assert.False(t, isRevocation)
 		assert.False(t, isIntrospector)
 		assert.False(t, isAuthorize)
@@ -251,13 +258,13 @@ func TestIntegration_RefreshGrantHandlers(t *testing.T) {
 	}
 
 	// Refused by the second handler with invalid_grant: 400 and no tokens.
-	second.setErr(fosite.ErrInvalidGrant.WithHint("upstream session is gone"))
+	second.setErr(oauth2.ErrInvalidGrant.WithHint("upstream session is gone"))
 	status, body := refresh()
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Equal(t, "invalid_grant", body["error"])
 	assert.NotContains(t, body, "access_token")
 	assert.NotContains(t, body, "refresh_token")
-	assert.Equal(t, []fosite.Arguments{{"refresh_token"}}, second.handledGrants(),
+	assert.Equal(t, []oauth2.Arguments{{"refresh_token"}}, second.handledGrants(),
 		"the second handler must be registered and run")
 	assert.Equal(t, []string{tsid}, first.seenTSIDs(),
 		"handlers must run after the built-in refresh handler loaded the stored session")

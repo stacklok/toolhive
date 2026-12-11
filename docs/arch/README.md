@@ -77,7 +77,7 @@ Welcome to the ToolHive architecture documentation. This directory contains comp
    - Composite tool workflows
 
 9. **[Auth Server Storage Architecture](11-auth-server-storage.md)**
-   - Storage interface design (fosite + ToolHive extensions)
+   - Storage interface design (`authelia.com/provider/oauth2` + ToolHive extensions)
    - Memory and Redis Sentinel backends
    - Multi-tenancy via key prefixes
    - Atomic operations with Lua scripts

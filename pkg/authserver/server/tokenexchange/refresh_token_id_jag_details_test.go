@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -47,9 +47,9 @@ func detailsIDJAGHandler(t *testing.T, registry *authorizationdetails.Registry) 
 
 // mintBothPhases runs req through both handler phases, as fosite does, and
 // returns the response and the first error.
-func mintBothPhases(t *testing.T, h *RefreshTokenHandler, req *fosite.AccessRequest) (*fosite.AccessResponse, error) {
+func mintBothPhases(t *testing.T, h *RefreshTokenHandler, req *oauth2.AccessRequest) (*oauth2.AccessResponse, error) {
 	t.Helper()
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	if err := h.HandleTokenEndpointRequest(t.Context(), req); err != nil {
 		return resp, err
 	}
@@ -332,13 +332,13 @@ func TestIDJAGDetailsRefusals(t *testing.T) {
 			if tc.code == "server_error" {
 				status = http.StatusInternalServerError
 			}
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			for _, err := range []error{
 				h.HandleTokenEndpointRequest(t.Context(), req),
 				h.PopulateTokenEndpointResponse(t.Context(), req, resp),
 			} {
 				requireOAuthError(t, err, tc.code, tc.desc)
-				var oauthErr *fosite.RFC6749Error
+				var oauthErr *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &oauthErr)
 				assert.Equal(t, status, oauthErr.CodeField)
 			}
@@ -378,7 +378,7 @@ func TestIDJAGDetailsCheckOrder(t *testing.T) {
 
 // fositeErrorHook fails with a fosite error, which must not reach the client.
 func fositeErrorHook(context.Context, authorizationdetails.Request) (authorizationdetails.Result, error) {
-	return authorizationdetails.Result{}, fosite.ErrInvalidRequest.WithHint("private hook hint")
+	return authorizationdetails.Result{}, oauth2.ErrInvalidRequest.WithHint("private hook hint")
 }
 
 // TestIDJAGDetailsRefusalLogs proves each refusal logs one fixed reason with

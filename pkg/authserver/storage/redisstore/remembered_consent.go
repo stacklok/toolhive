@@ -12,7 +12,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -31,10 +31,10 @@ func approvalKey(prefix, userID, clientID string) (string, error) {
 // StoreConsentSession stores a digest with its remaining fixed lifetime.
 func (s *RedisStorage) StoreConsentSession(ctx context.Context, digest string, session *storage.ConsentSession) error {
 	if digest == "" {
-		return fosite.ErrInvalidRequest.WithHint("consent session digest cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("consent session digest cannot be empty")
 	}
 	if session == nil {
-		return fosite.ErrInvalidRequest.WithHint("consent session cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("consent session cannot be nil")
 	}
 	ttl := time.Until(session.ExpiresAt)
 	if ttl <= 0 {
@@ -80,13 +80,13 @@ func (s *RedisStorage) DeleteConsentSession(ctx context.Context, digest string) 
 // StoreClientApproval overwrites one user's approval for one client.
 func (s *RedisStorage) StoreClientApproval(ctx context.Context, userID, clientID string, approval *storage.ClientApproval) error {
 	if userID == "" {
-		return fosite.ErrInvalidRequest.WithHint("client approval user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("client approval user ID cannot be empty")
 	}
 	if clientID == "" {
-		return fosite.ErrInvalidRequest.WithHint("client approval client ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("client approval client ID cannot be empty")
 	}
 	if approval == nil {
-		return fosite.ErrInvalidRequest.WithHint("client approval cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("client approval cannot be nil")
 	}
 	ttl := time.Until(approval.ExpiresAt)
 	if ttl <= 0 {

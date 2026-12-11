@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
@@ -89,7 +89,7 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 	}
 
 	firstStorage := newStorage()
-	require.NoError(t, firstStorage.RegisterClient(ctx, &fosite.DefaultClient{ID: "dynamic-client"}))
+	require.NoError(t, firstStorage.RegisterClient(ctx, &oauth2.DefaultClient{ID: "dynamic-client"}))
 	initial := config(true)
 	first, err := NewEmbeddedAuthServerWithStorage(ctx, &initial, firstStorage, WithListenerHost("localhost"))
 	require.NoError(t, err)
@@ -107,20 +107,20 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 	// claim is not retracted just because a later boot's config no longer
 	// configures the association. The claim must remain unauthenticatable:
 	// no secret and not a public client, so it can never pass client
-	// authentication for any grant. (fosite.DefaultClient.GetGrantTypes
+	// authentication for any grant. (oauth2.DefaultClient.GetGrantTypes
 	// applies its own single-grant default when the underlying field reads
 	// back empty from Redis, so "no grant types" is asserted directly
 	// against MemoryStorage in storage/spiffe_decorator_test.go instead.)
 	claimed, err := secondStorage.GetClient(ctx, "spiffe-client")
 	require.NoError(t, err, "the earlier durable claim for spiffe-client must persist")
-	require.Nil(t, claimed.GetHashedSecret())
+	require.Nil(t, claimed.GetClientSecret())
 	require.False(t, claimed.IsPublic())
 	require.NoError(t, second.Close())
 
 	// Isolated keyspace so this collision seed isn't itself rejected by the
 	// durable claim the earlier steps above left behind.
 	collisionStorage := newStorageWithPrefix("integration:spiffe-collision:")
-	require.NoError(t, collisionStorage.RegisterClient(ctx, &fosite.DefaultClient{ID: "spiffe-client"}))
+	require.NoError(t, collisionStorage.RegisterClient(ctx, &oauth2.DefaultClient{ID: "spiffe-client"}))
 	collision := config(true)
 	_, err = NewEmbeddedAuthServerWithStorage(ctx, &collision, collisionStorage, WithListenerHost("localhost"))
 	require.ErrorIs(t, err, storage.ErrAlreadyExists)

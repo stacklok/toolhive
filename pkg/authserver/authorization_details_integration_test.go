@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -44,7 +44,7 @@ type accessTokenFormRecorder struct {
 }
 
 func (s *accessTokenFormRecorder) CreateAccessTokenSession(
-	ctx context.Context, signature string, request fosite.Requester,
+	ctx context.Context, signature string, request oauth2.Requester,
 ) error {
 	if err := s.Storage.CreateAccessTokenSession(ctx, signature, request); err != nil {
 		return err
@@ -152,8 +152,8 @@ func TestIntegration_AuthorizationDetailsOverHTTP(t *testing.T) {
 		{name: "empty array is echoed", details: []string{"[]"}, wantStatus: http.StatusOK, wantEcho: "[]"},
 		{name: "absent parameter is not echoed", wantStatus: http.StatusOK, wantNoEcho: true},
 		{name: "empty parameter is not echoed", details: []string{""}, wantStatus: http.StatusOK, wantNoEcho: true},
-		{name: "repeated form values are rejected before the hook", details: []string{`[{"type":"custom"}]`, `[{"type":"custom"}]`}, wantStatus: http.StatusBadRequest, wantError: "invalid_request", wantDescription: "The authorization_details parameter must not be repeated."},
-		{name: "two empty form values are rejected as repeated", details: []string{"", ""}, wantStatus: http.StatusBadRequest, wantError: "invalid_request", wantDescription: "The authorization_details parameter must not be repeated."},
+		{name: "repeated form values are rejected before the hook", details: []string{`[{"type":"custom"}]`, `[{"type":"custom"}]`}, wantStatus: http.StatusBadRequest, wantError: "invalid_request", wantDescription: "The request is missing a required parameter, includes an invalid parameter value, includes a parameter more than once, or is otherwise malformed. The 'authorization_details' parameter must not be included more than once."},
+		{name: "two empty form values are rejected as repeated", details: []string{"", ""}, wantStatus: http.StatusBadRequest, wantError: "invalid_request", wantDescription: "The request is missing a required parameter, includes an invalid parameter value, includes a parameter more than once, or is otherwise malformed. The 'authorization_details' parameter must not be included more than once."},
 		{name: "typed hook error keeps its code and reason", details: []string{`[{"type":"custom","reject":true}]`}, wantStatus: http.StatusBadRequest, wantError: "invalid_request", wantDescription: "rejected_by_policy", wantCalls: 1},
 		{name: "untyped hook error is a server_error without its text", details: []string{`[{"type":"custom","deny":true}]`}, wantStatus: http.StatusInternalServerError, wantError: "server_error", wantDescription: "The authorization_details could not be processed.", wantCalls: 1},
 		{

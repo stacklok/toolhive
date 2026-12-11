@@ -289,7 +289,7 @@ policy is present, or when any SPIFFE association lists the token-exchange
 grant. It is disabled, and no longer advertised, only when none of these is
 present (see the enablement rules in the token-only section above).
 `Config.DisableTokenExchange` and `AuthorizationServerConfig.TokenExchangeEnabled`
-carry the result. The same flag governs both registration with fosite and
+carry the result. The same flag governs both registration with the OAuth2 provider and
 discovery advertisement, so they cannot drift out of sync. `token_endpoint_auth_methods_supported` always
 includes `none`. It also includes `client_secret_basic` and
 `client_secret_post` when confidential DCR is enabled or a configured delegate
@@ -374,7 +374,7 @@ gap between clock reads. It hands that deadline to the store, so replay
 protection holds across the margin. This holds for any store that keeps the
 `jti` until the deadline it is given, provided the store's
 `ClientAssertionJWTValid` or `SetClientAssertionJWT` is atomic for a `jti`.
-ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; fosite's
+ToolHive's backends reserve the `jti` in `ClientAssertionJWTValid`; the OAuth2 provider's
 `MemoryStore` checks and inserts in `SetClientAssertionJWT`.
 
 Two limits apply. First, the grace does not cover clock differences between
@@ -391,11 +391,11 @@ than 6 minutes.
 A marker whose deadline is already past would allow replay, so one function,
 `server.ValidateClientAssertionExp`, refuses an assertion unless that deadline
 is in the future and `exp` is not too far ahead. This refuses an `exp` of 0,
-which fosite's expiry check skips, and an `exp` near the int64 limit, which
-wraps to a time before 1970. An assertion fosite accepts in the second
-named by its `exp` is accepted.
+which a zero-check could otherwise skip, and an `exp` near the int64 limit, which
+wraps to a time before 1970. An assertion accepted within the configured clock
+margin is accepted.
 
-The storage given to fosite's provider is wrapped, and the clock skew fallback
+The storage given to the OAuth2 provider is wrapped, and the clock skew fallback
 uses the same wrapper. The wrapper applies the rule and passes the deadline to
 the backend, so retention is decided in one place. The memory and Redis backends
 store the deadline they are given, and refuse one that is in the past or more
@@ -424,8 +424,8 @@ Private-key JWT registration accepts only inline `jwks`; `jwks_uri`, SPIFFE/SVID
 authentication, AWS STS `act` mapping, and ID-JAG chaining are deferred and out
 of scope. `token_endpoint_auth_signing_alg` is required and the supported
 values are `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`,
-`ES384`, and `ES512` (not `EdDSA` — the pinned fosite version's
-client-assertion verification doesn't handle it). RSA keys must have a
+`ES384`, and `ES512` (not `EdDSA` — excluded from
+`crypto.SupportedClientKeyAlgorithms`). RSA keys must have a
 2048–8192-bit modulus and an odd public exponent between 3 and 65537, and a
 registration may carry at most 10 inline JWKS keys. Stored `private_key_jwt`
 clients whose keys no longer meet these limits are rejected with
@@ -628,7 +628,7 @@ No token ToolHive issues has a client that is not a SPIFFE client as its
 claims on it are checked:
 
 - **`client_id`** must equal the authenticated OAuth client ID (the client
-  fosite already authenticated for this request). This is the same role a
+  the OAuth2 provider already authenticated for this request). This is the same role a
   `client_id` claim plays on a normal issued token — it says which client the
   token was minted for.
 - **`sub`** must equal the caller's own identity: the verified SPIFFE ID for a
@@ -764,7 +764,7 @@ optional; a client that sets none of them is the same client as before.
 | Field | Meaning |
 |---|---|
 | `token_endpoint_auth_method` | Omitted: the client authenticates with its secret by HTTP Basic or form body. `client_secret_basic` or `client_secret_post` pins one of them. `private_key_jwt` authenticates with a signed assertion instead of a secret. |
-| `jwks_file` | Path to the client's public JWKS. Required for `private_key_jwt`, forbidden otherwise. Each key must have `use: sig`. Private and symmetric keys are rejected, at most 10 keys are allowed, and the keys must match `token_endpoint_auth_signing_alg`. When that field is omitted, it is derived from the keys: each key's `alg`, or `ES256`, `ES384` or `ES512` from an EC key's curve; RSA keys without `alg` use `RS256`; keys that disagree are rejected and the field must be set. When the file holds more than one key, every key must have a unique, non-empty `kid`, and the client must send the `kid` of its signing key in the assertion header: fosite checks an assertion that has no `kid` only against the first signing key of the matching type, so a key added during a rotation would never be used otherwise. The `kid` rule is checked when the keys are loaded at startup, not when `RunConfig` is validated. |
+| `jwks_file` | Path to the client's public JWKS. Required for `private_key_jwt`, forbidden otherwise. Each key must have `use: sig`. Private and symmetric keys are rejected, at most 10 keys are allowed, and the keys must match `token_endpoint_auth_signing_alg`. When that field is omitted, it is derived from the keys: each key's `alg`, or `ES256`, `ES384` or `ES512` from an EC key's curve; RSA keys without `alg` use `RS256`; keys that disagree are rejected and the field must be set. When the file holds more than one key, every key must have a unique, non-empty `kid`, and the client must send the `kid` of its signing key in the assertion header: an assertion without a `kid` is checked only against the first signing key of the matching type, so a key added during a rotation would never be used otherwise. The `kid` rule is checked when the keys are loaded at startup, not when `RunConfig` is validated. |
 | `grant_types` | Omitted or empty means token exchange only. When set, the list must include token exchange. The other allowed values are `authorization_code`, `refresh_token` and the JWT-bearer grant. `refresh_token` is allowed only together with `authorization_code`. A client that sets `grant_types`, or uses `private_key_jwt`, must also declare a `token_exchange` block with `self_issued_subject_tokens` (see [Source policy and subject token audiences](#source-policy-and-subject-token-audiences)). |
 | `redirect_uris` | Required with `authorization_code`, forbidden without it. Each URI must be https and not loopback, as for any other confidential client. |
 | `access_token_lifespan` | A Go duration string, for example `30s`. The lifetime of the access tokens the client gets by redeeming an ID-JAG. Omitted: the server's `access_token_lifespan` applies. When set it must be at least `2s` and at most `24h`; smaller (including zero and negative) and larger values are refused when the configuration is loaded, so a bad value fails at startup and a zero never means unlimited. The floor exists because `exp` is signed in whole seconds, rounded down, so a sub-second lifespan could issue a token that is already expired after its single-use ID-JAG is consumed. `expires_in` is rounded down, so it is usually one second less than a whole-second lifespan. A client that sets it must be able to redeem ID-JAGs: startup fails when no trusted issuer accepts ID-JAG assertions (an enabled JWT-bearer grant whose issuers accept only plain assertions is not enough), or when the client sets `grant_types` without the JWT-bearer grant. Other grants ignore it. It is a `RunConfig` field only; the operator CRDs have no matching field. See [Lifetime of a redeemed token](#lifetime-of-a-redeemed-token). |
@@ -800,8 +800,8 @@ refusing the client in between:
    example RSA keys without `alg` next to an RSA key labelled PS256.
 2. Switch the client to sign with the new key.
 3. Remove the old key from the file and restart again. An assertion signed with
-   the old key now gets `401 invalid_client`, and the `error_description` names
-   the refused `kid`.
+   the old key now gets `401 invalid_client` (the refused `kid` is logged at
+   debug level rather than echoed in `error_description`).
 
 The order matters: a client that signs with a key the server has not loaded gets
 `401 invalid_client`, so do step 2 only after step 1 has taken effect. With
@@ -828,7 +828,7 @@ in addition to other grants can log users in.
   the server's sole allowed audience and is checked the same way. The check
   applies to every client, including dynamically registered and CIMD clients.
   It uses the client's own `audiences`, or its resource allowlist for SPIFFE
-  clients (which have no audiences), and the server's configured audience matching strategy (fosite's
+  clients (which have no audiences), and the server's configured audience matching strategy (the OAuth2 provider's
   path-prefix strategy by default), which is the rule the authorization code
   callback and the refresh grant already apply to a client's audiences. For a
   client without a separate resource list, a request the check accepts therefore
@@ -838,17 +838,21 @@ in addition to other grants can log users in.
   client-level refusal return the same error text, so an unauthenticated caller
   cannot tell which of the two refused a resource. (SPIFFE clients, which keep
   a resource list, have no response types and never reach `/authorize`.) The
-  default strategy compares scheme and host exactly and accepts a path that
-  equals the client's audience path or extends it at a segment boundary
-  (`https://api.example.com/v1` matches an audience of
-  `https://api.example.com`, but `/v1x` does not match `/v1`). The resource must still be an exact member of the server's allowed
-  audiences, which is checked first. The RFC 8693 `resource` check uses the
-  same strategy. Code redemption reuses the audience bound at `/authorize`, and
-  refresh is enforced by fosite.
+  default strategy (`oauth2.PrefixResourceStrategy`) compares scheme, host, and
+  query string exactly, rejects requested audiences containing userinfo,
+  fragments, or dot-segments, skips unparsable entries in the client's allowlist,
+  and accepts a path that equals the client's audience path or extends it at a
+  segment boundary (`https://api.example.com/v1` matches an audience of
+  `https://api.example.com`, but `/v1x` does not match `/v1`). Refusals return
+  `invalid_target` (HTTP 400). The resource must still be an exact member of the
+  server's allowed audiences, which is checked first. The RFC 8693 `resource`
+  check uses the same strategy, as does startup validation in
+  `pkg/authserver/config.go`. Code redemption reuses the audience bound at
+  `/authorize`, and refresh is enforced by the OAuth2 provider.
 - **Token exchange audience refusal.** The RFC 8693 token exchange refuses an
   `audience` or a `resource` that is outside the client's audiences with
   `invalid_target` (HTTP 400), as RFC 8693 §2.2.2 says to. Before this, an
-  `audience` refusal returned fosite's `invalid_request`
+  `audience` refusal returned `invalid_request`
   ("Requested audience ... has not been whitelisted"), so a client that
   branched on the error code saw a different code depending on which parameter
   it used. The hint does not say which list refused the audience. An `audience`
@@ -1443,7 +1447,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
 - **Clientless.** `JWTBearerHandler.CanSkipClientAuth` permits a
   credential-free plain assertion. Client credentials in the form or in HTTP
   Basic prevent this clientless path. Every storage backend's request-marshaling path still
-  needs a non-nil `fosite.Client`, so the handler attaches a synthetic one —
+  needs a non-nil `oauth2.Client`, so the handler attaches a synthetic one —
   see "Synthetic subject and client identity" below.
 - **Assertion bounds.** Beyond the standard RFC 7523 §3 claims (`iss`, `sub`,
   `aud`, `exp`; `iat` is required here specifically, for the age bound below),
@@ -1498,7 +1502,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   native ToolHive UUID subject). Its `client_id` claim has the precise format
   `synthetic:jwt-bearer-<base64url SHA-256>`: the base64url value is the
   unpadded SHA-256 digest of `<issuer>\x00<subject>` (`jwtBearerClientID`). It
-  is never a real registered `fosite.Client`. `storage.NewSyntheticClient`
+  is never a real registered `oauth2.Client`. `storage.NewSyntheticClient`
   builds the client object attached to the access request, and
   `storage.IsSyntheticClientID` lets a storage backend reconstruct it on read
   (e.g. `RedisStorage.unmarshalRequester`) without a client-registry lookup,
@@ -1506,7 +1510,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   can reuse it, not just this one.
 - **Replay model.** `storage.AssertionJWTConsumer.ConsumeAssertionJWT` atomically
   records `(purpose, issuer, key)` as consumed, keyed until the assertion's own
-  `exp`, and returns `fosite.ErrJTIKnown` on a repeat. `key` is not always the
+  `exp`, and returns `oauth2.ErrJTIKnown` on a repeat. `key` is not always the
   assertion's `jti`: many real-world IdPs (e.g. Entra ID `client_credentials`
   tokens) never emit one, so `jti` is not a required claim here. `assertionReplayKey`
   uses `jti` when present. Plain JWT-bearer assertions must first be compact
@@ -1535,7 +1539,7 @@ resource audience comes from the workload's `oidcConfigRef.resourceUrl`.
   `urn:ietf:params:oauth:grant-type:jwt-bearer` only when at least one trusted
   issuer has `jwtBearerGrant` configured (`AuthorizationServerConfig.JWTBearerGrantEnabled`,
   computed by the same `jwtBearerGrantEnabled` helper that decides whether
-  `buildProvider` registers the grant with fosite in the first place — the two
+  `buildProvider` registers the grant with the OAuth2 provider in the first place — the two
   can't drift out of sync).
   `authorization_grant_profiles_supported` in the same two documents lists
   `urn:ietf:params:oauth:grant-profile:id-jag` when at least one trusted issuer
@@ -2078,18 +2082,18 @@ Both assertion forms refuse with an `error_description` that starts with a
 reason code, so a client can act on the refusal without parsing prose. This
 holds for every refusal that carries a reason; the plain grant's two
 `subject_bindings` refusals, a repeated `authorization_details` parameter and
-fosite's own client-authentication errors do not (see the table). The description matches
+the OAuth2 provider's own client-authentication errors do not (see the table). The description matches
 `^[a-z_]+(: .*)?$`: the reason, optionally followed by `: ` and a fixed hint. The hint is printable ASCII without `"` or `\` and never
 contains a claim value (`sub`, `jti`, `client_id`, issuer). The handlers build
-the error as a literal (`redemptionRefusal`) because fosite's `WithHint` puts
-its own default text before the reason.
+the error as a literal (`redemptionRefusal`) because `WithHint` puts
+the provider's default text before the reason.
 
 | Refusal | Plain JWT-bearer | ID-JAG |
 | --- | --- | --- |
 | Not a compact signed JWT, bad `typ` or algorithm (an assertion with such a `typ` is routed to the plain handler, never the ID-JAG one) | 400 `invalid_grant`, `invalid_assertion: <hint>` | n/a |
 | Signature or claim validation fails, issuer not enabled, assertion whose issued lifetime (`exp` − `iat`) exceeds `max_assertion_age`, replayed or expired | 400 `invalid_grant`, `invalid_assertion: <hint>` | same code and reason; the hint names an ID-JAG for the first two |
-| Redeeming client is public, or the request names no client at all (no `client_id`, `client_secret`, `client_assertion` or `client_assertion_type` form field, and no HTTP Basic credentials) | n/a (the plain grant does not require client authentication) | 401 `invalid_client`, `client_authentication_required: The ID-JAG grant requires client authentication.` The status is 401 whatever the request sent, the same as fosite's own `invalid_client`. The check runs before the assertion is validated or consumed (only its unverified `typ` header is read, to route the request), so the response says nothing about the assertion and the ID-JAG is not consumed |
-| Client credentials sent, but fosite cannot authenticate them (wrong secret, unknown client, a confidential client that sends only `client_id`, or a `client_secret` without a `client_id`) | fosite's error, before the handler runs: usually 401 `invalid_client`, or 400 `invalid_request` for missing or malformed credentials; fosite's text, no reason | same |
+| Redeeming client is public, or the request names no client at all (no `client_id`, `client_secret`, `client_assertion` or `client_assertion_type` form field, and no HTTP Basic credentials) | n/a (the plain grant does not require client authentication) | 401 `invalid_client`, `client_authentication_required: The ID-JAG grant requires client authentication.` The status is 401 whatever the request sent, the same as the OAuth2 provider's own `invalid_client`. The check runs before the assertion is validated or consumed (only its unverified `typ` header is read, to route the request), so the response says nothing about the assertion and the ID-JAG is not consumed |
+| Client credentials sent, but the OAuth2 provider cannot authenticate them (wrong secret, unknown client, a confidential client that sends only `client_id`, or a `client_secret` without a `client_id`) | the provider's error, before the handler runs: usually 401 `invalid_client`, or 400 `invalid_request` for malformed credentials; provider text, no reason | same |
 | ID-JAG without a `jti` or `client_id`, or issued to another client | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
 | ID-JAG whose `aud` is an array with more than one value, for any issuer | n/a | 400 `invalid_grant`, `invalid_assertion: <hint>` |
 | Assertion that carries a `cnf` claim, with any value including `null`, for any issuer | 400 `invalid_grant`, `invalid_assertion: The JWT bearer assertion must not carry a 'cnf' claim.` | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion must not carry a 'cnf' claim.` Both checks run before the assertion is consumed |
@@ -2101,7 +2105,7 @@ its own default text before the reason.
 | ID-JAG whose claim holds an entry that breaks the generic shape rules | n/a | 400 `invalid_authorization_details`, `malformed_entry`. The ID-JAG is not consumed |
 | ID-JAG whose claim a type's hook refuses, or of whose entries the hooks together keep none | n/a | 400 with the hook's code and reason, or `invalid_authorization_details`, `empty_grant`. The ID-JAG is not consumed |
 | ID-JAG whose claim a hook fails on, or for which a hook returns an entry the ID-JAG did not sign | n/a | 500 `server_error`, fixed text. The ID-JAG is not consumed |
-| Subject not listed in `subject_bindings` (namespaced issuers) | 400 `invalid_grant`, fosite text, no reason | 400 `access_denied`, `subject_unknown` |
+| Subject not listed in `subject_bindings` (namespaced issuers) | 400 `invalid_grant`, provider text, no reason | 400 `access_denied`, `subject_unknown` |
 | Subject listed, resource not in its `allowed_resources` | 400 `invalid_target`, no description | 400 `access_denied`, `resource_denied` |
 | A malformed `resource` claim | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim is malformed.` |
 | A `resource` claim with a value that is not in `allowed_audiences` or is not a valid resource URI, whatever the request holds | n/a | 400 `invalid_grant`, `invalid_assertion: The ID-JAG assertion resource claim names a resource this server does not govern.` |
@@ -2246,7 +2250,7 @@ rejection as an issuer that was never configured. Both
 handlers are registered whenever the jwt-bearer grant type is enabled, even
 with an empty policy map, so either assertion form from an excluded issuer
 gets that precise rejection instead of falling through every registered
-handler to fosite's generic `invalid_request`.
+handler to the OAuth2 provider's generic `invalid_request`.
 
 Two things to know about the ID-JAG form:
 
@@ -2268,7 +2272,7 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
 
 - **The client must authenticate.** An ID-JAG carries a `client_id`
   claim naming the OAuth client that may redeem it (draft §4.4.1; the IdP
-  mints it from its administrator-configured resource connection). fosite
+  mints it from its administrator-configured resource connection). The OAuth2 provider
   authenticates a confidential client before the handler runs. A public client
   it only identifies by `client_id`, and a request with no credentials gets a
   placeholder client with an empty ID. Before it validates the assertion, the
@@ -2279,8 +2283,8 @@ Where the two differ is the trust model — the ID-JAG handler is **bound**:
   single-use, short-lived and audience-pinned to this AS only decides who
   redeems a leaked copy first. For a request with no client credentials at
   all, `CanSkipClientAuth` returns true so that the handler returns this
-  refusal instead of fosite's `invalid_request`. A request with any
-  credentials is authenticated by fosite first, and a failure is fosite's own
+  refusal instead of the provider's `invalid_client` or `invalid_request`. A request with any
+  credentials is authenticated by the provider first, and a failure is the provider's own
   error with no reason code (see the table). After the check, the handler
   rejects the grant unless the authenticated client is the one the assertion
   names. A CIMD or public DCR client therefore cannot redeem an ID-JAG. The
@@ -2440,7 +2444,7 @@ the plain path for it.
   scope absent from the subject token's granted scopes, with `invalid_scope`.
   Both the RFC 9068 `"scope"` string claim and the `"scp"` array claim are
   read (`"scope"` wins if both are present) — `"scp"` is not an Entra
-  quirk, it is what fosite's own default JWT claims strategy writes for a
+  quirk, it is what the OAuth2 provider's own default JWT claims strategy writes for a
   self-issued ToolHive access token, so a genuine subject token minted by
   this server's own token endpoint carries scopes this way already.
 - **Delegated token lifetime.** `min(subject token's remaining lifetime,
@@ -2535,7 +2539,7 @@ under JSON case folding (the folding `encoding/json` uses to match struct
 fields), values over 64 KiB, and nesting deeper than 64 containers.
 
 Each type's `Grant` hook runs once per request, with all of that type's entries
-and the request context (a request for an ID-JAG decides in both of fosite's
+and the request context (a request for an ID-JAG decides in both of the OAuth2 provider's
 handler phases, so there it runs twice). The `Request` holds what every grant has (`Entries`,
 `GrantType`, `ClientID`, `GrantedAudience`, `Subject`) at the top level. What
 only one grant has is in its own part, nil on the other grant: `Exchange`
@@ -2558,7 +2562,7 @@ An absent parameter or a single empty value (`authorization_details=`) is
 ignored and nothing is echoed, while `[]` is accepted and echoed as
 `"authorization_details":[]`.
 
-**Check order.** Fosite authenticates the client. The handler then checks for a
+**Check order.** The OAuth2 provider authenticates the client. The handler then checks for a
 public client, the grant type and the required parameters. Next come the
 repeated-value rejection and shape parsing, then the `requested_token_type`,
 subject token, actor, source policy (restricted delegate clients), delegation
@@ -2659,7 +2663,7 @@ nothing is minted.
 | A hook refuses with an `authorizationdetails.Error` | its code, its reason as `error_description` |
 | `[]`, or the hooks together keep none of the entries | `invalid_authorization_details`, `empty_grant` |
 | The kept entries are over 32 KiB in their signed form | `invalid_authorization_details`, `malformed_entry` |
-| A hook fails (any error but an `authorizationdetails.Error`, a fosite error included), returns invalid output, or changes or adds an entry | 500 `server_error`, "The authorization_details could not be processed." |
+| A hook fails (any error but an `authorizationdetails.Error`, an OAuth2 provider error included), returns invalid output, or changes or adds an entry | 500 `server_error`, "The authorization_details could not be processed." |
 
 Each refusal is logged as `Exchange grant refused` at WARN with a fixed reason:
 `repeated`, `unknown_type`, `malformed_entry`, `details_too_large`,
@@ -2935,7 +2939,7 @@ one that is not a number, is refused.
 There is no `refresh_token` member. The echoed `expires_at` is the granted value
 and equals the whole second of the response time plus `expires_in`.
 
-The token is stored only in the exchange-grant store, not in fosite's store. The
+The token is stored only in the exchange-grant store, not in the OAuth2 provider's store. The
 server has no revocation or introspection endpoint today. One added later must
 look these tokens up in the exchange-grant store.
 
@@ -2975,8 +2979,8 @@ gets the unsupported `requested_token_type` text instead.
 **Errors.** Each `error_description` is one of two kinds. The reason-code rows,
 the `authorization_details` rows and the internal-failure row are exact: the
 client gets the text shown. Every other row with text is a hint built with
-fosite's `WithHint`. For those, the client gets fosite's generic description for
-the `error` code, then a space, then the hint. fosite also replaces every double
+`oauth2.RFC6749Error.WithHint`. For those, the client gets the OAuth2 provider's generic description for
+the `error` code, then a space, then the hint. The provider also replaces every double
 quote with a single quote, so the quoted values below show single quotes as the
 client receives them.
 
@@ -3696,7 +3700,7 @@ more earlier is a `server_error`, because a retry would not help. A zero
 #### Outcomes
 
 A validator refusal reaches the client as `invalid_request`, with the reason as
-the whole `error_description`. A server error's `error_description` is fosite's generic
+the whole `error_description`. A server error's `error_description` is the OAuth2 provider's generic
 `server_error` text, followed by the hint shown. Clients should match on `error`.
 The last column is the reason on the Warn line of the log.
 

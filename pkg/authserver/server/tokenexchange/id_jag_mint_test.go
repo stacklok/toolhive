@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -126,9 +126,9 @@ func decodeJWTPart(t *testing.T, token string, part int) map[string]any {
 	return out
 }
 
-func requireMintOAuthError(t *testing.T, err error, code string) *fosite.RFC6749Error {
+func requireMintOAuthError(t *testing.T, err error, code string) *oauth2.RFC6749Error {
 	t.Helper()
-	var rfc *fosite.RFC6749Error
+	var rfc *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfc)
 	assert.Equal(t, code, rfc.ErrorField)
 	return rfc
@@ -136,8 +136,8 @@ func requireMintOAuthError(t *testing.T, err error, code string) *fosite.RFC6749
 
 func requireMintFailure(t *testing.T, err error) {
 	t.Helper()
-	rfc := requireMintOAuthError(t, err, fosite.ErrServerError.ErrorField)
-	assert.Equal(t, fosite.ErrServerError.WithHint("The ID-JAG could not be minted.").GetDescription(), rfc.GetDescription(),
+	rfc := requireMintOAuthError(t, err, oauth2.ErrServerError.ErrorField)
+	assert.Equal(t, oauth2.ErrServerError.WithHint("The ID-JAG could not be minted.").GetDescription(), rfc.GetDescription(),
 		"a mint failure carries no detail for the client")
 }
 
@@ -146,7 +146,7 @@ func TestMintIDJAGGolden(t *testing.T) {
 
 	tj := newTestJWKS(t)
 	signer := newMintTestSigner(tj)
-	responder := fosite.NewAccessResponse()
+	responder := oauth2.NewAccessResponse()
 
 	minted, reason, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, mintTestMint(t), responder, mintTestNow)
 	require.NoError(t, err)
@@ -236,7 +236,7 @@ func TestMintIDJAGActAndNotAfter(t *testing.T) {
 		mintTestNow.Add(45*time.Second + 300*time.Millisecond),
 		mintTestNow.Add(50 * time.Second),
 	}
-	responder := fosite.NewAccessResponse()
+	responder := oauth2.NewAccessResponse()
 
 	minted, _, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, m, responder, mintTestNow)
 	require.NoError(t, err)
@@ -754,7 +754,7 @@ func TestRespondWithIDJAGElapsedBound(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			signer := newMintTestSigner(newTestJWKS(t))
-			responder := fosite.NewAccessResponse()
+			responder := oauth2.NewAccessResponse()
 			m := mintTestMint(t)
 			tt.mutate(&m)
 
@@ -780,7 +780,7 @@ func TestRespondWithIDJAGElapsedBound(t *testing.T) {
 		m := mintTestMint(t)
 		m.NotAfter = []time.Time{time.Unix(mintTestNow.Unix()+1, 0)}
 		minted, _, err := respondWithIDJAG(
-			context.Background(), signer, allowAllIDJAGPolicy, m, fosite.NewAccessResponse(), mintTestNow)
+			context.Background(), signer, allowAllIDJAGPolicy, m, oauth2.NewAccessResponse(), mintTestNow)
 		require.NoError(t, err)
 		assert.Equal(t, mintTestNow.Unix()+1, minted.ExpiresAt.Unix())
 	})
@@ -845,7 +845,7 @@ func TestRespondWithIDJAGPolicy(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			signer := newMintTestSigner(newTestJWKS(t))
-			responder := fosite.NewAccessResponse()
+			responder := oauth2.NewAccessResponse()
 
 			minted, reason, err := respondWithIDJAG(context.Background(), signer, tt.policy, mintTestMint(t), responder, mintTestNow)
 			assert.Equal(t, tt.wantReason, reason)
@@ -890,7 +890,7 @@ func TestRespondWithIDJAGPolicyInput(t *testing.T) {
 	}
 
 	minted, _, err := respondWithIDJAG(
-		context.Background(), newMintTestSigner(newTestJWKS(t)), policy, m, fosite.NewAccessResponse(), mintTestNow)
+		context.Background(), newMintTestSigner(newTestJWKS(t)), policy, m, oauth2.NewAccessResponse(), mintTestNow)
 	require.NoError(t, err)
 
 	assert.ElementsMatch(t, []string{claimnames.UpstreamSubjectKey, claimnames.SubjectIdentifierKey}, slices.Collect(maps.Keys(got.Subject.Claims)),
@@ -920,7 +920,7 @@ func TestRespondWithIDJAGPolicyInPlaceEdit(t *testing.T) {
 	}
 
 	minted, _, err := respondWithIDJAG(
-		context.Background(), newMintTestSigner(newTestJWKS(t)), policy, m, fosite.NewAccessResponse(), mintTestNow)
+		context.Background(), newMintTestSigner(newTestJWKS(t)), policy, m, oauth2.NewAccessResponse(), mintTestNow)
 	require.NoError(t, err)
 
 	assert.Equal(t, want, decodeJWTPart(t, minted.Token, 1)[claimnames.SubjectIdentifierKey], "an in-place edit by the policy changes nothing minted")
@@ -929,7 +929,7 @@ func TestRespondWithIDJAGPolicyInPlaceEdit(t *testing.T) {
 func mustMintToken(t *testing.T, m idJAGMint) string {
 	t.Helper()
 	minted, _, err := respondWithIDJAG(
-		context.Background(), newMintTestSigner(newTestJWKS(t)), allowAllIDJAGPolicy, m, fosite.NewAccessResponse(), mintTestNow)
+		context.Background(), newMintTestSigner(newTestJWKS(t)), allowAllIDJAGPolicy, m, oauth2.NewAccessResponse(), mintTestNow)
 	require.NoError(t, err)
 	return minted.Token
 }
@@ -940,7 +940,7 @@ func TestRespondWithIDJAGFailures(t *testing.T) {
 	t.Run("signing failure", func(t *testing.T) {
 		t.Parallel()
 		signer := &recordingSigner{err: errors.New("kms unavailable")}
-		responder := fosite.NewAccessResponse()
+		responder := oauth2.NewAccessResponse()
 
 		_, reason, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, mintTestMint(t), responder, mintTestNow)
 		assert.Equal(t, refuseInternal, reason)
@@ -954,9 +954,9 @@ func TestRespondWithIDJAGFailures(t *testing.T) {
 		signer := newMintTestSigner(newTestJWKS(t))
 		m := mintTestMint(t)
 
-		first, _, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, m, fosite.NewAccessResponse(), mintTestNow)
+		first, _, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, m, oauth2.NewAccessResponse(), mintTestNow)
 		require.NoError(t, err)
-		second, _, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, m, fosite.NewAccessResponse(), mintTestNow)
+		second, _, err := respondWithIDJAG(context.Background(), signer, allowAllIDJAGPolicy, m, oauth2.NewAccessResponse(), mintTestNow)
 		require.NoError(t, err)
 		assert.Len(t, first.JTI, 36)
 		assert.NotEqual(t, first.JTI, second.JTI)
@@ -986,7 +986,7 @@ func TestRespondWithIDJAGMissingClaim(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			signer := newMintTestSigner(newTestJWKS(t))
-			responder := fosite.NewAccessResponse()
+			responder := oauth2.NewAccessResponse()
 			m := mintTestMint(t)
 			m.Target.RequiredSubjectClaims = tt.required
 			m.Subject.Claims = tt.available

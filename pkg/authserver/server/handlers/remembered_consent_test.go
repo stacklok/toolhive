@@ -20,11 +20,11 @@ import (
 func TestConsentCookieName(t *testing.T) {
 	t.Parallel()
 	h, _, _ := handlerTestSetup(t)
-	h.config.AccessTokenIssuer = "https://issuer.test"
+	h.config.Issuer = "https://issuer.test"
 	h.config.AuthorizationEndpointBaseURL = "https://browser.test/a"
 	const vector = "__Host-thv_consent_32e4fd9ce0adcf959a0cfcae38abeb7ca60a87c47def79fb2d7c0315849a7afa"
 	replica, _, _ := handlerTestSetup(t)
-	replica.config.AccessTokenIssuer = h.config.AccessTokenIssuer
+	replica.config.Issuer = h.config.Issuer
 	replica.config.AuthorizationEndpointBaseURL = h.config.AuthorizationEndpointBaseURL
 	require.Equal(t, vector, h.consentCookieName())
 	require.Equal(t, vector, replica.consentCookieName())
@@ -36,17 +36,17 @@ func TestConsentCookieName(t *testing.T) {
 		// Without length prefixes these two pairs both encode to "abc".
 		{"ab", "c"}, {"a", "bc"},
 	} {
-		h.config.AccessTokenIssuer = tt.issuer
+		h.config.Issuer = tt.issuer
 		h.config.AuthorizationEndpointBaseURL = tt.base
 		require.NotEqual(t, vector, h.consentCookieName())
 	}
-	h.config.AccessTokenIssuer, h.config.AuthorizationEndpointBaseURL = "ab", "c"
+	h.config.Issuer, h.config.AuthorizationEndpointBaseURL = "ab", "c"
 	first := h.consentCookieName()
-	h.config.AccessTokenIssuer, h.config.AuthorizationEndpointBaseURL = "a", "bc"
+	h.config.Issuer, h.config.AuthorizationEndpointBaseURL = "a", "bc"
 	require.NotEqual(t, first, h.consentCookieName())
-	h.config.AccessTokenIssuer, h.config.AuthorizationEndpointBaseURL = "https://issuer.test", ""
+	h.config.Issuer, h.config.AuthorizationEndpointBaseURL = "https://issuer.test", ""
 	fallback := h.consentCookieName()
-	h.config.AuthorizationEndpointBaseURL = h.config.AccessTokenIssuer
+	h.config.AuthorizationEndpointBaseURL = h.config.Issuer
 	require.Equal(t, fallback, h.consentCookieName())
 }
 

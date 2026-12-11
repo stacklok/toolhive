@@ -97,7 +97,7 @@ func TestJWTBearerIssuanceFactory_ReadsIssuerFromServerConfig(t *testing.T) {
 
 			cfg := buildTestAuthServerConfig(t)
 			if tt.issuerIsAllowedAud {
-				cfg.AllowedAudiences = append(cfg.AllowedAudiences, cfg.GetAccessTokenIssuer())
+				cfg.AllowedAudiences = append(cfg.AllowedAudiences, cfg.GetIssuer(t.Context()))
 			}
 			issuers := []TrustedIssuer{testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeJWTBearer)}
 			shared, err := NewSharedTrustedIssuerValidator(cfg, issuers)

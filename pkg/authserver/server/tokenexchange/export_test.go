@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -131,7 +131,7 @@ type ActorTokenOptions struct {
 // shaped by opts.
 func ActorTokenIDJAGRequestForTest(
 	t *testing.T, v ActorTokenValidator, opts ActorTokenOptions,
-) (*RefreshTokenHandler, *fosite.AccessRequest) {
+) (*RefreshTokenHandler, *oauth2.AccessRequest) {
 	t.Helper()
 	tj := newTestJWKS(t)
 	store := idJAGStore(idJAGRecord("ok", testRefreshClient, "", time.Now().Add(time.Hour), oauthproto.TokenTypeIDJAG))

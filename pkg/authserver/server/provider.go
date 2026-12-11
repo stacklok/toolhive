@@ -19,14 +19,17 @@ import (
 	"crypto"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
-	josev3 "github.com/go-jose/go-jose/v3"
+	providerjose "authelia.com/provider/jose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 
@@ -34,6 +37,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/networking"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // Token lifespan bounds for validation.
@@ -58,9 +62,9 @@ const (
 	// MaxAuthCodeLifespan is the maximum allowed authorization code lifetime (RFC 6749 recommends 10 min max).
 	MaxAuthCodeLifespan = 10 * time.Minute
 	// MaxAssertionLifespan is how far ahead of now a private_key_jwt
-	// client_assertion's exp may be. fosite persists the replay marker
-	// (Storage.SetClientAssertionJWT) until a deadline derived from the
-	// assertion's own exp claim, and neither fosite nor RFC 7523 bounds that
+	// client_assertion's exp may be. The OAuth2 provider persists the replay
+	// marker (Storage.SetClientAssertionJWT) until a deadline derived from the
+	// assertion's own exp claim, and neither the provider nor RFC 7523 bounds that
 	// value — a client could otherwise set exp decades out and grow
 	// replay-tracking storage indefinitely. A client assertion authenticates a
 	// single token request, so it has no legitimate reason to expire later. The
@@ -111,21 +115,20 @@ func ClientAssertionRetainUntil(exp time.Time) time.Time {
 // function, so the startup checks and the token endpoint cannot disagree about
 // what one audience covers.
 func AudienceMatchingStrategy(haystack, needle []string) error {
-	return fosite.DefaultAudienceMatchingStrategy(haystack, needle)
+	return oauth2.PrefixResourceStrategy(haystack, needle)
 }
 
 // RefreshTokenScopes returns the scopes that grant offline access. It is the
-// one definition shared by fosite's gating of refresh tokens (the
+// one definition shared by the provider's gating of refresh tokens (the
 // authorization_code and resource-owner flows, and the refresh_token grant),
-// the exchange-grant rule and startup validation. It equals fosite's default,
-// so fosite's behavior does not change. It returns a new slice on every call,
-// so a caller cannot change what the next caller sees.
+// the exchange-grant rule and startup validation. It returns a new slice on
+// every call, so a caller cannot change what the next caller sees.
 //
 // The basis is OIDC Core section 11: offline_access asks for a refresh token
 // that stays usable while the user is absent. An exchange grant outlives the
 // sign-in session, so opening one needs offline_access granted at sign-in. The
-// scope set and the empty-list semantics (an empty list means no gate) are
-// those of fosite's canIssueRefreshToken. Where fosite silently omits the
+// scope set and the empty-list semantics (an empty list means no gate) match
+// the provider's canIssueRefreshToken. Where the provider silently omits the
 // refresh token from the authorization_code response, the exchange-grant path
 // refuses the request, because the refresh token is its only output.
 func RefreshTokenScopes() []string {
@@ -141,7 +144,7 @@ const DefaultDeviceCodeInterval = 5 * time.Second
 
 // Values for AuthorizationServerConfig.AccessTokenType and AuthorizationServerParams.AccessTokenType.
 const (
-	// AccessTokenTypeJWT is the default JOSE "typ" header for JWT access tokens, the value fosite writes.
+	// AccessTokenTypeJWT is the default JOSE "typ" header for JWT access tokens.
 	AccessTokenTypeJWT = "JWT"
 	// AccessTokenTypeATJWT is the RFC 9068 §2.1 media type for JWT access tokens.
 	AccessTokenTypeATJWT = "at+jwt"
@@ -158,10 +161,10 @@ func ValidateAccessTokenType(typ string) error {
 	}
 }
 
-// AuthorizationServerConfig wraps fosite.Config with additional configuration
+// AuthorizationServerConfig wraps oauth2.Config with additional configuration
 // for JWT signing and other extensions.
 type AuthorizationServerConfig struct {
-	*fosite.Config
+	*oauth2.Config
 	SigningKey  *jose.JSONWebKey
 	SigningJWKS *jose.JSONWebKeySet
 	// AllowedAudiences is the list of valid resource URIs that tokens can be issued for.
@@ -293,7 +296,7 @@ type AuthorizationServerConfig struct {
 // The strategy parameter is typed as any because fosite uses different strategy
 // interfaces for different flows (e.g., oauth2.CoreStrategy, openid.OpenIDConnectTokenStrategy)
 // that do not share a common base interface.
-type Factory func(config *AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error)
+type Factory func(config *AuthorizationServerConfig, storage oauth2.Storage, strategy any) (any, error)
 
 // AuthorizationServerParams contains the configuration needed to create an AuthorizationServerConfig.
 // This is a minimal subset of the authserver.Config fields needed for OAuth2.
@@ -649,37 +652,51 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 		})
 	}
 
-	fositeConfig := &fosite.Config{
-		AccessTokenIssuer:              cfg.Issuer,
+	oauth2Config := &oauth2.Config{
+		Issuer:                         cfg.Issuer,
 		AccessTokenLifespan:            cfg.AccessTokenLifespan,
 		RefreshTokenLifespan:           cfg.RefreshTokenLifespan,
 		AuthorizeCodeLifespan:          cfg.AuthCodeLifespan,
 		GlobalSecret:                   cfg.HMACSecrets.Current,
 		RotatedGlobalSecrets:           cfg.HMACSecrets.Rotated,
-		TokenURL:                       cfg.Issuer + TokenEndpointPath,
+		EndpointURLs:                   oauth2.EndpointURLs{Token: cfg.Issuer + TokenEndpointPath},
 		EnforcePKCE:                    true,
 		EnablePKCEPlainChallengeMethod: false, // Only allow S256 per MCP specification
 		// ScopeStrategy validates requested scopes against client's registered scopes.
 		// ExactScopeStrategy requires exact matches (no wildcards) for security.
 		// This prevents clients from requesting scopes beyond what they registered with.
-		ScopeStrategy: fosite.ExactScopeStrategy,
-		// AudienceMatchingStrategy and JWKSFetcherStrategy are set explicitly
-		// because fosite's getters lazily assign their defaults on first use,
-		// an unsynchronized write that races between concurrent requests.
-		AudienceMatchingStrategy: AudienceMatchingStrategy,
-		JWKSFetcherStrategy:      unsupportedJWKSFetcher{},
-		// RefreshTokenScopes is set explicitly so fosite's refresh-token gating
-		// (authorization_code, resource-owner and refresh_token grants), the
-		// exchange-grant rule and startup validation share one definition.
+		ScopeStrategy: oauth2.ExactScopeStrategy,
+		// AudienceStrategy uses path-segment prefix matching matching ToolHive's
+		// startup and token-endpoint rules. ResourceStrategy is a no-op here
+		// because ToolHive performs its own RFC 8707 resource validation (handling
+		// unscoped DCR clients, SPIFFE resource allowlists, and cross-AS ID-JAG
+		// resources) in its endpoint and grant handlers.
+		AudienceStrategy: AudienceMatchingStrategy,
+		ResourceStrategy: func(_, _ []string) error { return nil },
+		// JWKSFetcherStrategy fails closed because client keys are registered inline only.
+		JWKSFetcherStrategy: unsupportedJWKSFetcher{},
+		// RefreshTokenScopes is set explicitly so the provider's refresh-token gating,
+		// the exchange-grant rule and startup validation share one definition.
 		RefreshTokenScopes: RefreshTokenScopes(),
-		// ClientSecretsHasher compares client secrets at the token endpoint.
-		// Plain SHA-256 is correct here: the secrets are 256 bits of CSPRNG
-		// output, never client-chosen, so a password-stretching KDF protects
-		// nothing and would hand unauthenticated callers a CPU-amplification
-		// lever (one bcrypt verify per wrong-secret attempt). Must match the
-		// hasher registration.New applies at client construction.
-		ClientSecretsHasher: registration.SHA256Hasher,
+		// Disable provider-level JWTClockSkew (negative disables Authelia's 10s
+		// default) so ToolHive's newClientAssertionClockSkewStrategy enforces the
+		// exact clientAssertionClockSkew window uniformly across exp, nbf, and iat.
+		JWTClockSkew: -1,
+		// Preserve ToolHive's existing wire responses and client-auth contracts
+		// during migration:
+		// - Omit draft refresh_token_timeout/authorization_expires_in parameters
+		// - Omit RFC 9207 iss redirect parameter
+		// - Leave the inner provider's RFC 10070 issuer-only check disabled;
+		//   newClientAssertionAudienceStrategy sits above it and still enforces
+		//   that private_key_jwt aud holds only the issuer identifier
+		// - Keep pre-migration redirect URI security predicate (allowing loopback
+		//   HTTP for non-public clients such as local embedders)
+		DisableRefreshTokenExpirationParameters:  true,
+		DisableAuthorizationServerIdentification: true,
+		DisableClientAssertionIssuerAudience:     true,
+		RedirectSecureChecker:                    oauth2.IsRedirectURISecure,
 	}
+	oauth2Config.JWTStrategy = &jwt.DefaultStrategy{Config: oauth2Config}
 
 	accessTokenType := func() string {
 		if cfg.AccessTokenType == "" {
@@ -689,7 +706,7 @@ func NewAuthorizationServerConfig(cfg *AuthorizationServerParams) (*Authorizatio
 	}()
 
 	return &AuthorizationServerConfig{
-		Config:                                    fositeConfig,
+		Config:                                    oauth2Config,
 		SigningKey:                                &jwk,
 		SigningJWKS:                               signingJWKS,
 		AllowedAudiences:                          cfg.AllowedAudiences,
@@ -734,31 +751,156 @@ func validateSPIFFEX509Wiring(config *AuthorizationServerConfig) error {
 	return nil
 }
 
-// unsupportedJWKSFetcher is the fosite JWKS fetcher for this server. Client
-// keys are only accepted inline: DCR rejects jwks_uri and storage drops it, so
-// fosite has nothing to fetch. Unlike fosite's default fetcher, it starts no
-// cache goroutines, and if a client with a jwks_uri ever reached client
-// authentication it fails closed instead of fetching an arbitrary URL.
+// unsupportedJWKSFetcher is the OAuth2 provider JWKS fetcher for this server.
+// Client keys are only accepted inline: DCR rejects jwks_uri and storage drops
+// it, so the provider has nothing to fetch. Unlike the provider's default
+// fetcher, it starts no cache goroutines, and if a client with a jwks_uri ever
+// reached client authentication it fails closed instead of fetching an
+// arbitrary URL.
 type unsupportedJWKSFetcher struct{}
 
 // Resolve always rejects the client, because remote client key sets are not
-// supported. fosite's interface uses go-jose v3.
-func (unsupportedJWKSFetcher) Resolve(context.Context, string, bool) (*josev3.JSONWebKeySet, error) {
-	return nil, fosite.ErrInvalidClient.WithHint("Client JSON Web Key Sets must be registered inline; jwks_uri is not supported.")
+// supported.
+func (unsupportedJWKSFetcher) Resolve(context.Context, string, bool) (*providerjose.JSONWebKeySet, error) {
+	return nil, oauth2.ErrInvalidClient.WithHint("Client JSON Web Key Sets must be registered inline; jwks_uri is not supported.")
 }
 
-// NewAuthorizationServer creates a new fosite OAuth2Provider with the given configuration,
+// clientAuthCompatStrategy wraps oauth2.DefaultClientAuthenticationStrategy to
+// preserve two ToolHive security/upgrade contracts:
+//  1. Legacy public clients (bare *oauth2.DefaultClient with Public=true that
+//     do not implement AuthenticationMethodClient) remain tolerant of callers
+//     that present a non-empty client_secret during rolling upgrades.
+//  2. Invalid-client errors from secret-based authentication carry a uniform
+//     error_description (omitting Authelia's hintClientCredentialsInvalid on
+//     unknown clients when wrong-secret omits it), so unknown client_id and
+//     wrong client_secret are byte-for-byte indistinguishable.
+type clientAuthCompatStrategy struct {
+	inner oauth2.ClientAuthenticationStrategy
+	store oauth2.ClientManager
+}
+
+func newClientAuthCompatStrategy(
+	inner oauth2.ClientAuthenticationStrategy,
+	store oauth2.ClientManager,
+) oauth2.ClientAuthenticationStrategy {
+	return &clientAuthCompatStrategy{inner: inner, store: store}
+}
+
+func (s *clientAuthCompatStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.inner.AuthMethodsSupported(ctx)
+}
+
+func (s *clientAuthCompatStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	client, method, err := s.inner.AuthenticateClient(ctx, r, form, strategy)
+	if err == nil {
+		return client, method, nil
+	}
+	if legacy := s.tryLegacyPublicClient(ctx, r, form, err); legacy != nil {
+		return legacy, oauthproto.TokenEndpointAuthMethodNone, nil
+	}
+	return nil, "", normalizeSecretAuthError(form, err)
+}
+
+// tryLegacyPublicClient preserves rolling-upgrade compatibility for bare
+// pre-upgrade public clients (*oauth2.DefaultClient with Public=true, not an
+// AuthenticationMethodClient) when callers present a non-empty client_secret.
+func (s *clientAuthCompatStrategy) tryLegacyPublicClient(
+	ctx context.Context, r *http.Request, form url.Values, err error,
+) oauth2.Client {
+	if form.Get("client_assertion_type") != "" || form.Get("client_assertion") != "" {
+		return nil
+	}
+	rfcErr, ok := oauth2.AsRFC6749Error(err)
+	if !ok || rfcErr.ErrorField != oauth2.ErrInvalidClient.ErrorField {
+		return nil
+	}
+	clientID, hasSecret := extractClientSecretCredentials(r, form)
+	if !hasSecret || clientID == "" {
+		return nil
+	}
+	legacy, getErr := s.store.GetClient(ctx, clientID)
+	if getErr != nil || legacy == nil || !legacy.IsPublic() {
+		return nil
+	}
+	if _, isAuthMethodClient := legacy.(oauth2.AuthenticationMethodClient); isAuthMethodClient {
+		return nil
+	}
+	return legacy
+}
+
+func extractClientSecretCredentials(r *http.Request, form url.Values) (string, bool) {
+	clientID := form.Get("client_id")
+	hasSecret := form.Get("client_secret") != ""
+	if basicID, basicSecret, ok := r.BasicAuth(); ok {
+		if clientID == "" {
+			clientID = basicID
+		}
+		if basicSecret != "" {
+			hasSecret = true
+		}
+	}
+	return clientID, hasSecret
+}
+
+// normalizeSecretAuthError prevents client-ID enumeration by clearing HintField
+// on ErrInvalidClient for secret-based auth, making unknown client_id and wrong
+// client_secret produce identical wire responses.
+func normalizeSecretAuthError(form url.Values, err error) error {
+	if form.Get("client_assertion_type") != "" || form.Get("client_assertion") != "" {
+		return err
+	}
+	rfcErr, ok := oauth2.AsRFC6749Error(err)
+	if !ok || rfcErr.ErrorField != oauth2.ErrInvalidClient.ErrorField || rfcErr.HintField == "" {
+		return err
+	}
+	normalized := *rfcErr
+	normalized.HintField = ""
+	return &normalized
+}
+
+// cloneOAuth2Config returns a shallow copy of src with all exported fields
+// copied and unexported sync.Once fields freshly zero-initialized. If
+// src.JWTStrategy is a *jwt.DefaultStrategy bound to src, the clone's strategy
+// is copied and rebound to dst so it does not retain a pointer to src.
+func cloneOAuth2Config(src *oauth2.Config) *oauth2.Config {
+	dst := &oauth2.Config{}
+	if src == nil {
+		return dst
+	}
+	srcVal := reflect.ValueOf(src).Elem()
+	dstVal := reflect.ValueOf(dst).Elem()
+	for i := range srcVal.NumField() {
+		if dstVal.Field(i).CanSet() {
+			dstVal.Field(i).Set(srcVal.Field(i))
+		}
+	}
+	dst.AuthorizeEndpointHandlers = slices.Clone(dst.AuthorizeEndpointHandlers)
+	dst.TokenEndpointHandlers = slices.Clone(dst.TokenEndpointHandlers)
+	dst.TokenIntrospectionHandlers = slices.Clone(dst.TokenIntrospectionHandlers)
+	dst.RevocationHandlers = slices.Clone(dst.RevocationHandlers)
+	dst.PushedAuthorizeEndpointHandlers = slices.Clone(dst.PushedAuthorizeEndpointHandlers)
+	if ds, ok := dst.JWTStrategy.(*jwt.DefaultStrategy); ok && ds != nil && ds.Config == src {
+		cloned := *ds
+		cloned.Config = dst
+		dst.JWTStrategy = &cloned
+	}
+	return dst
+}
+
+// NewAuthorizationServer creates a new oauth2.Provider with the given configuration,
 // storage, strategy, and endpoint handler factories.
 func NewAuthorizationServer(
 	config *AuthorizationServerConfig,
-	storage fosite.Storage,
+	storage oauth2.Storage,
 	strategy any,
 	factories ...Factory,
-) (fosite.OAuth2Provider, error) {
+) (oauth2.Provider, error) {
 	if err := ValidateConfidentialClientTransport(
 		config.AllowConfidentialClientRegistration || config.HasStaticConfidentialClients,
 		config.InsecureAllowHTTP,
-		config.AccessTokenIssuer,
+		config.Issuer,
 		config.InsecureAllowConfidentialOverLoopbackHTTP,
 	); err != nil {
 		return nil, err
@@ -767,35 +909,35 @@ func NewAuthorizationServer(
 		return nil, err
 	}
 	providerConfig := *config
-	fositeConfig := *config.Config
-	fositeConfig.AuthorizeEndpointHandlers = slices.Clone(fositeConfig.AuthorizeEndpointHandlers)
-	fositeConfig.TokenEndpointHandlers = slices.Clone(fositeConfig.TokenEndpointHandlers)
-	fositeConfig.TokenIntrospectionHandlers = slices.Clone(fositeConfig.TokenIntrospectionHandlers)
-	fositeConfig.RevocationHandlers = slices.Clone(fositeConfig.RevocationHandlers)
-	fositeConfig.PushedAuthorizeEndpointHandlers = slices.Clone(fositeConfig.PushedAuthorizeEndpointHandlers)
-	providerConfig.Config = &fositeConfig
+	oauth2Config := cloneOAuth2Config(config.Config)
+	if oauth2Config.JWTStrategy == nil {
+		oauth2Config.JWTStrategy = &jwt.DefaultStrategy{Config: oauth2Config}
+	}
+	providerConfig.Config = oauth2Config
 	assertionStore := newClientAssertionExpiryStore(storage, time.Now)
-	provider := fosite.NewOAuth2Provider(assertionStore, newClientAssertionAudienceConfig(&fositeConfig))
-	// Select the fallback after constructing the provider because fosite's
-	// built-in strategy is a provider method. Preserve a caller-supplied strategy
-	// when present, then install the SPIFFE dispatcher on the provider-local copy.
-	// The clock skew recovery relies on fosite verifying the signature before it
-	// validates the claims, so it is enabled for fosite's own strategy only.
-	defaultStrategy := fositeConfig.ClientAuthenticationStrategy
+	provider := oauth2.New(assertionStore, oauth2Config)
+
+	defaultStrategy := oauth2Config.ClientAuthenticationStrategy
 	recoverTimeErrors := false
 	if defaultStrategy == nil {
-		defaultStrategy = provider.DefaultClientAuthenticationStrategy
+		defaultStrategy = newClientAuthCompatStrategy(
+			&oauth2.DefaultClientAuthenticationStrategy{
+				Store:  assertionStore,
+				Config: oauth2Config,
+			},
+			assertionStore,
+		)
 		recoverTimeErrors = true
 	}
 	// The JWS guard is outermost so it runs before any strategy parses
-	// a client assertion (see fositejose.IsUnsafeJWS). The audience strategy
+	// a client assertion (see oauth2jose.IsUnsafeJWS). The audience strategy
 	// applies to the caller-supplied strategy too, like the JWS guard, and must
 	// stay above the clock skew strategy, whose recovery does not check aud.
-	fositeConfig.ClientAuthenticationStrategy = newUnsafeJWSGuardClientAuthenticationStrategy(
+	oauth2Config.ClientAuthenticationStrategy = newUnsafeJWSGuardClientAuthenticationStrategy(
 		newSPIFFEClientAuthenticationStrategy(
 			newClientAssertionErrorStrategy(newClientAssertionAudienceStrategy(
 				newClientAssertionClockSkewStrategy(defaultStrategy, assertionStore, time.Now, recoverTimeErrors),
-				fositeConfig.AccessTokenIssuer,
+				oauth2Config.Issuer,
 			)), config.GetAccessTokenIssuer(),
 			config.SPIFFEJWTBundleSource, config.SPIFFEX509BundleSource, providerConfig.SPIFFEClientResolver,
 			providerConfig.SPIFFEX509ClientMatcher,
@@ -810,28 +952,28 @@ func NewAuthorizationServer(
 
 		var matched bool
 
-		if ah, ok := result.(fosite.AuthorizeEndpointHandler); ok {
-			fositeConfig.AuthorizeEndpointHandlers.Append(ah)
+		if ah, ok := result.(oauth2.AuthorizeEndpointHandler); ok {
+			oauth2Config.AuthorizeEndpointHandlers.Append(ah)
 			matched = true
 		}
 
-		if th, ok := result.(fosite.TokenEndpointHandler); ok {
-			fositeConfig.TokenEndpointHandlers.Append(th)
+		if th, ok := result.(oauth2.TokenEndpointHandler); ok {
+			oauth2Config.TokenEndpointHandlers.Append(th)
 			matched = true
 		}
 
-		if ti, ok := result.(fosite.TokenIntrospector); ok {
-			fositeConfig.TokenIntrospectionHandlers.Append(ti)
+		if ti, ok := result.(oauth2.TokenIntrospector); ok {
+			oauth2Config.TokenIntrospectionHandlers.Append(ti)
 			matched = true
 		}
 
-		if rh, ok := result.(fosite.RevocationHandler); ok {
-			fositeConfig.RevocationHandlers.Append(rh)
+		if rh, ok := result.(oauth2.RevocationHandler); ok {
+			oauth2Config.RevocationHandlers.Append(rh)
 			matched = true
 		}
 
-		if ph, ok := result.(fosite.PushedAuthorizeEndpointHandler); ok {
-			fositeConfig.PushedAuthorizeEndpointHandlers.Append(ph)
+		if ph, ok := result.(oauth2.PushedAuthorizeEndpointHandler); ok {
+			oauth2Config.PushedAuthorizeEndpointHandlers.Append(ph)
 			matched = true
 		}
 
@@ -875,9 +1017,9 @@ func (c *AuthorizationServerConfig) PublicJWKS() *jose.JSONWebKeySet {
 }
 
 // GetAccessTokenIssuer returns the issuer URL for access tokens.
-// This is an adapter method that wraps the embedded fosite.Config method.
+// This is an adapter method that wraps the embedded oauth2.Config field.
 func (c *AuthorizationServerConfig) GetAccessTokenIssuer() string {
-	return c.AccessTokenIssuer
+	return c.Issuer
 }
 
 // GetAuthorizationEndpointBaseURL returns the base URL for the authorization endpoint.
@@ -890,19 +1032,19 @@ func (c *AuthorizationServerConfig) GetAuthorizationEndpointBaseURL() string {
 }
 
 // GetAuthorizeCodeLifespan returns the lifetime for authorization codes.
-// This is an adapter method that wraps the embedded fosite.Config method.
+// This is an adapter method that wraps the embedded oauth2.Config field.
 func (c *AuthorizationServerConfig) GetAuthorizeCodeLifespan() time.Duration {
 	return c.AuthorizeCodeLifespan
 }
 
 // GetAccessTokenLifespan returns the lifetime for access tokens.
-// This is an adapter method that wraps the embedded fosite.Config method.
+// This is an adapter method that wraps the embedded oauth2.Config field.
 func (c *AuthorizationServerConfig) GetAccessTokenLifespan() time.Duration {
 	return c.AccessTokenLifespan
 }
 
 // GetRefreshTokenLifespan returns the lifetime for refresh tokens.
-// This is an adapter method that wraps the embedded fosite.Config method.
+// This is an adapter method that wraps the embedded oauth2.Config field.
 func (c *AuthorizationServerConfig) GetRefreshTokenLifespan() time.Duration {
 	return c.RefreshTokenLifespan
 }

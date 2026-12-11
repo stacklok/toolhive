@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -56,7 +56,7 @@ func TestCapacityRetryAfterSeconds(t *testing.T) {
 func newRegisterTestHandler(t *testing.T, stor storage.Storage, opts ...Option) *Handler {
 	t.Helper()
 	cfg := &server.AuthorizationServerConfig{
-		Config:          &fosite.Config{AccessTokenIssuer: "https://test-authserver"},
+		Config:          &oauth2.Config{Issuer: "https://test-authserver"},
 		ScopesSupported: registration.DefaultScopes,
 	}
 	// An upstream keeps the handler out of token-only mode, which accepts
@@ -102,7 +102,7 @@ func TestNewHandler_RegisterRateLimit(t *testing.T) {
 			t.Parallel()
 			stor := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = stor.Close() })
-			cfg := &server.AuthorizationServerConfig{Config: &fosite.Config{AccessTokenIssuer: "https://test-authserver"}}
+			cfg := &server.AuthorizationServerConfig{Config: &oauth2.Config{Issuer: "https://test-authserver"}}
 
 			h, err := NewHandler(nil, cfg, stor, nil, tc.opts...)
 			if tc.wantErr {

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 )
 
 var _ RememberedConsentStorage = (*MemoryStorage)(nil)
@@ -16,10 +16,10 @@ var _ RememberedConsentStorage = (*MemoryStorage)(nil)
 // StoreConsentSession stores only the digest of a browser's session secret.
 func (s *MemoryStorage) StoreConsentSession(_ context.Context, digest string, session *ConsentSession) error {
 	if digest == "" {
-		return fosite.ErrInvalidRequest.WithHint("consent session digest cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("consent session digest cannot be empty")
 	}
 	if session == nil {
-		return fosite.ErrInvalidRequest.WithHint("consent session cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("consent session cannot be nil")
 	}
 	if !time.Now().Before(session.ExpiresAt) {
 		return ErrExpired
@@ -57,13 +57,13 @@ func (s *MemoryStorage) DeleteConsentSession(_ context.Context, digest string) e
 // StoreClientApproval replaces the approval for this user and client.
 func (s *MemoryStorage) StoreClientApproval(_ context.Context, userID, clientID string, approval *ClientApproval) error {
 	if userID == "" {
-		return fosite.ErrInvalidRequest.WithHint("client approval user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("client approval user ID cannot be empty")
 	}
 	if clientID == "" {
-		return fosite.ErrInvalidRequest.WithHint("client approval client ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("client approval client ID cannot be empty")
 	}
 	if approval == nil {
-		return fosite.ErrInvalidRequest.WithHint("client approval cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("client approval cannot be nil")
 	}
 	if !time.Now().Before(approval.ExpiresAt) {
 		return ErrExpired

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -54,7 +54,7 @@ type DCRClientCounter interface {
 // a CIMD client: the CIMD decorator persists its resolved clients with the
 // same marker so they expire, but they are not minted by /oauth/register and
 // are not counted. Operator-configured clients carry no marker.
-func CountsTowardDCRCap(client fosite.Client) bool {
+func CountsTowardDCRCap(client oauth2.Client) bool {
 	return registration.DCRIssued(client) && !oauthproto.IsClientIDMetadataDocumentURL(client.GetID())
 }
 

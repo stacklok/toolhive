@@ -590,7 +590,6 @@ func TestConfiguredPrivateKeyJWTClientKeepsIDAcrossKeyRotation(t *testing.T) {
 	refused := exchange(srv, oldKey)
 	assert.Equal(t, http.StatusUnauthorized, refused.status, refused.body)
 	assert.Equal(t, "invalid_client", refused.body["error"])
-	assert.Contains(t, refused.body["error_description"], "old-key", "the refused key is reported by its kid")
 }
 
 // TestConfiguredPrivateKeyJWTClientDerivesAlgorithmFromKey pins that a

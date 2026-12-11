@@ -29,11 +29,11 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -129,7 +129,7 @@ type testServerOptions struct {
 	// default public PKCE test client. Used to install a confidential client for
 	// flows the default public client cannot exercise (e.g. RFC 8693 token
 	// exchange, which requires a confidential acting client).
-	extraClients []fosite.Client
+	extraClients []oauth2.Client
 	// trustedIssuers, when non-empty, is passed through to Config.TrustedIssuers,
 	// enabling RFC 8693 token exchange with subject tokens from external OIDC
 	// issuers in addition to self-issued ones.
@@ -152,7 +152,7 @@ type testServerOptions struct {
 	authorizationDetailsRegistry *authorizationdetails.Registry
 	storageDecorator             func(storage.Storage) storage.Storage
 	// refreshGrantHandlers, when non-empty, sets Config.RefreshGrantHandlers.
-	refreshGrantHandlers []fosite.TokenEndpointHandler
+	refreshGrantHandlers []oauth2.TokenEndpointHandler
 	// disableUpstreamRefreshGuard sets Config.DisableUpstreamRefreshGuard.
 	disableUpstreamRefreshGuard bool
 	// signingKey and hmacSecret, when set, replace the freshly generated key
@@ -254,7 +254,7 @@ func withUpstreamFilter(f handlers.UpstreamFilter) testServerOption {
 
 // withExtraClient registers an additional client in storage alongside the
 // default public PKCE test client.
-func withExtraClient(c fosite.Client) testServerOption {
+func withExtraClient(c oauth2.Client) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.extraClients = append(opts.extraClients, c)
 	}
@@ -297,7 +297,7 @@ func withDeviceCodeInterval() testServerOption {
 }
 
 // withRefreshGrantHandlers sets Config.RefreshGrantHandlers.
-func withRefreshGrantHandlers(hs ...fosite.TokenEndpointHandler) testServerOption {
+func withRefreshGrantHandlers(hs ...oauth2.TokenEndpointHandler) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.refreshGrantHandlers = hs
 	}
@@ -465,9 +465,8 @@ func setupTestServer(t *testing.T, opts ...testServerOption) *testServer {
 	}
 
 	// 4. Register test client (public client for PKCE)
-	err = stor.RegisterClient(ctx, &fosite.DefaultClient{
+	err = stor.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -803,8 +802,8 @@ func TestIntegration_JWTBearerGrantWithoutClientAuthentication(t *testing.T) {
 	})
 	defer exchangeResponse.Body.Close()
 	exchangeResult := parseTokenResponse(t, exchangeResponse)
-	assert.Equal(t, http.StatusBadRequest, exchangeResponse.StatusCode, exchangeResult)
-	assert.Equal(t, "invalid_request", exchangeResult["error"])
+	assert.Equal(t, http.StatusUnauthorized, exchangeResponse.StatusCode, exchangeResult)
+	assert.Equal(t, "invalid_client", exchangeResult["error"])
 }
 
 func TestIntegration_JWTBearerGrantReplay_RedisStorage(t *testing.T) {
@@ -1742,7 +1741,7 @@ func TestIntegration_TokenExchange_TrustedExternalIssuer(t *testing.T) {
 	// The acting agent is a confidential ToolHive client registered for the
 	// token-exchange grant. Its value is safe to reuse across parallel
 	// subtests: each subtest registers it into its own storage instance.
-	newAgentClient := func(t *testing.T) fosite.Client {
+	newAgentClient := func(t *testing.T) oauth2.Client {
 		t.Helper()
 		c, err := registration.New(registration.Config{
 			ID:                      agentClientID,
@@ -2987,7 +2986,7 @@ func TestIntegration_BoundAudience(t *testing.T) {
 	} {
 		t.Run(backend.name, func(t *testing.T) {
 			t.Parallel()
-			client := &fosite.DefaultClient{
+			client := &oauth2.DefaultClient{
 				ID: "two-audience-client", RedirectURIs: []string{testRedirectURI},
 				ResponseTypes: []string{"code"}, GrantTypes: []string{"authorization_code", "refresh_token"},
 				Scopes: registration.DefaultScopes, Audience: []string{testAudience, otherAudience}, Public: true,
@@ -2997,19 +2996,20 @@ func TestIntegration_BoundAudience(t *testing.T) {
 				withAllowedAudiences(testAudience, otherAudience), withExtraClient(client),
 			}, backend.opts...)
 			ts := setupTestServerWithMockOIDC(t, m, opts...)
-			verifier := servercrypto.GeneratePKCEVerifier()
-			challenge := servercrypto.ComputePKCEChallenge(verifier)
-			authorize := func() string {
+			authorize := func() (string, string) {
 				t.Helper()
+				verifier := servercrypto.GeneratePKCEVerifier()
+				challenge := servercrypto.ComputePKCEChallenge(verifier)
 				code, _ := completeAuthorizationFlow(t, ts.Server.URL, authorizationParams{
 					ClientID: client.ID, RedirectURI: testRedirectURI, State: "bound-audience",
 					Challenge: challenge, Scope: "openid profile offline_access", ResponseType: "code", Resource: testAudience,
 				})
-				return code
+				return code, verifier
 			}
+			firstCode, firstVerifier := authorize()
 			form := url.Values{
 				"grant_type": {"authorization_code"}, "client_id": {client.ID},
-				"redirect_uri": {testRedirectURI}, "code": {authorize()}, "code_verifier": {verifier},
+				"redirect_uri": {testRedirectURI}, "code": {firstCode}, "code_verifier": {firstVerifier},
 			}
 			check := func(form url.Values, status int) map[string]interface{} {
 				t.Helper()
@@ -3032,8 +3032,11 @@ func TestIntegration_BoundAudience(t *testing.T) {
 			}
 			form.Set("resource", otherAudience)
 			check(form, http.StatusBadRequest)
-			// Fosite consumes the PKCE session during NewAccessRequest, even on rejection.
-			form.Set("code", authorize())
+			// The provider consumes the PKCE session during NewAccessRequest, even on rejection;
+			// RFC 9700 §2.1.1 also requires a fresh PKCE challenge per authorization flow.
+			secondCode, secondVerifier := authorize()
+			form.Set("code", secondCode)
+			form.Set("code_verifier", secondVerifier)
 			form.Del("resource")
 			body := check(form, http.StatusOK)
 			refresh, ok := body["refresh_token"].(string)
@@ -3051,7 +3054,9 @@ func TestIntegration_BoundAudience(t *testing.T) {
 			refreshForm.Set("resource", testAudience)
 			check(refreshForm, http.StatusOK)
 
-			form.Set("code", authorize())
+			thirdCode, thirdVerifier := authorize()
+			form.Set("code", thirdCode)
+			form.Set("code_verifier", thirdVerifier)
 			form.Set("resource", testAudience)
 			check(form, http.StatusOK)
 		})
@@ -3066,8 +3071,8 @@ func TestIntegration_BoundAudience(t *testing.T) {
 func TestIntegration_EmbedderClientAudience(t *testing.T) {
 	t.Parallel()
 	const scopedResource = testAudience + "/api"
-	newClient := func(id string, audience []string) *fosite.DefaultClient {
-		return &fosite.DefaultClient{
+	newClient := func(id string, audience []string) *oauth2.DefaultClient {
+		return &oauth2.DefaultClient{
 			ID: id, RedirectURIs: []string{testRedirectURI},
 			ResponseTypes: []string{"code"}, GrantTypes: []string{"authorization_code"},
 			Scopes: registration.DefaultScopes, Audience: audience, Public: true,
@@ -3190,16 +3195,15 @@ func setupTestServerWithOIDCProvider(t *testing.T, m *mockoidc.MockOIDC, opts ..
 	// 4. Register test client (public client for PKCE)
 	// With shared storage a previous server may have registered the clients
 	// already; RegisterClient reports that as ErrAlreadyExists, which is fine.
-	registerClient := func(client fosite.Client) {
+	registerClient := func(client oauth2.Client) {
 		err := stor.RegisterClient(ctx, client)
 		if options.sharedStorage && errors.Is(err, storage.ErrAlreadyExists) {
 			return
 		}
 		require.NoError(t, err)
 	}
-	registerClient(&fosite.DefaultClient{
+	registerClient(&oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -3680,7 +3684,7 @@ func setupTestServerWithUpstreamChain(t *testing.T, upstreams []UpstreamConfig, 
 	if options.storageDecorator != nil {
 		stor = options.storageDecorator(stor)
 	}
-	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID:            testClientID,
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
@@ -4619,9 +4623,8 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 	}
 
 	// 4. Register test clients (public clients for PKCE)
-	for _, client := range append([]fosite.Client{&fosite.DefaultClient{
+	for _, client := range append([]oauth2.Client{&oauth2.DefaultClient{
 		ID:            testClientID,
-		Secret:        nil, // public client
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{"authorization_code", "refresh_token"},
@@ -6362,16 +6365,16 @@ func TestIntegration_ClientSecretPost_NotPersistedInTokenSessions(t *testing.T) 
 // no token_endpoint_auth_method ever recorded, Public=true — must still
 // authenticate at /oauth/token even when the caller presents a non-empty
 // client_secret. clientFromStored (pkg/authserver/storage/redisstore/redis.go) rebuilds
-// this row shape as a bare *fosite.DefaultClient, which does not satisfy
-// fosite.OpenIDConnectClient, so fosite's method-enforcement checks in
+// this row shape as a bare *oauth2.DefaultClient, which does not satisfy
+// oauth2.AuthenticationMethodClient, so fosite's method-enforcement checks in
 // client_authentication.go never run; IsPublic()==true then short-circuits
 // straight past secret verification regardless of what was presented. This
 // is the fail-open tolerance the row always had, before and after D3a — the
 // storage-layer tests in redis_test.go pin the same shape read-back, this
 // pins the behaviour a real token request sees.
 //
-// withExtraClient registers a bare *fosite.DefaultClient (no
-// fosite.OpenIDConnectClient implementation) directly through the public
+// withExtraClient registers a bare *oauth2.DefaultClient (no
+// oauth2.AuthenticationMethodClient implementation) directly through the public
 // Storage.RegisterClient API: RegisterClient only populates
 // token_endpoint_auth_method for clients implementing that interface, so
 // this produces the exact legacy row shape without reaching into storage's
@@ -6382,7 +6385,7 @@ func TestIntegration_LegacyPublicClient_TolerantOfPresentedSecret(t *testing.T) 
 	const legacyClientID = "legacy-public-no-method"
 
 	m := startMockOIDC(t)
-	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(&fosite.DefaultClient{
+	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(&oauth2.DefaultClient{
 		ID:            legacyClientID,
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},
@@ -6639,57 +6642,17 @@ func TestIntegration_ConfidentialClientDCR_PKCEEnforced(t *testing.T) {
 	}.Encode()
 	resp, err := client.Get(authorizeURL)
 	require.NoError(t, err)
-	resp = approveIntegrationConsent(t, client, ts.Server.URL, resp)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	bindingCookies := resp.Cookies()
-
-	// Consent approval redirects upstream; this branch defers the missing-PKCE
-	// rejection until the callback attempts to issue an authorization code.
-	require.Equal(t, http.StatusSeeOther, resp.StatusCode,
-		"consent approval must reach the upstream before the code-issuance PKCE check")
-
-	// Complete the upstream login to reach the callback, where the challenge-
-	// less code issuance fails closed.
-	mockOIDCLocation, err := resp.Location()
-	require.NoError(t, err)
-	resp, err = client.Get(mockOIDCLocation.String())
-	require.NoError(t, err)
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	require.Equal(t, http.StatusFound, resp.StatusCode, "expected redirect from mockoidc to callback")
-	callbackLocation, err := resp.Location()
-	require.NoError(t, err)
-
-	parsedServerURL, err := url.Parse(ts.Server.URL)
-	require.NoError(t, err)
-	callbackLocation.Scheme = parsedServerURL.Scheme
-	callbackLocation.Host = parsedServerURL.Host
-
-	resp = getWithCookies(t, client, callbackLocation.String(), bindingCookies)
 	defer resp.Body.Close()
 
-	// The PKCE failure IS enforced at code issuance — the error log above shows
-	// pkce.validateNoPKCE rejecting the challenge-less request inside
-	// NewAuthorizeResponse, and no code is issued (fail-closed holds). However
-	// the callback handler wraps that invalid_request as fosite.ErrServerError
-	// (callback.go's "failed to create authorization response" branch), so the
-	// client observes a 303 redirect carrying error=server_error rather than
-	// invalid_request. Criterion 14's security property — no code is issued to
-	// a challenge-less request — is what we assert here; the error-code masking
-	// is a separate known gap, not a silently-changed production behavior.
-	callbackBody, err := io.ReadAll(resp.Body)
+	// Per OAuth 2.1 §4.1.1, missing PKCE is rejected immediately at
+	// /oauth/authorize before rendering consent or redirecting upstream.
+	authBody, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode,
-		"issuing a code without a PKCE challenge must fail, got %d (body: %s)", resp.StatusCode, string(callbackBody))
+		"authorizing without a PKCE challenge must fail, got %d (body: %s)", resp.StatusCode, string(authBody))
 	errLocation, err := resp.Location()
 	require.NoError(t, err)
-	// Assert the concrete observed value, not just non-emptiness: when the
-	// callback handler stops masking invalid_request as server_error, this
-	// fails loudly and the assertion can be tightened to the correct code.
-	assert.Equal(t, "server_error", errLocation.Query().Get("error"),
-		"the callback currently masks the PKCE invalid_request as server_error (see callback.go); "+
-			"if this now reads invalid_request, the masking is fixed and this assertion should be updated")
+	assert.Equal(t, "invalid_request", errLocation.Query().Get("error"))
 	assert.Empty(t, errLocation.Query().Get("code"),
 		"no authorization code may be issued to a challenge-less request")
 
@@ -6764,7 +6727,8 @@ func TestIntegration_ConfidentialClientDCR_SecretNeverLogged(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode,
 		"setup check: wrong-secret attempt must fail so its log record is captured")
 
-	// Token path, success: a correct redemption of a fresh code.
+	// Token path, success: a correct redemption of a fresh code with a fresh PKCE challenge (RFC 9700 §2.1.1).
+	verifier = servercrypto.GeneratePKCEVerifier()
 	code = completeConfidentialAuthorizationFlow(t, ts.Server.URL, clientID, servercrypto.ComputePKCEChallenge(verifier))
 	params = confidentialAuthCodeParams(code, verifier)
 	params.Set("client_id", clientID)
@@ -7108,8 +7072,8 @@ const testDeviceFlowClientID = "device-flow-client"
 // deviceFlowClient returns the public client this file's device-flow tests
 // register: device_code plus refresh_token, matching the CLI/native-app
 // shape RFC 8628 targets.
-func deviceFlowClient() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
+func deviceFlowClient() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
 		ID:         testDeviceFlowClientID,
 		GrantTypes: []string{oauthproto.GrantTypeDeviceCode, oauthproto.GrantTypeRefreshToken},
 		Scopes:     []string{"openid"},

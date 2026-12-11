@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -37,7 +37,7 @@ const (
 // and the error.
 func actorRedeemRequest(
 	t *testing.T, policy *JWTBearerGrantPolicy, claims *ValidatedClaims, prepare func(*IDJAGHandler),
-) (fosite.AccessRequester, *recordingAssertionConsumer, *strings.Builder, error) {
+) (oauth2.AccessRequester, *recordingAssertionConsumer, *strings.Builder, error) {
 	t.Helper()
 	consumer := &recordingAssertionConsumer{}
 	deps := subjectModeDeps(t, policy, consumer)
@@ -98,7 +98,7 @@ func requireActorLog(t *testing.T, buf *strings.Builder, level, wantReason strin
 // checks reaches issuance.
 func resolvingActorRedeem(
 	t *testing.T, policy *JWTBearerGrantPolicy, act any,
-) (fosite.AccessRequester, *recordingAssertionConsumer, *strings.Builder, error) {
+) (oauth2.AccessRequester, *recordingAssertionConsumer, *strings.Builder, error) {
 	t.Helper()
 	resolver := subjectmocks.NewMockResolver(gomock.NewController(t))
 	resolver.EXPECT().Resolve(gomock.Any(), gomock.Any()).Return(resolveTestUser, nil).AnyTimes()
@@ -215,7 +215,7 @@ func TestIDJAGActor_Policy(t *testing.T) {
 		},
 		{
 			name: "error", err: errors.New("directory down"), wantStatus: http.StatusInternalServerError,
-			wantCode: "server_error", wantDesc: fosite.ErrServerError.WithHint(hintActorCheckFailed).GetDescription(),
+			wantCode: "server_error", wantDesc: oauth2.ErrServerError.WithHint(hintActorCheckFailed).GetDescription(),
 			wantLevel: "WARN", wantReason: reasonActorPolicyErr,
 		},
 		{name: "allow", decision: actor.Decision{Allow: true, Reason: actor.ReasonAllowed}},

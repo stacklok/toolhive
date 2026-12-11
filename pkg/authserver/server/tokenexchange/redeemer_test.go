@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -26,10 +26,10 @@ import (
 // share (consume, lifetime, session, client and populate), exercised through
 // both handlers' public methods.
 
-// nonAccessRequest hides the *fosite.AccessRequest behind another type, so a
-// type assertion to *fosite.AccessRequest fails.
+// nonAccessRequest hides the *oauth2.AccessRequest behind another type, so a
+// type assertion to *oauth2.AccessRequest fails.
 type nonAccessRequest struct {
-	*fosite.AccessRequest
+	*oauth2.AccessRequest
 }
 
 // redemptionIssuers returns one resolved trusted issuer for idJAGTestIssuer
@@ -50,21 +50,21 @@ func TestRedeemer_CompleteIssuesSession(t *testing.T) {
 		idJAG        bool
 		noJTI        bool
 		lifespan     time.Duration // 0 means one hour
-		resolved     fosite.Client // plain: the client fosite resolved
-		wrap         bool          // hide the *fosite.AccessRequest
+		resolved     oauth2.Client // plain: the client fosite resolved
+		wrap         bool          // hide the *oauth2.AccessRequest
 		wantLifetime time.Duration
 	}{
 		{name: "plain with jti", wantLifetime: fiveMinutes},
 		{name: "plain without jti", noJTI: true, wantLifetime: fiveMinutes},
 		{
 			name:         "plain replaces a public client fosite resolved",
-			resolved:     &fosite.DefaultClient{ID: "resolved-public-client", Public: true},
+			resolved:     &oauth2.DefaultClient{ID: "resolved-public-client", Public: true},
 			wantLifetime: fiveMinutes,
 		},
 		{name: "plain lifespan shorter than the assertion", lifespan: 2 * time.Minute, wantLifetime: 2 * time.Minute},
 		{name: "ID-JAG", idJAG: true, wantLifetime: fiveMinutes},
 		{name: "ID-JAG lifespan shorter than the assertion", idJAG: true, lifespan: 2 * time.Minute, wantLifetime: 2 * time.Minute},
-		{name: "ID-JAG through a requester that is not a *fosite.AccessRequest", idJAG: true, wrap: true, wantLifetime: fiveMinutes},
+		{name: "ID-JAG through a requester that is not a *oauth2.AccessRequest", idJAG: true, wrap: true, wantLifetime: fiveMinutes},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -80,7 +80,7 @@ func TestRedeemer_CompleteIssuesSession(t *testing.T) {
 			}
 
 			var (
-				req       *fosite.AccessRequest
+				req       *oauth2.AccessRequest
 				assertion string
 			)
 			if tt.idJAG {
@@ -91,7 +91,7 @@ func TestRedeemer_CompleteIssuesSession(t *testing.T) {
 				req = newJWTBearerRequest(url.Values{"assertion": {assertion}, "resource": {idJAGTestResource}})
 				req.Client = tt.resolved
 			}
-			var requester fosite.AccessRequester = req
+			var requester oauth2.AccessRequester = req
 			if tt.wrap {
 				requester = nonAccessRequest{req}
 			}
@@ -110,7 +110,7 @@ func TestRedeemer_CompleteIssuesSession(t *testing.T) {
 				ConsumeAssertionJWT(gomock.Any(), wantPurpose, idJAGTestIssuer, wantKey, claims.Expiry).
 				Return(nil)
 			deps.consumer = consumer
-			var handler fosite.TokenEndpointHandler
+			var handler oauth2.TokenEndpointHandler
 			if tt.idJAG {
 				handler = newTestIDJAGHandler(t, deps)
 			} else {
@@ -137,8 +137,8 @@ func TestRedeemer_CompleteIssuesSession(t *testing.T) {
 				require.Contains(t, claims.Extra, "act", "the fixture must carry an act claim")
 				assert.NotContains(t, issued.JWTClaims.Extra, "act")
 			}
-			assert.WithinDuration(t, time.Now().Add(tt.wantLifetime), issued.GetExpiresAt(fosite.AccessToken), 10*time.Second)
-			assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+			assert.WithinDuration(t, time.Now().Add(tt.wantLifetime), issued.GetExpiresAt(oauth2.AccessToken), 10*time.Second)
+			assert.Equal(t, oauth2.Arguments{idJAGTestResource}, req.GetGrantedAudience())
 		})
 	}
 }
@@ -166,11 +166,11 @@ func TestRedeemer_CompleteRefusalsConsumeTheAssertion(t *testing.T) {
 			},
 		},
 		{
-			name: "plain requester is not a *fosite.AccessRequest",
+			name: "plain requester is not a *oauth2.AccessRequest",
 			wrap: true,
 			check: func(t *testing.T, err error) {
 				t.Helper()
-				want := fosite.ErrServerError.WithHint("The JWT-bearer grant requires a *fosite.AccessRequest.")
+				want := oauth2.ErrServerError.WithHint("The JWT-bearer grant requires a *oauth2.AccessRequest.")
 				requireRefusalStatus(t, err, want.CodeField, want.ErrorField, want.GetDescription())
 			},
 		},
@@ -190,7 +190,7 @@ func TestRedeemer_CompleteRefusalsConsumeTheAssertion(t *testing.T) {
 				"assertion": {signAssertionWithType(t, newTestJWKS(t), nil)},
 				"resource":  {idJAGTestResource},
 			})
-			var requester fosite.AccessRequester = req
+			var requester oauth2.AccessRequester = req
 			if tt.wrap {
 				requester = nonAccessRequest{req}
 			}
@@ -213,10 +213,10 @@ func TestRedeemer_ConsumeErrors(t *testing.T) {
 		wantDesc  string
 	}{
 		{
-			name: "replay is rejected as invalid_grant", err: fosite.ErrJTIKnown, wantErrIs: fosite.ErrInvalidGrant,
+			name: "replay is rejected as invalid_grant", err: oauth2.ErrJTIKnown, wantErrIs: oauth2.ErrInvalidGrant,
 			wantDesc: "invalid_assertion: The JWT bearer assertion has already been used.",
 		},
-		{name: "storage failure surfaces as a server error", err: errors.New("redis: connection refused"), wantErrIs: fosite.ErrServerError},
+		{name: "storage failure surfaces as a server error", err: errors.New("redis: connection refused"), wantErrIs: oauth2.ErrServerError},
 	}
 	for _, idJAG := range []bool{false, true} {
 		handlerName := "plain"
@@ -229,8 +229,8 @@ func TestRedeemer_ConsumeErrors(t *testing.T) {
 				deps := testIssuanceDeps(&testJWTBearerAssertionValidator{claims: validIDJAGClaims()}, redemptionIssuers(t))
 				deps.consumer = &recordingAssertionConsumer{err: ce.err}
 				var (
-					handler fosite.TokenEndpointHandler
-					req     *fosite.AccessRequest
+					handler oauth2.TokenEndpointHandler
+					req     *oauth2.AccessRequest
 				)
 				if idJAG {
 					handler = newTestIDJAGHandler(t, deps)
@@ -285,7 +285,7 @@ func TestRedeemer_Populate(t *testing.T) {
 			name: "plain: ignores an ID-JAG request", reqIDJAG: true,
 			wantErr: func(t *testing.T, err error) {
 				t.Helper()
-				assert.ErrorIs(t, err, fosite.ErrUnknownRequest)
+				assert.ErrorIs(t, err, oauth2.ErrUnknownRequest)
 			},
 		},
 	}
@@ -295,7 +295,7 @@ func TestRedeemer_Populate(t *testing.T) {
 			tokenStorage := &mockAccessTokenStorage{}
 			deps := testIssuanceDeps(&testJWTBearerAssertionValidator{claims: validIDJAGClaims()}, redemptionIssuers(t))
 			deps.tokenStorage = tokenStorage
-			var handler fosite.TokenEndpointHandler
+			var handler oauth2.TokenEndpointHandler
 			if tt.idJAG {
 				handler = newTestIDJAGHandler(t, deps)
 			} else {
@@ -306,11 +306,11 @@ func TestRedeemer_Populate(t *testing.T) {
 				typ = oauthproto.JWTTypeIDJAG
 			}
 			sess := session.New("ext-user", "", "client", session.UserClaims{})
-			sess.SetExpiresAt(fosite.AccessToken, time.Now().Add(tt.expiresIn))
-			req := fosite.NewAccessRequest(sess)
-			req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+			sess.SetExpiresAt(oauth2.AccessToken, time.Now().Add(tt.expiresIn))
+			req := oauth2.NewAccessRequest(sess)
+			req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 			req.Form = url.Values{"assertion": {signAssertionWithType(t, newTestJWKS(t), typ)}}
-			responder := fosite.NewAccessResponse()
+			responder := oauth2.NewAccessResponse()
 
 			err := handler.PopulateTokenEndpointResponse(context.Background(), req, responder)
 
@@ -392,7 +392,7 @@ func TestRedeemer_ClientAccessTokenLifespan(t *testing.T) {
 			}
 			idJAGHandler := newTestIDJAGHandler(t, deps)
 			idJAGHandler.clientLifespans = tt.clientLifespans
-			handler, req := fosite.TokenEndpointHandler(idJAGHandler), newIDJAGRequest(t, newTestJWKS(t), idJAGTestClientID)
+			handler, req := oauth2.TokenEndpointHandler(idJAGHandler), newIDJAGRequest(t, newTestJWKS(t), idJAGTestClientID)
 			if tt.plain {
 				handler = newTestJWTBearerHandler(t, deps)
 				req = newJWTBearerRequest(url.Values{
@@ -402,10 +402,10 @@ func TestRedeemer_ClientAccessTokenLifespan(t *testing.T) {
 			}
 
 			require.NoError(t, handler.HandleTokenEndpointRequest(context.Background(), req))
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			require.NoError(t, handler.PopulateTokenEndpointResponse(context.Background(), req, resp))
 
-			assert.WithinDuration(t, time.Now().Add(tt.want), req.GetSession().GetExpiresAt(fosite.AccessToken), 5*time.Second)
+			assert.WithinDuration(t, time.Now().Add(tt.want), req.GetSession().GetExpiresAt(oauth2.AccessToken), 5*time.Second)
 			assert.InDelta(t, int64(tt.want.Seconds()), resp.GetExtra("expires_in"), 5, "expires_in must match exp")
 		})
 	}
@@ -525,9 +525,9 @@ func TestRedeemer_CompleteGrantsScopes(t *testing.T) {
 	tests := []struct {
 		name   string
 		scopes []string
-		want   fosite.Arguments
+		want   oauth2.Arguments
 	}{
-		{name: "scopes are granted", scopes: []string{"tickets:read", "comments:write"}, want: fosite.Arguments{"tickets:read", "comments:write"}},
+		{name: "scopes are granted", scopes: []string{"tickets:read", "comments:write"}, want: oauth2.Arguments{"tickets:read", "comments:write"}},
 		{name: "nil grants none"},
 	}
 	for _, tt := range tests {
@@ -550,7 +550,7 @@ func TestRedeemer_CompleteGrantsScopes(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.ElementsMatch(t, tt.want, req.GetGrantedScopes())
-			assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+			assert.Equal(t, oauth2.Arguments{idJAGTestResource}, req.GetGrantedAudience())
 		})
 	}
 }

@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -64,7 +64,7 @@ func TestFactory(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			factory := Factory(func(subject, idpSessionID, clientID string) fosite.Session {
+			factory := Factory(func(subject, idpSessionID, clientID string) oauth2.Session {
 				return New(subject, idpSessionID, clientID, UserClaims{})
 			})
 
@@ -248,7 +248,7 @@ func TestSession_Clone(t *testing.T) {
 			session: func() *Session {
 				s := New("user@example.com", "upstream-session-789", "client-123", UserClaims{})
 				s.Username = "original-username"
-				s.SetExpiresAt(fosite.AccessToken, time.Now().Add(time.Hour))
+				s.SetExpiresAt(oauth2.AccessToken, time.Now().Add(time.Hour))
 				return s
 			},
 			expectNil:     false,
@@ -362,7 +362,7 @@ func TestSession_SubjectIdentifier_NilSafety(t *testing.T) {
 	}{
 		{name: "nil session", sess: nil},
 		{name: "nil JWTSession", sess: &Session{}},
-		{name: "nil JWTClaims", sess: &Session{JWTSession: &oauth2.JWTSession{}}},
+		{name: "nil JWTClaims", sess: &Session{JWTSession: &hoauth2.JWTSession{}}},
 	}
 
 	for _, tt := range tests {

@@ -17,7 +17,6 @@
 package registration
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
@@ -27,10 +26,10 @@ import (
 	"slices"
 	"strings"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -43,7 +42,7 @@ import (
 // never get dynamic-port flexibility on its registered redirect_uri. Keeping
 // that guard here rather than in a per-client method means no storage backend
 // can reconstruct a client that silently skips it.
-func RegisteredLoopbackRedirectURI(c fosite.Client, requestedURI string) (string, bool) {
+func RegisteredLoopbackRedirectURI(c oauth2.Client, requestedURI string) (string, bool) {
 	if !c.IsPublic() {
 		return "", false
 	}
@@ -151,13 +150,45 @@ type dcrIssued interface {
 }
 
 // DCRIssued reports whether client was issued by this package.
-func DCRIssued(client fosite.Client) bool {
+func DCRIssued(client oauth2.Client) bool {
 	_, ok := client.(dcrIssued)
 	return ok
 }
 
+// RawTokenEndpointAuthMethod returns the client's raw configured
+// token_endpoint_auth_method without DefaultJARClient's getter fallback
+// ("client_secret_basic" when the field is empty).
+func RawTokenEndpointAuthMethod(client oauth2.Client) string {
+	if jar := unwrapDefaultJARClient(client); jar != nil {
+		return jar.TokenEndpointAuthMethod
+	}
+	if authClient, ok := client.(oauth2.AuthenticationMethodClient); ok {
+		return authClient.GetTokenEndpointAuthMethod()
+	}
+	return ""
+}
+
+func unwrapDefaultJARClient(client oauth2.Client) *oauth2.DefaultJARClient {
+	switch c := client.(type) {
+	case *oauth2.DefaultJARClient:
+		return c
+	case *configuredJAR:
+		return c.DefaultJARClient
+	case *markedDCRIssuedJAR:
+		return c.DefaultJARClient
+	case *publicClient:
+		return c.DefaultJARClient
+	case *privateKeyJWTClient:
+		return c.DefaultJARClient
+	case *confidentialClient:
+		return c.DefaultJARClient
+	default:
+		return nil
+	}
+}
+
 // ClientName returns the unverified display name of a DCR client, if supplied.
-func ClientName(client fosite.Client) string {
+func ClientName(client oauth2.Client) string {
 	if named, ok := client.(interface{ GetClientName() string }); ok {
 		return named.GetClientName()
 	}
@@ -186,16 +217,16 @@ func ClientName(client fosite.Client) string {
 // error log naming the type, is a bounded degradation: the row loses its
 // DCRIssued marker and so stops renewing its TTL, which is recoverable —
 // unlike a panic on an unauthenticated request path.
-func MarkDCRIssued(client fosite.Client) fosite.Client {
+func MarkDCRIssued(client oauth2.Client) oauth2.Client {
 	return MarkDCRIssuedWithName(client, "")
 }
 
 // MarkDCRIssuedWithName restores a DCR-issued client's unverified display name.
-func MarkDCRIssuedWithName(client fosite.Client, name string) fosite.Client {
+func MarkDCRIssuedWithName(client oauth2.Client, name string) oauth2.Client {
 	switch c := client.(type) {
-	case *fosite.DefaultOpenIDConnectClient:
-		return &markedDCRIssuedOIDC{DefaultOpenIDConnectClient: c, clientName: name}
-	case *fosite.DefaultClient:
+	case *oauth2.DefaultJARClient:
+		return &markedDCRIssuedJAR{DefaultJARClient: c, clientName: name}
+	case *oauth2.DefaultClient:
 		return &markedDCRIssuedDefault{DefaultClient: c, clientName: name}
 	default:
 		slog.Error("registration: MarkDCRIssued: unsupported concrete client type, returning unmarked",
@@ -204,16 +235,16 @@ func MarkDCRIssuedWithName(client fosite.Client, name string) fosite.Client {
 	}
 }
 
-type markedDCRIssuedOIDC struct {
-	*fosite.DefaultOpenIDConnectClient
+type markedDCRIssuedJAR struct {
+	*oauth2.DefaultJARClient
 	clientName string
 }
 
-func (c *markedDCRIssuedOIDC) GetClientName() string { return c.clientName }
-func (markedDCRIssuedOIDC) dcrIssued()               {}
+func (c *markedDCRIssuedJAR) GetClientName() string { return c.clientName }
+func (markedDCRIssuedJAR) dcrIssued()               {}
 
 type markedDCRIssuedDefault struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	clientName string
 }
 
@@ -235,7 +266,7 @@ type backChannelOnly interface {
 
 // BackChannelOnly reports whether client is explicitly marked as having no
 // interactive /authorize flow.
-func BackChannelOnly(client fosite.Client) bool {
+func BackChannelOnly(client oauth2.Client) bool {
 	_, ok := client.(backChannelOnly)
 	return ok
 }
@@ -256,19 +287,19 @@ func (BackChannelOnlyMarker) backChannelOnly() {}
 // RegisteredLoopbackRedirectURI, not by this type.
 type publicClient struct {
 	dcrIssuedMarker
-	*fosite.DefaultOpenIDConnectClient
+	*oauth2.DefaultJARClient
 	clientName string
 }
 
 func (c *publicClient) GetClientName() string { return c.clientName }
 
-// confidentialClient is the DCR-issued confidential client shape: an OIDC
-// client so fosite pins and enforces the registered auth method at the token
+// confidentialClient is the DCR-issued confidential client shape: a JAR client
+// so the provider pins and enforces the registered auth method at the token
 // endpoint. RegisteredLoopbackRedirectURI refuses dynamic-port matching for
 // any non-public client, so a secret-holding client never gets it.
 type confidentialClient struct {
 	dcrIssuedMarker
-	*fosite.DefaultOpenIDConnectClient
+	*oauth2.DefaultJARClient
 	clientName string
 }
 
@@ -279,17 +310,17 @@ func (c *confidentialClient) GetClientName() string { return c.clientName }
 // authenticate at the token endpoint, while retaining the DCR marker.
 type privateKeyJWTClient struct {
 	dcrIssuedMarker
-	*fosite.DefaultOpenIDConnectClient
+	*oauth2.DefaultJARClient
 	clientName string
 }
 
 func (c *privateKeyJWTClient) GetClientName() string { return c.clientName }
 
-// GetResponseTypes prevents fosite.DefaultClient's implicit ["code"] default
+// GetResponseTypes prevents oauth2.DefaultClient's implicit ["code"] default
 // from representing this token-exchange-only client as an authorization-code
-// client. Embedding DefaultOpenIDConnectClient still preserves fosite's
-// private_key_jwt authentication-method enforcement.
-func (privateKeyJWTClient) GetResponseTypes() fosite.Arguments {
+// client. Embedding DefaultJARClient still preserves private_key_jwt
+// authentication-method enforcement.
+func (privateKeyJWTClient) GetResponseTypes() oauth2.Arguments {
 	return nil
 }
 
@@ -312,7 +343,7 @@ func GenerateClientSecret() (string, error) {
 // provided separately by RegisteredLoopbackRedirectURI, not by the client type itself.
 // Confidential clients with secrets have their Secret field SHA-256 hashed
 // (see SHA256Hasher) as required by fosite for credential validation.
-func New(cfg Config) (fosite.Client, error) {
+func New(cfg Config) (oauth2.Client, error) {
 	// Validate the auth method explicitly: silently defaulting an empty or
 	// unknown value would reclassify the client one layer up, the same
 	// public-ification bug the storage read path fails closed against.
@@ -348,7 +379,7 @@ func New(cfg Config) (fosite.Client, error) {
 	}
 
 	// Create the DefaultClient
-	defaultClient := &fosite.DefaultClient{
+	defaultClient := &oauth2.DefaultClient{
 		ID:            cfg.ID,
 		RedirectURIs:  cfg.RedirectURIs,
 		ResponseTypes: responseTypes,
@@ -358,35 +389,28 @@ func New(cfg Config) (fosite.Client, error) {
 		Public:        public,
 	}
 
-	// Hash the secret for confidential clients. fosite compares the stored
-	// hash with the presented secret using the hasher configured on
-	// fosite.Config.ClientSecretsHasher, so this must use the same SHA-256
-	// hasher — see SHA256Hasher for why no KDF is used.
+	// Hash the secret for confidential clients using SHA256ClientSecret.
 	if !public && !privateKeyJWT {
 		if cfg.Secret == "" {
 			return nil, fmt.Errorf("confidential client requires a secret")
 		}
-		hashedSecret, err := SHA256Hasher.Hash(context.Background(), []byte(cfg.Secret))
-		if err != nil {
-			return nil, fmt.Errorf("failed to hash client secret: %w", err)
-		}
-		defaultClient.Secret = hashedSecret
+		defaultClient.ClientSecret = NewSHA256ClientSecretFromPlaintext([]byte(cfg.Secret))
 	}
 
-	oidcClient := &fosite.DefaultOpenIDConnectClient{
-		DefaultClient:                     defaultClient,
-		TokenEndpointAuthMethod:           cfg.TokenEndpointAuthMethod,
-		JSONWebKeys:                       fositejose.ToFositeKeySet(cfg.JSONWebKeys),
-		TokenEndpointAuthSigningAlgorithm: cfg.TokenEndpointAuthSigningAlgorithm,
+	jarClient := &oauth2.DefaultJARClient{
+		DefaultClient:               defaultClient,
+		TokenEndpointAuthMethod:     cfg.TokenEndpointAuthMethod,
+		JSONWebKeys:                 oauth2jose.ToProviderKeySet(cfg.JSONWebKeys),
+		TokenEndpointAuthSigningAlg: cfg.TokenEndpointAuthSigningAlgorithm,
 	}
 
 	if public {
-		return &publicClient{DefaultOpenIDConnectClient: oidcClient, clientName: cfg.ClientName}, nil
+		return &publicClient{DefaultJARClient: jarClient, clientName: cfg.ClientName}, nil
 	}
 	if privateKeyJWT {
-		return &privateKeyJWTClient{DefaultOpenIDConnectClient: oidcClient, clientName: cfg.ClientName}, nil
+		return &privateKeyJWTClient{DefaultJARClient: jarClient, clientName: cfg.ClientName}, nil
 	}
-	return &confidentialClient{DefaultOpenIDConnectClient: oidcClient, clientName: cfg.ClientName}, nil
+	return &confidentialClient{DefaultJARClient: jarClient, clientName: cfg.ClientName}, nil
 }
 
 func cloneJSONWebKeySet(jwks *jose.JSONWebKeySet) *jose.JSONWebKeySet {
@@ -421,7 +445,7 @@ func cloneJSONWebKeySet(jwks *jose.JSONWebKeySet) *jose.JSONWebKeySet {
 // pinned method by construction. Ignores cfg.GrantTypes/ResponseTypes
 // defaulting the same way New does. The returned client always carries the
 // DCRIssued marker (see MarkDCRIssued) so storage retention applies.
-func NewConfidentialPlain(cfg Config) (fosite.Client, error) {
+func NewConfidentialPlain(cfg Config) (oauth2.Client, error) {
 	if cfg.Secret == "" {
 		return nil, fmt.Errorf("confidential client requires a secret")
 	}
@@ -439,14 +463,9 @@ func NewConfidentialPlain(cfg Config) (fosite.Client, error) {
 		scopes = DefaultScopes
 	}
 
-	hashedSecret, err := SHA256Hasher.Hash(context.Background(), []byte(cfg.Secret))
-	if err != nil {
-		return nil, fmt.Errorf("failed to hash client secret: %w", err)
-	}
-
-	defaultClient := &fosite.DefaultClient{
+	defaultClient := &oauth2.DefaultClient{
 		ID:            cfg.ID,
-		Secret:        hashedSecret,
+		ClientSecret:  NewSHA256ClientSecretFromPlaintext([]byte(cfg.Secret)),
 		RedirectURIs:  cfg.RedirectURIs,
 		ResponseTypes: responseTypes,
 		GrantTypes:    grantTypes,
@@ -468,7 +487,7 @@ func NewConfidentialPlain(cfg Config) (fosite.Client, error) {
 // It does not check audiences. Callers must validate audiences first; the
 // empty-audiences rule is enforced by the authorization server's config
 // validation.
-func NewStaticDelegateClient(cfg Config) (fosite.Client, error) {
+func NewStaticDelegateClient(cfg Config) (oauth2.Client, error) {
 	if cfg.ID == "" {
 		return nil, fmt.Errorf("delegate client requires an ID")
 	}
@@ -488,7 +507,7 @@ func NewStaticDelegateClient(cfg Config) (fosite.Client, error) {
 		return nil, fmt.Errorf("delegate client requires at least one scope")
 	}
 
-	client := &fosite.DefaultClient{
+	client := &oauth2.DefaultClient{
 		ID:           cfg.ID,
 		RedirectURIs: slices.Clone(cfg.RedirectURIs),
 		GrantTypes:   slices.Clone(effectiveConfiguredGrantTypes(cfg.GrantTypes)),
@@ -497,25 +516,21 @@ func NewStaticDelegateClient(cfg Config) (fosite.Client, error) {
 		Public:       false,
 	}
 	if !privateKeyJWT {
-		hashedSecret, err := SHA256Hasher.Hash(context.Background(), []byte(cfg.Secret))
-		if err != nil {
-			return nil, fmt.Errorf("failed to hash client secret: %w", err)
-		}
-		client.Secret = hashedSecret
+		client.ClientSecret = NewSHA256ClientSecretFromPlaintext([]byte(cfg.Secret))
 	}
 	if cfg.TokenEndpointAuthMethod == "" {
 		return client, nil
 	}
 
-	oidcClient := &fosite.DefaultOpenIDConnectClient{
+	jarClient := &oauth2.DefaultJARClient{
 		DefaultClient:           client,
 		TokenEndpointAuthMethod: cfg.TokenEndpointAuthMethod,
 	}
 	if privateKeyJWT {
-		oidcClient.JSONWebKeys = fositejose.ToFositeKeySet(cfg.JSONWebKeys)
-		oidcClient.TokenEndpointAuthSigningAlgorithm = alg
+		jarClient.JSONWebKeys = oauth2jose.ToProviderKeySet(cfg.JSONWebKeys)
+		jarClient.TokenEndpointAuthSigningAlg = alg
 	}
-	return oidcClient, nil
+	return jarClient, nil
 }
 
 // matchesAsLoopback checks if the requested URI matches the registered URI

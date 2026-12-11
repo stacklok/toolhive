@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -389,14 +389,14 @@ func TestIntegration_ClientAssertionJWT(t *testing.T) {
 
 	t.Run("unknown JTI is valid", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "unknown-jti"))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "unknown-jti"))
 		})
 	})
 
 	t.Run("known JTI is invalid", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "int-jti", time.Now().Add(time.Minute)))
-			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "int-jti"), fosite.ErrJTIKnown)
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "int-jti", time.Now().Add(time.Minute)))
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "int-jti"), oauth2.ErrJTIKnown)
 		})
 	})
 }
@@ -430,7 +430,7 @@ func TestIntegration_AuthorizeCodeFlow(t *testing.T) {
 			require.NoError(t, s.InvalidateAuthorizeCodeSession(ctx, "code-inv"))
 
 			retrieved, err := s.GetAuthorizeCodeSession(ctx, "code-inv", nil)
-			assert.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 			assert.NotNil(t, retrieved, "must return request with invalidated error")
 		})
 	})
@@ -512,13 +512,13 @@ func TestIntegration_RefreshTokenLifecycle(t *testing.T) {
 
 			_, err := s.GetRefreshTokenSession(ctx, "rt-rotate", nil)
 			requireRedisNotFoundError(t, err)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 			_, err = s.GetAccessTokenSession(ctx, "at-rotate", nil)
 			requireRedisNotFoundError(t, err)
 
 			time.Sleep(storage.RecentRotationWindow + 500*time.Millisecond)
 			got, err := s.GetRefreshTokenSession(ctx, "rt-rotate", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NotNil(t, got)
 			assert.Equal(t, "req-rotate", got.GetID())
 		})
@@ -527,7 +527,7 @@ func TestIntegration_RefreshTokenLifecycle(t *testing.T) {
 	t.Run("rotate non-existent fails with a serialization failure", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
 			err := s.RotateRefreshToken(ctx, "no-req", "no-sig")
-			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 		})
 	})
 }
@@ -555,7 +555,7 @@ func TestIntegration_RefreshTokenReuse(t *testing.T) {
 			time.Sleep(storage.RecentRotationWindow + 500*time.Millisecond)
 
 			got, err := s.GetRefreshTokenSession(ctx, "rt-old", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NotNil(t, got)
 			assert.Equal(t, "req-reuse", got.GetID())
 
@@ -569,7 +569,7 @@ func TestIntegration_RefreshTokenReuse(t *testing.T) {
 			// A successor stored after the revocation ran.
 			require.NoError(t, s.CreateRefreshTokenSession(ctx, "rt-late", "", request))
 			got, err = s.GetRefreshTokenSession(ctx, "rt-late", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NotNil(t, got)
 			assert.Equal(t, "req-reuse", got.GetID())
 
@@ -925,12 +925,12 @@ func TestIntegration_SessionRoundTrip(t *testing.T) {
 		require.NoError(t, s.RegisterClient(ctx, client))
 
 		sess := session.New("user-rt", "upstream-sess-rt", "test-client-id", session.UserClaims{})
-		request := &fosite.Request{
+		request := &oauth2.Request{
 			ID:             "req-rt-jwt",
 			RequestedAt:    time.Now(),
 			Client:         client,
-			RequestedScope: fosite.Arguments{"openid"},
-			GrantedScope:   fosite.Arguments{"openid"},
+			RequestedScope: oauth2.Arguments{"openid"},
+			GrantedScope:   oauth2.Arguments{"openid"},
 			Form:           make(url.Values),
 			Session:        sess,
 		}
@@ -1141,7 +1141,7 @@ func TestIntegration_RealTTLExpiration(t *testing.T) {
 
 			// Create token with 2-second TTL.
 			request := newRedisTestRequesterWithExpiration(
-				"req-ttl-at", client, fosite.AccessToken, time.Now().Add(2*time.Second),
+				"req-ttl-at", client, oauth2.AccessToken, time.Now().Add(2*time.Second),
 			)
 			require.NoError(t, s.CreateAccessTokenSession(ctx, "ttl-at-sig", request))
 
@@ -1160,25 +1160,25 @@ func TestIntegration_RealTTLExpiration(t *testing.T) {
 
 	t.Run("JTI expires via Redis TTL", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "ttl-jti", time.Now().Add(2*time.Second)))
-			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "ttl-jti"), fosite.ErrJTIKnown)
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "ttl-jti", time.Now().Add(2*time.Second)))
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "ttl-jti"), oauth2.ErrJTIKnown)
 
 			time.Sleep(3 * time.Second)
 
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "ttl-jti"))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "ttl-jti"))
 		})
 	})
 
 	t.Run("deadline in the past is refused and stays reserved", func(t *testing.T) {
 		withIntegrationStorage(t, func(ctx context.Context, s *RedisStorage) {
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "refused-jti"))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "refused-jti"))
 
-			err := s.SetClientAssertionJWT(ctx, "refused-jti", time.Now().Add(-time.Hour))
+			err := s.SetClientAssertionJWT(ctx, "test-client", "refused-jti", time.Now().Add(-time.Hour))
 
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
-			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "refused-jti"), fosite.ErrJTIKnown)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "refused-jti"), oauth2.ErrJTIKnown)
 		})
 	})
 
@@ -1188,7 +1188,7 @@ func TestIntegration_RealTTLExpiration(t *testing.T) {
 			require.NoError(t, s.RegisterClient(ctx, client))
 
 			expiry := time.Now().Add(30 * time.Second)
-			request := newRedisTestRequesterWithExpiration("req-ttl-check", client, fosite.AccessToken, expiry)
+			request := newRedisTestRequesterWithExpiration("req-ttl-check", client, oauth2.AccessToken, expiry)
 			require.NoError(t, s.CreateAccessTokenSession(ctx, "ttl-check-sig", request))
 
 			// Verify the Redis TTL on the key matches the session expiration.
@@ -1855,7 +1855,7 @@ func TestIntegration_ExchangeGrantConcurrentCreateOneJTI(t *testing.T) {
 			switch {
 			case err == nil:
 				created = append(created, fmt.Sprintf("sig-%d", i))
-			case errors.Is(err, fosite.ErrJTIKnown):
+			case errors.Is(err, oauth2.ErrJTIKnown):
 			default:
 				t.Errorf("unexpected error: %v", err)
 			}

@@ -32,9 +32,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/fosite/handler/pkce"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/handler/pkce"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -127,8 +127,8 @@ var (
 )
 
 // NotFoundRFC6749Error preserves the storage and Fosite not-found identities.
-func NotFoundRFC6749Error(hint string) *fosite.RFC6749Error {
-	return fosite.ErrNotFound.WithHint(hint).WithWrap(ErrNotFound)
+func NotFoundRFC6749Error(hint string) *oauth2.RFC6749Error {
+	return oauth2.ErrNotFound.WithHint(hint).WithWrap(ErrNotFound)
 }
 
 // RecentRotationWindow is how long after a refresh token is rotated that
@@ -238,7 +238,7 @@ func ValidateDCRCredentialsForStore(creds *DCRCredentials) error {
 	err := dcrstore.Validate(creds)
 	var ve *dcrstore.ValidationError
 	if errors.As(err, &ve) {
-		return fosite.ErrInvalidRequest.WithHint(ve.Hint)
+		return oauth2.ErrInvalidRequest.WithHint(ve.Hint)
 	}
 	return err
 }
@@ -253,10 +253,10 @@ func ValidateDCRCompareAndSet(creds, expected *DCRCredentials) error {
 		return err
 	}
 	if expected == nil {
-		return fosite.ErrInvalidRequest.WithHint("expected dcr credentials cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("expected dcr credentials cannot be nil")
 	}
 	if expected.Key != creds.Key {
-		return fosite.ErrInvalidRequest.WithHint("expected dcr credentials key must match creds key")
+		return oauth2.ErrInvalidRequest.WithHint("expected dcr credentials key must match creds key")
 	}
 	return nil
 }
@@ -335,19 +335,19 @@ func (p *ProviderIdentity) MatchesBinding(issuer, subjectClaim string) bool {
 // unbound callers), or both non-empty; half-stamped rows are rejected.
 func ValidateProviderIdentity(identity *ProviderIdentity) error {
 	if identity == nil {
-		return fosite.ErrInvalidRequest.WithHint("identity cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("identity cannot be nil")
 	}
 	if identity.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("user ID cannot be empty")
 	}
 	if identity.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider ID cannot be empty")
 	}
 	if identity.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider subject cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider subject cannot be empty")
 	}
 	if (identity.Issuer == "") != (identity.SubjectClaim == "") {
-		return fosite.ErrInvalidRequest.WithHint("issuer and subject claim must both be set or both be empty")
+		return oauth2.ErrInvalidRequest.WithHint("issuer and subject claim must both be set or both be empty")
 	}
 	return nil
 }
@@ -356,25 +356,25 @@ func ValidateProviderIdentity(identity *ProviderIdentity) error {
 // ProviderIdentitySwapper.CompareAndSwapProviderIdentity.
 func ValidateProviderIdentityCAS(expected, replacement *ProviderIdentity) error {
 	if expected == nil {
-		return fosite.ErrInvalidRequest.WithHint("expected identity cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("expected identity cannot be nil")
 	}
 	if expected.UserID == "" {
-		return fosite.ErrInvalidRequest.WithHint("expected user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("expected user ID cannot be empty")
 	}
 	if expected.ProviderID == "" {
-		return fosite.ErrInvalidRequest.WithHint("expected provider ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("expected provider ID cannot be empty")
 	}
 	if expected.ProviderSubject == "" {
-		return fosite.ErrInvalidRequest.WithHint("expected provider subject cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("expected provider subject cannot be empty")
 	}
 	if err := ValidateProviderIdentity(replacement); err != nil {
 		return err
 	}
 	if expected.ProviderID != replacement.ProviderID || expected.ProviderSubject != replacement.ProviderSubject {
-		return fosite.ErrInvalidRequest.WithHint("expected and replacement provider identities must share the same key")
+		return oauth2.ErrInvalidRequest.WithHint("expected and replacement provider identities must share the same key")
 	}
 	if replacement.Issuer == "" || replacement.SubjectClaim == "" {
-		return fosite.ErrInvalidRequest.WithHint("replacement identity must set both issuer and subject claim")
+		return oauth2.ErrInvalidRequest.WithHint("replacement identity must set both issuer and subject claim")
 	}
 	return nil
 }
@@ -1075,8 +1075,8 @@ const SyntheticClientIDPrefix = "synthetic:"
 // storage backend ever has to marshal a nil client. id should carry the
 // SyntheticClientIDPrefix so IsSyntheticClientID recognizes it again on
 // unmarshal.
-func NewSyntheticClient(id string) fosite.Client {
-	return &fosite.DefaultClient{ID: id, Public: true}
+func NewSyntheticClient(id string) oauth2.Client {
+	return &oauth2.DefaultClient{ID: id, Public: true}
 }
 
 // IsSyntheticClientID reports whether id was minted by NewSyntheticClient,
@@ -1115,7 +1115,7 @@ func ValidateRegisterableClientID(id string) error {
 // CheckConfiguredClientType refuses a non-reserved client that
 // registration.MarkConfigured cannot wrap, so a stamped row is always readable
 // as stamped. The reserved SPIFFE placeholder is exempt: it is never wrapped.
-func CheckConfiguredClientType(client fosite.Client) error {
+func CheckConfiguredClientType(client oauth2.Client) error {
 	if IsReservedPlaceholder(client) {
 		return nil
 	}
@@ -1270,7 +1270,7 @@ func WarnConfiguredClientReplaced(id string, existing, incoming ClientFingerprin
 // overridden getters correctly return nil on both sides of the comparison.
 // resources and identity are read only for a reserved placeholder, mirroring
 // buildStoredClient, so both backends compare the same inputs.
-func FingerprintOfClient(c fosite.Client) ClientFingerprint {
+func FingerprintOfClient(c oauth2.Client) ClientFingerprint {
 	reserved := IsReservedPlaceholder(c)
 	var resources []string
 	var identityFingerprint string
@@ -1282,10 +1282,7 @@ func FingerprintOfClient(c fosite.Client) ClientFingerprint {
 			identityFingerprint = identity.IdentityFingerprint()
 		}
 	}
-	var tokenEndpointAuthMethod string
-	if oidcClient, ok := c.(fosite.OpenIDConnectClient); ok {
-		tokenEndpointAuthMethod = oidcClient.GetTokenEndpointAuthMethod()
-	}
+	tokenEndpointAuthMethod := registration.RawTokenEndpointAuthMethod(c)
 	return ClientFingerprint{
 		Scopes:                  c.GetScopes(),
 		Audience:                c.GetAudience(),
@@ -1305,8 +1302,8 @@ func FingerprintOfClient(c fosite.Client) ClientFingerprint {
 // RegisterClient for dynamic client registration (RFC 7591) and
 // ReconcileConfiguredClient for operator-declared clients.
 type ClientRegistry interface {
-	// ClientManager provides client lookup (GetClient)
-	fosite.ClientManager
+	// ClientManager provides client lookup (GetClient) and assertion replay tracking.
+	oauth2.ClientManager
 
 	// RegisterClient registers a new OAuth client. Always create-only: it
 	// returns ErrAlreadyExists if a client with the same ID already exists,
@@ -1316,7 +1313,7 @@ type ClientRegistry interface {
 	// ErrClientCapacity) is refused with a *ClientCapacityError when the cap
 	// is reached; decorators must propagate it. An existing ID is reported as
 	// ErrAlreadyExists before the cap is checked, on both backends.
-	RegisterClient(ctx context.Context, client fosite.Client) error
+	RegisterClient(ctx context.Context, client oauth2.Client) error
 
 	// UpsertDCRIssuedClient creates or replaces a DCR-issued client at
 	// client.GetID(). Unlike RegisterClient (create-only, for the unauthenticated
@@ -1331,7 +1328,7 @@ type ClientRegistry interface {
 	// (mirrors ReconcileConfiguredClient's inverse check). A client that would
 	// count against the DCR cap (DCR-issued with an ID that is not a CIMD URL)
 	// is refused too: it must go through RegisterClient, which enforces the cap.
-	UpsertDCRIssuedClient(ctx context.Context, client fosite.Client) error
+	UpsertDCRIssuedClient(ctx context.Context, client oauth2.Client) error
 
 	// ReconcileConfiguredClient applies an operator-declared (configured)
 	// client: creates it if no client with that ID exists, or replaces the
@@ -1352,7 +1349,7 @@ type ClientRegistry interface {
 	// ReconcileConfiguredClient returns an error if it does. It also returns
 	// an error, before writing anything, for a non-reserved client whose
 	// concrete type registration.MarkConfigured cannot wrap
-	// (*fosite.DefaultClient and *fosite.DefaultOpenIDConnectClient are
+	// (*oauth2.DefaultClient and *oauth2.DefaultJARClient are
 	// supported), because the stamp could not be read back.
 	//
 	// Rows written here belong to ToolHive configuration. GetClient returns
@@ -1361,7 +1358,7 @@ type ClientRegistry interface {
 	// register their own clients use RegisterClient, which never stamps. The
 	// stamp is not part of the fingerprint comparison above, and a stamped
 	// row is never treated as DCR-issued, whatever its TTL.
-	ReconcileConfiguredClient(ctx context.Context, client fosite.Client) error
+	ReconcileConfiguredClient(ctx context.Context, client oauth2.Client) error
 
 	// RenewClientTTL extends the registration TTL of a DCR-issued client (public or
 	// confidential, gated on the registration.DCRIssued marker) so an actively-used
@@ -1376,7 +1373,7 @@ type ClientRegistry interface {
 	// CIMDStorageDecorator skips URL-shaped (CIMD) client ids: each successful
 	// fetch already resets the row's TTL, and not renewing keeps that TTL as the
 	// age bound for its token-endpoint persisted-row fallback.
-	RenewClientTTL(ctx context.Context, client fosite.Client) error
+	RenewClientTTL(ctx context.Context, client oauth2.Client) error
 }
 
 // UpstreamTokenRowID is an opaque, process-local coordination key for one
@@ -1734,13 +1731,13 @@ type Storage interface {
 	// Grant (RFC 6749 Section 4.1). Authorization codes are one-time-use and short-lived.
 	// CreateAuthorizeCodeSession stores by code, GetAuthorizeCodeSession retrieves by code,
 	// InvalidateAuthorizeCodeSession marks as used (subsequent Gets return ErrInvalidatedAuthorizeCode).
-	oauth2.AuthorizeCodeStorage
+	hoauth2.AuthorizeCodeStorage
 
 	// AccessTokenStorage provides access token session storage. Methods use "signature"
 	// (derived from token value) as the key for O(1) lookup when validating tokens.
-	// The stored fosite.Requester contains the full authorization context including
-	// the Session with expiration times via session.GetExpiresAt(fosite.AccessToken).
-	oauth2.AccessTokenStorage
+	// The stored oauth2.Requester contains the full authorization context including
+	// the Session with expiration times via session.GetExpiresAt(oauth2.AccessToken).
+	hoauth2.AccessTokenStorage
 
 	// RefreshTokenStorage provides refresh token session storage. CreateRefreshTokenSession
 	// accepts an accessSignature to link refresh tokens to their access tokens for rotation.
@@ -1748,24 +1745,25 @@ type Storage interface {
 	// related access tokens from the same authorization grant.
 	//
 	// Rotation leaves a tombstone, not a gap, and only the first rotation of a
-	// token wins; a second returns fosite.ErrSerializationFailure and changes
+	// token wins; a second returns oauth2.ErrSerializationFailure and changes
 	// nothing. GetRefreshTokenSession on a rotated token returns a not-found error
 	// during the first RecentRotationWindow after rotation, then a requester
-	// holding only the request ID together with fosite.ErrInactiveToken, which
-	// makes fosite revoke the grant. DeleteRefreshTokenSession on a rotated token
+	// holding the request ID and client ID together with oauth2.ErrInactiveToken, which
+	// makes the provider revoke the grant. DeleteRefreshTokenSession on a rotated token
 	// returns nil and keeps the tombstone, so a replay always re-runs the revocation.
-	oauth2.RefreshTokenStorage
+	hoauth2.RefreshTokenStorage
 
 	// TokenRevocationStorage provides token revocation per RFC 7009. RevokeAccessToken
 	// and RevokeRefreshToken take requestID (not signature) because RFC 7009 requires
 	// revoking a refresh token SHOULD also invalidate associated access tokens, which
 	// requires finding all tokens by their common grant identifier.
-	oauth2.TokenRevocationStorage
+	hoauth2.TokenRevocationStorage
 
-	// PKCERequestStorage provides PKCE challenge/verifier storage (RFC 7636).
-	// Stores the code_challenge during authorization, validates code_verifier during
-	// token exchange. Keyed by the same code/signature as the authorization code.
-	pkce.PKCERequestStorage
+	// Storage provides PKCE challenge/verifier storage (RFC 7636) and challenge reuse
+	// tracking (RFC 9700 §2.1.1). Stores the code_challenge during authorization,
+	// validates code_verifier during token exchange. Keyed by the same code/signature
+	// as the authorization code.
+	pkce.Storage
 
 	// Health checks connectivity to the storage backend.
 	// Returns nil if the storage is healthy and reachable.

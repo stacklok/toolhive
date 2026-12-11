@@ -24,10 +24,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -382,17 +382,17 @@ func ValidateConfidentialRedirectURIs(redirectURIs []string, authMethod string) 
 }
 
 // ValidatePrivateKeyJWTClientKeys checks persisted private_key_jwt metadata before
-// fosite can use it for signature verification. This also rejects registrations
-// made before the key-size and JWKS limits were introduced. It returns nil for
-// clients that do not use private_key_jwt.
-func ValidatePrivateKeyJWTClientKeys(client fosite.Client) *DCRError {
-	c, ok := client.(fosite.OpenIDConnectClient)
+// the OAuth2 provider can use it for signature verification. This also rejects
+// registrations made before the key-size and JWKS limits were introduced. It
+// returns nil for clients that do not use private_key_jwt.
+func ValidatePrivateKeyJWTClientKeys(client oauth2.Client) *DCRError {
+	c, ok := client.(oauth2.AuthenticationMethodClient)
 	if !ok || c.GetTokenEndpointAuthMethod() != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		return nil
 	}
 	return validatePrivateKeyJWTMetadata(&oauthproto.DynamicClientRegistrationRequest{
-		JWKS:                        fositejose.FromFositeKeySet(c.GetJSONWebKeys()),
-		TokenEndpointAuthSigningAlg: c.GetTokenEndpointAuthSigningAlgorithm(),
+		JWKS:                        oauth2jose.FromProviderKeySet(c.GetJSONWebKeys()),
+		TokenEndpointAuthSigningAlg: c.GetTokenEndpointAuthSigningAlg(),
 	}, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT)
 }
 

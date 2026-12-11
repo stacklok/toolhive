@@ -17,12 +17,12 @@ import (
 	"testing"
 	"time"
 
+	providerjose "authelia.com/provider/jose"
+	"authelia.com/provider/oauth2"
+	fositestorage "authelia.com/provider/oauth2/storage"
 	"github.com/alicebob/miniredis/v2"
-	josev3 "github.com/go-jose/go-jose/v3"
 	josev4 "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
-	fositestorage "github.com/ory/fosite/storage"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,24 +43,24 @@ const (
 // registeringStore is the fosite storage plus the client registration the
 // memory backend offers.
 type registeringStore interface {
-	fosite.Storage
-	RegisterClient(context.Context, fosite.Client) error
+	oauth2.Storage
+	RegisterClient(context.Context, oauth2.Client) error
 }
 
 // newAssertionProvider builds the provider through NewAuthorizationServer over
 // a real backend holding a private_key_jwt client, and returns the key that
 // signs for it.
-func newAssertionProvider(t *testing.T, store registeringStore) (*fosite.Fosite, *ecdsa.PrivateKey) {
+func newAssertionProvider(t *testing.T, store registeringStore) (*oauth2.Fosite, *ecdsa.PrivateKey) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, store.RegisterClient(context.Background(), &fosite.DefaultOpenIDConnectClient{
-		DefaultClient: &fosite.DefaultClient{ID: e2eClientID},
-		JSONWebKeys: &josev3.JSONWebKeySet{Keys: []josev3.JSONWebKey{{
+	require.NoError(t, store.RegisterClient(context.Background(), &oauth2.DefaultJARClient{
+		DefaultClient: &oauth2.DefaultClient{ID: e2eClientID},
+		JSONWebKeys: &providerjose.JSONWebKeySet{Keys: []providerjose.JSONWebKey{{
 			Key: &key.PublicKey, KeyID: e2eKeyID, Use: "sig", Algorithm: "ES256",
 		}}},
-		TokenEndpointAuthMethod:           "private_key_jwt",
-		TokenEndpointAuthSigningAlgorithm: "ES256",
+		TokenEndpointAuthMethod:     "private_key_jwt",
+		TokenEndpointAuthSigningAlg: "ES256",
 	}))
 
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -78,7 +78,7 @@ func newAssertionProvider(t *testing.T, store registeringStore) (*fosite.Fosite,
 	require.NoError(t, err)
 	provider, err := server.NewAuthorizationServer(config, store, nil)
 	require.NoError(t, err)
-	fositeProvider, ok := provider.(*fosite.Fosite)
+	fositeProvider, ok := provider.(*oauth2.Fosite)
 	require.True(t, ok)
 	return fositeProvider, key
 }
@@ -96,26 +96,26 @@ func signE2EAssertion(t *testing.T, key *ecdsa.PrivateKey, jti string, exp any) 
 	return token
 }
 
-func authenticate(provider *fosite.Fosite, assertion string) error {
+func authenticate(provider *oauth2.Fosite, assertion string) error {
 	form := url.Values{
 		"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
 		"client_assertion":      {assertion},
 	}
 	req := httptest.NewRequest(http.MethodPost, e2eTokenURL, strings.NewReader(form.Encode()))
-	_, err := provider.AuthenticateClient(context.Background(), req, form)
+	_, _, err := provider.AuthenticateClient(context.Background(), req, form)
 	return err
 }
 
 // requireAuthenticatesOnce proves the assertion authenticates the first time
 // and that its replay is refused because the jti is known.
-func requireAuthenticatesOnce(t *testing.T, provider *fosite.Fosite, assertion string) {
+func requireAuthenticatesOnce(t *testing.T, provider *oauth2.Fosite, assertion string) {
 	t.Helper()
 	require.NoError(t, authenticate(provider, assertion), "first use")
 
 	err := authenticate(provider, assertion)
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr, "replay")
-	assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+	assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 	assert.Contains(t, rfcErr.HintField, "MUST only be used once")
 }
 
@@ -164,7 +164,7 @@ type fositeMemoryStore struct {
 	*fositestorage.MemoryStore
 }
 
-func (s fositeMemoryStore) RegisterClient(_ context.Context, c fosite.Client) error {
+func (s fositeMemoryStore) RegisterClient(_ context.Context, c oauth2.Client) error {
 	s.Clients[c.GetID()] = c
 	return nil
 }
@@ -205,9 +205,9 @@ func TestClientAssertionExpiry_ReplayOnStoreKeepingUntilTheGivenDeadline(t *test
 
 func requireReplayRefused(t *testing.T, err error, attempt int) {
 	t.Helper()
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr, "replay %d", attempt)
-	assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField, "replay %d", attempt)
+	assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField, "replay %d", attempt)
 	assert.Contains(t, rfcErr.HintField, "MUST only be used once", "replay %d", attempt)
 }
 
@@ -218,7 +218,7 @@ type countingAssertionStore struct {
 	setCalls atomic.Int32
 }
 
-func (s *countingAssertionStore) SetClientAssertionJWT(context.Context, string, time.Time) error {
+func (s *countingAssertionStore) SetClientAssertionJWT(context.Context, string, string, time.Time) error {
 	s.setCalls.Add(1)
 	return nil
 }
@@ -236,16 +236,16 @@ func TestClientAssertionExpiry_ProviderWrapsStore(t *testing.T) {
 	assertion := signE2EAssertion(t, key, "jti-wired", int64(0))
 	err := authenticate(provider, assertion)
 
-	var rfcErr *fosite.RFC6749Error
+	var rfcErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfcErr)
-	assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+	assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 	assert.Contains(t, rfcErr.HintField, "has expired or has no 'exp'")
 	assert.Zero(t, backend.setCalls.Load(), "the backend must not see a refused marker")
 
 	// The reservation ClientAssertionJWTValid took makes the jti known.
 	err = authenticate(provider, assertion)
 	require.ErrorAs(t, err, &rfcErr)
-	assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+	assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 	assert.Zero(t, backend.setCalls.Load(), "the replay must not reach the backend")
 
 	require.NoError(t, authenticate(provider, signE2EAssertion(t, key, "jti-ok", time.Now().Add(time.Minute).Unix())))

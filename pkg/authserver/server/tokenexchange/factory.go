@@ -10,8 +10,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -146,7 +146,7 @@ func FactoryWithSharedTrustedIssuerValidator(
 	if len(resolved.clientAccessTokenLifespans) > 0 {
 		return nil, errors.New("tokenexchange: per-client access token lifespans apply to ID-JAG redemption only")
 	}
-	return func(config *server.AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error) {
+	return func(config *server.AuthorizationServerConfig, storage oauth2.Storage, strategy any) (any, error) {
 		selfValidator, err := NewSelfIssuedTokenValidator(config.PublicJWKS(), config.GetAccessTokenIssuer(), config.AllowedAudiences)
 		if err != nil {
 			return nil, fmt.Errorf("tokenexchange: failed to create subject token validator: %w", err)
@@ -164,19 +164,19 @@ func FactoryWithSharedTrustedIssuerValidator(
 			return selfValidator
 		}()
 
-		// Use the embedded *fosite.Config for HandleHelper and handlerConfig
+		// Use the embedded *oauth2.Config for HandleHelper and handlerConfig
 		// because AuthorizationServerConfig shadows GetAccessTokenLifespan() without
-		// a context parameter, which doesn't satisfy fosite's provider interfaces.
-		atStrategy, ok := strategy.(oauth2.AccessTokenStrategy)
+		// a context parameter, which doesn't satisfy oauth2's provider interfaces.
+		atStrategy, ok := strategy.(hoauth2.AccessTokenStrategy)
 		if !ok {
-			return nil, fmt.Errorf("tokenexchange: strategy does not implement oauth2.AccessTokenStrategy (got %T)", strategy)
+			return nil, fmt.Errorf("tokenexchange: strategy does not implement hoauth2.AccessTokenStrategy (got %T)", strategy)
 		}
-		atStorage, ok := storage.(oauth2.AccessTokenStorage)
+		atStorage, ok := storage.(hoauth2.AccessTokenStorage)
 		if !ok {
-			return nil, fmt.Errorf("tokenexchange: storage does not implement oauth2.AccessTokenStorage (got %T)", storage)
+			return nil, fmt.Errorf("tokenexchange: storage does not implement hoauth2.AccessTokenStorage (got %T)", storage)
 		}
 		return &Handler{
-			HandleHelper: &oauth2.HandleHelper{
+			HandleHelper: &hoauth2.HandleHelper{
 				AccessTokenStrategy: atStrategy,
 				AccessTokenStorage:  atStorage,
 				Config:              config.Config,

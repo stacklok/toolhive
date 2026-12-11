@@ -36,7 +36,7 @@ func splitHostServer(t *testing.T, h *Handler) (*httptest.Server, string) {
 	t.Cleanup(srv.Close)
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
 	browserBase := fmt.Sprintf("http://localhost:%d", port)
-	h.config.AccessTokenIssuer = srv.URL
+	h.config.Issuer = srv.URL
 	h.config.AuthorizationEndpointBaseURL = browserBase
 	return srv, browserBase
 }
@@ -123,7 +123,7 @@ func TestAuthorizeFlow_CookieJar_BrowserFacingHostReachesCallback(t *testing.T) 
 		"redirect_uri":          {testAuthRedirectURI},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 		"scope":                 {"openid"},
 	}

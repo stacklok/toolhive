@@ -5,22 +5,26 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
+	oauth2jwt "authelia.com/provider/oauth2/token/jwt"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // clientAssertionSigningAlgorithms are the algorithms a private_key_jwt
-// client may register, which are the ones fosite verifies.
+// client may register, which are the ones the OAuth2 provider verifies.
 var clientAssertionSigningAlgorithms = func() []jose.SignatureAlgorithm {
 	supported := servercrypto.SupportedClientKeyAlgorithms()
 	algs := make([]jose.SignatureAlgorithm, len(supported))
@@ -30,93 +34,91 @@ var clientAssertionSigningAlgorithms = func() []jose.SignatureAlgorithm {
 	return algs
 }()
 
-// clientAssertionAudienceConfig overrides the token URLs fosite accepts as the
-// audience of a client assertion. fosite reads them only when authenticating
-// clients; every other Configurator method comes from the embedded config.
-type clientAssertionAudienceConfig struct {
-	*fosite.Config
-	tokenURLs []string
-}
-
-func (c clientAssertionAudienceConfig) GetTokenURLs(context.Context) []string {
-	return c.tokenURLs
-}
-
-// newClientAssertionAudienceConfig wraps config so that fosite accepts the
-// issuer, and nothing else, as the audience of a client assertion. fosite does
-// not accept the issuer on its own, so it is handed over as a token URL. RFC
-// 10070 section 4 requires the issuer identifier as the sole aud value and
-// forbids the token endpoint URL.
-func newClientAssertionAudienceConfig(config *fosite.Config) clientAssertionAudienceConfig {
-	return clientAssertionAudienceConfig{
-		Config:    config,
-		tokenURLs: []string{config.AccessTokenIssuer},
-	}
-}
-
-// clientAssertionStore is the part of fosite.Storage that the clock skew
-// fallback uses to finish what fosite's strategy would have done. The store
+// clientAssertionStore is the part of oauth2.Storage that the clock skew
+// fallback uses to finish what the default strategy would have done. The store
 // must be the clientAssertionExpiryStore, so that the marker it records gets the
-// same retention as one fosite records.
+// same retention as one the default strategy records.
 type clientAssertionStore interface {
-	GetClient(ctx context.Context, id string) (fosite.Client, error)
-	ClientAssertionJWTValid(ctx context.Context, jti string) error
-	SetClientAssertionJWT(ctx context.Context, jti string, exp time.Time) error
+	GetClient(ctx context.Context, id string) (oauth2.Client, error)
+	ClientAssertionJWTValid(ctx context.Context, clientID, jti string) error
+	SetClientAssertionJWT(ctx context.Context, clientID, jti string, exp time.Time) error
+}
+
+type clientAssertionAudienceStrategy struct {
+	next   oauth2.ClientAuthenticationStrategy
+	issuer string
 }
 
 // newClientAssertionAudienceStrategy refuses a private_key_jwt client
 // assertion whose aud is not issuer and nothing else, before next runs. The
 // issuer may be sent as a string or as a one-element array, which RFC 7519
-// section 4.1.3 and RFC 10070 both allow. fosite only checks that aud contains
-// an accepted value, so without this an array such as [issuer, "other"] would
-// pass. The refusal comes before any client lookup, so such an assertion costs
+// section 4.1.3 and RFC 10070 both allow. Checking aud up front rejects
+// disallowed audiences before any client lookup, so such an assertion costs
 // no lookup and does not use up its jti.
 //
-// It applies to every strategy below it, fosite's own or one the caller
+// It applies to every strategy below it, the provider's own or one the caller
 // supplied, the same way the JWS guard does. The clock skew recovery does not
 // check aud itself and relies on this strategy sitting above it.
 //
 // An assertion that go-jose v4 cannot read is refused as well, instead of being
-// left to next. fosite parses with go-jose v3, which strips spaces and tabs and
-// trims base64 padding where v4 does not, so a token v4 rejects can still be
-// read and verified by fosite, with an aud array this check never saw.
-// Conforming clients send the canonical compact form and are not affected. The
-// claims are read without verifying the signature, which is safe because the
-// result can only refuse. The JWS guard above this strategy has already
-// screened the assertion.
+// left to next. Conforming clients send the canonical compact form and are not
+// affected. The claims are read without verifying the signature, which is safe
+// because the result can only refuse. The JWS guard above this strategy has
+// already screened the assertion.
 //
 // A refusal is logged at WARN on purpose: it is a request shape that older
 // releases accepted, and operators need to see why such a client now fails.
 func newClientAssertionAudienceStrategy(
-	next fosite.ClientAuthenticationStrategy,
+	next oauth2.ClientAuthenticationStrategy,
 	issuer string,
-) fosite.ClientAuthenticationStrategy {
-	return func(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-		if !isPrivateKeyJWTRequest(form) {
-			return next(ctx, r, form)
-		}
-		if reason, err := checkClientAssertionAudience(form.Get("client_assertion"), issuer); err != nil {
-			slog.Warn("refused client assertion", "reason", reason, "client_id", form.Get("client_id"))
-			return nil, err
-		}
-		return next(ctx, r, form)
+) oauth2.ClientAuthenticationStrategy {
+	return &clientAssertionAudienceStrategy{next: next, issuer: issuer}
+}
+
+func (s *clientAssertionAudienceStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.next.AuthMethodsSupported(ctx)
+}
+
+func (s *clientAssertionAudienceStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	if !isPrivateKeyJWTRequest(form) {
+		return s.next.AuthenticateClient(ctx, r, form, strategy)
 	}
+	if reason, err := checkClientAssertionAudience(form.Get("client_assertion"), s.issuer); err != nil {
+		slog.Warn("refused client assertion", "reason", reason, "client_id", form.Get("client_id"))
+		return nil, "", err
+	}
+	return s.next.AuthenticateClient(ctx, r, form, strategy)
+}
+
+type clientAssertionClockSkewStrategy struct {
+	next              oauth2.ClientAuthenticationStrategy
+	store             clientAssertionStore
+	now               func() time.Time
+	recoverTimeErrors bool
 }
 
 // newClientAssertionClockSkewStrategy lets a private_key_jwt client assertion
 // whose exp, iat or nbf is within clientAssertionClockSkew of now authenticate.
-// fosite offers no leeway setting, and its jwt.TimeFunc is a process-wide
-// variable, so fosite stays the validator and this wrapper only recovers from
-// its time errors. It must sit below newClientAssertionAudienceStrategy, which
-// checks aud for the recovery.
+// Authelia's provider-level JWTClockSkew is disabled (-1) so this wrapper
+// enforces the exact clientAssertionClockSkew window uniformly across exp, nbf
+// and iat while keeping the provider as the primary cryptographic validator. It
+// must sit below newClientAssertionAudienceStrategy, which checks aud for the
+// recovery.
 //
-// recoverTimeErrors turns the recovery on. Only fosite's own strategy may have
-// it, because the recovery relies on fosite verifying the signature before it
-// validates the claims. A caller-supplied strategy has no such guarantee, so
-// with recoverTimeErrors false its time errors are returned unchanged.
+// recoverTimeErrors turns the recovery on. Only the provider's default strategy
+// may have it, because the recovery relies on Authelia's validation order:
+// Decode(..., WithClient) verifies the signature against the client's JWKS
+// before Claims.Valid checks exp/iat/nbf (which in turn runs before token.Valid
+// checks header alg/typ and RFC 8725 §3.12 claims). A caller-supplied strategy
+// has no such guarantee, so with recoverTimeErrors false its time errors are
+// returned unchanged. TestClientAssertionClockSkew_ProviderOrder pins that
+// ordering so a provider upgrade that checks claims before verifying signatures
+// fails tests immediately.
 //
-// An assertion that fosite accepts on its own is not inspected here. Its exp
-// is judged where its replay marker is recorded (ValidateClientAssertionExp).
+// An assertion that the provider accepts on its own is not inspected here. Its
+// exp is judged where its replay marker is recorded (ValidateClientAssertionExp).
 //
 // It must sit inside newClientAssertionErrorStrategy, so that a storage failure
 // recorded during the fallback's own jti check still surfaces as server_error.
@@ -126,40 +128,56 @@ func newClientAssertionAudienceStrategy(
 // exp bounds a token this server issues. A missing iat is treated as now,
 // because iat is optional (RFC 7523 section 3, OIDC Core section 9).
 func newClientAssertionClockSkewStrategy(
-	next fosite.ClientAuthenticationStrategy,
+	next oauth2.ClientAuthenticationStrategy,
 	store clientAssertionStore,
 	now func() time.Time,
 	recoverTimeErrors bool,
-) fosite.ClientAuthenticationStrategy {
-	return func(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-		if !isPrivateKeyJWTRequest(form) {
-			return next(ctx, r, form)
-		}
-		assertion := form.Get("client_assertion")
-
-		client, err := next(ctx, r, form)
-		if err == nil {
-			return client, nil
-		}
-		if !recoverTimeErrors || !isClientAssertionTimeError(err) {
-			return client, err
-		}
-		// fosite verifies the signature before it validates the claims
-		// (jwt.ParseWithClaims), and its key lookup has already required the
-		// client, its private_key_jwt method, the pinned algorithm and a
-		// registered key. A time error therefore means the signature is valid,
-		// so the claims can be read without verifying them again. Tests pin
-		// this order, because a different order in a later fosite release
-		// would make these claims untrusted.
-		return recoverSkewedClientAssertion(ctx, store, form, assertion, now, err)
+) oauth2.ClientAuthenticationStrategy {
+	return &clientAssertionClockSkewStrategy{
+		next:              next,
+		store:             store,
+		now:               now,
+		recoverTimeErrors: recoverTimeErrors,
 	}
 }
 
-// recoverSkewedClientAssertion repeats the checks fosite stopped before, with
-// the clock skew applied. fositeErr is fosite's time error, which describes a
-// refusal on a claim outside the skew margin. A SetClientAssertionJWT error is
-// returned unchanged. A GetClient error is refused as invalid_client. A storage
-// failure while checking the jti is refused as invalid_client here, and becomes
+func (s *clientAssertionClockSkewStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.next.AuthMethodsSupported(ctx)
+}
+
+func (s *clientAssertionClockSkewStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	if !isPrivateKeyJWTRequest(form) {
+		return s.next.AuthenticateClient(ctx, r, form, strategy)
+	}
+	assertion := form.Get("client_assertion")
+
+	client, method, err := s.next.AuthenticateClient(ctx, r, form, strategy)
+	if err == nil {
+		return client, method, nil
+	}
+	if !s.recoverTimeErrors || !isClientAssertionTimeError(err) {
+		return client, method, err
+	}
+	// Authelia verifies the JWS signature in Decode(..., WithClient) before
+	// Claims.Valid validates exp/iat/nbf. A time error therefore means the
+	// signature is valid, so the claims can be inspected without re-verifying
+	// the signature. TestClientAssertionClockSkew_ProviderOrder pins this order.
+	recovered, recErr := recoverSkewedClientAssertion(ctx, s.store, form, assertion, s.now, err)
+	if recErr != nil {
+		return nil, "", recErr
+	}
+	return recovered, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, nil
+}
+
+// recoverSkewedClientAssertion repeats the checks Authelia stopped before
+// (header alg/typ, RFC 8725 §3.12 request-object claim refusal, client auth
+// method, iss/sub/jti, and replay protection), with clientAssertionClockSkew
+// applied. providerErr is the provider's time error, returned when a claim
+// falls outside the skew margin. A SetClientAssertionJWT error is returned
+// unchanged. A GetClient error is refused as invalid_client. A storage failure
+// while checking the jti is refused as invalid_client here, and becomes
 // server_error in newClientAssertionErrorStrategy, which reads the failure the
 // backend recorded. aud is not checked here: newClientAssertionAudienceStrategy,
 // which sits above the clock skew strategy, has already required it to be the
@@ -170,63 +188,126 @@ func recoverSkewedClientAssertion(
 	form url.Values,
 	assertion string,
 	now func() time.Time,
-	fositeErr error,
-) (fosite.Client, error) {
+	providerErr error,
+) (oauth2.Client, error) {
 	clientID := form.Get("client_id")
-	refuse := func(reason string, err error) (fosite.Client, error) {
+	refuse := func(reason string, err error) (oauth2.Client, error) {
 		slog.Debug("client assertion refused after clock skew check", "reason", reason, "client_id", clientID)
 		return nil, err
 	}
 
-	claims, ok := parseVerifiedClientAssertionClaims(assertion)
+	parsedAssertion, ok := parseVerifiedClientAssertion(assertion)
 	if !ok {
 		return refuse("claims unreadable", errClientAssertionUnreadable())
 	}
-	if clientID == "" {
-		clientID = claims.Subject
-	}
-	if reason, refusalErr := checkClientAssertionTimes(claims, now(), fositeErr); reason != "" {
+	if reason, refusalErr := checkClientAssertionHeaderAndClaims(parsedAssertion); reason != "" {
 		return refuse(reason, refusalErr)
 	}
-	if reason, refusalErr := checkClientAssertionIdentity(claims, clientID); reason != "" {
+	if clientID == "" {
+		clientID = parsedAssertion.claims.Subject
+	}
+	if reason, refusalErr := checkClientAssertionIdentity(parsedAssertion.claims, clientID); reason != "" {
 		return refuse(reason, refusalErr)
 	}
 
-	// Look the client up before reserving the jti, so a failed lookup does not
-	// burn it. fosite read the client too, and the record could have changed
-	// since, so the auth method is checked again. The key and the algorithm pin
-	// are not: fosite verified the signature against them on its own read.
 	client, err := store.GetClient(ctx, clientID)
 	if err != nil {
-		return refuse("client lookup failed", fosite.ErrInvalidClient.WithWrap(err).WithDebug(err.Error()))
+		return refuse("client lookup failed", oauth2.ErrInvalidClient.WithWrap(err).WithDebug(err.Error()))
 	}
-	oidcClient, ok := client.(fosite.OpenIDConnectClient)
-	if !ok || oidcClient.GetTokenEndpointAuthMethod() != "private_key_jwt" {
-		return refuse("client no longer uses private_key_jwt", fosite.ErrInvalidClient.WithHint(
-			"The requested OAuth 2.0 Client does not support client authentication method 'private_key_jwt'."))
+	if reason, refusalErr := checkClientAssertionAuthPolicy(client, parsedAssertion.alg); reason != "" {
+		return refuse(reason, refusalErr)
+	}
+	if reason, refusalErr := checkClientAssertionTimes(parsedAssertion.claims, now(), providerErr); reason != "" {
+		return refuse(reason, refusalErr)
 	}
 
-	if err := store.ClientAssertionJWTValid(ctx, claims.ID); err != nil {
-		if errors.Is(err, fosite.ErrJTIKnown) {
-			return refuse("jti already used", fosite.ErrInvalidClient.WithHint(
+	if err := store.ClientAssertionJWTValid(ctx, clientID, parsedAssertion.claims.ID); err != nil {
+		if errors.Is(err, oauth2.ErrJTIKnown) {
+			return refuse("jti already used", oauth2.ErrInvalidClient.WithHint(
 				"Claim 'jti' from 'client_assertion' MUST only be used once."))
 		}
-		return refuse("jti invalid", fosite.ErrInvalidClient.WithHint(
+		return refuse("jti invalid", oauth2.ErrInvalidClient.WithHint(
 			"The 'jti' claim of the 'client_assertion' is invalid."))
 	}
-	// The client lookup and the jti check can take long, so the time claims are
-	// judged again with a fresh clock read. The replay marker of a consumed
-	// assertion outlives the margin by only clientAssertionReplayGrace. If it
-	// expired while this request was waiting, the reservation above succeeded as
-	// if the jti were new, but this read is then past the margin and refuses the
-	// request. Nothing is recorded for a refused assertion.
-	if clientAssertionTimesAcceptable(claims, now()) != assertionTimesOK {
-		return refuse("time claims out of range after the jti check", fositeErr)
+	if clientAssertionTimesAcceptable(parsedAssertion.claims, now()) != assertionTimesOK {
+		return refuse("time claims out of range after the jti check", providerErr)
 	}
-	if err := store.SetClientAssertionJWT(ctx, claims.ID, claims.Expiry.Time()); err != nil {
+	if err := store.SetClientAssertionJWT(
+		ctx, clientID, parsedAssertion.claims.ID, parsedAssertion.claims.Expiry.Time(),
+	); err != nil {
 		return nil, err
 	}
 	return client, nil
+}
+
+// verifiedClientAssertion holds the parsed header and claims of a client
+// assertion whose signature the OAuth2 provider has already verified.
+type verifiedClientAssertion struct {
+	claims    jwt.Claims
+	rawClaims map[string]any
+	alg       string
+	rawTyp    any
+	hasTyp    bool
+}
+
+// disallowedClientAssertionRequestClaims are authorization-request and CIBA
+// claims that RFC 8725 §3.12 and RFC 9101 §10.8 forbid in client assertions,
+// mirroring Authelia's doAuthenticateAssertionParseAssertionJWTBearer.
+var disallowedClientAssertionRequestClaims = []string{
+	"response_type",
+	"login_hint",
+	"login_hint_token",
+	"id_token_hint",
+}
+
+// checkClientAssertionHeaderAndClaims mirrors the post-Claims.Valid checks that
+// Authelia performs on non-skewed assertions: RFC 8725 §3.12 request-object
+// claim refusal and JWS typ allowlisting via oauth2jwt.IsTokenType (absent typ
+// is allowed; a present typ — including "" or JSON null — must match
+// "client-authentication+jwt" or "JWT" per RFC 7515 §4.1.9). Authelia's
+// ValidateKeyID check is omitted here because TokenEndpointClientAuthStrategy
+// never pins a single kid (GetAuthSigningKeyID always returns "") and Decode
+// already resolved the assertion's kid against the client's JWKS.
+func checkClientAssertionHeaderAndClaims(a verifiedClientAssertion) (string, error) {
+	for _, claim := range disallowedClientAssertionRequestClaims {
+		if _, present := a.rawClaims[claim]; present {
+			return "disallowed authorization request claim", oauth2.ErrInvalidClient.WithHint(
+				"The client assertion is not valid.")
+		}
+	}
+	if a.hasTyp && !oauth2jwt.IsTokenType(
+		a.rawTyp,
+		oauth2jwt.JSONWebTokenTypeClientAuthentication,
+		oauth2jwt.JSONWebTokenTypeJWT,
+	) {
+		return "unsupported typ header", oauth2.ErrInvalidClient.WithHint(
+			"The 'client_assertion' header 'typ' is not supported.")
+	}
+	return "", nil
+}
+
+// checkClientAssertionAuthPolicy verifies that client supports private_key_jwt
+// and that the assertion's JWS alg matches any registered signing algorithm.
+// Authelia validates JWT time claims before validating the JWS header's alg
+// against token_endpoint_auth_signing_alg, so the clock-skew recovery path
+// must enforce both checks itself.
+func checkClientAssertionAuthPolicy(client oauth2.Client, alg string) (string, error) {
+	authClient, ok := client.(oauth2.AuthenticationMethodClient)
+	if !ok || authClient.GetTokenEndpointAuthMethod() != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
+		if ok && authClient.GetTokenEndpointAuthMethod() != "" {
+			return "client no longer uses private_key_jwt", oauth2.ErrInvalidClient.WithHintf(
+				"The requested OAuth 2.0 Client only supports client authentication method '%s', not 'private_key_jwt'.",
+				authClient.GetTokenEndpointAuthMethod())
+		}
+		return "client no longer uses private_key_jwt", oauth2.ErrInvalidClient.WithHint(
+			"The requested OAuth 2.0 Client does not support client authentication method 'private_key_jwt'.")
+	}
+	if expectedAlg := authClient.GetTokenEndpointAuthSigningAlg(); expectedAlg != "" && alg != expectedAlg {
+		return "signing algorithm mismatch", oauth2.ErrInvalidClient.WithHintf(
+			"The OAuth 2.0 Client enforces signing algorithm '%s' but the 'client_assertion' was signed with '%s'.",
+			expectedAlg, alg)
+	}
+	return "", nil
 }
 
 // checkClientAssertionTimes judges the time claims before the jti is reserved,
@@ -251,12 +332,12 @@ func checkClientAssertionTimes(claims jwt.Claims, now time.Time, fositeErr error
 
 // errClientAssertionExpBeforeIAT is the refusal for an exp that is before iat.
 func errClientAssertionExpBeforeIAT() error {
-	return fosite.ErrInvalidClient.WithHint("The 'client_assertion' must not have an 'exp' before its 'iat'.")
+	return oauth2.ErrInvalidClient.WithHint("The 'client_assertion' must not have an 'exp' before its 'iat'.")
 }
 
 // errClientAssertionUnreadable is the refusal for claims that cannot be read.
 func errClientAssertionUnreadable() error {
-	return fosite.ErrInvalidClient.WithHint("The 'client_assertion' claims could not be read.")
+	return oauth2.ErrInvalidClient.WithHint("The 'client_assertion' claims could not be read.")
 }
 
 // checkClientAssertionIdentity checks iss, sub and jti against what fosite
@@ -265,15 +346,15 @@ func errClientAssertionUnreadable() error {
 // fine.
 func checkClientAssertionIdentity(claims jwt.Claims, clientID string) (string, error) {
 	if clientID == "" || claims.Issuer != clientID {
-		return "iss does not match the client", fosite.ErrInvalidClient.WithHint(
+		return "iss does not match the client", oauth2.ErrInvalidClient.WithHint(
 			"Claim 'iss' from 'client_assertion' must match the 'client_id' of the OAuth 2.0 Client.")
 	}
 	if claims.Subject != clientID {
-		return "sub does not match the client", fosite.ErrInvalidClient.WithHint(
+		return "sub does not match the client", oauth2.ErrInvalidClient.WithHint(
 			"Claim 'sub' from 'client_assertion' must match the 'client_id' of the OAuth 2.0 Client.")
 	}
 	if claims.ID == "" {
-		return "jti missing", fosite.ErrInvalidClient.WithHint(
+		return "jti missing", oauth2.ErrInvalidClient.WithHint(
 			"Claim 'jti' from 'client_assertion' must be set but is not.")
 	}
 	return "", nil
@@ -282,7 +363,7 @@ func checkClientAssertionIdentity(claims jwt.Claims, clientID string) (string, e
 // errClientAssertionAudience is the refusal for an aud that is not the issuer
 // and nothing else.
 func errClientAssertionAudience(issuer string) error {
-	return fosite.ErrInvalidClient.WithHintf(
+	return oauth2.ErrInvalidClient.WithHintf(
 		"Claim 'audience' from 'client_assertion' must hold only the authorization server's issuer '%s'.", issuer)
 }
 
@@ -324,17 +405,42 @@ func soleAudience(raw json.RawMessage) (aud string, ok bool) {
 	return auds[0], true
 }
 
-// parseVerifiedClientAssertionClaims reads the claims of an assertion without
-// verifying the signature. Callers only pass assertions that fosite has
-// already verified. A check on claims that were not verified, which may only
-// refuse, belongs in checkClientAssertionAudience instead.
-func parseVerifiedClientAssertionClaims(assertion string) (jwt.Claims, bool) {
-	var claims jwt.Claims
+// parseVerifiedClientAssertion reads the header and claims of an assertion
+// without verifying the signature. Callers only pass assertions whose signature
+// the OAuth2 provider has already verified. A check on unverified claims, which
+// may only refuse, belongs in checkClientAssertionAudience instead.
+func parseVerifiedClientAssertion(assertion string) (verifiedClientAssertion, bool) {
+	var (
+		claims    jwt.Claims
+		rawClaims map[string]any
+	)
 	parsed, err := jwt.ParseSigned(assertion, clientAssertionSigningAlgorithms)
-	if err != nil || parsed.UnsafeClaimsWithoutVerification(&claims) != nil {
-		return jwt.Claims{}, false
+	if err != nil || len(parsed.Headers) == 0 ||
+		parsed.UnsafeClaimsWithoutVerification(&claims, &rawClaims) != nil {
+		return verifiedClientAssertion{}, false
 	}
-	return claims, true
+	// Decode the protected header directly so a present JSON null "typ" is not
+	// dropped by go-jose/v4's rawHeader.sanitized() helper.
+	rawHeaderPart, _, ok := strings.Cut(assertion, ".")
+	if !ok {
+		return verifiedClientAssertion{}, false
+	}
+	rawHeaderBytes, err := base64.RawURLEncoding.DecodeString(rawHeaderPart)
+	if err != nil {
+		return verifiedClientAssertion{}, false
+	}
+	var rawHeader map[string]any
+	if err := json.Unmarshal(rawHeaderBytes, &rawHeader); err != nil {
+		return verifiedClientAssertion{}, false
+	}
+	rawTyp, hasTyp := rawHeader[string(jose.HeaderType)]
+	return verifiedClientAssertion{
+		claims:    claims,
+		rawClaims: rawClaims,
+		alg:       parsed.Headers[0].Algorithm,
+		rawTyp:    rawTyp,
+		hasTyp:    hasTyp,
+	}, true
 }
 
 // assertionTimesVerdict is the result of clientAssertionTimesAcceptable.
@@ -352,10 +458,10 @@ const (
 
 // clientAssertionTimesAcceptable applies the exp, iat and nbf margins. exp
 // must be positive and not before iat. A non-positive iat or nbf counts as
-// absent, like in fosite. It compares whole seconds, like fosite, and never
-// adds to a claim, so a huge claim cannot overflow. A claim outside the margin
-// is reported before the exp and iat order. How far exp may be ahead of now is
-// not judged here but in ValidateClientAssertionExp.
+// absent. It compares whole seconds and never adds to a claim, so a huge claim
+// cannot overflow. A claim outside the margin is reported before the exp and
+// iat order. How far exp may be ahead of now is not judged here but in
+// ValidateClientAssertionExp.
 func clientAssertionTimesAcceptable(claims jwt.Claims, now time.Time) assertionTimesVerdict {
 	if claims.Expiry == nil {
 		return assertionTimesNoExp

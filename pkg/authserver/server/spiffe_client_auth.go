@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
@@ -64,7 +64,7 @@ var (
 type SPIFFEClientResolver func(
 	ctx context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
 	credentialExpiry time.Time,
-) (fosite.Client, error)
+) (oauth2.Client, error)
 
 // SPIFFEX509ClientMatcher reports whether clientID names an association that
 // enables spiffe_x509. This package cannot import the association registry.
@@ -76,34 +76,66 @@ type SPIFFEX509ClientMatcher func(clientID string) bool
 // which never falls back; otherwise the default strategy runs and a peer
 // certificate is transport identity only. Without a resolver everything goes to
 // the default strategy.
+type spiffeClientAuthenticationStrategy struct {
+	defaultStrategy  oauth2.ClientAuthenticationStrategy
+	issuer           string
+	jwtBundleSource  jwtbundle.Source
+	x509BundleSource x509bundle.Source
+	resolver         SPIFFEClientResolver
+	x509Client       SPIFFEX509ClientMatcher
+}
+
 func newSPIFFEClientAuthenticationStrategy(
-	defaultStrategy fosite.ClientAuthenticationStrategy,
+	defaultStrategy oauth2.ClientAuthenticationStrategy,
 	issuer string,
 	jwtBundleSource jwtbundle.Source,
 	x509BundleSource x509bundle.Source,
 	resolver SPIFFEClientResolver,
 	x509Client SPIFFEX509ClientMatcher,
-) fosite.ClientAuthenticationStrategy {
-	return func(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-		if resolver == nil {
-			return defaultStrategy(ctx, r, form)
-		}
-		// Check every value: form.Get would let a SPIFFE assertion type hidden
-		// behind an earlier value reach the default strategy. A duplicated
-		// client_assertion_type is rejected by authenticateSPIFFEJWTClient.
-		if slices.Contains(form["client_assertion_type"], spiffeauth.SPIFFEJWTAssertionType) {
-			return authenticateSPIFFEJWTClient(ctx, r, form, issuer, jwtBundleSource, resolver)
-		}
-		// Every client_id value is checked, so a duplicate naming an X.509
-		// association still reaches the exact-client_id check.
-		if x509Client != nil && slices.ContainsFunc(form["client_id"], x509Client) {
-			return authenticateSPIFFEX509Client(ctx, r, form, x509BundleSource, resolver)
-		}
-		if leafHasSPIFFEURI(r) {
-			slog.Debug("SPIFFE client certificate ignored as transport identity")
-		}
-		return defaultStrategy(ctx, r, form)
+) oauth2.ClientAuthenticationStrategy {
+	return &spiffeClientAuthenticationStrategy{
+		defaultStrategy:  defaultStrategy,
+		issuer:           issuer,
+		jwtBundleSource:  jwtBundleSource,
+		x509BundleSource: x509BundleSource,
+		resolver:         resolver,
+		x509Client:       x509Client,
 	}
+}
+
+func (s *spiffeClientAuthenticationStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.defaultStrategy.AuthMethodsSupported(ctx)
+}
+
+func (s *spiffeClientAuthenticationStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	if s.resolver == nil {
+		return s.defaultStrategy.AuthenticateClient(ctx, r, form, strategy)
+	}
+	// Check every value: form.Get would let a SPIFFE assertion type hidden
+	// behind an earlier value reach the default strategy. A duplicated
+	// client_assertion_type is rejected by authenticateSPIFFEJWTClient.
+	if slices.Contains(form["client_assertion_type"], spiffeauth.SPIFFEJWTAssertionType) {
+		client, err := authenticateSPIFFEJWTClient(ctx, r, form, s.issuer, s.jwtBundleSource, s.resolver)
+		if err != nil {
+			return nil, "", err
+		}
+		return client, string(spiffeauth.SPIFFEAuthenticationMethodJWT), nil
+	}
+	// Every client_id value is checked, so a duplicate naming an X.509
+	// association still reaches the exact-client_id check.
+	if s.x509Client != nil && slices.ContainsFunc(form["client_id"], s.x509Client) {
+		client, err := authenticateSPIFFEX509Client(ctx, r, form, s.x509BundleSource, s.resolver)
+		if err != nil {
+			return nil, "", err
+		}
+		return client, string(spiffeauth.SPIFFEAuthenticationMethodX509), nil
+	}
+	if leafHasSPIFFEURI(r) {
+		slog.Debug("SPIFFE client certificate ignored as transport identity")
+	}
+	return s.defaultStrategy.AuthenticateClient(ctx, r, form, strategy)
 }
 
 // leafHasSPIFFEURI reports whether the request arrived on a TLS connection whose
@@ -133,7 +165,7 @@ func authenticateSPIFFEX509Client(
 	form url.Values,
 	source x509bundle.Source,
 	resolver SPIFFEClientResolver,
-) (fosite.Client, error) {
+) (oauth2.Client, error) {
 	// client_id is deliberately required on this arm (RFC 8705 §2: the client
 	// includes client_id with mTLS client authentication), unlike the JWT arm,
 	// where the resolver can derive the client from the verified SVID. Routing
@@ -143,18 +175,18 @@ func authenticateSPIFFEX509Client(
 	if !ok {
 		slog.Debug("SPIFFE X.509 client authentication rejected",
 			"stage", "ambiguous client_id")
-		return nil, fosite.ErrInvalidRequest
+		return nil, oauth2.ErrInvalidRequest
 	}
 	if rejectedSPIFFEX509Request(r, form) {
 		slog.Debug("SPIFFE X.509 client authentication rejected",
 			"stage", "mixed credentials", "client_id", clientID)
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	verifiedID, credentialExpiry, err := verifySPIFFEX509(r, source)
 	if err != nil {
 		slog.Debug("SPIFFE X.509 client authentication rejected",
 			"stage", "certificate verification", "error", err, "client_id", clientID)
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	client, err := resolver(
 		ctx, verifiedID.String(), clientID, spiffeauth.SPIFFEAuthenticationMethodX509, credentialExpiry,
@@ -162,7 +194,7 @@ func authenticateSPIFFEX509Client(
 	if !validResolvedSPIFFEClient(client, err, clientID) {
 		slog.Debug("SPIFFE X.509 client authentication rejected",
 			"stage", "resolver", "error", err, "client_id", clientID, "spiffe_id", verifiedID.String())
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	return client, nil
 }
@@ -277,51 +309,51 @@ func authenticateSPIFFEJWTClient(
 	issuer string,
 	jwtBundleSource jwtbundle.Source,
 	resolver SPIFFEClientResolver,
-) (fosite.Client, error) {
+) (oauth2.Client, error) {
 	assertionType, ok := exactNonEmptyFormValue(form, "client_assertion_type")
 	if !ok || assertionType != spiffeauth.SPIFFEJWTAssertionType {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "missing or ambiguous client_assertion_type")
-		return nil, fosite.ErrInvalidRequest
+		return nil, oauth2.ErrInvalidRequest
 	}
 	assertion, ok := exactNonEmptyFormValue(form, "client_assertion")
 	if !ok {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "missing or ambiguous client_assertion")
-		return nil, fosite.ErrInvalidRequest
+		return nil, oauth2.ErrInvalidRequest
 	}
 	clientID, ok := optionalExactNonEmptyFormValue(form, "client_id")
 	if !ok {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "ambiguous client_id")
-		return nil, fosite.ErrInvalidRequest
+		return nil, oauth2.ErrInvalidRequest
 	}
 	if rejectedSPIFFEJWTRequest(r, form, assertion) {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "mixed credentials or oversized assertion", "client_id", clientID)
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	if jwtBundleSource == nil {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "no JWT bundle source configured", "client_id", clientID)
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 
 	svid, err := jwtsvid.ParseAndValidate(assertion, jwtBundleSource, []string{issuer})
 	if err != nil {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "assertion verification", "error", err, "client_id", clientID)
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	if !validSPIFFEJWTIdentityClaims(svid, issuer) {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "audience claim", "client_id", clientID, "spiffe_id", svid.ID.String())
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	if svid.Expiry.After(time.Now().Add(maxSPIFFEJWTAssertionRemainingValidity)) {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "assertion lifetime exceeds limit", "client_id", clientID, "spiffe_id", svid.ID.String())
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	client, err := resolver(
 		ctx, svid.ID.String(), clientID, spiffeauth.SPIFFEAuthenticationMethodJWT, svid.Expiry,
@@ -329,7 +361,7 @@ func authenticateSPIFFEJWTClient(
 	if !validResolvedSPIFFEClient(client, err, clientID) {
 		slog.Debug("SPIFFE JWT-SVID client authentication rejected",
 			"stage", "resolver", "error", err, "client_id", clientID, "spiffe_id", svid.ID.String())
-		return nil, fosite.ErrInvalidClient
+		return nil, oauth2.ErrInvalidClient
 	}
 	return client, nil
 }
@@ -342,7 +374,7 @@ func validSPIFFEJWTIdentityClaims(svid *jwtsvid.SVID, audience string) bool {
 	return svid != nil && len(svid.Audience) == 1 && svid.Audience[0] == audience
 }
 
-func validResolvedSPIFFEClient(client fosite.Client, err error, requestedClientID string) bool {
+func validResolvedSPIFFEClient(client oauth2.Client, err error, requestedClientID string) bool {
 	return err == nil && client != nil && (requestedClientID == "" || client.GetID() == requestedClientID)
 }
 

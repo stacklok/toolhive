@@ -344,7 +344,7 @@ func TestRefreshTokenCarryForward_UserKeyedStorage(t *testing.T) {
 						internalState := testInternalState
 						pending := &storage.PendingAuthorization{
 							ClientID: testAuthClientID, RedirectURI: testAuthRedirectURI, State: "client-state",
-							PKCEChallenge: "challenge123", PKCEMethod: "S256", Scopes: []string{"openid"},
+							PKCEChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", PKCEMethod: "S256", Scopes: []string{"openid"},
 							InternalState:        internalState,
 							UpstreamPKCEVerifier: "verifier-1234567890123456789012345678",
 							SessionID:            newSessionID, UpstreamProviderName: providerName, CreatedAt: time.Now(),

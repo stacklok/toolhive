@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
 	"github.com/stretchr/testify/assert"
@@ -35,7 +35,7 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 	certificate, source := newTestX509SVID(t, spiffeID, func(template *x509.Certificate) {
 		template.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 	})
-	resolvedClient := &fosite.DefaultClient{ID: "spiffe-client"}
+	resolvedClient := &oauth2.DefaultClient{ID: "spiffe-client"}
 
 	tests := []struct {
 		name             string
@@ -44,7 +44,7 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 		certificate      *x509.Certificate
 		source           x509bundle.Source
 		resolve          SPIFFEClientResolver
-		wantClient       fosite.Client
+		wantClient       oauth2.Client
 		wantErrIs        error
 		wantResolverCall bool
 	}{
@@ -53,7 +53,7 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			form:        url.Values{"client_id": {"spiffe-client"}},
 			certificate: certificate,
 			source:      source,
-			resolve: func(_ context.Context, identity, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (fosite.Client, error) {
+			resolve: func(_ context.Context, identity, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (oauth2.Client, error) {
 				assert.Equal(t, certificate.NotAfter, expiry, "the leaf's NotAfter is the credential expiry")
 				assert.Equal(t, spiffeID.String(), identity)
 				assert.Equal(t, "spiffe-client", clientID)
@@ -67,24 +67,24 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			name:      "missing client certificate fails closed",
 			form:      url.Values{"client_id": {"spiffe-client"}},
 			source:    source,
-			wantErrIs: fosite.ErrInvalidClient,
+			wantErrIs: oauth2.ErrInvalidClient,
 		},
 		{
 			name:        "duplicated client ID fails closed",
 			form:        url.Values{"client_id": {"spiffe-client", "spiffe-client"}},
 			certificate: certificate,
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidRequest,
+			wantErrIs:   oauth2.ErrInvalidRequest,
 		},
 		{
 			name:        "resolver failure fails closed",
 			form:        url.Values{"client_id": {"spiffe-client"}},
 			certificate: certificate,
 			source:      source,
-			resolve: func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
+			resolve: func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
 				return nil, errors.New("association not found")
 			},
-			wantErrIs:        fosite.ErrInvalidClient,
+			wantErrIs:        oauth2.ErrInvalidClient,
 			wantResolverCall: true,
 		},
 		{
@@ -92,10 +92,10 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			form:        url.Values{"client_id": {"spiffe-client"}},
 			certificate: certificate,
 			source:      source,
-			resolve: func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
-				return &fosite.DefaultClient{ID: "other-client"}, nil
+			resolve: func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
+				return &oauth2.DefaultClient{ID: "other-client"}, nil
 			},
-			wantErrIs:        fosite.ErrInvalidClient,
+			wantErrIs:        oauth2.ErrInvalidClient,
 			wantResolverCall: true,
 		},
 		{
@@ -103,7 +103,7 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			form:        url.Values{"client_id": {"spiffe-client"}},
 			certificate: certificate,
 			source:      x509bundle.NewSet(),
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 		{
 			name:        "Basic authorization mixed with mTLS identity fails closed",
@@ -111,21 +111,21 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			authorize:   "Basic credentials",
 			certificate: certificate,
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 		{
 			name:        "client secret mixed with mTLS identity fails closed",
 			form:        url.Values{"client_id": {"spiffe-client"}, "client_secret": {""}},
 			certificate: certificate,
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 		{
 			name:        "client assertion mixed with mTLS identity fails closed",
 			form:        url.Values{"client_id": {"spiffe-client"}, "client_assertion": {"header.payload.signature"}},
 			certificate: certificate,
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 		{
 			name: "client assertion type mixed with mTLS identity fails closed",
@@ -135,14 +135,14 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			},
 			certificate: certificate,
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 		{
 			name:        "malformed SPIFFE ID in leaf fails closed without default strategy",
 			form:        url.Values{"client_id": {"spiffe-client"}},
 			certificate: &x509.Certificate{URIs: []*url.URL{{Scheme: "spiffe", Host: "example.org", Path: "/a/../b"}}},
 			source:      source,
-			wantErrIs:   fosite.ErrInvalidClient,
+			wantErrIs:   oauth2.ErrInvalidClient,
 		},
 	}
 
@@ -154,18 +154,20 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 			defaultCalled := false
 			resolve := tt.resolve
 			if resolve == nil {
-				resolve = func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
+				resolve = func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
 					return nil, errors.New("unexpected resolver call")
 				}
 			}
-			wrapped := func(ctx context.Context, identity, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (fosite.Client, error) {
+			wrapped := func(ctx context.Context, identity, clientID string, method spiffeauth.SPIFFEAuthenticationMethod, expiry time.Time) (oauth2.Client, error) {
 				resolverCalled = true
 				return resolve(ctx, identity, clientID, method, expiry)
 			}
 			strategy := newSPIFFEClientAuthenticationStrategy(
-				func(_ context.Context, _ *http.Request, _ url.Values) (fosite.Client, error) {
-					defaultCalled = true
-					return nil, errors.New("unexpected default strategy call")
+				&stubClientAuthStrategy{
+					authFunc: func(_ context.Context, _ *http.Request, _ url.Values, _ oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+						defaultCalled = true
+						return nil, "", errors.New("unexpected default strategy call")
+					},
 				},
 				testIssuer, nil, tt.source, wrapped, matchClientID("spiffe-client"),
 			)
@@ -177,7 +179,7 @@ func TestSPIFFEX509ClientAuthentication(t *testing.T) {
 				req.Header.Set("Authorization", tt.authorize)
 			}
 
-			client, err := strategy(context.Background(), req, tt.form)
+			client, _, err := strategy.AuthenticateClient(context.Background(), req, tt.form, nil)
 
 			assert.Equal(t, tt.wantResolverCall, resolverCalled)
 			assert.False(t, defaultCalled, "default strategy must not be called")
@@ -455,23 +457,26 @@ func TestSPIFFEX509ClientAuthenticationFollowsBundleRotation(t *testing.T) {
 	live := &swappableX509BundleSource{source: sourceA}
 
 	resolverCalls := 0
-	resolvedClient := &fosite.DefaultClient{ID: "spiffe-client"}
+	resolvedClient := &oauth2.DefaultClient{ID: "spiffe-client"}
 	strategy := newSPIFFEClientAuthenticationStrategy(
-		func(context.Context, *http.Request, url.Values) (fosite.Client, error) {
-			t.Error("default strategy called")
-			return nil, nil
+		&stubClientAuthStrategy{
+			authFunc: func(context.Context, *http.Request, url.Values, oauth2.EndpointClientAuthStrategy) (oauth2.Client, string, error) {
+				t.Error("default strategy called")
+				return nil, "", nil
+			},
 		},
 		testIssuer, nil, live,
-		func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (fosite.Client, error) {
+		func(context.Context, string, string, spiffeauth.SPIFFEAuthenticationMethod, time.Time) (oauth2.Client, error) {
 			resolverCalls++
 			return resolvedClient, nil
 		},
 		matchClientID("spiffe-client"),
 	)
-	authenticate := func() (fosite.Client, error) {
+	authenticate := func() (oauth2.Client, error) {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/token", nil)
 		req.TLS = tlsStateWithLeaf(certificate)
-		return strategy(context.Background(), req, url.Values{"client_id": {"spiffe-client"}})
+		client, _, err := strategy.AuthenticateClient(context.Background(), req, url.Values{"client_id": {"spiffe-client"}}, nil)
+		return client, err
 	}
 
 	client, err := authenticate()
@@ -481,7 +486,7 @@ func TestSPIFFEX509ClientAuthenticationFollowsBundleRotation(t *testing.T) {
 
 	live.set(sourceB)
 	client, err = authenticate()
-	require.ErrorIs(t, err, fosite.ErrInvalidClient)
+	require.ErrorIs(t, err, oauth2.ErrInvalidClient)
 	assert.Nil(t, client)
 	assert.Equal(t, 1, resolverCalls, "resolver must not run once the signing CA is no longer trusted")
 

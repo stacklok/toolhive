@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -1414,7 +1414,7 @@ func TestNew_BorrowsSharedStorage(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, second.Close()) })
 	require.NoError(t, first.Close())
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{ID: "shared-client"}))
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: "shared-client"}))
 	_, err = second.(*server).storage.GetClient(t.Context(), "shared-client")
 	require.NoError(t, err)
 
@@ -1795,10 +1795,10 @@ func TestStaticSPIFFEClientServedByRegistryIsSecretlessAndNonPublic(t *testing.T
 	clients := registry.staticClients()
 	served := clients["client"]
 	require.NotNil(t, served)
-	_, isOIDC := served.(fosite.OpenIDConnectClient)
+	_, isOIDC := served.(oauth2.AuthenticationMethodClient)
 	assert.False(t, isOIDC)
 	assert.False(t, served.IsPublic())
-	assert.Nil(t, served.GetHashedSecret())
+	assert.Nil(t, registration.ClientSecretHash(served.GetClientSecret()))
 }
 
 func TestUpstreamIdentityBinding(t *testing.T) {

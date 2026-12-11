@@ -26,10 +26,10 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	miniserver "github.com/alicebob/miniredis/v2/server"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -120,35 +120,35 @@ func withClockedRedisStorage(t *testing.T, fn func(context.Context, *RedisStorag
 	fn(context.Background(), s, mr, clock)
 }
 
-// newRedisTestRequester creates a fosite.Request with a real session.Session
+// newRedisTestRequester creates a oauth2.Request with a real session.Session
 // that can be properly serialized/deserialized through JSON for Redis storage.
-func newRedisTestRequester(id string, client fosite.Client) fosite.Requester {
-	return &fosite.Request{
+func newRedisTestRequester(id string, client oauth2.Client) oauth2.Requester {
+	return &oauth2.Request{
 		ID:                id,
 		RequestedAt:       time.Now(),
 		Client:            client,
-		RequestedScope:    fosite.Arguments{"openid", "profile"},
-		GrantedScope:      fosite.Arguments{"openid"},
-		RequestedAudience: fosite.Arguments{},
-		GrantedAudience:   fosite.Arguments{},
+		RequestedScope:    oauth2.Arguments{"openid", "profile"},
+		GrantedScope:      oauth2.Arguments{"openid"},
+		RequestedAudience: oauth2.Arguments{},
+		GrantedAudience:   oauth2.Arguments{},
 		Form:              make(url.Values),
 		Session:           session.New("test-subject", "", "", session.UserClaims{}),
 	}
 }
 
-// newRedisTestRequesterWithExpiration creates a fosite.Request with a real session.Session
+// newRedisTestRequesterWithExpiration creates a oauth2.Request with a real session.Session
 // and a specific expiration time for the given token type.
-func newRedisTestRequesterWithExpiration(id string, client fosite.Client, tokenType fosite.TokenType, expiresAt time.Time) fosite.Requester {
+func newRedisTestRequesterWithExpiration(id string, client oauth2.Client, tokenType oauth2.TokenType, expiresAt time.Time) oauth2.Requester {
 	sess := session.New("test-subject", "", "", session.UserClaims{})
 	sess.SetExpiresAt(tokenType, expiresAt)
-	return &fosite.Request{
+	return &oauth2.Request{
 		ID:                id,
 		RequestedAt:       time.Now(),
 		Client:            client,
-		RequestedScope:    fosite.Arguments{"openid", "profile"},
-		GrantedScope:      fosite.Arguments{"openid"},
-		RequestedAudience: fosite.Arguments{},
-		GrantedAudience:   fosite.Arguments{},
+		RequestedScope:    oauth2.Arguments{"openid", "profile"},
+		GrantedScope:      oauth2.Arguments{"openid"},
+		RequestedAudience: oauth2.Arguments{},
+		GrantedAudience:   oauth2.Arguments{},
 		Form:              make(url.Values),
 		Session:           sess,
 	}
@@ -158,14 +158,14 @@ func requireRedisNotFoundError(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, storage.ErrNotFound, "should match storage.ErrNotFound")
-	assert.ErrorIs(t, err, fosite.ErrNotFound, "should match fosite.ErrNotFound")
+	assert.ErrorIs(t, err, oauth2.ErrNotFound, "should match oauth2.ErrNotFound")
 }
 
 // newDCRClient builds a DCR-issued client via the real registration.New path so
 // TTL tests exercise the registration.DCRIssued marker that gates the TTL. It
 // fails the test (not silently works around it) if registration.New ever stops
 // marking its output DCR-issued.
-func newDCRClient(t *testing.T, id, method, secret string) fosite.Client {
+func newDCRClient(t *testing.T, id, method, secret string) oauth2.Client {
 	t.Helper()
 	client, err := registration.New(registration.Config{
 		ID:                      id,
@@ -375,11 +375,11 @@ func TestRedisStorage_RegisterClient_RejectsSyntheticPrefix(t *testing.T) {
 func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 	t.Parallel()
 
-	newOIDCClient := func(method string, public bool) *fosite.DefaultOpenIDConnectClient {
-		return &fosite.DefaultOpenIDConnectClient{
-			DefaultClient: &fosite.DefaultClient{
+	newOIDCClient := func(method string, public bool) *oauth2.DefaultJARClient {
+		return &oauth2.DefaultJARClient{
+			DefaultClient: &oauth2.DefaultClient{
 				ID:            "oidc-client",
-				Secret:        []byte("already-hashed-secret"),
+				ClientSecret:  registration.NewSHA256ClientSecret([]byte("already-hashed-secret")),
 				RedirectURIs:  []string{"https://app.example/cb"},
 				GrantTypes:    []string{"authorization_code", "refresh_token"},
 				ResponseTypes: []string{"code"},
@@ -399,16 +399,16 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 			retrieved, err := s.GetClient(ctx, "oidc-client")
 			require.NoError(t, err)
 
-			// The returned value must satisfy fosite.OpenIDConnectClient: that
+			// The returned value must satisfy oauth2.AuthenticationMethodClient: that
 			// assertion, not the Public field, is what activates fosite's
 			// token-endpoint method enforcement.
-			oidc, ok := retrieved.(fosite.OpenIDConnectClient)
-			require.True(t, ok, "modern row must deserialize as fosite.OpenIDConnectClient")
+			oidc, ok := retrieved.(oauth2.AuthenticationMethodClient)
+			require.True(t, ok, "modern row must deserialize as oauth2.AuthenticationMethodClient")
 			assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretBasic, oidc.GetTokenEndpointAuthMethod())
 			assert.False(t, retrieved.IsPublic())
 
 			// The stored secret is already hashed; round-tripping must not re-hash it.
-			assert.Equal(t, []byte("already-hashed-secret"), retrieved.GetHashedSecret())
+			assert.Equal(t, []byte("already-hashed-secret"), registration.ClientSecretHash(retrieved.GetClientSecret()))
 		})
 	})
 
@@ -438,10 +438,10 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 
 			retrieved, err := s.GetClient(ctx, client.GetID())
 			require.NoError(t, err)
-			oidc, ok := retrieved.(fosite.OpenIDConnectClient)
+			oidc, ok := retrieved.(oauth2.AuthenticationMethodClient)
 			require.True(t, ok)
 			assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-			assert.Equal(t, "RS256", oidc.GetTokenEndpointAuthSigningAlgorithm())
+			assert.Equal(t, "RS256", oidc.GetTokenEndpointAuthSigningAlg())
 			assert.Equal(t, []string{"authorization_code", "refresh_token"}, []string(retrieved.GetGrantTypes()))
 			assert.Equal(t, []string{"openid", "profile"}, []string(retrieved.GetScopes()))
 			assert.Equal(t, []string{"https://mcp.example"}, []string(retrieved.GetAudience()))
@@ -484,10 +484,10 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 
 			// A legacy row never had a pinned method, public or confidential
 			// alike, so it must not gain method enforcement on read-back: the
-			// rebuilt client must not satisfy fosite.OpenIDConnectClient,
+			// rebuilt client must not satisfy oauth2.AuthenticationMethodClient,
 			// matching the pre-branch behaviour fosite applied to it.
-			_, ok := retrieved.(fosite.OpenIDConnectClient)
-			assert.False(t, ok, "legacy public row must not satisfy fosite.OpenIDConnectClient")
+			_, ok := retrieved.(oauth2.AuthenticationMethodClient)
+			assert.False(t, ok, "legacy public row must not satisfy oauth2.AuthenticationMethodClient")
 
 			assert.True(t, registration.DCRIssued(retrieved),
 				"a legacy public row with a live TTL must be treated as DCR-issued so it keeps renewing on use")
@@ -506,8 +506,8 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, retrieved.IsPublic())
 
-			_, ok := retrieved.(fosite.OpenIDConnectClient)
-			assert.False(t, ok, "legacy public row must not satisfy fosite.OpenIDConnectClient")
+			_, ok := retrieved.(oauth2.AuthenticationMethodClient)
+			assert.False(t, ok, "legacy public row must not satisfy oauth2.AuthenticationMethodClient")
 
 			assert.False(t, registration.DCRIssued(retrieved),
 				"a legacy public row with no TTL must not be treated as DCR-issued")
@@ -524,11 +524,11 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 
 			// Upgrade-safety pin: pre-upgrade confidential rows had no method
 			// recorded and fosite skipped method enforcement for them. The
-			// rebuilt client must NOT satisfy fosite.OpenIDConnectClient so the
+			// rebuilt client must NOT satisfy oauth2.AuthenticationMethodClient so the
 			// skip stays in place and the upgrade is a no-op.
-			_, ok := retrieved.(fosite.OpenIDConnectClient)
+			_, ok := retrieved.(oauth2.AuthenticationMethodClient)
 			assert.False(t, ok, "legacy confidential row must remain a non-OIDC client")
-			assert.Equal(t, []byte("hashed"), retrieved.GetHashedSecret())
+			assert.Equal(t, []byte("hashed"), registration.ClientSecretHash(retrieved.GetClientSecret()))
 
 			// A legacy confidential row predates confidential DCR support
 			// entirely, so it must never be marked DCR-issued — doing so
@@ -542,7 +542,7 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			// Regression guard for the fail-closed path: a row that DOES carry
 			// a recorded token_endpoint_auth_method must still satisfy
-			// fosite.OpenIDConnectClient and pin that method, unaffected by
+			// oauth2.AuthenticationMethodClient and pin that method, unaffected by
 			// the no-method symmetry fix above.
 			key := redisKey(s.keyPrefix, storage.KeyTypeClient, "pinned-method")
 			data, err := json.Marshal(storedClient{
@@ -559,8 +559,8 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 			retrieved, err := s.GetClient(ctx, "pinned-method")
 			require.NoError(t, err)
 
-			oidc, ok := retrieved.(fosite.OpenIDConnectClient)
-			require.True(t, ok, "a row with a recorded method must satisfy fosite.OpenIDConnectClient")
+			oidc, ok := retrieved.(oauth2.AuthenticationMethodClient)
+			require.True(t, ok, "a row with a recorded method must satisfy oauth2.AuthenticationMethodClient")
 			assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretBasic, oidc.GetTokenEndpointAuthMethod())
 			assert.False(t, retrieved.IsPublic())
 		})
@@ -614,7 +614,7 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 
 	t.Run("non-OIDC client round-trips as non-public without method", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
-			// mockClient does not implement fosite.OpenIDConnectClient; the
+			// mockClient does not implement oauth2.AuthenticationMethodClient; the
 			// write path must leave the method column empty rather than
 			// substituting a "none" fallback that would reclassify the row.
 			require.NoError(t, s.RegisterClient(ctx, &mockClient{id: "mock-conf", public: false}))
@@ -622,7 +622,7 @@ func TestRedisStorage_ClientAuthMethodPersistence(t *testing.T) {
 			retrieved, err := s.GetClient(ctx, "mock-conf")
 			require.NoError(t, err)
 			assert.False(t, retrieved.IsPublic())
-			_, ok := retrieved.(fosite.OpenIDConnectClient)
+			_, ok := retrieved.(oauth2.AuthenticationMethodClient)
 			assert.False(t, ok, "non-OIDC client must round-trip as a non-OIDC client")
 		})
 	})
@@ -637,7 +637,7 @@ func TestRedisStorage_GetClientRechecksPrivateKeyJWTKeys(t *testing.T) {
 				require.NoError(t, s.RegisterClient(ctx, client))
 				got, err := s.GetClient(ctx, client.GetID())
 				if tt.WantErr {
-					require.ErrorIs(t, err, fosite.ErrInvalidClient)
+					require.ErrorIs(t, err, oauth2.ErrInvalidClient)
 					return
 				}
 				require.NoError(t, err)
@@ -711,15 +711,16 @@ func TestRedisStorage_ForceConfidentialPlainClientRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.False(t, retrieved.IsPublic(), "must round-trip as a confidential client")
-		_, isOIDC := retrieved.(fosite.OpenIDConnectClient)
+		_, isOIDC := retrieved.(oauth2.AuthenticationMethodClient)
 		assert.False(t, isOIDC,
 			"must round-trip as a non-OIDC client: registration.New/RegisterClient only "+
-				"records token_endpoint_auth_method for fosite.OpenIDConnectClient implementations, "+
+				"records token_endpoint_auth_method for oauth2.AuthenticationMethodClient implementations, "+
 				"and this shape was never that")
 		assert.True(t, registration.DCRIssued(retrieved),
 			"must still read back DCR-marked so it keeps the anti-bloat TTL")
 
-		err = registration.SHA256Hasher.Compare(ctx, retrieved.GetHashedSecret(), []byte("my-secret"))
+		require.NotNil(t, retrieved.GetClientSecret())
+		err = retrieved.GetClientSecret().Compare(ctx, []byte("my-secret"))
 		assert.NoError(t, err, "hashed secret must round-trip and verify against the original plaintext")
 	})
 }
@@ -756,7 +757,7 @@ func TestRedisStorage_DCRClientTTL(t *testing.T) {
 
 	t.Run("pre-provisioned confidential client has no TTL", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
-			// mockClient is a plain fosite.Client with no DCRIssued marker — the
+			// mockClient is a plain oauth2.Client with no DCRIssued marker — the
 			// shape of a pre-provisioned confidential client not issued via DCR.
 			client := &mockClient{id: "preprov-conf", public: false, secret: []byte("hashed")}
 			require.False(t, registration.DCRIssued(client), "precondition: mockClient must not be DCR-issued")
@@ -807,20 +808,20 @@ func TestRedisStorage_DCRClientName(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
-		create func() (fosite.Client, error)
+		create func() (oauth2.Client, error)
 		method string
 	}{
-		{"public", func() (fosite.Client, error) {
+		{"public", func() (oauth2.Client, error) {
 			return registration.New(registration.Config{
 				ID: "named", ClientName: "Example", TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodNone,
 			})
 		}, oauthproto.TokenEndpointAuthMethodNone},
-		{"confidential", func() (fosite.Client, error) {
+		{"confidential", func() (oauth2.Client, error) {
 			return registration.New(registration.Config{
 				ID: "named", ClientName: "Example", Secret: "secret", TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic,
 			})
 		}, oauthproto.TokenEndpointAuthMethodClientSecretBasic},
-		{"forced plain", func() (fosite.Client, error) {
+		{"forced plain", func() (oauth2.Client, error) {
 			return registration.NewConfidentialPlain(registration.Config{
 				ID: "named", ClientName: "Example", Secret: "secret",
 			})
@@ -835,10 +836,10 @@ func TestRedisStorage_DCRClientName(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, "Example", registration.ClientName(loaded))
 				assert.True(t, registration.DCRIssued(loaded))
-				_, oidc := loaded.(fosite.OpenIDConnectClient)
+				_, oidc := loaded.(oauth2.AuthenticationMethodClient)
 				assert.Equal(t, tc.method != "", oidc)
 				if oidc {
-					assert.Equal(t, tc.method, loaded.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
+					assert.Equal(t, tc.method, loaded.(oauth2.AuthenticationMethodClient).GetTokenEndpointAuthMethod())
 				}
 				assert.True(t, fingerprintsEqual(storage.FingerprintOfClient(loaded), storage.FingerprintOfClient(client)))
 
@@ -871,14 +872,14 @@ func TestRedisStorage_DCRClientName(t *testing.T) {
 			require.NoError(t, err)
 			assert.Empty(t, registration.ClientName(loaded))
 			assert.True(t, registration.DCRIssued(loaded))
-			_, oidc := loaded.(fosite.OpenIDConnectClient)
+			_, oidc := loaded.(oauth2.AuthenticationMethodClient)
 			assert.False(t, oidc)
 		})
 	})
 }
 
 // TestClientFingerprint_StoredAndReconstructedAgree builds a storedClient by
-// hand and the fosite.Client it round-trips to via clientFromStored, then
+// hand and the oauth2.Client it round-trips to via clientFromStored, then
 // asserts their fingerprints agree. This is the stronger companion to
 // TestClientFingerprintFieldsAreJustified (types_test.go): the field-name
 // canary only catches a field left out of ClientFingerprint entirely, not one
@@ -902,7 +903,7 @@ func TestClientFingerprint_StoredAndReconstructedAgree(t *testing.T) {
 	rebuilt := clientFromStored(stored, false)
 
 	assert.True(t, fingerprintsEqual(storage.FingerprintOfClient(rebuilt), stored.fingerprint()),
-		"a storedClient's fingerprint must agree with the fingerprint of the fosite.Client it reconstructs to")
+		"a storedClient's fingerprint must agree with the fingerprint of the oauth2.Client it reconstructs to")
 }
 
 func TestStoredClientFingerprint_Reserved(t *testing.T) {
@@ -932,8 +933,8 @@ func TestStoredClientFingerprint_Reserved(t *testing.T) {
 func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 	t.Parallel()
 
-	baseClient := func() *fosite.DefaultClient {
-		return &fosite.DefaultClient{
+	baseClient := func() *oauth2.DefaultClient {
+		return &oauth2.DefaultClient{
 			ID:            "configured",
 			Scopes:        []string{"openid", "profile"},
 			Audience:      []string{"https://mcp.example"},
@@ -944,25 +945,25 @@ func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		client     func() fosite.Client
+		client     func() oauth2.Client
 		wantMethod string
 	}{
 		{
 			name: "oidc client with empty method",
-			client: func() fosite.Client {
-				return &fosite.DefaultOpenIDConnectClient{DefaultClient: baseClient(), TokenEndpointAuthMethod: ""}
+			client: func() oauth2.Client {
+				return &oauth2.DefaultJARClient{DefaultClient: baseClient(), TokenEndpointAuthMethod: ""}
 			},
 			wantMethod: "",
 		},
 		{
 			name:       "plain DefaultClient",
-			client:     func() fosite.Client { return baseClient() },
+			client:     func() oauth2.Client { return baseClient() },
 			wantMethod: "",
 		},
 		{
 			name: "client_secret_basic",
-			client: func() fosite.Client {
-				return &fosite.DefaultOpenIDConnectClient{
+			client: func() oauth2.Client {
+				return &oauth2.DefaultJARClient{
 					DefaultClient:           baseClient(),
 					TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic,
 				}
@@ -971,8 +972,8 @@ func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 		},
 		{
 			name: "client_secret_post",
-			client: func() fosite.Client {
-				return &fosite.DefaultOpenIDConnectClient{
+			client: func() oauth2.Client {
+				return &oauth2.DefaultJARClient{
 					DefaultClient:           baseClient(),
 					TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretPost,
 				}
@@ -981,8 +982,8 @@ func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 		},
 		{
 			name: "private_key_jwt",
-			client: func() fosite.Client {
-				return &fosite.DefaultOpenIDConnectClient{
+			client: func() oauth2.Client {
+				return &oauth2.DefaultJARClient{
 					DefaultClient:           baseClient(),
 					TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
 				}
@@ -991,10 +992,10 @@ func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 		},
 		{
 			name: "none (public)",
-			client: func() fosite.Client {
+			client: func() oauth2.Client {
 				c := baseClient()
 				c.Public = true
-				return &fosite.DefaultOpenIDConnectClient{
+				return &oauth2.DefaultJARClient{
 					DefaultClient:           c,
 					TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodNone,
 				}
@@ -1026,7 +1027,7 @@ func TestBuildStoredClient_StoresRawTokenEndpointAuthMethod(t *testing.T) {
 func TestRedisStorage_ReconcileConfiguredClient(t *testing.T) {
 	t.Parallel()
 
-	newConfigured := func(id, secret string, scopes []string) fosite.Client {
+	newConfigured := func(id, secret string, scopes []string) oauth2.Client {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID: id, Secret: secret, GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
 			Scopes: scopes, Audience: []string{"https://mcp.example"},
@@ -1055,7 +1056,8 @@ func TestRedisStorage_ReconcileConfiguredClient(t *testing.T) {
 
 			retrieved, err := s.GetClient(ctx, "configured")
 			require.NoError(t, err)
-			assert.NoError(t, registration.SHA256Hasher.Compare(ctx, retrieved.GetHashedSecret(), []byte("new-secret")))
+			require.NotNil(t, retrieved.GetClientSecret())
+			assert.NoError(t, retrieved.GetClientSecret().Compare(ctx, []byte("new-secret")))
 		})
 	})
 
@@ -1091,7 +1093,7 @@ func TestRedisStorage_ReconcileConfiguredPrivateKeyJWTClient(t *testing.T) {
 func TestRedisStorage_UpsertDCRIssuedClient(t *testing.T) {
 	t.Parallel()
 
-	newConfigured := func(id, secret string) fosite.Client {
+	newConfigured := func(id, secret string) oauth2.Client {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID: id, Secret: secret, GrantTypes: []string{oauthproto.GrantTypeTokenExchange},
 			Scopes: []string{"openid"}, Audience: []string{"https://mcp.example"},
@@ -1275,10 +1277,10 @@ func TestRedisStorage_RenewClientTTL(t *testing.T) {
 			// records the method, so a GetClient round-trip must not infer
 			// DCR-issued from it — otherwise RenewClientTTL would hand this
 			// permanent client an expiry on its first token request.
-			client := &fosite.DefaultOpenIDConnectClient{
-				DefaultClient: &fosite.DefaultClient{
-					ID:     "preprov-oidc-renew",
-					Secret: []byte("hashed"),
+			client := &oauth2.DefaultJARClient{
+				DefaultClient: &oauth2.DefaultClient{
+					ID:           "preprov-oidc-renew",
+					ClientSecret: registration.NewSHA256ClientSecret([]byte("hashed")),
 				},
 				TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodClientSecretBasic,
 			}
@@ -1318,16 +1320,16 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 
 	t.Run("unknown JTI is valid", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
-			err := s.ClientAssertionJWTValid(ctx, "unknown-jti")
+			err := s.ClientAssertionJWTValid(ctx, "test-client", "unknown-jti")
 			require.NoError(t, err)
 		})
 	})
 
 	t.Run("known JTI is invalid", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-jti", time.Now().Add(time.Minute)))
-			err := s.ClientAssertionJWTValid(ctx, "test-jti")
-			assert.ErrorIs(t, err, fosite.ErrJTIKnown)
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "test-jti", time.Now().Add(time.Minute)))
+			err := s.ClientAssertionJWTValid(ctx, "test-client", "test-jti")
+			assert.ErrorIs(t, err, oauth2.ErrJTIKnown)
 		})
 	})
 
@@ -1335,9 +1337,9 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 		t.Parallel()
 		s := NewRedisStorageWithClient(newUnreachableRedisClient(t), "test:auth:")
 		ctx, recorded := server.NewClientAssertionStoreFailureContext(context.Background())
-		err := s.ClientAssertionJWTValid(ctx, "any-jti")
+		err := s.ClientAssertionJWTValid(ctx, "test-client", "any-jti")
 		require.Error(t, err)
-		assert.NotErrorIs(t, err, fosite.ErrJTIKnown)
+		assert.NotErrorIs(t, err, oauth2.ErrJTIKnown)
 		assert.Equal(t, err, recorded())
 	})
 
@@ -1345,7 +1347,7 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			ctx, recorded := server.NewClientAssertionStoreFailureContext(ctx)
 			mr.Close()
-			err := s.SetClientAssertionJWT(ctx, "any-jti", time.Now().Add(time.Minute))
+			err := s.SetClientAssertionJWT(ctx, "test-client", "any-jti", time.Now().Add(time.Minute))
 			require.Error(t, err)
 			assert.Equal(t, err, recorded())
 		})
@@ -1354,77 +1356,77 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 	t.Run("replay is not recorded as a backend failure", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			ctx, recorded := server.NewClientAssertionStoreFailureContext(ctx)
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-jti", time.Now().Add(time.Minute)))
-			require.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-jti"), fosite.ErrJTIKnown)
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "test-jti", time.Now().Add(time.Minute)))
+			require.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "test-jti"), oauth2.ErrJTIKnown)
 			assert.NoError(t, recorded())
 		})
 	})
 
 	t.Run("deadline in the past is invalid_client and leaves the reservation", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "past-jti"))
-			key := redisKey(s.keyPrefix, storage.KeyTypeJWT, "past-jti")
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "past-jti"))
+			key := redisClientAssertionJWTKey(s.keyPrefix, "test-client", "past-jti")
 			ttlBefore := mr.TTL(key)
 			require.Positive(t, ttlBefore)
 
 			ctx, recorded := server.NewClientAssertionStoreFailureContext(ctx)
-			err := s.SetClientAssertionJWT(ctx, "past-jti", time.Now().Add(-time.Hour))
-			var rfcErr *fosite.RFC6749Error
+			err := s.SetClientAssertionJWT(ctx, "test-client", "past-jti", time.Now().Add(-time.Hour))
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Equal(t, 401, rfcErr.CodeField)
 			assert.NoError(t, recorded())
 
 			assert.Equal(t, ttlBefore, mr.TTL(key), "the reservation must stay as it was")
-			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "past-jti"), fosite.ErrJTIKnown)
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "past-jti"), oauth2.ErrJTIKnown)
 		})
 	})
 
 	t.Run("the key gets the deadline it is given as its TTL", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "ttl-jti"))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "ttl-jti"))
 			deadline := time.Now().Add(2 * time.Minute)
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "ttl-jti", deadline))
-			ttl := mr.TTL(redisKey(s.keyPrefix, storage.KeyTypeJWT, "ttl-jti"))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "ttl-jti", deadline))
+			ttl := mr.TTL(redisClientAssertionJWTKey(s.keyPrefix, "test-client", "ttl-jti"))
 			assert.InDelta(t, time.Until(deadline), ttl, float64(2*time.Second), "the backend must not add retention of its own")
 		})
 	})
 
 	t.Run("excessive lifetime is invalid_client", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
-			err := s.SetClientAssertionJWT(ctx, "long-jti", time.Now().Add(time.Hour))
-			var rfcErr *fosite.RFC6749Error
+			err := s.SetClientAssertionJWT(ctx, "test-client", "long-jti", time.Now().Add(time.Hour))
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Equal(t, 401, rfcErr.CodeField)
 		})
 	})
 
 	t.Run("deadline just in the past is refused and the jti stays reserved", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "past-grace-jti"))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "past-grace-jti"))
 
 			ctx, recorded := server.NewClientAssertionStoreFailureContext(ctx)
-			err := s.SetClientAssertionJWT(ctx, "past-grace-jti", time.Now().Add(-time.Second))
+			err := s.SetClientAssertionJWT(ctx, "test-client", "past-grace-jti", time.Now().Add(-time.Second))
 
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.NoError(t, recorded())
-			assert.True(t, mr.Exists(redisKey(s.keyPrefix, storage.KeyTypeJWT, "past-grace-jti")))
-			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "past-grace-jti"), fosite.ErrJTIKnown)
+			assert.True(t, mr.Exists(redisClientAssertionJWTKey(s.keyPrefix, "test-client", "past-grace-jti")))
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "past-grace-jti"), oauth2.ErrJTIKnown)
 		})
 	})
 
 	t.Run("deadline cap allows the retention extra", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			maxDeadline := server.ClientAssertionMaxMarkerAhead
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "cap-ok-jti", time.Now().Add(maxDeadline-5*time.Second)))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "cap-ok-jti", time.Now().Add(maxDeadline-5*time.Second)))
 
-			err := s.SetClientAssertionJWT(ctx, "cap-over-jti", time.Now().Add(maxDeadline+5*time.Second))
-			var rfcErr *fosite.RFC6749Error
+			err := s.SetClientAssertionJWT(ctx, "test-client", "cap-over-jti", time.Now().Add(maxDeadline+5*time.Second))
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Contains(t, rfcErr.HintField, "must be at most")
 		})
 	})
@@ -1445,7 +1447,7 @@ func TestRedisStorage_ClientAssertionJWT_ConcurrentReplay(t *testing.T) {
 		for range attempts {
 			go func() {
 				defer wg.Done()
-				if err := s.ClientAssertionJWTValid(ctx, "race-jti"); err == nil {
+				if err := s.ClientAssertionJWTValid(ctx, "test-client", "race-jti"); err == nil {
 					succeeded.Add(1)
 				}
 			}()
@@ -1463,7 +1465,7 @@ func TestRedisStorage_ConsumeAssertionJWT(t *testing.T) {
 		const jti = "shared-jti"
 		exp := time.Now().Add(time.Hour)
 		require.NoError(t, s.ConsumeAssertionJWT(ctx, purpose, issuer, jti, exp))
-		require.ErrorIs(t, s.ConsumeAssertionJWT(ctx, purpose, issuer, jti, exp), fosite.ErrJTIKnown)
+		require.ErrorIs(t, s.ConsumeAssertionJWT(ctx, purpose, issuer, jti, exp), oauth2.ErrJTIKnown)
 
 		assert.True(t, mr.Exists(redisAssertionJWTKey(s.keyPrefix, purpose, issuer, jti)))
 		assert.False(t, mr.Exists(redisKey(s.keyPrefix, storage.KeyTypeAssertionJWT, jti)))
@@ -1498,7 +1500,7 @@ func TestRedisStorage_ConsumeAssertionJWT_Concurrent(t *testing.T) {
 					successes.Add(1)
 					return
 				}
-				if !errors.Is(err, fosite.ErrJTIKnown) {
+				if !errors.Is(err, oauth2.ErrJTIKnown) {
 					errs <- err
 				}
 			}()
@@ -1560,7 +1562,7 @@ func TestRedisStorage_AuthorizeCode(t *testing.T) {
 
 			retrieved, err := s.GetAuthorizeCodeSession(ctx, "code-123", nil)
 			require.Error(t, err)
-			assert.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 			assert.NotNil(t, retrieved, "must return request with invalidated error")
 		})
 	})
@@ -1589,7 +1591,7 @@ func TestRedisStorage_AuthorizeCode(t *testing.T) {
 
 			retrieved, err := s.GetAuthorizeCodeSession(ctx, "code-replay", nil)
 			require.Error(t, err)
-			assert.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 			assert.NotNil(t, retrieved, "must return request with invalidated error for replay detection")
 		})
 	})
@@ -1652,7 +1654,7 @@ func TestRedisStorage_AccessToken(t *testing.T) {
 	// A clientless grant (e.g. RFC 7523 JWT-bearer) attaches a synthetic
 	// client (NewSyntheticClient) rather than a registered one, since it
 	// skips client authentication entirely and never has a real
-	// fosite.Client. Before storedSession.ClientID handled that case,
+	// oauth2.Client. Before storedSession.ClientID handled that case,
 	// marshalRequester's request.GetClient().GetID() call panicked on the
 	// resulting nil interface for every Redis-backed deployment — this test
 	// proves the full create/get round trip through Redis serialization
@@ -1680,7 +1682,7 @@ func TestRedisStorage_AccessToken(t *testing.T) {
 func TestMarshalRequester_NilClient(t *testing.T) {
 	t.Parallel()
 
-	request := &fosite.Request{
+	request := &oauth2.Request{
 		ID:          "req-nil-client",
 		RequestedAt: time.Now(),
 		Client:      nil,
@@ -1708,12 +1710,12 @@ func TestRedisStorage_SessionRoundTrip(t *testing.T) {
 
 			// Create a session with JWT claims and upstream session ID
 			sess := session.New("user-123", "upstream-session-456", "test-client", session.UserClaims{})
-			request := &fosite.Request{
+			request := &oauth2.Request{
 				ID:             "req-jwt",
 				RequestedAt:    time.Now(),
 				Client:         client,
-				RequestedScope: fosite.Arguments{"openid"},
-				GrantedScope:   fosite.Arguments{"openid"},
+				RequestedScope: oauth2.Arguments{"openid"},
+				GrantedScope:   oauth2.Arguments{"openid"},
 				Form:           make(url.Values),
 				Session:        sess,
 			}
@@ -1747,12 +1749,12 @@ func TestRedisStorage_SessionRoundTrip(t *testing.T) {
 
 			sess := session.New("user-123", "upstream-session-456", "test-client", session.UserClaims{})
 			sess.VerifiedUpstream = testVerifiedUpstream
-			request := &fosite.Request{
+			request := &oauth2.Request{
 				ID:             "req-verified",
 				RequestedAt:    time.Now(),
 				Client:         client,
-				RequestedScope: fosite.Arguments{"openid"},
-				GrantedScope:   fosite.Arguments{"openid"},
+				RequestedScope: oauth2.Arguments{"openid"},
+				GrantedScope:   oauth2.Arguments{"openid"},
 				Form:           make(url.Values),
 				Session:        sess,
 			}
@@ -1832,7 +1834,7 @@ func TestRedisStorage_RotateRefreshToken(t *testing.T) {
 
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 			requireRedisNotFoundError(t, err)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 			_, err = s.GetAccessTokenSession(ctx, "access-sig", nil)
 			requireRedisNotFoundError(t, err)
 		})
@@ -1841,7 +1843,7 @@ func TestRedisStorage_RotateRefreshToken(t *testing.T) {
 	t.Run("rotate non-existent token fails with a serialization failure", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			err := s.RotateRefreshToken(ctx, "non-existent", "non-existent")
-			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 			assert.Empty(t, mr.Keys(), "a losing rotation must write nothing")
 		})
 	})
@@ -1868,11 +1870,11 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			clock.Advance(storage.RecentRotationWindow - time.Millisecond)
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 			requireRedisNotFoundError(t, err)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 
 			clock.Advance(time.Millisecond)
 			got, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NotNil(t, got)
 			assert.Equal(t, "request-123", got.GetID())
 		})
@@ -1884,7 +1886,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 
 			clock.Advance(storage.RecentRotationWindow)
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		})
 	})
 
@@ -1897,7 +1899,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			got, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 			requireRedisNotFoundError(t, err)
 			assert.Nil(t, got)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 		})
 	})
 
@@ -1931,8 +1933,8 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 					got, err := s.GetRefreshTokenSession(ctx, "old-sig", nil)
 					require.ErrorContains(t, err, "rotated_at_ms")
 					assert.Nil(t, got)
-					assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-					assert.NotErrorIs(t, err, fosite.ErrNotFound)
+					assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+					assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 				})
 			})
 		}
@@ -1957,7 +1959,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			require.NoError(t, s.CreateAccessTokenSession(ctx, "winner-access", winner))
 
 			err := s.RotateRefreshToken(ctx, "request-123", "refresh-sig")
-			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 
 			_, err = s.GetAccessTokenSession(ctx, "winner-access", nil)
 			require.NoError(t, err)
@@ -1971,7 +1973,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			require.NoError(t, s.RevokeRefreshToken(ctx, "request-9"))
 
 			err := s.RotateRefreshToken(ctx, "request-9", "sig-9")
-			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 		})
 	})
 
@@ -1984,7 +1986,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		})
 	})
 
@@ -1998,7 +2000,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			client := testClient()
 			require.NoError(t, s.RegisterClient(ctx, client))
-			request := newRedisTestRequesterWithExpiration("request-123", client, fosite.RefreshToken, time.Now().Add(time.Hour))
+			request := newRedisTestRequesterWithExpiration("request-123", client, oauth2.RefreshToken, time.Now().Add(time.Hour))
 			require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig", "", request))
 			liveTTL := mr.TTL(redisKey(s.keyPrefix, storage.KeyTypeRefresh, "refresh-sig"))
 			require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig"))
@@ -2045,8 +2047,8 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			got, err := s.GetRefreshTokenSession(ctx, "noid-sig", nil)
 			require.ErrorContains(t, err, "no request ID")
 			assert.Nil(t, got)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 
 			require.ErrorContains(t, s.DeleteRefreshTokenSession(ctx, "noid-sig"), "no request ID")
 		})
@@ -2061,8 +2063,8 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			got, err := s.GetRefreshTokenSession(ctx, "exp-sig", nil)
 			require.ErrorContains(t, err, "not valid JSON")
 			assert.Nil(t, got)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 		})
 	})
 
@@ -2098,8 +2100,8 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 			got, err := s.GetRefreshTokenSession(ctx, "bad-sig", nil)
 			require.ErrorContains(t, err, "not valid JSON")
 			assert.Nil(t, got)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 		})
 	})
 
@@ -2121,7 +2123,7 @@ func TestRedisStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 					switch {
 					case err == nil:
 						wins.Add(1)
-					case errors.Is(err, fosite.ErrSerializationFailure):
+					case errors.Is(err, oauth2.ErrSerializationFailure):
 						losses.Add(1)
 					}
 				})
@@ -2245,7 +2247,7 @@ func TestRedisStorage_RevokedGrant_WriteFailureLogging(t *testing.T) {
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", newRedisTestRequester("request-123", testClient())))
 
 		_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		assert.Equal(t, 1, logs.LogCount(slog.LevelWarn, "refresh token of a revoked grant refused"))
 		for _, a := range logs.AttrsFor(slog.LevelWarn, "refresh token of a revoked grant refused") {
 			assert.Equal(t, "request-123", a["request_id"])
@@ -2268,7 +2270,7 @@ func TestRedisStorage_RevokedGrant(t *testing.T) {
 			require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", newRedisTestRequester("request-123", testClient())))
 
 			got, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NotNil(t, got)
 			assert.Equal(t, "request-123", got.GetID())
 
@@ -2322,7 +2324,7 @@ func TestRedisStorage_RevokedGrant(t *testing.T) {
 			require.NoError(t, s.CreateAccessTokenSession(ctx, "gap-access-sig", request))
 
 			_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-			require.ErrorIs(t, err, fosite.ErrInactiveToken)
+			require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 			require.NoError(t, s.DeleteRefreshTokenSession(ctx, "successor-sig"))
 			require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
 			require.NoError(t, s.RevokeAccessToken(ctx, "request-123"))
@@ -2367,8 +2369,8 @@ func TestRedisStorage_RevokedGrant(t *testing.T) {
 			got, err := s.GetRefreshTokenSession(ctx, "live-sig", nil)
 			require.Error(t, err)
 			assert.Nil(t, got)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-			assert.NotErrorIs(t, err, fosite.ErrNotFound)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 		})
 	})
 }
@@ -2891,11 +2893,11 @@ func TestRedisStorage_UpstreamTokens(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			err := s.StoreUpstreamTokens(ctx, "session-ep", "", &storage.UpstreamTokens{AccessToken: "t"})
 			require.Error(t, err)
-			require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 
 			_, err = s.GetUpstreamTokens(ctx, "session-ep", "")
 			require.Error(t, err)
-			require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	})
 
@@ -3928,37 +3930,37 @@ func TestRedisStorage_InputValidation(t *testing.T) {
 	}{
 		{"CreateAuthorizeCodeSession empty code", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateAuthorizeCodeSession(ctx, "", newRedisTestRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAuthorizeCodeSession nil request", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateAuthorizeCodeSession(ctx, "code", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAccessTokenSession empty signature", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateAccessTokenSession(ctx, "", newRedisTestRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAccessTokenSession nil request", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateAccessTokenSession(ctx, "sig", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateRefreshTokenSession empty signature", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateRefreshTokenSession(ctx, "", "a", newRedisTestRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateRefreshTokenSession nil request", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateRefreshTokenSession(ctx, "sig", "a", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreatePKCERequestSession empty signature", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreatePKCERequestSession(ctx, "", newRedisTestRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreatePKCERequestSession nil request", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreatePKCERequestSession(ctx, "sig", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StoreUpstreamTokens empty sessionID", func(ctx context.Context, s *RedisStorage) error {
 			return s.StoreUpstreamTokens(ctx, "", "provider-a", &storage.UpstreamTokens{AccessToken: "t"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StorePendingAuthorization empty state", func(ctx context.Context, s *RedisStorage) error {
 			return s.StorePendingAuthorization(ctx, "", &storage.PendingAuthorization{ClientID: "c"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StorePendingAuthorization nil pending", func(ctx context.Context, s *RedisStorage) error {
 			return s.StorePendingAuthorization(ctx, "state", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 	}
 
 	for _, tt := range tests {
@@ -3982,22 +3984,22 @@ func TestRedisStorage_UserInputValidation(t *testing.T) {
 	}{
 		{"CreateUser nil user", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateUser(ctx, nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateUser empty ID", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateUser(ctx, &storage.User{ID: ""})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity nil identity", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateProviderIdentity(ctx, nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty user ID", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateProviderIdentity(ctx, &storage.ProviderIdentity{UserID: "", ProviderID: "google", ProviderSubject: "sub"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty provider ID", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateProviderIdentity(ctx, &storage.ProviderIdentity{UserID: "user-1", ProviderID: "", ProviderSubject: "sub"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty provider subject", func(ctx context.Context, s *RedisStorage) error {
 			return s.CreateProviderIdentity(ctx, &storage.ProviderIdentity{UserID: "user-1", ProviderID: "google", ProviderSubject: ""})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 	}
 
 	for _, tt := range tests {
@@ -4022,7 +4024,7 @@ func TestRedisStorage_TTLHandling(t *testing.T) {
 			require.NoError(t, s.RegisterClient(ctx, client))
 
 			// Create request with short expiration
-			request := newRedisTestRequesterWithExpiration("req-1", client, fosite.AccessToken, time.Now().Add(time.Second))
+			request := newRedisTestRequesterWithExpiration("req-1", client, oauth2.AccessToken, time.Now().Add(time.Second))
 			require.NoError(t, s.CreateAccessTokenSession(ctx, "short-lived", request))
 
 			// Should exist initially
@@ -5290,7 +5292,7 @@ func TestRedisStorage_DCRCredentials_UpdateInvalidInputRejected(t *testing.T) {
 	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 		_, err := s.UpdateDCRCredentialsIfPresent(ctx, nil)
 		require.Error(t, err)
-		assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+		assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 	})
 }
 
@@ -5520,7 +5522,7 @@ func TestRedisStorage_DCRCredentials_UpdateIfUnchangedInvalidInput(t *testing.T)
 	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 		_, err := s.UpdateDCRCredentialsIfUnchanged(ctx, storagetest.DCRCASFixture(storagetest.DCRFixtureKey(), "replacement"), nil)
 		require.Error(t, err)
-		assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+		assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 	})
 }
 
@@ -5950,7 +5952,7 @@ func TestRedisStorage_DCRCredentials_DistinctKeysCoexist(t *testing.T) {
 // TestRedisStorage_DCRCredentials_StoreInvalidInputRejected mirrors
 // TestMemoryStorage_DCRCredentials_StoreInvalidInputRejected: every input
 // rejected by ValidateDCRCredentialsForStore must produce
-// fosite.ErrInvalidRequest and leave no row behind in Redis.
+// oauth2.ErrInvalidRequest and leave no row behind in Redis.
 func TestRedisStorage_DCRCredentials_StoreInvalidInputRejected(t *testing.T) {
 	t.Parallel()
 
@@ -6033,7 +6035,7 @@ func TestRedisStorage_DCRCredentials_StoreInvalidInputRejected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 				_, err := s.StoreDCRCredentialsIfAbsent(ctx, tc.mutator(validCreds()))
-				assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+				assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 				// Pin the fail-loud contract: a rejected Store must not leave
 				// any row behind, even under a partially-populated key. This
 				// mirrors MemoryStorage's `s.Stats().DCRCredentials == 0` guard
@@ -6452,7 +6454,7 @@ func (h *afterFirstGetHook) requireFired(t *testing.T) {
 	require.Nil(t, h.setErr.Load())
 }
 
-func marshalStoredClient(t *testing.T, c fosite.Client) []byte {
+func marshalStoredClient(t *testing.T, c oauth2.Client) []byte {
 	t.Helper()
 	data, err := json.Marshal(buildStoredClient(c))
 	require.NoError(t, err)

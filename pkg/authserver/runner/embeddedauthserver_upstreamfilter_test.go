@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -118,7 +118,7 @@ func newFilterTestServer(
 	eas, err := NewEmbeddedAuthServerWithStorage(ctx, newFilterRunConfig(t, filter, names, ms), stor, opts...)
 	require.NoError(t, err)
 
-	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID:            filterTestClientID,
 		RedirectURIs:  []string{filterTestRedirectURI},
 		ResponseTypes: []string{"code"},
@@ -295,7 +295,7 @@ func TestIntegration_RunConfigUpstreamFilter_UnsetWalksFullChain(t *testing.T) {
 	ms := []*mockoidc.MockOIDC{okta, slack, salesforce}
 	srv := newFilterTestServer(t, nil, names, ms)
 
-	visited, final := walkChain(t, srv.URL, "test-challenge", "client-state")
+	visited, final := walkChain(t, srv.URL, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "client-state")
 	defer final.Body.Close()
 
 	assert.Equal(t, []string{hostOf(t, okta), hostOf(t, slack), hostOf(t, salesforce)}, visited)
@@ -343,7 +343,7 @@ func TestIntegration_EmbeddedAuthServer_NonFatalSecondaryLegs(t *testing.T) {
 
 			const clientState = "client-state"
 			hosts := []string{hostOf(t, okta), hostOf(t, slack), hostOf(t, salesforce)}
-			visited, final := walkChainWithDenial(t, srv.URL, "test-challenge", clientState, hosts[1])
+			visited, final := walkChainWithDenial(t, srv.URL, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", clientState, hosts[1])
 			t.Cleanup(func() { final.Body.Close() })
 
 			assert.Equal(t, hosts[:tt.wantLegs], visited)
@@ -392,7 +392,7 @@ func TestIntegration_RunConfigUpstreamFilter_NarrowsChain(t *testing.T) {
 	}
 	srv := newFilterTestServer(t, filter, names, ms)
 
-	visited, final := walkChain(t, srv.URL, "test-challenge", "client-state")
+	visited, final := walkChain(t, srv.URL, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "client-state")
 	defer final.Body.Close()
 
 	assert.Equal(t, []string{hostOf(t, okta), hostOf(t, slack)}, visited)
@@ -425,7 +425,7 @@ func TestIntegration_RunConfigUpstreamFilter_MissingClaimFails(t *testing.T) {
 	}
 	srv := newFilterTestServer(t, filter, names, ms)
 
-	visited, final := walkChain(t, srv.URL, "test-challenge", "client-state")
+	visited, final := walkChain(t, srv.URL, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "client-state")
 	defer final.Body.Close()
 
 	assert.Equal(t, []string{hostOf(t, okta)}, visited, "the chain must stop on the first leg")

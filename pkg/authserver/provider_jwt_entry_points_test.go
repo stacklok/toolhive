@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-chi/chi/v5"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,18 +27,16 @@ import (
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
-// unsafeJWSHint is part of the hint fositejose.IsUnsafeJWS rejections carry.
-// fosite's own errors never contain it, so finding it in a response shows the
-// guard answered before fosite parsed the token.
+// unsafeJWSHint is part of the hint oauth2jose.IsUnsafeJWS rejections carry.
+// The OAuth2 provider's own errors never contain it, so finding it in a
+// response shows the guard answered before the provider parsed the token.
 const unsafeJWSHint = "compact JWS with a JSON header and payload"
 
-// TestFositeJWTEntryPointsRefuseUnsafeTokens drives every entry point where an
-// untrusted JWT reaches fosite's go-jose v3 parser through a running server.
-// The client is private_key_jwt, so it has the registered keys fosite needs
-// before it parses a client assertion or a request object. Its claims nest
-// one level past encoding/json's limit, far below the depth that overflows
-// go-jose v3, so a regression fails the test instead of crashing it.
-func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
+// TestProviderJWTEntryPointsRefuseUnsafeTokens drives every entry point where an
+// untrusted JWT reaches the OAuth2 provider's JOSE parser through a running
+// server. The client is private_key_jwt, so it has the registered keys the
+// provider needs before it parses a client assertion or a request object.
+func TestProviderJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 	t.Parallel()
 
 	enc := base64.RawURLEncoding
@@ -110,7 +108,7 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 				assert.Contains(t, body.Get("error_description"), unsafeJWSHint)
 			})
 
-			// fosite fetches a request_uri only when the client registered it,
+			// The provider fetches a request_uri only when the client registered it,
 			// and no ToolHive client model can carry registered request URIs.
 			t.Run("request_uri is refused without a fetch", func(t *testing.T) {
 				t.Parallel()
@@ -130,16 +128,16 @@ func TestFositeJWTEntryPointsRefuseUnsafeTokens(t *testing.T) {
 	}
 }
 
-// TestFositeJWTParsingInventory pins the routes and fosite handlers through
-// which an untrusted JWT can reach fosite's go-jose v3 parser. Client
+// TestProviderJWTParsingInventory pins the routes and provider handlers through
+// which an untrusted JWT can reach the OAuth2 provider's JOSE parser. Client
 // assertions (every route that authenticates a client) and request objects
-// passed by value at /oauth/authorize are guarded by fositejose.IsUnsafeJWS.
-// Introspection, revocation, pushed authorization and fosite's own assertion
+// passed by value at /oauth/authorize are guarded by oauth2jose.IsUnsafeJWS.
+// Introspection, revocation, pushed authorization and the provider's own assertion
 // grants would parse tokens the guard never sees, so a new route or handler
-// fails here and must be checked for a JWT fosite parses before it is added.
+// fails here and must be checked for a JWT the provider parses before it is added.
 // The config enables device flow, token exchange and the JWT-bearer grant, so
 // every optional route and handler is present.
-func TestFositeJWTParsingInventory(t *testing.T) {
+func TestProviderJWTParsingInventory(t *testing.T) {
 	t.Parallel()
 
 	cfg, stor := removedClientConfig(t)
@@ -160,13 +158,13 @@ func TestFositeJWTParsingInventory(t *testing.T) {
 		"POST /oauth/device/confirm", "GET /.well-known/jwks.json",
 		"GET /.well-known/oauth-authorization-server", "GET /.well-known/oauth-authorization-server/*",
 		"GET /.well-known/openid-configuration", "GET /.well-known/openid-configuration/*",
-	}, routes, "routes changed: a route that hands fosite a JWT must refuse fositejose.IsUnsafeJWS tokens first")
+	}, routes, "routes changed: a route that hands the provider a JWT must refuse oauth2jose.IsUnsafeJWS tokens first")
 
 	providerCfg, providerStor := removedClientConfig(t)
 	t.Cleanup(func() { _ = providerStor.Close() })
 	built, err := authserver.BuildProviderForTest(t.Context(), providerCfg, providerStor)
 	require.NoError(t, err)
-	provider, ok := built.(*fosite.Fosite)
+	provider, ok := built.(*oauth2.Fosite)
 	require.True(t, ok)
 	ctx := t.Context()
 	typesOf := func(handlers any) []string {
@@ -177,7 +175,7 @@ func TestFositeJWTParsingInventory(t *testing.T) {
 		}
 		return names
 	}
-	const msg = "fosite handlers changed: a handler that parses a JWT with fosite must refuse fositejose.IsUnsafeJWS tokens first"
+	const msg = "provider handlers changed: a handler that parses a JWT must refuse oauth2jose.IsUnsafeJWS tokens first"
 	assert.ElementsMatch(t, []string{"*oauth2.AuthorizeExplicitGrantHandler", "*pkce.Handler"},
 		typesOf(provider.Config.GetAuthorizeEndpointHandlers(ctx)), msg)
 	assert.ElementsMatch(t, []string{
@@ -187,7 +185,7 @@ func TestFositeJWTParsingInventory(t *testing.T) {
 	}, typesOf(provider.Config.GetTokenEndpointHandlers(ctx)), msg)
 	assert.Empty(t, provider.Config.GetTokenIntrospectionHandlers(ctx), msg)
 	assert.Empty(t, provider.Config.GetRevocationHandlers(ctx), msg)
-	par, ok := provider.Config.(fosite.PushedAuthorizeRequestHandlersProvider)
+	par, ok := provider.Config.(oauth2.PushedAuthorizeRequestHandlersProvider)
 	require.True(t, ok, "provider config %T does not expose its pushed authorization handlers", provider.Config)
 	assert.Empty(t, par.GetPushedAuthorizeEndpointHandlers(ctx), msg)
 }

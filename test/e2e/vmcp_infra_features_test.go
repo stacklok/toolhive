@@ -211,7 +211,7 @@ var _ = Describe("vMCP infra features", Label("vmcp", "e2e", "infra"), func() {
 	//   - Unauthenticated MCP clients are rejected.
 	//   - A client presenting a valid Bearer JWT can connect and list tools.
 	//
-	// Uses the OIDCMockServer from test/e2e/oidc_mock.go (Ory Fosite-backed)
+	// Uses the OIDCMockServer from test/e2e/oidc_mock.go (authelia/oauth2-provider-backed)
 	// and obtains a token via the client_credentials grant.
 	// -------------------------------------------------------------------------
 	Context("JWT/OIDC incoming auth (config-file mode)", func() {

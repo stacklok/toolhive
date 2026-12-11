@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -174,8 +174,8 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 			tokens *UpstreamTokens
 			target error
 		}{
-			"nil tokens":       {nil, fosite.ErrInvalidRequest},
-			"empty UserID":     {ukRow("", future), fosite.ErrInvalidRequest},
+			"nil tokens":       {nil, oauth2.ErrInvalidRequest},
+			"empty UserID":     {ukRow("", future), oauth2.ErrInvalidRequest},
 			"context mismatch": {ukRow(ukIntruder, future), ErrInvalidBinding},
 		}
 		for name, tc := range cases {
@@ -302,7 +302,7 @@ func runUserKeyedUpstreamContract(t *testing.T, newStore userKeyedFactory) {
 		require.NoError(t, err)
 		require.NotNil(t, pi)
 		require.NoError(t, dec.ConsumeAssertionJWT(ctx, "purpose", "iss", "jti", time.Now().Add(time.Minute)))
-		assert.ErrorIs(t, dec.ConsumeAssertionJWT(ctx, "purpose", "iss", "jti", time.Now().Add(time.Minute)), fosite.ErrJTIKnown)
+		assert.ErrorIs(t, dec.ConsumeAssertionJWT(ctx, "purpose", "iss", "jti", time.Now().Add(time.Minute)), oauth2.ErrJTIKnown)
 	})
 
 	t.Run("delete by session is refused", func(t *testing.T) {

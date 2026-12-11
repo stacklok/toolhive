@@ -1197,7 +1197,9 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 
 **Behavior**:
 - On the `vmcp` path it is applied explicitly as the outermost wrapper and catches panics from the entire chain. On the `thv`/`thv-proxyrunner` path it is appended last to the config slice, which makes it the innermost wrapper: it catches panics from the proxy handler, but not from middleware that wrap it
-- Logs error with stack trace using `logger.Errorf`
+- Logs one ERROR line (`panic recovered`) with the panic value, request method, path and stack trace, through the `slog` default logger in effect when the panic is recovered
+- Records the panic on the request's OTel span (with a generic message) and reports it to Sentry when Sentry is configured
+- Re-panics `http.ErrAbortHandler` without logging it, so `net/http` closes the connection as designed
 - Returns generic "Internal Server Error" message (no sensitive details exposed)
 
 **Configuration**: None required. This middleware is always present and has no configurable parameters.

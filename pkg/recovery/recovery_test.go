@@ -6,12 +6,64 @@ package recovery
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// recordingHandler is a slog.Handler that keeps every record it handles.
+type recordingHandler struct {
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (*recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
+
+// errorRecords returns the ERROR records handled so far, each as a map of its
+// attributes keyed by name.
+func (h *recordingHandler) errorRecords() []map[string]string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []map[string]string
+	for _, r := range h.records {
+		if r.Level != slog.LevelError {
+			continue
+		}
+		attrs := map[string]string{"msg": r.Message}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.String()
+			return true
+		})
+		out = append(out, attrs)
+	}
+	return out
+}
+
+// swapDefaultLogger installs a recordingHandler as the slog default for the
+// rest of the test. Callers must not run in parallel.
+func swapDefaultLogger(t *testing.T) *recordingHandler {
+	t.Helper()
+	rec := &recordingHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return rec
+}
 
 func TestRecoveryMiddleware_NoPanic(t *testing.T) {
 	t.Parallel()
@@ -60,9 +112,34 @@ func TestRecoveryMiddleware_RecoverFromPanic(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "Internal Server Error")
 }
 
-func TestRecoveryMiddleware_RePanicsErrAbortHandler(t *testing.T) {
-	t.Parallel()
+// TestRecoveryMiddleware_LogsPanic pins that a recovered panic is logged once
+// at ERROR, through the slog default in effect when the panic happens: the
+// default is installed only after the middleware has been built.
+//
+//nolint:paralleltest // swaps the process-global slog default handler
+func TestRecoveryMiddleware_LogsPanic(t *testing.T) {
+	// Not parallel: swaps the process-global slog default handler.
+	handler := Middleware(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		panic("sentinel panic value")
+	}))
+	logs := swapDefaultLogger(t)
 
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/some/path", nil))
+
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	errs := logs.errorRecords()
+	require.Len(t, errs, 1, "a recovered panic must be logged exactly once at ERROR")
+	assert.Equal(t, "panic recovered", errs[0]["msg"])
+	assert.Equal(t, "sentinel panic value", errs[0]["panic"])
+	assert.Equal(t, http.MethodPost, errs[0]["method"])
+	assert.Equal(t, "/some/path", errs[0]["path"])
+	assert.Contains(t, errs[0]["stack"], "TestRecoveryMiddleware_LogsPanic")
+}
+
+//nolint:paralleltest // swaps the process-global slog default handler
+func TestRecoveryMiddleware_RePanicsErrAbortHandler(t *testing.T) {
+	// Not parallel: swaps the process-global slog default handler.
 	tests := []struct {
 		name       string
 		panicValue any
@@ -78,8 +155,7 @@ func TestRecoveryMiddleware_RePanicsErrAbortHandler(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
+			logs := swapDefaultLogger(t)
 			handler := Middleware(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
 				panic(tt.panicValue)
 			}))
@@ -91,6 +167,7 @@ func TestRecoveryMiddleware_RePanicsErrAbortHandler(t *testing.T) {
 			assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
 				handler.ServeHTTP(rec, req)
 			})
+			assert.Empty(t, logs.errorRecords(), "an abort-handler panic must not be logged by recovery")
 		})
 	}
 }

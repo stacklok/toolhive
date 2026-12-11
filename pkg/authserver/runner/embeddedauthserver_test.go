@@ -587,6 +587,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 			OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
 				AuthorizationEndpoint: "https://example.com/authorize",
 				TokenEndpoint:         "https://example.com/token",
+				Issuer:                "https://example.com",
 				ClientID:              "my-client-id",
 				ClientSecretFile:      secretFile,
 				RedirectURI:           "https://my-app.com/callback",
@@ -603,6 +604,7 @@ func TestBuildPureOAuth2Config(t *testing.T) {
 
 		assert.Equal(t, "https://example.com/authorize", cfg.AuthorizationEndpoint)
 		assert.Equal(t, "https://example.com/token", cfg.TokenEndpoint)
+		assert.Equal(t, "https://example.com", cfg.Issuer)
 		assert.Equal(t, "my-client-id", cfg.ClientID)
 		assert.Equal(t, "my-client-secret", cfg.ClientSecret)
 		assert.Empty(t, cfg.TokenEndpointAuthMethod)

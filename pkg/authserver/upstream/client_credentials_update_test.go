@@ -66,6 +66,7 @@ func TestBaseOAuth2Provider_UpdateClientCredentials(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "first-client", clientIDInAuthorizationURL(t, provider))
+	assert.Equal(t, mock.URL+"/token", provider.TokenEndpointURL())
 
 	require.NoError(t, provider.UpdateClientCredentials(ClientCredentials{
 		ClientID:                "second-client",
@@ -102,6 +103,7 @@ func TestBaseOAuth2Provider_UpdateClientCredentials(t *testing.T) {
 	raw, err := provider.AuthorizationURL("state-0123456789", "")
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(raw, moved.URL+"/authorize?"), raw)
+	assert.Equal(t, moved.URL+"/token", provider.TokenEndpointURL(), "the reported token endpoint follows the update")
 	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
 	require.NoError(t, err)
 	assert.Equal(t, "third-client", seenMoved.formID)
@@ -184,6 +186,7 @@ func TestOIDCProvider_UpdateClientCredentials(t *testing.T) {
 		TokenEndpoint:           "https://elsewhere.example.com/token",
 	}))
 	assert.Equal(t, mock.issuer+"/token", provider.client.Load().oauth2.Endpoint.TokenURL)
+	assert.Equal(t, mock.issuer+"/token", provider.TokenEndpointURL(), "OIDC reports its discovered token endpoint")
 	_, err = provider.exchangeCodeForTokens(ctx, "code", "")
 	require.NoError(t, err)
 	assert.Equal(t, "second-client", seen.basicID, "the negotiated auth method must apply to the new client")

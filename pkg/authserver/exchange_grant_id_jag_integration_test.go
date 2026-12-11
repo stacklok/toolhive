@@ -324,7 +324,7 @@ func realLoginAccessTokenAt(t *testing.T, baseURL, audience string) string {
 	require.NoError(t, err)
 	upstreamCallback := locationOf(upstreamResponse, http.StatusFound)
 
-	callback, err := browser.Callback(upstreamCallback.Query().Get("code"), upstreamCallback.Query().Get("state"))
+	callback, err := browser.Callback(upstreamCallback.Path, upstreamCallback.Query().Get("code"), upstreamCallback.Query().Get("state"))
 	require.NoError(t, err)
 	done := locationOf(callback, http.StatusSeeOther)
 	require.Equal(t, "login-state", done.Query().Get("state"))

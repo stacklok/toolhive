@@ -2105,6 +2105,23 @@ func CreateSPIREWorkloadEntries(
 	c client.Client,
 	namespace, serverPodName, agentName, workloadNamespace, workloadServiceAccountName string,
 ) error {
+	workloadID := fmt.Sprintf(
+		"spiffe://%s/workload/%s/%s",
+		spireTrustDomain,
+		workloadNamespace,
+		workloadServiceAccountName,
+	)
+	return CreateSPIREWorkloadEntriesWithID(ctx, c, namespace, serverPodName, agentName,
+		workloadNamespace, workloadServiceAccountName, workloadID)
+}
+
+// CreateSPIREWorkloadEntriesWithID is CreateSPIREWorkloadEntries with an
+// explicit SPIFFE ID, which must be in the suite's trust domain.
+func CreateSPIREWorkloadEntriesWithID(
+	ctx context.Context,
+	c client.Client,
+	namespace, serverPodName, agentName, workloadNamespace, workloadServiceAccountName, workloadID string,
+) error {
 	if err := validateSPIRENames(
 		namespace,
 		serverPodName,
@@ -2114,17 +2131,14 @@ func CreateSPIREWorkloadEntries(
 	); err != nil {
 		return err
 	}
+	if !strings.HasPrefix(workloadID, "spiffe://"+spireTrustDomain+"/") {
+		return fmt.Errorf("SPIFFE ID is not in trust domain %s", spireTrustDomain)
+	}
 
 	parentIDs, err := spireAgentParentIDs(ctx, c, namespace, agentName)
 	if err != nil {
 		return err
 	}
-	workloadID := fmt.Sprintf(
-		"spiffe://%s/workload/%s/%s",
-		spireTrustDomain,
-		workloadNamespace,
-		workloadServiceAccountName,
-	)
 	for _, parentID := range parentIDs {
 		_, err := executeSPIREServerCommand(ctx, namespace, serverPodName,
 			"entry", "create",

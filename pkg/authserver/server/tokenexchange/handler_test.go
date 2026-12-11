@@ -24,9 +24,11 @@ import (
 
 	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -115,9 +117,8 @@ func nestedActChain(depth int) map[string]any {
 }
 
 // signActorToken creates a self-issued JWT suitable for use as an actor_token.
-// The sub claim is set to the given subject (the asserted actor identity),
-// and the "client_id" claim is set to testAgentClientID (the authenticated
-// client the token is bound to).
+// The sub claim is set to the given subject, and the "client_id" claim is set
+// to testAgentClientID (the authenticated client the token is bound to).
 func signActorToken(t *testing.T, tj *testJWKS, subject string) string {
 	t.Helper()
 	return signActorTokenForClient(t, tj, subject, testAgentClientID)
@@ -355,110 +356,6 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 			hintContains: "different client",
 		},
 		{
-			name:     "valid exchange with actor_token",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				f := defaultFormValues(t, tj)
-				f.Set("actor_token", signActorToken(t, tj, testAgentClientID))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			check: func(t *testing.T, req *fosite.AccessRequest) {
-				t.Helper()
-
-				sess, ok := req.GetSession().(*session.Session)
-				require.True(t, ok, "session should be *session.Session")
-
-				// Verify subject is the user from the subject token.
-				assert.Equal(t, "user-123", sess.JWTClaims.Subject)
-
-				// Verify the act claim uses the actor token's sub.
-				actClaim, exists := sess.JWTClaims.Extra["act"]
-				require.True(t, exists, "act claim must be present")
-				actMap, ok := actClaim.(map[string]interface{})
-				require.True(t, ok, "act claim must be a map")
-				assert.Equal(t, testAgentClientID, actMap["sub"])
-			},
-		},
-		{
-			name:     "actor_token asserts a distinct actor identity",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				// The subject token's client_id claim matches the
-				// authenticated client (testAgentClientID) — the normal
-				// binding case, unaffected by actor_token. actor_token
-				// separately asserts a distinct actor ("other-agent"); that
-				// identity flows into act.sub only, never into client-binding
-				// checks or the issued token's own client_id (see the
-				// "cannot bypass" test below for the case that used to be
-				// confused with this one).
-				f := defaultFormValues(t, tj)
-				f.Set("actor_token", signActorToken(t, tj, "other-agent"))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			check: func(t *testing.T, req *fosite.AccessRequest) {
-				t.Helper()
-
-				sess, ok := req.GetSession().(*session.Session)
-				require.True(t, ok, "session should be *session.Session")
-
-				actClaim, exists := sess.JWTClaims.Extra["act"]
-				require.True(t, exists, "act claim must be present")
-				actMap, ok := actClaim.(map[string]interface{})
-				require.True(t, ok, "act claim must be a map")
-				assert.Equal(t, "other-agent", actMap["sub"])
-
-				// The issued token's client_id (RFC 9068) must identify the
-				// authenticated client, not the asserted actor.
-				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
-			},
-		},
-		{
-			// Regression guard for the exact bug the actor_token/client_id
-			// binding split fixes: previously, checkDelegationConsent's
-			// client_id fallback compared the subject token's client_id
-			// against the *asserted actor* (actorSub), not the authenticated
-			// client. That let a client authenticated as testAgentClientID
-			// exchange a subject token issued to ANY other client, simply by
-			// presenting an actor_token whose sub happened to equal that
-			// subject token's client_id — a complete bypass of "the subject
-			// token was issued to a different client". All four identities
-			// here are distinct on purpose: authenticated client
-			// (testAgentClientID), actor_token's client_id claim
-			// (testAgentClientID, so the actor_token binding itself passes),
-			// actor_token's sub ("other-agent"), and the subject token's own
-			// client_id claim ("other-agent", chosen to equal the actor sub —
-			// exactly the value that used to unlock the bypass).
-			name:     "actor_token cannot bypass subject-token client_id binding",
-			ctx:      func(_ *testing.T) context.Context { return context.Background() },
-			client:   defaultClient,
-			lifespan: 15 * time.Minute,
-			form: func(t *testing.T) url.Values {
-				t.Helper()
-				extra := validExtraClaims()
-				extra["client_id"] = "other-agent"
-				subjectToken := tj.signToken(t, validClaims(), extra)
-				f := url.Values{
-					"grant_type":         {oauthproto.GrantTypeTokenExchange},
-					"subject_token":      {subjectToken},
-					"subject_token_type": {oauthproto.TokenTypeAccessToken},
-				}
-				f.Set("actor_token", signActorToken(t, tj, "other-agent"))
-				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
-				return f
-			},
-			wantErr:      true,
-			wantFositeIs: fosite.ErrInvalidGrant,
-			hintContains: "different client",
-		},
-		{
 			name:     "actor_token client_id mismatch with authenticated client",
 			ctx:      func(_ *testing.T) context.Context { return context.Background() },
 			client:   defaultClient,
@@ -468,7 +365,7 @@ func TestTokenExchangeHandler_HandleTokenEndpointRequest(t *testing.T) {
 				f := defaultFormValues(t, tj)
 				// The actor_token's client_id claim names a different client
 				// than the one authenticating this request, so the binding
-				// check must reject it regardless of the asserted actor sub.
+				// check must reject it before the actor token's sub is read.
 				f.Set("actor_token", signActorTokenForClient(t, tj, "some-actor", "a-different-client"))
 				f.Set("actor_token_type", oauthproto.TokenTypeJWT)
 				return f
@@ -1567,9 +1464,9 @@ func TestTokenExchangeHandler_AuthorizationDetailsRequest(t *testing.T) {
 			wantClaims: map[string]any{"sub": "user-123", "tsid": "session-xyz", "email": "test@example.com"},
 		},
 		{
-			name:             "actor token names a distinct actor",
-			actorSubject:     "other-agent",
-			wantActor:        "other-agent",
+			name:             "actor token names the caller",
+			actorSubject:     testAgentClientID,
+			wantActor:        testAgentClientID,
 			wantActorPresent: true,
 			wantSubject: authorizationdetails.Subject{
 				Issuer: testIssuer, Subject: "user-123", ClientID: testAgentClientID,
@@ -2213,19 +2110,19 @@ func TestCheckDelegationConsent(t *testing.T) {
 			errContains:        "different client",
 		},
 		{
-			// The clientID/actorSub split: may_act.sub binds to the asserted
-			// actor (actorSub), not the authenticated client (clientID) —
-			// this is may_act's whole purpose, letting a client authenticate
-			// as itself while acting as a distinct actor.
+			// The clientID/actorSub split: may_act.sub binds to the acting
+			// party (actorSub, a SPIFFE client's workload), not the
+			// authenticated client (clientID).
 			name:     "may_act matching actorSub, differing from clientID, accepted",
 			claims:   &ValidatedClaims{MayAct: &MayActClaim{Sub: "distinct-actor"}},
 			clientID: "the-authenticated-client",
 			actorSub: "distinct-actor",
+			spiffeID: "distinct-actor",
 		},
 		{
 			// The clientID/actorSub split, external-issuer path:
 			// AllowedDelegateClients binds to the authenticated client
-			// (clientID), not the asserted actor — an actor identity that
+			// (clientID), not the acting party — an actor identity that
 			// happens to collide with an allowlisted client must not grant
 			// access on its own.
 			name: "ExternalActor set, actorSub in AllowedDelegateClients but clientID is not rejected",
@@ -2242,11 +2139,7 @@ func TestCheckDelegationConsent(t *testing.T) {
 		{
 			// The clientID/actorSub split, client_id-binding fallback: the
 			// subject token's client_id must match the authenticated client
-			// (clientID), not the asserted actor (actorSub) — this is the
-			// exact bypass TestTokenExchangeHandler_HandleTokenEndpointRequest's
-			// "actor_token cannot bypass subject-token client_id binding"
-			// covers end-to-end; this pins the same invariant at the
-			// checkDelegationConsent unit level.
+			// (clientID), not the acting party (actorSub).
 			name:        "client_id matching actorSub but not clientID rejected",
 			claims:      &ValidatedClaims{ClientID: "distinct-actor"},
 			clientID:    "the-authenticated-client",
@@ -2793,12 +2686,12 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			act, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
+			act, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
 			require.NoError(t, err)
 
-			// The external issuer is always reported via the return value,
+			// The external issuer is always reported via externalOrigin,
 			// regardless of whether an actor was also resolved.
-			assert.Equal(t, testExternalIssuer, externalIssuer)
+			assert.Equal(t, testExternalIssuer, externalOrigin(tt.claims))
 
 			if !tt.wantNestedActor {
 				if prior, ok := tt.claims.Extra["act"]; ok {
@@ -2817,13 +2710,13 @@ func TestBuildActClaim_ExternalIssuerIsNeverNestedAsAPhantomActor(t *testing.T) 
 	}
 }
 
-// TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange covers the fix
+// TestExternalOrigin_CarriesForwardOnReExchange covers the fix
 // for the provenance-loss bug: a self-issued subject token being re-exchanged
 // validates via SelfIssuedTokenValidator, which never sets
 // ValidatedClaims.ExternalIssuer, so without reading back the subject
 // token's own "external_issuer" claim, a second exchange would silently drop
 // the fact that an earlier hop involved an external issuer.
-func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
+func TestExternalOrigin_CarriesForwardOnReExchange(t *testing.T) {
 	t.Parallel()
 
 	const freshIssuer = "https://fresh-external-issuer.example.com"
@@ -2866,9 +2759,7 @@ func TestBuildActClaim_ExternalIssuerCarriesForwardOnReExchange(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, externalIssuer, err := buildActClaim(tt.claims, testIssuer, testAgentClientID)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, externalIssuer)
+			assert.Equal(t, tt.want, externalOrigin(tt.claims))
 		})
 	}
 }
@@ -3544,25 +3435,6 @@ func TestHandleTokenEndpointRequest_SPIFFEBindingSurvivesReExchange(t *testing.T
 	requireDifferentWorkload(t, err)
 }
 
-// TestHandleTokenEndpointRequest_NonSPIFFEActorWithoutActorToken proves a client
-// that is not a SPIFFE client is still its own actor when it sends no
-// actor_token.
-func TestHandleTokenEndpointRequest_NonSPIFFEActorWithoutActorToken(t *testing.T) {
-	t.Parallel()
-
-	tj := newTestJWKS(t)
-	h := newTestHandler(t, tj, time.Hour)
-	req := newAccessRequest(t, defaultClient(), defaultFormValues(t, tj))
-
-	require.NoError(t, h.HandleTokenEndpointRequest(context.Background(), req))
-
-	sess, ok := req.GetSession().(*session.Session)
-	require.True(t, ok, "session must be a *session.Session")
-	act, ok := sess.JWTClaims.Extra["act"].(map[string]any)
-	require.True(t, ok, "act claim must be a map")
-	assert.Equal(t, testAgentClientID, act["sub"])
-}
-
 // TestHandleTokenEndpointRequest_SPIFFEActorToken proves an authenticated SPIFFE
 // caller can only present an actor_token whose subject is its own SPIFFE ID, so
 // a sibling workload cannot borrow another workload's identity as act.sub or to
@@ -3647,6 +3519,88 @@ func TestHandleTokenEndpointRequest_SPIFFEActorToken(t *testing.T) {
 			act, ok := sess.JWTClaims.Extra["act"].(map[string]interface{})
 			require.True(t, ok, "act claim must be a map")
 			assert.Equal(t, tt.wantActSub, act["sub"])
+		})
+	}
+}
+
+// TestHandleTokenEndpointRequest_NonSPIFFEActorIdentity proves a client that is
+// not a SPIFFE client always acts as its own client ID: an actor_token may only
+// name that client ID, and a client whose ID is in the SPIFFE ID namespace is
+// refused whether or not it sends an actor_token. Without the subject check, a
+// delegate client that obtained a token with sub = A by exchange could present
+// it as an actor_token and act as A.
+func TestHandleTokenEndpointRequest_NonSPIFFEActorIdentity(t *testing.T) {
+	t.Parallel()
+
+	const workloadA = "spiffe://example.org/ns/default/agent-a"
+	tests := []struct {
+		name         string
+		clientID     string
+		actorSubject string
+		wantErr      error
+		wantHint     string
+	}{
+		{name: "no actor token", clientID: testAgentClientID},
+		{name: "actor token subject is the client ID", clientID: testAgentClientID, actorSubject: testAgentClientID},
+		{
+			name: "actor token subject is another identity", clientID: testAgentClientID,
+			actorSubject: "workload-a", wantErr: fosite.ErrInvalidRequest,
+			wantHint: "does not match the authenticated client",
+		},
+		{
+			name: "actor token subject is a SPIFFE ID", clientID: testAgentClientID,
+			actorSubject: workloadA, wantErr: fosite.ErrInvalidRequest,
+			wantHint: "does not match the authenticated client",
+		},
+		{
+			name: "SPIFFE-prefixed client ID without actor token", clientID: workloadA,
+			wantErr: fosite.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+		{
+			name: "upper-case SPIFFE-prefixed client ID without actor token", clientID: "SPIFFE:x",
+			wantErr: fosite.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+		{
+			name: "SPIFFE-prefixed client ID with an actor token naming itself", clientID: workloadA,
+			actorSubject: workloadA, wantErr: fosite.ErrUnauthorizedClient, wantHint: "reserved for SPIFFE IDs",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tj := newTestJWKS(t)
+			h := newTestHandler(t, tj, time.Hour)
+			// may_act names the identity the actor token asserts (or the client
+			// itself), so consent never decides the outcome.
+			mayAct := tt.clientID
+			if tt.actorSubject != "" {
+				mayAct = tt.actorSubject
+			}
+			extra := validExtraClaims()
+			extra["may_act"] = map[string]any{"sub": mayAct}
+			form := defaultFormValues(t, tj)
+			form.Set("subject_token", tj.signToken(t, validClaims(), extra))
+			if tt.actorSubject != "" {
+				form.Set("actor_token", signActorTokenForClient(t, tj, tt.actorSubject, tt.clientID))
+				form.Set("actor_token_type", oauthproto.TokenTypeJWT)
+			}
+			client := defaultClient()
+			client.ID = tt.clientID
+			req := newAccessRequest(t, client, form)
+
+			err := h.HandleTokenEndpointRequest(context.Background(), req)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, tt.wantHint)
+				return
+			}
+			require.NoError(t, err)
+			sess, ok := req.GetSession().(*session.Session)
+			require.True(t, ok, "session must be a *session.Session")
+			assert.Equal(t, map[string]any{"iss": testIssuer, "sub": tt.clientID}, sess.JWTClaims.Extra["act"])
+			assert.Equal(t, tt.clientID, sess.JWTClaims.Extra["client_id"])
 		})
 	}
 }
@@ -3821,4 +3775,279 @@ func TestTokenExchangeHandler_AuthorizationDetailsShapeLogs(t *testing.T) {
 	before := logs.String()
 	require.NoError(t, run(false, []string{"[{"}))
 	assert.NotContains(t, strings.TrimPrefix(logs.String(), before), "authorization_details rejected")
+}
+
+// TestHandleTokenEndpointRequest_SPIFFEActor covers how a SPIFFE client's
+// verified SPIFFE ID becomes the actor.
+func TestHandleTokenEndpointRequest_SPIFFEActor(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	tj := newTestJWKS(t)
+	newForm := func(t *testing.T, claims jwt.Claims, extra map[string]any) url.Values {
+		t.Helper()
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, claims, extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+	mayActExtra := func(sub string) map[string]any {
+		extra := validExtraClaims()
+		extra["may_act"] = map[string]any{"sub": sub}
+		return extra
+	}
+
+	tests := []struct {
+		name    string
+		form    func(t *testing.T) url.Values
+		wantErr error
+		wantHas string
+		check   func(t *testing.T, sess *session.Session)
+	}{
+		{
+			name: "may_act naming the SPIFFE ID records it as act.sub and keeps the client ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(spiffeID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+				assert.Equal(t, "user-123", sess.JWTClaims.Subject)
+			},
+		},
+		{
+			name: "may_act naming only the client ID is accepted and act.sub is still the SPIFFE ID",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra(testAgentClientID))
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "may_act naming a sibling workload is rejected",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				return newForm(t, validClaims(), mayActExtra("spiffe://example.org/ns/default/agent-a"))
+			},
+			wantErr: fosite.ErrInvalidGrant,
+			wantHas: "does not authorize this client",
+		},
+		{
+			name: "self-exchange adds no act hop and keeps the no-upstream-session marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "self-exchange with a self-naming actor_token still adds no act hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				form := newForm(t, claims, extra)
+				form.Set("actor_token", tj.signToken(t, claims, extra))
+				form.Set("actor_token_type", oauthproto.TokenTypeAccessToken)
+				return form
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.NotContains(t, sess.JWTClaims.Extra, "act")
+				assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
+				assert.Equal(t, spiffeID, sess.JWTClaims.Subject)
+				assert.Equal(t, testAgentClientID, sess.JWTClaims.Extra["client_id"])
+			},
+		},
+		{
+			name: "exchanging an unmarked token whose subject is the caller adds an act hop and no marker",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				return newForm(t, claims, validExtraClaims())
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{"iss": testIssuer, "sub": spiffeID}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey)
+			},
+		},
+		{
+			name: "re-exchanging its own delegated token appends a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				extra := validExtraClaims()
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+				return newForm(t, validClaims(), extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": spiffeID},
+				}, sess.JWTClaims.Extra["act"])
+			},
+		},
+		{
+			name: "a self-issued token with the caller as subject and an act chain gets a hop",
+			form: func(t *testing.T) url.Values {
+				t.Helper()
+				claims := validClaims()
+				claims.Subject = spiffeID
+				extra := validExtraClaims()
+				extra[claimnames.NoUpstreamSessionKey] = true
+				extra["act"] = map[string]any{"iss": testIssuer, "sub": "someone-else"}
+				return newForm(t, claims, extra)
+			},
+			check: func(t *testing.T, sess *session.Session) {
+				t.Helper()
+				assert.Equal(t, map[string]any{
+					"iss": testIssuer, "sub": spiffeID,
+					"act": map[string]any{"iss": testIssuer, "sub": "someone-else"},
+				}, sess.JWTClaims.Extra["act"])
+				assert.NotContains(t, sess.JWTClaims.Extra, claimnames.NoUpstreamSessionKey,
+					"a token that gets a hop must not carry the subject token's marker")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := spiffetest.AuthenticatedClient(t,
+				spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID),
+				spiffetest.WithResources(testIssuer))
+			req := newAccessRequest(t, client, tt.form(t))
+
+			err := newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(context.Background(), req)
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Contains(t, fosite.ErrorToRFC6749Error(err).HintField, tt.wantHas)
+				return
+			}
+			require.NoError(t, err)
+			tt.check(t, req.GetSession().(*session.Session))
+		})
+	}
+}
+
+// TestIsSelfExchange covers each condition of isSelfExchange on its own.
+func TestIsSelfExchange(t *testing.T) {
+	t.Parallel()
+
+	const spiffeID = "spiffe://example.org/ns/default/agent"
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithSPIFFEID(spiffeID))
+	selfClaims := func(mutate func(*ValidatedClaims)) *ValidatedClaims {
+		claims := &ValidatedClaims{
+			Subject:  spiffeID,
+			ClientID: testAgentClientID,
+			Extra:    map[string]any{claimnames.NoUpstreamSessionKey: true},
+		}
+		if mutate != nil {
+			mutate(claims)
+		}
+		return claims
+	}
+
+	tests := []struct {
+		name   string
+		client fosite.Client
+		actor  string
+		claims *ValidatedClaims
+		want   bool
+	}{
+		{name: "own marked client_credentials token", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(nil), want: true},
+		{name: "client that is not a SPIFFE client", client: defaultClient(), actor: spiffeID,
+			claims: selfClaims(nil)},
+		{name: "actor is not the SPIFFE ID", client: spiffeClient, actor: testAgentClientID,
+			claims: selfClaims(nil)},
+		{name: "subject token from an external issuer", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ExternalIssuer = testExternalIssuer })},
+		{name: "subject is not the actor even with the marker", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Subject = "user-123" })},
+		{name: "subject token issued to another client ID", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.ClientID = "other-client" })},
+		{name: "subject token has a prior act chain", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) {
+				c.Extra["act"] = map[string]any{"iss": testIssuer, "sub": spiffeID}
+			})},
+		// A JSON-null act asserts no delegation, the same reading buildActClaim
+		// gives it, so it does not block a self-exchange.
+		{name: "JSON-null act counts as no act", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra["act"] = nil }), want: true},
+		{name: "marker missing", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { delete(c.Extra, claimnames.NoUpstreamSessionKey) })},
+		{name: "marker false", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = false })},
+		{name: "marker is the string true, not a boolean", client: spiffeClient, actor: spiffeID,
+			claims: selfClaims(func(c *ValidatedClaims) { c.Extra[claimnames.NoUpstreamSessionKey] = "true" })},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, isSelfExchange(tt.claims, tt.client, tt.actor))
+		})
+	}
+}
+
+// TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients
+// proves the debug line names the authentication method only for SPIFFE clients.
+//
+//nolint:paralleltest // Mutates the process-global slog default; parallel execution could race unrelated log assertions.
+func TestHandleTokenEndpointRequest_LogsAuthenticationMethodForSPIFFEClients(t *testing.T) {
+	var logs bytes.Buffer
+	oldDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldDefault) })
+
+	tj := newTestJWKS(t)
+	extra := validExtraClaims()
+	extra["may_act"] = map[string]any{"sub": "spiffe://example.org/workload/test"}
+	form := func() url.Values {
+		return url.Values{
+			"grant_type":         {oauthproto.GrantTypeTokenExchange},
+			"subject_token":      {tj.signToken(t, validClaims(), extra)},
+			"subject_token_type": {oauthproto.TokenTypeAccessToken},
+			"resource":           {testIssuer},
+		}
+	}
+
+	spiffeClient := spiffetest.AuthenticatedClient(t,
+		spiffetest.WithID(testAgentClientID), spiffetest.WithResources(testIssuer),
+		spiffetest.WithAuthMethod(spiffeauth.SPIFFEAuthenticationMethodX509))
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, spiffeClient, form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.Contains(t, logs.String(), `"authentication_method":"spiffe_x509"`)
+
+	logs.Reset()
+	extra["may_act"] = map[string]any{"sub": testAgentClientID}
+	require.NoError(t, newTestHandler(t, tj, time.Hour).HandleTokenEndpointRequest(
+		context.Background(), newAccessRequest(t, defaultClient(), form())))
+	assert.Equal(t, 1, strings.Count(logs.String(), "Token exchange request validated"))
+	assert.NotContains(t, logs.String(), "authentication_method")
 }

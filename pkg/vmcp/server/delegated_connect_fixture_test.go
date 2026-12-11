@@ -177,7 +177,7 @@ func newConnectFixture(t *testing.T, o connectFixtureOpts) *connectFixture {
 				Name: connectProvider, Type: authserver.UpstreamProviderTypeOAuth2,
 				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
 					AuthorizationEndpoint: f.provider.server.URL + "/authorize", TokenEndpoint: f.provider.server.URL + "/token",
-					ClientID: "crm-client", RedirectURI: f.issuer + "/oauth/callback",
+					ClientID: "crm-client", RedirectURI: f.issuer + "/oauth/callback/" + connectProvider,
 					UserInfo: &authserver.UserInfoRunConfig{
 						EndpointURL:  f.provider.server.URL + "/userinfo",
 						FieldMapping: &authserver.UserInfoFieldMappingRunConfig{SubjectFields: []string{"sub"}},

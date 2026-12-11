@@ -14,6 +14,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -377,7 +378,9 @@ type BearerTokenConfig struct {
 //
 //nolint:lll // CEL validation rule exceeds line length limit
 type DelegateClientConfig struct {
-	// ClientID is the OAuth client_id presented at the token endpoint.
+	// ClientID is the OAuth client_id presented at the token endpoint. It must
+	// not start with "spiffe:" (any case): that namespace is reserved for the
+	// SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
@@ -928,7 +931,8 @@ type SPIFFEClientConfig struct {
 	PrincipalPattern string `json:"principalPattern"`
 
 	// ClientID is the explicit OAuth client_id. It is never derived from a
-	// SPIFFE ID.
+	// SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+	// reserved for the SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -1626,13 +1630,28 @@ func (c *EmbeddedAuthServerConfig) ValidateInboundGrants() error {
 			return err
 		}
 	}
+	// Reserved "spiffe:" prefix checks run in Go here (and in authserver
+	// runtime validation) rather than as CEL rules, because VirtualMCPServer is
+	// near the apiserver's per-CRD CEL cost budget.
 	var spiffeIDs, delegateIDs []string
 	if c.InboundGrants != nil {
-		for _, association := range c.InboundGrants.SPIFFEClientAuth {
+		for i, association := range c.InboundGrants.SPIFFEClientAuth {
+			if spiffeauth.HasSPIFFEPrefix(association.ClientID) {
+				return fmt.Errorf(
+					"inboundGrants.spiffeClientAuth[%d]: clientId must not start with \"spiffe:\" (reserved for SPIFFE IDs): %q",
+					i, association.ClientID,
+				)
+			}
 			spiffeIDs = append(spiffeIDs, association.ClientID)
 		}
 	}
 	for _, delegate := range grants.delegateClients {
+		if spiffeauth.HasSPIFFEPrefix(delegate.ClientID) {
+			return fmt.Errorf(
+				"delegateClients: clientId %q must not start with \"spiffe:\" (reserved for SPIFFE IDs)",
+				delegate.ClientID,
+			)
+		}
 		delegateIDs = append(delegateIDs, delegate.ClientID)
 	}
 	if err := authserver.ValidateSPIFFEClientIDsNotDelegates(spiffeIDs, delegateIDs); err != nil {
@@ -1868,7 +1887,16 @@ type OIDCUpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -2011,6 +2039,23 @@ type OAuth2UpstreamConfig struct {
 	// +kubebuilder:validation:Pattern=`^https?://.*$`
 	TokenEndpoint string `json:"tokenEndpoint"`
 
+	// Issuer is the issuer identifier the upstream puts in the iss parameter of its
+	// authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+	// iss, so no trailing slash unless the IdP sends one, and must not have a query or
+	// fragment. There are two cases:
+	// - Set it only for an upstream that sends iss in every authorization response
+	//   (GitHub, for one, does not): with more than one provider, a response without iss
+	//   is then refused. With it, the provider can share a callback route with other
+	//   providers, because iss tells its responses apart (see redirectUri).
+	// - A provider that is a second client at the authorization server of an OIDC
+	//   provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+	//   it when both use the same token endpoint: its responses, which carry the OIDC
+	//   provider's issuer, are accepted. With a different token endpoint, set it, or those
+	//   responses are refused as the other provider's.
+	// +kubebuilder:validation:Pattern=`^https?://.*$`
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
 	// UserInfo contains configuration for fetching user information from the upstream provider.
 	// When omitted and IdentityFromToken is also unset, the embedded auth server runs in
 	// synthesis mode for this upstream: a non-PII subject derived from the access token, no
@@ -2050,7 +2095,16 @@ type OAuth2UpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -2118,9 +2172,10 @@ type OAuth2UpstreamConfig struct {
 	CABundleRef *CABundleSource `json:"caBundleRef,omitempty"`
 
 	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-	// endpoint URLs for this upstream. Only for in-cluster development
-	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-	// where TLS is not available. Never set this in production.
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	// +optional
 	InsecureAllowHTTP bool `json:"insecureAllowHTTP,omitempty"`
 

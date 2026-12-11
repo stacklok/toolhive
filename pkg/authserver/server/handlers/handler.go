@@ -53,6 +53,22 @@ type NamedUpstream struct {
 	// Either both are set or both are empty.
 	Issuer       string
 	SubjectClaim string
+	// CallbackRoute is the callback route this upstream's redirect_uri points
+	// at, as CallbackRoute derives it: CallbackPath or CallbackPath+"/{name}".
+	// Empty means CallbackPath; any other value matches no request, so that
+	// upstream's legs never complete. With two or more upstreams,
+	// CallbackHandler completes a leg only when the response arrives on the
+	// route of the upstream it was sent to and its iss, if any, names no other
+	// upstream (see callbackFromPendingUpstream).
+	CallbackRoute string
+}
+
+// callbackRoute returns u.CallbackRoute, or CallbackPath when it is empty.
+func (u *NamedUpstream) callbackRoute() string {
+	if u.CallbackRoute == "" {
+		return CallbackPath
+	}
+	return u.CallbackRoute
 }
 
 // Handler provides HTTP handlers for the OAuth authorization server endpoints.
@@ -420,16 +436,22 @@ func (h *Handler) Routes(middlewares ...func(http.Handler) http.Handler) http.Ha
 func (h *Handler) OAuthRoutes(r chi.Router) {
 	r.Get("/oauth/authorize", rejectMultipartAuthorizeBody(h.AuthorizeHandler))
 	r.Post("/oauth/consent", h.ConsentHandler)
-	// /oauth/callback is shared by the OAuth-client authorization_code flow
-	// and (when device flow is enabled) the verification page's upstream
-	// login -- an upstream's redirect_uri is fixed per upstream at
-	// construction, so there is no way to register a second callback path
-	// for the device flow. CallbackHandler dispatches between the two based
-	// on which pending record the state parameter matches. An OAuth-client
-	// authorization additionally requires the browser-binding cookie that
-	// /oauth/authorize set, so it must be served on the same host (see
-	// browser_binding.go).
-	r.Get("/oauth/callback", h.CallbackHandler)
+	// Each upstream returns to the callback route its redirect_uri points at:
+	// /oauth/callback (the first upstream's default) or
+	// /oauth/callback/{upstream}. CallbackHandler accepts a response only on
+	// the route of the upstream the leg was sent to, which, with iss where
+	// upstreams share a route, is what tells it which upstream answered (see
+	// callbackFromPendingUpstream). A route is shared by
+	// the OAuth-client authorization_code flow and (when device flow is
+	// enabled) the verification page's upstream login -- an upstream's
+	// redirect_uri is fixed per upstream at construction, so there is no way
+	// to register a second callback path for the device flow. CallbackHandler
+	// dispatches between the two based on which pending record the state
+	// parameter matches. An OAuth-client authorization additionally requires
+	// the browser-binding cookie that /oauth/authorize set, so it must be
+	// served on the same host (see browser_binding.go).
+	r.Get(CallbackPath, h.CallbackHandler)
+	r.Get(CallbackPath+"/{upstream}", h.CallbackHandler)
 	r.Get(ConnectPath, h.ConnectHandler)
 	r.Post(server.TokenEndpointPath, h.TokenHandler)
 	r.Post("/oauth/register", h.rateLimitRegister(h.RegisterClientHandler))

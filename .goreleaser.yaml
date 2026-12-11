@@ -151,10 +151,14 @@ release:
     - glob: docs/server/swagger.json
     - glob: docs/operator/crd-api.md
 # This section defines how and which artifacts we want to sign for the release.
+# Uses a Sigstore signing config generated from TUF with Rekor v2 enabled
+# (COSIGN_SIGNING_CONFIG, created in .github/workflows/releaser.yml).
+# Verifying Rekor v2 bundles requires cosign v3.0.5+.
 signs:
   - cmd: cosign
     args:
       - "sign-blob"
+      - "--signing-config={{ .Env.COSIGN_SIGNING_CONFIG }}"
       - "--bundle=${signature}" # cosign v3+: bundles signature and certificate together
       - "${artifact}"
       - "--yes" # needed on cosign 2.0.0+

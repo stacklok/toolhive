@@ -123,6 +123,15 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
+      # Generate a Sigstore signing config from TUF pointing to Rekor v2
+      # instead of Sigstore's default Rekor v1 log. Generated dynamically per
+      # run so Rekor v2 shard rotations are picked up automatically via TUF.
+      - name: Generate Sigstore Rekor v2 signing config
+        run: |
+          cosign signing-config create \
+            --with-default-rekor-v2 \
+            --out "${RUNNER_TEMP}/signing-config.json"
+
       - name: Build and Verify Binary Version
         env:
           VERSION: ${{ needs.compute-build-flags.outputs.version }}
@@ -258,6 +267,7 @@ jobs:
           MACOS_SIGN_ENABLED: ${{ steps.macos-signing.outputs.enabled }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          COSIGN_SIGNING_CONFIG: ${{ runner.temp }}/signing-config.json
 
       - name: Generate subject
         id: hash

@@ -291,7 +291,9 @@ func (r *MCPServerReconciler) createRunConfigFromMCPServer(m *mcpv1beta1.MCPServ
 	// Populate scaling config (BackendReplicas and Redis session storage).
 	// Backend replicas come from the spec; Redis can also use the injected global default.
 	// Must run before PopulateMiddlewareConfigs because rate limiting reads SessionRedis.
-	populateScalingConfig(runConfig, m, r.DefaultRedisConfig)
+	if err := populateScalingConfig(runConfig, m, r.DefaultRedisConfig); err != nil {
+		return nil, err
+	}
 
 	// Populate middleware configs from the configuration fields
 	// This ensures that middleware_configs is properly set for serialization
@@ -305,15 +307,16 @@ func (r *MCPServerReconciler) createRunConfigFromMCPServer(m *mcpv1beta1.MCPServ
 // populateScalingConfig sets BackendReplicas and SessionRedis on the RunConfig from the MCPServer spec.
 // When spec.sessionStorage is absent or non-Redis, uses the injected global Redis
 // default if configured, preserving the existing MCPServer fallback policy.
+// The session key prefix is always scoped to this MCPServer (see runner.ScopedSessionKeyPrefix).
 // Fields are only set when configured; nil means "not configured" and is left as-is.
 func populateScalingConfig(
 	runConfig *runner.RunConfig, m *mcpv1beta1.MCPServer, defaultRedis *ctrlutil.DefaultRedisConfig,
-) {
+) error {
 	hasBackendReplicas := m.Spec.BackendReplicas != nil
 	hasRedis := m.Spec.SessionStorage != nil && m.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis
 
 	if !hasBackendReplicas && !hasRedis && defaultRedis == nil {
-		return
+		return nil
 	}
 
 	if runConfig.ScalingConfig == nil {
@@ -326,18 +329,29 @@ func populateScalingConfig(
 	}
 
 	if hasRedis {
+		keyPrefix, err := runner.ScopedSessionKeyPrefix(
+			m.Spec.SessionStorage.KeyPrefix, runner.SessionKeyKindMCPServer, m.Namespace, m.Name)
+		if err != nil {
+			return err
+		}
 		runConfig.ScalingConfig.SessionRedis = &runner.SessionRedisConfig{
 			Address:   m.Spec.SessionStorage.Address,
 			DB:        m.Spec.SessionStorage.DB,
-			KeyPrefix: m.Spec.SessionStorage.KeyPrefix,
+			KeyPrefix: keyPrefix,
 			TLS:       ctrlutil.SessionRedisTLSConfig(m.Spec.SessionStorage),
 		}
 	} else if defaultRedis != nil {
+		keyPrefix, err := runner.ScopedSessionKeyPrefix("", runner.SessionKeyKindMCPServer, m.Namespace, m.Name)
+		if err != nil {
+			return err
+		}
 		runConfig.ScalingConfig.SessionRedis = &runner.SessionRedisConfig{
-			Address: defaultRedis.Addr,
-			TLS:     ctrlutil.SessionRedisTLSConfig(defaultRedis.SessionStorage()),
+			Address:   defaultRedis.Addr,
+			KeyPrefix: keyPrefix,
+			TLS:       ctrlutil.SessionRedisTLSConfig(defaultRedis.SessionStorage()),
 		}
 	}
+	return nil
 }
 
 // labelsForRunConfig returns labels for run config ConfigMap

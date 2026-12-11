@@ -660,7 +660,7 @@ func extractSubjectsFromIdentity(identity *auth.Identity) map[string]string {
 
 // extractDelegationChainFromIdentity returns the RFC 8693 delegation chain
 // carried by the identity, bound to maxDepth, or nil when there is none.
-// The identity layer (auth.claimsToIdentity) always parses at
+// The identity layer (auth.AdmissionPolicy.Identity) always parses at
 // auth.DefaultMaxDelegationDepth, so a larger maxDepth requires re-parsing the
 // raw "act" claim — rebinding an already-parsed chain can only shrink it. The
 // re-parse is only trusted when it yields at least as many hops as are

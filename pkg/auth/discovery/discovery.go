@@ -1462,11 +1462,11 @@ func hasDotDotSegment(p string) bool {
 // DiscoverConfiguredAuthServer.
 func ValidateAndDiscoverAuthServer(ctx context.Context, potentialIssuer string, blockPrivateIPs bool) (*AuthServerInfo, error) {
 	return discoverAuthServer(ctx, potentialIssuer, blockPrivateIPs,
-		func(ctx context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error) {
+		func(ctx context.Context, issuer string) ([]*oauthproto.OIDCDiscoveryDocument, error) {
 			// The same discovery client and private-address policy as the
 			// fetch of potentialIssuer's metadata; this one also requires the
-			// document to name issuer (RFC 8414 section 3.3).
-			return oauth.DiscoverOIDCEndpoints(ctx, issuer, blockPrivateIPs)
+			// documents to name issuer (RFC 8414 section 3.3).
+			return oauth.DiscoverIssuerMetadata(ctx, issuer, blockPrivateIPs)
 		})
 }
 
@@ -1497,6 +1497,7 @@ func discoverAuthServer(
 			slog.Debug("Validated authorization server", "issuer", potentialIssuer)
 		}
 
+		respIssuer, issParamSupported := responseIssuer(ctx, potentialIssuer, doc, fetchClaimed)
 		return &AuthServerInfo{
 			Issuer:                            doc.Issuer,
 			AuthorizationURL:                  doc.AuthorizationEndpoint,
@@ -1505,8 +1506,8 @@ func discoverAuthServer(
 			ClientIDMetadataDocumentSupported: doc.ClientIDMetadataDocumentSupported,
 			ScopesSupported:                   slices.Clone(doc.ScopesSupported),
 			GrantTypesSupported:               slices.Clone(doc.GrantTypesSupported),
-			ResponseIssuer:                    responseIssuer(ctx, potentialIssuer, doc, fetchClaimed),
-			AuthorizationResponseIssParameterSupported: doc.AuthorizationResponseIssParameterSupported,
+			ResponseIssuer:                    respIssuer,
+			AuthorizationResponseIssParameterSupported: issParamSupported,
 		}, nil
 	}
 
@@ -1514,41 +1515,54 @@ func discoverAuthServer(
 	return nil, fmt.Errorf("could not validate %s as an authorization server: %w", potentialIssuer, err)
 }
 
-// claimedIssuerFetcher fetches the metadata issuer publishes at its own
-// well-known locations, refusing a document that names another issuer.
-type claimedIssuerFetcher func(ctx context.Context, issuer string) (*oauthproto.OIDCDiscoveryDocument, error)
+// claimedIssuerFetcher fetches the metadata documents issuer publishes at its
+// own well-known locations, leaving out any that names another issuer.
+type claimedIssuerFetcher func(ctx context.Context, issuer string) ([]*oauthproto.OIDCDiscoveryDocument, error)
 
 // responseIssuer returns the issuer that authorization responses from doc's
 // endpoints must name in iss (RFC 9207), for a document fetched from the
-// well-known locations of metadataURL without checking its issuer claim.
+// well-known locations of metadataURL without checking its issuer claim, and
+// whether that issuer's metadata advertises
+// authorization_response_iss_parameter_supported.
 //
 // The claim doc.Issuer is believed when it is metadataURL itself
 // (oauthproto.IssuersEqual), so that the document came from that issuer's own
-// well-known location. Otherwise it is believed only when the claimed issuer's
-// own metadata, fetched with fetchClaimed, names exactly the same authorization
-// and token endpoints, so the document is a copy of it (servers that republish
-// their authorization server's metadata on their own origin). Without that,
+// well-known location. Otherwise it is believed only when one of the claimed
+// issuer's own metadata documents, fetched with fetchClaimed, names exactly the
+// same authorization and token endpoints, so the document is a copy of it
+// (servers that republish their authorization server's metadata on their own
+// origin). The flag then comes from the issuer's own documents, not the copy,
+// which may be stale. Without that,
 // any server could name another authorization server as its issuer, keep a
 // token endpoint of its own (on its host, or under another path of the
 // issuer's host), and receive the codes that server issues; responses must
-// then name metadataURL instead. A nil fetchClaimed takes the claim as
-// published (operator-configured issuer).
+// then name metadataURL instead, with the flag doc advertises. A nil
+// fetchClaimed takes the claim as published (operator-configured issuer).
 func responseIssuer(
 	ctx context.Context,
 	metadataURL string,
 	doc *oauthproto.OIDCDiscoveryDocument,
 	fetchClaimed claimedIssuerFetcher,
-) string {
+) (string, bool) {
 	if fetchClaimed == nil || oauthproto.IssuersEqual(metadataURL, doc.Issuer) {
-		return doc.Issuer
+		return doc.Issuer, doc.AuthorizationResponseIssParameterSupported
 	}
 	own, err := fetchClaimed(ctx, doc.Issuer)
-	if err == nil && own.AuthorizationEndpoint == doc.AuthorizationEndpoint && own.TokenEndpoint == doc.TokenEndpoint {
-		return doc.Issuer
+	for _, o := range own {
+		if o.AuthorizationEndpoint != doc.AuthorizationEndpoint || o.TokenEndpoint != doc.TokenEndpoint {
+			continue
+		}
+		// Every document in own names doc.Issuer, so, as in
+		// oauth.DiscoverOIDCEndpoints, the flag of either one counts.
+		issParamSupported := false
+		for _, d := range own {
+			issParamSupported = issParamSupported || d.AuthorizationResponseIssParameterSupported
+		}
+		return doc.Issuer, issParamSupported
 	}
 	slog.Debug("Authorization server metadata names another issuer than the URL it was discovered at, "+
 		"and that issuer's own metadata does not name the same endpoints; "+
 		"authorization responses must name the metadata URL instead",
 		"metadata_url", metadataURL, "issuer", doc.Issuer, "error", err)
-	return metadataURL
+	return metadataURL, doc.AuthorizationResponseIssParameterSupported
 }

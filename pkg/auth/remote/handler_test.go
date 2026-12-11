@@ -698,6 +698,53 @@ func TestTryDiscoverFromResourceMetadata_EmptyScopes(t *testing.T) {
 	}
 }
 
+// TestFindValidAuthServer_TriesAtMostMaxEntries pins that a server-supplied
+// authorization_servers list is cut off after maxAuthorizationServers entries,
+// so a long list of unreachable servers cannot hold up the start of sign-in.
+func TestFindValidAuthServer_TriesAtMostMaxEntries(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		failures  int
+		wantFound bool
+	}{
+		{name: "valid entry within the limit", failures: maxAuthorizationServers - 1, wantFound: true},
+		{name: "valid entry past the limit is not tried", failures: maxAuthorizationServers},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var failedHits atomic.Int32
+			failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				failedHits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(failing.Close)
+			valid := createMockAuthServer(t, "")
+			t.Cleanup(valid.Close)
+
+			var servers []string
+			for i := range tt.failures {
+				servers = append(servers, fmt.Sprintf("%s/as%d", failing.URL, i))
+			}
+			servers = append(servers, valid.URL)
+
+			info, issuer := (&Handler{config: &Config{}}).findValidAuthServer(context.Background(), servers, false)
+			if tt.wantFound {
+				require.NotNil(t, info)
+				assert.Equal(t, valid.URL, issuer)
+			} else {
+				assert.Nil(t, info)
+				assert.Empty(t, issuer)
+			}
+			// Each failing entry costs its two well-known requests.
+			assert.Equal(t, int32(2*tt.failures), failedHits.Load())
+		})
+	}
+}
+
 // TestAuthenticate_BearerToken tests bearer token authentication
 func TestAuthenticate_BearerToken(t *testing.T) {
 	t.Parallel()

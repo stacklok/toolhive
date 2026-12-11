@@ -409,7 +409,7 @@ var _ = Describe("RunConfig ConfigMap Integration Tests", func() {
 			Expect(runConfig.ScalingConfig.SessionRedis).NotTo(BeNil())
 			Expect(runConfig.ScalingConfig.SessionRedis.Address).To(Equal("redis:6379"))
 			Expect(runConfig.ScalingConfig.SessionRedis.DB).To(Equal(int32(1)))
-			Expect(runConfig.ScalingConfig.SessionRedis.KeyPrefix).To(Equal("thv:"))
+			Expect(runConfig.ScalingConfig.SessionRedis.KeyPrefix).To(Equal("thv:{mcpserver:" + namespace + ":" + mcpServerName + "}:"))
 		})
 
 		It("Should omit ScalingConfig from RunConfig when no scaling fields are set", func() {

@@ -351,6 +351,7 @@ func setupServerControllers(
 		PlatformDetector:         ctrlutil.NewSharedPlatformDetector(),
 		ImagePullSecretsDefaults: imagePullSecretsDefaults,
 		DefaultRedisConfig:       defaultRedis,
+		APIReader:                mgr.GetAPIReader(),
 	}
 	if err := rec.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("unable to create controller MCPServer: %w", err)

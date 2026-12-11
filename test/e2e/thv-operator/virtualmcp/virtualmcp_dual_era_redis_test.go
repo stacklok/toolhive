@@ -433,7 +433,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends over Redis Session Storage"
 		}
 
 		By("Confirming Redis stores session state only for the Legacy backend")
-		backendIDs, err := readRedisSessionBackendIDs(redisName, dualEraRedisKeyPrefix, sessionID)
+		backendIDs, err := readRedisSessionBackendIDs(
+			redisName, vmcpSessionKeyPrefix(dualEraRedisKeyPrefix, vmcpServerName), sessionID)
 		Expect(err).ToNot(HaveOccurred())
 		// True regardless of the health monitor's MCPRevision cache state:
 		//  - The actual state here is warm: this file's BeforeAll era gate already

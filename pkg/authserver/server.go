@@ -32,9 +32,13 @@ type Server interface {
 	//   - /oauth/register (Dynamic Client Registration, RFC 7591)
 	//
 	// The handler uses internal routing - the consumer doesn't need to know
-	// about the endpoint structure. Bodies with a declared Content-Length over
-	// 64 KiB are rejected early with HTTP 413. Bodies with unknown or understated
-	// lengths are limited to 64 KiB when downstream handlers read them.
+	// about the endpoint structure. It recovers a panic in any endpoint with
+	// pkg/recovery's middleware: HTTP 500 and one ERROR log line. It stores a
+	// freshly minted request ID on each request's context with toolhive-core's
+	// audit.ContextWithRequestID, ignoring any inbound X-Request-Id. Bodies with
+	// a declared Content-Length over 64 KiB are rejected early with HTTP 413.
+	// Bodies with unknown or understated lengths are limited to 64 KiB when
+	// downstream handlers read them.
 	Handler() http.Handler
 
 	// IDPTokenStorage returns storage for upstream IDP tokens.

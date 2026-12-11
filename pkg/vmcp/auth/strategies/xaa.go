@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 
@@ -34,22 +36,25 @@ import (
 // responsible for reusing the resulting access token across requests; this
 // strategy holds no local cache.
 //
-// The subject ID token is not validated locally before IdP exchange. The IdP
-// enforces its own exp check; if the token is expired, IdP exchange returns an
-// OAuth invalid_grant error which propagates to the caller. Callers that need
-// fine-grained re-auth signals can inspect it with:
-//
-//	var re *oauth2.RetrieveError
-//	if errors.As(err, &re) && re.ErrorCode == "invalid_grant" { ... }
+// Interactive and unspecified routes use Identity.UpstreamIDTokens and leave
+// subject ID token validation to the IdP. Direct admission does the same for
+// other providers but refuses its own provider with ErrDirectCredentialNotForwardable.
+// The delegated route checks expiry locally and returns a DelegatedAuthRequiredError
+// if the stored ID token is missing, has no usable expiration, or has expired.
+// Unknown routes are refused.
 type XAAStrategy struct {
 	envReader env.Reader
+	creds     upstreamCredentials
 }
 
-// NewXAAStrategy creates a new XAAStrategy instance.
-func NewXAAStrategy(envReader env.Reader) *XAAStrategy {
-	return &XAAStrategy{
+// NewXAAStrategy creates a new XAAStrategy instance. Without a credential reader,
+// delegated requests fail closed; other routes do not use the reader.
+func NewXAAStrategy(envReader env.Reader, opts ...Option) *XAAStrategy {
+	s := &XAAStrategy{
 		envReader: envReader,
 	}
+	s.creds.apply(opts...)
+	return s
 }
 
 // Name returns the strategy identifier.
@@ -64,9 +69,8 @@ func (*XAAStrategy) Name() string {
 //  1. Parses and validates the XAA configuration from the strategy
 //  2. For health check requests: uses a client credentials grant at TargetTokenURL
 //     if target client credentials are configured; otherwise skips authentication
-//  3. For regular requests: retrieves the user's ID token from the identity's
-//     UpstreamIDTokens map, performs IdP exchange (token exchange for ID-JAG) and
-//     target grant (JWT Bearer grant for access token), then injects the access token
+//  3. For regular requests: resolves the user's ID token using the route rules
+//     above, performs the IdP exchange and target grant, then injects the access token
 //
 // Parameters:
 //   - ctx: Request context containing the authenticated identity (or health check marker)
@@ -108,14 +112,9 @@ func (s *XAAStrategy) Authenticate(
 		"upstreamIDTokenProviders", mapKeys(identity.UpstreamIDTokens),
 	)
 
-	// Look up the ID token for the configured upstream provider.
-	idToken := identity.UpstreamIDTokens[config.subjectProviderName] // nil map safe in Go
-	if idToken == "" {
-		slog.Debug("xaa: ID token not found for provider",
-			"provider", config.subjectProviderName,
-			"availableProviders", mapKeys(identity.UpstreamIDTokens),
-		)
-		return fmt.Errorf("provider %q: %w", config.subjectProviderName, authtypes.ErrUpstreamTokenNotFound)
+	idToken, err := s.creds.idToken(ctx, identity, config.subjectProviderName)
+	if err != nil {
+		return err
 	}
 
 	slog.Debug("xaa: found ID token for provider", "provider", config.subjectProviderName)
@@ -177,6 +176,24 @@ func (s *XAAStrategy) Validate(strategy *authtypes.BackendAuthStrategy) error {
 	}
 
 	return nil
+}
+
+// isUsableDelegatedIDToken checks expiry with zero skew, not token authenticity.
+// The upstreamtoken.UserCredentialReader and UpstreamCredential contracts
+// (pkg/auth/upstreamtoken/types.go) allow the reader to return a stored ID token
+// that has expired. XAA checks it before exchange on the delegated route, where
+// reconnecting the provider is a remedy: an IdP invalid_grant cannot be mapped
+// back to an upstream provider. The IdP still validates the token itself.
+func isUsableDelegatedIDToken(idToken string, now time.Time) bool {
+	if idToken == "" {
+		return false
+	}
+	parsed, _, err := jwt.NewParser().ParseUnverified(idToken, jwt.MapClaims{})
+	if err != nil {
+		return false
+	}
+	exp, err := parsed.Claims.GetExpirationTime()
+	return err == nil && exp != nil && now.Before(exp.Time)
 }
 
 // xaaParsedConfig holds the parsed and resolved XAA configuration.

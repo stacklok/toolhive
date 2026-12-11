@@ -1392,6 +1392,18 @@ func TestWrapBackendError(t *testing.T) {
 			wantSentinel:    vmcp.ErrAuthenticationFailed,
 			wantMsgContains: "upstream token missing",
 		},
+		{
+			name:            "ErrDirectCredentialNotForwardable maps to ErrAuthenticationFailed",
+			err:             authtypes.ErrDirectCredentialNotForwardable,
+			wantSentinel:    vmcp.ErrAuthenticationFailed,
+			wantMsgContains: "direct credential not forwardable",
+		},
+		{
+			name:            "wrapped ErrDirectCredentialNotForwardable maps to ErrAuthenticationFailed",
+			err:             fmt.Errorf("provider %q: %w", "my-provider", authtypes.ErrDirectCredentialNotForwardable),
+			wantSentinel:    vmcp.ErrAuthenticationFailed,
+			wantMsgContains: "direct credential not forwardable",
+		},
 	}
 
 	for _, tt := range tests {

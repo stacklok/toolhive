@@ -87,7 +87,7 @@ _Appears in:_
 | `roleClaim` _string_ | RoleClaim is the JWT claim to use for role mapping evaluation. |  |  |
 | `sessionDuration` _integer_ | SessionDuration is the duration in seconds for the STS session. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br /> |
 | `sessionNameClaim` _string_ | SessionNameClaim is the JWT claim to use for the role session name. |  |  |
-| `subjectProviderName` _string_ | SubjectProviderName selects which upstream provider's token to use as the<br />web identity token for AssumeRoleWithWebIdentity. When set, the token is<br />looked up from Identity.UpstreamTokens instead of the request's<br />Authorization header. |  |  |
+| `subjectProviderName` _string_ | SubjectProviderName selects the provider for the web identity token used by<br />AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own<br />provider, uses Identity.Token. The direct token is not stored in<br />Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers<br />use the delegated credential reader or Identity.UpstreamTokens, depending<br />on the route. |  |  |
 
 
 #### auth.types.BackendAuthStrategy
@@ -160,7 +160,7 @@ _Appears in:_
 | `clientSecretEnv` _string_ | ClientSecretEnv is the environment variable name containing the client secret.<br />The value will be resolved at runtime from this environment variable. |  |  |
 | `audience` _string_ | Audience is the backend resource (Application ID URI or client ID) for the<br />exchanged token. Used when Scopes is empty, sent to Entra as<br /><audience>/.default (see exchange.Target). |  |  |
 | `scopes` _string array_ | Scopes are the requested scopes for the exchanged token. |  |  |
-| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects which upstream provider's token to use as the<br />subject (assertion) token for the OBO exchange. When set, the token is looked<br />up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the<br />inbound end-user token (Identity.Token) is used directly. Behind an embedded<br />auth server an omitted value defaults to its upstream provider, and is an<br />error when it has more than one (see DefaultSubjectProviderName).<br />Matches the operator CRD's SubjectTokenProviderName field; the OBO<br />converter maps it to the runtime contract without renaming. |  |  |
+| `subjectTokenProviderName` _string_ | SubjectTokenProviderName selects the provider for the OBO assertion token.<br />An unnamed provider, or a direct identity's own provider, uses Identity.Token.<br />The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.<br />Other named providers use the delegated credential reader on the delegated<br />route and Identity.UpstreamTokens on the other supported routes. Behind an embedded<br />auth server an omitted value defaults to its upstream provider, and is an<br />error when it has more than one (see DefaultSubjectProviderName).<br />Matches the operator CRD's SubjectTokenProviderName field; the OBO<br />converter maps it to the runtime contract without renaming. |  |  |
 | `cacheSkewSeconds` _integer_ | CacheSkewSeconds is the number of seconds to subtract from a cached token's<br />expiry when deciding whether to refresh it. When nil or zero the token<br />cache's default skew (60 seconds) applies; negative values are rejected.<br />The int32 type caps it at math.MaxInt32, the bound the operator enforces<br />on the CRD's CacheSkew.<br />The operator CRD stores this as CacheSkew *metav1.Duration and converts it<br />to an integer-seconds value for the vMCP runtime contract. |  | Maximum: 2.147483647e+09 <br />Minimum: -2.147483648e+09 <br /> |
 
 
@@ -205,7 +205,7 @@ _Appears in:_
 | `audience` _string_ | Audience is the target audience for the exchanged token. |  |  |
 | `scopes` _string array_ | Scopes are the requested scopes for the exchanged token. |  |  |
 | `subjectTokenType` _string_ | SubjectTokenType is the token type of the incoming subject token.<br />Defaults to "urn:ietf:params:oauth:token-type:access_token" if not specified. |  |  |
-| `subjectProviderName` _string_ | SubjectProviderName selects which upstream provider's token to use as the<br />subject token. When set, the token is looked up from Identity.UpstreamTokens<br />instead of using Identity.Token.<br />When left empty and an embedded authorization server is configured, the system<br />automatically populates this field with the first configured upstream provider name.<br />Set it explicitly to override that default or to select a specific provider when<br />multiple upstreams are configured. |  |  |
+| `subjectProviderName` _string_ | SubjectProviderName selects the provider for the exchange subject token.<br />An unnamed provider, or a direct identity's own provider, uses Identity.Token.<br />The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.<br />Other named providers use the delegated credential reader on the delegated<br />route and Identity.UpstreamTokens on the other supported routes.<br />When left empty and an embedded authorization server is configured, the system<br />automatically populates this field with the first configured upstream provider name.<br />Set it explicitly to override that default or to select a specific provider when<br />multiple upstreams are configured. |  |  |
 
 
 #### auth.types.UpstreamInjectConfig
@@ -223,7 +223,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `providerName` _string_ | ProviderName is the name of the upstream provider configured in the<br />embedded authorization server. Must match an entry in AuthServer.Upstreams. |  |  |
+| `providerName` _string_ | ProviderName is the name of the upstream provider configured in the<br />embedded authorization server. Must match an entry in AuthServer.Upstreams.<br />On the direct route, the own-provider token stays in Identity.Token, not<br />in either upstream token map, and upstream_inject refuses that provider<br />with ErrDirectCredentialNotForwardable. |  |  |
 
 
 #### auth.types.XAAConfig
@@ -255,7 +255,7 @@ _Appears in:_
 | `targetAudience` _string_ | TargetAudience is the resource AS URL for the ID-JAG audience claim (required). |  |  |
 | `targetResource` _string_ | TargetResource is the RFC 8707 resource indicator sent as the `resource`<br />parameter in IdP exchange's RFC 8693 token exchange (draft §4.3, OPTIONAL). It<br />identifies the target resource server — not the access-token audience, which<br />is governed by TargetAudience. For MCP backends, set to the MCP server URL. |  |  |
 | `scopes` _string array_ | Scopes are the requested scopes for IdP exchange and target grant. |  |  |
-| `subjectProviderName` _string_ | SubjectProviderName selects which upstream provider's ID token to use.<br />Auto-populated when embedded AS is active. |  |  |
+| `subjectProviderName` _string_ | SubjectProviderName selects which upstream provider's ID token to use.<br />A direct identity's own-provider access token stays in Identity.Token, not<br />in either upstream token map. xaa refuses that provider with<br />ErrDirectCredentialNotForwardable instead of using it as an ID token.<br />Auto-populated when embedded AS is active. |  |  |
 | `subjectTokenType` _string_ | SubjectTokenType is the token-type URN of the upstream subject token<br />used in IdP exchange. Defaults to TokenTypeIDToken when empty. Currently only<br />urn:ietf:params:oauth:token-type:id_token is accepted; the field exists<br />to allow future expansion to SAML upstreams without an API break. |  |  |
 
 

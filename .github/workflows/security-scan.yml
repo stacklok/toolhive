@@ -152,49 +152,49 @@ jobs:
         run: |
           set -euo pipefail
 
-          # GO-2026-5932: golang.org/x/crypto/openpgp is deprecated-by-design
-          # ("unsafe, not maintained, should not be used"). No fixed version
-          # exists and none is planned.
+          # GO-2026-6810 (GHSA-mgcc-cww5-fp2q), GO-2026-6811 (GHSA-4w3g-jfj2-cw2q),
+          # GO-2026-6812 (GHSA-vvm8-gf78-28g4), and GO-2026-6813 (GHSA-6mp9-8xrw-74r4):
+          # all four affect github.com/go-jose/go-jose/v3 (v3.0.5), which has no
+          # patched release planned; fixes landed in go-jose/v4 (v4.1.5 / v4.1.6).
           #
-          # ToolHive does not import openpgp. It arrives four levels up:
-          #   pkg/skills/signer -> sigstore-go/pkg/sign -> rekor/pkg/pki
-          #     -> rekor/pkg/pki/pgp -> golang.org/x/crypto/openpgp
-          # rekor/pkg/pki is a pluggable signature-format registry, so
-          # importing it links every format, PGP included. Every govulncheck
-          # trace is package-init reachability, not a call: the code is
-          # linked but never parses PGP data on any ToolHive path.
+          # ToolHive uses github.com/go-jose/go-jose/v4 (>= v4.1.9) everywhere
+          # directly. go-jose/v3 stays in go.mod solely because
+          # github.com/ory/fosite@v0.49.0 (the latest tagged release) exposes
+          # go-jose/v3 types in its public interfaces and parses tokens with it
+          # internally (github.com/ory/x@v0.0.729 also requires v3 in its go.mod,
+          # though ToolHive only imports ory/x/errorsx).
           #
-          # REMOVAL TRIGGER: rekor migrated to ProtonMail/go-crypto/openpgp
-          # in sigstore/rekor#2883 (merged 2026-07-15), which landed after
-          # v1.5.3 (2026-07-02) and so is not in any release yet. Bump rekor
-          # past v1.5.3 once a release contains it, then drop this entry.
+          # Each defect is mitigated or unreachable on every ToolHive path:
+          #   - GO-2026-6810 (unbounded RSA JWK validation): ToolHive parses all
+          #     JWKs with go-jose/v4 (pkg/oauthproto/jwks.go) and copies fields
+          #     into go-jose/v3 (pkg/authserver/internal/fositejose). Remote JWKS
+          #     fetching is disabled by unsupportedJWKSFetcher
+          #     (pkg/authserver/server/provider.go). Embedded jwk headers on
+          #     inbound JWTs are rejected before fosite by fositejose.IsUnsafeJWS.
+          #   - GO-2026-6811 (CBC-HMAC JWE decryption panic in go-jose/v3/cipher):
+          #     package-level finding only (zero symbol traces); neither ToolHive
+          #     nor any reachable fosite path decrypts JWEs with go-jose/v3.
+          #   - GO-2026-6812 (stack exhaustion on deeply nested JSON in
+          #     go-jose/v3/json): every untrusted JWT that can reach fosite —
+          #     client_assertion on /oauth/token and /oauth/device_authorization
+          #     (newUnsafeJWSGuardClientAuthenticationStrategy) and OIDC request
+          #     objects on /oauth/authorize (rejectUnsafeRequestObject) — is
+          #     checked first by fositejose.IsUnsafeJWS using stdlib encoding/json
+          #     (which caps nesting at 10,000 levels, far below go-jose v3's stack
+          #     overflow depth). request_uri is never fetched, and
+          #     TestFositeJWTParsingInventory pins every route and fosite handler
+          #     so new unguarded entry points fail tests. Outbound signing
+          #     (atJWTAccessTokenSigner.Generate -> fosite/token/jwt.DefaultSigner)
+          #     only encodes server-constructed flat claim maps.
+          #   - GO-2026-6813: combined advisory for the exact same JSON-nesting
+          #     (GO-2026-6812) and CBC-HMAC decryption (GO-2026-6811) defects.
           #
-          # GO-2026-6354 (CVE-2026-78662) and GO-2026-6355 (CVE-2026-56855):
-          # both are DoS in golang.org/x/crypto/ssh, where a malicious SSH
-          # peer deadlocks a connection. Both are fixed in x/crypto v0.56.0.
-          #
-          # We cannot take that fix yet. x/crypto v0.56.0 declares `go
-          # 1.26.0`, and Go orders the bare language version `1.26` below
-          # the release `1.26.0`, so the toolchain refuses to build until
-          # go.mod says `1.26.0`. The lint workflow's "Check go.mod version
-          # format" step forbids a patch version in the go directive, so
-          # that bump cannot land.
-          #
-          # ToolHive never opens an SSH connection. x/crypto/ssh is linked
-          # only because go-git registers every transport at package init:
-          #   pkg/git.Clone -> go-git CloneContext
-          #     -> transport registry -> plumbing/transport/ssh
-          # Every caller of pkg/git.Clone routes through
-          # gitresolver.CloneConfigForRef, and ParseGitReference
-          # (pkg/skills/gitresolver/reference.go) hardcodes the clone scheme
-          # to https (http under TOOLHIVE_DEV). No user-supplied ssh:// or
-          # git@host: URL can reach the SSH transport, so neither DoS is
-          # reachable on any ToolHive path.
-          #
-          # REMOVAL TRIGGER: `go 1.27` sorts above `1.26.0`, so moving the
-          # go directive to 1.27 satisfies x/crypto v0.56.0 without a patch
-          # version. Bump x/crypto and drop both entries then.
-          IGNORED_VULNS="GO-2026-5932 GO-2026-6354 GO-2026-6355"
+          # REMOVAL TRIGGER: upgrade github.com/ory/fosite past v0.49.0 once a
+          # release migrates to github.com/go-jose/go-jose/v4 (tracked in
+          # ory/fosite#797 and ory/fosite#892) and github.com/ory/x drops
+          # go-jose/v3 (or replace fosite), remove the go-jose/v3 conversions
+          # and dependency from go.mod, then drop all four entries.
+          IGNORED_VULNS="GO-2026-6810 GO-2026-6811 GO-2026-6812 GO-2026-6813"
 
           # Show the raw output for debugging
           # A scan that produced nothing is a failed scan, not a clean one.

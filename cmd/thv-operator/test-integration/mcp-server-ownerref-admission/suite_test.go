@@ -51,11 +51,13 @@ var _ = BeforeSuite(func() {
 	ctx = suiteEnv.Ctx
 
 	// Only the MCPServer controller is needed: it creates the proxy-runner
-	// ServiceAccount, Role and RoleBinding under test.
+	// ServiceAccount, Role and RoleBinding under test, and the workload objects
+	// the runner applies onto.
 	err := (&controllers.MCPServerReconciler{
 		Client:           suiteEnv.Manager.GetClient(),
 		Scheme:           suiteEnv.Manager.GetScheme(),
 		PlatformDetector: ctrlutil.NewSharedPlatformDetector(),
+		APIReader:        suiteEnv.Manager.GetAPIReader(),
 	}).SetupWithManager(suiteEnv.Manager)
 	Expect(err).ToNot(HaveOccurred())
 

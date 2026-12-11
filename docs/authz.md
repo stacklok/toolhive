@@ -1767,9 +1767,11 @@ response in a session, including each page, is merged into that session's record
   `sessionid`). On the SSE stream, the session is taken from the request, or else from
   the stream's `endpoint` event. The same session id presented by another caller is a
   different session.
-- A request that carries no session id, carries conflicting ones, or spells a session
-  query parameter in another letter case (such as `SessionId`) neither records nor uses
-  hints: every call it makes gets the MCP defaults described below. The proxy does
+- A request that carries no session id, carries conflicting ones, or has a query
+  parameter that another parser may read as a session parameter (another letter case
+  such as `SessionId` or `sessıonId`, other separators such as `session-id` or
+  `session.id`, bracket or dot forms such as `sessionId[]` or `sessionId.x`, or an empty
+  name) neither records nor uses hints: every call it makes gets the MCP defaults described below. The proxy does
   not fall back to scoping by user, because nothing ties a sessionless list to the
   backend state a later sessionless call runs against: the backend may annotate per
   request, and with authentication off every client is the same user.

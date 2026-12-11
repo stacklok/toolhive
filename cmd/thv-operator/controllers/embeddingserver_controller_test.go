@@ -28,6 +28,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 const testNamespaceDefault = "default"
@@ -676,6 +677,7 @@ func TestEnsureStatefulSet(t *testing.T) {
 		name         string
 		embedding    *mcpv1beta1.EmbeddingServer
 		existingSts  *appsv1.StatefulSet
+		unowned      bool
 		expectCreate bool
 		expectUpdate bool
 		expectDone   bool
@@ -726,6 +728,16 @@ func TestEnsureStatefulSet(t *testing.T) {
 			expectUpdate: true,
 			expectDone:   true,
 		},
+		{
+			name: "statefulset not controlled by the embedding server is refused",
+			embedding: v1beta1test.NewEmbeddingServer("test", testNamespaceDefault,
+				v1beta1test.WithEmbeddingReplicas(3)),
+			existingSts: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: testNamespaceDefault},
+				Spec:       appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1))},
+			},
+			unowned: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -733,8 +745,12 @@ func TestEnsureStatefulSet(t *testing.T) {
 			t.Parallel()
 
 			scheme := testutil.NewScheme(t)
+			tt.embedding.UID = "test-embedding-uid"
 			objects := []runtime.Object{tt.embedding}
 			if tt.existingSts != nil {
+				if !tt.unowned {
+					tt.existingSts.OwnerReferences = controlledBy(tt.embedding, "EmbeddingServer")
+				}
 				objects = append(objects, tt.existingSts)
 			}
 
@@ -750,6 +766,13 @@ func TestEnsureStatefulSet(t *testing.T) {
 			}
 
 			result, err := reconciler.ensureStatefulSet(context.TODO(), tt.embedding)
+			if tt.unowned {
+				require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+				sts := &appsv1.StatefulSet{}
+				require.NoError(t, fakeClient.Get(context.TODO(), client.ObjectKeyFromObject(tt.existingSts), sts))
+				assert.Equal(t, int32(1), *sts.Spec.Replicas, "an un-owned StatefulSet must not be updated")
+				return
+			}
 			require.NoError(t, err)
 			// expectDone is now represented by whether we need to requeue
 			if tt.expectDone {
@@ -1277,13 +1300,15 @@ func TestEmbeddingServerEnsureService_PreservesExternalAnnotations(t *testing.T)
 
 	embedding := v1beta1test.NewEmbeddingServer("embed-ext", testNamespaceDefault,
 		v1beta1test.WithEmbeddingPort(9000))
+	embedding.UID = "embed-ext-uid"
 
 	// Existing Service co-owned by GKE (external annotation) with a drifted operator-owned
 	// field (wrong port) so serviceNeedsUpdate fires.
 	existing := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      embedding.Name,
-			Namespace: embedding.Namespace,
+			Name:            embedding.Name,
+			Namespace:       embedding.Namespace,
+			OwnerReferences: controlledBy(embedding, "EmbeddingServer"),
 			Annotations: map[string]string{
 				"cloud.google.com/neg-status": `{"network_endpoint_groups":{"9000":"k8s1-abc"}}`,
 			},

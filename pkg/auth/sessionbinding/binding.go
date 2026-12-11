@@ -11,6 +11,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -165,19 +166,19 @@ func QueryKeys() []string {
 //
 // Two carriers with different values are refused with ErrNotFound rather than
 // resolved to one of them: a proxy and the backend could pick differently, and a
-// disagreement there is a session-confusion bug. A query key that matches a known
-// spelling only when case is ignored (SessionId) is refused the same way, because
-// a backend that reads query keys case-insensitively would take it as a carrier.
-// An empty id is not an error; it means the request names no session, which
-// callers handle separately.
+// disagreement there is a session-confusion bug. A query key that is not a known
+// spelling, but that a backend's query parser may still read as one (see
+// mayNameSession), is refused the same way. An empty id is not an error; it means
+// the request names no session, which callers handle separately.
 func ResolveRequestID(r *http.Request) (string, error) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return "", ErrNotFound
 	}
 	for key := range query {
-		if !slices.Contains(queryKeys, key) &&
-			slices.ContainsFunc(queryKeys, func(k string) bool { return strings.EqualFold(k, key) }) {
+		if !slices.Contains(queryKeys, key) && mayNameSession(key) {
+			slog.Debug("query parameter may name a session; treating the session as unknown",
+				"parameter", truncateKey(key))
 			return "", ErrNotFound
 		}
 	}
@@ -196,6 +197,57 @@ func ResolveRequestID(r *http.Request) (string, error) {
 		found = id
 	}
 	return found, nil
+}
+
+// mayNameSession reports whether a backend's query parser may read key as one of
+// queryKeys. Query parsers disagree on what a name is:
+//
+//   - some match names regardless of case (SessionId), or ignore "_" and "-";
+//   - some read brackets as arrays or nesting and keep the leading name
+//     (sessionId[], sessionId[0], [sessionId]), or do the same with dots
+//     (sessionId.x);
+//   - some cut a name at NUL or trim the spaces around it;
+//   - PHP turns ".", " " and an unmatched "[" into "_" (session.id, session+id
+//     and session[id all read as session_id);
+//   - some fold case through Unicode upper or lower case, where the dotless
+//     "ı" and the dotted "İ" match "i";
+//   - Go reads "=sessionId=V" as an empty name with the value "sessionId=V",
+//     which another parser may read as sessionId=V.
+//
+// An empty name has no legitimate use, so it is always reported.
+func mayNameSession(key string) bool {
+	if key == "" {
+		return true
+	}
+	name := strings.TrimLeft(key, "[ ")
+	if i := strings.IndexAny(name, "[].\x00"); i >= 0 {
+		name = name[:i]
+	}
+	name = strings.TrimSpace(name)
+	return reducesToSessionID(sessionNameSeparators.Replace(name)) ||
+		reducesToSessionID(phpNameSeparators.Replace(key))
+}
+
+var (
+	sessionNameSeparators = strings.NewReplacer("_", "", "-", "")
+	phpNameSeparators     = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "[", "")
+)
+
+// reducesToSessionID compares name with "sessionid" under every case rule a
+// backend's parser may use.
+func reducesToSessionID(name string) bool {
+	return strings.EqualFold(name, "sessionid") ||
+		strings.ToUpper(name) == "SESSIONID" ||
+		strings.ToLower(name) == "sessionid"
+}
+
+// truncateKey bounds a client-supplied query key for logging.
+func truncateKey(key string) string {
+	const maxLen = 64
+	if len(key) <= maxLen {
+		return key
+	}
+	return key[:maxLen] + "..."
 }
 
 // Lookup reads authoritative owner metadata only, without restoring SDK sessions

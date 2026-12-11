@@ -130,6 +130,57 @@ func TokenURL(tenantID, authority string) (string, error) {
 	return tokenURL, nil
 }
 
+// IssuerFromTokenURL returns the issuer that tokens of the tenant a token
+// endpoint belongs to carry in their iss claim: the endpoint
+// <authority>/<tenant>/oauth2/v2.0/token with its path replaced by /v2.0, for
+// example https://login.microsoftonline.com/<tenant>/v2.0. It returns "" when
+// tokenURL does not have that shape. A tenant named by a verified domain name in
+// the token URL yields an issuer that names the domain, which differs from the
+// tenant GUID that issued tokens carry.
+func IssuerFromTokenURL(tokenURL string) string {
+	u, err := url.Parse(tokenURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	tenantPath, found := strings.CutSuffix(strings.TrimRight(u.Path, "/"), "/"+tokenEndpointPath)
+	if !found || strings.Trim(tenantPath, "/") == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host + tenantPath + "/v2.0"
+}
+
+// IssuerForTenant returns the v2.0 issuer of the tenant tid on the authority that
+// expectedIssuer names: expectedIssuer (see IssuerFromTokenURL), whose
+// <authority>/<tenant>/v2.0 form it must have, with its tenant replaced by tid.
+// tid must be a GUID. The tenant is returned in lower case, whether it comes
+// from tid or, for an empty tid, from expectedIssuer. The scheme and host are
+// returned in lower case and the issuer has no trailing slash, so one tenant
+// always yields one string whatever the form of the token that named it (a v1
+// token's iss names the same tenant as sts.windows.net/<tenant>/). It returns ""
+// when expectedIssuer does not have that form or tid is not a GUID.
+func IssuerForTenant(expectedIssuer, tid string) string {
+	if tid != "" && !tenantGUIDPattern.MatchString(tid) {
+		return ""
+	}
+	u, err := url.Parse(expectedIssuer)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	tenantPath, found := strings.CutSuffix(strings.TrimRight(u.Path, "/"), "/v2.0")
+	if !found {
+		return ""
+	}
+	slash := strings.LastIndex(tenantPath, "/")
+	if slash < 0 || slash == len(tenantPath)-1 {
+		return ""
+	}
+	tenant := tenantPath[slash+1:]
+	if tid != "" {
+		tenant = tid
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + tenantPath[:slash] + "/" + strings.ToLower(tenant) + "/v2.0"
+}
+
 // NewFromTokenURL returns an Exchanger that posts the OBO exchange to a
 // fully-formed tenant token endpoint. Callers that hold a tenant + authority pair
 // derive the endpoint with TokenURL first; the proxy-runtime middleware receives

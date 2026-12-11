@@ -237,7 +237,7 @@ func TestDiscoverBridgeGatewaysSkipsHostIsolatedNetworks(t *testing.T) {
 				},
 			}
 
-			gateways, err := (&Client{runtimeType: runtime.TypeDocker, bridgeAPI: api}).discoverBridgeGateways(t.Context())
+			gateways, _, err := (&Client{runtimeType: runtime.TypeDocker, bridgeAPI: api}).discoverBridgeGateways(t.Context())
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return

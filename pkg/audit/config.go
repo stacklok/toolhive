@@ -231,6 +231,8 @@ func (c *Config) Validate() error {
 		// Fallback event types that can also be emitted by the middleware
 		EventTypeMCPRequest:  true,
 		EventTypeHTTPRequest: true,
+		// Written by the OBO middleware and strategy under the same filter.
+		EventTypeOBOTokenExchange: true,
 	}
 
 	for _, eventType := range c.EventTypes {

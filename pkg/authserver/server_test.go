@@ -724,6 +724,83 @@ func TestNewServer_AllowConfidentialClientRegistration_Logs(t *testing.T) {
 	}
 }
 
+// TestNewServer_LogsCallbackRoutes pins that newServer logs, once at startup,
+// the redirect URI of every upstream (INFO redirect_uris) and a WARN for each
+// upstream whose responses the callback cannot tell apart from another's.
+// corp and github share /oauth/callback; corp promises iss and is not listed,
+// github sends none, so exactly one WARN names github.
+//
+//nolint:paralleltest // swaps the process-global slog default handler
+func TestNewServer_LogsCallbackRoutes(t *testing.T) {
+	// Not parallel: swaps the process-global slog default handler.
+	capture := newCapturingSlogHandler()
+	prev := slog.Default()
+	slog.SetDefault(slog.New(capture))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	const (
+		corpIssuer  = "https://corp.example.com"
+		redirectURI = "https://example.com/oauth/callback"
+	)
+	ctrl := gomock.NewController(t)
+	factory := func(_ context.Context, cfg *UpstreamConfig) (upstream.OAuth2Provider, error) {
+		p := upstreammocks.NewMockOAuth2Provider(ctrl)
+		if cfg.Name == "corp" {
+			return issuerProvider{OAuth2Provider: p, issuer: corpIssuer, promised: true}, nil
+		}
+		return p, nil
+	}
+	oauth2Config := func(issuer string) *upstream.OAuth2Config {
+		c := validUpstreamConfig()
+		c.RedirectURI = redirectURI
+		c.Issuer = issuer
+		return c
+	}
+	stor := storage.NewMemoryStorage()
+	t.Cleanup(func() { _ = stor.Close() })
+
+	srv, err := newServer(context.Background(), Config{
+		Issuer:      "https://example.com",
+		KeyProvider: keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+		HMACSecrets: &servercrypto.HMACSecrets{Current: validHMACSecret()},
+		Upstreams: []UpstreamConfig{
+			{Name: "corp", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Config(corpIssuer)},
+			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Config("")},
+		},
+		AllowedAudiences: []string{"https://mcp.example.com"},
+		UpstreamFactory:  factory,
+	}, stor)
+	require.NoError(t, err)
+	require.NotNil(t, srv)
+
+	attrsOf := func(r slog.Record) map[string]any {
+		attrs := map[string]any{}
+		r.Attrs(func(a slog.Attr) bool {
+			attrs[a.Key] = a.Value.Any()
+			return true
+		})
+		return attrs
+	}
+	var warns, redirectURIs []map[string]any
+	capture.sink.mu.Lock()
+	for _, r := range capture.sink.records {
+		attrs := attrsOf(r)
+		if r.Level == slog.LevelWarn && strings.Contains(r.Message, "sign-in responses apart") {
+			warns = append(warns, attrs)
+		}
+		if _, ok := attrs["redirect_uris"]; ok && r.Level == slog.LevelInfo {
+			redirectURIs = append(redirectURIs, attrs)
+		}
+	}
+	capture.sink.mu.Unlock()
+
+	require.Len(t, warns, 1, "only github is exposed")
+	assert.Equal(t, "github", warns[0]["upstream"])
+	assert.Equal(t, []string{"corp"}, warns[0]["shares_route_with"])
+	require.Len(t, redirectURIs, 1)
+	assert.Equal(t, []string{"corp=" + redirectURI, "github=" + redirectURI}, redirectURIs[0]["redirect_uris"])
+}
+
 // TestConfig_Validate_RejectsConfidentialClientOverInsecureHTTP pins the
 // rejection of allow_confidential_client_registration combined with insecure_allow_http:
 // issuing client secrets over cleartext HTTP on an unauthenticated
@@ -1510,11 +1587,13 @@ func TestBuildUpstreams_DrainsAlreadyBuiltProvidersOnFailure(t *testing.T) {
 // the handler's NamedUpstream alongside the name it never replaces.
 func TestBuildUpstreams_CopiesDisplayName(t *testing.T) {
 	t.Parallel()
+	githubRoute := validUpstreamConfig()
+	githubRoute.RedirectURI = "https://example.com/oauth/callback/github"
 
 	cfg := Config{
 		Upstreams: []UpstreamConfig{
 			{Name: "okta", DisplayName: "Acme Okta", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()},
-			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: validUpstreamConfig()},
+			{Name: "github", Type: UpstreamProviderTypeOAuth2, OAuth2Config: githubRoute},
 		},
 		UpstreamFactory: func(context.Context, *UpstreamConfig) (upstream.OAuth2Provider, error) {
 			return &closeCountingProvider{}, nil
@@ -1528,6 +1607,9 @@ func TestBuildUpstreams_CopiesDisplayName(t *testing.T) {
 	assert.Equal(t, "Acme Okta", upstreams[0].DisplayName)
 	assert.Equal(t, "github", upstreams[1].Name)
 	assert.Empty(t, upstreams[1].DisplayName)
+	// Each entry carries the callback route its redirect_uri points at.
+	assert.Equal(t, "/oauth/callback", upstreams[0].CallbackRoute)
+	assert.Equal(t, "/oauth/callback/github", upstreams[1].CallbackRoute)
 }
 
 // TestBuildUpstreams_RejectsNilProvider pins that a custom

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"os"
 	"regexp"
@@ -129,6 +130,60 @@ type envoyHCM struct {
 	UpgradeConfigs    []envoyUpgradeConfig `json:"upgrade_configs,omitempty"`
 	HTTPFilters       []envoyHTTPFilter    `json:"http_filters"`
 	RouteConfig       *envoyRouteConfig    `json:"route_config,omitempty"`
+	// LocalReplyConfig rewrites the replies Envoy generates itself, never an
+	// upstream response.
+	LocalReplyConfig *envoyLocalReplyConfig `json:"local_reply_config,omitempty"`
+}
+
+// envoyLocalReplyConfig customizes Envoy's own replies.
+type envoyLocalReplyConfig struct {
+	Mappers []envoyLocalReplyMapper `json:"mappers"`
+}
+
+// envoyLocalReplyMapper adds headers to the local replies its filter matches.
+type envoyLocalReplyMapper struct {
+	Filter       envoyStatusCodeFilter    `json:"filter"`
+	HeadersToAdd []envoyHeaderValueOption `json:"headers_to_add"`
+}
+
+// envoyStatusCodeFilter is an access log filter on the response status code.
+type envoyStatusCodeFilter struct {
+	StatusCodeFilter struct {
+		Comparison struct {
+			Op    string `json:"op"`
+			Value struct {
+				DefaultValue int    `json:"default_value"`
+				RuntimeKey   string `json:"runtime_key"`
+			} `json:"value"`
+		} `json:"comparison"`
+	} `json:"status_code_filter"`
+}
+
+// envoyHeaderValueOption is a header to add, replacing any of the same name.
+type envoyHeaderValueOption struct {
+	Header struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	} `json:"header"`
+	AppendAction string `json:"append_action"`
+}
+
+// ingressRefusedReplyConfig marks the ingress's own 403, which only its RBAC
+// filter sends (a request without the ingress token), with
+// runtime.IngressRefusedHeader. Local reply mappers never see upstream
+// responses, so a 403 from the MCP server is not marked.
+func ingressRefusedReplyConfig() *envoyLocalReplyConfig {
+	var mapper envoyLocalReplyMapper
+	comparison := &mapper.Filter.StatusCodeFilter.Comparison
+	comparison.Op = "EQ"
+	comparison.Value.DefaultValue = http.StatusForbidden
+	comparison.Value.RuntimeKey = "toolhive.ingress_refused_status"
+	var marker envoyHeaderValueOption
+	marker.Header.Key = strings.ToLower(runtime.IngressRefusedHeader)
+	marker.Header.Value = "true"
+	marker.AppendAction = "OVERWRITE_IF_EXISTS_OR_ADD"
+	mapper.HeadersToAdd = []envoyHeaderValueOption{marker}
+	return &envoyLocalReplyConfig{Mappers: []envoyLocalReplyMapper{mapper}}
 }
 
 // envoyAccessLog configures request access logging for an HCM.
@@ -253,15 +308,77 @@ type envoyCIDRRange struct {
 	PrefixLen     int    `json:"prefix_len"`
 }
 
+// embeddedIPv4Forms returns, for each IPv4 prefix, the IPv6 prefixes that
+// embed it: IPv4-mapped (::ffff:0:0/96), NAT64 (64:ff9b::/96, RFC 6052) and
+// 6to4 (2002::/16). The Envoy DNS cache filter refuses them with the IPv4
+// ranges, so the result does not depend on how Envoy treats an IPv6 literal;
+// they are dormant while DFP DNS is V4_ONLY. Squid matches an IPv4-mapped
+// address against the IPv4 range itself and refuses the other forms through
+// squidEmbeddedIPv4Forms.
+func embeddedIPv4Forms(prefixes []netip.Prefix) []netip.Prefix {
+	var forms []netip.Prefix
+	for _, prefix := range prefixes {
+		if !prefix.Addr().Is4() {
+			continue
+		}
+		v4 := prefix.Addr().As4()
+		var mapped, nat64, sixToFour [16]byte
+		mapped[10], mapped[11] = 0xff, 0xff
+		copy(mapped[12:], v4[:])
+		nat64[1], nat64[2], nat64[3] = 0x64, 0xff, 0x9b
+		copy(nat64[12:], v4[:])
+		sixToFour[0], sixToFour[1] = 0x20, 0x02
+		copy(sixToFour[2:6], v4[:])
+		forms = append(forms,
+			netip.PrefixFrom(netip.AddrFrom16(mapped), 96+prefix.Bits()),
+			netip.PrefixFrom(netip.AddrFrom16(nat64), 96+prefix.Bits()),
+			netip.PrefixFrom(netip.AddrFrom16(sixToFour), 16+prefix.Bits()))
+	}
+	return forms
+}
+
+// buildDFPDNSCache builds the DNS cache shared by the DFP filter and cluster.
+// Its resolved-address filter removes every answer in the gateways (unless
+// --allow-docker-gateway) and in spec.blockedDestinations, with the IPv6
+// forms that embed them, before the cluster can connect to it, so the address
+// checked is the address connected to, for names and IP literals in any form
+// alike. With --allow-docker-gateway the gateways are cut out of the blocked
+// ranges, so a gateway inside a refused range stays reachable.
+//
+// The cache is shared by every request, so when the list applies only because
+// of a wildcard allow_host entry, Envoy also applies it to the profile's exact
+// host names. Exact IP-literal entries are cut out of the ranges like the
+// gateways, so they stay reachable (except under a profile that allows any
+// host, where the listed hosts get no exemption, as on Squid).
 func buildDFPDNSCache(spec proxySpec) envoyDNSCache {
 	cache := envoyDNSCache{Name: dfpCacheName, DNSLookupFamily: "V4_ONLY"}
+	destinations := spec.blockedDestinations(envoyNilProfileAllowsAll)
+	var exempt []netip.Addr
+	if !spec.allowsAnyHost(envoyNilProfileAllowsAll) {
+		_, exact := spec.wildcardHosts()
+		for _, host := range exact {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				exempt = append(exempt, addr)
+			}
+		}
+	}
+	var blocked []netip.Prefix
 	if spec.AllowDockerGateway {
+		blocked = excludeAddrs(destinations, append(exempt, spec.GatewayIPs...))
+	} else {
+		for _, gateway := range spec.GatewayIPs {
+			gateway = gateway.Unmap()
+			blocked = append(blocked, netip.PrefixFrom(gateway, gateway.BitLen()))
+		}
+		blocked = append(blocked, excludeAddrs(destinations, exempt)...)
+	}
+	if len(blocked) == 0 {
 		return cache
 	}
-	ranges := make([]envoyCIDRRange, len(spec.GatewayIPs))
-	for i, gateway := range spec.GatewayIPs {
-		gateway = gateway.Unmap()
-		ranges[i] = envoyCIDRRange{AddressPrefix: gateway.String(), PrefixLen: gateway.BitLen()}
+	blocked = append(blocked, embeddedIPv4Forms(blocked)...)
+	ranges := make([]envoyCIDRRange, len(blocked))
+	for i, prefix := range blocked {
+		ranges[i] = envoyCIDRRange{AddressPrefix: prefix.Addr().String(), PrefixLen: prefix.Bits()}
 	}
 	cache.ResolvedAddressFilter = &envoyAddressMatcher{Ranges: ranges}
 	return cache
@@ -283,10 +400,11 @@ type envoyRouteConfig struct {
 
 // envoyVirtualHost matches requests by domain and dispatches to a cluster.
 type envoyVirtualHost struct {
-	Name                   string       `json:"name"`
-	Domains                []string     `json:"domains"`
-	Routes                 []envoyRoute `json:"routes"`
-	RequestHeadersToRemove []string     `json:"request_headers_to_remove,omitempty"`
+	Name                    string       `json:"name"`
+	Domains                 []string     `json:"domains"`
+	Routes                  []envoyRoute `json:"routes"`
+	RequestHeadersToRemove  []string     `json:"request_headers_to_remove,omitempty"`
+	ResponseHeadersToRemove []string     `json:"response_headers_to_remove,omitempty"`
 }
 
 // envoyRoute matches a request prefix and forwards it to a cluster.
@@ -376,7 +494,8 @@ type envoyEndpointAddress struct {
 //  1. RBAC ALLOW on clients on the workload's internal network
 //  2. (when !spec.AllowDockerGateway) RBAC DENY on gateway IP and hostnames
 //  3. RBAC ALLOW allowlist — empty policies map is Envoy's deny-all
-//  4. dynamic_forward_proxy HTTP filter — removes resolved gateway addresses
+//  4. dynamic_forward_proxy HTTP filter — removes resolved gateway and blocked
+//     addresses (see buildDFPDNSCache)
 //  5. router
 //
 // CONNECT upgrades are enabled so that HTTPS CONNECT tunnels pass through.
@@ -892,6 +1011,7 @@ func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 		AccessLog:  stdoutAccessLog(),
 		// Disable the idle timer so a sparse-but-open SSE stream isn't reaped.
 		StreamIdleTimeout: "0s",
+		LocalReplyConfig:  ingressRefusedReplyConfig(),
 		HTTPFilters: []envoyHTTPFilter{
 			{
 				Name:        "envoy.filters.http.rbac",
@@ -909,6 +1029,8 @@ func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 					Domains: domains,
 					// The MCP server never sees the runner's ingress token.
 					RequestHeadersToRemove: []string{strings.ToLower(runtime.IngressTokenHeader)},
+					// Only the ingress's own refusals carry the marker.
+					ResponseHeadersToRemove: []string{strings.ToLower(runtime.IngressRefusedHeader)},
 					Routes: []envoyRoute{
 						{
 							Match: envoyRouteMatch{Prefix: "/"},

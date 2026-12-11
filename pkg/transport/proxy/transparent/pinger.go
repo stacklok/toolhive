@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/healthcheck"
 	"github.com/stacklok/toolhive/pkg/networking"
 )
@@ -25,6 +26,9 @@ type MCPPinger struct {
 	// returned errors. See redactTargetURL.
 	redactedTarget string
 	client         *http.Client
+	// viaIngress is set when the pinger sends the ingress token, so a
+	// refusal by the ingress proxy fails the check (see ingressRefused).
+	viaIngress bool
 }
 
 const (
@@ -57,7 +61,9 @@ func newMCPPinger(targetURL string, timeout time.Duration, transport http.RoundT
 	if timeout <= 0 {
 		timeout = DefaultPingerTimeout
 	}
+	_, viaIngress := transport.(*ingressTokenTransport)
 	return &MCPPinger{
+		viaIngress:     viaIngress,
 		targetURL:      targetURL,
 		redactedTarget: redactTargetURL(targetURL),
 		client: &http.Client{
@@ -102,7 +108,11 @@ func (p *MCPPinger) Ping(ctx context.Context) (time.Duration, error) {
 	// - 404 for non-existent endpoints (but server is still alive)
 	// - 401 for remote workloads (we may not be able to authenticate, but this response indicates the server is alive).
 	// - Other 4xx/5xx may indicate server issues
-	// For now, we accept any non 50x response for both local and remote.
+	// For now, we accept any non 50x response for both local and remote,
+	// except a refusal by the ingress proxy itself.
+	if p.viaIngress && ingressRefused(resp) {
+		return duration, errIngressRefused
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
 		//nolint:gosec // G706: logging HTTP status code from health check response
 		slog.Debug("sse server health check successful",
@@ -121,6 +131,9 @@ type StatelessMCPPinger struct {
 	// returned errors. See redactTargetURL.
 	redactedTarget string
 	client         *http.Client
+	// viaIngress is set when the pinger sends the ingress token, so a
+	// refusal by the ingress proxy fails the check (see ingressRefused).
+	viaIngress bool
 }
 
 // NewStatelessMCPPingerWithTimeout creates a pinger for stateless
@@ -143,7 +156,9 @@ func newStatelessMCPPinger(targetURL string, timeout time.Duration, transport ht
 	if timeout <= 0 {
 		timeout = DefaultPingerTimeout
 	}
+	_, viaIngress := transport.(*ingressTokenTransport)
 	return &StatelessMCPPinger{
+		viaIngress:     viaIngress,
 		targetURL:      targetURL,
 		redactedTarget: redactTargetURL(targetURL),
 		client: &http.Client{
@@ -155,7 +170,8 @@ func newStatelessMCPPinger(targetURL string, timeout time.Duration, transport ht
 }
 
 // Ping sends a JSON-RPC ping POST to check if the stateless server is reachable.
-// Accepts any 2xx-4xx response as healthy; only network errors and 5xx indicate failure.
+// Accepts any 2xx-4xx response as healthy; only network errors, 5xx and a
+// refusal by the ingress proxy (see ingressRefused) indicate failure.
 func (p *StatelessMCPPinger) Ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 
@@ -183,7 +199,11 @@ func (p *StatelessMCPPinger) Ping(ctx context.Context) (time.Duration, error) {
 	duration := time.Since(start)
 
 	// Accept 2xx-4xx: even 401/403 means the server is reachable.
-	// Only 5xx or network errors indicate the server is down.
+	// Only 5xx or network errors indicate the server is down, or the ingress
+	// proxy refusing the request itself.
+	if p.viaIngress && ingressRefused(resp) {
+		return duration, errIngressRefused
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
 		//nolint:gosec // G706: logging HTTP status code from health check response
 		slog.Debug("stateless MCP server health check successful",
@@ -192,6 +212,22 @@ func (p *StatelessMCPPinger) Ping(ctx context.Context) (time.Duration, error) {
 	}
 
 	return duration, fmt.Errorf("stateless ping returned status %d", resp.StatusCode)
+}
+
+// errIngressRefused is the health check error when the ingress proxy of a
+// network-isolated workload refuses the proxy runner's request.
+var errIngressRefused = errors.New(
+	"ingress proxy refused the health check with status 403: it does not accept this proxy runner's ingress token")
+
+// ingressRefused reports whether resp is the ingress proxy refusing the
+// request itself, as it does when the ingress token is stale or does not
+// match (say another proxy runner recreated the ingress), rather than a 403
+// from the MCP server. Both ingress backends mark their own refusals with
+// runtime.IngressRefusedHeader and strip it from the MCP server's responses.
+// Without this, such a refusal would keep /health green while every MCP
+// request fails.
+func ingressRefused(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusForbidden && resp.Header.Get(runtime.IngressRefusedHeader) != ""
 }
 
 // redactedTargetPlaceholder stands in for a target URL that does not parse to

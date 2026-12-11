@@ -1449,10 +1449,31 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	DcrConfig         OptAuthenticationDCRUpstreamConfig          `json:"dcr_config"`
 	IdentityFromToken OptAuthenticationIdentityFromTokenRunConfig `json:"identity_from_token"`
 	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-	// endpoint URLs for this upstream. Only for in-cluster development
-	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-	// where TLS is not available. Never set this in production.
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	InsecureAllowHTTP OptBool `json:"insecure_allow_http"`
+	// Issuer is the issuer identifier the upstream puts in the iss parameter
+	// of its authorization responses (RFC 9207). Optional. It must be exactly
+	// the value the upstream sends in iss, so no trailing slash unless the
+	// upstream sends one, and it must not have a query or fragment. There are
+	// two cases:
+	// - Set it only for an upstream that sends iss in every authorization
+	// response (GitHub, for one, does not): with two or more upstreams, a
+	// response without iss is then refused. With it, the upstream can
+	// share a callback route with other upstreams, because iss tells its
+	// responses apart (see RedirectURI).
+	// - An upstream that is a second client at the authorization server of
+	// an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for
+	// Google Drive) does not need it when both use the same token
+	// endpoint: its responses, which carry the OIDC upstream's issuer, are
+	// accepted because the code goes back to the server that issued it.
+	// With a different token endpoint, set it, or those responses are
+	// refused as the other upstream's.
+	// Upstreams with the same issuer are not told apart: a code is bound to
+	// the client it was issued to.
+	Issuer OptString `json:"issuer"`
 	// OmitScopeOnRefresh stops the `scope` parameter from being sent on
 	// refresh_token grant requests. Scopes are still sent on the authorization
 	// request. Useful for providers that reject `scope` on refresh, such as
@@ -1461,8 +1482,23 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
@@ -1538,6 +1574,11 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) GetIdentityFromToken() OptAuthen
 // GetInsecureAllowHTTP returns the value of InsecureAllowHTTP.
 func (s *AuthenticationOAuth2UpstreamRunConfig) GetInsecureAllowHTTP() OptBool {
 	return s.InsecureAllowHTTP
+}
+
+// GetIssuer returns the value of Issuer.
+func (s *AuthenticationOAuth2UpstreamRunConfig) GetIssuer() OptString {
+	return s.Issuer
 }
 
 // GetOmitScopeOnRefresh returns the value of OmitScopeOnRefresh.
@@ -1628,6 +1669,11 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) SetIdentityFromToken(val OptAuth
 // SetInsecureAllowHTTP sets the value of InsecureAllowHTTP.
 func (s *AuthenticationOAuth2UpstreamRunConfig) SetInsecureAllowHTTP(val OptBool) {
 	s.InsecureAllowHTTP = val
+}
+
+// SetIssuer sets the value of Issuer.
+func (s *AuthenticationOAuth2UpstreamRunConfig) SetIssuer(val OptString) {
+	s.Issuer = val
 }
 
 // SetOmitScopeOnRefresh sets the value of OmitScopeOnRefresh.
@@ -1738,8 +1784,23 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
@@ -2761,7 +2822,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptS
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -2772,6 +2837,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedRes
 // GetClaim returns the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -2787,6 +2857,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetAllowedRes
 // SetClaim sets the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -3035,12 +3110,22 @@ func (s *AuthenticationTokenLifespanRunConfig) SetRefreshTokenLifespan(val OptSt
 // Ref: #/components/schemas/AuthenticationTokenResponseMappingRunConfig
 type AuthenticationTokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath OptString `json:"scope_path"`
 }
 
@@ -4318,6 +4403,8 @@ type CreateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`
@@ -5991,7 +6078,8 @@ type InstallSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force OptBool `json:"force"`
 	// Group is the group name to add the skill to after installation.
 	Group OptString `json:"group"`
@@ -6173,6 +6261,10 @@ func (*InstallSkillTooManyRequestsApplicationJSON) installSkillRes() {}
 type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
+
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
 
 // Instructions sets the instructions clients receive in the server's
 // initialize and server/discover results.
@@ -18723,6 +18815,9 @@ type RunnerRunConfig struct {
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// AllowedOrigins is the allowlist of values accepted on the HTTP Origin header,
 	// used for DNS-rebinding protection per MCP 2025-11-25 §"Security Warning".
@@ -19704,7 +19799,13 @@ type RunnerSessionRedisConfig struct {
 	Address OptString `json:"address"`
 	// DB is the Redis database number.
 	Db OptInt `json:"db"`
-	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
+	// KeyPrefix is the Redis key prefix of this workload's MCP session records,
+	// used as-is. Workloads that set the same prefix share sessions. When empty,
+	// the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+	// where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+	// and fails to start if the name is empty or contains ':', '{' or '}', or,
+	// in Kubernetes, the pod namespace cannot be read. The operator always sets
+	// a prefix scoped to the MCPServer or MCPRemoteProxy.
 	KeyPrefix OptString               `json:"key_prefix"`
 	TLS       OptRedisconfigTLSConfig `json:"tls"`
 }
@@ -22466,7 +22567,11 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 type TokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -22477,6 +22582,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 // GetClaim returns the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -22492,6 +22602,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string)
 // SetClaim sets the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -22979,6 +23094,8 @@ type UpdateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`

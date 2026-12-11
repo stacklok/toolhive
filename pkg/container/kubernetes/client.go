@@ -52,6 +52,11 @@ const (
 	defaultNamespace = "default"
 	// serviceFieldManager is the field manager name for server-side apply operations
 	serviceFieldManager = "toolhive-container-manager"
+	// WorkloadFieldManager is the server-side apply field manager the proxy runner
+	// uses for the workload StatefulSet and its Services. The operator creates
+	// those objects under the same manager, so the runner's first apply replaces
+	// the operator's initial fields instead of sharing them.
+	WorkloadFieldManager = serviceFieldManager
 
 	// KubectlRestartedAtAnnotation is the pod-template annotation written by
 	// `kubectl rollout restart`. Server-side apply must re-assert it or the
@@ -144,6 +149,21 @@ func NewClientWithConfig(clientset kubernetes.Interface, config *rest.Config) *C
 	}
 }
 
+// attachPodName picks the pod to attach to from the workload's pods: the
+// StatefulSet's first pod, <workloadName>-0, when it is in the list, otherwise
+// the first pod listed. The proxy-runner Role grants pods/attach on
+// <workloadName>-0 only, and with more than one replica the list order is not
+// guaranteed to put that pod first.
+func attachPodName(pods []corev1.Pod, workloadName string) string {
+	first := workloadName + "-0"
+	for i := range pods {
+		if pods[i].Name == first {
+			return first
+		}
+	}
+	return pods[0].Name
+}
+
 // AttachToWorkload implements runtime.Runtime.
 // It establishes a kubectl attach connection to the MCP server pod.
 //
@@ -176,8 +196,7 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 		return nil, nil, fmt.Errorf("%w: no pods found for workload %s", runtime.ErrWorkloadNotFound, workloadName)
 	}
 
-	// Use the first pod found
-	podName := pods.Items[0].Name
+	podName := attachPodName(pods.Items, workloadName)
 
 	attachOpts := &corev1.PodAttachOptions{
 		Container: mcpContainerName,
@@ -375,33 +394,26 @@ func (c *Client) DeployWorkload(ctx context.Context,
 
 	envVarList := buildSortedEnvVarList(envVars)
 
-	// Create a pod template spec
-	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
-
-	// Apply the patch if provided
-	if options != nil && options.K8sPodTemplatePatch != "" {
-		var err error
-		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, options.K8sPodTemplatePatch)
-		if err != nil {
-			return 0, fmt.Errorf("failed to apply pod template patch: %w", err)
-		}
-	}
-
-	// Ensure the pod template has required configuration (labels, etc.)
-	// Get a config to talk to the apiserver
-	cfg := c.config
-
 	// Detect platform type
 	platformDetector := c.platformDetector
 	if platformDetector == nil {
 		platformDetector = NewDefaultPlatformDetector()
 	}
-	platform, err := platformDetector.DetectPlatform(cfg)
+	platform, err := platformDetector.DetectPlatform(c.config)
 	if err != nil {
 		return 0, fmt.Errorf("can't determine api server type: %w", err)
 	}
 
-	podTemplateSpec = ensurePodTemplateConfig(podTemplateSpec, containerLabels, platform)
+	// Create the pod template from the patch, if provided, and ensure it has
+	// the required configuration (labels, security context, etc.)
+	var podTemplatePatch string
+	if options != nil {
+		podTemplatePatch = options.K8sPodTemplatePatch
+	}
+	podTemplateSpec, err := newPodTemplate(podTemplatePatch, containerLabels, platform)
+	if err != nil {
+		return 0, err
+	}
 
 	// Configure the MCP container
 	err = configureMCPContainer(
@@ -458,6 +470,47 @@ func (c *Client) DeployWorkload(ctx context.Context,
 	}
 
 	return 0, nil
+}
+
+// newPodTemplate is the start of the workload pod template DeployWorkload
+// applies: the pod template patch, if any, completed by ensurePodTemplateConfig.
+func newPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec := ensureObjectMetaApplyConfigurationExists(corev1apply.PodTemplateSpec())
+	if patchJSON != "" {
+		var err error
+		podTemplateSpec, err = applyPodTemplatePatch(podTemplateSpec, patchJSON)
+		if err != nil {
+			return nil, fmt.Errorf("failed to apply pod template patch: %w", err)
+		}
+	}
+	return ensurePodTemplateConfig(podTemplateSpec, labels, platform), nil
+}
+
+// WorkloadPodTemplate returns the workload pod template as DeployWorkload
+// builds it for the given pod template patch, pod labels, image and platform,
+// without the MCP container's command, environment variables and ports, which
+// come from the RunConfig. The operator uses it for the placeholder
+// StatefulSet it creates for the proxy-runner to apply onto, so that the
+// placeholder's pod template matches the runner's for every field the patch
+// sets.
+func WorkloadPodTemplate(
+	patchJSON string,
+	labels map[string]string,
+	image string,
+	platform Platform,
+) (*corev1apply.PodTemplateSpecApplyConfiguration, error) {
+	podTemplateSpec, err := newPodTemplate(patchJSON, labels, platform)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureMCPContainer(podTemplateSpec, image, nil, false, nil, "", nil, platform); err != nil {
+		return nil, err
+	}
+	return podTemplateSpec, nil
 }
 
 // buildSortedEnvVarList converts an env var map to Kubernetes apply configurations

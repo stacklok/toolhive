@@ -444,21 +444,24 @@ func (h *Handler) rejectUnsafeRequestObject(ctx context.Context, w http.Response
 	if !slices.ContainsFunc(req.Form["request"], fositejose.IsUnsafeJWS) {
 		return false
 	}
-	slog.Warn("rejected request object that is not a compact JWS with a JSON header and payload and no embedded key")
+	slog.Warn("rejected request object that is not a compact JWS with a short JSON header, a JSON payload and no embedded key")
 	h.provider.WriteAuthorizeError(
 		ctx,
 		w,
 		fosite.NewAuthorizeRequest(),
-		fosite.ErrInvalidRequestObject.WithHint(
-			"The request object must be a compact JWS with a JSON header and payload and no embedded JSON Web Key."),
+		fosite.ErrInvalidRequestObject.WithHintf(
+			"The request object must be a compact JWS with a JSON header and payload, a protected header of at most %d "+
+				"characters, and no embedded JSON Web Key.", oauthproto.MaxJWSHeaderLength),
 	)
 	return true
 }
 
 // rejectBeforeClientLookup runs the authorize checks that do not depend on
-// the client and reports whether one of them answered the request.
+// the client and reports whether one of them answered the request. The query
+// length is checked first, so a request object in the query is at most
+// MaxAuthorizeQueryLength long when rejectUnsafeRequestObject decodes it.
 func (h *Handler) rejectBeforeClientLookup(ctx context.Context, w http.ResponseWriter, req *http.Request) bool {
-	return h.rejectUnsafeRequestObject(ctx, w, req) || h.rejectOversizedAuthorizeQuery(ctx, w, req)
+	return h.rejectOversizedAuthorizeQuery(ctx, w, req) || h.rejectUnsafeRequestObject(ctx, w, req)
 }
 
 // rejectOversizedAuthorizeQuery answers a request whose query exceeds

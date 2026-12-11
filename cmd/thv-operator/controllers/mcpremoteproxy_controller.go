@@ -35,6 +35,7 @@ import (
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/validation"
@@ -198,6 +199,9 @@ func (r *MCPRemoteProxyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Ensure all resources
 	if err := r.ensureAllResources(ctx, proxy); err != nil {
+		if ownership.IsNotControlled(err) {
+			return r.handleResourceNotOwned(ctx, proxy, err)
+		}
 		var invalidConfigErr *ctrlutil.InvalidEmbeddedAuthServerConfigError
 		if stderrors.As(err, &invalidConfigErr) {
 			if statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, proxy, invalidConfigErr); statusErr != nil {
@@ -580,6 +584,9 @@ func (r *MCPRemoteProxyReconciler) ensureDeployment(
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
 	}
+	if err := ownership.RequireControlledBy(deployment, proxy); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Deployment exists - check if it needs to be updated
 	if r.deploymentNeedsUpdate(ctx, deployment, proxy, runConfigChecksum) {
@@ -646,6 +653,9 @@ func (r *MCPRemoteProxyReconciler) ensureService(
 		return ctrl.Result{RequeueAfter: 0}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
+		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, proxy); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -1669,8 +1679,7 @@ func (r *MCPRemoteProxyReconciler) ensureRBACResources(ctx context.Context, prox
 	rbacClient := rbac.NewClient(r.Client, r.Scheme)
 	proxyRunnerNameForRBAC := proxyRunnerServiceAccountNameForRemoteProxy(proxy.Name)
 
-	// Ensure Role with minimal permissions for remote proxies
-	// Remote proxies only need ConfigMap and Secret read access (no StatefulSet/Pod management)
+	// Ensure the Role; remote proxies need no Kubernetes API access (see remoteProxyRBACRules)
 	_, err := rbacClient.EnsureRBACResources(ctx, rbac.EnsureRBACResourcesParams{
 		Name:             proxyRunnerNameForRBAC,
 		Namespace:        proxy.Namespace,

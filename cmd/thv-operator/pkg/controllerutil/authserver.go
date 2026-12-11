@@ -995,7 +995,8 @@ func GenerateAuthServerEnvVars(
 //
 // The oidcConfig parameter provides:
 //   - AllowedAudiences: from oidcConfig.ResourceURL (REQUIRED)
-//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to ["openid", "offline_access"])
+//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to the server's
+//     default scopes ["openid", "profile", "email", "offline_access"] when empty)
 //
 // Returns nil if externalAuthConfigRef is nil or if the auth type is not embeddedAuthServer.
 // Returns error if oidcConfig is nil or oidcConfig.ResourceURL is empty when using embedded auth server.
@@ -1251,6 +1252,12 @@ func BuildAuthServerRunConfig(
 	applySimpleAuthServerConfigFields(config, authConfig)
 
 	if err := validateDelegateClientsAndTrustedIssuers(config); err != nil {
+		return nil, err
+	}
+	// Same check the auth server runs at startup, so a redirect URI or issuer
+	// the callback cannot use is a reconcile error rather than a pod crash
+	// loop, and fails before the pod's DCR registers anything.
+	if err := config.ValidateUpstreamCallbacks(); err != nil {
 		return nil, err
 	}
 
@@ -1654,6 +1661,7 @@ func buildOAuth2UpstreamRunConfig(
 	runConfig := &authserver.OAuth2UpstreamRunConfig{
 		AuthorizationEndpoint:         cfg.AuthorizationEndpoint,
 		TokenEndpoint:                 cfg.TokenEndpoint,
+		Issuer:                        cfg.Issuer,
 		ClientID:                      cfg.ClientID,
 		TokenEndpointAuthMethod:       cfg.TokenEndpointAuthMethod,
 		RedirectURI:                   redirectURI,

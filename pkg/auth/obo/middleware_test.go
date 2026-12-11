@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/obo/cache"
 	"github.com/stacklok/toolhive/pkg/auth/obo/entra"
@@ -33,6 +36,7 @@ const (
 	testTarget   = "api://backend/.default"
 	testProvider = "entra"
 	testSubject  = "user-123"
+	testOID      = "00000000-0000-0000-0000-0000000000a1"
 )
 
 const (
@@ -122,8 +126,11 @@ func serve(t *testing.T, mw *middleware, req *http.Request) (*httptest.ResponseR
 // token — the inbound-mode subject source.
 func inboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: testSubject},
-		Token:         token,
+		PrincipalInfo: auth.PrincipalInfo{
+			Subject: testSubject,
+			Claims:  map[string]any{"oid": testOID, "tid": testTenantID, "iss": testV1Issuer},
+		},
+		Token: token,
 	}
 }
 
@@ -192,6 +199,7 @@ func TestCreateMiddleware_InstallsOBOMiddleware(t *testing.T) {
 
 	var captured types.Middleware
 	mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
+	mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 	mockRunner.EXPECT().
 		AddMiddleware(MiddlewareType, gomock.Any()).
 		Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -229,6 +237,7 @@ func TestCreateMiddleware_InstallsUpstreamProviderMode(t *testing.T) {
 
 	var captured types.Middleware
 	mockRunner := mocks.NewMockMiddlewareRunner(ctrl)
+	mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 	mockRunner.EXPECT().
 		AddMiddleware(MiddlewareType, gomock.Any()).
 		Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -238,6 +247,184 @@ func TestCreateMiddleware_InstallsUpstreamProviderMode(t *testing.T) {
 	installed, ok := captured.(*middleware)
 	require.True(t, ok)
 	assert.Equal(t, testProvider, installed.providerName)
+}
+
+// auditRunnerConfig is a runner configuration that reports the run's audit
+// configuration, as the runner's does.
+type auditRunnerConfig struct {
+	types.RunnerConfig
+	cfg *audit.Config
+}
+
+func (c auditRunnerConfig) GetAuditConfig() *audit.Config { return c.cfg }
+
+var _ AuditConfigured = auditRunnerConfig{}
+
+// createWithRunnerConfig installs the OBO middleware through CreateMiddleware
+// for a runner whose configuration is config, with the token endpoint at
+// tokenURL, and returns what it installed.
+func createWithRunnerConfig(t *testing.T, config types.RunnerConfig, tokenURL string) *middleware {
+	t.Helper()
+	t.Setenv("TEST_OBO_SECRET_GATE", "the-client-secret")
+
+	cfg, err := types.NewMiddlewareConfig(MiddlewareType, map[string]any{
+		"tokenUrl":           tokenURL,
+		"clientId":           "client-id",
+		"scopes":             []string{testTarget},
+		"clientSecretEnvVar": "TEST_OBO_SECRET_GATE",
+	})
+	require.NoError(t, err)
+
+	var captured types.Middleware
+	mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
+	mockRunner.EXPECT().GetConfig().Return(config).AnyTimes()
+	mockRunner.EXPECT().
+		AddMiddleware(MiddlewareType, gomock.Any()).
+		Do(func(_ string, mw types.Middleware) { captured = mw }).
+		Times(1)
+
+	require.NoError(t, CreateMiddleware(cfg, mockRunner))
+	installed, ok := captured.(*middleware)
+	require.True(t, ok)
+	t.Cleanup(func() { require.NoError(t, installed.Close()) })
+	return installed
+}
+
+// TestCreateMiddleware_AuditGateFollowsRunnerAudit verifies the installed
+// middleware writes its audit event only when the runner has audit configured
+// and the audit configuration's event filter lets the event through, and not
+// when the runner configuration cannot say.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditGateFollowsRunnerAudit(t *testing.T) {
+	tests := []struct {
+		name   string
+		config types.RunnerConfig
+		want   bool
+	}{
+		{name: "audit configured", config: auditRunnerConfig{cfg: &audit.Config{}}, want: true},
+		{name: "audit not configured", config: auditRunnerConfig{}, want: false},
+		{name: "runner configuration does not report audit", config: nil, want: false},
+		{
+			name:   "event type excluded",
+			config: auditRunnerConfig{cfg: &audit.Config{ExcludeEventTypes: []string{AuditEventType}}},
+			want:   false,
+		},
+		{
+			name:   "other event types selected",
+			config: auditRunnerConfig{cfg: &audit.Config{EventTypes: []string{"mcp_tool_call"}}},
+			want:   false,
+		},
+		{
+			name:   "event type selected",
+			config: auditRunnerConfig{cfg: &audit.Config{EventTypes: []string{AuditEventType}}},
+			want:   true,
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the process environment.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installed := createWithRunnerConfig(t, tt.config, "https://login.microsoftonline.com/tenant/oauth2/v2.0/token")
+			assert.Equal(t, tt.want, installed.auditEnabled)
+		})
+	}
+}
+
+// refusingEntra serves a token endpoint that answers every exchange with a
+// conditional-access challenge, and returns its token URL.
+func refusingEntra(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"interaction_required","error_description":"AADSTS50079: free text"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/tenant-id/oauth2/v2.0/token"
+}
+
+// TestCreateMiddleware_AuditEventGoesToTheAuditLogFile verifies the event is
+// written to the log file the audit configuration names, the destination of the
+// audit middleware's events, and that Close releases the file, once.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditEventGoesToTheAuditLogFile(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	tokenURL := refusingEntra(t)
+	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{LogFile: logFile}}, tokenURL)
+
+	rec, spy := serve(t, installed, request(t, inboundIdentity("user-token")))
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.False(t, spy.called)
+
+	data, err := os.ReadFile(logFile)
+	require.NoError(t, err)
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	require.Len(t, lines, 1)
+	var event map[string]any
+	require.NoError(t, json.Unmarshal(lines[0], &event))
+	assert.Equal(t, AuditEventType, event["type"])
+	assert.Equal(t, "denied", event["outcome"])
+	// The issuer is the tenant of the token's tid on the authority of the token URL.
+	wantIssuer := entra.IssuerForTenant(entra.IssuerFromTokenURL(tokenURL), testTenantID)
+	require.NotEmpty(t, wantIssuer)
+	assert.Equal(t, map[string]any{"user_id": testOID, "issuer": wantIssuer, "principal_kind": "user"}, event["subjects"])
+
+	require.NoError(t, audit.ReopenLogFile(logFile), "the middleware holds the log file open")
+	require.NoError(t, installed.Close())
+	assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "Close releases the log file")
+	assert.NoError(t, installed.Close(), "closing again does nothing")
+}
+
+// TestCreateMiddleware_AuditEventFilterApplies verifies an event type the audit
+// configuration filters out is not written to its log file.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditEventFilterApplies(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  func(logFile string) *audit.Config
+	}{
+		{
+			name: "excluded",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{AuditEventType}}
+			},
+		},
+		{
+			name: "not selected",
+			cfg: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, EventTypes: []string{"mcp_tool_call"}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests share the process environment.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: tt.cfg(logFile)}, refusingEntra(t))
+
+			rec, _ := serve(t, installed, request(t, inboundIdentity("user-token")))
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			require.NoError(t, installed.Close())
+
+			_, err := os.Stat(logFile)
+			assert.ErrorIs(t, err, os.ErrNotExist, "no log file is opened for an event that is filtered out")
+		})
+	}
+}
+
+// TestCreateMiddleware_AuditIssuerFollowsTheTokenURL verifies a token that ToolHive's
+// own authorization server issued names its user only through an upstream_subject
+// claim issued by the tenant of the exchange's token endpoint.
+//
+//nolint:paralleltest // The helper sets an environment variable.
+func TestCreateMiddleware_AuditIssuerFollowsTheTokenURL(t *testing.T) {
+	tokenURL := "https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token"
+	installed := createWithRunnerConfig(t, auditRunnerConfig{cfg: &audit.Config{}}, tokenURL)
+	assert.Equal(t, "https://login.microsoftonline.com/tenant-id/v2.0", installed.auditIssuer)
 }
 
 // TestCreateMiddleware_InvalidParameters verifies the factory fails
@@ -391,6 +578,7 @@ func TestCreateMiddleware_WiresCacheSkew(t *testing.T) {
 
 			var captured types.Middleware
 			mockRunner := mocks.NewMockMiddlewareRunner(gomock.NewController(t))
+			mockRunner.EXPECT().GetConfig().Return(nil).AnyTimes()
 			mockRunner.EXPECT().
 				AddMiddleware(MiddlewareType, gomock.Any()).
 				Do(func(_ string, mw types.Middleware) { captured = mw }).
@@ -442,7 +630,7 @@ func TestMiddleware_Success_Inbound(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "backend-token"}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	// A pre-existing inbound Authorization header must be overwritten, not
 	// forwarded — the backend sees only the exchanged token.
@@ -464,7 +652,7 @@ func TestMiddleware_Success_UpstreamProvider(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "backend-token"}
-	mw := newMiddleware(stub, testProvider, testTarget, nil)
+	mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, upstreamIdentity(testProvider, "upstream-entra-token")))
 
@@ -486,7 +674,7 @@ func TestMiddleware_NoIdentity_401(t *testing.T) {
 		t.Run("provider="+providerName, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{token: "unused"}
-			mw := newMiddleware(stub, providerName, testTarget, nil)
+			mw := newMiddleware(stub, providerName, testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, nil))
 
@@ -505,7 +693,7 @@ func TestMiddleware_InboundIdentityWithoutToken_401(t *testing.T) {
 	t.Parallel()
 
 	stub := &stubExchanger{token: "unused"}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity("")))
 
@@ -539,7 +727,7 @@ func TestMiddleware_UpstreamProviderTokenMissing_401Challenge(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{token: "unused"}
-			mw := newMiddleware(stub, testProvider, testTarget, nil)
+			mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, tt.identity))
 
@@ -573,7 +761,8 @@ func TestMiddleware_InteractionRequired_403AndAudit(t *testing.T) {
 
 	var auditBuf bytes.Buffer
 	stub := &stubExchanger{err: exErr}
-	mw := newMiddleware(stub, "", testTarget, slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	mw := newMiddleware(stub, "", testTarget,
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), true)
 
 	req := request(t, inboundIdentity(userToken))
 	req.RemoteAddr = "203.0.113.7:54321"
@@ -605,9 +794,32 @@ func TestMiddleware_InteractionRequired_403AndAudit(t *testing.T) {
 	assert.Contains(t, auditOut, AuditEventType)
 	assert.Contains(t, auditOut, "denied")
 	assert.Contains(t, auditOut, "interaction_required")
-	assert.Contains(t, auditOut, testSubject, "the audit record identifies the denied subject")
+	assert.Contains(t, auditOut, testOID, "the audit record identifies the denied user by object id")
 	assert.NotContains(t, auditOut, userToken, "the audit record must not contain the user token")
 	assert.NotContains(t, auditOut, claims, "the audit record must not contain the raw claims challenge")
+}
+
+// TestMiddleware_InteractionRequired_AuditGatedOff verifies that with audit not
+// enabled the conditional-access refusal is still a 403 that never reaches the
+// backend, and writes no audit event.
+func TestMiddleware_InteractionRequired_AuditGatedOff(t *testing.T) {
+	t.Parallel()
+
+	stub := &stubExchanger{err: &entra.ExchangeError{
+		Kind:       entra.KindInteractionRequired,
+		OAuthError: "interaction_required",
+		HTTPStatus: http.StatusUnauthorized,
+	}}
+
+	var auditBuf bytes.Buffer
+	mw := newMiddleware(stub, "", testTarget,
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), false)
+
+	rec, spy := serve(t, mw, request(t, inboundIdentity("USER-TOKEN")))
+
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.False(t, spy.called)
+	assert.Empty(t, auditBuf.String(), "audit is not enabled, so no audit event is written")
 }
 
 // TestMiddleware_ExchangeErrors_StatusMapping verifies the error→status mapping
@@ -653,7 +865,7 @@ func TestMiddleware_ExchangeErrors_StatusMapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{err: tt.err}
-			mw := newMiddleware(stub, "", testTarget, nil)
+			mw := newMiddleware(stub, "", testTarget, nil, false)
 
 			rec, spy := serve(t, mw, request(t, inboundIdentity("user-token")))
 
@@ -673,7 +885,7 @@ func TestMiddleware_InvalidGrant_UpstreamProvider_ReauthChallenge(t *testing.T) 
 	t.Parallel()
 
 	stub := &stubExchanger{err: &entra.ExchangeError{Kind: entra.KindInvalidGrant, OAuthError: "invalid_grant"}}
-	mw := newMiddleware(stub, testProvider, testTarget, nil)
+	mw := newMiddleware(stub, testProvider, testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, upstreamIdentity(testProvider, "expired-upstream-token")))
 
@@ -700,7 +912,7 @@ func TestMiddleware_UnclassifiedError_NotLoggedToDefault(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
 	stub := &stubExchanger{err: errors.New(sentinel)}
-	mw := newMiddleware(stub, "", testTarget, nil)
+	mw := newMiddleware(stub, "", testTarget, nil, false)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity("user-token")))
 
@@ -737,7 +949,7 @@ func TestMiddleware_ContextErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			stub := &stubExchanger{err: tt.err}
-			mw := newMiddleware(stub, "", testTarget, nil)
+			mw := newMiddleware(stub, "", testTarget, nil, false)
 
 			req := request(t, inboundIdentity("user-token"))
 			if tt.cancelRequest {
@@ -770,7 +982,7 @@ func TestMiddleware_CachesAcrossRequests(t *testing.T) {
 	counting := &countingTokenExchanger{now: clk.now}
 	mw := newMiddleware(
 		cache.New(counting, cache.WithClock(clk.now), cache.WithSkew(60*time.Second)),
-		"", testTarget, nil,
+		"", testTarget, nil, false,
 	)
 
 	// Two requests for the same session, within the TTL → one exchange.
@@ -825,7 +1037,7 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 
 	var auditBuf bytes.Buffer
 	mw := newMiddleware(cache.New(ex), "", testTarget,
-		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug})), true)
 
 	rec, spy := serve(t, mw, request(t, inboundIdentity(userToken)))
 
@@ -841,6 +1053,8 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 	assert.NotContains(t, auditOut, claimsBlob, "the audit record must not contain the raw claims challenge")
 	assert.NotContains(t, auditOut, userToken)
 	assert.NotContains(t, auditOut, clientSecret)
+	assert.NotContains(t, auditOut, "configuration change made by your administrator",
+		"the provider's free-text description does not belong in the audit event")
 
 	// The audit Extra carries exactly the expected safe keys — locking the record
 	// shape so a future change that widened it (e.g. dumping the claims blob or
@@ -861,7 +1075,7 @@ func TestMiddleware_RealEntra_InteractionRequired_NonDisclosure(t *testing.T) {
 		gotKeys = append(gotKeys, k)
 	}
 	assert.ElementsMatch(t,
-		[]string{"reason", "oauth_error", "description", "http_status", "claims_challenge_present"},
+		[]string{"reason", "oauth_error", "http_status", "claims_challenge_present"},
 		gotKeys)
 	assert.Equal(t, "interaction_required", record.Metadata.Extra["reason"])
 	assert.Equal(t, true, record.Metadata.Extra["claims_challenge_present"])

@@ -15,15 +15,13 @@ import (
 	"github.com/stacklok/toolhive-core/audit"
 )
 
-func TestClaimsToIdentity(t *testing.T) {
+func TestAdmissionPolicyIdentity_IdentityFields(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name      string
 		claims    jwt.MapClaims
 		token     string
-		wantErr   bool
-		errMsg    string
 		checkFunc func(t *testing.T, identity *Identity)
 	}{
 		{
@@ -33,8 +31,7 @@ func TestClaimsToIdentity(t *testing.T) {
 				"name":  "John Doe",
 				"email": "john@example.com",
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -51,8 +48,7 @@ func TestClaimsToIdentity(t *testing.T) {
 			claims: jwt.MapClaims{
 				"sub": "user123",
 			},
-			token:   "",
-			wantErr: false,
+			token: "",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -63,41 +59,12 @@ func TestClaimsToIdentity(t *testing.T) {
 			},
 		},
 		{
-			name: "missing_sub_claim",
-			claims: jwt.MapClaims{
-				"name":  "John Doe",
-				"email": "john@example.com",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "empty_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": "",
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
-			name: "non_string_sub_claim",
-			claims: jwt.MapClaims{
-				"sub": 12345,
-			},
-			token:   "test-token",
-			wantErr: true,
-			errMsg:  "missing or invalid 'sub' claim",
-		},
-		{
 			name: "groups_claim_not_populated",
 			claims: jwt.MapClaims{
 				"sub":    "user123",
 				"groups": []string{"admin", "developers"},
 			},
-			token:   "test-token",
-			wantErr: false,
+			token: "test-token",
 			checkFunc: func(t *testing.T, identity *Identity) {
 				t.Helper()
 
@@ -112,18 +79,12 @@ func TestClaimsToIdentity(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			identity, err := claimsToIdentity(tt.claims, tt.token)
+			identity, err := AdmissionPolicy{}.Identity(VerifiedToken{Claims: tt.claims, Raw: tt.token})
 
-			if tt.wantErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.errMsg)
-				assert.Nil(t, identity)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, identity)
-				if tt.checkFunc != nil {
-					tt.checkFunc(t, identity)
-				}
+			require.NoError(t, err)
+			require.NotNil(t, identity)
+			if tt.checkFunc != nil {
+				tt.checkFunc(t, identity)
 			}
 		})
 	}

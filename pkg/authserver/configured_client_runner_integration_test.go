@@ -335,7 +335,7 @@ func loginWith(t *testing.T, serverURL, clientID, redirectURI, resource, scope s
 	require.NoError(t, page.Body.Close())
 	upstreamState := locationOf(approved).Query().Get("state")
 
-	callback, err := browser.Callback("mock-auth-code", upstreamState)
+	callback, err := browser.Callback("/oauth/callback", "mock-auth-code", upstreamState)
 	require.NoError(t, err)
 	done := locationOf(callback)
 	require.Equal(t, "login-state", done.Query().Get("state"))
@@ -441,6 +441,14 @@ func runConfiguredClientFlows(t *testing.T, backend string) {
 			oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
 		}, metadata.TokenEndpointAuthMethodsSupported)
 		assert.Contains(t, metadata.TokenEndpointAuthSigningAlgValuesSupported, "ES256")
+	})
+
+	t.Run("discovery advertises ID-JAG grant profile on both endpoints", func(t *testing.T) {
+		for _, path := range []string{oauthproto.WellKnownOAuthServerPath, oauthproto.WellKnownOIDCPath} {
+			metadata := fetchDiscoveryAt(t, srv.URL+path)
+			assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer, path)
+			assert.Equal(t, []string{oauthproto.GrantProfileIDJAG}, metadata.AuthorizationGrantProfilesSupported, path)
+		}
 	})
 
 	t.Run("authorize fails before upstream login without authorization_code", func(t *testing.T) {

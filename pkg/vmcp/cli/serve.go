@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -190,9 +192,16 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Discover backends and create client.
-	backends, unregistered, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg)
+	backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, err := discoverBackends(ctx, vmcpCfg)
 	if err != nil {
 		return err
+	}
+	if oboAuditCloser != nil {
+		defer func() {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}()
 	}
 
 	// Create conflict resolver based on configuration.
@@ -795,13 +804,56 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 // reserve in the registry: they stay unroutable, but a composite step naming
 // one is never resolved to another backend's tool. Static mode lists every
 // configured backend, so it returns none.
+//
+// It also returns a closer for the audit log file the OBO audit event is
+// written to, nil when there is none, which the caller releases once the
+// registry is no longer used. discoverBackends releases it itself when it fails.
 func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	return discoverBackendsUsing(ctx, cfg, discoverBackendsWithAudit)
+}
+
+// discoverBackendsUsing is discoverBackends with the discovery given. It opens
+// the audit log the OBO audit event is written to (see obo.OpenAudit), which
+// validates the audit configuration first, so an invalid one opens no file. The
+// event follows the audit block the vMCP audit middleware follows. It releases
+// the log when discover fails.
+func discoverBackendsUsing(
+	ctx context.Context,
+	cfg *config.Config,
+	discover func(context.Context, *config.Config, *slog.Logger, bool) (
+		[]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error),
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	oboAuditLogger, oboAuditCloser, oboAuditEnabled, err := obo.OpenAudit(cfg.Audit)
+	if err != nil {
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to set up the OBO audit event: %w", err)
+	}
+	backends, unregistered, backendClient, outgoingRegistry, err := discover(ctx, cfg, oboAuditLogger, oboAuditEnabled)
+	if err != nil {
+		if oboAuditCloser != nil {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}
+		return nil, nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, nil
+}
+
+// discoverBackendsWithAudit is discoverBackends with the OBO audit logger and
+// its setting given.
+func discoverBackendsWithAudit(
+	ctx context.Context,
+	cfg *config.Config,
+	oboAuditLogger *slog.Logger,
+	oboAuditEnabled bool,
 ) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader)
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
+		ctx, envReader, authfactory.WithAudit(oboAuditLogger, oboAuditEnabled))
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}

@@ -212,7 +212,14 @@ write-path mechanics.)
   metadata patching** and **Status Writes** below for the mechanics). The
   repo-specific rules: do NOT introduce server-side apply (`client.Apply`,
   `FieldOwner`) as a one-off — toolhive has standardized on the merge-patch
-  helpers, and mixing the two field-ownership models invites confusion. A
+  helpers, and mixing the two field-ownership models invites confusion. The
+  one named exception is **placeholders applied under the runner's field
+  manager** (`createWorkloadObjectIfMissing` in
+  `controllers/mcpserver_statefulset.go`): the proxy-runner server-side applies
+  the workload StatefulSet and Services, and the placeholder only gives way to
+  the runner's apply if it was written under that same field manager, which a
+  merge patch cannot do. This does not extend to the operator's own objects or
+  to other children; anything else still uses the merge-patch helpers. A
   full-PUT `r.Update` on a CR's spec or metadata is the anti-pattern this
   replaces. Selective-field `r.Update` on operator-exclusive child objects
   (Deployments, Services) is tolerated because the operator is the sole writer of

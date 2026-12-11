@@ -604,6 +604,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -1908,6 +1924,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -2409,10 +2441,28 @@ spec:
                             insecureAllowHTTP:
                               description: |-
                                 InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-                                endpoint URLs for this upstream. Only for in-cluster development
-                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-                                where TLS is not available. Never set this in production.
+                                endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+                                in-cluster development environments (e.g. an OAuth2 provider served over
+                                HTTP in a kind cluster) where TLS is not available. Never set this in
+                                production.
                               type: boolean
+                            issuer:
+                              description: |-
+                                Issuer is the issuer identifier the upstream puts in the iss parameter of its
+                                authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+                                iss, so no trailing slash unless the IdP sends one, and must not have a query or
+                                fragment. There are two cases:
+                                - Set it only for an upstream that sends iss in every authorization response
+                                  (GitHub, for one, does not): with more than one provider, a response without iss
+                                  is then refused. With it, the provider can share a callback route with other
+                                  providers, because iss tells its responses apart (see redirectUri).
+                                - A provider that is a second client at the authorization server of an OIDC
+                                  provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+                                  it when both use the same token endpoint: its responses, which carry the OIDC
+                                  provider's issuer, are accepted. With a different token endpoint, set it, or those
+                                  responses are refused as the other provider's.
+                              pattern: ^https?://.*$
+                              type: string
                             omitScopeOnRefresh:
                               description: |-
                                 OmitScopeOnRefresh stops the scope parameter from being sent on
@@ -2428,7 +2478,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -2474,22 +2533,31 @@ spec:
                                   description: |-
                                     AccessTokenPath is the dot-notation path to the access token in the response.
                                     Example: "authed_user.access_token"
+                                    Sign-in fails when the authorization code response has nothing at this path;
+                                    a refresh response without it is read from its top-level access_token and
+                                    refresh_token.
                                   minLength: 1
                                   type: string
                                 expiresInPath:
                                   description: |-
                                     ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-                                    If not specified, defaults to "expires_in".
+                                    If not specified, defaults to "expires_in" next to the access token.
+                                    When nothing is at the path, the top-level expires_in is used.
                                   type: string
                                 refreshTokenPath:
                                   description: |-
                                     RefreshTokenPath is the dot-notation path to the refresh token in the response.
-                                    If not specified, defaults to "refresh_token".
+                                    If not specified, defaults to "refresh_token" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+                                    When the access token is found at its path, a refresh token missing at this
+                                    path is left unset rather than taken from the top level of the response.
                                   type: string
                                 scopePath:
                                   description: |-
                                     ScopePath is the dot-notation path to the scope string in the response.
-                                    If not specified, defaults to "scope".
+                                    If not specified, defaults to "scope" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.scope").
+                                    When nothing is at the path, the top-level scope is used.
                                   type: string
                               required:
                               - accessTokenPath
@@ -2865,7 +2933,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -4226,6 +4303,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -5530,6 +5623,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -6031,10 +6140,28 @@ spec:
                             insecureAllowHTTP:
                               description: |-
                                 InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-                                endpoint URLs for this upstream. Only for in-cluster development
-                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-                                where TLS is not available. Never set this in production.
+                                endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+                                in-cluster development environments (e.g. an OAuth2 provider served over
+                                HTTP in a kind cluster) where TLS is not available. Never set this in
+                                production.
                               type: boolean
+                            issuer:
+                              description: |-
+                                Issuer is the issuer identifier the upstream puts in the iss parameter of its
+                                authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+                                iss, so no trailing slash unless the IdP sends one, and must not have a query or
+                                fragment. There are two cases:
+                                - Set it only for an upstream that sends iss in every authorization response
+                                  (GitHub, for one, does not): with more than one provider, a response without iss
+                                  is then refused. With it, the provider can share a callback route with other
+                                  providers, because iss tells its responses apart (see redirectUri).
+                                - A provider that is a second client at the authorization server of an OIDC
+                                  provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+                                  it when both use the same token endpoint: its responses, which carry the OIDC
+                                  provider's issuer, are accepted. With a different token endpoint, set it, or those
+                                  responses are refused as the other provider's.
+                              pattern: ^https?://.*$
+                              type: string
                             omitScopeOnRefresh:
                               description: |-
                                 OmitScopeOnRefresh stops the scope parameter from being sent on
@@ -6050,7 +6177,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -6096,22 +6232,31 @@ spec:
                                   description: |-
                                     AccessTokenPath is the dot-notation path to the access token in the response.
                                     Example: "authed_user.access_token"
+                                    Sign-in fails when the authorization code response has nothing at this path;
+                                    a refresh response without it is read from its top-level access_token and
+                                    refresh_token.
                                   minLength: 1
                                   type: string
                                 expiresInPath:
                                   description: |-
                                     ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-                                    If not specified, defaults to "expires_in".
+                                    If not specified, defaults to "expires_in" next to the access token.
+                                    When nothing is at the path, the top-level expires_in is used.
                                   type: string
                                 refreshTokenPath:
                                   description: |-
                                     RefreshTokenPath is the dot-notation path to the refresh token in the response.
-                                    If not specified, defaults to "refresh_token".
+                                    If not specified, defaults to "refresh_token" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+                                    When the access token is found at its path, a refresh token missing at this
+                                    path is left unset rather than taken from the top level of the response.
                                   type: string
                                 scopePath:
                                   description: |-
                                     ScopePath is the dot-notation path to the scope string in the response.
-                                    If not specified, defaults to "scope".
+                                    If not specified, defaults to "scope" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.scope").
+                                    When nothing is at the path, the top-level scope is used.
                                   type: string
                               required:
                               - accessTokenPath
@@ -6487,7 +6632,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string

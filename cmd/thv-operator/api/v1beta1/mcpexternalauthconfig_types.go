@@ -708,6 +708,20 @@ type JWTBearerSubjectBinding struct {
 	// +kubebuilder:validation:items:Pattern=`^https?://[^[:space:]]+$`
 	// +listType=atomic
 	AllowedResources []string `json:"allowedResources"`
+
+	// Scopes are the scopes this binding may grant for each of its
+	// allowedResources. Only allowed when acceptedAssertionTypes is exactly
+	// ["wag"]; the auth server refuses it otherwise when it validates the
+	// policy. Every value must be in the server's supported scopes: the
+	// oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+	// config, or openid, profile, email and offline_access when those are empty.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +listType=set
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // The reserved names in the rule below mirror reservedBindingClaimNames in
@@ -1854,7 +1868,16 @@ type OIDCUpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -1997,6 +2020,23 @@ type OAuth2UpstreamConfig struct {
 	// +kubebuilder:validation:Pattern=`^https?://.*$`
 	TokenEndpoint string `json:"tokenEndpoint"`
 
+	// Issuer is the issuer identifier the upstream puts in the iss parameter of its
+	// authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+	// iss, so no trailing slash unless the IdP sends one, and must not have a query or
+	// fragment. There are two cases:
+	// - Set it only for an upstream that sends iss in every authorization response
+	//   (GitHub, for one, does not): with more than one provider, a response without iss
+	//   is then refused. With it, the provider can share a callback route with other
+	//   providers, because iss tells its responses apart (see redirectUri).
+	// - A provider that is a second client at the authorization server of an OIDC
+	//   provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+	//   it when both use the same token endpoint: its responses, which carry the OIDC
+	//   provider's issuer, are accepted. With a different token endpoint, set it, or those
+	//   responses are refused as the other provider's.
+	// +kubebuilder:validation:Pattern=`^https?://.*$`
+	// +optional
+	Issuer string `json:"issuer,omitempty"`
+
 	// UserInfo contains configuration for fetching user information from the upstream provider.
 	// When omitted and IdentityFromToken is also unset, the embedded auth server runs in
 	// synthesis mode for this upstream: a non-PII subject derived from the access token, no
@@ -2036,7 +2076,16 @@ type OAuth2UpstreamConfig struct {
 	// RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
 	// When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
 	// URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-	// Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+	// A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+	// With more than one provider, the route a response arrives on and its RFC 9207 iss are
+	// how the auth server tells which provider answered. Give each provider whose IdP does
+	// not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+	// `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+	// cannot be told apart, and the auth server logs a warning at startup naming each such
+	// provider and the URI to register. A later release will refuse those layouts and default
+	// every provider after the first to its own route. With two or more providers, a
+	// per-provider route followed by a slash fails validation.
+	// Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
 	// `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
 	// started the login by a host-only cookie, so a different host rejects every browser login.
 	// +optional
@@ -2104,9 +2153,10 @@ type OAuth2UpstreamConfig struct {
 	CABundleRef *CABundleSource `json:"caBundleRef,omitempty"`
 
 	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-	// endpoint URLs for this upstream. Only for in-cluster development
-	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-	// where TLS is not available. Never set this in production.
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	// +optional
 	InsecureAllowHTTP bool `json:"insecureAllowHTTP,omitempty"`
 
@@ -2340,22 +2390,31 @@ type IdentityFromTokenConfig struct {
 type TokenResponseMapping struct {
 	// AccessTokenPath is the dot-notation path to the access token in the response.
 	// Example: "authed_user.access_token"
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	AccessTokenPath string `json:"accessTokenPath"`
 
 	// ScopePath is the dot-notation path to the scope string in the response.
-	// If not specified, defaults to "scope".
+	// If not specified, defaults to "scope" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	// +optional
 	ScopePath string `json:"scopePath,omitempty"`
 
 	// RefreshTokenPath is the dot-notation path to the refresh token in the response.
-	// If not specified, defaults to "refresh_token".
+	// If not specified, defaults to "refresh_token" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+	// When the access token is found at its path, a refresh token missing at this
+	// path is left unset rather than taken from the top level of the response.
 	// +optional
 	RefreshTokenPath string `json:"refreshTokenPath,omitempty"`
 
 	// ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-	// If not specified, defaults to "expires_in".
+	// If not specified, defaults to "expires_in" next to the access token.
+	// When nothing is at the path, the top-level expires_in is used.
 	// +optional
 	ExpiresInPath string `json:"expiresInPath,omitempty"`
 }
@@ -3291,6 +3350,7 @@ func BuildJWTBearerSubjectBindings(bindings []JWTBearerSubjectBinding) []tokenex
 		converted[i] = tokenexchange.JWTBearerSubjectBinding{
 			Subject:          binding.Subject,
 			AllowedResources: slices.Clone(binding.AllowedResources),
+			Scopes:           slices.Clone(binding.Scopes),
 		}
 		if binding.Claim != nil {
 			converted[i].Claim = &tokenexchange.JWTBearerClaimMatch{Name: binding.Claim.Name, Value: binding.Claim.Value}

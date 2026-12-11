@@ -61,8 +61,11 @@ func NewRedisSessionDataStorage(
 	}, nil
 }
 
-func (s *RedisSessionDataStorage) key(id string) string {
-	return s.keyPrefix + id
+// key returns the Redis key of a session; see sessionKey. vMCP only mints
+// canonical UUIDs, and it checks ownership after reading a record, so a
+// non-canonical ID never reaches Redis.
+func (s *RedisSessionDataStorage) key(id string) (string, error) {
+	return sessionKey(s.keyPrefix, id)
 }
 
 // Load retrieves metadata from Redis and refreshes the key's TTL via GETEX.
@@ -71,7 +74,11 @@ func (s *RedisSessionDataStorage) Load(ctx context.Context, id string) (map[stri
 	if id == "" {
 		return nil, fmt.Errorf("cannot load session data with empty ID")
 	}
-	data, err := s.client.GetEx(ctx, s.key(id), s.ttl).Bytes()
+	key, err := s.key(id)
+	if err != nil {
+		return nil, transportsession.ErrSessionNotFound
+	}
+	data, err := s.client.GetEx(ctx, key, s.ttl).Bytes()
 	return decodeRedisSessionData(data, err)
 }
 
@@ -81,7 +88,11 @@ func (s *RedisSessionDataStorage) LoadMetadata(ctx context.Context, id string) (
 	if id == "" {
 		return nil, fmt.Errorf("cannot load session data with empty ID")
 	}
-	data, err := s.client.Get(ctx, s.key(id)).Bytes()
+	key, err := s.key(id)
+	if err != nil {
+		return nil, transportsession.ErrSessionNotFound
+	}
+	data, err := s.client.Get(ctx, key).Bytes()
 	return decodeRedisSessionData(data, err)
 }
 
@@ -108,6 +119,10 @@ func (s *RedisSessionDataStorage) Update(ctx context.Context, id string, metadat
 	if id == "" {
 		return false, fmt.Errorf("cannot write session data with empty ID")
 	}
+	key, err := s.key(id)
+	if err != nil {
+		return false, nil // No session can exist under a non-canonical ID.
+	}
 	if metadata == nil {
 		metadata = make(map[string]string)
 	}
@@ -116,7 +131,7 @@ func (s *RedisSessionDataStorage) Update(ctx context.Context, id string, metadat
 		return false, fmt.Errorf("failed to serialize session metadata: %w", err)
 	}
 	// Mode "XX" means "only set if the key already exists".
-	res, err := s.client.SetArgs(ctx, s.key(id), data, redis.SetArgs{
+	res, err := s.client.SetArgs(ctx, key, data, redis.SetArgs{
 		Mode: "XX",
 		TTL:  s.ttl,
 	}).Result()
@@ -140,6 +155,10 @@ func (s *RedisSessionDataStorage) Create(ctx context.Context, id string, metadat
 	if id == "" {
 		return false, fmt.Errorf("cannot write session data with empty ID")
 	}
+	key, err := s.key(id)
+	if err != nil {
+		return false, err
+	}
 	if metadata == nil {
 		metadata = make(map[string]string)
 	}
@@ -147,7 +166,7 @@ func (s *RedisSessionDataStorage) Create(ctx context.Context, id string, metadat
 	if err != nil {
 		return false, fmt.Errorf("failed to serialize session metadata: %w", err)
 	}
-	ok, err := s.client.SetNX(ctx, s.key(id), data, s.ttl).Result()
+	ok, err := s.client.SetNX(ctx, key, data, s.ttl).Result()
 	if err != nil {
 		return false, fmt.Errorf("failed to atomically store session metadata: %w", err)
 	}
@@ -159,7 +178,11 @@ func (s *RedisSessionDataStorage) Delete(ctx context.Context, id string) error {
 	if id == "" {
 		return fmt.Errorf("cannot delete session data with empty ID")
 	}
-	if err := s.client.Del(ctx, s.key(id)).Err(); err != nil {
+	key, err := s.key(id)
+	if err != nil {
+		return nil // No session can exist under a non-canonical ID.
+	}
+	if err := s.client.Del(ctx, key).Err(); err != nil {
 		return fmt.Errorf("failed to delete session metadata: %w", err)
 	}
 	return nil

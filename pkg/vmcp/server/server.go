@@ -245,7 +245,8 @@ type Config struct {
 	// them through its own audit handler. It is set from Go only, has no effect
 	// when AuditConfig is nil, and is rejected together with
 	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
-	// strategy are written by their own logger and do not reach it. See
+	// strategy are written by the strategy's own logger and do not reach it;
+	// route them with factory.WithAudit or strategies.WithOBOAudit. See
 	// audit.WithLogger.
 	AuditLogger *slog.Logger
 

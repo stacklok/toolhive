@@ -4,13 +4,17 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +24,9 @@ import (
 	"go.uber.org/mock/gomock"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/groups"
@@ -599,13 +606,215 @@ backends:
 	require.NoError(t, err)
 	require.Len(t, cfg.Backends, 1)
 
-	backends, unregistered, client, registry, err := discoverBackends(t.Context(), cfg)
+	backends, unregistered, client, registry, closer, err := discoverBackends(t.Context(), cfg)
 	require.NoError(t, err)
+	assert.Nil(t, closer, "no audit block, no audit log to release")
 	assert.NotNil(t, client)
 	assert.NotNil(t, registry)
 	// Static mode: one backend discovered, and every configured backend is registered.
 	assert.Len(t, backends, 1)
 	assert.Empty(t, unregistered)
+}
+
+// redirectStdout replaces os.Stdout with a pipe until the returned function is
+// called, or the test ends. The function restores os.Stdout, closes both ends of
+// the pipe and returns what was written to it. Code that holds the original
+// os.Stdout keeps writing to the real one, and code that read os.Stdout while it
+// was redirected keeps writing to the pipe until the function is called.
+func redirectStdout(t *testing.T) func() string {
+	t.Helper()
+
+	original := os.Stdout
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writer
+
+	var once sync.Once
+	var captured string
+	finish := func() string {
+		once.Do(func() {
+			os.Stdout = original
+			assert.NoError(t, writer.Close())
+			data, readErr := io.ReadAll(reader)
+			assert.NoError(t, readErr)
+			assert.NoError(t, reader.Close())
+			captured = string(data)
+		})
+		return captured
+	}
+	t.Cleanup(func() { _ = finish() })
+	return finish
+}
+
+// TestDiscoverBackends_OBOAuditFollowsTheAuditBlock verifies the outgoing
+// authentication discoverBackends builds writes the OBO audit event as the vMCP
+// audit configuration says: not without an audit block, and otherwise to the
+// audit log file it names, or to stdout, unless its event filter excludes the
+// event. The event goes to stdout when no file is named, which the test
+// redirects, so it does not run in parallel.
+//
+//nolint:paralleltest // Redirects os.Stdout.
+func TestDiscoverBackends_OBOAuditFollowsTheAuditBlock(t *testing.T) {
+	const (
+		objectID = "00000000-0000-0000-0000-0000000000e5"
+		tenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	)
+
+	tests := []struct {
+		name       string
+		audit      func(logFile string) *audit.Config
+		wantStdout bool
+		wantFile   bool
+	}{
+		{name: "no audit block", audit: func(string) *audit.Config { return nil }},
+		{name: "audit block without a log file", audit: func(string) *audit.Config { return &audit.Config{} }, wantStdout: true},
+		{
+			name:     "audit block with a log file",
+			audit:    func(f string) *audit.Config { return &audit.Config{LogFile: f} },
+			wantFile: true,
+		},
+		{
+			name: "event type excluded",
+			audit: func(f string) *audit.Config {
+				return &audit.Config{LogFile: f, ExcludeEventTypes: []string{obo.AuditEventType}}
+			},
+		},
+	}
+
+	//nolint:paralleltest // The subtests redirect os.Stdout.
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entra := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required"}`))
+			}))
+			t.Cleanup(entra.Close)
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			cfg := &config.Config{
+				Name:     "test-vmcp",
+				Audit:    tt.audit(logFile),
+				Backends: []config.StaticBackendConfig{{Name: "backend-one", URL: "http://127.0.0.1:9001/sse", Transport: "sse"}},
+			}
+
+			// The OBO strategy builds its audit logger over os.Stdout when the
+			// registry is created, so redirect it around discoverBackends.
+			stdout := redirectStdout(t)
+			_, _, _, registry, closer, err := discoverBackends(t.Context(), cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantFile, closer != nil, "the caller gets a closer for the audit log file it must release")
+			if closer != nil {
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+			}
+
+			strategy, err := registry.GetStrategy(authtypes.StrategyTypeOBO)
+			require.NoError(t, err)
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{Subject: "user-1", Claims: map[string]any{"oid": objectID, "tid": tenantID}},
+				Token:         "user-token",
+			}
+			req, err := http.NewRequestWithContext(auth.WithIdentity(t.Context(), identity),
+				http.MethodGet, "http://backend.example/mcp", nil)
+			require.NoError(t, err)
+
+			authErr := strategy.Authenticate(req.Context(), req, &authtypes.BackendAuthStrategy{
+				Type: authtypes.StrategyTypeOBO,
+				OBO: &authtypes.OBOConfig{
+					TokenURL:     entra.URL + "/tenant/oauth2/v2.0/token",
+					ClientID:     "client-id",
+					ClientSecret: "client-secret",
+					Scopes:       []string{"api://backend/.default"},
+				},
+			})
+			require.Error(t, authErr)
+
+			out := stdout()
+			if tt.wantStdout {
+				assert.Contains(t, out, obo.AuditEventType)
+				assert.Contains(t, out, objectID)
+				assert.Contains(t, out, `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
+			} else {
+				assert.Empty(t, out)
+			}
+
+			data, readErr := os.ReadFile(logFile)
+			if tt.wantFile {
+				require.NoError(t, readErr)
+				assert.Contains(t, string(data), obo.AuditEventType)
+				assert.Contains(t, string(data), objectID)
+				assert.Contains(t, string(data), `"issuer":"`+entra.URL+"/"+tenantID+`/v2.0"`)
+			} else {
+				assert.ErrorIs(t, readErr, os.ErrNotExist, "no event reaches a log file it is not written to")
+			}
+		})
+	}
+}
+
+// TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure verifies that a
+// failing discovery releases the audit log file the OBO audit event is written
+// to, and that a successful one hands it to the caller.
+func TestDiscoverBackendsUsing_ReleasesTheOBOAuditLogOnFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		discoverOK bool
+	}{
+		{name: "discovery fails"},
+		{name: "discovery succeeds", discoverOK: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			logFile := filepath.Join(t.TempDir(), "audit.log")
+			cfg := &config.Config{Audit: &audit.Config{LogFile: logFile}}
+			var sawEnabled bool
+			discover := func(
+				_ context.Context, _ *config.Config, logger *slog.Logger, enabled bool,
+			) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
+				sawEnabled = enabled && logger != nil
+				require.NoError(t, audit.ReopenLogFile(logFile), "the log file is open while discovery runs")
+				if !tt.discoverOK {
+					return nil, nil, nil, nil, errors.New("discovery failed")
+				}
+				return nil, nil, nil, nil, nil
+			}
+
+			_, _, _, _, closer, err := discoverBackendsUsing(t.Context(), cfg, discover)
+
+			assert.True(t, sawEnabled, "discovery gets the audit logger and its setting")
+			if tt.discoverOK {
+				require.NoError(t, err)
+				require.NotNil(t, closer)
+				require.NoError(t, audit.ReopenLogFile(logFile), "the caller holds the log file")
+				require.NoError(t, closer.Close())
+			} else {
+				require.Error(t, err)
+				assert.Nil(t, closer)
+			}
+			assert.ErrorIs(t, audit.ReopenLogFile(logFile), audit.ErrLogFileNotOpen, "the log file is released")
+		})
+	}
+}
+
+// TestDiscoverBackends_InvalidAuditConfigOpensNoFile verifies an invalid audit
+// configuration fails before the audit log file is created.
+func TestDiscoverBackends_InvalidAuditConfigOpensNoFile(t *testing.T) {
+	t.Parallel()
+
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	cfg := &config.Config{Audit: &audit.Config{LogFile: logFile, EventTypes: []string{"not_an_event_type"}}}
+
+	_, _, _, _, closer, err := discoverBackends(t.Context(), cfg)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not_an_event_type")
+	assert.Nil(t, closer)
+	_, statErr := os.Stat(logFile)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "no audit log file is created")
 }
 
 // TestUnregisteredMembers covers the group members dynamic discovery left out

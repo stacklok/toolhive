@@ -452,6 +452,86 @@ func TestBaseOAuth2Provider_RefreshTokens_TokenEndpointAuthMethod(t *testing.T) 
 	assert.Empty(t, gotBodySecret, "client_secret must not also appear in the refresh POST body")
 }
 
+// TestBaseOAuth2Provider_AuthorizationResponseIssuer pins that an OAuth2
+// upstream reports a configured issuer, and requires iss whenever it has one.
+func TestBaseOAuth2Provider_AuthorizationResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	mock := newMockOAuth2Server()
+	t.Cleanup(mock.Close)
+	newProvider := func(issuer string) (*BaseOAuth2Provider, error) {
+		return NewOAuth2Provider(&OAuth2Config{
+			CommonOAuthConfig: CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/callback",
+			},
+			AuthorizationEndpoint: mock.URL + "/authorize",
+			TokenEndpoint:         mock.URL + "/token",
+			Issuer:                issuer,
+		})
+	}
+
+	provider, err := newProvider("")
+	require.NoError(t, err)
+	issuer, required := provider.AuthorizationResponseIssuer()
+	assert.Empty(t, issuer)
+	assert.False(t, required)
+
+	provider, err = newProvider("https://accounts.google.com")
+	require.NoError(t, err)
+	issuer, required = provider.AuthorizationResponseIssuer()
+	assert.Equal(t, "https://accounts.google.com", issuer)
+	assert.True(t, required)
+
+	_, err = newProvider("ftp://accounts.google.com")
+	require.ErrorContains(t, err, "invalid issuer")
+}
+
+// TestOAuth2Config_ValidateIssuer pins the issuer check embedders reach
+// through OAuth2Config.ValidateWithInsecure: the issuer must be an https URL
+// (http with insecureAllowHTTP) without a query or fragment.
+func TestOAuth2Config_ValidateIssuer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		issuer   string
+		insecure bool
+		wantErr  string
+	}{
+		{name: "https issuer passes", issuer: "https://idp.example.com"},
+		{name: "not a URL is rejected", issuer: "not a url", wantErr: "invalid issuer"},
+		{name: "http issuer is rejected", issuer: "http://idp.example.com", wantErr: "invalid issuer"},
+		{name: "http issuer passes with insecureAllowHTTP", issuer: "http://idp.example.com", insecure: true},
+		{name: "query is rejected", issuer: "https://idp.example.com?tenant=a", wantErr: "must not have a query or fragment"},
+		{name: "fragment is rejected", issuer: "https://idp.example.com#a", wantErr: "must not have a query or fragment"},
+		{
+			name: "query is rejected with insecureAllowHTTP", issuer: "http://idp.example.com?", insecure: true,
+			wantErr: "must not have a query or fragment",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &OAuth2Config{
+				CommonOAuthConfig: CommonOAuthConfig{
+					ClientID:    "test-client",
+					RedirectURI: "http://localhost:8080/callback",
+				},
+				AuthorizationEndpoint: "https://idp.example.com/authorize",
+				TokenEndpoint:         "https://idp.example.com/token",
+				Issuer:                tt.issuer,
+			}
+			err := cfg.ValidateWithInsecure(tt.insecure)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestBaseOAuth2Provider_Type(t *testing.T) {
 	t.Parallel()
 

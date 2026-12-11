@@ -2636,7 +2636,7 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis.default.svc:6379",
 				DB:        1,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 		},
 		{
@@ -2648,8 +2648,9 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 			name:         "injected global Redis address reaches ConfigMap YAML",
 			defaultRedis: &ctrlutil.DefaultRedisConfig{Addr: "global-redis.default.svc:6379"},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "global-redis.default.svc:6379",
+				Provider:  "redis",
+				Address:   "global-redis.default.svc:6379",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 		},
 		{
@@ -2663,9 +2664,10 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "global-redis.default.svc:6380",
-				TLS:      &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"},
+				Provider:  "redis",
+				Address:   "global-redis.default.svc:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
+				TLS:       &redisconfig.TLSConfig{CACertFile: "/etc/toolhive/session-redis-tls/ca.crt"},
 			},
 			noLeakStrings: []string{"global-redis-password", "password-value", "global-redis-ca", "bundle.pem"},
 		},
@@ -2682,8 +2684,9 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "local-redis.default.svc:6379",
+				Provider:  "redis",
+				Address:   "local-redis.default.svc:6379",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 			noLeakStrings: []string{"global-redis.default.svc", "global-redis-ca", "bundle.pem"},
 		},
@@ -2711,7 +2714,7 @@ func TestConfigMapContent_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis.default.svc:6379",
 				DB:        1,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp-session}:",
 			},
 			noLeakStrings: []string{"redis-secret", "redis-password"},
 		},
@@ -3060,12 +3063,93 @@ func TestEnsureVmcpConfigConfigMap_DelegateClientValidationError(t *testing.T) {
 	}))
 	mockStatus.EXPECT().SetAuthServerConfigValidatedCondition(
 		mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Any(), metav1.ConditionFalse)
+	mockStatus.EXPECT().SetReadyCondition(
+		mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Any(), metav1.ConditionFalse)
 	mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation)
 
 	err := r.ensureVmcpConfigConfigMap(context.Background(), testVmcp, nil, nil, mockStatus)
 	var specErr *SpecValidationError
 	require.ErrorAs(t, err, &specErr)
 	assert.Contains(t, specErr.Message, "invalid delegate clients")
+}
+
+// TestEnsureVmcpConfigConfigMap_CallbackConfigError pins that an upstream
+// provider whose redirect URI names a per-provider callback route followed by
+// a slash is a terminal AuthServerConfigInvalid naming that provider, with
+// Ready=False, with or without delegate clients (whose conversion error would
+// otherwise wrap it).
+func TestEnsureVmcpConfigConfigMap_CallbackConfigError(t *testing.T) {
+	t.Parallel()
+
+	const (
+		audience         = "https://api.example.com"
+		authServerIssuer = "https://auth.example.com"
+	)
+	for _, withDelegate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delegate clients %v", withDelegate), func(t *testing.T) {
+			t.Parallel()
+			authServerConfig := &mcpv1beta1.EmbeddedAuthServerConfig{
+				Issuer: authServerIssuer,
+				UpstreamProviders: []mcpv1beta1.UpstreamProviderConfig{
+					{Name: "corp", Type: mcpv1beta1.UpstreamProviderTypeOIDC, OIDCConfig: &mcpv1beta1.OIDCUpstreamConfig{
+						IssuerURL: "https://corp.example.com", ClientID: "corp-client",
+						RedirectURI: audience + "/oauth/callback",
+					}},
+					{Name: "saas", Type: mcpv1beta1.UpstreamProviderTypeOAuth2, OAuth2Config: &mcpv1beta1.OAuth2UpstreamConfig{
+						AuthorizationEndpoint: "https://saas.example.com/authorize",
+						TokenEndpoint:         "https://saas.example.com/token",
+						ClientID:              "saas-client",
+						RedirectURI:           audience + "/oauth/callback/saas/",
+					}},
+				},
+			}
+			if withDelegate {
+				authServerConfig.DelegateClients = []mcpv1beta1.DelegateClientConfig{{
+					ClientID:        "delegate-client",
+					ClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "delegate-secret", Key: "credential"},
+					Scopes:          []string{"openid"},
+					Audiences:       []string{audience},
+				}}
+			}
+			testVmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPIncomingAuth(&mcpv1beta1.IncomingAuthConfig{
+					Type: "oidc", OIDCConfigRef: &mcpv1beta1.MCPOIDCConfigReference{
+						Name: "test-oidc", Audience: audience, ResourceURL: audience,
+					},
+				}),
+				v1beta1test.WithVMCPAuthServerConfig(authServerConfig),
+				v1beta1test.MutateVMCP(func(v *mcpv1beta1.VirtualMCPServer) { v.Generation = 3 }),
+			)
+			oidcConfig := &mcpv1beta1.MCPOIDCConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-oidc", Namespace: "default"},
+				Spec: mcpv1beta1.MCPOIDCConfigSpec{Type: mcpv1beta1.MCPOIDCConfigTypeInline,
+					Inline: &mcpv1beta1.InlineOIDCSharedConfig{Issuer: authServerIssuer}},
+			}
+			scheme := testutil.NewScheme(t)
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(testVmcp, oidcConfig).Build()
+			r := &VirtualMCPServerReconciler{Client: fakeClient, Scheme: scheme}
+
+			mentionsBoth := func(message string) bool {
+				return strings.Contains(message, "invalid upstream provider callback settings") &&
+					strings.Contains(message, `upstream "saas"`) && strings.Contains(message, "ends in a slash")
+			}
+			mockCtrl := gomock.NewController(t)
+			mockStatus := statusmocks.NewMockStatusManager(mockCtrl)
+			mockStatus.EXPECT().SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
+			mockStatus.EXPECT().SetMessage(gomock.Cond(mentionsBoth))
+			mockStatus.EXPECT().SetAuthServerConfigValidatedCondition(
+				mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Cond(mentionsBoth), metav1.ConditionFalse)
+			mockStatus.EXPECT().SetReadyCondition(
+				mcpv1beta1.ConditionReasonAuthServerConfigInvalid, gomock.Cond(mentionsBoth), metav1.ConditionFalse)
+			mockStatus.EXPECT().SetObservedGeneration(testVmcp.Generation)
+
+			err := r.ensureVmcpConfigConfigMap(context.Background(), testVmcp, nil, nil, mockStatus)
+			var specErr *SpecValidationError
+			require.ErrorAs(t, err, &specErr)
+			assert.True(t, mentionsBoth(specErr.Message), specErr.Message)
+		})
+	}
 }
 
 // declaredOutgoingAuthFixtures returns the objects the unresolved-outgoing-auth

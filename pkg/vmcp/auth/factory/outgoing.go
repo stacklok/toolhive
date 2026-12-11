@@ -6,12 +6,32 @@ package factory
 
 import (
 	"context"
+	"log/slog"
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/strategies"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 )
+
+// OutgoingAuthOption configures NewOutgoingAuthRegistry.
+type OutgoingAuthOption func(*outgoingAuthOptions)
+
+type outgoingAuthOptions struct {
+	auditLogger  *slog.Logger
+	auditEnabled bool
+}
+
+// WithAudit sets whether the strategies that write audit events write them, and
+// the logger they write to. Without the option they write none, the same as a
+// server that has audit disabled: pass enabled only for a server whose audit is
+// enabled. A nil logger keeps each strategy's default audit logger.
+func WithAudit(logger *slog.Logger, enabled bool) OutgoingAuthOption {
+	return func(o *outgoingAuthOptions) {
+		o.auditLogger = logger
+		o.auditEnabled = enabled
+	}
+}
 
 // NewOutgoingAuthRegistry creates an OutgoingAuthRegistry with all available strategies.
 //
@@ -32,6 +52,7 @@ import (
 // Parameters:
 //   - ctx: Context for any initialization that requires it
 //   - envReader: Environment variable reader for dependency injection
+//   - opts: Options; see WithAudit
 //
 // Returns:
 //   - auth.OutgoingAuthRegistry: Registry with all strategies registered
@@ -39,7 +60,13 @@ import (
 func NewOutgoingAuthRegistry(
 	_ context.Context,
 	envReader env.Reader,
+	opts ...OutgoingAuthOption,
 ) (auth.OutgoingAuthRegistry, error) {
+	var options outgoingAuthOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+
 	registry := auth.NewDefaultOutgoingAuthRegistry()
 
 	// Register all strategies upfront.
@@ -75,7 +102,7 @@ func NewOutgoingAuthRegistry(
 	}
 	if err := registry.RegisterStrategy(
 		authtypes.StrategyTypeOBO,
-		strategies.NewOBOStrategy(envReader),
+		strategies.NewOBOStrategy(envReader, strategies.WithOBOAudit(options.auditLogger, options.auditEnabled)),
 	); err != nil {
 		return nil, err
 	}

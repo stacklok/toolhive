@@ -1892,14 +1892,17 @@ func TestJWTBearerSubjectBinding_Clone(t *testing.T) {
 	original := JWTBearerSubjectBinding{
 		Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "db"},
 		AllowedResources: []string{"https://a.example.com", "https://b.example.com"},
+		Scopes:           []string{"tickets:read", "comments:write"},
 	}
 	clone := original.Clone()
 	assert.Equal(t, original, clone)
 
 	clone.AllowedResources[0] = "https://changed.example.com"
 	clone.Claim.Value = "changed"
+	clone.Scopes[0] = "changed"
 
 	assert.Equal(t, "https://a.example.com", original.AllowedResources[0])
+	assert.Equal(t, "tickets:read", original.Scopes[0])
 	assert.Equal(t, "db", original.Claim.Value)
 }
 
@@ -2155,6 +2158,89 @@ func TestValidateJWTBearerSubjectBindings_Claims(t *testing.T) {
 			policy := &JWTBearerGrantPolicy{
 				MaxAssertionAge: "1h", SubjectBindings: tt.bindings, AcceptedAssertionTypes: tt.types,
 			}
+			withTestWAGTenancy(policy)
+			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: policy}, testIssuer, nil)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestValidateJWTBearerSubjectBindings_Scopes(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://api.example.com/resource"
+	scoped := []JWTBearerSubjectBinding{{
+		Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "db"},
+		AllowedResources: []string{resource},
+		Scopes:           []string{"tickets:read"},
+	}}
+	subjectScoped := []JWTBearerSubjectBinding{{
+		Subject: "agent", AllowedResources: []string{resource}, Scopes: []string{"tickets:read"},
+	}}
+	unscoped := []JWTBearerSubjectBinding{{Subject: "agent", AllowedResources: []string{resource}}}
+	wantErr := `issuer_url "` + testExternalIssuer +
+		`": jwt_bearer_grant.subject_bindings with scopes require accepted_assertion_types [wag]`
+	tests := []struct {
+		name     string
+		types    []JWTBearerAssertionType
+		bindings []JWTBearerSubjectBinding
+		wantErr  string
+	}{
+		{name: "scopes with unset types", bindings: subjectScoped, wantErr: wantErr},
+		{
+			name:     "scopes with jwt_bearer",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer},
+			bindings: subjectScoped,
+			wantErr:  wantErr,
+		},
+		{
+			name:     "scopes with id_jag",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeIDJAG},
+			bindings: subjectScoped,
+			wantErr:  wantErr,
+		},
+		{
+			name:     "scopes with jwt_bearer and wag",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeWAG},
+			bindings: subjectScoped,
+			wantErr:  wantErr,
+		},
+		{
+			name:  "scopes on a later binding with id_jag",
+			types: []JWTBearerAssertionType{JWTBearerAssertionTypeIDJAG},
+			bindings: []JWTBearerSubjectBinding{
+				unscoped[0], {Subject: "other", AllowedResources: []string{resource}, Scopes: []string{"a"}},
+			},
+			wantErr: wantErr,
+		},
+		{
+			name:     "no scopes with id_jag",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeIDJAG},
+			bindings: unscoped,
+		},
+		{
+			name:     "scopes on a subject binding with wag",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+			bindings: subjectScoped,
+		},
+		{
+			name:     "scopes on a claim binding with wag",
+			types:    []JWTBearerAssertionType{JWTBearerAssertionTypeWAG},
+			bindings: scoped,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			policy := &JWTBearerGrantPolicy{
+				MaxAssertionAge: "1h", SubjectBindings: tt.bindings, AcceptedAssertionTypes: tt.types,
+			}
+			// A policy with wag must declare its tenancy, so only the scope
+			// rule under test can refuse a row.
 			withTestWAGTenancy(policy)
 			err := validateJWTBearerGrantPolicy(TrustedIssuer{IssuerURL: testExternalIssuer, JWTBearerGrant: policy}, testIssuer, nil)
 			if tt.wantErr == "" {

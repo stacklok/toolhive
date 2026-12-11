@@ -654,6 +654,49 @@ spec:
           - 'permit(principal, action, resource);'
 ```
 
+**Callback URLs with multiple upstream IDPs**: each upstream provider returns
+the browser to the callback route its redirect URI points at on the embedded
+auth server. When `redirectUri` is not set, every provider uses
+`{resourceUrl}/oauth/callback`; a provider can have a route of its own with
+`redirectUri: {resourceUrl}/oauth/callback/{name}`. Register the URI at the
+provider's IdP. A response that arrives on another provider's route, or whose
+`iss` names another IdP, is refused with HTTP 400. Providers that share a route
+can only be told apart by the RFC 9207 `iss` parameter, so give each provider
+whose IdP does not send `iss` a route of its own: an OAuth 2.0 provider without
+`oauth2Config.issuer` (GitHub, for example), or an OIDC provider whose IdP does
+not advertise `authorization_response_iss_parameter_supported`. Set `issuer` on
+an OAuth 2.0 provider only when its IdP sends `iss` in every authorization
+response, exactly as the IdP sends it (no trailing slash unless the IdP sends
+one). Separate routes assume each IdP matches the redirect URI exactly; an IdP
+that also accepts longer URIs or paths below the registered one (GitHub does)
+can answer on another provider's route, which only `iss` can then catch. The auth server logs every provider's redirect URI once at startup,
+and a WARN for each provider whose responses it cannot tell apart from another
+provider's, naming the redirect URI to register instead. A later release will
+refuse those layouts and default every provider after the first to its own
+route.
+
+> **Upgrading a multi-provider deployment.** Defaults do not change, so no
+> redirect URI needs registering again. After the upgrade:
+>
+> - If Google (or another IdP) is both the OIDC sign-in provider and an OAuth
+>   2.0 provider, for example for Drive or Gmail scopes, the OAuth 2.0 one
+>   keeps working when its `tokenEndpoint` is the token endpoint the OIDC
+>   provider discovers (`https://oauth2.googleapis.com/token`). With another
+>   token endpoint, set `issuer` on it to the IdP's issuer
+>   (`https://accounts.google.com`); otherwise every login through it fails
+>   with HTTP 400, because the IdP's `iss` names the other provider. The same
+>   applies to two clients in one Keycloak realm.
+> - A provider whose IdP advertises `iss` support, or an OAuth 2.0 provider
+>   with `issuer` set, must send `iss`; a response without it gets HTTP 400.
+> - An ingress with an exact-path `/oauth/callback` rule must pass
+>   `/oauth/callback/{name}` through for providers given their own route.
+> - A `redirectUri` that names a per-provider route followed by a slash (with
+>   two or more providers), or an OAuth 2.0 `issuer` that is not a valid URL or has a query or fragment, puts the VirtualMCPServer in
+>   phase `Failed` with an `AuthServerConfigInvalid` condition naming the
+>   provider, and `Ready` turns `False`. The existing Deployment keeps running
+>   on the previous configuration until the spec is fixed.
+> - Act on the startup WARNs before the release that refuses those layouts.
+
 **Which token's claims a policy sees**: Cedar reads the primary upstream
 provider's *access token*. Claims that token asserts always win. Providers
 routinely split what they assert across their two tokens — `email` and group

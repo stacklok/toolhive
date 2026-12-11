@@ -26,6 +26,7 @@ import (
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1/v1beta1test"
 	coremcp "github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/test/e2e"
 	"github.com/stacklok/toolhive/test/e2e/images"
 )
@@ -294,7 +295,7 @@ var _ = ginkgo.Describe("VirtualMCPServer Redis-Backed Session Sharing", func() 
 			gomega.Expect(toolsA).NotTo(gomega.BeEmpty(), "pod A must return tools")
 
 			ginkgo.By("Verifying pod A stored backend session IDs in Redis")
-			backendIDsBeforeRestore, err := readRedisSessionBackendIDs(redisName, "thv:vmcp:e2e:", sessionID)
+			backendIDsBeforeRestore, err := readRedisSessionBackendIDs(redisName, vmcpSessionKeyPrefix("thv:vmcp:e2e:", vmcpName), sessionID)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(backendIDsBeforeRestore).NotTo(gomega.BeEmpty(),
 				"pod A must have written per-backend session IDs to Redis so pod B can use them as hints")
@@ -306,7 +307,7 @@ var _ = ginkgo.Describe("VirtualMCPServer Redis-Backed Session Sharing", func() 
 			gomega.Expect(toolsB).NotTo(gomega.BeEmpty(), "pod B must return tools via Redis-reconstructed session")
 
 			ginkgo.By("Verifying backend session IDs in Redis are the same hints pod B received")
-			backendIDsAfterRestore, err := readRedisSessionBackendIDs(redisName, "thv:vmcp:e2e:", sessionID)
+			backendIDsAfterRestore, err := readRedisSessionBackendIDs(redisName, vmcpSessionKeyPrefix("thv:vmcp:e2e:", vmcpName), sessionID)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(backendIDsAfterRestore).To(gomega.Equal(backendIDsBeforeRestore),
 				"RestoreSession must not overwrite the backend session IDs stored by pod A — "+
@@ -1138,3 +1139,12 @@ var _ = ginkgo.Describe("VirtualMCPServer Redis-Backed Session Sharing", func() 
 		})
 	})
 })
+
+// vmcpSessionKeyPrefix is the Redis key prefix the operator gives the session
+// records of the VirtualMCPServer vmcpName in defaultNamespace when its
+// spec.sessionStorage.keyPrefix is base.
+func vmcpSessionKeyPrefix(base, vmcpName string) string {
+	prefix, err := runner.ScopedSessionKeyPrefix(base, runner.SessionKeyKindVirtualMCPServer, defaultNamespace, vmcpName)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	return prefix
+}

@@ -105,6 +105,10 @@ type BackendTarget struct {
 	// (list, call, health-check). Nil when no headers are configured.
 	HeaderForward *HeaderForwardConfig
 
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
+
 	// Metadata stores additional backend-specific information.
 	Metadata map[string]string
 }
@@ -375,8 +379,43 @@ type Backend struct {
 	// spec.headerForward. Nil when the entry has no header forwarding configured.
 	HeaderForward *HeaderForwardConfig
 
+	// ListExclusions names the list kinds vMCP must not request from this
+	// backend. The zero value excludes nothing. See ListExclusions.
+	ListExclusions ListExclusions
+
 	// Metadata stores additional backend information.
 	Metadata map[string]string
+}
+
+// ListExclusions opts individual MCP list kinds out of enumeration for one
+// backend. Each true field stops vMCP from sending the matching list request
+// (tools/list, prompts/list, resources/list, resources/templates/list), so the
+// kind contributes no descriptors and no routes from that backend. The zero
+// value excludes nothing: vMCP lists every kind the backend advertises.
+//
+// The exclusion applies before the outbound request, on every enumeration
+// path: per-request capability listing (Legacy and Modern), persistent Legacy
+// session initialization, and health checks. Protocol negotiation, outbound
+// credentials, and authorization are unaffected.
+//
+// Resources and ResourceTemplates are independent even though both depend on
+// the backend's resources capability.
+//
+// A persistent Legacy session lists capabilities once, when it opens. After an
+// exclusion changes, clients must reconnect already-open sessions to drop list
+// entries discovered before the change.
+type ListExclusions struct {
+	// Tools stops vMCP from sending tools/list to the backend.
+	Tools bool
+
+	// Prompts stops vMCP from sending prompts/list to the backend.
+	Prompts bool
+
+	// Resources stops vMCP from sending resources/list to the backend.
+	Resources bool
+
+	// ResourceTemplates stops vMCP from sending resources/templates/list to the backend.
+	ResourceTemplates bool
 }
 
 // Tool represents an MCP tool capability.

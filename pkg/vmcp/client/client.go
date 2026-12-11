@@ -965,7 +965,8 @@ func initializeClient(ctx context.Context, c *client.Client) (*mcp.ServerCapabil
 	return &result.Capabilities, result.ProtocolVersion, nil
 }
 
-// queryTools queries tools from a backend if the server advertises tool support.
+// queryTools queries tools from a backend when supported is true (the server
+// advertises tools and the backend does not exclude them; see listedKinds).
 // It follows MCP pagination cursors so backends that paginate (mcpcompat
 // paginates at DefaultPageSize=1000) contribute their complete tool set rather
 // than only the first page.
@@ -985,12 +986,12 @@ func queryTools(ctx context.Context, c *client.Client, supported bool, backendID
 		}
 		return &mcp.ListToolsResult{Tools: tools}, nil
 	}
-	slog.Debug("backend does not advertise tools capability, skipping tools query", "backend", backendID)
+	slog.Debug("tools not advertised by backend or excluded, skipping tools query", "backend", backendID)
 	return &mcp.ListToolsResult{Tools: []mcp.Tool{}}, nil
 }
 
-// queryResources queries resources from a backend if the server advertises
-// resource support. It follows MCP pagination cursors (see queryTools).
+// queryResources queries resources from a backend when supported is true (see
+// listedKinds). It follows MCP pagination cursors (see queryTools).
 func queryResources(ctx context.Context, c *client.Client, supported bool, backendID string) (*mcp.ListResourcesResult, error) {
 	if supported {
 		resources, err := pagination.ListAll(ctx, func(ctx context.Context, cursor mcp.Cursor) ([]mcp.Resource, mcp.Cursor, error) {
@@ -1012,14 +1013,15 @@ func queryResources(ctx context.Context, c *client.Client, supported bool, backe
 		}
 		return &mcp.ListResourcesResult{Resources: resources}, nil
 	}
-	slog.Debug("backend does not advertise resources capability, skipping resources query", "backend", backendID)
+	slog.Debug("resources not advertised by backend or excluded, skipping resources query", "backend", backendID)
 	return &mcp.ListResourcesResult{Resources: []mcp.Resource{}}, nil
 }
 
-// queryResourceTemplates queries resource templates from a backend if the server
-// advertises resource support. Resource templates are gated on the same
+// queryResourceTemplates queries resource templates from a backend when
+// supported is true (see listedKinds). Resource templates depend on the same
 // serverCaps.Resources advertisement as plain resources (there is no separate
-// capability flag for templates). It follows MCP pagination cursors (see queryTools).
+// capability flag for templates), but each kind has its own exclusion. It
+// follows MCP pagination cursors (see queryTools).
 func queryResourceTemplates(
 	ctx context.Context, c *client.Client, supported bool, backendID string,
 ) (*mcp.ListResourceTemplatesResult, error) {
@@ -1048,12 +1050,13 @@ func queryResourceTemplates(
 		}
 		return &mcp.ListResourceTemplatesResult{ResourceTemplates: templates}, nil
 	}
-	slog.Debug("backend does not advertise resources capability, skipping resource templates query", "backend", backendID)
+	slog.Debug("resource templates not advertised by backend or excluded, skipping resource templates query",
+		"backend", backendID)
 	return &mcp.ListResourceTemplatesResult{ResourceTemplates: []mcp.ResourceTemplate{}}, nil
 }
 
-// queryPrompts queries prompts from a backend if the server advertises prompt
-// support. It follows MCP pagination cursors (see queryTools).
+// queryPrompts queries prompts from a backend when supported is true (see
+// listedKinds). It follows MCP pagination cursors (see queryTools).
 func queryPrompts(ctx context.Context, c *client.Client, supported bool, backendID string) (*mcp.ListPromptsResult, error) {
 	if supported {
 		prompts, err := pagination.ListAll(ctx, func(ctx context.Context, cursor mcp.Cursor) ([]mcp.Prompt, mcp.Cursor, error) {
@@ -1075,8 +1078,34 @@ func queryPrompts(ctx context.Context, c *client.Client, supported bool, backend
 		}
 		return &mcp.ListPromptsResult{Prompts: prompts}, nil
 	}
-	slog.Debug("backend does not advertise prompts capability, skipping prompts query", "backend", backendID)
+	slog.Debug("prompts not advertised by backend or excluded, skipping prompts query", "backend", backendID)
 	return &mcp.ListPromptsResult{Prompts: []mcp.Prompt{}}, nil
+}
+
+// listKinds reports which list kinds to request from one backend.
+type listKinds struct {
+	tools             bool
+	resources         bool
+	resourceTemplates bool
+	prompts           bool
+}
+
+// listedKinds decides which list kinds to request from a backend: each kind the
+// server advertises, minus the kinds target.ListExclusions excludes. Resource
+// templates depend on the resources capability but have their own exclusion.
+// caps may be nil (a Modern backend that rejected server/discover), in which
+// case nothing is listed.
+func listedKinds(caps *mcp.ServerCapabilities, target *vmcp.BackendTarget) listKinds {
+	if caps == nil {
+		return listKinds{}
+	}
+	ex := target.ListExclusions
+	return listKinds{
+		tools:             caps.Tools != nil && !ex.Tools,
+		resources:         caps.Resources != nil && !ex.Resources,
+		resourceTemplates: caps.Resources != nil && !ex.ResourceTemplates,
+		prompts:           caps.Prompts != nil && !ex.Prompts,
+	}
 }
 
 // cachedRevision returns the cached MCP revision for a backend. The second
@@ -1292,8 +1321,10 @@ func (h *httpBackendClient) modernEnumerate(
 	defer hc.CloseIdleConnections()
 	endpoint := target.BaseURL
 
+	want := listedKinds(caps, target)
+
 	var tools []mcp.Tool
-	if caps != nil && caps.Tools != nil {
+	if want.tools {
 		tools, err = modernListAll[mcp.Tool](ctx, hc, endpoint, "tools/list", "tools", target.WorkloadName)
 		if err != nil {
 			return nil, wrapBackendError(err, target.WorkloadID, "list tools")
@@ -1306,8 +1337,7 @@ func (h *httpBackendClient) modernEnumerate(
 	var skipped bool
 
 	var resources []mcp.Resource
-	var templates []mcp.ResourceTemplate
-	if caps != nil && caps.Resources != nil {
+	if want.resources {
 		resources, skipped, err = modernListOptional[mcp.Resource](
 			ctx, hc, endpoint, "resources/list", "resources", target.WorkloadName, true,
 		)
@@ -1317,10 +1347,13 @@ func (h *httpBackendClient) modernEnumerate(
 		if skipped {
 			unavailable = append(unavailable, "resources/list")
 		}
+	}
 
-		// Resource templates share the resources capability flag. A backend that
-		// does not implement resources/templates/list (-32601) degrades to an
-		// empty template list, mirroring the Legacy queryResourceTemplates path.
+	var templates []mcp.ResourceTemplate
+	if want.resourceTemplates {
+		// A backend that does not implement resources/templates/list (-32601)
+		// degrades to an empty template list, mirroring the Legacy
+		// queryResourceTemplates path.
 		templates, skipped, err = modernListOptional[mcp.ResourceTemplate](
 			ctx, hc, endpoint, "resources/templates/list", "resourceTemplates", target.WorkloadName, true,
 		)
@@ -1333,7 +1366,7 @@ func (h *httpBackendClient) modernEnumerate(
 	}
 
 	var prompts []mcp.Prompt
-	if caps != nil && caps.Prompts != nil {
+	if want.prompts {
 		prompts, skipped, err = modernListOptional[mcp.Prompt](
 			ctx, hc, endpoint, "prompts/list", "prompts", target.WorkloadName, true,
 		)
@@ -1639,25 +1672,25 @@ func (h *httpBackendClient) legacyListCapabilities(
 		"resources", serverCaps.Resources != nil,
 		"prompts", serverCaps.Prompts != nil)
 
-	// Query each capability type based on server advertisement
+	// Query each kind the server advertises and the backend does not exclude.
 	// Check for nil BEFORE passing to functions to avoid interface{} nil pointer issues
-	toolsResp, err := queryTools(ctx, c, serverCaps.Tools != nil, target.WorkloadID)
+	want := listedKinds(serverCaps, target)
+	toolsResp, err := queryTools(ctx, c, want.tools, target.WorkloadID)
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "list tools")
 	}
 
-	resourcesResp, err := queryResources(ctx, c, serverCaps.Resources != nil, target.WorkloadID)
+	resourcesResp, err := queryResources(ctx, c, want.resources, target.WorkloadID)
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "list resources")
 	}
 
-	// Resource templates share the same server capability advertisement as resources.
-	resourceTemplatesResp, err := queryResourceTemplates(ctx, c, serverCaps.Resources != nil, target.WorkloadID)
+	resourceTemplatesResp, err := queryResourceTemplates(ctx, c, want.resourceTemplates, target.WorkloadID)
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "list resource templates")
 	}
 
-	promptsResp, err := queryPrompts(ctx, c, serverCaps.Prompts != nil, target.WorkloadID)
+	promptsResp, err := queryPrompts(ctx, c, want.prompts, target.WorkloadID)
 	if err != nil {
 		return nil, wrapBackendError(err, target.WorkloadID, "list prompts")
 	}

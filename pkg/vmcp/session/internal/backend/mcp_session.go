@@ -767,7 +767,9 @@ func createMCPClient(
 }
 
 // initAndQueryCapabilities runs the MCP Initialize handshake then discovers
-// all capabilities (tools, resources, prompts) from the backend.
+// the capabilities (tools, resources, prompts) the backend advertises, skipping
+// any kind target.ListExclusions excludes. Resource templates are not listed
+// here, so ListExclusions.ResourceTemplates has nothing to gate on this path.
 func initAndQueryCapabilities(
 	ctx context.Context,
 	c *mcpclient.Client,
@@ -789,7 +791,7 @@ func initAndQueryCapabilities(
 	serverCaps := result.Capabilities
 	caps := &vmcp.CapabilityList{}
 
-	if serverCaps.Tools != nil {
+	if serverCaps.Tools != nil && !target.ListExclusions.Tools {
 		tools, err := queryBackendTools(ctx, c, target)
 		if err != nil {
 			return nil, err
@@ -797,7 +799,7 @@ func initAndQueryCapabilities(
 		caps.Tools = tools
 	}
 
-	if serverCaps.Resources != nil {
+	if serverCaps.Resources != nil && !target.ListExclusions.Resources {
 		resources, err := queryBackendResources(ctx, c, target)
 		if err != nil {
 			return nil, err
@@ -805,7 +807,7 @@ func initAndQueryCapabilities(
 		caps.Resources = resources
 	}
 
-	if serverCaps.Prompts != nil {
+	if serverCaps.Prompts != nil && !target.ListExclusions.Prompts {
 		prompts, err := queryBackendPrompts(ctx, c, target)
 		if err != nil {
 			return nil, err

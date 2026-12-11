@@ -511,22 +511,13 @@ func (m *Monitor) performHealthCheck(ctx context.Context, backend *vmcp.Backend)
 		return
 	}
 
-	// Create BackendTarget from Backend. Carry CA bundle and header-forward config
-	// so health checks hit the backend with the same TLS trust and header injection
-	// as list/call requests — otherwise a healthy-to-the-monitor backend could fail
-	// for real traffic (or vice versa).
-	target := &vmcp.BackendTarget{
-		WorkloadID:    backend.ID,
-		WorkloadName:  backend.Name,
-		BaseURL:       backend.BaseURL,
-		TransportType: backend.TransportType,
-		CABundlePath:  backend.CABundlePath,
-		CABundleData:  backend.CABundleData,
-		AuthConfig:    backend.AuthConfig,
-		HeaderForward: backend.HeaderForward,
-		HealthStatus:  vmcp.BackendUnknown, // Status is determined by the health check
-		Metadata:      backend.Metadata,
-	}
+	// Build the target through BackendToTarget, as list and call traffic does, so
+	// the probe carries the same per-backend configuration: TLS trust, header
+	// injection, and list exclusions. Otherwise a healthy-to-the-monitor backend
+	// could fail for real traffic (or vice versa), and a probe could request a
+	// list kind the backend excludes.
+	target := vmcp.BackendToTarget(backend)
+	target.HealthStatus = vmcp.BackendUnknown // Status is determined by the health check
 
 	// Mark context as health check to bypass authentication
 	// Health checks verify backend availability and should not require user credentials
@@ -1047,8 +1038,11 @@ func buildConditions(summary Summary, phase vmcp.Phase, configuredBackendCount i
 // credential-less probe and counts as healthy, while the same 401 without an auth
 // config means misconfiguration — so a check loop probing with a stale copy inverts
 // the classification and the backend is dropped from aggregation (#6509).
+// ListExclusions matters because the probe lists capabilities: a loop holding a
+// stale copy would keep requesting kinds the backend now excludes.
 func backendChanged(old, updated vmcp.Backend) bool {
 	return old.BaseURL != updated.BaseURL ||
 		old.TransportType != updated.TransportType ||
-		!reflect.DeepEqual(old.AuthConfig, updated.AuthConfig)
+		!reflect.DeepEqual(old.AuthConfig, updated.AuthConfig) ||
+		old.ListExclusions != updated.ListExclusions
 }

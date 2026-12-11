@@ -150,13 +150,15 @@ jobs:
         run: |
           REPO=$(echo "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
           CHART_REF="${REGISTRY}/${REPO}/${CHART_NAME}"
+          SIGNING_CONFIG="${RUNNER_TEMP}/signing-config.json"
+          cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
 
           if [ -n "$CHART_DIGEST" ]; then
             echo "Signing Helm chart by digest: ${CHART_REF}@${CHART_DIGEST}"
-            cosign sign -y "${CHART_REF}@${CHART_DIGEST}"
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "${CHART_REF}@${CHART_DIGEST}"
           else
             echo "Signing Helm chart by tag: ${CHART_REF}:${CHART_VERSION}"
-            cosign sign -y "${CHART_REF}:${CHART_VERSION}"
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "${CHART_REF}:${CHART_VERSION}"
           fi
           echo "Helm chart signed successfully"
 
@@ -188,7 +190,7 @@ jobs:
           echo "helm install my-release oci://${REGISTRY}/${REPO}/${CHART_NAME} --version ${CHART_VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Verify Signature" >> $GITHUB_STEP_SUMMARY
+          echo "### Verify Signature (requires Cosign v3.0.5+)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
           echo "cosign verify ${REGISTRY}/${REPO}/${CHART_NAME}:${CHART_VERSION} \\\\" >> $GITHUB_STEP_SUMMARY

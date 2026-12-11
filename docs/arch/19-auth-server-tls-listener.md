@@ -6,7 +6,7 @@ The embedded OAuth authorization server can serve its routes on a second, TLS-on
 
 SPIFFE X.509-SVID client authentication proves a client's identity with the certificate it presents during the TLS handshake. The server must terminate that TLS connection itself: the client-authentication strategy (`newSPIFFEClientAuthenticationStrategy` in `pkg/authserver/server/spiffe_client_auth.go`) reads the certificate from `r.TLS.PeerCertificates` of the request that reaches the handler. There is no middleware in between, and no forwarded header is trusted.
 
-The MCP proxy port and the vMCP port serve plain HTTP. Everything around them assumes that: MCP client URLs, `Status.URL` on the custom resources, the CLI's workload URLs, Kubernetes probes on `/health`, metrics scrapes, and the runner's own readiness check.
+The MCP proxy port and the vMCP port serve plain HTTP. Everything around them assumes that: MCP client URLs, `Status.URL` on the custom resources, the CLI's workload URLs, Kubernetes probes (`/health`, and `/readyz` on vMCP), metrics scrapes, and the runner's own readiness check.
 
 The TLS listener gives the token endpoint mutual TLS without changing any of that:
 
@@ -23,7 +23,7 @@ graph LR
     subgraph Pod["Proxy runner or vMCP pod"]
         subgraph Plain["Plain HTTP: proxyPort (default 8080) or 4483 for vMCP"]
             MCP["MCP endpoint + middleware"]
-            Health["/health, /readyz"]
+            Health["/health (vMCP also /readyz)"]
             PRM["/.well-known/oauth-protected-resource"]
             ASPlain["Auth server routes<br/>discovery, JWKS, /oauth/*"]
         end
@@ -65,7 +65,7 @@ The plain port serves the same auth server routes, mounted by the proxy runner a
 
 **A sidecar or service mesh terminating mTLS and forwarding the certificate in a header** (`X-Forwarded-Client-Cert`). ToolHive would have to trust a request header for client identity. Anyone who could reach the pod without going through the proxy could then claim any SPIFFE ID.
 
-**JWT-SVID only.** JWT-SVID client authentication works over plain HTTP and is supported. But a JWT-SVID is a bearer credential: a captured assertion can be replayed until it expires (see [SPIFFE Association Declarations](18-spiffe-association-declarations.md#jwt-svid-client-authentication)). X.509-SVID authentication keeps proof of possession, because the client must hold the private key during the handshake.
+**JWT-SVID only.** JWT-SVID client authentication works over plain HTTP and is supported. But a JWT-SVID is a bearer credential: a captured assertion can be replayed until it expires (see [SPIFFE Association Declarations](18-spiffe-association-declarations.md#known-limitation-jwt-svid-replay)). X.509-SVID authentication keeps proof of possession, because the client must hold the private key during the handshake.
 
 ## Design choices
 
@@ -105,7 +105,7 @@ This startup check is the real guard. Start order is a backstop: the TLS listene
 
 ### Ownership: `EmbeddedAuthServer` runs the listener
 
-`EmbeddedAuthServer` owns the listener. The proxy runner and `vmcp serve` only call `Start` and `Close`. Both binaries get identical behaviour, and any other code embedding `EmbeddedAuthServer` with a config that enables the listener gets it automatically instead of silently getting no TLS.
+`EmbeddedAuthServer` owns the listener. The proxy runner and `vmcp serve` only call `Start` and `Close`. Both binaries get identical behaviour. Any other code that embeds `EmbeddedAuthServer` gets the same listener by passing `WithListenerHost` and calling `Start`. Construction fails when the config enables the listener and no host was given. An embedder that never calls `Start` runs no listener.
 
 ### Plain-port confidential clients
 
@@ -122,17 +122,17 @@ const TLSListenerPort = 8443
 
 // WithListenerHost sets the address the TLS listener binds. Callers pass the
 // same host as their MCP listener. There is no default.
-func WithListenerHost(host string) Option
+func WithListenerHost(host string) EmbeddedAuthServerOption
 
 // NewEmbeddedAuthServer creates the auth server. When cfg.TLSListener is set
 // it also loads the key pair and runs the issuer checks, so a bad certificate
-// fails before anything starts.
-func NewEmbeddedAuthServer(ctx context.Context, cfg *authserver.RunConfig, opts ...Option) (*EmbeddedAuthServer, error)
+// fails before anything starts. It also fails when cfg.TLSListener is set and
+// no host was given with WithListenerHost.
+func NewEmbeddedAuthServer(ctx context.Context, cfg *authserver.RunConfig, opts ...EmbeddedAuthServerOption) (*EmbeddedAuthServer, error)
 
 // Start binds Host:TLSListenerPort synchronously and serves in a goroutine.
-// No-op when cfg.TLSListener is nil. Returns an error when cfg.TLSListener is
-// set but no host was given with WithListenerHost. A bind failure is returned,
-// never retried on another port.
+// No-op when cfg.TLSListener is nil. Repeats the missing-host check as a
+// backstop. A bind failure is returned, never retried on another port.
 func (e *EmbeddedAuthServer) Start() error
 
 // Close stops the TLS listener with its own timeout and then closes storage
@@ -148,7 +148,7 @@ func (c *RunConfig) HasSPIFFEX509ClientAuth() bool
 
 `WithListenerHost` exists because the bind address belongs to the process (the runner's host, vMCP's `--host`), not to the auth server config. There is deliberately no default. A silent loopback default would bind 8443 where the Kubernetes Service cannot reach it, and the problem would only show up later as X.509 clients timing out. Binding every interface by default would be the opposite mistake for an embedder.
 
-Inside the package, an unexported listener type holds the `http.Server`, the `net.Listener`, the key-pair cache and the CA-hint cache. Its handler is `Routes()` on an `http.ServeMux`. For the CA hint it needs the live X.509 bundle source, which `authserver.Server` exposes through an accessor together with the trust domains that enable `spiffe_x509`.
+Inside the package, an unexported listener type holds the `http.Server`, the `net.Listener`, the key-pair cache and the CA-hint cache. Its handler is `Routes()` on an `http.ServeMux`. For the CA hint it reads the live X.509 authorities of the trust domains that enable `spiffe_x509` through `authserver.SPIFFEX509Authorities`.
 
 The `http.Server` uses the same timeouts as the diagnostics listener, because the token endpoint has no long-lived streams. Request bodies are capped by `EmbeddedAuthServer.Handler()`. `ErrorLog` goes to `slog` at debug level, so failed handshakes from port scanners and misconfigured clients do not flood stderr.
 
@@ -180,7 +180,7 @@ The listener caches the key pair and picks up new files without a restart:
 1. `NewEmbeddedAuthServer` loads the pair and fails if it cannot. It records a SHA-256 hash over the contents of both files.
 2. On each handshake, `GetCertificate` returns the cached pair.
 3. At most once every 30 seconds, the listener re-reads both files and hashes them. If the hash differs from the one recorded at the last successful load, it tries to reload.
-4. If the reload fails, for example because the certificate has been replaced but the key has not yet, it keeps serving the last good pair and logs a warning. It also records the failed hash, so it logs and retries once per file change rather than on every check.
+4. If the reload fails, for example because the certificate has been replaced but the key has not yet, it keeps serving the last good pair and logs a warning. When the files read fine but do not parse as a pair, it records the failed hash, so it logs and retries once per distinct file content rather than on every check. When a file cannot be read at all, nothing is recorded and a warning is logged on every 30-second check until the files can be read.
 
 Hashing the contents is exact and cheap for two small files. Modification time and size can miss a change, or report one that did not happen. Any stat-based shortcut must use `os.Stat`, which follows kubelet's `..data` symlink, and never `os.Lstat`, which sees a symlink that does not change.
 
@@ -254,7 +254,7 @@ embeddedAuthServer:
       key: tls.key
 ```
 
-`certificateSecretRef` and `privateKeySecretRef` are required. `EmbeddedAuthServerConfig.ValidateTLSListener` rejects a listener with a missing Secret reference, and rejects an `inboundGrants.spiffeClientAuth` association that enables `spiffe_x509` when `tlsListener` is not set. The operator has no admission webhook, so this runs when `MCPExternalAuthConfig` and `VirtualMCPServer` are reconciled, not in the API server. The `spiffe_x509` rule is Go-only, with no CEL mirror: the natural CEL expression is a nested `exists()` over two unbounded arrays, which exceeds the API server's CEL cost budget. `spiffeTrustDomains` alone does not require a listener; only a `spiffe_x509` association does.
+`certificateSecretRef` and `privateKeySecretRef` are required. `EmbeddedAuthServerConfig.ValidateTLSListener` rejects a listener with a missing Secret reference or an empty name or key, and rejects an `inboundGrants.spiffeClientAuth` association that enables `spiffe_x509` when `tlsListener` is not set. The operator has no admission webhook, so this runs when `MCPExternalAuthConfig` and `VirtualMCPServer` are reconciled, not in the API server. The `spiffe_x509` rule is Go-only, with no CEL mirror: the natural CEL expression is a nested `exists()` over `spiffeClientAuth[].methods`, whose estimated cost exceeded the API server's CEL cost budget. `spiffeTrustDomains` alone does not require a listener; only a `spiffe_x509` association does.
 
 `BuildAuthServerRunConfig` (`cmd/thv-operator/pkg/controllerutil/authserver.go`) sets `TLSListener` to the mounted file paths under `/etc/toolhive/authserver/tls`. `validateDelegateClientsAndTrustedIssuers` validates a trimmed copy of the config and copies `TLSListener` into it, so the "`spiffe_x509` requires `TLSListener`" rule sees the listener.
 
@@ -262,7 +262,7 @@ embeddedAuthServer:
 
 ### Detecting the listener
 
-`controllerutil.TLSListenerEnabled` reports whether an `EmbeddedAuthServerConfig` enables the listener, based on the spec alone. MCPServer and MCPRemoteProxy reference their auth config by name, so their reconcilers resolve the flag once per reconcile: `EmbeddedAuthServerConfigName` picks the referenced config and `GetExternalAuthConfigByName` fetches it. The flag is passed to the Deployment builder, the Service builder and both drift checks. VirtualMCPServer reads its inline `spec.authServerConfig` directly.
+`controllerutil.TLSListenerEnabled` reports whether an `EmbeddedAuthServerConfig` enables the listener, based on the spec alone. MCPServer and MCPRemoteProxy reference their auth config by name, so each reconcile step that needs the flag (the Deployment and Service builders and both drift checks) calls `controllerutil.ResolveTLSListenerEnabled`. It uses `EmbeddedAuthServerConfigName` to pick the referenced config and `GetExternalAuthConfigByName` to fetch it, and returns false without an error when nothing is referenced, the config is not an embedded auth server, or it does not exist. A change between two reads is corrected on the next reconcile. VirtualMCPServer reads its inline `spec.authServerConfig` directly.
 
 The lookup deliberately does not reuse `GenerateAuthServerConfigByName`, which also validates CA bundles. A CA-bundle problem should not stop the Service from being reconciled.
 
@@ -288,7 +288,7 @@ All probes use plain HTTP on the `http` port, whether or not the listener is ena
 
 ### Drift detection
 
-The drift checks for Deployments and Services compare the full port list through one shared helper. It compares a projection of each port, in order: name, port, target port, protocol and appProtocol. Container ports use the same projection.
+The drift checks use two shared helpers in `controllerutil`, `ServicePortsDrifted` and `ContainerPortsDrifted`. They check that every port the operator renders is present and correct, and that no port the operator owns (`http`, `https-auth`) is left over after the listener is turned off. Service ports are matched by name and compared on port, target port, protocol and, when the operator sets one, appProtocol. Container ports are matched by number and protocol, so a name changed through `podTemplateSpec` is not drift. Extra ports, port order and the API-assigned `NodePort` never trigger an update by themselves.
 
 Whole `ServicePort` structs are not compared. VirtualMCPServer supports `NodePort` and `LoadBalancer` Services, for which the API server fills in `NodePort`. A full comparison would always see a difference and update the Service on every reconcile.
 
@@ -302,7 +302,7 @@ The certificate and key are mounted from one projected volume, `authserver-tls-l
 
 - When both refs name the same Secret, the volume has one `secret` source with two items. When they name different Secrets, it has two `secret` sources with one item each.
 - The volume is mounted as a directory, not as individual files with `subPath`. Kubelet updates Secret-backed volumes in place through a `..data` symlink swap, but never updates files mounted with `subPath`. Without a directory mount, a rotated certificate would never reach the pod.
-- `projected.defaultMode` is `0400`. The proxy pods run with `fsGroup: 1000` (`pkg/container/kubernetes/security.go`), so kubelet makes the files `0440` owned by `root:1000`, readable by the non-root runner, the same as the signing-key volumes.
+- `projected.defaultMode` is `0400`. On Kubernetes the proxy pods run with `fsGroup: 1000` (`pkg/container/kubernetes/security.go`), so kubelet makes the files `0440` owned by `root:1000`, readable by the non-root runner, the same as the signing-key volumes. On OpenShift the security context constraint assigns the fsGroup instead.
 
 The recommended setup is a single `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`, referenced by both refs. That is what cert-manager and most rotators produce, and both files change in one kubelet update. Split Secrets are supported; the listener's keep-last-good reload covers the window where only one has changed.
 
@@ -312,7 +312,7 @@ Expect about one to two minutes between a Secret update and the new certificate 
 
 - `certificateSecretRef` and `privateKeySecretRef` are required by the schema.
 - `spiffe_x509` requires `tlsListener` (Go check, see [CRD](#crd)).
-- For MCPServer and MCPRemoteProxy with `tlsListener` set, the proxy port must not be 8443. The check runs once per RunConfig build, after all auth options are applied, so it covers both `externalAuthConfigRef` and `authServerRef`. It returns `InvalidEmbeddedAuthServerConfigError`, which the reconcilers treat as terminal: they set a condition and stop instead of retrying with backoff. Changing the port lets the workload recover.
+- For MCPServer and MCPRemoteProxy with `tlsListener` set, the proxy port must not be 8443. The check runs once per RunConfig build, before the auth options are applied. It resolves the referenced config with `EmbeddedAuthServerConfigName`, where `authServerRef` takes precedence over `externalAuthConfigRef`, so it covers both. It fetches the config only when the proxy port is 8443. It returns `InvalidEmbeddedAuthServerConfigError`, which the reconcilers treat as terminal: they set a condition and stop instead of retrying with backoff. Changing the port lets the workload recover.
 - A failed check is reported as a failed status condition on the resource that uses the auth server, not rejected by the API server. `MCPExternalAuthConfig` is reported invalid too, because its validation calls `ValidateTLSListener`.
 - VirtualMCPServer's port is fixed at 4483 and needs no port check. No CRD exposes the diagnostics port, so the operator does not check it; the runtime check in [Fixed port 8443](#fixed-port-8443) covers it.
 
@@ -328,21 +328,21 @@ Because MCP traffic and the token endpoint are on separate ports, a policy can a
 - **Clients outside the cluster, including human-driven MCP clients.** Protected resource metadata sends every MCP client to the configured issuer. `authorizationEndpointBaseUrl` only moves `authorization_endpoint`; the token endpoint, JWKS and dynamic client registration stay on the issuer. A deployment with any clients outside the cluster therefore needs an external issuer on an L4 passthrough path: a Gateway API `TLSRoute` in passthrough mode, ingress-nginx with `ssl-passthrough`, or a `LoadBalancer` Service. The serving certificate must cover the external name.
 - **TLS-terminating ingress.** An ingress that terminates TLS cannot pass the client certificate on in a form ToolHive trusts. It can still front the plain port for MCP traffic and for browser-facing endpoints.
 - **One issuer for all clients.** Tokens carry one `iss`, and JWT-SVID audiences and discovery must all match it. A deployment cannot use the in-cluster name for some clients and an external name for others. If both kinds of client exist, both use the external name, for example with split-horizon DNS. `mtls_endpoint_aliases` (see [Alternatives considered](#alternatives-considered)) would relax this.
-- **Browser flows.** With the issuer on 8443, discovery also puts `authorization_endpoint` on 8443, where browsers may still show a certificate picker (narrowed by the CA hint). Deployments that combine an interactive upstream login with X.509 clients should point both `authorizationEndpointBaseUrl` and each upstream's `redirectUri` at an HTTPS ingress in front of the plain port. That URL is `https`, so it does not need `insecureAllowHTTP`. Setting `redirectUri` explicitly matters because its default depends on how the config was built: the operator defaults it to the resource URL plus `/oauth/callback`, while a hand-written RunConfig that uses upstream DCR gets `issuer + /oauth/callback` from the DCR resolver (`pkg/authserver/runner/dcr_adapter.go`), which would send browsers back to 8443.
+- **Browser flows.** With the issuer on 8443, discovery also puts `authorization_endpoint` on 8443, where browsers may still show a certificate picker (narrowed by the CA hint). Deployments that combine an interactive upstream login with X.509 clients should point both `authorizationEndpointBaseUrl` and each upstream's `redirectUri` at an HTTPS ingress in front of the plain port. That URL is `https`, so it does not need `insecureAllowHTTP`. Setting `redirectUri` explicitly matters because its default depends on how the config was built: the operator defaults it to the resource URL plus `/oauth/callback`, while a hand-written RunConfig that uses upstream DCR gets `issuer + /oauth/callback` from the DCR resolver (`pkg/auth/dcr/resolver.go`, applied through `pkg/authserver/runner/dcr_adapter.go`), which would send browsers back to 8443.
 - **vMCP Service type.** VirtualMCPServer can use a `NodePort` or `LoadBalancer` Service. The `https-auth` port is added to that same Service, so a `LoadBalancer` vMCP also exposes 8443 externally.
 - **Multiple replicas.** Each replica runs its own TLS listener with the same certificate, and the Service balances connections at L4. Auth server state must be shared through Redis, as for any multi-replica auth server ([Auth Server Storage](11-auth-server-storage.md)).
 
 ## Known limitations
 
 - **The plain port accepts client secrets over HTTP.** See [Plain-port confidential clients](#plain-port-confidential-clients).
-- **First-request delay when the pod cannot reach its own issuer.** The proxy's token validator uses the in-process key provider, but on the first validation it still tries OIDC discovery against the issuer (`ensureOIDCDiscovered` in `pkg/auth/token.go`), with up to three attempts of five seconds each plus backoff. If the pod cannot reach its own 8443 URL, or does not trust the serving CA, the first request waits about 15 seconds before the validator falls back to the local keys. Skipping discovery when a key provider is set would remove the delay.
+- **First-request delay when the pod cannot reach its own issuer.** The proxy's token validator uses the in-process key provider, but on the first validation it still tries OIDC discovery against the issuer (`ensureOIDCDiscovered` in `pkg/auth/token.go`), with up to three attempts of five seconds each plus backoff. If the pod cannot reach its own 8443 URL, or does not trust the serving CA, the first request waits up to about 15 seconds when connections hang, for example when a NetworkPolicy drops packets, and less when they fail fast, before the validator falls back to the local keys. Skipping discovery when a key provider is set would remove the delay.
 - **Rotation lag** of about one to two minutes (see [Certificate mount](#certificate-mount)).
 - **Bearer tokens.** Tokens issued on the TLS listener are not bound to the client certificate (RFC 8705 `cnf.x5t#S256` is not implemented).
 - **Gateways that open their own TLS connection.** The client is whichever peer completes the TLS handshake. A gateway that re-originates TLS to port 8443 is authenticated as itself. See [X.509 client authentication](18-spiffe-association-declarations.md#x509-client-authentication).
 
 ## Debugging
 
-With debug logging on in the process that runs the auth server, the listener logs `auth server TLS listener started` with its address, and one line per connection. The line says either that no client certificate was presented or that an unverified client certificate was presented, and in that case it lists the URI SANs, issuer, chain length and expiry. The certificate is unverified at that point because the listener only requests it; verification happens later in client authentication. Only these identity fields are logged, never the certificate. A failed X.509 token request returns a generic `invalid_client`, so these lines show whether the certificate arrived at all. The reasons client authentication rejects a certificate are listed in [Diagnosing client authentication failures](18-spiffe-association-declarations.md#diagnosing-client-authentication-failures).
+With debug logging on in the process that runs the auth server, the listener logs `auth server TLS listener started` with its address. When a `spiffe_x509` association is configured, it also logs one line per connection. The line says either that no client certificate was presented or that an unverified client certificate was presented, and in that case it lists the URI SANs, issuer, chain length and expiry. The certificate is unverified at that point because the listener only requests it; verification happens later in client authentication. Only these identity fields are logged, never the certificate. A failed X.509 token request returns a generic `invalid_client`, so these lines show whether the certificate arrived at all. The reasons client authentication rejects a certificate are listed in [Diagnosing client authentication failures](18-spiffe-association-declarations.md#diagnosing-client-authentication-failures).
 
 ## Related documentation
 

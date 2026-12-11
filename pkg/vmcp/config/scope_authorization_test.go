@@ -134,6 +134,31 @@ func TestValidateScopeAuthorization(t *testing.T) {
 	}
 }
 
+func TestScopeValidationCollectsBasicAndPolicyErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{name: "missing name", change: func(c *Config) { c.Name = "" }, want: "name is required"},
+		{name: "missing group", change: func(c *Config) { c.Group = "" }, want: "group reference is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := scopeTestConfig()
+			tc.change(cfg)
+			cfg.IncomingAuth.ScopeAuthorization.ResponseMode = "unknown"
+			err := NewValidator().Validate(cfg)
+			require.ErrorIs(t, err, vmcp.ErrInvalidConfig)
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorContains(t, err, "incomingAuth.scopeAuthorization")
+			require.ErrorContains(t, err, "response mode")
+		})
+	}
+	require.ErrorIs(t, NewValidator().Validate(nil), vmcp.ErrInvalidConfig)
+}
+
 func TestScopeResponseClientValidation(t *testing.T) {
 	t.Parallel()
 	profiles := make([]ScopeClientProfile, 64)
@@ -235,7 +260,7 @@ func TestScopeAuthorizationConfigValidate(t *testing.T) {
 
 func TestParseScopeResourceURL(t *testing.T) {
 	t.Parallel()
-	for _, resource := range []string{"https://gateway.example/mcp", "http://localhost:8080", "https://[::1]:8443/mcp", "https://gateway.example/a%20b/"} {
+	for _, resource := range []string{"https://gateway.example/mcp", "https://gateway.example", "http://localhost:8080", "https://GATEWAY.example:443/mcp", "https://[::1]:8443/mcp", "https://gateway.example/a%20b/", "https://gateway.example/a..b/.hidden/mcp"} {
 		t.Run(resource, func(t *testing.T) {
 			t.Parallel()
 			parsed, err := ParseScopeResourceURL(resource)
@@ -248,6 +273,18 @@ func TestParseScopeResourceURL(t *testing.T) {
 			t.Parallel()
 			parsed, err := ParseScopeResourceURL(resource)
 			require.ErrorContains(t, err, "canonical HTTP(S)")
+			require.Nil(t, parsed)
+		})
+	}
+	for _, resource := range []string{
+		"https://gateway.example/.", "https://gateway.example/..", "https://gateway.example/a/../mcp",
+		"https://gateway.example/a/./mcp", "https://gateway.example/a/%2e%2e/mcp",
+		"https://gateway.example/%2E/mcp", "https://gateway.example/a%2F..%2Fmcp",
+	} {
+		t.Run("reject dot segments "+resource, func(t *testing.T) {
+			t.Parallel()
+			parsed, err := ParseScopeResourceURL(resource)
+			require.ErrorContains(t, err, "dot path segments")
 			require.Nil(t, parsed)
 		})
 	}

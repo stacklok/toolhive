@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/stacklok/toolhive-core/mcpcompat/mcp"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -132,8 +133,7 @@ func scopeMetadataURL(resource string) (string, error) {
 	return u.String(), nil
 }
 
-// Observe real aggregation sweeps inside the cache so tool calls and cache hits
-// do not repeat diagnostics. The configured names are copied before publication.
+// Observe uncached aggregation sweeps with copied rule names and a single WARN per server instance.
 func withScopeToolDiagnostics(inner aggregator.Aggregator, policy *vmcp.ScopeAuthorizationConfig) aggregator.Aggregator {
 	if inner == nil || policy == nil {
 		return inner
@@ -143,15 +143,8 @@ func withScopeToolDiagnostics(inner aggregator.Aggregator, policy *vmcp.ScopeAut
 
 type scopeToolObserver struct {
 	aggregator.Aggregator
-	names []string
-}
-
-func (a *scopeToolObserver) MergeCapabilities(
-	ctx context.Context, resolved *aggregator.ResolvedCapabilities, registry vmcp.BackendRegistry,
-) (*aggregator.AggregatedCapabilities, error) {
-	result, err := a.Aggregator.MergeCapabilities(ctx, resolved, registry)
-	a.warnMissing(ctx, result, err)
-	return result, err
+	names    []string
+	warnOnce sync.Once
 }
 
 func (a *scopeToolObserver) AggregateCapabilities(
@@ -182,7 +175,9 @@ func (a *scopeToolObserver) warnMissing(ctx context.Context, result *aggregator.
 		}
 	}
 	if len(missing) > 0 {
-		slog.WarnContext(ctx, "configured scope rules are not present in the current aggregated view", "tools", missing,
+		level := slog.LevelDebug
+		a.warnOnce.Do(func() { level = slog.LevelWarn })
+		slog.Log(ctx, level, "configured scope rules are not present in the current aggregated view", "tools", missing,
 			"hint", "check final advertised names and backend availability or caller access")
 	}
 }

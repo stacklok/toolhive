@@ -140,7 +140,7 @@ func TestScopeChallengeMetadataAndDiscovery(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expected, got)
 	}
-	for _, invalid := range []string{"", "opaque-audience", "https://u:p@gateway.example", "https://gateway.example/#x", "https://gateway.example/?x=1"} {
+	for _, invalid := range []string{"", "opaque-audience", "https://u:p@gateway.example", "https://gateway.example/#x", "https://gateway.example/?x=1", "https://gateway.example/a/../mcp", "https://gateway.example/a/%2e/mcp"} {
 		_, err := scopeMetadataURL(invalid)
 		require.Error(t, err)
 	}

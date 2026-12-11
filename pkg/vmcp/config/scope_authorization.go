@@ -78,13 +78,17 @@ func ValidateScopeAuthorization(cfg *Config) error {
 	return nil
 }
 
-// ParseScopeResourceURL validates the canonical gateway resource URL and returns
-// an independently owned URL for transport-specific metadata path construction.
+// ParseScopeResourceURL validates a gateway URL and returns an independently owned URL.
 func ParseScopeResourceURL(resource string) (*url.URL, error) {
 	u, err := url.Parse(resource)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
 		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return nil, fmt.Errorf("scope authorization requires a canonical HTTP(S) gateway resource URL")
+	}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." {
+			return nil, fmt.Errorf("scope authorization resource URL must not contain dot path segments")
+		}
 	}
 	return u, nil
 }

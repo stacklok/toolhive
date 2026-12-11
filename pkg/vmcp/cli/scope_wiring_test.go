@@ -4,8 +4,10 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,4 +171,40 @@ optimizer:
 	require.NoError(t, err)
 	require.Equal(t, 5, reloaded.Optimizer.MaxToolsToReturn)
 	require.Equal(t, "{workload}_", reloaded.Aggregation.ConflictResolutionConfig.PrefixFormat)
+}
+
+//nolint:paralleltest // slog.SetDefault mutates process-global state
+func TestScopeConfigLoadingLogsOnlyDebug(t *testing.T) {
+	validPath := writeScopeConfig(t)
+	invalidPath := filepath.Join(t.TempDir(), "invalid.yaml")
+	require.NoError(t, os.WriteFile(invalidPath, []byte(strings.Replace(scopeWiringYAML,
+		"responseMode: auto", "responseMode: unknown", 1)), 0600))
+	for _, tc := range []struct {
+		name    string
+		flags   ServeConfig
+		wantErr string
+	}{
+		{name: "quick mode", flags: ServeConfig{GroupRef: "backends"}},
+		{name: "file mode", flags: ServeConfig{ConfigPath: validPath}},
+		{name: "missing flags", wantErr: "either --config or --group"},
+		{name: "missing file", flags: ServeConfig{ConfigPath: filepath.Join(t.TempDir(), "missing.yaml")}, wantErr: "configuration loading failed"},
+		{name: "invalid configuration", flags: ServeConfig{ConfigPath: invalidPath}, wantErr: "response mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			previous := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(previous) })
+			cfg, err := loadAndValidateConfig(tc.flags)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.NotNil(t, cfg)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, cfg)
+			}
+			require.NotContains(t, logs.String(), `"level":"INFO"`, "configuration loading must be silent at INFO")
+			require.NotContains(t, logs.String(), `"level":"ERROR"`, "the command caller owns logging returned errors")
+		})
+	}
 }

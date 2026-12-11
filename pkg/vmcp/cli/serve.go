@@ -550,17 +550,11 @@ type embeddingManager interface {
 	Stop(ctx context.Context) error
 }
 
-// injectOptimizerConfig ensures vmcpCfg.Optimizer is non-nil when flag-driven
-// optimizer tiers are active, and starts the TEI container when EnableEmbedding
-// is true. Returns a non-nil cleanup func only when a TEI container was started;
-// the caller must defer it. mgr must be non-nil when cfg.EnableEmbedding is true.
+// injectOptimizerConfig starts TEI when EnableEmbedding is true, using optimizer
+// configuration already resolved by loadAndValidateConfig. It returns cleanup
+// only when TEI starts; callers must defer it. mgr must be non-nil when
+// cfg.EnableEmbedding is true.
 func injectOptimizerConfig(ctx context.Context, cfg ServeConfig, vmcpCfg *config.Config, mgr embeddingManager) (func(), error) {
-	if !cfg.EnableOptimizer && !cfg.EnableEmbedding {
-		return nil, nil
-	}
-	if vmcpCfg.Optimizer == nil {
-		vmcpCfg.Optimizer = &config.OptimizerConfig{}
-	}
 	if !cfg.EnableEmbedding {
 		return nil, nil
 	}
@@ -682,7 +676,6 @@ func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
 	cfg, err := func() (*config.Config, error) {
 		switch {
 		case flags.ConfigPath != "":
-			slog.Info(fmt.Sprintf("Loading configuration from: %s", flags.ConfigPath))
 			return config.NewYAMLLoader(flags.ConfigPath, &env.OSReader{}).Load()
 		case flags.GroupRef != "":
 			return generateQuickModeConfig(flags.GroupRef)
@@ -691,7 +684,6 @@ func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
 		}
 	}()
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to load configuration: %v", err))
 		return nil, fmt.Errorf("configuration loading failed: %w", err)
 	}
 	if (flags.EnableOptimizer || flags.EnableEmbedding) && cfg.Optimizer == nil {
@@ -700,17 +692,10 @@ func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
 
 	validator := config.NewValidator()
 	if err := validator.Validate(cfg); err != nil {
-		slog.Error(fmt.Sprintf("Configuration validation failed: %v", err))
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
 
-	slog.Info("configuration loaded and validated successfully")
-	slog.Info(fmt.Sprintf("  Name: %s", cfg.Name))
-	slog.Info(fmt.Sprintf("  Group: %s", cfg.Group))
-	slog.Info(fmt.Sprintf("  Conflict Resolution: %s", cfg.Aggregation.ConflictResolution))
-	if len(cfg.CompositeTools) > 0 {
-		slog.Info(fmt.Sprintf("  Composite Tools: %d defined", len(cfg.CompositeTools)))
-	}
+	slog.Debug("configuration loaded and validated successfully", "path", flags.ConfigPath, "name", cfg.Name, "group", cfg.Group)
 
 	return cfg, nil
 }

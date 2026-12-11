@@ -324,11 +324,13 @@ hierarchy: in this example `issues.admin` satisfies `issues.write`. Implications
 are transitive, must be acyclic, and never follow naming prefixes automatically.
 Configure only implications guaranteed by your issuer.
 
-After an aggregation refresh, vMCP logs one grouped warning for configured tool
-names absent from the current view. Check prefixes, renames, backend availability,
-and caller access: the view can be filtered by identity or health, so absence does
-not prove a typo. Known pending backends or failed tool listings suppress this
-warning. Cache hits do not repeat it, and the diagnostic does not change
+After an aggregation refresh, vMCP logs at most one grouped warning per server
+instance for configured tool names absent from the current view. Later missing
+views are logged at DEBUG, so different callers and cache refreshes cannot amplify
+WARN output. Check prefixes, renames, backend availability, and caller access:
+the view can be filtered by identity or health, so absence does not prove a typo.
+Known pending backends or failed tool listings suppress the diagnostic without
+consuming the warning. Cache hits stay quiet. The diagnostic does not change
 authorization or fail the deployment.
 
 `oidc.scopes` supplies the scopes advertised in protected-resource metadata and
@@ -344,10 +346,14 @@ challenge requesting `issues.write`; the client can reauthorize and retry with a
 new token containing that scope. These incoming-token requirements do not change
 outgoing backend credentials or forward backend authentication challenges.
 
-Set `oidc.resource` explicitly to the canonical HTTP(S) gateway resource URL,
-without credentials, query, or fragment. Choose a URL your clients can reach;
-an internal URL is valid when those clients can access it. URL validation checks
-syntax, not reachability. There is no audience fallback for this feature.
+Set `oidc.resource` explicitly to the exact external HTTP(S) gateway resource
+identifier used by clients, including the public path when a reverse proxy is
+involved. It must not contain credentials, query, fragment, or decoded `.` or `..`
+path segments. The configured identifier is not automatically normalized; valid
+root URLs, uppercase hosts, and explicit default ports are accepted. Choose a URL
+your clients can reach; an internal URL is valid when those clients can access
+it. URL validation cannot establish reachability or infer the external identifier.
+There is no audience fallback for this feature.
 Authentication metadata and both the HTTP 401 and scope-refusal challenges use
 this same resource, so clients can discover the gateway's authorization server.
 
@@ -433,9 +439,9 @@ profile. Add only client versions whose authentication behavior you have tested.
 Matching is case sensitive. The table accepts at most 64 distinct name/version
 pairs, with each name and version containing 1–128 Unicode characters (code points)
 and not being blank. Runtime client information uses the same bounds.
-`ResourceURL` must be the canonical HTTP(S) gateway resource URL reachable by
-clients, without credentials, query, or fragment. Authentication middleware and a
-protected-resource metadata handler must also be configured. `server.New` wires
+`ResourceURL` has the same exact-identifier and URL-validation requirements as
+`oidc.resource` above. Authentication middleware and a protected-resource
+metadata handler must also be configured. `server.New` wires
 the policy into the core; applications using `core.New` and `server.Serve`
 separately must supply the same policy to both. Composite workflows, optimizer,
 and code mode cannot be combined with this feature.

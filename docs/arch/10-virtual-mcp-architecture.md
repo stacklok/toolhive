@@ -2381,6 +2381,12 @@ token in `Authorization`; `oidc.tokenHeader` must be unset or `Authorization`
 Custom proxy token headers are unsupported because the proxy owns sign-in;
 configurations without scope authorization retain that mode.
 
+The resource must be the exact externally used identifier, including the public
+path behind a reverse proxy. The shared parser rejects decoded `.` and `..` path
+segments without rewriting the configured identifier. Root URLs, uppercase hosts,
+and explicit default ports remain accepted; syntax validation cannot infer the
+external deployment identity or establish client reachability.
+
 The operator exposes the policy at `spec.incomingAuth.scopeAuthorization`. Its
 converter deep-copies the policy and resolves an explicitly configured
 `oidcConfigRef.resourceUrl` into the runtime OIDC resource. Scope authorization
@@ -2394,11 +2400,13 @@ The existing configuration checksum rolls out policy changes through the normal
 deployment path. Optimizer, embedding optimization, enabled code mode, and
 composite tools/references are unsupported while scope authorization is enabled.
 
-After a successful aggregation refresh, a grouped warning identifies configured
-scope keys absent from the current aggregated view. The observer runs inside the
-aggregation cache, so cache hits and tool calls do not repeat the diagnostic.
-Identity or health filtering can explain absent tools; known pending backends or
-failed tool listings suppress the warning. It does not alter authorization or
+After a successful aggregation refresh, the observer emits at most one grouped
+warning per server instance for configured scope keys absent from the current
+aggregated view. Later missing views are logged at DEBUG, bounding WARN volume
+across caller-specific cache keys and invalidations. The observer runs inside the
+aggregation cache, so cache hits stay quiet. Identity or health filtering can
+explain absent tools; known pending backends or failed tool listings suppress the
+diagnostic without consuming the warning. It does not alter authorization or
 mark the operator resource as failed.
 
 ### Scope challenge rendering

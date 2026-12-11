@@ -30,14 +30,8 @@ import (
 //
 // The seam is optimizer-agnostic: it authorizes every capability uniformly by name
 // and has no special handling for the optimizer's meta-tools (find_tool/call_tool).
-// The optimizer-admission integration the HTTP path performs today — call_tool
-// inner-target authorization, find_tool response filtering, and inner-target
-// annotation sourcing — is deliberately NOT in this seam; it is deferred to its own
-// focused PR. Until then the optimizer keeps the HTTP middleware, and the composition
-// root that wires core.New must fail fast (vmcp.ErrInvalidConfig) when Authz is set
-// together with the optimizer, so the combination can never silently route through this
-// seam. That fail-fast lands with the core-enforcement switch in #5442 (#5441 keeps the
-// legacy server.New path, which retains the HTTP authz middleware).
+// The Serve-layer optimizer indexes the identity's ListTools result and dispatches
+// call_tool through CallTool, so the seam authorizes the inner target by its real name.
 type Admission interface {
 	// FilterTools returns the subset of tools the identity may see. Mirrors
 	// pkg/authz authorizedToolIndexes: a per-tool AuthorizeWithJWTClaims(read) using
@@ -206,9 +200,7 @@ func (a *cedarAdmission) FilterTools(
 // so a tool without hints, or a stub for a name that is not advertised, is
 // evaluated as destructive and open-world. It authorizes the tool named in
 // `tool.Name` — there is no optimizer meta-tool special-casing here (see the
-// [Admission] doc): the optimizer's call_tool inner-target authorization is deferred
-// to a dedicated optimizer-admission PR; the (Authz + optimizer) fail-fast that keeps that
-// combination from reaching this seam lands with the core-enforcement switch in #5442.
+// [Admission] doc).
 func (a *cedarAdmission) AllowToolCall(
 	ctx context.Context, identity *auth.Identity, tool *vmcp.Tool, args map[string]any,
 ) (bool, error) {

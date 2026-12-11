@@ -190,8 +190,15 @@ func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	audienceConfigured := strings.TrimSpace(p.Audience) != ""
 	audienceMatches := audienceConfigured && audienceIncludes(claims, p.Audience)
 
-	identity.AdmissionRoute = classifyRoute(claims, t.KeySource,
-		issuerMatches && audienceMatches, audienceConfigured)
+	// Shared precondition for every route and for SessionlessGrant: only a
+	// signature from the in-process key proves the embedded authorization server
+	// minted the token, and without a configured, matching audience a token
+	// minted for another resource on the same server would qualify
+	// (audienceMatches already requires audienceConfigured).
+	minted := t.KeySource == KeySourceEmbedded && issuerMatches && audienceMatches
+	if minted {
+		identity.AdmissionRoute = classifyRoute(claims)
+	}
 
 	if _, marked := claims[claimnames.DelegatedAccessKey]; marked && bound &&
 		identity.AdmissionRoute != AdmissionRouteDelegated {
@@ -200,11 +207,8 @@ func (p AdmissionPolicy) Identity(t VerifiedToken) (*Identity, error) {
 	}
 
 	// A session-less grant is a claim about how the embedded authorization server
-	// minted the token, so it has the same precondition as a route: only a
-	// signature from the in-process key proves that server minted it, and without
-	// a configured audience a token minted for another resource on the same
-	// server would qualify. A nil upstream-token map alone is never sufficient.
-	minted := mintedByEmbeddedServer(t.KeySource, issuerMatches && audienceMatches, audienceConfigured)
+	// minted the token, so it shares the same precondition as a route. A nil
+	// upstream-token map alone is never sufficient.
 	identity.SessionlessGrant = minted && !hasUsableTSID(claims) && sessionlessProof(identity, claims)
 
 	return identity, nil
@@ -236,35 +240,18 @@ func audienceIncludes(claims jwt.MapClaims, audience string) bool {
 	return err == nil && slices.Contains(audiences, audience)
 }
 
-// mintedByEmbeddedServer is the precondition shared by every route and by
-// SessionlessGrant: the signature was made with the in-process key, the iss and
-// aud claims match a bound policy, and the policy has an audience configured.
-func mintedByEmbeddedServer(keySource KeySource, issuerAndAudienceMatch, audienceConfigured bool) bool {
-	return keySource == KeySourceEmbedded && issuerAndAudienceMatch && audienceConfigured
-}
-
-// classifyRoute derives the admission route from the raw verified claims.
-// issuerAndAudienceMatch is true only for a bound policy whose issuer and
-// audience match the claims.
-//
-// A token gets a route only when the policy is bound to the embedded
-// authorization server (and the iss and aud claims match it) and the JWT was
-// verified with the in-process key provider (KeySourceEmbedded). Introspected
-// claims, and a JWT whose key came only from an HTTP JWKS, are not proof this
-// server minted the token. A bound caller with no in-process key therefore
-// never assigns a route. Both routes also require a configured audience: a
-// verifier checks "aud" only when one is set, so without it a token minted for
-// another resource on the same authorization server would be admitted. Every
-// token that is neither interactive nor delegated, including one carrying both
-// a tsid and the delegated-access marker, is left unspecified; Identity then
-// refuses such a marked token on a bound policy. Only a marker that is the
-// boolean true admits the delegated route.
-func classifyRoute(
-	claims jwt.MapClaims, keySource KeySource, issuerAndAudienceMatch, audienceConfigured bool,
-) AdmissionRoute {
-	if !mintedByEmbeddedServer(keySource, issuerAndAudienceMatch, audienceConfigured) {
-		return AdmissionRouteUnspecified
-	}
+// classifyRoute derives the admission route from the raw verified claims of a
+// token the caller has already verified was minted by the embedded
+// authorization server (KeySourceEmbedded, a bound policy whose iss matches,
+// and a configured, matching aud). Introspected claims and a JWT whose key came
+// only from an HTTP JWKS are not proof this server minted the token, and
+// without a configured audience a token minted for another resource on the same
+// authorization server would be admitted. Every token that is neither
+// interactive nor delegated, including one carrying both a tsid and the
+// delegated-access marker, is left unspecified; Identity then refuses such a
+// marked token on a bound policy. Only a marker that is the boolean true admits
+// the delegated route.
+func classifyRoute(claims jwt.MapClaims) AdmissionRoute {
 	marker, markerPresent := claims[claimnames.DelegatedAccessKey]
 	markerTrue, _ := marker.(bool)
 	hasTSID := hasUsableTSID(claims)
@@ -279,9 +266,9 @@ func classifyRoute(
 }
 
 // undelegatedMarkerReason names why a marked token on a bound policy was not
-// admitted as delegated, covering the conditions classifyRoute checks, in this
-// order of precedence. It returns "unclassified" for a cause it does not know,
-// so a new classifyRoute condition cannot be misreported as an existing one.
+// admitted as delegated, covering the preconditions and classifyRoute checks,
+// in this order of precedence. It returns "unclassified" for a cause it does
+// not know, so a new condition cannot be misreported as an existing one.
 func undelegatedMarkerReason(
 	keySource KeySource, audienceConfigured bool, claims jwt.MapClaims, issuerMatches, audienceMatches bool,
 ) string {
@@ -310,10 +297,11 @@ func hasUsableTSID(claims jwt.MapClaims) bool {
 	return ok && tsid != ""
 }
 
-// isInteractiveToken reports whether a token that classifyRoute has already
-// gated (bound policy, configured audience, verified claims) came from an
-// interactive login: it has a usable tsid, no delegated-access marker, no act
-// claim of any kind, and no_upstream_session is not true.
+// isInteractiveToken reports whether a token already verified as minted by the
+// embedded authorization server (in-process key, bound policy, configured
+// audience) came from an interactive login: it has a usable tsid, no
+// delegated-access marker, no act claim of any kind, and no_upstream_session
+// is not true.
 //
 // This is deliberately stricter than sessionlessProof. A route decides what a
 // token may be used for and which user keys its credentials, so it fails closed:

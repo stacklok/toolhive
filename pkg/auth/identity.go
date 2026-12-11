@@ -92,9 +92,9 @@ const (
 	// to true, and it was validated with a configured audience (so its "aud" was
 	// checked).
 	AdmissionRouteInteractive AdmissionRoute = "interactive"
-	// AdmissionRouteDelegated is a token carrying the delegated-access marker and
-	// no usable tsid, validated with a configured audience (so its "aud" was
-	// checked).
+	// AdmissionRouteDelegated is a token carrying the delegated-access marker set
+	// to true and no usable tsid, validated with a configured audience (so its
+	// "aud" was checked).
 	AdmissionRouteDelegated AdmissionRoute = "delegated"
 	// AdmissionRouteDirect marks an identity whose bearer token is a third-party
 	// access token verified by an embedder. It is set only through

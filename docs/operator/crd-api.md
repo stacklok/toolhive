@@ -44,7 +44,7 @@ _Appears in:_
 | `includeResponseData` _boolean_ | IncludeResponseData determines whether to include response data in audit logs. | false | Optional: \{\} <br /> |
 | `detectApplicationErrors` _boolean_ | DetectApplicationErrors controls whether the audit middleware inspects<br />JSON-RPC response bodies for application-level errors when the HTTP<br />status code indicates success (2xx). When enabled, a small prefix of<br />the response body is buffered to detect JSON-RPC error fields,<br />independent of the IncludeResponseData setting. | true | Optional: \{\} <br /> |
 | `maxDataSize` _integer_ | MaxDataSize limits the size of request/response data included in audit logs (in bytes). | 1024 | Optional: \{\} <br /> |
-| `maxDelegationDepth` _integer_ | MaxDelegationDepth caps how many nested RFC 8693 "act" entries are<br />recorded in an audit event's delegation chain. Deeper chains are<br />truncated (marked with truncated=true). Defaults to 10 when unset. | 10 | Minimum: 1 <br />Optional: \{\} <br /> |
+| `maxDelegationDepth` _integer_ | MaxDelegationDepth caps how many nested RFC 8693 "act" entries are<br />recorded in an audit event's delegation chain. Deeper chains are<br />truncated (marked with truncated=true). Defaults to 16 when unset. | 16 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `logFile` _string_ | LogFile specifies the file path for audit logs. If empty, logs to stdout. |  | Optional: \{\} <br /> |
 
 
@@ -2666,6 +2666,7 @@ resources. It matches either an exact subject or one asserted claim value.
 | `subject` _string_ | Subject is an exact assertion sub value. Wildcards are not supported. |  | MaxLength: 256 <br />MinLength: 1 <br />Pattern: `^[^*]+$` <br />Optional: \{\} <br /> |
 | `claim` _[api.v1beta1.JWTBearerClaimMatch](#apiv1beta1jwtbearerclaimmatch)_ | Claim matches a claim the agent platform asserts instead of the subject,<br />so any agent with that claim value is authorized without being listed.<br />Only allowed when acceptedAssertionTypes is exactly ["wag"]. |  | Optional: \{\} <br /> |
 | `allowedResources` _string array_ | AllowedResources is the exact set of RFC 8707 resources this binding may<br />request. |  | MaxItems: 50 <br />MinItems: 1 <br />Required: \{\} <br />items:MaxLength: 2048 <br />items:MinLength: 1 <br />items:Pattern: `^https?://[^[:space:]]+$` <br /> |
+| `scopes` _string array_ | Scopes are the scopes this binding may grant for each of its<br />allowedResources. Only allowed when acceptedAssertionTypes is exactly<br />["wag"]; the auth server refuses it otherwise when it validates the<br />policy. Every value must be in the server's supported scopes: the<br />oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this<br />config, or openid, profile, email and offline_access when those are empty. |  | MaxItems: 50 <br />MinItems: 1 <br />items:MaxLength: 256 <br />items:MinLength: 1 <br />Optional: \{\} <br /> |
 
 
 #### api.v1beta1.KubernetesServiceAccountOIDCConfig
@@ -4671,7 +4672,7 @@ _Appears in:_
 | `provider` _string_ | Provider is the session storage backend type |  | Enum: [memory redis] <br />Required: \{\} <br /> |
 | `address` _string_ | Address is the Redis server address (required when provider is redis) |  | MinLength: 1 <br />Optional: \{\} <br /> |
 | `db` _integer_ | DB is the Redis database number | 0 | Maximum: 2.147483647e+09 <br />Minimum: 0 <br />Optional: \{\} <br /> |
-| `keyPrefix` _string_ | KeyPrefix is an optional prefix for all Redis keys used by ToolHive |  | Optional: \{\} <br /> |
+| `keyPrefix` _string_ | KeyPrefix is an optional prefix for all Redis keys used by ToolHive.<br />The operator appends a per-resource segment "\{<kind>:<namespace>:<name>\}:"<br />to this prefix (default "thv:proxy:session:" for MCPServer and<br />MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of<br />one resource share sessions while resources that exist at the same time<br />never read each other's. A prefix set here gets the segment too, so<br />upgrading from a version without it changes every session key once:<br />existing sessions are reset, including while the Deployment rolls. The<br />prefix must not contain '\{' or '\}', because the segment is the Redis<br />Cluster hash tag. The segment does not include the resource UID: a<br />resource deleted and recreated under the same kind, namespace and name<br />reaches the old sessions still inside their TTL. Clusters that share one<br />Redis server must each use their own prefix or database. |  | Optional: \{\} <br /> |
 | `passwordRef` _[api.v1beta1.SecretKeyRef](#apiv1beta1secretkeyref)_ | PasswordRef is a reference to a Secret key containing the Redis password |  | Optional: \{\} <br /> |
 | `tls` _[api.v1beta1.RedisTLSConfig](#apiv1beta1redistlsconfig)_ | TLS enables TLS for the Redis session storage connection and, when rate<br />limiting is configured, for the rate-limit connection to the same Redis.<br />When omitted, the connections are plaintext and the Redis password and<br />session data cross the network unencrypted. An empty object enables TLS<br />with server certificate verification against the system root CAs; set<br />caCertSecretRef for a private CA. A failed handshake never falls back to<br />plaintext. Only used when provider is redis. |  | Optional: \{\} <br /> |
 
@@ -4794,10 +4795,10 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `accessTokenPath` _string_ | AccessTokenPath is the dot-notation path to the access token in the response.<br />Example: "authed_user.access_token" |  | MinLength: 1 <br />Required: \{\} <br /> |
-| `scopePath` _string_ | ScopePath is the dot-notation path to the scope string in the response.<br />If not specified, defaults to "scope". |  | Optional: \{\} <br /> |
-| `refreshTokenPath` _string_ | RefreshTokenPath is the dot-notation path to the refresh token in the response.<br />If not specified, defaults to "refresh_token". |  | Optional: \{\} <br /> |
-| `expiresInPath` _string_ | ExpiresInPath is the dot-notation path to the expires_in value (in seconds).<br />If not specified, defaults to "expires_in". |  | Optional: \{\} <br /> |
+| `accessTokenPath` _string_ | AccessTokenPath is the dot-notation path to the access token in the response.<br />Example: "authed_user.access_token"<br />Sign-in fails when the authorization code response has nothing at this path;<br />a refresh response without it is read from its top-level access_token and<br />refresh_token. |  | MinLength: 1 <br />Required: \{\} <br /> |
+| `scopePath` _string_ | ScopePath is the dot-notation path to the scope string in the response.<br />If not specified, defaults to "scope" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.scope").<br />When nothing is at the path, the top-level scope is used. |  | Optional: \{\} <br /> |
+| `refreshTokenPath` _string_ | RefreshTokenPath is the dot-notation path to the refresh token in the response.<br />If not specified, defaults to "refresh_token" next to the access token (for<br />accessTokenPath "authed_user.access_token", "authed_user.refresh_token").<br />When the access token is found at its path, a refresh token missing at this<br />path is left unset rather than taken from the top level of the response. |  | Optional: \{\} <br /> |
+| `expiresInPath` _string_ | ExpiresInPath is the dot-notation path to the expires_in value (in seconds).<br />If not specified, defaults to "expires_in" next to the access token.<br />When nothing is at the path, the top-level expires_in is used. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.ToolAnnotationsOverride
@@ -5501,6 +5502,10 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `circuitLastChanged` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | CircuitLastChanged is the timestamp when the circuit breaker state last changed.<br />Empty when circuit breaker is disabled or has never changed state. |  | Optional: \{\} <br /> |
 | `consecutiveFailures` _integer_ | ConsecutiveFailures is the current count of consecutive health check failures.<br />Resets to 0 when the backend becomes healthy again. |  | Optional: \{\} <br /> |
 | `mcpRevision` _string_ | MCPRevision is the backend's negotiated MCP protocol revision<br />("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed. |  | Optional: \{\} <br /> |
+
+
+
+
 
 
 

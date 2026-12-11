@@ -685,7 +685,7 @@ func (c *RunConfig) Validate() error {
 	); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	if err := c.validateResolveIssuers(normalized.TrustedIssuers); err != nil {
@@ -1777,15 +1777,25 @@ type DCRUpstreamConfig struct {
 // Paths support dot-notation for nested JSON fields (e.g., "authed_user.access_token").
 type TokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath string `json:"access_token_path" yaml:"access_token_path"`
 
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath string `json:"scope_path,omitempty" yaml:"scope_path,omitempty"`
 
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath string `json:"refresh_token_path,omitempty" yaml:"refresh_token_path,omitempty"`
 
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath string `json:"expires_in_path,omitempty" yaml:"expires_in_path,omitempty"`
 }
 
@@ -2663,7 +2673,7 @@ func (c *Config) validateDelegationConfig() error {
 	if err := c.validateActorProfilesRegistered(); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	return validateResolveIssuerUpstream(c.TrustedIssuers, c.signInUpstream())
@@ -2855,9 +2865,15 @@ func (c *Config) validateDelegationTokenLifespan() error {
 // so both this path and MCPExternalAuthConfig's admission-time
 // ValidateInboundGrants get it from the one place, rather than each
 // re-implementing the same check.
-func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences []string) error {
+func validateTrustedIssuers(
+	issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences, scopesSupported []string,
+) error {
 	if err := tokenexchange.ValidateTrustedIssuers(issuers, selfIssuer, allowedAudiences); err != nil {
 		return fmt.Errorf("trusted_issuers: %w", err)
+	}
+	effectiveScopes := scopesSupported
+	if len(effectiveScopes) == 0 {
+		effectiveScopes = registration.DefaultScopes
 	}
 	for _, issuer := range issuers {
 		if issuer.JWTBearerGrant == nil {
@@ -2870,6 +2886,11 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
 						issuer.IssuerURL, binding.Label(), resource)
 				}
+			}
+			scopesLabel := fmt.Sprintf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant %s scopes", issuer.IssuerURL, binding.Label())
+			if err := registration.ValidateScopeSubset(binding.Scopes, effectiveScopes, scopesLabel); err != nil {
+				return err
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 	"github.com/stacklok/toolhive-core/mcpcompat/server"
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
@@ -237,6 +238,35 @@ type Config struct {
 	// workflow events. It is set from Go only and has no effect when
 	// AuditConfig is nil. See audit.SubjectEnricher.
 	AuditSubjectEnricher audit.SubjectEnricher
+
+	// AuditLogger optionally receives the events of both auditors, the
+	// per-request MCP events and the composite-tool workflow events, instead
+	// of the auditors' own stdout or log file logger. It lets an embedder route
+	// them through its own audit handler. It is set from Go only, has no effect
+	// when AuditConfig is nil, and is rejected together with
+	// AuditConfig.LogFile. The OBO token-exchange events of the OBO auth
+	// strategy are written by the strategy's own logger and do not reach it;
+	// route them with factory.WithAudit or strategies.WithOBOAudit. See
+	// audit.WithLogger.
+	AuditLogger *slog.Logger
+
+	// AuditActorResolver optionally puts both auditors, the per-request MCP
+	// auditor and the composite-tool workflow auditor, in builder mode: each
+	// event is built for the toolhive-core audit Actor the resolver maps the
+	// caller's identity to. The audit middleware wraps the auth middleware, so
+	// an Actor the auth middleware stores in its own context never reaches the
+	// auditor; the resolver, called with the identity attached, is how the
+	// Actor reaches it. It is set from Go only and has no effect when
+	// AuditConfig is nil. See audit.WithActorResolver.
+	AuditActorResolver coreaudit.ActorResolver
+
+	// AuditRefusalLimiter optionally bounds the refusals the per-request MCP
+	// auditor writes in builder mode. The embedder builds one limiter per
+	// process, on the same logger as AuditLogger, shares it across every
+	// server, and closes it on shutdown; Stop does not close it. It is set from
+	// Go only, has no effect when AuditConfig is nil, and needs
+	// AuditActorResolver. See audit.WithRefusalLimiter.
+	AuditRefusalLimiter *coreaudit.RefusalLimiter
 
 	// HealthMonitorConfig is the optional health monitoring configuration.
 	// If nil, health monitoring is disabled.
@@ -862,6 +892,9 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 			s.config.AuditConfig,
 			"streamable-http", // vMCP uses streamable HTTP transport
 			audit.WithSubjectEnricher(s.config.AuditSubjectEnricher),
+			audit.WithLogger(s.config.AuditLogger),
+			audit.WithActorResolver(s.config.AuditActorResolver),
+			audit.WithRefusalLimiter(s.config.AuditRefusalLimiter),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create auditor: %w", err)

@@ -292,7 +292,7 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn
 		// The session's DELETE is already in progress: skip the binding check,
 		// which would load the session again and may find it gone.
 		if ctx.Err() != nil {
-			return legacyToolCallError(server.ClientSessionFromContext(ctx), context.Cause(ctx))
+			return legacyToolCallError(ctx, server.ClientSessionFromContext(ctx), context.Cause(ctx))
 		}
 
 		// Shape-check on the SDK decode first: a non-object payload is rejected before the
@@ -333,7 +333,7 @@ func (s *Server) coreToolHandler(sessionID, toolName, backendName string, signIn
 			s.resyncStaleSessionTools(ctx, sessionID, caller)
 		}
 		if err != nil {
-			return legacyToolCallError(server.ClientSessionFromContext(ctx), err)
+			return legacyToolCallError(ctx, server.ClientSessionFromContext(ctx), err)
 		}
 
 		return &mcp.CallToolResult{
@@ -418,6 +418,7 @@ func (s *Server) coreResourceHandler(
 		result, err := s.core.ReadResource(ctx, caller, uri)
 		if err != nil {
 			if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+				markAuthorizationDenial(ctx, err)
 				return nil, errors.New(vmcp.DenyMessageResourceRead)
 			}
 			if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
@@ -479,6 +480,7 @@ func (s *Server) corePromptHandler(
 		result, err := s.core.GetPrompt(ctx, caller, promptName, args)
 		if err != nil {
 			if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+				markAuthorizationDenial(ctx, err)
 				return nil, errors.New(vmcp.DenyMessagePromptGet)
 			}
 			if authtypes.DelegatedCredentialError(err) == authtypes.ErrDelegatedCredentialUnavailable {
@@ -540,6 +542,7 @@ func (s *Server) coreCompletionHandler(
 	)
 	if err != nil {
 		if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+			markAuthorizationDenial(ctx, err)
 			return nil, errors.New(completionDenyMessage(ref.Type))
 		}
 		return nil, err

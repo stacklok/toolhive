@@ -49,7 +49,7 @@
                         "type": "integer"
                     },
                     "maxDelegationDepth": {
-                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 10 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=10\n+optional",
+                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 16 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=16\n+optional",
                         "type": "integer"
                     }
                 },
@@ -977,19 +977,19 @@
                 "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it is read from its top-level access_token and\nrefresh_token.",
                         "type": "string"
                     },
                     "expires_in_path": {
-                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token. When nothing is at the path, the\ntop-level expires_in is used.",
                         "type": "string"
                     },
                     "refresh_token_path": {
-                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. When the access token is found\nat its path, a refresh token missing at this path is left unset rather\nthan taken from the top level of the response.",
                         "type": "string"
                     },
                     "scope_path": {
-                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").\nWhen nothing is at the path, the top-level scope is used.",
                         "type": "string"
                     }
                 },
@@ -1280,6 +1280,14 @@
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"
@@ -1920,7 +1928,7 @@
                         "uniqueItems": false
                     },
                     "allow_docker_gateway": {
-                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.",
+                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.\nIt also lets a profile that allows any host, and hosts matched by a\nwildcard allow_host entry, reach other containers on the runtime's bridge\nnetworks; loopback, link-local and cloud metadata addresses stay refused.",
                         "type": "boolean"
                     },
                     "allowed_origins": {
@@ -2241,7 +2249,7 @@
                         "type": "integer"
                     },
                     "key_prefix": {
-                        "description": "KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.",
+                        "description": "KeyPrefix is the Redis key prefix of this workload's MCP session records,\nused as-is. Workloads that set the same prefix share sessions. When empty,\nthe proxy runner uses \"thv:proxy:session:{workload:\u003cnamespace\u003e:\u003cname\u003e}:\",\nwhere namespace is the pod's namespace in Kubernetes and empty elsewhere,\nand fails to start if the name is empty or contains ':', '{' or '}', or,\nin Kubernetes, the pod namespace cannot be read. The operator always sets\na prefix scoped to the MCPServer or MCPRemoteProxy.",
                         "type": "string"
                     },
                     "tls": {
@@ -3614,7 +3622,7 @@
                 "description": "Request to create a new workload",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -3985,7 +3993,7 @@
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -4551,7 +4559,7 @@
                 "description": "Request to update an existing workload (name cannot be changed)",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -6037,6 +6045,14 @@
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"
@@ -8808,7 +8824,17 @@
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {

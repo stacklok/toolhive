@@ -68,9 +68,9 @@ type AuditConfig struct {
 	MaxDataSize OptInt `json:"maxDataSize"`
 	// MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
 	// recorded in an audit event's delegation chain. Deeper chains are
-	// truncated (marked with truncated=true). Defaults to 10 when unset.
+	// truncated (marked with truncated=true). Defaults to 16 when unset.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=10
+	// +kubebuilder:default=16
 	// +optional.
 	MaxDelegationDepth OptInt `json:"maxDelegationDepth"`
 }
@@ -2761,7 +2761,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptS
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -2772,6 +2776,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedRes
 // GetClaim returns the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -2787,6 +2796,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetAllowedRes
 // SetClaim sets the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -3035,12 +3049,22 @@ func (s *AuthenticationTokenLifespanRunConfig) SetRefreshTokenLifespan(val OptSt
 // Ref: #/components/schemas/AuthenticationTokenResponseMappingRunConfig
 type AuthenticationTokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath OptString `json:"scope_path"`
 }
 
@@ -4318,6 +4342,8 @@ type CreateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`
@@ -5991,7 +6017,8 @@ type InstallSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force OptBool `json:"force"`
 	// Group is the group name to add the skill to after installation.
 	Group OptString `json:"group"`
@@ -6173,6 +6200,10 @@ func (*InstallSkillTooManyRequestsApplicationJSON) installSkillRes() {}
 type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
+
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
 
 // Instructions sets the instructions clients receive in the server's
 // initialize and server/discover results.
@@ -18723,6 +18754,9 @@ type RunnerRunConfig struct {
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// AllowedOrigins is the allowlist of values accepted on the HTTP Origin header,
 	// used for DNS-rebinding protection per MCP 2025-11-25 §"Security Warning".
@@ -19704,7 +19738,13 @@ type RunnerSessionRedisConfig struct {
 	Address OptString `json:"address"`
 	// DB is the Redis database number.
 	Db OptInt `json:"db"`
-	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
+	// KeyPrefix is the Redis key prefix of this workload's MCP session records,
+	// used as-is. Workloads that set the same prefix share sessions. When empty,
+	// the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+	// where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+	// and fails to start if the name is empty or contains ':', '{' or '}', or,
+	// in Kubernetes, the pod namespace cannot be read. The operator always sets
+	// a prefix scoped to the MCPServer or MCPRemoteProxy.
 	KeyPrefix OptString               `json:"key_prefix"`
 	TLS       OptRedisconfigTLSConfig `json:"tls"`
 }
@@ -22466,7 +22506,11 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 type TokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -22477,6 +22521,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 // GetClaim returns the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -22492,6 +22541,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string)
 // SetClaim sets the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -22979,6 +23033,8 @@ type UpdateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`

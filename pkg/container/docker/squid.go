@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,31 @@ const (
 	podmanGatewayHostname    = "host.containers.internal"
 	dockerGatewayHostname    = "host.docker.internal"
 	dockerAltGatewayHostname = "gateway.docker.internal"
+)
+
+// squidBlockedPageName is the Squid error page returned for a refused
+// destination (see writeBlockedDestinationRules). Its template,
+// squidBlockedPage, is mounted where Squid looks for templates, so the
+// requester learns why rather than seeing a generic access-denied page.
+const (
+	squidBlockedPageName = "ERR_TOOLHIVE_PRIVATE_ADDRESS"
+	squidBlockedPagePath = "/usr/share/squid/errors/templates/" + squidBlockedPageName
+	squidBlockedPage     = `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>ERROR: Destination refused</title></head>
+<body>
+<h1>Destination refused</h1>
+<p>The ToolHive egress proxy refused <code>%U</code>: the host resolves to a loopback, link-local,
+cloud metadata or container network address, and the workload's permission profile does not
+name it exactly in <code>allow_host</code>.</p>
+<p>To reach the container runtime's networks and host gateway addresses, run the workload with
+<code>--allow-docker-gateway</code> (API field <code>allow_docker_gateway</code>). To reach any other
+refused address, use a profile without <code>insecure_allow_all</code> that names the host exactly in
+<code>allow_host</code>.</p>
+<p>This proxy checks the address when it resolves the name, so a host whose DNS answers change
+quickly can get past this check; use the Envoy backend (<code>TOOLHIVE_NETWORK_PROXY=envoy</code>)
+where that matters.</p>
+</body></html>
+`
 )
 
 type proxyDirection int
@@ -50,14 +76,15 @@ func createIngressSquidContainer(
 	exposedPorts map[string]struct{},
 	endpointsConfig map[string]*network.EndpointSettings,
 	portBindings map[string][]runtime.PortBinding,
-	networkPermissions *permissions.NetworkPermissions,
+	ingressToken string,
 ) (string, error) {
-	squidConfPath, err := createTempIngressSquidConf(containerName, upstreamHost, upstreamPort, squidPort, networkPermissions)
+	squidConfPath, err := writeIngressConfig("squid.conf",
+		ingressSquidConf(containerName, upstreamHost, upstreamPort, squidPort, ingressToken))
 	if err != nil {
-		return "", fmt.Errorf("failed to create temporary squid.conf: %w", err)
+		return "", err
 	}
 
-	return createSquidContainer(
+	id, err := createSquidContainer(
 		ctx,
 		c,
 		squidContainerName,
@@ -67,6 +94,10 @@ func createIngressSquidContainer(
 		portBindings,
 		squidConfPath,
 	)
+	if err != nil {
+		removeIngressConfig(squidConfPath)
+	}
+	return id, err
 }
 
 // createEgressSquidContainer creates an instance of the squid proxy for egress traffic.
@@ -81,10 +112,21 @@ func createEgressSquidContainer(
 	perm *permissions.NetworkPermissions,
 	allowDockerGateway bool,
 	gatewayIPs []netip.Addr,
+	workloadSubnets []netip.Prefix,
+	blocked []netip.Prefix,
 ) (string, error) {
-	squidConfPath, err := createTempEgressSquidConf(perm, containerName, allowDockerGateway, gatewayIPs)
+	squidConfPath, err := createTempEgressSquidConf(
+		perm, containerName, allowDockerGateway, gatewayIPs, workloadSubnets, blocked)
 	if err != nil {
 		return "", fmt.Errorf("failed to create temporary squid.conf: %w", err)
+	}
+	var extraMounts []runtime.Mount
+	if len(blocked) > 0 {
+		pagePath, err := writeTempSquidFile("squid-page-*.html", squidBlockedPage)
+		if err != nil {
+			return "", fmt.Errorf("failed to create temporary squid error page: %w", err)
+		}
+		extraMounts = append(extraMounts, runtime.Mount{Source: pagePath, Target: squidBlockedPagePath, ReadOnly: true})
 	}
 
 	return createSquidContainer(
@@ -96,6 +138,7 @@ func createEgressSquidContainer(
 		endpointsConfig,
 		nil,
 		squidConfPath,
+		extraMounts...,
 	)
 }
 
@@ -109,6 +152,7 @@ func createSquidContainer(
 	endpointsConfig map[string]*network.EndpointSettings,
 	portBindings map[string][]runtime.PortBinding, // used for ingress only
 	squidConfPath string,
+	extraMounts ...runtime.Mount,
 ) (string, error) {
 
 	//nolint:gosec // G706: squid container name and image from config
@@ -151,6 +195,7 @@ func createSquidContainer(
 		Target:   "/etc/squid/squid.conf",
 		ReadOnly: true,
 	})
+	mounts = append(mounts, extraMounts...)
 
 	// Create squid host configuration
 	squidHostConfig := &container.HostConfig{
@@ -162,6 +207,12 @@ func createSquidContainer(
 		RestartPolicy: container.RestartPolicy{
 			Name: "unless-stopped",
 		},
+	}
+	if portBindings != nil {
+		// Ingress only: an empty read-only directory over the packaged error
+		// templates, which error_directory also names (see
+		// writeIngressErrorPageConfig).
+		squidHostConfig.Tmpfs = map[string]string{squidErrorTemplatesDir: "ro,size=16k"}
 	}
 
 	// Setup port bindings
@@ -241,6 +292,156 @@ func writeDockerGatewayAllowRules(sb *strings.Builder, gatewayIPs []netip.Addr) 
 	)
 }
 
+// writeIngressTokenRules emits the ingress rules that admit only requests that
+// carry the deployment's ingress token, which only the proxy runner sends, and
+// strip the header before the request reaches the MCP server. The published
+// port is bound to 127.0.0.1 only, but that does not keep other clients out:
+// containers on the shared external network reach the container port
+// directly, and on Docker Desktop, Podman machine and Lima the host aliases
+// forward to the host loopback. The token is hex (see validateIngressToken),
+// so it needs no regex escaping. This MUST precede every http_access allow.
+//
+// Every reply to a request without the token is the ingress refusing it, and
+// carries runtime.IngressRefusedHeader; the header is stripped from the MCP
+// server's replies, so the proxy runner's health check can tell the two apart.
+//
+// CONNECT is refused because inside a tunnel the token header would not be
+// stripped, and TRACE because Squid answers a TRACE with Max-Forwards: 0
+// itself, echoing the request headers, the token among them.
+func writeIngressTokenRules(sb *strings.Builder, ingressToken string) {
+	sb.WriteString("# Refuse CONNECT and TRACE: a tunnel keeps the token header, a TRACE echoes it\n" +
+		"acl toolhive_connect method CONNECT\n" +
+		"http_access deny toolhive_connect\n" +
+		"acl toolhive_trace method TRACE\n" +
+		"http_access deny toolhive_trace\n" +
+		"# Admit only the proxy runner, which sends the deployment's ingress token\n" +
+		"acl toolhive_runner req_header " + runtime.IngressTokenHeader + " ^" + ingressToken + "$\n" +
+		"http_access deny !toolhive_runner\n" +
+		"request_header_access " + runtime.IngressTokenHeader + " deny all\n" +
+		"# Mark the refusals: every reply to a request without the token is one.\n" +
+		"# The MCP server's own replies never carry the marker.\n" +
+		"reply_header_access " + runtime.IngressRefusedHeader + " deny all\n" +
+		"reply_header_add " + runtime.IngressRefusedHeader + " true !toolhive_runner\n\n")
+}
+
+// writeWorkloadClientRules emits the egress rule that admits only clients on
+// the workload's internal network, where the workload reaches its proxy. Any
+// other client, such as another workload's container on the shared external
+// network, could otherwise use this proxy to reach this workload's MCP
+// container directly, skipping its ingress and proxy runner, or relay through
+// this workload's policy. This MUST precede every http_access allow.
+func writeWorkloadClientRules(sb *strings.Builder, workloadSubnets []netip.Prefix) {
+	sb.WriteString("# Admit only the workload, on its internal network\nacl toolhive_workload src")
+	for _, subnet := range workloadSubnets {
+		sb.WriteString(" " + subnet.String())
+	}
+	sb.WriteString("\nhttp_access deny !toolhive_workload\n\n")
+}
+
+// writeBlockedDestinationRules refuses the blocked destinations (see
+// proxySpec.blockedDestinations) and precedes every allow, the gateway rules
+// included. dst matches a name when any of its addresses matches, so a gateway
+// allow placed first would also admit a name that resolves to a gateway and to
+// a refused address, and Squid may connect to either. Under
+// --allow-docker-gateway the caller therefore cuts the gateway addresses out of
+// blocked (excludeAddrs), so a gateway inside a refused range, such as
+// Podman's 169.254.1.2, stays reachable. Otherwise the rules precede the
+// gateway deny rules, whose hostname ACL makes Squid look up the name of an
+// IP-literal target, so a blocked address is refused without waiting on that
+// lookup. Each IPv4 range is also refused in the IPv6 forms that embed it
+// (squidEmbeddedIPv4Forms). Under a profile that allows any host it covers every
+// request; otherwise (blocked is then set only for wildcard allow_host
+// entries) it covers requests that a wildcard entry matches and no exact entry
+// does. dst resolves a host name and matches if any of its addresses is
+// blocked; Squid then connects using the same cached answer, which it keeps
+// for at least negative_dns_ttl, so a name that rebinds across the expiry can
+// get past it. The refusal page says why (see squidBlockedPage).
+func writeBlockedDestinationRules(
+	sb *strings.Builder, networkPermissions *permissions.NetworkPermissions, blocked []netip.Prefix,
+) {
+	if len(blocked) == 0 {
+		return
+	}
+	// Squid reads a configuration line into a fixed-size buffer, so the list
+	// is written a few entries per line; repeated acl lines with one name add
+	// to the same ACL.
+	sb.WriteString("# Refuse loopback, link-local, cloud metadata and container network addresses\n")
+	entries := append(slices.Clone(blocked), squidEmbeddedIPv4Forms(blocked)...)
+	for chunk := range slices.Chunk(entries, squidACLEntriesPerLine) {
+		sb.WriteString("acl toolhive_blocked_dst dst")
+		for _, prefix := range chunk {
+			sb.WriteString(" " + prefix.String())
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString("deny_info " + squidBlockedPageName + " toolhive_blocked_dst\n")
+
+	spec := proxySpec{Permissions: networkPermissions}
+	if spec.allowsAnyHost(squidNilProfileAllowsAll) {
+		sb.WriteString("http_access deny toolhive_blocked_dst\n\n")
+		return
+	}
+	wildcard, exact := spec.wildcardHosts()
+	rule := "http_access deny toolhive_wildcard_dsts"
+	sb.WriteString("acl toolhive_wildcard_dsts dstdomain -n " + strings.Join(squidDomains(wildcard), " ") + "\n")
+	if len(exact) > 0 {
+		sb.WriteString("acl toolhive_exact_dsts dstdomain -n " + strings.Join(squidDomains(exact), " ") + "\n")
+		rule += " !toolhive_exact_dsts"
+	}
+	// toolhive_blocked_dst comes last: it is the only ACL that resolves the
+	// name, and deny_info applies to the last ACL on the denying line.
+	sb.WriteString(rule + " toolhive_blocked_dst\n\n")
+}
+
+// squidACLEntriesPerLine is how many addresses writeBlockedDestinationRules
+// puts on one acl line.
+const squidACLEntriesPerLine = 16
+
+// squidEmbeddedIPv4Forms returns the IPv6 forms that embed the IPv4 prefixes
+// (see embeddedIPv4Forms) other than IPv4-mapped, plus the deprecated
+// IPv4-compatible form (::a.b.c.d). Squid already matches an IPv4-mapped
+// address against the IPv4 range, but not a NAT64, 6to4 or IPv4-compatible
+// one, which reaches the IPv4 address only through a translator.
+func squidEmbeddedIPv4Forms(prefixes []netip.Prefix) []netip.Prefix {
+	mapped := netip.MustParsePrefix("::ffff:0:0/96")
+	var forms []netip.Prefix
+	for _, form := range embeddedIPv4Forms(prefixes) {
+		if !mapped.Contains(form.Addr()) {
+			forms = append(forms, form)
+		}
+	}
+	thisNetwork := netip.MustParsePrefix("0.0.0.0/8")
+	for _, prefix := range prefixes {
+		// ::/104, the form of 0.0.0.0/8, would hold :: and ::1, which are
+		// listed on their own; Squid warns about overlapping entries.
+		if !prefix.Addr().Is4() || thisNetwork.Overlaps(prefix) {
+			continue
+		}
+		var compatible [16]byte
+		v4 := prefix.Addr().As4()
+		copy(compatible[12:], v4[:])
+		forms = append(forms, netip.PrefixFrom(netip.AddrFrom16(compatible), 96+prefix.Bits()))
+	}
+	return forms
+}
+
+// squidDomains returns allow_host entries as dstdomain values: Squid matches a
+// domain and its subdomains with a leading dot, and does not read
+// "*.example.com" as a wildcard, so that form is written as ".example.com".
+// Entries that become duplicates are dropped.
+func squidDomains(hosts []string) []string {
+	domains := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if rest, ok := strings.CutPrefix(host, "*."); ok {
+			host = "." + rest
+		}
+		if !slices.Contains(domains, host) {
+			domains = append(domains, host)
+		}
+	}
+	return domains
+}
+
 func gatewayAddrList(gateways []netip.Addr) string {
 	parts := make([]string, len(gateways))
 	for i, gateway := range gateways {
@@ -254,18 +455,24 @@ func createTempEgressSquidConf(
 	serverHostname string,
 	allowDockerGateway bool,
 	gatewayIPs []netip.Addr,
+	workloadSubnets []netip.Prefix,
+	blocked []netip.Prefix,
 ) (string, error) {
 	var sb strings.Builder
 
 	writeCommonConfig(&sb, serverHostname, proxyEgress)
+	writeWorkloadClientRules(&sb, workloadSubnets)
 
 	// Handle Docker gateway access. MUST precede any http_access allow — Squid
 	// is first-match-wins. When --allow-docker-gateway is set, emit explicit
 	// allow rules so the flag alone grants host access; otherwise block the
 	// gateway addresses.
+	// writeBlockedDestinationRules explains its place on each side.
 	if allowDockerGateway {
+		writeBlockedDestinationRules(&sb, networkPermissions, excludeAddrs(blocked, gatewayIPs))
 		writeDockerGatewayAllowRules(&sb, gatewayIPs)
 	} else {
+		writeBlockedDestinationRules(&sb, networkPermissions, blocked)
 		writeDockerGatewayDenyRules(&sb, gatewayIPs)
 	}
 
@@ -278,7 +485,13 @@ func createTempEgressSquidConf(
 
 	sb.WriteString("http_access deny all\n")
 
-	tmpFile, err := os.CreateTemp("", "squid-*.conf")
+	return writeTempSquidFile("squid-*.conf", sb.String())
+}
+
+// writeTempSquidFile writes contents to a new temporary file that the squid
+// user in the container can read, and returns its path.
+func writeTempSquidFile(pattern, contents string) (string, error) {
+	tmpFile, err := os.CreateTemp("", pattern)
 	if err != nil {
 		return "", err
 	}
@@ -289,7 +502,7 @@ func createTempEgressSquidConf(
 		}
 	}()
 
-	if _, err := tmpFile.WriteString(sb.String()); err != nil {
+	if _, err := tmpFile.WriteString(contents); err != nil {
 		return "", fmt.Errorf("failed to write to temporary file: %w", err)
 	}
 
@@ -342,7 +555,7 @@ func writeOutboundACLs(sb *strings.Builder, outbound *permissions.OutboundNetwor
 		// claim an allowed host name. With -n, an IP literal matches only when
 		// the literal itself is listed, as in the Envoy backend.
 		sb.WriteString("# Define allowed destinations\nacl allowed_dsts dstdomain -n")
-		for _, host := range outbound.AllowHost {
+		for _, host := range squidDomains(outbound.AllowHost) {
 			sb.WriteString(" " + host)
 		}
 		sb.WriteString("\n")
@@ -383,7 +596,8 @@ func (s *squidProxy) SetupEgress(ctx context.Context, spec proxySpec) (egressRes
 	_, err := createEgressSquidContainer(
 		ctx, s.client, spec.WorkloadName, egressContainerName,
 		spec.AttachStdio, nil, spec.Endpoints, spec.Permissions,
-		spec.AllowDockerGateway, spec.GatewayIPs,
+		spec.AllowDockerGateway, spec.GatewayIPs, spec.InternalSubnets,
+		spec.blockedDestinations(squidNilProfileAllowsAll),
 	)
 	if err != nil {
 		return egressResult{}, fmt.Errorf("failed to create egress container: %w", err)
@@ -402,6 +616,9 @@ func (s *squidProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 	if spec.TransportType == "stdio" || spec.UpstreamPort == 0 {
 		return 0, nil
 	}
+	if err := validateIngressToken(spec.IngressToken); err != nil {
+		return 0, err
+	}
 	// Prefer the resolved upstream IP so the cache_peer has no DNS dependency;
 	// fall back to the workload name when unset (see proxySpec.UpstreamHost).
 	upstreamHost := spec.UpstreamHost
@@ -409,7 +626,7 @@ func (s *squidProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 		upstreamHost = spec.WorkloadName
 	}
 	ingressPort, err := s.client.setupIngressContainer(
-		ctx, spec.WorkloadName, upstreamHost, spec.UpstreamPort, spec.AttachStdio, spec.Endpoints, spec.Permissions,
+		ctx, spec.WorkloadName, upstreamHost, spec.UpstreamPort, spec.AttachStdio, spec.Endpoints, spec.IngressToken,
 	)
 	if err != nil {
 		return 0, err
@@ -417,41 +634,49 @@ func (s *squidProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 	return ingressPort, nil
 }
 
-func createTempIngressSquidConf(
+// ingressSquidConf renders the ingress Squid configuration. It holds the
+// ingress token, so it is only written to the ingress config directory.
+//
+// The ingress checks no Host header, like the Envoy ingress: the token admits
+// only the proxy runner, whatever Host its --target-host gives it, and refuses
+// every other client, a DNS-rebinding browser page included. A profile's
+// inbound.allow_host therefore has no effect here.
+func ingressSquidConf(
 	serverHostname string,
 	upstreamHost string,
 	upstreamPort int,
 	squidPort int,
-	networkPermissions *permissions.NetworkPermissions,
-) (string, error) {
+	ingressToken string,
+) string {
 	var sb strings.Builder
 
 	writeCommonConfig(&sb, serverHostname, proxyIngress)
+	writeIngressErrorPageConfig(&sb)
+	writeIngressTokenRules(&sb, ingressToken)
 
-	writeIngressProxyConfig(&sb, serverHostname, upstreamHost, upstreamPort, squidPort, networkPermissions)
-	sb.WriteString("http_access deny all\n")
+	writeIngressProxyConfig(&sb, serverHostname, upstreamHost, upstreamPort, squidPort)
+	sb.WriteString("http_access allow toolhive_runner\nhttp_access deny all\n")
 
-	tmpFile, err := os.CreateTemp("", "squid-*.conf")
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err := tmpFile.Close(); err != nil {
-			// Non-fatal: temp file cleanup failure
-			slog.Warn("failed to close temp file", "error", err)
-		}
-	}()
+	return sb.String()
+}
 
-	if _, err := tmpFile.WriteString(sb.String()); err != nil {
-		return "", fmt.Errorf("failed to write to temporary file: %w", err)
-	}
+// squidErrorTemplatesDir is where the proxy image keeps Squid's error page
+// templates, which Squid falls back to when error_directory lacks a page.
+const squidErrorTemplatesDir = "/usr/share/squid/errors/templates"
 
-	// Set file permissions to be readable by all users (including squid user in container)
-	if err := tmpFile.Chmod(0644); err != nil {
-		return "", fmt.Errorf("failed to set file permissions: %w", err)
-	}
-
-	return tmpFile.Name(), nil
+// writeIngressErrorPageConfig keeps request data out of the ingress's error
+// pages. The packaged templates for some errors (ERR_INVALID_REQ,
+// ERR_INVALID_RESP) print the full request with %R, and with email_err_data
+// most print it into a mailto link with %W, so an error page would echo the
+// ingress token back to the client, which the proxy runner passes through.
+// The ingress container mounts an empty read-only directory over the packaged
+// templates, which error_directory points at, so every error gets Squid's
+// built-in static page ("Internal Error: Missing Template ERR_...") with the
+// status code unchanged.
+func writeIngressErrorPageConfig(sb *strings.Builder) {
+	sb.WriteString("# Static error pages: never echo the request, which carries the ingress token\n" +
+		"email_err_data off\n" +
+		"error_directory " + squidErrorTemplatesDir + "\n\n")
 }
 
 func writeIngressProxyConfig(
@@ -460,7 +685,6 @@ func writeIngressProxyConfig(
 	upstreamHost string,
 	upstreamPort int,
 	squidPort int,
-	networkPermissions *permissions.NetworkPermissions,
 ) {
 	portNum := strconv.Itoa(upstreamPort)
 	squidPortNum := strconv.Itoa(squidPort)
@@ -477,23 +701,4 @@ func writeIngressProxyConfig(
 			"http_port 0.0.0.0:" + squidPortNum + " accel defaultsite=" + serverHostname + "\n" +
 			"cache_peer " + upstreamHost + " parent " + portNum + " 0 no-query originserver name=origin_" +
 			portNum + " connect-timeout=5 connect-fail-limit=5 standby=2\n")
-
-	// Check if inbound network permissions are configured
-	if networkPermissions != nil && networkPermissions.Inbound != nil && len(networkPermissions.Inbound.AllowHost) > 0 {
-		// Use only the configured allowed hosts
-		sb.WriteString("acl allowed_hosts dstdomain")
-		for _, host := range networkPermissions.Inbound.AllowHost {
-			sb.WriteString(" " + host)
-		}
-		sb.WriteString("\n")
-		sb.WriteString("http_access allow allowed_hosts\n")
-	} else {
-		// Default: Allow container hostname, localhost, and 127.0.0.1
-		sb.WriteString("acl site_" + portNum + " dstdomain " + serverHostname + "\n" +
-			"acl local_dst dst 127.0.0.1\n" +
-			"acl local_domain dstdomain localhost\n" +
-			"http_access allow site_" + portNum + "\n" +
-			"http_access allow local_dst\n" +
-			"http_access allow local_domain\n")
-	}
 }

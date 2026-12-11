@@ -708,6 +708,20 @@ type JWTBearerSubjectBinding struct {
 	// +kubebuilder:validation:items:Pattern=`^https?://[^[:space:]]+$`
 	// +listType=atomic
 	AllowedResources []string `json:"allowedResources"`
+
+	// Scopes are the scopes this binding may grant for each of its
+	// allowedResources. Only allowed when acceptedAssertionTypes is exactly
+	// ["wag"]; the auth server refuses it otherwise when it validates the
+	// policy. Every value must be in the server's supported scopes: the
+	// oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+	// config, or openid, profile, email and offline_access when those are empty.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=50
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=256
+	// +listType=set
+	// +optional
+	Scopes []string `json:"scopes,omitempty"`
 }
 
 // The reserved names in the rule below mirror reservedBindingClaimNames in
@@ -2340,22 +2354,31 @@ type IdentityFromTokenConfig struct {
 type TokenResponseMapping struct {
 	// AccessTokenPath is the dot-notation path to the access token in the response.
 	// Example: "authed_user.access_token"
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	AccessTokenPath string `json:"accessTokenPath"`
 
 	// ScopePath is the dot-notation path to the scope string in the response.
-	// If not specified, defaults to "scope".
+	// If not specified, defaults to "scope" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	// +optional
 	ScopePath string `json:"scopePath,omitempty"`
 
 	// RefreshTokenPath is the dot-notation path to the refresh token in the response.
-	// If not specified, defaults to "refresh_token".
+	// If not specified, defaults to "refresh_token" next to the access token (for
+	// accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+	// When the access token is found at its path, a refresh token missing at this
+	// path is left unset rather than taken from the top level of the response.
 	// +optional
 	RefreshTokenPath string `json:"refreshTokenPath,omitempty"`
 
 	// ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-	// If not specified, defaults to "expires_in".
+	// If not specified, defaults to "expires_in" next to the access token.
+	// When nothing is at the path, the top-level expires_in is used.
 	// +optional
 	ExpiresInPath string `json:"expiresInPath,omitempty"`
 }
@@ -3291,6 +3314,7 @@ func BuildJWTBearerSubjectBindings(bindings []JWTBearerSubjectBinding) []tokenex
 		converted[i] = tokenexchange.JWTBearerSubjectBinding{
 			Subject:          binding.Subject,
 			AllowedResources: slices.Clone(binding.AllowedResources),
+			Scopes:           slices.Clone(binding.Scopes),
 		}
 		if binding.Claim != nil {
 			converted[i].Claim = &tokenexchange.JWTBearerClaimMatch{Name: binding.Claim.Name, Value: binding.Claim.Value}

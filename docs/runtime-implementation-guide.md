@@ -135,11 +135,14 @@ When isolateNetwork=true, instantiate the following topology:
     - Enforces outbound ACLs from the permission profile.
     - Termination point for all outbound HTTP/HTTPS; other protocols are not guaranteed and should be blocked by default.
     - Inject HTTP(S)_PROXY and NO_PROXY environment variables into the workload.
+    - Admit only clients on the workload's internal network, so no other container can use the proxy to reach the workload's MCP container.
+    - When the profile allows any host, and for hosts matched by a wildcard `allow_host` entry, refuse loopback, link-local and cloud metadata addresses, and the runtime's own container networks unless `DeployWorkloadOptions.AllowDockerGateway` is set (see `docs/arch/05-runconfig-and-permissions.md`). Check the address actually connected to, not only the requested name, so DNS rebinding cannot bypass it.
   - DNS
     - Provide controlled name resolution, ensuring outbound destinations match permitted hosts.
   - Ingress proxy (HTTP)
     - Only for SSE/Streamable HTTP.
     - Publishes a host port on the external network and reverse-proxies to the workload on the internal network.
+    - Generate a random per-deployment ingress token, return it in `DeployWorkloadOptions.IngressToken`, require it in the `X-ToolHive-Ingress-Token` header of every request and strip it before the workload. Binding the host port to loopback does not stop other containers on the external network, or containers reaching it through the runtime's host aliases.
 - Traffic flow
   - Workload → DNS/Egress proxy → External destinations (HTTP/HTTPS).
   - External client → Ingress proxy (host port) → Workload service (internal network).

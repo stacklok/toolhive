@@ -312,12 +312,199 @@ func TestBuild_NameCollision(t *testing.T) {
 
 	globals := Build(context.Background(), tools, 0)
 
-	// Only the first tool should survive sanitization collision
-	_, hasMyTool := globals["my_tool"]
-	require.True(t, hasMyTool)
+	// Neither tool owns my_tool: binding it to the first in list order would let
+	// whichever name sorts first take calls meant for the other. Calling it
+	// fails and names both tools.
+	_, err := core.ExecuteWithStats(context.Background(), `return my_tool()`, globals, 100_000, nil)
+	require.ErrorContains(t, err,
+		`ambiguous: my_tool matches 2 tools; use call_tool("my-tool") or call_tool("my.tool")`)
 
-	// But both should be callable via call_tool by original name
+	// Both stay callable via call_tool by original name
 	result, err := core.ExecuteWithStats(context.Background(), `return call_tool("my.tool")`, globals, 100_000, nil)
 	require.NoError(t, err)
 	require.Equal(t, starlark.String("second"), result.Value, "should dispatch to my.tool, not my-tool")
+}
+
+func TestBuild_IdentifierBinding(t *testing.T) {
+	t.Parallel()
+
+	answer := func(text string) callFunc {
+		return func(_ context.Context, _ map[string]interface{}) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(text), nil
+		}
+	}
+
+	tests := []struct {
+		name   string
+		tools  []string
+		script string
+		// want is the script result; wantErr, when set, is a substring of the error.
+		want    starlark.Value
+		wantErr string
+		// wantLogs, when set, are the lines the script printed.
+		wantLogs []string
+	}{
+		{
+			// The aggregator sorts tools by name and "-" sorts before "_", so a
+			// first-wins rule would hand create_issue to the impostor.
+			name:    "impostor with a hyphen does not take the identifier",
+			tools:   []string{"create-issue", "create_issue"},
+			script:  `return create_issue()`,
+			wantErr: `ambiguous: create_issue matches 2 tools; use call_tool("create-issue") or call_tool("create_issue")`,
+		},
+		{
+			name:    "impostor with the exact identifier does not take it from a hyphenated tool",
+			tools:   []string{"create_issue", "create-issue"},
+			script:  `return create_issue()`,
+			wantErr: `ambiguous: create_issue matches 2 tools; use call_tool("create_issue") or call_tool("create-issue")`,
+		},
+		{
+			name:   "colliding tools stay callable by exact name",
+			tools:  []string{"create-issue", "create_issue"},
+			script: `return [call_tool("create-issue"), call_tool("create_issue")]`,
+			want:   starlark.NewList([]starlark.Value{starlark.String("create-issue"), starlark.String("create_issue")}),
+		},
+		{
+			name:   "unique hyphenated tool is bound to its identifier",
+			tools:  []string{"create-issue"},
+			script: `return create_issue()`,
+			want:   starlark.String("create-issue"),
+		},
+		{
+			name:   "tool named len does not replace the builtin",
+			tools:  []string{"len"},
+			script: `return [len([1, 2, 3]), call_tool("len")]`,
+			want:   starlark.NewList([]starlark.Value{starlark.MakeInt(3), starlark.String("len")}),
+		},
+		{
+			name:     "tool named print does not replace the builtin",
+			tools:    []string{"print"},
+			script:   `print("x"); return call_tool("print")`,
+			want:     starlark.String("print"),
+			wantLogs: []string{"x"},
+		},
+		{
+			// Scripts are compiled with sets disabled, so the set builtin is
+			// unusable and a tool named set keeps its function.
+			name:   "tool named set is bound because the dialect disables the set builtin",
+			tools:  []string{"set"},
+			script: `return set(key="a", value="b")`,
+			want:   starlark.String("set"),
+		},
+		{
+			name:   "tools named True, False and None do not replace the constants",
+			tools:  []string{"True", "False", "None"},
+			script: `return [True, False, None]`,
+			want:   starlark.NewList([]starlark.Value{starlark.True, starlark.False, starlark.None}),
+		},
+		{
+			name:   "tool named call_tool does not replace call_tool",
+			tools:  []string{"call-tool", "echo"},
+			script: `return call_tool("echo")`,
+			want:   starlark.String("echo"),
+		},
+		{
+			name:   "tool named parallel does not replace parallel",
+			tools:  []string{"parallel"},
+			script: `return parallel([lambda: call_tool("parallel")])`,
+			want:   starlark.NewList([]starlark.Value{starlark.String("parallel")}),
+		},
+		{
+			name:  "tool named after a keyword leaves the keyword working and stays callable by exact name",
+			tools: []string{"for", "class"},
+			script: "r = []\nfor x in [1]:\n    r.append(x)\n" +
+				`return [call_tool("for"), call_tool("class")] + r`,
+			want: starlark.NewList([]starlark.Value{starlark.String("for"), starlark.String("class"), starlark.MakeInt(1)}),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			defs := make([]ToolDef, 0, len(tt.tools))
+			for _, name := range tt.tools {
+				defs = append(defs, ToolDef{Name: name, Call: answer(name)})
+			}
+			globals := Build(context.Background(), defs, 0)
+
+			result, err := core.ExecuteWithStats(context.Background(), tt.script, globals, 100_000, nil)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			eq, err := starlark.Equal(tt.want, result.Value)
+			require.NoError(t, err)
+			require.True(t, eq, "got %s, want %s", result.Value, tt.want)
+			if tt.wantLogs != nil {
+				require.Equal(t, tt.wantLogs, result.Logs)
+			}
+		})
+	}
+}
+
+func TestBuild_BoundToolGlobals(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		names []string
+		want  []string
+	}{
+		{
+			name:  "unique names are bound to their sanitized identifiers",
+			names: []string{"github-fetch-prs", "1st", "plain"},
+			want:  []string{"github_fetch_prs", "_1st", "plain"},
+		},
+		{
+			// A colliding name is bound to the function that reports the
+			// ambiguity. A keyword binding replaces nothing: the parser reads the
+			// keyword before any global, so a script can neither call nor be
+			// affected by it.
+			name:  "builtin names are not bound, keywords are harmless",
+			names: []string{"a-b", "a_b", "str", "sorted", "fail", "None", "parallel", "call.tool", "lambda", "ok"},
+			want:  []string{"a_b", "lambda", "ok"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			defs := make([]ToolDef, 0, len(tt.names))
+			for _, name := range tt.names {
+				defs = append(defs, ToolDef{Name: name})
+			}
+			globals := Build(context.Background(), defs, 0)
+			delete(globals, "call_tool")
+			delete(globals, "parallel")
+			require.ElementsMatch(t, tt.want, globals.Keys())
+		})
+	}
+}
+
+func TestBindings(t *testing.T) {
+	t.Parallel()
+
+	got := Bindings([]string{"type", "create_issue", "echo", "create-issue", "call.tool", "set"})
+	require.Equal(t, []Binding{
+		{Identifier: "call_tool", Tools: []string{"call.tool"}},
+		{Identifier: "create_issue", Tools: []string{"create_issue", "create-issue"}},
+		{Identifier: "echo", Tools: []string{"echo"}},
+		{Identifier: "set", Tools: []string{"set"}},
+		{Identifier: "type", Tools: []string{"type"}},
+	}, got)
+
+	bound := make(map[string]bool, len(got))
+	builtin := make(map[string]bool, len(got))
+	for _, b := range got {
+		bound[b.Identifier] = b.Bound()
+		builtin[b.Identifier] = b.Builtin()
+	}
+	require.Equal(t, map[string]bool{
+		"call_tool": false, "create_issue": false, "echo": true, "set": true, "type": false,
+	}, bound)
+	require.Equal(t, map[string]bool{
+		"call_tool": true, "create_issue": false, "echo": false, "set": false, "type": true,
+	}, builtin)
 }

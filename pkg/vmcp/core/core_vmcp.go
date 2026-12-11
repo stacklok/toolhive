@@ -92,6 +92,11 @@ type coreVMCP struct {
 	// Close is not a silent capability assertion. Guarded by closeOnce.
 	stopStore func()
 
+	// passedOverWarned records the composite steps warnPassedOverKeys has
+	// logged, keyed by composite, step tool and key owner. Bounded by the
+	// workflow definitions (fixed at New) times the group's workloads.
+	passedOverWarned sync.Map
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -149,7 +154,10 @@ func New(cfg *Config) (VMCP, error) {
 		}
 		var err error
 		workflowAuditor, err = audit.NewWorkflowAuditor(
-			cfg.AuditConfig, audit.WithSubjectEnricher(cfg.AuditSubjectEnricher))
+			cfg.AuditConfig,
+			audit.WithSubjectEnricher(cfg.AuditSubjectEnricher),
+			audit.WithLogger(cfg.AuditLogger),
+			audit.WithActorResolver(cfg.AuditActorResolver))
 		if err != nil {
 			return nil, fmt.Errorf("failed to create workflow auditor: %w", err)
 		}
@@ -862,8 +870,49 @@ func (c *coreVMCP) Close() error {
 // Serve caches): every List/Lookup/Call re-derives the advertised view, so a
 // lookup-then-call flow aggregates twice. This is intentional — caching is the
 // Serve layer's responsibility, not the core's (vmcp anti-patterns #8/#9).
+//
+// The view's routing table lists in WorkloadIDs every registry backend,
+// healthy or not, and every configured member the registry holds as reserved
+// (vmcp.ReservedIDLister: known without a routable backend), so a composite
+// step "{workloadID}.{tool}" naming such a workload is never resolved to
+// another backend's tool literally named that way (router.ResolveToolRef). A
+// reserved member gets no routing entries, so it stays unroutable. A registry
+// that does not implement vmcp.ReservedIDLister has no reserved members.
 func (c *coreVMCP) aggregatedView(ctx context.Context) (*aggregator.AggregatedCapabilities, error) {
-	return c.aggregateBackends(ctx, filterHealthyBackends(c.backendRegistry.List(ctx), c.health))
+	// Reservations are read both before and after List, so a member that
+	// moves between the two sets while they are read is in at least one:
+	// reserved then upserted is caught by the first read, listed then reserved
+	// by the second. All three reads happen before the (possibly slow)
+	// aggregation, so the window is a few map reads, not a backend round trip.
+	reserved := reservedIDs(c.backendRegistry)
+	all := c.backendRegistry.List(ctx)
+	reserved = append(reserved, reservedIDs(c.backendRegistry)...)
+	agg, err := c.aggregateBackends(ctx, filterHealthyBackends(all, c.health))
+	if err != nil || agg.RoutingTable == nil {
+		return agg, err
+	}
+	// Shallow copies: the aggregator may share agg and its routing table with
+	// other callers (cachingAggregator), so neither is modified in place.
+	rt := *agg.RoutingTable
+	rt.WorkloadIDs = make(map[string]struct{}, len(all)+len(reserved))
+	for i := range all {
+		rt.WorkloadIDs[all[i].ID] = struct{}{}
+	}
+	for _, id := range reserved {
+		rt.WorkloadIDs[id] = struct{}{}
+	}
+	view := *agg
+	view.RoutingTable = &rt
+	return &view, nil
+}
+
+// reservedIDs returns the registry's reserved member IDs, or nil when the
+// registry does not implement vmcp.ReservedIDLister.
+func reservedIDs(registry vmcp.BackendRegistry) []string {
+	if lister, ok := registry.(vmcp.ReservedIDLister); ok {
+		return lister.ReservedIDs()
+	}
+	return nil
 }
 
 // aggregateBackends aggregates capabilities across the given backends. The caller
@@ -978,6 +1027,7 @@ func (c *coreVMCP) accessibleComposites(
 		return nil
 	}
 
+	c.warnPassedOverKeys(agg.RoutingTable)
 	defs := withoutReservedNames(
 		compositetools.FilterWorkflowDefsForSession(c.workflowDefs, agg.RoutingTable), agg.SignInNames)
 	if len(defs) == 0 {
@@ -993,6 +1043,35 @@ func (c *coreVMCP) accessibleComposites(
 	// Annotation guardrail: drop contradicting composites so CallTool and
 	// ListTools share the same set (advertised equals executed).
 	return compositetools.FilterWorkflowDefsByAnnotations(defs, stepAnnotationResolver(agg))
+}
+
+// warnPassedOverKeys logs a composite step whose reference is the exact
+// routing key of one backend's tool but names another workload, so resolution
+// passes that key over (router.PassedOverKeyOwner): the step reaches the named
+// workload's tool, or the composite drops out of tools/list when that workload
+// has none. Each composite step and key owner is logged once per process, so
+// the volume is bounded by configuration, not by the request rate.
+func (c *coreVMCP) warnPassedOverKeys(rt *vmcp.RoutingTable) {
+	for name, def := range c.workflowDefs {
+		for i := range def.Steps {
+			step := &def.Steps[i]
+			if step.Type == composer.StepTypeForEach && step.InnerStep != nil {
+				step = step.InnerStep
+			}
+			if step.Type != composer.StepTypeTool {
+				continue
+			}
+			owner, named, ok := router.PassedOverKeyOwner(rt, step.Tool)
+			if !ok {
+				continue
+			}
+			if _, seen := c.passedOverWarned.LoadOrStore(name+"\x00"+step.Tool+"\x00"+owner, struct{}{}); seen {
+				continue
+			}
+			slog.Warn("composite tool step names a workload, so another backend's tool of that exact name is not used",
+				"composite", name, "step_tool", step.Tool, "named_workload", named, "key_owner", owner)
+		}
+	}
 }
 
 // withoutReservedNames returns defs without the composites named like a sign-in

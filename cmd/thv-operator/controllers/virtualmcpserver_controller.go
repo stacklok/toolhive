@@ -40,6 +40,7 @@ import (
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/externalauthsupport"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/rbac"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/virtualmcpserverstatus"
@@ -215,6 +216,10 @@ func (r *VirtualMCPServerReconciler) reconcileResources(
 ) (ctrl.Result, bool, error) {
 	result, err := r.ensureAllResources(ctx, vmcp, telemetryCfg, statusManager)
 	if err != nil {
+		if ownership.IsNotControlled(err) {
+			notOwnedResult, statusErr := r.handleResourceNotOwned(ctx, vmcp, statusManager, err)
+			return notOwnedResult, true, statusErr
+		}
 		if handled, statusErr := r.handleInvalidEmbeddedAuthServerConfig(ctx, vmcp, statusManager, err); handled {
 			if statusErr != nil {
 				log.FromContext(ctx).Error(statusErr, "Failed to apply status updates after invalid embedded auth server configuration")
@@ -1749,6 +1754,9 @@ func (r *VirtualMCPServerReconciler) ensureDeployment(
 		ctxLogger.Error(err, "Failed to get Deployment")
 		return ctrl.Result{}, err
 	}
+	if err := ownership.RequireControlledBy(deployment, vmcp); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	if r.deploymentNeedsUpdate(ctx, deployment, vmcp, vmcpConfigChecksum, caBundleChecksum, telemetryCfg, typedWorkloads) {
 		return r.updateDeployment(ctx, vmcp, deployment, telemetryCfg, typedWorkloads, vmcpConfigChecksum, caBundleChecksum)
@@ -1859,6 +1867,9 @@ func (r *VirtualMCPServerReconciler) ensureService(
 		return ctrl.Result{}, nil
 	} else if err != nil {
 		ctxLogger.Error(err, "Failed to get Service")
+		return ctrl.Result{}, err
+	}
+	if err := ownership.RequireControlledBy(service, vmcp); err != nil {
 		return ctrl.Result{}, err
 	}
 

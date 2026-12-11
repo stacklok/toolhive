@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	mcpserver "github.com/stacklok/toolhive-core/mcpcompat/server"
+	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // TestLoopbackHostGuard pins the guard's decision table: which (local address,
@@ -84,7 +85,9 @@ func TestLoopbackHostGuard(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			}))
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, newRequest())
+			marker := &mcpparser.AuthzDenialMarker{}
+			req := newRequest()
+			h.ServeHTTP(rec, req.WithContext(mcpparser.WithAuthzDenialMarker(req.Context(), marker)))
 
 			assert.Equal(t, tt.wantPass, reached, "Host=%q localAddr=%v", tt.host, tt.localAddr)
 			if tt.wantPass {
@@ -92,6 +95,8 @@ func TestLoopbackHostGuard(t *testing.T) {
 			} else {
 				assert.Equal(t, http.StatusForbidden, rec.Code)
 			}
+			assert.Equal(t, mcpparser.AuthzDenialMarker{Denied: !tt.wantPass}, *marker,
+				"a rejected Host is marked as a refusal, with no reason")
 
 			// go-sdk answers a rejected Host with 403 "invalid Host header";
 			// anything else (here a 4xx for the session-less GET) means its

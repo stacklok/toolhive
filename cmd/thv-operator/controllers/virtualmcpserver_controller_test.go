@@ -343,6 +343,9 @@ func TestVirtualMCPServerEnsureRBACResources_Update(t *testing.T) {
 		},
 	}
 
+	existingSA.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
+	existingRole.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
+	existingRB.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, existingSA, existingRole, existingRB).
@@ -2491,6 +2494,9 @@ func TestVirtualMCPServerReconcile_HappyPath(t *testing.T) {
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	deployment.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
+	service.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	reconciler, k8sClient := newTestVirtualMCPServerReconciler(t, vmcp, mcpGroup, deployment, service, pod)
 
 	req := ctrl.Request{
@@ -2869,6 +2875,8 @@ func TestVirtualMCPServerEnsureDeployment_UpdateDeployment(t *testing.T) {
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	oldDeployment.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, configMap, oldDeployment).
@@ -2959,6 +2967,8 @@ func TestVirtualMCPServerEnsureDeployment_NoUpdateNeeded(t *testing.T) {
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	correctDeployment.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, configMap, correctDeployment).
@@ -3217,6 +3227,8 @@ func TestVirtualMCPServerEnsureDeployment_RemovesStaleHashAnnotation(t *testing.
 				},
 			}
 
+			vmcp.UID = "test-vmcp-uid"
+			staleDeployment.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 			k8sClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(vmcp, configMap, staleDeployment).
@@ -3321,6 +3333,8 @@ func TestVirtualMCPServerEnsureService_UpdateService(t *testing.T) {
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	oldService.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, oldService).
@@ -3378,6 +3392,8 @@ func TestVirtualMCPServerEnsureService_PreservesExternalAnnotations(t *testing.T
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	oldService.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, oldService).
@@ -3430,6 +3446,8 @@ func TestVirtualMCPServerEnsureService_NoUpdateNeeded(t *testing.T) {
 		},
 	}
 
+	vmcp.UID = "test-vmcp-uid"
+	correctService.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 	k8sClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(vmcp, correctService).
@@ -3644,6 +3662,8 @@ func TestVirtualMCPServerEnsureDeployment_ReplicaSync(t *testing.T) {
 
 			scheme := testutil.NewScheme(t)
 
+			vmcp.UID = "test-vmcp-uid"
+			existingDeployment.OwnerReferences = controlledBy(vmcp, "VirtualMCPServer")
 			fakeClient := fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(vmcp, mcpGroup, configMap, existingDeployment).

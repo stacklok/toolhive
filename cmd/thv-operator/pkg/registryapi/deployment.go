@@ -19,6 +19,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	ctrlutil "github.com/stacklok/toolhive/cmd/thv-operator/pkg/controllerutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 )
 
@@ -84,6 +85,8 @@ func (*manager) CheckAPIReadiness(ctx context.Context, deployment *appsv1.Deploy
 // upsertDeployment creates or updates a registry-api Deployment for the given MCPRegistry.
 // It sets the owner reference, checks for an existing deployment, and either creates,
 // updates (preserving Spec.Replicas for HPA compatibility), or skips if already up-to-date.
+// An existing deployment that the MCPRegistry does not control is neither updated nor
+// adopted; upsertDeployment returns an *ownership.NotControlledError instead.
 func (m *manager) upsertDeployment(
 	ctx context.Context,
 	mcpRegistry *mcpv1beta1.MCPRegistry,
@@ -121,6 +124,10 @@ func (m *manager) upsertDeployment(
 		return nil, fmt.Errorf("failed to get deployment %s: %w", deploymentName, err)
 	}
 
+	if err := ownership.RequireControlledBy(existing, mcpRegistry); err != nil {
+		return nil, err
+	}
+
 	// Check if the deployment needs to be updated
 	if !deploymentNeedsUpdate(existing, deployment) {
 		ctxLogger.V(1).Info("Deployment already up-to-date, skipping update", "deployment", deploymentName)
@@ -143,11 +150,6 @@ func (m *manager) upsertDeployment(
 	// reconcile (same bug class as #5817/#5818).
 	if _, wantHash := deployment.Annotations[podTemplateSpecHashAnnotation]; !wantHash {
 		delete(existing.Annotations, podTemplateSpecHashAnnotation)
-	}
-
-	// Ensure owner reference is set on the existing object
-	if err := controllerutil.SetControllerReference(mcpRegistry, existing, m.scheme); err != nil {
-		return nil, fmt.Errorf("failed to set controller reference for existing deployment: %w", err)
 	}
 
 	if err := m.client.Update(ctx, existing); err != nil {

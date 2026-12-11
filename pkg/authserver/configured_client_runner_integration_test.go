@@ -443,6 +443,14 @@ func runConfiguredClientFlows(t *testing.T, backend string) {
 		assert.Contains(t, metadata.TokenEndpointAuthSigningAlgValuesSupported, "ES256")
 	})
 
+	t.Run("discovery advertises ID-JAG grant profile on both endpoints", func(t *testing.T) {
+		for _, path := range []string{oauthproto.WellKnownOAuthServerPath, oauthproto.WellKnownOIDCPath} {
+			metadata := fetchDiscoveryAt(t, srv.URL+path)
+			assert.Contains(t, metadata.GrantTypesSupported, oauthproto.GrantTypeJWTBearer, path)
+			assert.Equal(t, []string{oauthproto.GrantProfileIDJAG}, metadata.AuthorizationGrantProfilesSupported, path)
+		}
+	})
+
 	t.Run("authorize fails before upstream login without authorization_code", func(t *testing.T) {
 		for _, clientID := range []string{cfgNoCodeID, cfgExchangeOnly} {
 			status, code := authorizeProbe(t, srv.URL, clientID)

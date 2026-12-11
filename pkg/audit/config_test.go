@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/stacklok/toolhive/pkg/auth"
+	coreaudit "github.com/stacklok/toolhive-core/audit"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -201,6 +201,27 @@ func TestValidateAllValidEventTypes(t *testing.T) {
 
 	err := config.Validate()
 	assert.NoError(t, err)
+}
+
+func TestValidateOBOTokenExchangeEventType(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "obo_token_exchange", EventTypeOBOTokenExchange)
+	tests := []struct {
+		name   string
+		config *Config
+	}{
+		{name: "selected", config: &Config{EventTypes: []string{EventTypeOBOTokenExchange}}},
+		{name: "selected with others", config: &Config{EventTypes: []string{EventTypeMCPToolCall, EventTypeOBOTokenExchange}}},
+		{name: "excluded", config: &Config{ExcludeEventTypes: []string{EventTypeOBOTokenExchange}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.NoError(t, tt.config.Validate())
+		})
+	}
 }
 
 func TestConfigJSONSerialization(t *testing.T) {
@@ -490,10 +511,10 @@ func TestMaxDelegationDepthOrDefault(t *testing.T) {
 		cfg  *Config
 		want int
 	}{
-		{name: "nil receiver", cfg: nil, want: auth.DefaultMaxDelegationDepth},
-		{name: "nil MaxDelegationDepth field", cfg: &Config{}, want: auth.DefaultMaxDelegationDepth},
-		{name: "zero MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(0)}, want: auth.DefaultMaxDelegationDepth},
-		{name: "negative MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(-3)}, want: auth.DefaultMaxDelegationDepth},
+		{name: "nil receiver", cfg: nil, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "nil MaxDelegationDepth field", cfg: &Config{}, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "zero MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(0)}, want: coreaudit.DefaultMaxDelegationDepth},
+		{name: "negative MaxDelegationDepth", cfg: &Config{MaxDelegationDepth: depth(-3)}, want: coreaudit.DefaultMaxDelegationDepth},
 		{name: "positive MaxDelegationDepth is honored", cfg: &Config{MaxDelegationDepth: depth(5)}, want: 5},
 	}
 

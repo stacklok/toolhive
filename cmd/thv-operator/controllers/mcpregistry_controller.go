@@ -24,6 +24,7 @@ import (
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/registryapi"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/registryapi/config"
 )
@@ -208,6 +209,13 @@ func (r *MCPRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if reconcileErr == nil {
 			reconcileErr = statusUpdateErr
 		}
+	}
+
+	// An existing object the MCPRegistry does not control is reported on status
+	// (Ready=False, ResourceNotOwned). Its removal does not enqueue this
+	// MCPRegistry, so check again after a fixed delay instead of backing off.
+	if statusUpdateErr == nil && ownership.IsNotControlled(reconcileErr) {
+		return ctrl.Result{RequeueAfter: ownership.RequeueAfter}, nil
 	}
 
 	// 5. Determine requeue based on phase

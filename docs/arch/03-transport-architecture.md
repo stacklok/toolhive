@@ -344,8 +344,13 @@ direct Streamable HTTP uses `Mcp-Session-Id` and validates a session query
 parameter the same way, as the authz middleware scopes tool hints by it (an unknown
 one gets 404, not sessionless handling); transparent proxies validate both
 that header and the backend SSE `sessionId` query parameter, rejecting ambiguous
-carriers, including a query key that differs from a known spelling only in case
-(such as `SessionId`), which a backend may read case-insensitively. Transparent requests that forward a backend SID are checked even for
+carriers, including a query key that a backend's parser may read as a known
+spelling: one that differs only in case or in `_` and `-` (such as `SessionId` or
+`session-id`), a bracket or dot form (`sessionId[]`, `sessionId[0]`, `[sessionId]`,
+`sessionId.x`), a name with `.`, a space or an unmatched `[` inside it, which PHP
+reads as `_` (`session.id`, `session[id`), a Unicode case variant such as the dotless
+`ı` (`sessıonId`), and an empty name (`?=sessionId=...`). Such a request gets 404, and
+the parameter name is logged at DEBUG. Transparent requests that forward a backend SID are checked even for
 Modern MCP. Direct Modern POST requests intentionally ignore the SID and retain
 fresh per-request routing tokens; truly sessionless requests remain unaffected.
 
@@ -363,6 +368,51 @@ actually absent identity uses the unauthenticated sentinel. Non-nil identities
 (including synthetic anonymous/local identities) require valid nonempty string
 `iss` and `sub` claims without NUL bytes. Ownership never comes from outbound
 Authorization headers. Shared metadata does not replace live-stream affinity.
+
+Ownership alone does not tie a session to a workload: one principal may use
+several workloads that share a Redis server, and a proxy record carries the
+backend it routes to. The operator therefore always derives the session key
+prefix from the resource kind, namespace and name,
+`<keyPrefix or default>{mcpserver|mcpremoteproxy|virtualmcpserver:<ns>:<name>}:`
+(`runner.ScopedSessionKeyPrefix` in `pkg/runner/session_key_prefix.go`; the
+default is `thv:proxy:session:` for proxies and `thv:vmcp:session:` for vMCP),
+matching the auth server (`thv:auth:{ns:name}:`) and rate limiter
+(`thv:rl:{ns:name}:`) layouts. Replicas of one resource share sessions; a
+session ID presented to a different resource is looked up under that
+resource's prefix, is not found, and gets the usual 404. The scope has no UID,
+so a resource recreated under the same name reaches sessions still inside their
+TTL. `ScopedSessionKeyPrefix` refuses a namespace or name containing `:`, `{`
+or `}`, so one scoped prefix never starts another, and a base prefix containing
+`{` or `}`, so the per-resource segment stays the key's Redis Cluster hash tag. Both Redis session stores,
+the proxy's (`redisstore.RedisStorage`) and vMCP's
+(`redisstore.RedisSessionDataStorage`), only build a key from the canonical
+`uuid.String()` form of an ID and treat any other spelling (`{...}`,
+`urn:uuid:...`, upper case) as a missing session, so no client-supplied ID can
+name a key under a nested prefix, whichever proxy or vMCP passes it in. This
+matters for vMCP in particular, which checks ownership only after reading a
+record. The transparent proxy keeps an upstream ID that is already canonical and
+maps every other spelling to a UUID v5 of its exact bytes
+(`normalizeSessionID`), so distinct upstream tokens stay distinct sessions.
+The client still sees the upstream ID as issued. An upstream that issues IDs in
+another form (the Python MCP SDK's 32 hex characters, upper case) therefore had
+its records stored under the raw ID before this mapping and under the v5 UUID
+after it, which resets those sessions once on upgrade, and again on a rollback
+of the proxy runner alone.
+
+A RunConfig without `scaling_config.session_redis.key_prefix`, such as a
+hand-written one passed to `thv run --from-config`, gets the same protection:
+the proxy runner defaults to `thv:proxy:session:{workload:<ns>:<name>}:`, with
+an empty namespace outside Kubernetes (`proxySessionKeyPrefix`). In Kubernetes
+the namespace must come from the service account mount or `POD_NAMESPACE`
+(`k8s.GetPodNamespace`), and the runner refuses to start when it cannot read it
+or the workload has no name, instead of deriving a prefix that another workload
+could derive too. It resolves the prefix before deploying the workload, so a
+refused start leaves no backend behind. The `workload` kind is never written by the operator, whose
+configs always carry an explicit, already-scoped prefix and are used unchanged.
+An explicit prefix is never extended, so workloads given the same explicit
+prefix share sessions by the user's choice. User-facing effects, including the
+one-time session reset on upgrade, are in
+[Redis session storage](../session-storage.md).
 
 vMCP applies the same check (`sessionbinding.Validate`) to every Legacy request
 carrying `Mcp-Session-Id`, with the shared carrier parsing. Its 404 is a plain-text
@@ -493,10 +543,16 @@ Remote MCP servers can require OAuth 2.0 authentication. The architecture uses:
 4. **Token injection middleware** - Bearer token added to Authorization header
 5. **Client credentials storage** - Only OAuth client secrets stored in secrets provider (not access tokens)
 
+**Endpoint trust:** the remote MCP server drives discovery, so `pkg/auth/remote` and `pkg/auth/discovery` do not let its metadata choose where a static client secret goes. A static client secret is only used when the operator configured the issuer or the token URL. Operator-pinned endpoints are never replaced by discovered ones. Public clients (no secret, DCR, CIMD) follow discovered endpoints unchanged. See [Remote MCP Authentication](../remote-mcp-authentication.md#trust-in-discovered-endpoints-and-client-secrets).
+
 **Implementation:**
 - `pkg/runner/config.go` - `RemoteAuthConfig` struct
 - `pkg/transport/http.go` - `SetTokenSource` method
 - `pkg/auth/oauth/flow.go` - OAuth flow and TokenSource creation
+
+**Private targets:** discovery and renewal requests whose URLs the remote server supplies are refused on private addresses unless the configured remote is internal: an IP literal or `localhost`, or a name whose every DNS answer is private and whose detection request was answered from a private address (`networking.TargetIsPrivate`, `discovery.AuthInfo.ReachedPublicAddress`). See [Remote MCP Authentication](../remote-mcp-authentication.md#private-network-targets).
+
+**Authorization server mix-up defense (RFC 9207):** the callback of the authorization code flow checks the `iss` parameter of the authorization response, error responses included, before it reads the code, and a response that fails the check is not redeemed (RFC 9700 section 4.4). `state` cannot do this: the server the flow starts at sees it and can replay it in a request to any other server. The expected issuer (`oauth.Config.Issuer`) for endpoints from metadata that a remote MCP server points at is the metadata's `issuer` when that is the URL the metadata was discovered at. When the metadata names another issuer, that issuer's own metadata is fetched with the same discovery client and private-address policy, must name it (RFC 8414 section 3.3), and must list identical authorization and token endpoints in one of its two documents, which then also supply the RFC 9207 flag; otherwise, or if the fetch fails, responses must name the metadata URL (`discovery.AuthServerInfo.ResponseIssuer`). At most five entries of a protected resource's `authorization_servers` list are tried. Metadata of an operator-configured issuer is taken as published (`discovery.DiscoverConfiguredAuthServer`). A missing `iss` is refused only when the metadata advertises `authorization_response_iss_parameter_supported` (in either the OpenID Connect or the OAuth document of the same issuer). With both endpoints pinned by the operator, `iss` is compared only when an issuer is configured as well, and is never required. With only one pinned, the other endpoint is discovered from the issuer (the operator's, or else the one the remote server names), from that issuer's own verified metadata, and responses are checked against that issuer (required only when the pinned endpoint is the token endpoint and the issuer advertises it); the pinned endpoint itself may be on any host. The browser sign-in of `thv registry login` and `thv llm` (`pkg/auth/tokensource`) checks `iss` the same way against the configured issuer as its verified metadata names it. An authorization server that does not send `iss` is not protected by this check.
 
 ### TLS and CA trust
 

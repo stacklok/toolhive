@@ -434,6 +434,9 @@ func TestBuildServeConfigMapsSharedFields(t *testing.T) {
 		UsageMetricsMiddleware:  func(h http.Handler) http.Handler { return h },
 		AuditConfig:             &audit.Config{},
 		AuditSubjectEnricher:    stubSubjectEnricher,
+		AuditLogger:             testAuditLogger,
+		AuditActorResolver:      stubActorResolver,
+		AuditRefusalLimiter:     newTestRefusalLimiter(t),
 		CallBinding:             testCallBinding(),
 	}
 

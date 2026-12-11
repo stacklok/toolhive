@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"os"
 	"regexp"
@@ -47,6 +48,14 @@ const (
 
 	// ingressClusterName is the cluster referenced by the ingress route config.
 	ingressClusterName = "ingress_upstream"
+
+	// runnerPolicy names the ingress RBAC policy that admits only requests
+	// with the deployment's ingress token (see buildIngressTokenRBAC).
+	runnerPolicy = "proxy-runner"
+
+	// workloadPolicy names the egress RBAC policy that admits only clients on
+	// the workload's internal network (see buildWorkloadClientRBAC).
+	workloadPolicy = "workload"
 )
 
 func getEnvoyImage() string {
@@ -121,6 +130,60 @@ type envoyHCM struct {
 	UpgradeConfigs    []envoyUpgradeConfig `json:"upgrade_configs,omitempty"`
 	HTTPFilters       []envoyHTTPFilter    `json:"http_filters"`
 	RouteConfig       *envoyRouteConfig    `json:"route_config,omitempty"`
+	// LocalReplyConfig rewrites the replies Envoy generates itself, never an
+	// upstream response.
+	LocalReplyConfig *envoyLocalReplyConfig `json:"local_reply_config,omitempty"`
+}
+
+// envoyLocalReplyConfig customizes Envoy's own replies.
+type envoyLocalReplyConfig struct {
+	Mappers []envoyLocalReplyMapper `json:"mappers"`
+}
+
+// envoyLocalReplyMapper adds headers to the local replies its filter matches.
+type envoyLocalReplyMapper struct {
+	Filter       envoyStatusCodeFilter    `json:"filter"`
+	HeadersToAdd []envoyHeaderValueOption `json:"headers_to_add"`
+}
+
+// envoyStatusCodeFilter is an access log filter on the response status code.
+type envoyStatusCodeFilter struct {
+	StatusCodeFilter struct {
+		Comparison struct {
+			Op    string `json:"op"`
+			Value struct {
+				DefaultValue int    `json:"default_value"`
+				RuntimeKey   string `json:"runtime_key"`
+			} `json:"value"`
+		} `json:"comparison"`
+	} `json:"status_code_filter"`
+}
+
+// envoyHeaderValueOption is a header to add, replacing any of the same name.
+type envoyHeaderValueOption struct {
+	Header struct {
+		Key   string `json:"key"`
+		Value string `json:"value"`
+	} `json:"header"`
+	AppendAction string `json:"append_action"`
+}
+
+// ingressRefusedReplyConfig marks the ingress's own 403, which only its RBAC
+// filter sends (a request without the ingress token), with
+// runtime.IngressRefusedHeader. Local reply mappers never see upstream
+// responses, so a 403 from the MCP server is not marked.
+func ingressRefusedReplyConfig() *envoyLocalReplyConfig {
+	var mapper envoyLocalReplyMapper
+	comparison := &mapper.Filter.StatusCodeFilter.Comparison
+	comparison.Op = "EQ"
+	comparison.Value.DefaultValue = http.StatusForbidden
+	comparison.Value.RuntimeKey = "toolhive.ingress_refused_status"
+	var marker envoyHeaderValueOption
+	marker.Header.Key = strings.ToLower(runtime.IngressRefusedHeader)
+	marker.Header.Value = "true"
+	marker.AppendAction = "OVERWRITE_IF_EXISTS_OR_ADD"
+	mapper.HeadersToAdd = []envoyHeaderValueOption{marker}
+	return &envoyLocalReplyConfig{Mappers: []envoyLocalReplyMapper{mapper}}
 }
 
 // envoyAccessLog configures request access logging for an HCM.
@@ -211,8 +274,11 @@ type envoySafeRegex struct {
 }
 
 // envoyPrincipal matches a downstream principal. Any:true is a wildcard.
+// Exactly one field should be set: Principal is a protobuf oneof, so every
+// field is omitempty.
 type envoyPrincipal struct {
-	Any bool `json:"any"`
+	Any            bool            `json:"any,omitempty"`
+	DirectRemoteIP *envoyCIDRRange `json:"direct_remote_ip,omitempty"`
 }
 
 // ── DFP filter ───────────────────────────────────────────────────────────────
@@ -242,15 +308,77 @@ type envoyCIDRRange struct {
 	PrefixLen     int    `json:"prefix_len"`
 }
 
+// embeddedIPv4Forms returns, for each IPv4 prefix, the IPv6 prefixes that
+// embed it: IPv4-mapped (::ffff:0:0/96), NAT64 (64:ff9b::/96, RFC 6052) and
+// 6to4 (2002::/16). The Envoy DNS cache filter refuses them with the IPv4
+// ranges, so the result does not depend on how Envoy treats an IPv6 literal;
+// they are dormant while DFP DNS is V4_ONLY. Squid matches an IPv4-mapped
+// address against the IPv4 range itself and refuses the other forms through
+// squidEmbeddedIPv4Forms.
+func embeddedIPv4Forms(prefixes []netip.Prefix) []netip.Prefix {
+	var forms []netip.Prefix
+	for _, prefix := range prefixes {
+		if !prefix.Addr().Is4() {
+			continue
+		}
+		v4 := prefix.Addr().As4()
+		var mapped, nat64, sixToFour [16]byte
+		mapped[10], mapped[11] = 0xff, 0xff
+		copy(mapped[12:], v4[:])
+		nat64[1], nat64[2], nat64[3] = 0x64, 0xff, 0x9b
+		copy(nat64[12:], v4[:])
+		sixToFour[0], sixToFour[1] = 0x20, 0x02
+		copy(sixToFour[2:6], v4[:])
+		forms = append(forms,
+			netip.PrefixFrom(netip.AddrFrom16(mapped), 96+prefix.Bits()),
+			netip.PrefixFrom(netip.AddrFrom16(nat64), 96+prefix.Bits()),
+			netip.PrefixFrom(netip.AddrFrom16(sixToFour), 16+prefix.Bits()))
+	}
+	return forms
+}
+
+// buildDFPDNSCache builds the DNS cache shared by the DFP filter and cluster.
+// Its resolved-address filter removes every answer in the gateways (unless
+// --allow-docker-gateway) and in spec.blockedDestinations, with the IPv6
+// forms that embed them, before the cluster can connect to it, so the address
+// checked is the address connected to, for names and IP literals in any form
+// alike. With --allow-docker-gateway the gateways are cut out of the blocked
+// ranges, so a gateway inside a refused range stays reachable.
+//
+// The cache is shared by every request, so when the list applies only because
+// of a wildcard allow_host entry, Envoy also applies it to the profile's exact
+// host names. Exact IP-literal entries are cut out of the ranges like the
+// gateways, so they stay reachable (except under a profile that allows any
+// host, where the listed hosts get no exemption, as on Squid).
 func buildDFPDNSCache(spec proxySpec) envoyDNSCache {
 	cache := envoyDNSCache{Name: dfpCacheName, DNSLookupFamily: "V4_ONLY"}
+	destinations := spec.blockedDestinations(envoyNilProfileAllowsAll)
+	var exempt []netip.Addr
+	if !spec.allowsAnyHost(envoyNilProfileAllowsAll) {
+		_, exact := spec.wildcardHosts()
+		for _, host := range exact {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				exempt = append(exempt, addr)
+			}
+		}
+	}
+	var blocked []netip.Prefix
 	if spec.AllowDockerGateway {
+		blocked = excludeAddrs(destinations, append(exempt, spec.GatewayIPs...))
+	} else {
+		for _, gateway := range spec.GatewayIPs {
+			gateway = gateway.Unmap()
+			blocked = append(blocked, netip.PrefixFrom(gateway, gateway.BitLen()))
+		}
+		blocked = append(blocked, excludeAddrs(destinations, exempt)...)
+	}
+	if len(blocked) == 0 {
 		return cache
 	}
-	ranges := make([]envoyCIDRRange, len(spec.GatewayIPs))
-	for i, gateway := range spec.GatewayIPs {
-		gateway = gateway.Unmap()
-		ranges[i] = envoyCIDRRange{AddressPrefix: gateway.String(), PrefixLen: gateway.BitLen()}
+	blocked = append(blocked, embeddedIPv4Forms(blocked)...)
+	ranges := make([]envoyCIDRRange, len(blocked))
+	for i, prefix := range blocked {
+		ranges[i] = envoyCIDRRange{AddressPrefix: prefix.Addr().String(), PrefixLen: prefix.Bits()}
 	}
 	cache.ResolvedAddressFilter = &envoyAddressMatcher{Ranges: ranges}
 	return cache
@@ -272,9 +400,11 @@ type envoyRouteConfig struct {
 
 // envoyVirtualHost matches requests by domain and dispatches to a cluster.
 type envoyVirtualHost struct {
-	Name    string       `json:"name"`
-	Domains []string     `json:"domains"`
-	Routes  []envoyRoute `json:"routes"`
+	Name                    string       `json:"name"`
+	Domains                 []string     `json:"domains"`
+	Routes                  []envoyRoute `json:"routes"`
+	RequestHeadersToRemove  []string     `json:"request_headers_to_remove,omitempty"`
+	ResponseHeadersToRemove []string     `json:"response_headers_to_remove,omitempty"`
 }
 
 // envoyRoute matches a request prefix and forwards it to a cluster.
@@ -361,10 +491,12 @@ type envoyEndpointAddress struct {
 // buildEgressListener builds the Envoy listener config for outbound traffic.
 //
 // The resulting HCM HTTP filter chain is:
-//  1. (when !spec.AllowDockerGateway) RBAC DENY on gateway IP and hostnames
-//  2. RBAC ALLOW allowlist — empty policies map is Envoy's deny-all
-//  3. dynamic_forward_proxy HTTP filter — removes resolved gateway addresses
-//  4. router
+//  1. RBAC ALLOW on clients on the workload's internal network
+//  2. (when !spec.AllowDockerGateway) RBAC DENY on gateway IP and hostnames
+//  3. RBAC ALLOW allowlist — empty policies map is Envoy's deny-all
+//  4. dynamic_forward_proxy HTTP filter — removes resolved gateway and blocked
+//     addresses (see buildDFPDNSCache)
+//  5. router
 //
 // CONNECT upgrades are enabled so that HTTPS CONNECT tunnels pass through.
 func buildEgressListener(spec proxySpec) envoyListener {
@@ -430,10 +562,16 @@ func buildEgressListener(spec proxySpec) envoyListener {
 }
 
 // buildEgressHTTPFilters constructs the ordered list of HTTP filters for the
-// egress HCM. Gateway deny rules (when !spec.AllowDockerGateway) are placed
-// first so they are evaluated before the allowlist.
+// egress HCM. The client rule and the gateway deny rules (when
+// !spec.AllowDockerGateway) are placed first so they are evaluated before the
+// allowlist.
 func buildEgressHTTPFilters(spec proxySpec) []envoyHTTPFilter {
-	var filters []envoyHTTPFilter
+	// The workload reaches its egress proxy over its internal network only, so
+	// refuse every other client before any other rule.
+	filters := []envoyHTTPFilter{{
+		Name:        "envoy.filters.http.rbac",
+		TypedConfig: buildWorkloadClientRBAC(spec.InternalSubnets),
+	}}
 
 	if !spec.AllowDockerGateway {
 		filters = append(filters, envoyHTTPFilter{
@@ -461,6 +599,54 @@ func buildEgressHTTPFilters(spec proxySpec) []envoyHTTPFilter {
 	)
 
 	return filters
+}
+
+// buildWorkloadClientRBAC builds the egress RBAC ALLOW filter that admits
+// only clients whose socket address (direct_remote_ip, which no header can
+// set) is on the workload's internal network, where the workload reaches its
+// proxy. Any other client, such as another workload's container on the shared
+// external network, could otherwise use this proxy to reach this workload's
+// MCP container directly, or relay through its policy.
+func buildWorkloadClientRBAC(workloadSubnets []netip.Prefix) *envoyHTTPRBAC {
+	workload := make([]envoyPrincipal, len(workloadSubnets))
+	for i, subnet := range workloadSubnets {
+		workload[i] = envoyPrincipal{DirectRemoteIP: &envoyCIDRRange{
+			AddressPrefix: subnet.Addr().String(), PrefixLen: subnet.Bits(),
+		}}
+	}
+	return &envoyHTTPRBAC{
+		Type: typeHTTPRBAC,
+		Rules: envoyRBACRules{
+			Action: "ALLOW",
+			Policies: map[string]envoyRBACPolicy{
+				workloadPolicy: {Permissions: []envoyPermission{{Any: ptr.To(true)}}, Principals: workload},
+			},
+		},
+	}
+}
+
+// buildIngressTokenRBAC builds the ingress RBAC ALLOW filter that admits only
+// requests with the deployment's ingress token, which only the proxy runner
+// sends. The published port is bound to 127.0.0.1 only, but containers on the
+// shared external network reach the container port directly, and on Docker
+// Desktop, Podman machine and Lima the host aliases forward to the host
+// loopback. The virtual host strips the header before the MCP server.
+func buildIngressTokenRBAC(ingressToken string) *envoyHTTPRBAC {
+	return &envoyHTTPRBAC{
+		Type: typeHTTPRBAC,
+		Rules: envoyRBACRules{
+			Action: "ALLOW",
+			Policies: map[string]envoyRBACPolicy{
+				runnerPolicy: {
+					Permissions: []envoyPermission{{Header: &envoyHeaderMatcher{
+						Name:        strings.ToLower(runtime.IngressTokenHeader),
+						StringMatch: &envoyStringMatch{Exact: ingressToken},
+					}}},
+					Principals: []envoyPrincipal{{Any: true}},
+				},
+			},
+		},
+	}
 }
 
 // buildGatewayDenyRBAC builds an RBAC DENY filter that blocks the Docker bridge
@@ -805,15 +991,17 @@ func buildEgressCluster(spec proxySpec) envoyCluster {
 // buildIngressListener builds the Envoy listener config for inbound (ingress)
 // traffic. It binds on 0.0.0.0:hostPort inside the container so that Docker's
 // port forwarding (host:127.0.0.1:<hostPort> → container:<hostPort>) can reach
-// it. The host-side HostIP:"127.0.0.1" in the port binding provides the
-// localhost-only restriction; the container-side address must be 0.0.0.0 or
-// Docker's bridge forwarding cannot deliver traffic to the listener.
+// it; the container-side address must be 0.0.0.0 or Docker's bridge forwarding
+// cannot deliver traffic to the listener.
 //
-// The virtual host domain is always "*". Inbound host filtering is enforced
-// by the egress RBAC `:authority` matcher (hostMatchRegex), not the ingress
-// virtual host list — the transparent proxy sends "127.0.0.1:<port>" as the
-// Host header (port included), which would not match bare hostnames in a
-// domain list.
+// The host-side HostIP:"127.0.0.1" only limits who can reach the listener from
+// the host. Every container on the shared external network can reach the
+// container port directly, and on Docker Desktop, Podman machine and Lima the
+// host aliases forward to the host loopback. An RBAC filter
+// (buildIngressTokenRBAC) therefore refuses every request without the
+// deployment's ingress token, which only the local proxy runner sends.
+//
+// The virtual host domain is always "*" (see ingressDomains).
 func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 	domains := ingressDomains(spec)
 
@@ -823,7 +1011,12 @@ func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 		AccessLog:  stdoutAccessLog(),
 		// Disable the idle timer so a sparse-but-open SSE stream isn't reaped.
 		StreamIdleTimeout: "0s",
+		LocalReplyConfig:  ingressRefusedReplyConfig(),
 		HTTPFilters: []envoyHTTPFilter{
+			{
+				Name:        "envoy.filters.http.rbac",
+				TypedConfig: buildIngressTokenRBAC(spec.IngressToken),
+			},
 			{
 				Name:        "envoy.filters.http.router",
 				TypedConfig: &envoyRouter{Type: typeRouter},
@@ -834,6 +1027,10 @@ func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 				{
 					Name:    "ingress_service",
 					Domains: domains,
+					// The MCP server never sees the runner's ingress token.
+					RequestHeadersToRemove: []string{strings.ToLower(runtime.IngressTokenHeader)},
+					// Only the ingress's own refusals carry the marker.
+					ResponseHeadersToRemove: []string{strings.ToLower(runtime.IngressRefusedHeader)},
 					Routes: []envoyRoute{
 						{
 							Match: envoyRouteMatch{Prefix: "/"},
@@ -873,9 +1070,10 @@ func buildIngressListener(spec proxySpec, hostPort int) envoyListener {
 // Always returns a wildcard: the Inbound.AllowHost list contains bare hostnames
 // (e.g. "localhost", "127.0.0.1") but the transparent proxy sends a Host header
 // with a port suffix ("127.0.0.1:22354"), which Envoy would not match against
-// a bare hostname. The inbound access restriction is instead enforced by the
-// host-side port binding to 127.0.0.1, which already limits the ingress to
-// local connections only.
+// a bare hostname. Like the Squid ingress, the Envoy ingress therefore checks
+// no Host header. A Host check would not keep other workloads out anyway,
+// since they choose the header; the ingress token in buildIngressTokenRBAC
+// does that.
 func ingressDomains(_ proxySpec) []string {
 	return []string{"*"}
 }
@@ -916,41 +1114,16 @@ func buildIngressCluster(spec proxySpec) envoyCluster {
 	}
 }
 
-// writeEnvoyBootstrap marshals b to JSON and writes it to a temporary file at
-// mode 0644, returning the path. The bootstrap contains no secrets and must be
-// readable by the nonroot Envoy container. On success the file must outlive this call —
-// the Envoy container bind-mounts it read-only — so it is not removed here; the
-// caller removes it if setup fails afterward. On any error during writing, the
-// partially-created file is removed before returning.
+// writeEnvoyBootstrap marshals b to JSON and writes it with
+// writeIngressConfig, since it holds the deployment's ingress token. The file
+// must outlive this call, because the Envoy container bind-mounts it
+// read-only; the caller removes it if setup fails afterward.
 func writeEnvoyBootstrap(b envoyBootstrap) (string, error) {
 	data, err := json.Marshal(b)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal envoy bootstrap: %w", err)
 	}
-	tmpFile, err := os.CreateTemp("", "envoy-bootstrap-*.json")
-	if err != nil {
-		return "", fmt.Errorf("failed to create envoy bootstrap temp file: %w", err)
-	}
-	created := tmpFile.Name()
-	defer func() {
-		if cerr := tmpFile.Close(); cerr != nil {
-			slog.Warn("failed to close envoy bootstrap temp file", "error", cerr)
-		}
-	}()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = os.Remove(created)
-		return "", fmt.Errorf("failed to write envoy bootstrap: %w", err)
-	}
-	// 0o644: world-readable so the Envoy distroless container (UID 101) can
-	// read the bind-mounted file. On Linux Docker Engine, strict POSIX
-	// permissions apply — 0o600 prevents the container user from reading the
-	// file, causing Envoy to crash-loop. The bootstrap contains no secrets
-	// (only network topology: hostnames, ports, RBAC rules).
-	if err := tmpFile.Chmod(0o644); err != nil {
-		_ = os.Remove(created)
-		return "", fmt.Errorf("failed to set envoy bootstrap file permissions: %w", err)
-	}
-	return created, nil
+	return writeIngressConfig("envoy.json", string(data))
 }
 
 // ── envoyProxy ────────────────────────────────────────────────────────────────
@@ -1000,6 +1173,9 @@ func (e *envoyProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 
 	var ingressPort int
 	if spec.TransportType != "stdio" && spec.UpstreamPort > 0 {
+		if err := validateIngressToken(spec.IngressToken); err != nil {
+			return 0, err
+		}
 		// A random port avoids every same-image workload racing to bind the
 		// same preferred port when starting concurrently (see #6063).
 		port, err := networking.FindOrUsePort(0)
@@ -1024,7 +1200,7 @@ func (e *envoyProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 	success := false
 	defer func() {
 		if !success {
-			_ = os.Remove(configPath)
+			removeIngressConfig(configPath)
 		}
 	}()
 

@@ -35,6 +35,11 @@ func createTestMCPRegistry() *mcpv1beta1.MCPRegistry {
 	}
 }
 
+// ownedByRegistry returns the owner references of an object controlled by mcpRegistry.
+func ownedByRegistry(mcpRegistry *mcpv1beta1.MCPRegistry) []metav1.OwnerReference {
+	return []metav1.OwnerReference{*metav1.NewControllerRef(mcpRegistry, mcpv1beta1.GroupVersion.WithKind("MCPRegistry"))}
+}
+
 func TestEnsureRBACResources(t *testing.T) {
 	t.Parallel()
 
@@ -91,12 +96,13 @@ func TestEnsureRBACResources(t *testing.T) {
 				t.Helper()
 				mcpRegistry := createTestMCPRegistry()
 				resourceName := mcpRegistry.Name + "-registry-api"
+				objMeta := metav1.ObjectMeta{Name: resourceName, Namespace: mcpRegistry.Namespace, OwnerReferences: ownedByRegistry(mcpRegistry)}
 				return fake.NewClientBuilder().
 					WithScheme(testutil.NewScheme(t)).
 					WithObjects(
-						&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: mcpRegistry.Namespace}},
-						&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: mcpRegistry.Namespace}, Rules: registryAPIRBACRules},
-						&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: mcpRegistry.Namespace}, RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: resourceName}},
+						&corev1.ServiceAccount{ObjectMeta: *objMeta.DeepCopy()},
+						&rbacv1.Role{ObjectMeta: *objMeta.DeepCopy(), Rules: registryAPIRBACRules},
+						&rbacv1.RoleBinding{ObjectMeta: *objMeta.DeepCopy(), RoleRef: rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "Role", Name: resourceName}},
 					).Build()
 			},
 			validate: func(t *testing.T, c client.Client, mcpRegistry *mcpv1beta1.MCPRegistry) {
@@ -265,8 +271,9 @@ func TestEnsureRBACResources_EmptyImagePullSecretsPreservesSAPullSecrets(t *test
 	// (simulating OpenShift's openshift-controller-manager).
 	preexistingSA := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      resourceName,
-			Namespace: mcpRegistry.Namespace,
+			Name:            resourceName,
+			Namespace:       mcpRegistry.Namespace,
+			OwnerReferences: ownedByRegistry(mcpRegistry),
 		},
 		ImagePullSecrets: []corev1.LocalObjectReference{
 			{Name: resourceName + "-dockercfg-platform"},

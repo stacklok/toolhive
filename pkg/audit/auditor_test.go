@@ -14,6 +14,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -442,14 +443,16 @@ func TestGetClientIP(t *testing.T) {
 		expected   string
 	}{
 		{
-			name:     "X-Forwarded-For header",
-			headers:  map[string]string{"X-Forwarded-For": "192.168.1.100, 10.0.0.1"},
-			expected: "192.168.1.100",
+			name:       "X-Forwarded-For header is ignored",
+			headers:    map[string]string{"X-Forwarded-For": "192.168.1.100, 10.0.0.1"},
+			remoteAddr: "192.0.2.7:4431",
+			expected:   "192.0.2.7",
 		},
 		{
-			name:     "X-Real-IP header",
-			headers:  map[string]string{"X-Real-IP": "203.0.113.1"},
-			expected: "203.0.113.1",
+			name:       "X-Real-IP header is ignored",
+			headers:    map[string]string{"X-Real-IP": "203.0.113.1"},
+			remoteAddr: "192.0.2.7:4431",
+			expected:   "192.0.2.7",
 		},
 		{
 			name:       "RemoteAddr with port",
@@ -657,7 +660,7 @@ func TestExtractSubjects(t *testing.T) {
 		}
 
 		req := httptest.NewRequest("GET", "/test", nil)
-		// Shaped like what auth.claimsToIdentity produces for a 14-hop token:
+		// Shaped like what auth.AdmissionPolicy.Identity produces for a 14-hop token:
 		// the identity-layer parse caps at auth.DefaultMaxDelegationDepth (10),
 		// truncating the chain even though the raw "act" claim has all 14 hops.
 		parsed := coreaudit.ParseDelegationChain(claims["act"], auth.DefaultMaxDelegationDepth)
@@ -792,7 +795,7 @@ func TestExtractDelegationChainFromIdentity(t *testing.T) {
 	})
 
 	// The following two cases share an identity shaped exactly like what
-	// auth.claimsToIdentity produces for a 14-hop token: the identity-layer
+	// auth.AdmissionPolicy.Identity produces for a 14-hop token: the identity-layer
 	// parse always caps at auth.DefaultMaxDelegationDepth (10), so
 	// DelegationChain holds only the first 10 actors, truncated, with the
 	// full 14-hop chain still available in the raw "act" claim.
@@ -1081,8 +1084,8 @@ func TestResponseWriterCapture(t *testing.T) {
 	n, err = rw.Write([]byte("more data"))
 	assert.NoError(t, err)
 	assert.Equal(t, 9, n)
-	// Should not capture more data due to size limit
-	assert.Equal(t, "test", rw.body.String())
+	assert.Nil(t, rw.body)
+	assert.True(t, rw.bodyOversized)
 }
 
 func TestResponseWriterStatusCode(t *testing.T) {
@@ -1105,6 +1108,7 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	req := httptest.NewRequest("GET", "/test", nil)
 	req.Header.Set("User-Agent", "TestAgent/1.0")
 	req.Header.Set("X-Request-ID", "req-12345")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
 	req.RemoteAddr = "192.168.1.100:8080"
 
 	source := auditor.extractSource(req)
@@ -1112,7 +1116,10 @@ func TestExtractSourceWithHeaders(t *testing.T) {
 	assert.Equal(t, SourceTypeNetwork, source.Type)
 	assert.Equal(t, "192.168.1.100", source.Value)
 	assert.Equal(t, "TestAgent/1.0", source.Extra[SourceExtraKeyUserAgent])
-	assert.Equal(t, "req-12345", source.Extra[SourceExtraKeyRequestID])
+	assert.Equal(t, "req-12345", source.Extra[SourceExtraKeyRequestID],
+		"the client's X-Request-ID header is recorded as its claim")
+	assert.Equal(t, "203.0.113.9", source.Extra[SourceExtraKeyForwardedFor],
+		"the client's X-Forwarded-For header is recorded as its claim")
 }
 
 func TestErrorDetectionBodyCapture(t *testing.T) {
@@ -1474,6 +1481,86 @@ func newToolsCallRequest() *http.Request {
 	return req
 }
 
+func TestMiddlewareReadErrorDoesNotMarkRequestOversized(t *testing.T) {
+	t.Parallel()
+	auditor, logs := newBufferAuditorWithConfig(t, &Config{IncludeRequestData: true, MaxDataSize: 10})
+	req := httptest.NewRequest(http.MethodPost, "/mcp", iotest.ErrReader(io.ErrUnexpectedEOF))
+	auditor.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(httptest.NewRecorder(), req)
+	events := decodeAuditEvents(t, logs)
+	require.Len(t, events, 1)
+	extra := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+	assert.NotContains(t, extra, "request_body_omitted_reason")
+	assert.NotContains(t, events[0], "data")
+}
+
+func TestMiddlewareOmitsOversizedBodies(t *testing.T) {
+	t.Parallel()
+	const limit = 10
+	const errorResponse = `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"failed"}}`
+	for _, tc := range []struct {
+		name, request string
+		chunks        []string
+		capture       bool
+		outcome       string
+	}{
+		{"one write", "ok", []string{"abcdefghijklmnop"}, true, OutcomeSuccess},
+		{"split writes", "ok", []string{"abcdef", "ghijklmn", "op"}, true, OutcomeSuccess},
+		{"request one over", "abcdefghijk", []string{"ok"}, true, OutcomeSuccess},
+		{"exact limit", "abcdefghij", []string{"abcd", "efghij"}, true, OutcomeSuccess},
+		{"both one over", "abcdefghijk", []string{"abcdefghij", "k"}, true, OutcomeSuccess},
+		{"empty", "", nil, true, OutcomeSuccess},
+		{"disabled", "abcdefghijk", []string{"abcdefghijk"}, false, OutcomeSuccess},
+		{"application error", "ok", []string{errorResponse[:8], errorResponse[8:]}, true, OutcomeApplicationError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			auditor, logs := newBufferAuditorWithConfig(t, &Config{
+				IncludeRequestData: tc.capture, IncludeResponseData: tc.capture, MaxDataSize: limit,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tc.request))
+			id := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "user-123"}}
+			req = req.WithContext(auth.WithIdentity(req.Context(), id))
+			client := httptest.NewRecorder()
+			auditor.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, tc.request, string(body))
+				for _, chunk := range tc.chunks {
+					n, err := io.WriteString(w, chunk)
+					require.NoError(t, err)
+					require.Equal(t, len(chunk), n)
+				}
+			})).ServeHTTP(client, req)
+			response := strings.Join(tc.chunks, "")
+			assert.Equal(t, response, client.Body.String())
+			events := decodeAuditEvents(t, logs)
+			require.Len(t, events, 1)
+			event := events[0]
+			assert.Equal(t, tc.outcome, event["outcome"])
+			assert.Equal(t, "user-123", event["subjects"].(map[string]any)[SubjectKeyUserID])
+			extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+			data, _ := event["data"].(map[string]any)
+			for side, body := range map[string]string{"request": tc.request, "response": response} {
+				reason := side + "_body_omitted_reason"
+				if tc.capture && len(body) > limit {
+					assert.Equal(t, "max_data_size_exceeded", extra[reason])
+					assert.NotContains(t, data, side)
+				} else {
+					assert.NotContains(t, extra, reason)
+					if tc.capture && body != "" {
+						assert.Equal(t, body, data[side])
+					} else {
+						assert.NotContains(t, data, side)
+					}
+				}
+			}
+			if tc.capture && len(response) > limit {
+				assert.NotContains(t, extra, MetadataExtraKeyResponseSize)
+			}
+		})
+	}
+}
+
 // TestMiddlewareAuditsInnerChainOutcomes pins the audit-wraps-chain
 // arrangement: auth and the MCP parser run INSIDE the audit middleware, and
 // audit reads the identity and parsed MCP data back through the holder
@@ -1604,6 +1691,45 @@ func TestMiddlewareAuditsInnerChainOutcomes(t *testing.T) {
 		extra, ok := metadata["extra"].(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, "token_expired", extra[MetadataExtraKeyDenialReason])
+	})
+
+	t.Run("the token validator's 401 is recorded with denial_reason invalid_token", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+		validator, err := auth.NewTokenValidator(t.Context(), auth.TokenValidatorConfig{
+			Issuer:  "https://issuer.example.com",
+			JWKSURL: "https://issuer.example.com/jwks", // never fetched: the request has no token
+		})
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		auditor.Middleware(validator.Middleware(statusHandler(http.StatusOK))).ServeHTTP(rec, newToolsCallRequest())
+
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+		event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+		assert.Equal(t, OutcomeDenied, event["outcome"])
+		assert.Equal(t, map[string]any{SubjectKeyUser: "anonymous"}, event["subjects"])
+		extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+		assert.Equal(t, mcp.DenialReasonInvalidToken, extra[MetadataExtraKeyDenialReason])
+	})
+
+	t.Run("a policy denial is recorded with denial_reason policy_denied", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditor(t)
+
+		// pkg/authz cannot be imported here (it depends on this package), so
+		// mark the request as its handleUnauthorized does.
+		refuse := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mcp.MarkDenied(r.Context(), mcp.DenialReasonPolicyDenied)
+			http.Error(w, "Unauthorized", http.StatusForbidden)
+		})
+		auditor.Middleware(innerAuth(refuse)).ServeHTTP(httptest.NewRecorder(), newToolsCallRequest())
+
+		event := requireOneEvent(t, decodeAuditEvents(t, logBuf))
+		assert.Equal(t, OutcomeDenied, event["outcome"])
+		assert.Equal(t, "user-123", event["subjects"].(map[string]any)[SubjectKeyUserID])
+		extra := event["metadata"].(map[string]any)["extra"].(map[string]any)
+		assert.Equal(t, mcp.DenialReasonPolicyDenied, extra[MetadataExtraKeyDenialReason])
 	})
 
 	t.Run("a denial without a reason records none", func(t *testing.T) {
@@ -2021,6 +2147,60 @@ func TestAddMetadataAdmittedAfterExpiry(t *testing.T) {
 				assert.Equal(t, true, marked)
 			}
 			assert.Equal(t, tc.wantOperation, event.Metadata.Extra[MetadataExtraKeyOperationID])
+		})
+	}
+}
+
+// TestAuditor_DelegationDepthDefaultIsCore pins that, with maxDelegationDepth
+// unset, the Auditor records delegation chains up to toolhive-core's default
+// depth (16), not ToolHive's minting cap (10) the identity layer parses at.
+func TestAuditor_DelegationDepthDefaultIsCore(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		hops          int
+		wantHops      int
+		wantTruncated bool
+		wantOmitted   int
+	}{
+		{name: "12-hop chain is recorded in full", hops: 12, wantHops: 12},
+		{name: "20-hop chain is cut at 16", hops: 20, wantHops: 16, wantTruncated: true, wantOmitted: 4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			subs := make([]string, tt.hops)
+			for i := range subs {
+				subs[i] = fmt.Sprintf("agent-%d", i+1)
+			}
+			act := nestedActClaim(subs...)
+			// Shaped like auth.AdmissionPolicy.Identity's output: the identity layer
+			// parses at ToolHive's minting cap and keeps the raw claim.
+			identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+				Subject:         "user-123",
+				Claims:          map[string]any{"act": act},
+				DelegationChain: coreaudit.ParseDelegationChain(act, auth.DefaultMaxDelegationDepth),
+			}}
+
+			auditor, logBuf := newBufferAuditor(t)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			req := newToolsCallRequest()
+			req = req.WithContext(auth.WithIdentity(req.Context(), identity))
+			auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), req)
+
+			events := decodeAuditEvents(t, logBuf)
+			require.Len(t, events, 1)
+			chain, ok := events[0]["delegation"].(map[string]any)
+			require.True(t, ok, "event must carry the delegation chain")
+			hops, ok := chain["chain"].([]any)
+			require.True(t, ok)
+			assert.Len(t, hops, tt.wantHops)
+			assert.Equal(t, tt.wantTruncated, chain["truncated"])
+			assert.Equal(t, float64(tt.wantOmitted), chain["omitted"])
 		})
 	}
 }

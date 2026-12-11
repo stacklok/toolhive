@@ -241,6 +241,15 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         maxLength: 256
                                         minLength: 1
@@ -977,6 +986,15 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     maxLength: 256
                                     minLength: 1
@@ -1782,7 +1800,7 @@ spec:
                         default: 1024
                         type: integer
                       maxDelegationDepth:
-                        default: 10
+                        default: 16
                         minimum: 1
                         type: integer
                     type: object
@@ -3822,6 +3840,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -5126,6 +5160,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -5692,22 +5742,31 @@ spec:
                                   description: |-
                                     AccessTokenPath is the dot-notation path to the access token in the response.
                                     Example: "authed_user.access_token"
+                                    Sign-in fails when the authorization code response has nothing at this path;
+                                    a refresh response without it is read from its top-level access_token and
+                                    refresh_token.
                                   minLength: 1
                                   type: string
                                 expiresInPath:
                                   description: |-
                                     ExpiresInPath is the dot-notation path to the expires_in value (in seconds).
-                                    If not specified, defaults to "expires_in".
+                                    If not specified, defaults to "expires_in" next to the access token.
+                                    When nothing is at the path, the top-level expires_in is used.
                                   type: string
                                 refreshTokenPath:
                                   description: |-
                                     RefreshTokenPath is the dot-notation path to the refresh token in the response.
-                                    If not specified, defaults to "refresh_token".
+                                    If not specified, defaults to "refresh_token" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.refresh_token").
+                                    When the access token is found at its path, a refresh token missing at this
+                                    path is left unset rather than taken from the top level of the response.
                                   type: string
                                 scopePath:
                                   description: |-
                                     ScopePath is the dot-notation path to the scope string in the response.
-                                    If not specified, defaults to "scope".
+                                    If not specified, defaults to "scope" next to the access token (for
+                                    accessTokenPath "authed_user.access_token", "authed_user.scope").
+                                    When nothing is at the path, the top-level scope is used.
                                   type: string
                               required:
                               - accessTokenPath
@@ -6711,11 +6770,11 @@ spec:
                           data included in audit logs (in bytes).
                         type: integer
                       maxDelegationDepth:
-                        default: 10
+                        default: 16
                         description: |-
                           MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
                           recorded in an audit event's delegation chain. Deeper chains are
-                          truncated (marked with truncated=true). Defaults to 10 when unset.
+                          truncated (marked with truncated=true). Defaults to 16 when unset.
                         minimum: 1
                         type: integer
                     type: object
@@ -9302,8 +9361,21 @@ spec:
                     minimum: 0
                     type: integer
                   keyPrefix:
-                    description: KeyPrefix is an optional prefix for all Redis keys
-                      used by ToolHive
+                    description: |-
+                      KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+
+                      The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+                      to this prefix (default "thv:proxy:session:" for MCPServer and
+                      MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+                      one resource share sessions while resources that exist at the same time
+                      never read each other's. A prefix set here gets the segment too, so
+                      upgrading from a version without it changes every session key once:
+                      existing sessions are reset, including while the Deployment rolls. The
+                      prefix must not contain '{' or '}', because the segment is the Redis
+                      Cluster hash tag. The segment does not include the resource UID: a
+                      resource deleted and recreated under the same kind, namespace and name
+                      reaches the old sessions still inside their TTL. Clusters that share one
+                      Redis server must each use their own prefix or database.
                     type: string
                   passwordRef:
                     description: PasswordRef is a reference to a Secret key containing

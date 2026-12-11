@@ -45,6 +45,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
+	"github.com/stacklok/toolhive/pkg/authserver/upstream"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/dcrkey"
 )
@@ -3127,6 +3128,101 @@ func TestBuildUpstreamConfigs_DCRConfiguredAuthMethod(t *testing.T) {
 			}
 			assert.Equal(t, method, upstreams[0].OAuth2Config.TokenEndpointAuthMethod,
 				"the caller's run config must keep its configured method")
+		})
+	}
+}
+
+// TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy builds an
+// OAuth2 upstream whose token endpoint is left to discovery and redeems a
+// token through the resulting provider. A token endpoint the upstream's
+// metadata names on an authority the operator did not configure is dialed
+// under the server-supplied policy, so a loopback one is refused unless
+// allow_private_ips is set. One on the discovery URL's authority, or one the
+// operator configured, keeps the operator-configured policy.
+func TestBuildUpstreamConfigs_DCRDiscoveredTokenEndpointDialPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		// otherAuthority makes the metadata name a token endpoint on a
+		// second loopback listener rather than on the discovery server.
+		otherAuthority  bool
+		configured      bool
+		allowPrivateIPs bool
+		wantReached     bool
+	}{
+		"discovered on the discovery authority": {wantReached: true},
+		"discovered on another authority":       {otherAuthority: true},
+		"discovered on another authority with allow_private_ips": {
+			otherAuthority: true, allowPrivateIPs: true, wantReached: true,
+		},
+		"configured on another authority": {otherAuthority: true, configured: true, wantReached: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var reached atomic.Bool
+			tokenHandler := func(w http.ResponseWriter, _ *http.Request) {
+				reached.Store(true)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"access_token":"a","token_type":"Bearer"}`))
+			}
+			other := httptest.NewServer(http.HandlerFunc(tokenHandler))
+			t.Cleanup(other.Close)
+
+			var as *httptest.Server
+			mux := http.NewServeMux()
+			mux.HandleFunc("/token", tokenHandler)
+			mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+				tokenEndpoint := as.URL + "/token"
+				if tc.otherAuthority {
+					tokenEndpoint = other.URL + "/token"
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(oauthproto.AuthorizationServerMetadata{
+					Issuer:                            as.URL,
+					AuthorizationEndpoint:             as.URL + "/authorize",
+					TokenEndpoint:                     tokenEndpoint,
+					RegistrationEndpoint:              as.URL + "/register",
+					TokenEndpointAuthMethodsSupported: []string{"client_secret_post"},
+				})
+			})
+			mux.HandleFunc("/register", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(oauthproto.DynamicClientRegistrationResponse{
+					ClientID: "dcr-client-id", ClientSecret: "dcr-client-secret",
+					TokenEndpointAuthMethod: "client_secret_post",
+				})
+			})
+			as = httptest.NewServer(mux)
+			t.Cleanup(as.Close)
+
+			rc := &authserver.OAuth2UpstreamRunConfig{
+				AllowPrivateIPs: tc.allowPrivateIPs,
+				DCRConfig: &authserver.DCRUpstreamConfig{
+					DiscoveryURL: as.URL + "/.well-known/oauth-authorization-server",
+				},
+			}
+			if tc.configured {
+				rc.TokenEndpoint = other.URL + "/token"
+			}
+			got, _, err := buildUpstreamConfigs(context.Background(), []authserver.UpstreamRunConfig{{
+				Name: "dcr-upstream", Type: authserver.UpstreamProviderTypeOAuth2, OAuth2Config: rc,
+			}}, as.URL, newMemoryDCRStore(t), false)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+
+			provider, err := upstream.NewOAuth2Provider(got[0].OAuth2Config)
+			require.NoError(t, err)
+			t.Cleanup(provider.CloseIdleConnections)
+
+			_, err = provider.RefreshTokens(context.Background(), "refresh-token", "")
+			assert.Equal(t, tc.wantReached, reached.Load())
+			if !tc.wantReached {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "private IP address")
+			}
 		})
 	}
 }

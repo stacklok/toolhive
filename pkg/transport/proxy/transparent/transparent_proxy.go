@@ -32,9 +32,11 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/bodylimit"
+	"github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/healthcheck"
 	"github.com/stacklok/toolhive/pkg/mcp"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/transport/proxy/socket"
 	"github.com/stacklok/toolhive/pkg/transport/session"
 	"github.com/stacklok/toolhive/pkg/transport/types"
@@ -111,6 +113,10 @@ type TransparentProxy struct {
 
 	// stripConsentCookie prevents remembered-consent cookies (__Host-thv_consent_*) from reaching the backend.
 	stripConsentCookie bool
+
+	// ingressToken is sent in runtime.IngressTokenHeader on every request to
+	// the target (see WithIngressToken). Never log it.
+	ingressToken string
 
 	// Callback when the health check failure threshold is reached
 	onHealthCheckFailed types.HealthCheckFailedCallback
@@ -255,6 +261,45 @@ func WithStripConsentCookie() Option {
 	return func(p *TransparentProxy) {
 		p.stripConsentCookie = true
 	}
+}
+
+// WithIngressToken makes the proxy send token in runtime.IngressTokenHeader on
+// every request to the target, including health checks and session
+// re-initialization. The ingress proxy of a network-isolated workload refuses
+// requests without it, so only this proxy runner can use the ingress.
+func WithIngressToken(token string) Option {
+	return func(p *TransparentProxy) {
+		p.ingressToken = token
+	}
+}
+
+// upstreamTransport returns the round tripper for every request to the target:
+// http.DefaultTransport, or when an ingress token is set, a copy of it that
+// adds the token and never uses an HTTP proxy from the environment
+// (HTTP_PROXY), so the token goes only to the ingress. When an embedder has
+// replaced http.DefaultTransport with a wrapper, the copy is a fresh transport
+// with the standard library's settings instead.
+func (p *TransparentProxy) upstreamTransport() http.RoundTripper {
+	if p.ingressToken == "" {
+		return http.DefaultTransport
+	}
+	base := networking.CloneDefaultTransportWithDialControl(nil)
+	base.Proxy = nil
+	return &ingressTokenTransport{base: base, token: p.ingressToken}
+}
+
+// ingressTokenTransport sets the ingress token header on a copy of each
+// request, overwriting any value a client supplied.
+type ingressTokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+// RoundTrip implements http.RoundTripper.
+func (t *ingressTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	out := req.Clone(req.Context())
+	out.Header.Set(runtime.IngressTokenHeader, t.token)
+	return t.base.RoundTrip(out)
 }
 
 // WithStateless configures the proxy for stateless streamable-HTTP servers.
@@ -472,9 +517,9 @@ func NewTransparentProxyWithOptions(
 	if enableHealthCheck {
 		healthCheckURL := proxy.healthCheckURL()
 		if proxy.stateless {
-			mcpPinger = NewStatelessMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newStatelessMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		} else {
-			mcpPinger = NewMCPPingerWithTimeout(healthCheckURL, proxy.healthCheckPingTimeout)
+			mcpPinger = newMCPPinger(healthCheckURL, proxy.healthCheckPingTimeout, proxy.upstreamTransport())
 		}
 		// monitorHealth pings the backend on its own schedule, and /health answers
 		// from its last result, so a slow backend cannot hold a probe past its timeout.
@@ -1274,7 +1319,7 @@ func (p *TransparentProxy) Start(ctx context.Context) error {
 		},
 	}
 
-	proxy.Transport = newTracingTransport(http.DefaultTransport, p)
+	proxy.Transport = newTracingTransport(p.upstreamTransport(), p)
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		return p.modifyResponse(resp)
 	}

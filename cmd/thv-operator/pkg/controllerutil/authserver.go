@@ -995,7 +995,8 @@ func GenerateAuthServerEnvVars(
 //
 // The oidcConfig parameter provides:
 //   - AllowedAudiences: from oidcConfig.ResourceURL (REQUIRED)
-//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to ["openid", "offline_access"])
+//   - ScopesSupported: from oidcConfig.Scopes (optional, defaults to the server's
+//     default scopes ["openid", "profile", "email", "offline_access"] when empty)
 //
 // Returns nil if externalAuthConfigRef is nil or if the auth type is not embeddedAuthServer.
 // Returns error if oidcConfig is nil or oidcConfig.ResourceURL is empty when using embedded auth server.

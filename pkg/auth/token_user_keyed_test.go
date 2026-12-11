@@ -26,6 +26,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	"github.com/stacklok/toolhive/pkg/mcp"
 )
 
 // userSeen is what a storage layer observes about the canonical user while a
@@ -56,7 +57,7 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 		return jwt.MapClaims{"iss": issuer, "sub": sub, claimnames.TokenSessionIDKey: tsid}
 	}
 	blank := userSeen{"", true, "", true}
-	user := userSeen{sub, true, sub, true}
+	user := userSeen{"platform-" + sub, true, "platform-" + sub, true}
 	identityFallback := userSeen{"", false, "platform-" + sub, true}
 
 	tests := []struct {
@@ -133,6 +134,10 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 			route:       AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
 		},
 		{
+			name: "unbound (whitespace-only embedded issuer): key untouched", validatorIss: issuer, embeddedIss: "  ",
+			route: AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
+		},
+		{
 			name: "unbound (no validator issuer): key untouched", validatorIss: "", embeddedIss: issuer,
 			route: AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
 		},
@@ -159,10 +164,17 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 			var seen userSeen
+			identity := &Identity{
+				PrincipalInfo:  PrincipalInfo{Subject: sub, PlatformUserID: "platform-" + sub},
+				AdmissionRoute: tt.route,
+			}
 			if tt.wantRead {
 				reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), gomock.Any()).
 					DoAndReturn(func(ctx context.Context, _ string) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
 						seen = observeUser(ctx)
+						got, ok := IdentityFromContext(ctx)
+						require.True(t, ok)
+						require.Same(t, identity, got)
 						if tt.readerErr != nil {
 							return nil, nil, tt.readerErr
 						}
@@ -170,37 +182,32 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 					})
 			}
 
-			v := &TokenValidator{
-				issuer: tt.validatorIss, embeddedAuthServerIssuer: tt.embeddedIss, upstreamTokenReader: reader,
-			}
-			ctx := WithIdentity(context.Background(), &Identity{PrincipalInfo: PrincipalInfo{
-				Subject: sub, PlatformUserID: "platform-" + sub,
-			}})
+			v := &TokenValidator{issuer: tt.validatorIss, embeddedAuthServerIssuer: tt.embeddedIss}
+			ctx := context.Background()
 			if tt.ctxUser != "" {
 				ctx = WithPlatformUser(ctx, tt.ctxUser)
 			}
 
-			got, failed, err := v.loadUpstreamTokens(ctx, claimsWith(tt.tsid), tt.route)
+			err := v.admissionPolicy().LoadUpstreamTokens(ctx, reader, VerifiedToken{Claims: claimsWith(tt.tsid)}, identity)
 			if tt.wantRead {
 				require.Equal(t, tt.wantSeen, seen)
 			}
 			if tt.wantErr {
-				require.Error(t, err)
+				require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
 				require.Equal(t, tt.wantErrIsNoUsr, errors.Is(err, upstreamtoken.ErrNoCanonicalUser))
 				return
 			}
 			require.NoError(t, err)
-			require.Nil(t, failed)
 			if tt.wantCreds {
-				require.Equal(t, creds, got)
+				require.Equal(t, map[string]string{"github": "gh"}, identity.UpstreamTokens)
 			} else {
-				require.Nil(t, got)
+				require.Nil(t, identity.UpstreamTokens)
 			}
 		})
 	}
 }
 
-func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
+func TestSessionlessGrant_TokenSessionID(t *testing.T) {
 	t.Parallel()
 
 	const issuer = "https://as.example.com"
@@ -220,17 +227,24 @@ func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			v := &TokenValidator{issuer: issuer, embeddedAuthServerIssuer: issuer}
+			var reader upstreamtoken.TokenReader
 			if tt.hasReader {
-				v.upstreamTokenReader = upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+				mock := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+				mock.EXPECT().GetAllUpstreamCredentials(gomock.Any(), gomock.Any()).
+					Return(nil, nil, nil).AnyTimes()
+				reader = mock
 			}
-			claims := jwt.MapClaims{"iss": issuer, claimnames.NoUpstreamSessionKey: true}
+			claims := jwt.MapClaims{"sub": "user", "iss": issuer, claimnames.NoUpstreamSessionKey: true}
 			if tt.tsid != nil {
 				claims[claimnames.TokenSessionIDKey] = tt.tsid
 			}
 
-			got := v.isSessionlessGrant(&Identity{}, claims, provenanceSignedEmbeddedKey)
+			token := VerifiedToken{Raw: "token", Claims: claims, KeySource: KeySourceEmbedded}
+			identity, err := v.admissionPolicy().Identity(token)
+			require.NoError(t, err)
+			require.NoError(t, v.admissionPolicy().LoadUpstreamTokens(context.Background(), reader, token, identity))
 
-			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.want, identity.SessionlessGrant)
 		})
 	}
 }
@@ -261,6 +275,10 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		keyProvider bool
 		audience    string
 		ctxUser     string
+		// marker, when set, is placed in the request context as the audit
+		// middleware wrapping the validator would, so the test can read back
+		// the refusal mark.
+		marker *mcp.AuthzDenialMarker
 	}
 	bound := setup{embedded: true, keyProvider: true, audience: audience}
 
@@ -313,6 +331,9 @@ func TestMiddleware_UserKeying(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+signed)
 		if s.ctxUser != "" {
 			req = req.WithContext(WithPlatformUser(req.Context(), s.ctxUser))
+		}
+		if s.marker != nil {
+			req = req.WithContext(mcp.WithAuthzDenialMarker(req.Context(), s.marker))
 		}
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
@@ -402,9 +423,25 @@ func TestMiddleware_UserKeying(t *testing.T) {
 	t.Run("bound validator: delegated marker with tsid is rejected before the load", func(t *testing.T) {
 		t.Parallel()
 		reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
-		rr, id := run(t, bound, jwt.MapClaims{claimnames.DelegatedAccessKey: true}, reader)
+		s := bound
+		s.marker = &mcp.AuthzDenialMarker{}
+		rr, id := run(t, s, jwt.MapClaims{claimnames.DelegatedAccessKey: true}, reader)
 		require.Equal(t, http.StatusUnauthorized, rr.Code)
 		require.Nil(t, id)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *s.marker,
+			"the 401 is marked for the audit middleware")
+	})
+
+	t.Run("a token whose claims make no identity is refused and marked", func(t *testing.T) {
+		t.Parallel()
+		reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+		s := bound
+		s.marker = &mcp.AuthzDenialMarker{}
+		rr, id := run(t, s, jwt.MapClaims{"sub": nil}, reader)
+		require.Equal(t, http.StatusUnauthorized, rr.Code)
+		require.Contains(t, rr.Body.String(), "Invalid authentication claims")
+		require.Nil(t, id)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *s.marker)
 	})
 
 	t.Run("bound validator: delegated token without tsid reads nothing", func(t *testing.T) {

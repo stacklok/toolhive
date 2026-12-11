@@ -881,15 +881,19 @@ func idJAGRedeemable(trustedIssuers []tokenexchange.TrustedIssuer) bool {
 		trustedIssuers, tokenexchange.JWTBearerAssertionTypeIDJAG)) > 0
 }
 
-// authorizationGrantProfiles returns the grant profile URNs advertised in
-// metadata: WAG when any trusted issuer accepts wag assertions, nil otherwise.
-// ID-JAG is redeemable but not advertised in this version.
+// authorizationGrantProfiles returns the grant profile URNs advertised in metadata
+// when any trusted issuer accepts the corresponding assertion type. The profiles
+// are returned in [id-jag, wag] order, or nil when neither is accepted.
 func authorizationGrantProfiles(trustedIssuers []tokenexchange.TrustedIssuer) []string {
-	if len(tokenexchange.IssuersAcceptingAssertionType(
-		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) == 0 {
-		return nil
+	var profiles []string
+	if idJAGRedeemable(trustedIssuers) {
+		profiles = append(profiles, oauthproto.GrantProfileIDJAG)
 	}
-	return []string{oauthproto.GrantProfileWAG}
+	if len(tokenexchange.IssuersAcceptingAssertionType(
+		trustedIssuers, tokenexchange.JWTBearerAssertionTypeWAG)) > 0 {
+		profiles = append(profiles, oauthproto.GrantProfileWAG)
+	}
+	return profiles
 }
 
 // exchangeRefreshTokenCaps converts a delegate client's exchange_refresh_tokens

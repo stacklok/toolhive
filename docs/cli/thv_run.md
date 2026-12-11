@@ -80,7 +80,10 @@ You can specify the network mode for the container using the --network flag:
 - Custom network: $ thv run --network my-network <image>
 - Default (bridge): $ thv run <image>
 
-The --network flag accepts any Docker-compatible network mode.
+The --network flag accepts a Docker-compatible network mode, except one that
+joins a container or network ToolHive manages: "container:<name>" naming a
+ToolHive container, or a ToolHive network (toolhive-external, or any network
+whose name starts with "toolhive-").
 
 Examples:
   # Run a server from the registry
@@ -113,7 +116,7 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
 ### Options
 
 ```
-      --allow-docker-gateway[=true|false]                  Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, host.docker.internal, gateway.docker.internal, and host.containers.internal). Only applies when --isolate-network is set. Addresses are snapshotted at deployment; redeploy after runtime network changes. These are blocked by default even when insecure_allow_all is enabled. Gateway access is port-independent: it ignores the permission profile's allowed ports, so once enabled the gateway is reachable on any port.
+      --allow-docker-gateway[=true|false]                  Allow outbound connections to Docker/Podman host addresses (all daemon bridge gateways, runtime host-alias IPs, host.docker.internal, gateway.docker.internal, and host.containers.internal). Only applies when --isolate-network is set. Addresses are snapshotted at deployment; redeploy after runtime network changes. These are blocked by default even when insecure_allow_all is enabled. Gateway access is port-independent: it ignores the permission profile's allowed ports, so once enabled the gateway is reachable on any port. Also lets a profile that allows any host (insecure_allow_all, or allow_port without allow_host), and hosts matched by a wildcard allow_host entry, reach other containers on the runtime's bridge networks. Loopback, link-local and cloud metadata addresses stay refused for those. On the default Squid egress proxy a host whose DNS answers change quickly can get past these refusals; set TOOLHIVE_NETWORK_PROXY=envoy where that matters.
       --allowed-origins stringArray                        Exact-match allowlist for the HTTP Origin header (repeatable). Recommended when binding publicly; loopback binds derive a default allowlist automatically, non-loopback binds log a warning when no value is supplied. Example: https://my-mcp.example.com
       --audit-config string                                Path to the audit configuration file
       --authz-config string                                Path to the authorization configuration file
@@ -173,8 +176,8 @@ thv run [flags] SERVER_OR_IMAGE_OR_PROTOCOL [-- ARGS...]
       --remote-auth-bearer-token-file string               Path to file containing bearer token (alternative to --remote-auth-bearer-token)
       --remote-auth-callback-port int                      Port for OAuth callback server during remote authentication (default 8666)
       --remote-auth-client-id string                       OAuth client ID for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591))
-      --remote-auth-client-secret string                   OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
-      --remote-auth-client-secret-file string              Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
+      --remote-auth-client-secret string                   OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
+      --remote-auth-client-secret-file string              Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-issuer string                          OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
       --remote-auth-resource string                        OAuth 2.0 resource indicator (RFC 8707)
       --remote-auth-scope-param-name string                Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)

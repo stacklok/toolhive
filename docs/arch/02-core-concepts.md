@@ -188,7 +188,7 @@ A **permission profile** defines security boundaries for MCP servers:
    - Mount declaration formats: `path`, `host:container`, `scheme://resource:container-path`
 
 2. **Network Access**:
-   - `outbound.insecure_allow_all` - Allow all outbound connections
+   - `outbound.insecure_allow_all` - Allow outbound connections to any host, including private networks; with network isolation, loopback, link-local, cloud metadata addresses and the container runtime's own networks are refused (see [Private and metadata destinations](05-runconfig-and-permissions.md#private-and-metadata-destinations))
    - `outbound.allow_host` - Whitelist specific hosts
    - `outbound.allow_port` - Whitelist specific ports
    - `inbound.allow_host` - Whitelist inbound connections

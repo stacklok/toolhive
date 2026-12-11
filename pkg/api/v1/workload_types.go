@@ -93,6 +93,8 @@ type updateRequest struct {
 	// blocked by default in the egress proxy even when network isolation is on.
 	// Only applicable to Docker deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty"`
 	// Whether to mount the container's root filesystem as read-only.
 	// Only applicable to Docker/Podman deployments.

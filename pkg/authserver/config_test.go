@@ -3415,6 +3415,94 @@ func TestRunConfig_WAGTenancyReachesPolicy(t *testing.T) {
 	}
 }
 
+// TestRunConfigValidate_BindingScopes asserts that RunConfig.Validate checks
+// binding scopes against scopes_supported, falling back to DefaultScopes when
+// it is empty, and refuses them outside a [wag] policy.
+func TestRunConfigValidate_BindingScopes(t *testing.T) {
+	t.Parallel()
+
+	const resource = "https://mcp.example.com"
+	wag := []tokenexchange.JWTBearerAssertionType{tokenexchange.JWTBearerAssertionTypeWAG}
+	build := func(types []tokenexchange.JWTBearerAssertionType, supported, scopes []string, canonical bool) RunConfig {
+		bindings := []tokenexchange.JWTBearerSubjectBinding{{
+			Subject: "agent", AllowedResources: []string{resource}, Scopes: scopes,
+		}}
+		// A [wag] policy must declare its tenancy; the scope rules under test
+		// are what refuse a row.
+		var tenantClaim *tokenexchange.JWTBearerClaimMatch
+		if slices.Equal(types, wag) {
+			tenantClaim = &tokenexchange.JWTBearerClaimMatch{Name: "tenant", Value: "acme"}
+		}
+		cfg := RunConfig{
+			Issuer:           "https://example.com",
+			AllowedAudiences: []string{resource},
+			ScopesSupported:  supported,
+		}
+		if canonical {
+			cfg.TrustedIssuers = []tokenexchange.TrustedIssuer{{Name: "platform", IssuerURL: "https://platform.example.com"}}
+			cfg.InboundGrants = &InboundGrantsRunConfig{JWTBearer: &JWTBearerInboundGrantRunConfig{
+				IssuerPolicies: []JWTBearerIssuerPolicyRunConfig{{
+					IssuerRef: "platform", MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+					TenantClaim: tenantClaim,
+				}},
+			}}
+			return cfg
+		}
+		cfg.TrustedIssuers = []tokenexchange.TrustedIssuer{{
+			IssuerURL: "https://platform.example.com",
+			JWTBearerGrant: &tokenexchange.JWTBearerGrantPolicy{
+				MaxAssertionAge: "5m", SubjectBindings: bindings, AcceptedAssertionTypes: types,
+				TenantClaim: tenantClaim,
+			},
+		}}
+		return cfg
+	}
+	supported := []string{"openid", "tickets:read", "comments:write"}
+	const label = `trusted_issuers: issuer_url "https://platform.example.com": ` +
+		`jwt_bearer_grant subject "agent" scopes contains `
+	tests := []struct {
+		name      string
+		types     []tokenexchange.JWTBearerAssertionType
+		supported []string
+		scopes    []string
+		wantErr   string
+	}{
+		{name: "scopes within scopes_supported", types: wag, supported: supported, scopes: []string{"tickets:read", "comments:write"}},
+		{
+			name: "scope outside scopes_supported", types: wag, supported: supported, scopes: []string{"tickets:read", "tickets:close"},
+			wantErr: label + `"tickets:close" which is not in scopes_supported`,
+		},
+		{name: "empty scopes_supported accepts a default scope", types: wag, scopes: []string{"profile"}},
+		{
+			name: "empty scopes_supported refuses a custom scope", types: wag, scopes: []string{"tickets:read"},
+			wantErr: label + `"tickets:read" which is not in scopes_supported`,
+		},
+		{name: "no scopes", types: wag, supported: supported},
+		{
+			name: "scopes with unset types", supported: supported, scopes: []string{"tickets:read"},
+			wantErr: `trusted_issuers: issuer_url "https://platform.example.com": ` +
+				`jwt_bearer_grant.subject_bindings with scopes require accepted_assertion_types [wag]`,
+		},
+	}
+	for _, tt := range tests {
+		for _, layout := range []struct {
+			name      string
+			canonical bool
+		}{{"canonical", true}, {"legacy", false}} {
+			t.Run(layout.name+" "+tt.name, func(t *testing.T) {
+				t.Parallel()
+				cfg := build(tt.types, tt.supported, tt.scopes, layout.canonical)
+				err := cfg.Validate()
+				if tt.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.EqualError(t, err, tt.wantErr)
+			})
+		}
+	}
+}
+
 // TestConfig_WarnTrustedIssuerAudiences pins the invalid_target footgun
 // warning: it must fire at startup for an ExpectedAudience absent from
 // AllowedAudiences, and stay silent when the audience is present.

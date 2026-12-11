@@ -45,7 +45,8 @@ func init() {
 	skillInstallCmd.Flags().StringVar(&skillInstallClientsRaw, "clients", "",
 		`Comma-separated target client apps (e.g. claude-code,opencode), or "all" for every available client`)
 	skillInstallCmd.Flags().StringVar(&skillInstallScope, "scope", string(skills.ScopeUser), "Installation scope (user, project)")
-	skillInstallCmd.Flags().BoolVar(&skillInstallForce, "force", false, "Overwrite existing skill directory")
+	skillInstallCmd.Flags().BoolVar(&skillInstallForce, "force", false,
+		"Overwrite an existing skill directory, or replace a skill installed from a different source")
 	skillInstallCmd.Flags().StringVar(&skillInstallProjectRoot, "project-root", "", "Project root path for project-scoped installs")
 	skillInstallCmd.Flags().StringVar(&skillInstallGroup, "group", "", "Group to add the skill to after installation")
 	skillInstallCmd.Flags().BoolVar(&skillInstallAllowUnsigned, "allow-unsigned", false,

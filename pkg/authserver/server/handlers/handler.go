@@ -140,9 +140,12 @@ type Handler struct {
 	// /oauth/device_authorization endpoint, which mints persisted state
 	// (a device_code/user_code pair) on every call, exactly like
 	// /oauth/register. Same default rate and same per-process (not per-IP)
-	// reasoning as registerLimiter. Nil when device flow is disabled — in
-	// that case OAuthRoutes never registers the route, so the nil limiter is
-	// never dereferenced. Also nil in tests that construct Handler directly.
+	// reasoning as registerLimiter. DeviceAuthorizationHandler refuses early
+	// when the bucket is empty, but spends a token only on a request that
+	// passed validation and is about to store a device request, so invalid
+	// requests cannot drain it. Nil when device flow is
+	// disabled, and in tests that construct Handler directly, which skips the
+	// limit.
 	deviceAuthorizationLimiter *rate.Limiter
 	// deviceCodeInterval is the minimum time a device-flow client must wait
 	// between polls of the token endpoint, and the value advertised in the
@@ -175,6 +178,16 @@ type Handler struct {
 	// OAuthRoutes never registers the route in that case, so it is never
 	// dereferenced.
 	deviceVerificationLimiter *perIPLimiter
+	// deviceLoginLimiter bounds how fast POST /oauth/device stores pending
+	// device logins. DeviceVerificationSubmitHandler spends a token only on a
+	// submission that passed every check and is about to store one. Each
+	// stored login lives for storage.DefaultDeviceLoginTTL, so this per-process
+	// rate times that TTL bounds how many one replica can hold, whatever
+	// addresses the callers use; deviceVerificationLimiter alone gives no such
+	// bound. Same default rate and burst as authorizeLimiter. Nil when device
+	// flow is disabled, and in tests that construct Handler directly, which
+	// skips the limit.
+	deviceLoginLimiter *rate.Limiter
 }
 
 // DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
@@ -336,6 +349,7 @@ func NewHandler(
 		// per-process -- see deviceVerificationLimiter's field doc comment
 		// and perIPLimiter's doc comment for why.
 		h.deviceVerificationLimiter = newPerIPLimiter(rate.Limit(1), 5)
+		h.deviceLoginLimiter = rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst)
 		deviceStorage, ok := storage.Unwrap(stor).(storage.DeviceCodeStorage)
 		if !ok {
 			return nil, fmt.Errorf(
@@ -420,7 +434,7 @@ func (h *Handler) OAuthRoutes(r chi.Router) {
 	r.Post(server.TokenEndpointPath, h.TokenHandler)
 	r.Post("/oauth/register", h.rateLimitRegister(h.RegisterClientHandler))
 	if h.config.DeviceFlowEnabled {
-		r.Post("/oauth/device_authorization", h.rateLimitDeviceAuthorization(h.DeviceAuthorizationHandler))
+		r.Post("/oauth/device_authorization", h.DeviceAuthorizationHandler)
 		r.Get("/oauth/device", h.DeviceVerificationHandler)
 		r.Post("/oauth/device", h.rateLimitDeviceVerification(h.DeviceVerificationSubmitHandler))
 		r.Post("/oauth/device/confirm", h.DeviceVerificationConfirmHandler)
@@ -584,29 +598,12 @@ func writeCIMDRateLimitedOAuth(w http.ResponseWriter) {
 		"client metadata fetch rate limit exceeded, retry later")
 }
 
-// rateLimitDeviceAuthorization gates the unauthenticated
-// /oauth/device_authorization endpoint: over the limit it returns 429 with a
-// Retry-After hint rather than minting persisted state. Mirrors
-// rateLimitRegister exactly, including its nil-tolerant shape (nil when
-// device flow is disabled, in which case this wrapper is never installed by
-// OAuthRoutes anyway).
-func (h *Handler) rateLimitDeviceAuthorization(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, req *http.Request) {
-		if h.deviceAuthorizationLimiter != nil && !h.deviceAuthorizationLimiter.Allow() {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
-			return
-		}
-		next(w, req)
-	}
-}
-
 // rateLimitDeviceVerification gates the unauthenticated POST /oauth/device
 // endpoint: over the limit it returns 429 with a Retry-After hint rather than
 // running another user_code lookup. Per-IP (see perIPLimiter's doc comment
-// for why this endpoint differs from rateLimitDeviceAuthorization's
-// per-process gate), otherwise the same shape, including tolerating a nil
-// limiter when device flow is disabled.
+// for why this endpoint differs from deviceAuthorizationLimiter's
+// per-process bucket), and like it, a nil limiter (device flow disabled)
+// skips the limit.
 func (h *Handler) rateLimitDeviceVerification(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if h.deviceVerificationLimiter != nil && !h.deviceVerificationLimiter.allow(clientIP(req)) {

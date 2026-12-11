@@ -516,3 +516,41 @@ func TestRedeemer_ExpiryIsTheAssertionExpiry(t *testing.T) {
 		assert.True(t, got.Equal(expiry), "marked=%v: got %v, want the assertion exp %v", marked, got, expiry)
 	}
 }
+
+// TestRedeemer_CompleteGrantsScopes pins that complete grants exactly the
+// redemption's scopes, and none when the redemption sets none.
+func TestRedeemer_CompleteGrantsScopes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		scopes []string
+		want   fosite.Arguments
+	}{
+		{name: "scopes are granted", scopes: []string{"tickets:read", "comments:write"}, want: fosite.Arguments{"tickets:read", "comments:write"}},
+		{name: "nil grants none"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			deps := testIssuanceDeps(&testJWTBearerAssertionValidator{}, redemptionIssuers(t))
+			deps.consumer = &recordingAssertionConsumer{}
+			r := newRedeemer(deps)
+			req := newJWTBearerRequest(url.Values{})
+
+			err := r.complete(context.Background(), req, redemption{
+				claims:            &ValidatedClaims{Issuer: idJAGTestIssuer, Expiry: time.Now().Add(time.Minute)},
+				resource:          idJAGTestResource,
+				subject:           idJAGTestIssuer + "#agent",
+				replayPurpose:     jwtBearerReplayPurpose,
+				replayKey:         "key",
+				syntheticClientID: "jwt-bearer-test",
+				scopes:            tt.scopes,
+			})
+
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, req.GetGrantedScopes())
+			assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+		})
+	}
+}

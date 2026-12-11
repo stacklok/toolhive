@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -34,9 +35,12 @@ import (
 //     message.
 //   - Everything else renders through conversion.ErrorToToolResult.
 //
-// session is the session ClientSessionFromContext returns, and may be nil.
-func legacyToolCallError(session server.ClientSession, err error) (*mcp.CallToolResult, error) {
+// ctx is the request context, whose audit denial marker an authorization
+// denial marks (markAuthorizationDenial). session is the session
+// ClientSessionFromContext returns, and may be nil.
+func legacyToolCallError(ctx context.Context, session server.ClientSession, err error) (*mcp.CallToolResult, error) {
 	if errors.Is(err, vmcp.ErrAuthorizationFailed) {
+		markAuthorizationDenial(ctx, err)
 		return conversion.ErrorToToolResult(err), nil
 	}
 	if answer, ok := vmcp.URLElicitationFromError(err); ok {

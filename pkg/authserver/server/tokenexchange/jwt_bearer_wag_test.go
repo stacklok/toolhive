@@ -182,8 +182,18 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 	const (
 		notEnabled     = "invalid_assertion: The WAG assertion issuer is not enabled for this grant."
 		resourceDenied = "resource_denied"
+		// fosite prefixes its invalid_scope description to the hint.
+		invalidScopeDesc = "The requested scope is invalid, unknown, or malformed. "
+		// fosite prefixes its invalid_request description to the hint.
+		invalidRequestDesc = "The request is missing a required parameter, includes an invalid parameter value, " +
+			"includes a parameter more than once, or is otherwise malformed. "
 	)
 	wagOnly := []JWTBearerAssertionType{JWTBearerAssertionTypeWAG}
+	scopedBindings := []JWTBearerSubjectBinding{{
+		Claim:            &JWTBearerClaimMatch{Name: "roles", Value: wagTestRole},
+		AllowedResources: []string{idJAGTestResource},
+		Scopes:           []string{"tickets:read", "comments:write"},
+	}}
 	tests := []struct {
 		name         string
 		types        []JWTBearerAssertionType
@@ -193,6 +203,9 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 		typ          any
 		resource     []string
 		form         url.Values
+		requested    []string
+		bindings     []JWTBearerSubjectBinding
+		wantScopes   fosite.Arguments
 		wantCode     string
 		wantDesc     string
 		wantErrIs    error
@@ -284,6 +297,20 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			wantCode: "invalid_request", wantDesc: "The authorization_details parameter must not be repeated.",
 		},
 		{
+			name:     "repeated scope parameter",
+			types:    wagOnly,
+			bindings: scopedBindings,
+			form:     url.Values{"scope": {"tickets:read", "tickets:close"}},
+			wantCode: "invalid_request", wantDesc: invalidRequestDesc + "The scope parameter must not be repeated.",
+		},
+		{
+			name:     "empty scope parameter followed by another",
+			types:    wagOnly,
+			bindings: scopedBindings,
+			form:     url.Values{"scope": {"", "tickets:close"}},
+			wantCode: "invalid_request", wantDesc: invalidRequestDesc + "The scope parameter must not be repeated.",
+		},
+		{
 			name:     "claim value does not match",
 			types:    wagOnly,
 			mutate:   func(c *ValidatedClaims) { c.Claims["roles"] = []any{"web-team"} },
@@ -311,6 +338,67 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			wantCode: "invalid_target", wantDesc: resourceDenied,
 		},
 		{
+			name:     "scope claim that is an array",
+			types:    wagOnly,
+			mutate:   func(c *ValidatedClaims) { c.Claims["scope"] = []any{"tickets:read"} },
+			wantCode: "invalid_grant",
+			wantDesc: "invalid_assertion: The WAG assertion scope claim must be a string.",
+		},
+		{
+			name:      "requested scope outside the binding scopes",
+			types:     wagOnly,
+			bindings:  scopedBindings,
+			requested: []string{"tickets:close"},
+			wantCode:  "invalid_scope",
+			wantDesc:  invalidScopeDesc + "The requested scope 'tickets:close' is not permitted for this grant.",
+		},
+		{
+			name:      "requested scope against bindings without scopes",
+			types:     wagOnly,
+			requested: []string{"tickets:read"},
+			wantCode:  "invalid_scope",
+			wantDesc:  invalidScopeDesc + "The requested scope 'tickets:read' is not permitted for this grant.",
+		},
+		{
+			name:     "scope claim outside the binding scopes and no request",
+			types:    wagOnly,
+			bindings: scopedBindings,
+			mutate:   func(c *ValidatedClaims) { c.Claims["scope"] = "tickets:close" },
+			wantCode: "invalid_scope",
+			wantDesc: invalidScopeDesc + "The WAG scope claim leaves no scope to grant.",
+		},
+		{
+			name:         "no requested scope grants the binding scopes",
+			types:        wagOnly,
+			bindings:     scopedBindings,
+			wantScopes:   fosite.Arguments{"tickets:read", "comments:write"},
+			wantConsumed: true,
+		},
+		{
+			name:         "scope claim narrows the binding scopes",
+			types:        wagOnly,
+			bindings:     scopedBindings,
+			mutate:       func(c *ValidatedClaims) { c.Claims["scope"] = "tickets:read logs:read" },
+			wantScopes:   fosite.Arguments{"tickets:read"},
+			wantConsumed: true,
+		},
+		{
+			name:         "scp is not read for a WAG",
+			types:        wagOnly,
+			bindings:     scopedBindings,
+			mutate:       func(c *ValidatedClaims) { c.Claims["scp"] = []any{"tickets:read"}; c.Scopes = "tickets:read" },
+			wantScopes:   fosite.Arguments{"tickets:read", "comments:write"},
+			wantConsumed: true,
+		},
+		{
+			name:         "requested scope inside the ceiling is granted",
+			types:        wagOnly,
+			bindings:     scopedBindings,
+			requested:    []string{"comments:write"},
+			wantScopes:   fosite.Arguments{"comments:write"},
+			wantConsumed: true,
+		},
+		{
 			name:         "replayed assertion",
 			types:        wagOnly,
 			consumerErr:  fosite.ErrJTIKnown,
@@ -326,7 +414,11 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(claims)
 			}
-			f := newWAGFixture(t, claims, wagTestIssuers(t, tt.types...))
+			issuers := wagTestIssuers(t, tt.types...)
+			if tt.bindings != nil {
+				issuers[0].JWTBearerGrant.SubjectBindings = tt.bindings
+			}
+			f := newWAGFixture(t, claims, issuers)
 			f.validator.err = tt.validatorErr
 			f.consumer.err = tt.consumerErr
 			typ := tt.typ
@@ -338,13 +430,19 @@ func TestJWTBearerHandler_WAG(t *testing.T) {
 				resource = []string{idJAGTestResource}
 			}
 
-			err := f.handler.HandleTokenEndpointRequest(context.Background(),
-				newWAGRequestWithForm(t, typ, tt.form, resource...))
+			req := newWAGRequestWithForm(t, typ, tt.form, resource...)
+			req.SetRequestedScopes(tt.requested)
 
-			if tt.wantErrIs != nil {
+			err := f.handler.HandleTokenEndpointRequest(context.Background(), req)
+
+			switch {
+			case tt.wantErrIs != nil:
 				require.ErrorIs(t, err, tt.wantErrIs)
-			} else {
+			case tt.wantCode != "":
 				requireRefusal(t, err, tt.wantCode, tt.wantDesc)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantScopes, req.GetGrantedScopes())
 			}
 			if tt.wantConsumed {
 				assert.Equal(t, wagTestJTI, f.consumer.key)
@@ -365,7 +463,10 @@ func TestJWTBearerHandler_WAGLogsMatchedBindings(t *testing.T) {
 	issuer := testRedemptionIssuer(idJAGTestIssuer, nil, JWTBearerAssertionTypeWAG)
 	issuer.JWTBearerGrant.SubjectBindings = []JWTBearerSubjectBinding{
 		{Subject: wagTestSubject, AllowedResources: []string{idJAGTestResource}},
-		{Claim: &JWTBearerClaimMatch{Name: "roles", Value: wagTestRole}, AllowedResources: []string{idJAGTestResource}},
+		{
+			Claim: &JWTBearerClaimMatch{Name: "roles", Value: wagTestRole}, AllowedResources: []string{idJAGTestResource},
+			Scopes: []string{"tickets:read"},
+		},
 		// Matches the WAG (web-team) but does not list the resource.
 		{Claim: &JWTBearerClaimMatch{Name: "roles", Value: "web-team"}, AllowedResources: []string{otherResource}},
 	}
@@ -417,6 +518,7 @@ func TestJWTBearerHandler_WAGLogsMatchedBindings(t *testing.T) {
 				got = append(got, b.(string))
 			}
 			assert.Equal(t, tt.wantBindings, got)
+			assert.Equal(t, []any{"tickets:read"}, line["scopes"])
 			assert.NotContains(t, buf.String(), wagTestSubject, "the assertion's sub is never logged")
 			assert.NotContains(t, buf.String(), "web-team", "claim values from the assertion are never logged")
 		})
@@ -543,4 +645,95 @@ func TestJWTBearerHandler_WAGTenantRefusalLog(t *testing.T) {
 	assert.Equal(t, []any{"WARN", "DEBUG"}, levels)
 	assert.NotContains(t, buf.String(), "evil-tenant", "claim values from the assertion are never logged")
 	assert.NotContains(t, buf.String(), wagTestSubject, "the assertion's sub is never logged")
+}
+
+func TestWAGGrantedScopes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		requested       []string
+		ceiling         []string
+		asserted        []string
+		assertedPresent bool
+		want            []string
+		wantScope       string
+		wantEmptyGrant  bool
+	}{
+		{name: "no request grants the ceiling", ceiling: []string{"a", "b"}, want: []string{"a", "b"}},
+		{name: "asserted narrows the ceiling", ceiling: []string{"a", "b"}, asserted: []string{"a", "c"}, assertedPresent: true, want: []string{"a"}},
+		{name: "present empty asserted leaves no scope", ceiling: []string{"a", "b"}, assertedPresent: true, wantEmptyGrant: true},
+		{
+			name: "asserted only outside the ceiling leaves no scope", ceiling: []string{"a", "b"},
+			asserted: []string{"c"}, assertedPresent: true, wantEmptyGrant: true,
+		},
+		{name: "requested inside the ceiling", requested: []string{"a"}, ceiling: []string{"a", "b"}, want: []string{"a"}},
+		{name: "duplicate requested is granted once", requested: []string{"a", "a"}, ceiling: []string{"a", "b"}, want: []string{"a"}},
+		{name: "requested outside the ceiling", requested: []string{"c"}, ceiling: []string{"a", "b"}, wantScope: "c"},
+		{
+			name: "requested outside the asserted scopes", requested: []string{"b"}, ceiling: []string{"a", "b"},
+			asserted: []string{"a"}, assertedPresent: true, wantScope: "b",
+		},
+		{name: "empty ceiling and no request", want: []string{}},
+		{name: "empty ceiling with a request", requested: []string{"a"}, wantScope: "a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := wagGrantedScopes(tt.requested, tt.ceiling, tt.asserted, tt.assertedPresent)
+
+			if tt.wantEmptyGrant {
+				require.ErrorIs(t, err, fosite.ErrInvalidScope)
+				var rfc *fosite.RFC6749Error
+				require.ErrorAs(t, err, &rfc)
+				assert.Contains(t, rfc.HintField, "leaves no scope")
+				return
+			}
+			if tt.wantScope != "" {
+				require.ErrorIs(t, err, fosite.ErrInvalidScope)
+				var rfc *fosite.RFC6749Error
+				require.ErrorAs(t, err, &rfc)
+				assert.Contains(t, rfc.HintField, "'"+tt.wantScope+"'")
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tt.want, got)
+			assert.Len(t, got, len(tt.want))
+		})
+	}
+}
+
+func TestAssertedScopes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		claims      map[string]any
+		want        []string
+		wantPresent bool
+		wantErr     bool
+	}{
+		{name: "absent", claims: map[string]any{}},
+		{name: "space-separated string", claims: map[string]any{"scope": "a b"}, want: []string{"a", "b"}, wantPresent: true},
+		{name: "empty string is present and empty", claims: map[string]any{"scope": ""}, wantPresent: true},
+		{name: "array", claims: map[string]any{"scope": []any{"a"}}, wantErr: true},
+		{name: "number", claims: map[string]any{"scope": 5.0}, wantErr: true},
+		{name: "null", claims: map[string]any{"scope": nil}, wantErr: true},
+		{name: "object", claims: map[string]any{"scope": map[string]any{}}, wantErr: true},
+		{name: "scp alone is ignored", claims: map[string]any{"scp": []any{"a"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, present, err := assertedScopes(&ValidatedClaims{Claims: tt.claims, Scopes: "from-scp"})
+
+			if tt.wantErr {
+				requireRefusal(t, err, "invalid_grant", "invalid_assertion: The WAG assertion scope claim must be a string.")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPresent, present)
+			assert.ElementsMatch(t, tt.want, got)
+		})
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/stacklok/toolhive-core/env"
 	"github.com/stacklok/toolhive/pkg/audit"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverconfig "github.com/stacklok/toolhive/pkg/authserver"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
@@ -45,6 +47,7 @@ import (
 	vmcpclient "github.com/stacklok/toolhive/pkg/vmcp/client"
 	"github.com/stacklok/toolhive/pkg/vmcp/codemode"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
+	"github.com/stacklok/toolhive/pkg/vmcp/discovery"
 	_ "github.com/stacklok/toolhive/pkg/vmcp/discovery/environment" // registers runtime workload discovery
 	"github.com/stacklok/toolhive/pkg/vmcp/health"
 	"github.com/stacklok/toolhive/pkg/vmcp/k8s"
@@ -196,9 +199,16 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Discover backends and create client.
-	backends, backendClient, outgoingRegistry, err := discoverBackends(ctx, vmcpCfg)
+	backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, err := discoverBackends(ctx, vmcpCfg)
 	if err != nil {
 		return err
+	}
+	if oboAuditCloser != nil {
+		defer func() {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}()
 	}
 
 	// Create conflict resolver based on configuration.
@@ -230,6 +240,11 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 
 	// DynamicRegistry tracks backends for dynamic discovery in Kubernetes mode.
 	dynamicRegistry := vmcp.NewDynamicRegistry(backends)
+	for _, id := range unregistered {
+		if err := dynamicRegistry.Reserve(id); err != nil {
+			return fmt.Errorf("failed to reserve group member %q: %w", id, err)
+		}
+	}
 	backendRegistry := vmcp.BackendRegistry(dynamicRegistry)
 	slog.Info("dynamic backend registry enabled for Kubernetes environment")
 
@@ -781,15 +796,64 @@ func loadAuthServerConfig(configPath string) (*authserverconfig.RunConfig, error
 // discoverBackends initializes managers, discovers backends, and creates the
 // backend client. Returns an empty backends list (with no error) when
 // discovery succeeds but finds no backends (static or dynamic mode).
+//
+// In dynamic mode it also returns the IDs of the group's members that
+// discovery left out (no URL yet, conversion failed), for the caller to
+// reserve in the registry: they stay unroutable, but a composite step naming
+// one is never resolved to another backend's tool. Static mode lists every
+// configured backend, so it returns none.
+//
+// It also returns a closer for the audit log file the OBO audit event is
+// written to, nil when there is none, which the caller releases once the
+// registry is no longer used. discoverBackends releases it itself when it fails.
 func discoverBackends(
 	ctx context.Context,
 	cfg *config.Config,
-) ([]vmcp.Backend, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	return discoverBackendsUsing(ctx, cfg, discoverBackendsWithAudit)
+}
+
+// discoverBackendsUsing is discoverBackends with the discovery given. It opens
+// the audit log the OBO audit event is written to (see obo.OpenAudit), which
+// validates the audit configuration first, so an invalid one opens no file. The
+// event follows the audit block the vMCP audit middleware follows. It releases
+// the log when discover fails.
+func discoverBackendsUsing(
+	ctx context.Context,
+	cfg *config.Config,
+	discover func(context.Context, *config.Config, *slog.Logger, bool) (
+		[]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error),
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, io.Closer, error) {
+	oboAuditLogger, oboAuditCloser, oboAuditEnabled, err := obo.OpenAudit(cfg.Audit)
+	if err != nil {
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to set up the OBO audit event: %w", err)
+	}
+	backends, unregistered, backendClient, outgoingRegistry, err := discover(ctx, cfg, oboAuditLogger, oboAuditEnabled)
+	if err != nil {
+		if oboAuditCloser != nil {
+			if closeErr := oboAuditCloser.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close the OBO audit log: %v", closeErr))
+			}
+		}
+		return nil, nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, oboAuditCloser, nil
+}
+
+// discoverBackendsWithAudit is discoverBackends with the OBO audit logger and
+// its setting given.
+func discoverBackendsWithAudit(
+	ctx context.Context,
+	cfg *config.Config,
+	oboAuditLogger *slog.Logger,
+	oboAuditEnabled bool,
+) ([]vmcp.Backend, []string, vmcp.BackendClient, vmcpauth.OutgoingAuthRegistry, error) {
 	slog.Info("initializing outgoing authentication")
 	envReader := &env.OSReader{}
-	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(ctx, envReader)
+	outgoingRegistry, err := authfactory.NewOutgoingAuthRegistry(
+		ctx, envReader, authfactory.WithAudit(oboAuditLogger, oboAuditEnabled))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to create outgoing authentication registry: %w", err)
 	}
 
 	backendClient, err := vmcpclient.NewHTTPBackendClient(
@@ -797,10 +861,11 @@ func discoverBackends(
 		vmcpclient.WithRequestTimeoutResolver(backendRequestTimeoutResolver(cfg)),
 	)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create backend client: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("failed to create backend client: %w", err)
 	}
 
 	var discoverer aggregator.BackendDiscoverer
+	var members discovery.Discoverer
 	if len(cfg.Backends) > 0 {
 		// Static mode: use pre-configured backends from config.
 		slog.Info(fmt.Sprintf("Static mode: using %d pre-configured backends", len(cfg.Backends)))
@@ -827,20 +892,52 @@ func discoverBackends(
 		// create permission on MCPGroup CRDs). If the group does not exist,
 		// Discover returns ErrGroupNotFound which is handled below.
 		if err := migration.EnsureDefaultGroupExists(); err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to ensure default group exists: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to ensure default group exists: %w", err)
 		}
 		groupsManager, err := groups.NewManager()
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create groups manager: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to create groups manager: %w", err)
 		}
 
-		discoverer, err = aggregator.NewBackendDiscoverer(ctx, groupsManager, cfg.OutgoingAuth)
+		members, err = discovery.NewRuntimeDiscoverer(ctx)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("failed to create backend discoverer: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("failed to create backend discoverer: %w", err)
 		}
+		discoverer = aggregator.NewUnifiedBackendDiscoverer(members, groupsManager, cfg.OutgoingAuth)
 	}
 
-	return runDiscovery(ctx, cfg.Group, discoverer, backendClient, outgoingRegistry)
+	backends, backendClient, outgoingRegistry, err := runDiscovery(
+		ctx, cfg.Group, discoverer, backendClient, outgoingRegistry)
+	if err != nil || members == nil {
+		return backends, nil, backendClient, outgoingRegistry, err
+	}
+	unregistered, err := unregisteredMembers(ctx, members, cfg.Group, backends)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	return backends, unregistered, backendClient, outgoingRegistry, nil
+}
+
+// unregisteredMembers returns the names of the workloads in group that have
+// no backend in backends. A workload's name is its backend ID.
+func unregisteredMembers(
+	ctx context.Context, members discovery.Discoverer, group string, backends []vmcp.Backend,
+) ([]string, error) {
+	workloads, err := members.ListWorkloadsInGroup(ctx, group)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list workloads in group %s: %w", group, err)
+	}
+	registered := make(map[string]struct{}, len(backends))
+	for i := range backends {
+		registered[backends[i].ID] = struct{}{}
+	}
+	var unregistered []string
+	for _, w := range workloads {
+		if _, ok := registered[w.Name]; !ok {
+			unregistered = append(unregistered, w.Name)
+		}
+	}
+	return unregistered, nil
 }
 
 // runDiscovery calls Discover on the provided discoverer and handles the zero-backends

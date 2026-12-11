@@ -355,7 +355,7 @@ func TestGetPrompt_NotFound(t *testing.T) {
 //
 // The second leg pins the narrowing this test used to contradict: RouteTool also
 // accepts the "{workloadID}.{toolName}" alias ("be1.echo",
-// router/session_router.go:105), but an alias is not an ADVERTISED name, so a
+// router.ResolveToolRef), but an alias is not an ADVERTISED name, so a
 // direct CallTool on it is ErrNotFound. The alias exists for composite workflow
 // step definitions and still resolves there, inside the composer — the step path
 // never enters CallTool. Note that TestCallTool_CompositeWorkflow does NOT cover
@@ -406,7 +406,7 @@ func TestCallTool_ResolvesRenamedTool(t *testing.T) {
 	})
 
 	// The guarantee the alias actually exists for, and the only test in the suite
-	// that drives RouteTool's dot-convention FALLBACK (session_router.go:110-118)
+	// that drives RouteTool's dot-convention resolution (router.ResolveToolRef)
 	// rather than its exact-key fast path: a workflow step written "be1.echo"
 	// still resolves after conflict resolution rekeyed the table to "be1_echo".
 	// Without this leg, rejecting the alias for direct calls would leave the

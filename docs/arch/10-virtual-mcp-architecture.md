@@ -2378,17 +2378,63 @@ the policy and rejects composite workflows when it is configured. Missing scopes
 produce `vmcp.InsufficientScopeError` with the complete operation requirement;
 malformed claims and Cedar refusals remain ordinary authorization failures.
 
-This core capability is opt-in for library embedders. `server.New` projects
+This core capability is opt-in. `server.New` projects
 `server.Config.ScopeAuthorization` into the core and transport; embedders using
-`core.New` and `server.Serve` separately supply the same policy to both. Existing
-CLI and operator deployments do not enable it yet. The core never forwards
-backend authentication headers or determines which authorization server grants
-new scopes.
+`core.New` and `server.Serve` separately supply the same policy to both. Standalone
+YAML and operator deployments enable it through optional
+`incomingAuth.scopeAuthorization`; omitting it preserves existing behavior. The
+core never forwards backend authentication headers or determines which
+authorization server grants new scopes.
+
+The unified configuration embeds the core policy and adds `responseMode` and
+`toolResultClients`. Its own `Validate` method checks the complete policy and
+response settings; `config.ValidateScopeAuthorization` additionally checks OIDC
+authentication, the canonical gateway resource URL, and unsupported execution
+paths. Configuration and transport use the same resource URL parser. The CLI
+resolves optimizer/embedding flags into the effective configuration before
+validation, then `scopeServerConfig` copies the validated policy and response
+settings into `server.Config`. Side effects such as starting TEI occur later.
+Independent core and transport constructors retain validation and ownership
+copies for embedders. Scope challenges use the same explicit
+`incomingAuth.oidc.resource` as incoming authentication and protected-resource
+metadata; there is no audience fallback. This feature requires a direct bearer
+token in `Authorization`; `oidc.tokenHeader` must be unset or `Authorization`
+(case insensitive).
+Custom proxy token headers are unsupported because the proxy owns sign-in;
+configurations without scope authorization retain that mode.
+
+The resource must be the exact externally used identifier, including the public
+path behind a reverse proxy. The shared parser rejects decoded `.` and `..` path
+segments without rewriting the configured identifier. Root URLs, uppercase hosts,
+and explicit default ports remain accepted; syntax validation cannot infer the
+external deployment identity or establish client reachability.
+
+The operator exposes the policy at `spec.incomingAuth.scopeAuthorization`. Its
+converter deep-copies the policy and resolves an explicitly configured
+`oidcConfigRef.resourceUrl` into the runtime OIDC resource. Scope authorization
+cannot use the operator's default service URL. Explicit internal URLs are allowed
+when intended clients can access them; syntax validation cannot establish
+reachability. Admission rejects unsupported combinations and the ignored
+`spec.config.incomingAuth.scopeAuthorization` location. Reconciliation validates
+the resolved configuration before creating the ConfigMap; an invalid policy or
+resource sets `AuthConfigured=False` and returns a terminal specification error.
+The existing configuration checksum rolls out policy changes through the normal
+deployment path. Optimizer, embedding optimization, enabled code mode, and
+composite tools/references are unsupported while scope authorization is enabled.
+
+After a successful aggregation refresh, the observer emits at most one grouped
+warning per server instance for configured scope keys absent from the current
+aggregated view. Later missing views are logged at DEBUG, bounding WARN volume
+across caller-specific cache keys and invalidations. The observer runs inside the
+aggregation cache, so cache hits stay quiet. Identity or health filtering can
+explain absent tools; known pending backends or failed tool listings suppress the
+diagnostic without consuming the warning. It does not alter authorization or
+mark the operator resource as failed.
 
 ### Scope challenge rendering
 
 The transport owns `ScopeChallengeConfig`, independently of the core scope policy.
-It validates the canonical public resource URL, authentication/metadata handlers,
+It validates the canonical resource URL, authentication/metadata handlers,
 response mode, and configured client profiles before allocating transport
 resources. Core refusal remains authoritative: changing response encoding never
 changes Cedar precedence, the current-request scope decision, or whether a tool
@@ -2410,6 +2456,8 @@ client information through the existing factory decorator before the manager
 persists or caches the session. Restoration preserves
 those keys, and lookup after ownership neither refreshes the TTL nor restores
 backend connections. Modern requests use their per-request client information.
+Both configured profiles and runtime hints limit each name and version to 128
+Unicode code points; the profile table allows at most 64 distinct pairs.
 There is no user/token-keyed profile cache or separate global client map.
 
 Client information is a self-reported formatting hint, never authorization
@@ -2418,9 +2466,10 @@ schema's advice against behavior changes based on client information. Discovery
 always annotates mapped tools with their actual OAuth scope requirements, keeping
 the descriptors independent of response mode. No backend authentication headers
 are translated, and no denied operation is retried automatically. See
+[configuration examples](../authz.md#incoming-scope-authorization-for-vmcp) and
 [the embedding contract](../authz.md#incoming-scope-challenges-for-vmcp-embedders)
-for response modes and client verification requirements. YAML, CLI, and operator
-activation remain outside this transport API.
+for response modes and client verification requirements. Runtime configuration
+adapters activate the same transport API.
 
 ## Health Monitoring
 

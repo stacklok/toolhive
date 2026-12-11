@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -134,19 +135,11 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	}
 
 	// Load and validate configuration — file path takes precedence over group quick mode.
-	vmcpCfg, err := func() (*config.Config, error) {
-		switch {
-		case cfg.ConfigPath != "":
-			return loadAndValidateConfig(cfg.ConfigPath)
-		case cfg.GroupRef != "":
-			return generateQuickModeConfig(cfg.GroupRef)
-		default:
-			return nil, fmt.Errorf("either --config or --group must be specified")
-		}
-	}()
+	vmcpCfg, err := loadAndValidateConfig(cfg)
 	if err != nil {
 		return err
 	}
+	scopePolicy, scopeChallenge := scopeServerConfig(vmcpCfg)
 
 	// Apply --enable-audit flag when the config has no audit section.
 	if cfg.EnableAudit && vmcpCfg.Audit == nil {
@@ -492,6 +485,8 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		AuthMiddleware:          authMiddleware,
 		AuthzMiddleware:         authzMiddleware,
 		AuthInfoHandler:         authInfoHandler,
+		ScopeAuthorization:      scopePolicy,
+		ScopeChallenge:          scopeChallenge,
 		PassthroughHeaders:      vmcpCfg.PassthroughHeaders,
 		Instructions:            vmcpCfg.Instructions,
 		RateLimiter:             rateLimiter,
@@ -541,6 +536,21 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	return srv.Start(ctx)
 }
 
+// scopeServerConfig copies scope settings from the validated effective configuration.
+func scopeServerConfig(vmcpCfg *config.Config) (
+	*vmcp.ScopeAuthorizationConfig, *vmcpserver.ScopeChallengeConfig,
+) {
+	if vmcpCfg == nil || vmcpCfg.IncomingAuth == nil || vmcpCfg.IncomingAuth.ScopeAuthorization == nil {
+		return nil, nil
+	}
+	policy := vmcpCfg.IncomingAuth.ScopeAuthorization
+	return policy.ScopeAuthorizationConfig.DeepCopy(), &vmcpserver.ScopeChallengeConfig{
+		ResourceURL:       vmcpCfg.IncomingAuth.OIDC.Resource,
+		ResponseMode:      policy.ResponseMode,
+		ToolResultClients: slices.Clone(policy.ToolResultClients),
+	}
+}
+
 // embeddingManager is the minimal interface over *EmbeddingServiceManager needed
 // by the Serve lifecycle. Defined here to allow stub injection in unit tests;
 // production code passes a *EmbeddingServiceManager.
@@ -549,17 +559,11 @@ type embeddingManager interface {
 	Stop(ctx context.Context) error
 }
 
-// injectOptimizerConfig ensures vmcpCfg.Optimizer is non-nil when flag-driven
-// optimizer tiers are active, and starts the TEI container when EnableEmbedding
-// is true. Returns a non-nil cleanup func only when a TEI container was started;
-// the caller must defer it. mgr must be non-nil when cfg.EnableEmbedding is true.
+// injectOptimizerConfig starts TEI when EnableEmbedding is true, using optimizer
+// configuration already resolved by loadAndValidateConfig. It returns cleanup
+// only when TEI starts; callers must defer it. mgr must be non-nil when
+// cfg.EnableEmbedding is true.
 func injectOptimizerConfig(ctx context.Context, cfg ServeConfig, vmcpCfg *config.Config, mgr embeddingManager) (func(), error) {
-	if !cfg.EnableOptimizer && !cfg.EnableEmbedding {
-		return nil, nil
-	}
-	if vmcpCfg.Optimizer == nil {
-		vmcpCfg.Optimizer = &config.OptimizerConfig{}
-	}
 	if !cfg.EnableEmbedding {
 		return nil, nil
 	}
@@ -675,31 +679,32 @@ func listChangedFilter(cfg *config.Config) func(workloadID string) bool {
 	}
 }
 
-// loadAndValidateConfig loads and validates the vMCP configuration file.
-func loadAndValidateConfig(configPath string) (*config.Config, error) {
-	slog.Info(fmt.Sprintf("Loading configuration from: %s", configPath))
-
-	envReader := &env.OSReader{}
-	loader := config.NewYAMLLoader(configPath, envReader)
-	cfg, err := loader.Load()
+// loadAndValidateConfig resolves flag-implied features before validating the
+// effective configuration, without starting any dependent services.
+func loadAndValidateConfig(flags ServeConfig) (*config.Config, error) {
+	cfg, err := func() (*config.Config, error) {
+		switch {
+		case flags.ConfigPath != "":
+			return config.NewYAMLLoader(flags.ConfigPath, &env.OSReader{}).Load()
+		case flags.GroupRef != "":
+			return generateQuickModeConfig(flags.GroupRef)
+		default:
+			return nil, fmt.Errorf("either --config or --group must be specified")
+		}
+	}()
 	if err != nil {
-		slog.Error(fmt.Sprintf("Failed to load configuration: %v", err))
 		return nil, fmt.Errorf("configuration loading failed: %w", err)
+	}
+	if (flags.EnableOptimizer || flags.EnableEmbedding) && cfg.Optimizer == nil {
+		cfg.Optimizer = &config.OptimizerConfig{}
 	}
 
 	validator := config.NewValidator()
 	if err := validator.Validate(cfg); err != nil {
-		slog.Error(fmt.Sprintf("Configuration validation failed: %v", err))
 		return nil, fmt.Errorf("validation failed: %w", err)
 	}
 
-	slog.Info("configuration loaded and validated successfully")
-	slog.Info(fmt.Sprintf("  Name: %s", cfg.Name))
-	slog.Info(fmt.Sprintf("  Group: %s", cfg.Group))
-	slog.Info(fmt.Sprintf("  Conflict Resolution: %s", cfg.Aggregation.ConflictResolution))
-	if len(cfg.CompositeTools) > 0 {
-		slog.Info(fmt.Sprintf("  Composite Tools: %d defined", len(cfg.CompositeTools)))
-	}
+	slog.Debug("configuration loaded and validated successfully", "path", flags.ConfigPath, "name", cfg.Name, "group", cfg.Group)
 
 	return cfg, nil
 }
@@ -707,8 +712,8 @@ func loadAndValidateConfig(configPath string) (*config.Config, error) {
 // generateQuickModeConfig constructs a minimal in-memory config for zero-config
 // quick mode (thv vmcp serve --group <name>). It sets groupRef from groupRef,
 // incomingAuth to anonymous, and outgoingAuth.source to "inline" so no
-// Kubernetes API access is required. The generated config is validated before
-// being returned; returns an error if groupRef is empty or validation fails.
+// Kubernetes API access is required. loadAndValidateConfig validates it after
+// resolving flag-implied features; an empty groupRef is rejected here.
 func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 	if groupRef == "" {
 		return nil, fmt.Errorf("--group must not be empty")
@@ -728,9 +733,6 @@ func generateQuickModeConfig(groupRef string) (*config.Config, error) {
 				PrefixFormat: "{workload}_",
 			},
 		},
-	}
-	if err := config.NewValidator().Validate(cfg); err != nil {
-		return nil, fmt.Errorf("quick-mode config validation failed: %w", err)
 	}
 	return cfg, nil
 }

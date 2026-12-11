@@ -481,8 +481,12 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
 
-	// Cap every endpoint for direct embedders as well as runner-hosted servers.
-	router := handlerInstance.Routes(httplimit.Middleware(handlers.MaxDCRBodySize))
+	// Every endpoint, for direct embedders as well as runner-hosted servers,
+	// gets a request ID on its context and a capped body.
+	router := handlerInstance.Routes(
+		requestIDMiddleware,
+		httplimit.Middleware(handlers.MaxDCRBodySize),
+	)
 
 	slog.Debug("oauth authorization server initialized",
 		"issuer", cfg.Issuer,

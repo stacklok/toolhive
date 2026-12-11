@@ -123,8 +123,9 @@ jobs:
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-      # Generate a Sigstore signing config from TUF pointing to Rekor v2
-      # instead of Sigstore's default Rekor v1 log. Generated dynamically per
+      # Generate a Sigstore signing config from TUF with Rekor v2 and the public
+      # TSA enabled (the TUF config also lists Rekor v1, and Cosign v3 selects
+      # the highest supported Rekor API version, v2). Generated dynamically per
       # run so Rekor v2 shard rotations are picked up automatically via TUF.
       - name: Generate Sigstore Rekor v2 signing config
         run: |

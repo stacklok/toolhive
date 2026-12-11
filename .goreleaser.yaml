@@ -152,7 +152,8 @@ release:
     - glob: docs/operator/crd-api.md
 # This section defines how and which artifacts we want to sign for the release.
 # Uses a Sigstore signing config generated from TUF with Rekor v2 enabled
-# (COSIGN_SIGNING_CONFIG, created in .github/workflows/releaser.yml).
+# (COSIGN_SIGNING_CONFIG is set by .github/workflows/releaser.yml in CI and
+# required whenever signing runs; pass --skip=sign for local builds without it).
 # Verifying Rekor v2 bundles requires cosign v3.0.5+.
 signs:
   - cmd: cosign

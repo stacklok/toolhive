@@ -190,7 +190,7 @@ jobs:
           echo "helm install my-release oci://${REGISTRY}/${REPO}/${CHART_NAME} --version ${CHART_VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Verify Signature" >> $GITHUB_STEP_SUMMARY
+          echo "### Verify Signature (requires Cosign v3.0.5+)" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
           echo "cosign verify ${REGISTRY}/${REPO}/${CHART_NAME}:${CHART_VERSION} \\\\" >> $GITHUB_STEP_SUMMARY

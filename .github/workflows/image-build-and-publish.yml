@@ -72,11 +72,11 @@ jobs:
           cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
 
           # Sign the ko image
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:$TAG
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:$TAG"
 
           # Sign the latest tag if building from a tag
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:latest
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:latest"
           fi
 
   egress-proxy-image-build-and-publish:
@@ -144,8 +144,8 @@ jobs:
           TAG="$VERSION"
           SIGNING_CONFIG="${RUNNER_TEMP}/signing-config.json"
           cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:$TAG
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:latest
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:$TAG"
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:latest"
 
   operator-image-build-and-publish:
     name: Build and Publish Operator Image
@@ -227,11 +227,11 @@ jobs:
           cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
 
           # Sign the ko image
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:$TAG
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:$TAG"
 
           # Sign the latest tag if building from a tag
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:latest
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:latest"
           fi
 
   proxyrunner-image-build-and-publish:
@@ -303,11 +303,11 @@ jobs:
           cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
 
           # Sign the ko image
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:$TAG
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:$TAG"
 
           # Sign the latest tag if building from a tag
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:latest
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:latest"
           fi
 
   vmcp-image-build-and-publish:
@@ -390,9 +390,9 @@ jobs:
           cosign signing-config create --with-default-rekor-v2 --out "$SIGNING_CONFIG"
 
           # Sign the ko image
-          cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:$TAG
+          cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:$TAG"
 
           # Sign the latest tag if building from a tag
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            cosign sign -y --signing-config="$SIGNING_CONFIG" $BASE_REPO:latest
+            cosign sign -y --signing-config="$SIGNING_CONFIG" "$BASE_REPO:latest"
           fi

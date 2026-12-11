@@ -30,6 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -1006,6 +1007,13 @@ func validateDelegateClientViews(
 	for _, client := range clients {
 		if client.ClientID == "" {
 			return fmt.Errorf("delegate_clients: client_id is required")
+		}
+		// A SPIFFE client's act.sub is its SPIFFE ID, so no OAuth client may
+		// have an ID that reads as one. EmbeddedAuthServerConfig.ValidateInboundGrants
+		// mirrors this check at reconcile time.
+		if spiffeauth.HasSPIFFEPrefix(client.ClientID) {
+			return fmt.Errorf(
+				"delegate_clients: client_id %q must not start with \"spiffe:\" (reserved for SPIFFE IDs)", client.ClientID)
 		}
 		if _, ok := seen[client.ClientID]; ok {
 			return fmt.Errorf("delegate_clients: duplicate client_id %q", client.ClientID)

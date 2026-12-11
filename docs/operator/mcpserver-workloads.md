@@ -37,6 +37,19 @@ cannot create the placeholders, the `MCPServer` goes to `Failed` with
 The operator never changes an existing StatefulSet or Service of those names
 when it creates them.
 
+## Choosing a namespace
+
+Kubernetes RBAC cannot limit `list` and `watch` by object name, so the
+proxy-runner's Role can read every pod in its namespace, not only its own.
+Every MCPServer's proxy-runner can therefore see the specs of the other pods
+there, including environment variables set as literal values. Values taken
+from a Secret through `secretKeyRef` are not visible this way.
+
+Put MCPServers that should not see each other's pods, for example those of
+different teams or with different trust levels, in separate namespaces. For
+the same reason, prefer a namespace of their own over the operator's
+namespace.
+
 ## Recreate if the StatefulSet is deleted
 
 The operator owns that StatefulSet. If it is missing, the next reconcile

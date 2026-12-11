@@ -39,8 +39,8 @@ when it creates them.
 
 ## Choosing a namespace
 
-Kubernetes RBAC cannot limit `list` and `watch` by object name, so the
-proxy-runner's Role can read every pod in its namespace, not only its own.
+The proxy-runner finds its pods by label, not by name, so its Role can read
+every pod in its namespace, not only its own.
 Every MCPServer's proxy-runner can therefore see the specs of the other pods
 there, including environment variables set as literal values. Values taken
 from a Secret through `secretKeyRef` are not visible this way.

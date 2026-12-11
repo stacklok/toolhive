@@ -738,3 +738,32 @@ func TestRevokedGrantTTL_OutlivesRefreshTokenLifespanCap(t *testing.T) {
 		"a marker that expires before the longest refresh token would reopen the successor gap")
 	assert.Greater(t, RevokedGrantTTL, DefaultRefreshTokenTTL)
 }
+
+func TestValidateRegisterableClientID(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		id       string
+		reserved bool
+	}{
+		{name: "ordinary client ID", id: "agent-client"},
+		{name: "DCR-style UUID", id: "0b6c1a7e-3f39-4d2c-9a43-0d6f6a1d2c11"},
+		{name: "CIMD URL", id: "https://client.example.com/metadata.json"},
+		{name: "synthetic prefix", id: SyntheticClientIDPrefix + "delegate", reserved: true},
+		{name: "SPIFFE ID", id: "spiffe://example.org/ns/default/agent", reserved: true},
+		{name: "upper-case spiffe prefix", id: "SPIFFE:agent", reserved: true},
+		{name: "spiffe in the middle", id: "my-spiffe:agent"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := ValidateRegisterableClientID(tt.id)
+			if tt.reserved {
+				require.ErrorIs(t, err, ErrReservedClientID)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

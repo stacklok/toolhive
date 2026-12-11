@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -248,7 +249,8 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 		return err
 	}
 
-	// Resolve actor identity: explicit actor_token or authenticated client.
+	// Resolve the actor identity: the authenticated caller, which an
+	// actor_token may confirm but never change.
 	actorSub, err := h.resolveActorIdentity(ctx, params, client)
 	if err != nil {
 		return err
@@ -258,34 +260,9 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 		return err
 	}
 
-	// Build the delegated session with the user's identity and the
-	// authenticated client's identity. The third argument becomes the
-	// issued token's RFC 9068 client_id, so it must identify the client the
-	// token was actually issued to (client.GetID()) — not actorSub, which
-	// may name a distinct actor asserted via actor_token and belongs only
-	// in the act claim below.
-	delegatedSession := session.New(
-		delegatedSubject(validatedClaims),
-		"", // No IDP session link for delegated tokens.
-		client.GetID(),
-		session.UserClaims{
-			Name:  validatedClaims.Name,
-			Email: validatedClaims.Email,
-		},
-	)
-
-	act, externalIssuer, err := buildActClaim(validatedClaims, h.issuer, actorSub)
+	delegatedSession, err := h.newDelegatedSession(client, validatedClaims, actorSub)
 	if err != nil {
 		return err
-	}
-	delegatedSession.JWTClaims.Extra["act"] = act
-	// external_issuer records that this exchange (or, on re-exchange, a
-	// prior one in the chain) involved a trusted external issuer,
-	// independent of whether a client-namespace actor was also resolved
-	// (see buildActClaim's doc comment for why this is not nested inside
-	// act, and for how it is carried forward across re-exchanges).
-	if externalIssuer != "" {
-		delegatedSession.JWTClaims.Extra[claimnames.ExternalIssuerKey] = externalIssuer
 	}
 
 	// Compute the delegated token lifetime: the shorter of the subject token's
@@ -299,16 +276,56 @@ func (h *Handler) HandleTokenEndpointRequest(ctx context.Context, requester fosi
 
 	requester.SetSession(delegatedSession)
 
-	slog.Debug("Token exchange request validated",
-		"subject", validatedClaims.Subject,
-		"actor", actorSub,
-		"issuer", validatedClaims.Issuer,
-		"subject_token_client", validatedClaims.ExternalActor,
-		"subject_token_client_id", validatedClaims.ClientID,
-		"lifetime", lifetime.String(),
-	)
+	logExchangeValidated(client, validatedClaims, actorSub, lifetime)
 
 	return nil
+}
+
+// newDelegatedSession builds the session for an authorized exchange. A
+// self-exchange (see isSelfExchange) gets no act hop and keeps the subject
+// token's no-upstream-session marker; every other exchange gets the act claim
+// from buildActClaim and no marker.
+func (h *Handler) newDelegatedSession(
+	client fosite.Client, validatedClaims *ValidatedClaims, actorSub string,
+) (*session.Session, error) {
+	// Build the delegated session with the user's identity and the
+	// authenticated client's identity. The third argument becomes the
+	// issued token's RFC 9068 client_id, so it must identify the client the
+	// token was actually issued to (client.GetID()) — not actorSub, which
+	// for a SPIFFE client is the workload's SPIFFE ID and belongs only in
+	// the act claim below.
+	delegatedSession := session.New(
+		delegatedSubject(validatedClaims),
+		"", // No IDP session link for delegated tokens.
+		client.GetID(),
+		session.UserClaims{
+			Name:  validatedClaims.Name,
+			Email: validatedClaims.Email,
+		},
+	)
+
+	externalIssuer := externalOrigin(validatedClaims)
+	if isSelfExchange(validatedClaims, client, actorSub) {
+		// No act hop, so the no-upstream-session marker carried over from the
+		// subject token is the only remaining sign that the issued token has no
+		// upstream session. isSelfExchange already requires the marker to be true.
+		delegatedSession.JWTClaims.Extra[claimnames.NoUpstreamSessionKey] = true
+	} else {
+		act, err := buildActClaim(validatedClaims, h.issuer, actorSub)
+		if err != nil {
+			return nil, err
+		}
+		delegatedSession.JWTClaims.Extra["act"] = act
+	}
+	// external_issuer records that this exchange (or, on re-exchange, a
+	// prior one in the chain) involved a trusted external issuer,
+	// independent of whether a client-namespace actor was also resolved
+	// (see buildActClaim's doc comment for why this is not nested inside
+	// act, and for how it is carried forward across re-exchanges).
+	if externalIssuer != "" {
+		delegatedSession.JWTClaims.Extra[claimnames.ExternalIssuerKey] = externalIssuer
+	}
+	return delegatedSession, nil
 }
 
 // Hints for a refused terminal token. RFC 8693 section 2.2.2 requires
@@ -419,6 +436,15 @@ func issueBoundedAccessToken(
 	return err
 }
 
+// verifiedSPIFFEID returns the verified SPIFFE ID of an authenticated SPIFFE
+// client, and "" for every other client.
+func verifiedSPIFFEID(client fosite.Client) string {
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		return spiffeClient.SPIFFEID().String()
+	}
+	return ""
+}
+
 // authorizeDelegation runs the source policy (for clients that have one), then
 // consent, then scopes, then audiences, then the authorization_details hook,
 // in that order, so the hook sees only a request that passed every other
@@ -441,11 +467,9 @@ func (h *Handler) authorizeDelegation(
 			return err
 		}
 	}
-	spiffeID := ""
-	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
-		spiffeID = spiffeClient.SPIFFEID().String()
-	}
-	if err := checkDelegationConsent(validatedClaims, client.GetID(), actorSub, spiffeID, configuredDelegate); err != nil {
+	if err := checkDelegationConsent(
+		validatedClaims, client.GetID(), actorSub, verifiedSPIFFEID(client), configuredDelegate,
+	); err != nil {
 		return err
 	}
 
@@ -466,78 +490,79 @@ func (h *Handler) authorizeDelegation(
 	return nil
 }
 
-// resolveActorIdentity determines the acting party identity: either the
-// authenticated OAuth client ID, or — when actor_token is present — the
-// distinct actor identity it asserts.
+// resolveActorIdentity determines the acting party identity, which becomes
+// the outermost act.sub of the delegated token: the verified SPIFFE ID for an
+// authenticated SPIFFE client, the client ID for any other client.
 //
-// actor_token lets the authenticated client name a more specific actor than
-// its own client_id (e.g. a particular agent instance or delegate persona)
-// the same way a normal issued token records its client identity: via a
-// "client_id" claim. The actor_token's own "client_id" claim MUST match the
-// authenticated client ID — this is the client-ID binding check, proving the
-// token was minted for this client — while its "sub" claim is the actor
-// identity that is returned here and flows into the delegated token's act.sub
-// the same place a normal client's identity would go. "sub" is deliberately
-// not compared to client.GetID(): requiring equality there would make
-// actor_token unable to ever assert an identity different from
-// the OAuth client, collapsing it to a no-op self-check. Note that this does
-// not by itself grant the asserted actor any extra privilege: the resulting
-// actor identity still has to satisfy checkDelegationConsent (may_act,
-// ExternalActor, client_id binding, or the configured-delegate exemption)
-// like any other actor identity would.
+// An actor_token never changes that identity: its "client_id" claim must name
+// the authenticated client and its "sub" must equal the caller identity above.
+// A non-SPIFFE client cannot use client_credentials, so any token it holds
+// names someone else (a user it logged in, or a subject it exchanged). If its
+// sub were accepted, a delegate client D that exchanged workload A's token,
+// receiving {sub: A, client_id: D, act: {sub: D}}, could present that token as
+// an actor_token and become act.sub = A, satisfying a may_act meant for A. For
+// a SPIFFE client, a wildcard association gives many workloads one client ID,
+// so without the sub check workload B could present workload A's
+// client_credentials token and become act.sub = A. A distinct actor identity
+// is only available through an actor profile on ID-JAG issuance.
 //
-// An authenticated SPIFFE client is held to a stricter rule: a wildcard
-// association gives many workloads one client ID, so the client_id claim alone
-// would let workload B present workload A's client_credentials token as its
-// actor_token and become act.sub = A. For such a caller the actor token's sub
-// must therefore also equal the caller's verified SPIFFE ID, which means it
-// cannot assert a different actor. Without an actor_token the actor is the
-// caller's SPIFFE ID too, so for a SPIFFE client the outermost act.sub always
-// names the workload making the request. Any other client is its own client ID.
+// Client IDs and SPIFFE IDs share act.sub, so a client that is not a SPIFFE
+// client is refused when its own client ID starts with "spiffe:". Configuration
+// validation and client registration already refuse such client IDs, but a
+// stored client an embedder wrote around them (an unmarked row
+// ClientAdmissionStorage still serves) must not be able to act as a workload.
 func (h *Handler) resolveActorIdentity(
 	ctx context.Context, params *formParams, client fosite.Client,
 ) (string, error) {
-	if params.actorToken != "" {
-		// Validate actor_token against the AS's own JWKS (must be self-issued).
-		actorClaims, err := h.selfValidator.Validate(ctx, params.actorToken)
-		if err != nil {
-			slog.Debug("Actor token validation failed", "error", fmt.Errorf("actor token: %w", err))
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token is invalid or could not be verified."))
-		}
-		// A terminal token is refused as an actor token too. This runs before
-		// any other claim of the token is used.
-		if err := refuseTerminalToken(restrictionsOf(actorClaims), "Actor", client.GetID(),
-			hintActorDelegatedAccess, hintActorAuthorizationDetails); err != nil {
-			return "", err
-		}
-		// Client-ID binding: actor_token's client_id claim MUST match the
-		// authenticated client ID. This prevents replay attacks where a leaked
-		// actor token is presented by a different client. The client ID is
-		// always verified by fosite's client authentication before reaching here.
-		// RFC 8693 §2.2.2 requires invalid_request when an actor token is
-		// unacceptable based on policy.
-		if actorClaims.ClientID != client.GetID() {
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token's client_id claim does not match the authenticated client identity."))
-		}
-		if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok &&
-			actorClaims.Subject != spiffeClient.SPIFFEID().String() {
-			slog.Debug("Actor token subject does not match the authenticated workload",
-				"client_id", client.GetID())
-			return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
-				"The actor token's subject does not match the authenticated workload."))
-		}
-		return actorClaims.Subject, nil
+	spiffeClient, isSPIFFE := client.(*registration.AuthenticatedSPIFFEClient)
+
+	callerID := client.GetID()
+	mismatchHint := "The actor token's subject does not match the authenticated client."
+	if isSPIFFE {
+		callerID = spiffeClient.SPIFFEID().String()
+		mismatchHint = "The actor token's subject does not match the authenticated workload."
+	} else if spiffeauth.HasSPIFFEPrefix(callerID) {
+		slog.Warn("Token exchange refused: client ID is in the reserved SPIFFE ID namespace",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrUnauthorizedClient.WithHint(
+			"The client's ID is reserved for SPIFFE IDs, so it cannot act in a token exchange."))
 	}
 
-	// No actor_token: the authenticated client is the acting party. A SPIFFE
-	// client is identified by its workload, not by the client ID that many
-	// workloads share.
-	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
-		return spiffeClient.SPIFFEID().String(), nil
+	if params.actorToken == "" {
+		return callerID, nil
 	}
-	return client.GetID(), nil
+
+	// Validate actor_token against the AS's own JWKS (must be self-issued).
+	actorClaims, err := h.selfValidator.Validate(ctx, params.actorToken)
+	if err != nil {
+		slog.Debug("Actor token validation failed", "error", fmt.Errorf("actor token: %w", err))
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			"The actor token is invalid or could not be verified."))
+	}
+	// A terminal token is refused as an actor token too. This runs before any
+	// other claim of the token is used.
+	if err := refuseTerminalToken(restrictionsOf(actorClaims), "Actor", client.GetID(),
+		hintActorDelegatedAccess, hintActorAuthorizationDetails); err != nil {
+		return "", err
+	}
+	// Client-ID binding: actor_token's client_id claim MUST match the
+	// authenticated client ID. This prevents replay attacks where a leaked
+	// actor token is presented by a different client. The client ID is
+	// always verified by fosite's client authentication before reaching here.
+	// RFC 8693 §2.2.2 requires invalid_request when an actor token is
+	// unacceptable based on policy.
+	if actorClaims.ClientID != client.GetID() {
+		slog.Warn("Token exchange refused: actor token client_id does not match the caller",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			"The actor token's client_id claim does not match the authenticated client identity."))
+	}
+	if actorClaims.Subject != callerID {
+		slog.Warn("Token exchange refused: actor token subject does not match the caller identity",
+			"client_id", client.GetID())
+		return "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(mismatchHint))
+	}
+	return callerID, nil
 }
 
 // validateFormParams validates the required RFC 8693 form parameters and returns
@@ -631,18 +656,34 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 	return claimnames.QualifySubject(validatedClaims.ExternalIssuer, validatedClaims.Subject)
 }
 
+// logExchangeValidated records a validated exchange at debug level. A SPIFFE
+// client's log line also names how it authenticated.
+func logExchangeValidated(client fosite.Client, validatedClaims *ValidatedClaims, actorSub string, lifetime time.Duration) {
+	attrs := []any{
+		"subject", validatedClaims.Subject,
+		"actor", actorSub,
+		"issuer", validatedClaims.Issuer,
+		"subject_token_client", validatedClaims.ExternalActor,
+		"subject_token_client_id", validatedClaims.ClientID,
+		"lifetime", lifetime.String(),
+	}
+	if spiffeClient, ok := client.(*registration.AuthenticatedSPIFFEClient); ok {
+		attrs = append(attrs, "authentication_method", spiffeClient.AuthenticationMethod())
+	}
+	slog.Debug("Token exchange request validated", attrs...)
+}
+
 // buildActClaim assembles the RFC 8693 Section 4.1 "act" claim for the
-// delegated token, and separately reports the external issuer of the
-// original external hop (if any) for the caller to record as its own
-// top-level claim. This is either the external issuer this exchange itself
-// resolved, or — when this exchange has none of its own (a self-issued
-// subject token being re-exchanged) — the value already carried in the
-// subject token's own "external_issuer" claim, so the fact that an external
-// issuer was ever involved survives across re-exchanges (up to whatever
-// depth maxDelegationDepth still permits) instead of disappearing after one
-// hop.
+// delegated token. The external issuer of the original external hop (if any)
+// is not part of it: the caller records externalOrigin as its own top-level
+// claim. That is either the external issuer this exchange itself resolved,
+// or — when this exchange has none of its own (a self-issued subject token
+// being re-exchanged) — the value already carried in the subject token's own
+// "external_issuer" claim, so the fact that an external issuer was ever
+// involved survives across re-exchanges (up to whatever depth
+// maxDelegationDepth still permits) instead of disappearing after one hop.
 //
-// externalIssuer is deliberately NOT nested inside act: RFC 8693 §4.1
+// The external issuer is deliberately NOT nested inside act: RFC 8693 §4.1
 // defines act as identifying a party that acted, and an issuer alone names
 // no party — "the combination of the two claims iss and sub might be
 // necessary to uniquely identify an actor" (§4.1) treats iss only as a
@@ -657,16 +698,15 @@ func delegatedSubject(validatedClaims *ValidatedClaims) string {
 // hop, and the external issuer is reported only via the returned string.
 //
 // The outermost act.sub is always actorID (see resolveActorIdentity: the
-// client ID, the asserted actor_token subject, or for a SPIFFE client the
-// workload's SPIFFE ID) — every downstream consumer reads that as "who is
-// acting", and it must not change regardless of how the subject token was
-// obtained.
+// client ID, or for a SPIFFE client the workload's SPIFFE ID) — every
+// downstream consumer reads that as "who is acting", and it must not change
+// regardless of how the subject token was obtained.
 //
 // Extracted from HandleTokenEndpointRequest rather than inlined: the external
 // provenance nesting, the prior-chain depth gate, and the encoded-size gate
 // below add several branches that have nothing to do with the surrounding
 // request plumbing, and multiple of them reject the request outright.
-func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (map[string]any, string, error) {
+func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (map[string]any, error) {
 	act := map[string]any{"iss": issuer, "sub": actorID}
 	nestUnder := act
 	newLevels := 1
@@ -679,8 +719,8 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 	// necessary to uniquely identify an actor." A may_act-bearing or
 	// ActorMatcher-only external token has no such actor to nest (see
 	// ExternalActor's doc comment) — its act claim stays a single hop, and
-	// the caller-returned externalIssuer below is this exchange's only
-	// record that an external issuer was involved.
+	// the external_issuer claim the caller writes from externalOrigin is this
+	// exchange's only record that an external issuer was involved.
 	if validatedClaims.ExternalActor != "" {
 		external := map[string]any{"iss": validatedClaims.ExternalIssuer, "sub": validatedClaims.ExternalActor}
 		act["act"] = external
@@ -704,7 +744,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		if chain.Malformed {
 			// MalformedReason is a closed, value-free enum; it is surfaced to the
 			// client and MUST stay that way — never interpolate claim contents here.
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHintf(
 				"The subject token's delegation chain is malformed (%s).", chain.MalformedReason))
 		}
 		// len(Chain) is the prior chain's depth: the parser appends exactly one
@@ -713,7 +753,7 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// on top — one for the acting client, two when an external issuer is
 		// also nested — so the resulting chain never exceeds the cap.
 		if len(chain.Chain)+newLevels > maxDelegationDepth {
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain is too deep."))
 		}
 		// Rebuild the nested act from the parsed chain rather than nesting
@@ -734,32 +774,60 @@ func buildActClaim(validatedClaims *ValidatedClaims, issuer, actorID string) (ma
 		// displacing it.
 		normalizedAct, err := chainToAct(chain.Chain)
 		if err != nil {
-			return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 				"The subject token's delegation chain contains an empty actor."))
 		}
 		nestUnder["act"] = normalizedAct
 	}
 	encodedAct, err := json.Marshal(act)
 	if err != nil {
-		return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain cannot be serialized."))
 	}
 	if len(encodedAct) > maxActClaimSize {
-		return nil, "", errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+		return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
 			"The subject token's delegation chain is too large."))
 	}
 
-	// Under the current handler structure there is only ever one external
-	// hop, so "original" and "most recent" coincide today; if a design ever
-	// introduces multiple external-issuer hops, this will need to change to
-	// keep tracking the original rather than the latest.
-	return act, externalOrigin(validatedClaims), nil
+	return act, nil
+}
+
+// isSelfExchange reports whether a SPIFFE workload is exchanging its own
+// client_credentials token. Nobody acts on anyone's behalf then, so the caller
+// writes no act hop, and the issued token keeps the machine subject and the
+// no-upstream-session marker so it is still not a user login token.
+//
+// It requires all of: a verified SPIFFE caller (see verifiedSPIFFEID), the
+// actor being that SPIFFE ID, and a self-issued subject token whose sub is that
+// ID, whose client_id is the caller's client ID, that has no act chain (a JSON
+// null act counts as none, as in buildActClaim), and that carries the
+// no-upstream-session marker set to true. Without the marker the token could be
+// a user login token, and omitting the hop would let any client turn it into a
+// token indistinguishable from a login token. Every other exchange gets a hop.
+func isSelfExchange(validatedClaims *ValidatedClaims, client fosite.Client, actorID string) bool {
+	spiffeID := verifiedSPIFFEID(client)
+	// actorID != spiffeID cannot happen today (resolveActorIdentity always
+	// returns a SPIFFE client's own ID); it stays as a backstop.
+	if spiffeID == "" || actorID != spiffeID || validatedClaims.ExternalIssuer != "" ||
+		validatedClaims.Subject != spiffeID || validatedClaims.ClientID != client.GetID() {
+		return false
+	}
+	if prior, ok := validatedClaims.Extra["act"]; ok && prior != nil {
+		return false
+	}
+	marked, _ := validatedClaims.Extra[claimnames.NoUpstreamSessionKey].(bool)
+	return marked
 }
 
 // externalOrigin returns the trusted external issuer the subject token was
 // validated against or, for a self-issued token, the one recorded in its own
 // "external_issuer" claim. It is empty only when no external token is in the
 // token's ancestry.
+//
+// Under the current handler structure there is only ever one external hop, so
+// "original" and "most recent" coincide today; if a design ever introduces
+// multiple external-issuer hops, this will need to change to keep tracking the
+// original rather than the latest.
 func externalOrigin(validatedClaims *ValidatedClaims) string {
 	if validatedClaims.ExternalIssuer != "" {
 		return validatedClaims.ExternalIssuer
@@ -958,10 +1026,10 @@ func checkDelegationConsent(
 	switch {
 	case validatedClaims.MayAct != nil:
 		// may_act.sub is compared against actorSub, not clientID: this is
-		// the one binding that is meant to key off the asserted actor —
-		// may_act's whole purpose is authorizing a specific actor, which
-		// actor_token lets the authenticated client name distinctly from
-		// itself. A SPIFFE caller may also be named by its client ID: the
+		// the one binding that is meant to key off the acting party —
+		// may_act's whole purpose is authorizing a specific actor, which for
+		// a SPIFFE client is its workload, not the client ID that many
+		// workloads share. A SPIFFE caller may also be named by its client ID: the
 		// consent then covers every workload of that client, and the issued
 		// token still names only the exchanging workload.
 		if validatedClaims.MayAct.Sub != actorSub && (spiffeID == "" || validatedClaims.MayAct.Sub != clientID) {
@@ -969,7 +1037,7 @@ func checkDelegationConsent(
 				"The subject token does not authorize this client to act on behalf of the subject."))
 		}
 		// AllowedDelegateClients binds to the authenticated ToolHive client
-		// (clientID), not the asserted actor — see the doc comment above.
+		// (clientID), not the acting party — see the doc comment above.
 		if validatedClaims.ExternalIssuer != "" && !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
 			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))
@@ -986,10 +1054,10 @@ func checkDelegationConsent(
 		//
 		// AllowedDelegateClients binds this authorization to a specific set of
 		// ToolHive clients — see delegateClientAllowed. This must be the
-		// authenticated client (clientID), not the asserted actor (actorSub):
+		// authenticated client (clientID), not the acting party (actorSub):
 		// the allowlist is "this external actor's tokens may be exchanged by
-		// this ToolHive client", independent of whatever actor identity that
-		// client asserts via actor_token.
+		// this ToolHive client", independent of which of the client's
+		// workloads makes the request.
 		if !delegateClientAllowed(validatedClaims.AllowedDelegateClients, clientID) {
 			return errorsx.WithStack(fosite.ErrInvalidGrant.WithHint(
 				"This client is not authorized to exchange subject tokens from the external actor's issuer."))

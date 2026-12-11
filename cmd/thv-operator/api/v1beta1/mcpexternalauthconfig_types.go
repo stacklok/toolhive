@@ -14,6 +14,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/oauthparams"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -377,7 +378,9 @@ type BearerTokenConfig struct {
 //
 //nolint:lll // CEL validation rule exceeds line length limit
 type DelegateClientConfig struct {
-	// ClientID is the OAuth client_id presented at the token endpoint.
+	// ClientID is the OAuth client_id presented at the token endpoint. It must
+	// not start with "spiffe:" (any case): that namespace is reserved for the
+	// SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=256
@@ -928,7 +931,8 @@ type SPIFFEClientConfig struct {
 	PrincipalPattern string `json:"principalPattern"`
 
 	// ClientID is the explicit OAuth client_id. It is never derived from a
-	// SPIFFE ID.
+	// SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+	// reserved for the SPIFFE IDs of SPIFFE clients.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
@@ -1626,13 +1630,28 @@ func (c *EmbeddedAuthServerConfig) ValidateInboundGrants() error {
 			return err
 		}
 	}
+	// Reserved "spiffe:" prefix checks run in Go here (and in authserver
+	// runtime validation) rather than as CEL rules, because VirtualMCPServer is
+	// near the apiserver's per-CRD CEL cost budget.
 	var spiffeIDs, delegateIDs []string
 	if c.InboundGrants != nil {
-		for _, association := range c.InboundGrants.SPIFFEClientAuth {
+		for i, association := range c.InboundGrants.SPIFFEClientAuth {
+			if spiffeauth.HasSPIFFEPrefix(association.ClientID) {
+				return fmt.Errorf(
+					"inboundGrants.spiffeClientAuth[%d]: clientId must not start with \"spiffe:\" (reserved for SPIFFE IDs): %q",
+					i, association.ClientID,
+				)
+			}
 			spiffeIDs = append(spiffeIDs, association.ClientID)
 		}
 	}
 	for _, delegate := range grants.delegateClients {
+		if spiffeauth.HasSPIFFEPrefix(delegate.ClientID) {
+			return fmt.Errorf(
+				"delegateClients: clientId %q must not start with \"spiffe:\" (reserved for SPIFFE IDs)",
+				delegate.ClientID,
+			)
+		}
 		delegateIDs = append(delegateIDs, delegate.ClientID)
 	}
 	if err := authserver.ValidateSPIFFEClientIDsNotDelegates(spiffeIDs, delegateIDs); err != nil {

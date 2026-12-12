@@ -179,7 +179,7 @@ func AddRemoteAuthFlags(cmd *cobra.Command, config *RemoteAuthFlags) {
 	cmd.Flags().StringVar(&config.RemoteAuthTokenURL, "remote-auth-token-url", "",
 		"OAuth token endpoint URL (alternative to --remote-auth-issuer for non-OIDC OAuth)")
 	cmd.Flags().StringVar(&config.RemoteAuthResource, "remote-auth-resource", "",
-		"OAuth 2.0 resource indicator (RFC 8707)")
+		"OAuth 2.0 resource indicator (RFC 8707); not sent unless set explicitly (or derived from the remote URL via --resource-url)")
 	cmd.Flags().StringVar(&config.RemoteAuthBearerToken, "remote-auth-bearer-token", "",
 		"Bearer token for remote server authentication (alternative to OAuth)")
 	cmd.Flags().StringVar(&config.RemoteAuthBearerTokenFile, "remote-auth-bearer-token-file", "",

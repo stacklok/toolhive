@@ -114,6 +114,10 @@ const (
 	// as defined by draft-carleton-workload-authz-grant-02, Section 5.1.
 	JWTTypeWAG = "oauth-wag+jwt"
 
+	// JWTTypeAccessToken is the JOSE typ header value of a JWT access token, as
+	// defined by RFC 9068 Section 2.1.
+	JWTTypeAccessToken = "at+jwt"
+
 	// TokenTypeRefreshToken indicates an OAuth 2.0 refresh token (RFC 8693 Section 3).
 	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
 )

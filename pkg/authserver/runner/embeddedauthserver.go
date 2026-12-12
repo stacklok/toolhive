@@ -730,9 +730,11 @@ func (e *EmbeddedAuthServer) Issuer() string {
 //   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
-// The underlying authserver.Server rejects bodies with a declared Content-Length
-// over 64 KiB early with HTTP 413. Bodies with unknown or understated lengths are
-// limited to 64 KiB when downstream handlers read them.
+// The underlying authserver.Server recovers a panic in any endpoint (HTTP 500 and
+// one ERROR log line) and stores a freshly minted request ID on each request's
+// context with toolhive-core's audit.ContextWithRequestID. It rejects bodies with
+// a declared Content-Length over 64 KiB early with HTTP 413. Bodies with unknown
+// or understated lengths are limited to 64 KiB when downstream handlers read them.
 func (e *EmbeddedAuthServer) Handler() http.Handler {
 	return e.server.Handler()
 }

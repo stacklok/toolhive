@@ -328,6 +328,8 @@ All Internet-Drafts listed above are works in progress, not RFCs.
 | `GET /.well-known/openid-configuration` | Discovery metadata alias (plus path-based issuer variants). |
 | `GET /.well-known/jwks.json` | Public JWT signing keys. |
 
+A panic in any of these handlers, before it has written a response, returns HTTP 500 with the body `Internal Server Error` and is logged once at ERROR. Each request's context carries a request ID the server mints (`audit.RequestIDFromContext` in `github.com/stacklok/toolhive-core/audit`) for audit events; a client-sent `X-Request-Id` is not used as that ID, and the ID is not returned in a response header.
+
 `/oauth/connect` is off by default. It is served only when `Config.ConnectEntryPoint` (runner `WithConnectEntryPoint()`) and user-keyed upstream storage are both on. Upgrade every replica that serves callbacks before handing out connect links: a replica from before this route refuses a connect callback with a plain 400, and answers the link itself with 404. See [Connecting one provider](../../docs/arch/11-auth-server-storage.md#connecting-one-provider-oauthconnect).
 
 ## Further reading

@@ -7,6 +7,8 @@
 package recovery
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
 
 	"go.opentelemetry.io/otel/codes"
@@ -42,10 +44,20 @@ func (panicHandler) ReportPanic(r *http.Request, v any) {
 }
 
 // Middleware is an HTTP middleware that recovers from panics.
-// When a panic occurs, it logs the error and returns
-// a 500 Internal Server Error response to the client.
+// When a panic occurs, it logs one ERROR line with the panic value, request
+// method, path and stack trace, records the panic on the request's span,
+// reports it to Sentry when Sentry is configured, and returns a 500 Internal
+// Server Error response to the client.
+//
+// The line goes to the slog default logger in effect when the panic is
+// recovered, not when Middleware was called, so a default installed after the
+// middleware was built still receives it. A panic of http.ErrAbortHandler is
+// re-panicked and not logged.
 func Middleware(next http.Handler) http.Handler {
-	return corerecovery.Middleware(next, corerecovery.WithPanicHandler(panicHandler{}))
+	return corerecovery.Middleware(next,
+		corerecovery.WithLogger(defaultLogger),
+		corerecovery.WithPanicHandler(panicHandler{}),
+	)
 }
 
 // FactoryMiddleware wraps recovery middleware functionality for the factory pattern.
@@ -68,4 +80,48 @@ func CreateMiddleware(_ *types.MiddlewareConfig, runner types.MiddlewareRunner) 
 	recoveryMw := &FactoryMiddleware{}
 	runner.AddMiddleware(MiddlewareType, recoveryMw)
 	return nil
+}
+
+// defaultLogger logs through whatever slog default is current at each call.
+var defaultLogger = slog.New(currentDefaultHandler{})
+
+// currentDefaultHandler is a slog.Handler that forwards every call to the
+// handler of slog.Default() at the time of the call. wrap replays the
+// WithAttrs and WithGroup calls made on it, in order, on top of that handler.
+type currentDefaultHandler struct {
+	wrap func(slog.Handler) slog.Handler
+}
+
+func (h currentDefaultHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.current().Enabled(ctx, level)
+}
+
+func (h currentDefaultHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.current().Handle(ctx, r)
+}
+
+func (h currentDefaultHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return h.with(func(next slog.Handler) slog.Handler { return next.WithAttrs(attrs) })
+}
+
+func (h currentDefaultHandler) WithGroup(name string) slog.Handler {
+	return h.with(func(next slog.Handler) slog.Handler { return next.WithGroup(name) })
+}
+
+func (h currentDefaultHandler) current() slog.Handler {
+	base := slog.Default().Handler()
+	if h.wrap == nil {
+		return base
+	}
+	return h.wrap(base)
+}
+
+func (h currentDefaultHandler) with(step func(slog.Handler) slog.Handler) slog.Handler {
+	prev := h.wrap
+	return currentDefaultHandler{wrap: func(base slog.Handler) slog.Handler {
+		if prev != nil {
+			base = prev(base)
+		}
+		return step(base)
+	}}
 }

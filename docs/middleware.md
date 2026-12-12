@@ -1197,7 +1197,10 @@ thv run --transport sse --name my-server --audit-config <(echo '{"component":"my
 
 **Behavior**:
 - On the `vmcp` path it is applied explicitly as the outermost wrapper and catches panics from the entire chain. On the `thv`/`thv-proxyrunner` path it is appended last to the config slice, which makes it the innermost wrapper: it catches panics from the proxy handler, but not from middleware that wrap it
-- Logs error with stack trace using `logger.Errorf`
+- The embedded authorization server's routes (`/oauth/*` and the authorization server's `/.well-known/*` endpoints) are mounted outside the MCP chain: on vMCP's mux, on the proxy runner's prefix handlers, and on the auth server's own TLS listener. `authserver.New` therefore wraps its handler in its own recovery middleware, outermost, ahead of a per-request ID and the body-size limit, so a panic in an auth server handler also returns 500 and logs one ERROR line instead of dropping the connection
+- Logs one ERROR line (`panic recovered`) with the panic value, request method, path and stack trace, through the `slog` default logger in effect when the panic is recovered
+- Records the panic on the request's OTel span (with a generic message) and reports it to Sentry when Sentry is configured
+- Re-panics `http.ErrAbortHandler` without logging it, so `net/http` closes the connection as designed
 - Returns generic "Internal Server Error" message (no sensitive details exposed)
 
 **Configuration**: None required. This middleware is always present and has no configurable parameters.

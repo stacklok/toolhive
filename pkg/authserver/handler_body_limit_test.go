@@ -70,6 +70,7 @@ func TestServerHandlerBodyLimit(t *testing.T) {
 					response := httptest.NewRecorder()
 					setup.handler.ServeHTTP(response, req)
 					assert.Equal(t, tt.wantStatus, response.Code, "%s", response.Body.String())
+					assert.Empty(t, response.Header().Values("X-Request-Id"), "the request ID must not be returned to the client")
 				})
 			}
 		})

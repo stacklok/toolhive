@@ -95,7 +95,7 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.ngrok.com/ngrok/v2 v2.6.0
 	golang.org/x/crypto v0.60.0
-	golang.org/x/exp/jsonrpc2 v0.0.0-20261206190424-7640f1e0f9bf
+	golang.org/x/exp/jsonrpc2 v0.0.0-20261211212107-2c960c75c82f
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
@@ -331,7 +331,7 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5 // indirect
 	golang.ngrok.com/muxado/v2 v2.0.1 // indirect
 	golang.org/x/exp v0.0.0-20261206190424-7640f1e0f9bf // indirect
-	golang.org/x/exp/event v0.0.0-20261113113407-e3970619a1a4 // indirect
+	golang.org/x/exp/event v0.0.0-20261206190424-7640f1e0f9bf // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490 // indirect
 	golang.org/x/xerrors v0.0.0-20240903120638-7835f813f4da // indirect

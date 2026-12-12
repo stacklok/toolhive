@@ -5,15 +5,12 @@ package docker
 
 import (
 	"context"
-	"fmt"
 	"net/netip"
-	"os"
-	"slices"
 
 	"github.com/moby/moby/api/types/network"
 
 	"github.com/stacklok/toolhive-core/permissions"
-	"github.com/stacklok/toolhive/pkg/networking"
+	"github.com/stacklok/toolhive/pkg/container/internal/netproxy"
 )
 
 // networkProxy is the single enforcement point for outbound allowlisting,
@@ -102,98 +99,40 @@ type proxySpec struct {
 	Endpoints map[string]*network.EndpointSettings
 }
 
-// refusedDestinations are addresses no workload has a reason to reach through
-// its egress proxy: the proxy's own host, link-local addresses and the cloud
-// provider services on fixed addresses that hand out instance or task
-// credentials. LAN, VPN and other private ranges are not in the list.
-var refusedDestinations = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),   // "this network"; 0.0.0.0 reaches the proxy's own host
-	netip.MustParsePrefix("127.0.0.0/8"), // loopback
-	// Link-local, as a whole: instance metadata at 169.254.169.254 (AWS, Azure,
-	// GCP and others), ECS task credentials at 169.254.170.2, the EKS Pod
-	// Identity agent at 169.254.170.23. Nothing on a LAN legitimately lives here.
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
-	netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer
-	netip.MustParsePrefix("192.0.0.192/32"),     // Oracle Cloud metadata
-	netip.MustParsePrefix("::/128"),             // unspecified
-	netip.MustParsePrefix("::1/128"),            // loopback
-	netip.MustParsePrefix("fe80::/10"),          // link-local
-	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS metadata over IPv6
+func (s proxySpec) toNetProxySpec() netproxy.Spec {
+	return netproxy.Spec{
+		WorkloadName:       s.WorkloadName,
+		UpstreamHost:       s.UpstreamHost,
+		Permissions:        s.Permissions,
+		AllowDockerGateway: s.AllowDockerGateway,
+		GatewayIPs:         s.GatewayIPs,
+		BridgeSubnets:      s.BridgeSubnets,
+		InternalSubnets:    s.InternalSubnets,
+		IngressToken:       s.IngressToken,
+		TransportType:      s.TransportType,
+		UpstreamPort:       s.UpstreamPort,
+		AttachStdio:        s.AttachStdio,
+	}
 }
 
-// How each backend treats a nil network profile: Squid allows everything,
-// Envoy denies everything.
+var refusedDestinations = netproxy.RefusedDestinations
+
 const (
-	squidNilProfileAllowsAll = true
-	envoyNilProfileAllowsAll = false
+	squidNilProfileAllowsAll = netproxy.SquidNilProfileAllowsAll
+	envoyNilProfileAllowsAll = netproxy.EnvoyNilProfileAllowsAll
 )
 
-// allowsAnyHost reports whether the profile lets the workload reach any host
-// (see networking.AllowsAnyHost). nilAllowsAll says how the backend treats a
-// nil profile.
 func (s proxySpec) allowsAnyHost(nilAllowsAll bool) bool {
-	return (nilAllowsAll && s.Permissions == nil) || networking.AllowsAnyHost(s.Permissions)
+	return s.toNetProxySpec().AllowsAnyHost(nilAllowsAll)
 }
 
-// wildcardHosts splits the profile's allow_host entries into subdomain
-// wildcards (".example.com", "*.example.com") and exact names or IP literals.
-func (s proxySpec) wildcardHosts() (wildcard, exact []string) {
-	if s.Permissions == nil || s.Permissions.Outbound == nil {
-		return nil, nil
-	}
-	for _, host := range s.Permissions.Outbound.AllowHost {
-		if networking.IsWildcardHost(host) {
-			wildcard = append(wildcard, host)
-		} else {
-			exact = append(exact, host)
-		}
-	}
-	return wildcard, exact
-}
-
-// blockedDestinations returns the addresses the egress proxy refuses before
-// any allow rule: refusedDestinations and, unless AllowDockerGateway, the
-// runtime's bridge subnets, which hold the other containers. They apply to
-// every request under a profile that allows any host, and to requests matched
-// by a wildcard allow_host entry (whose subdomains anyone can point at any
-// address); exact names and IP literals in allow_host are not affected, since
-// naming a host is the decision to allow it. The backend applies the list to
-// the right requests. The Docker gateways are handled separately, since they
-// are refused under every profile unless AllowDockerGateway.
+//nolint:unparam // delegates to netproxy.Spec.BlockedDestinations; envoy callers live in netproxy
 func (s proxySpec) blockedDestinations(nilAllowsAll bool) []netip.Prefix {
-	if wildcard, _ := s.wildcardHosts(); !s.allowsAnyHost(nilAllowsAll) && len(wildcard) == 0 {
-		return nil
-	}
-	if s.AllowDockerGateway {
-		return refusedDestinations
-	}
-	return append(slices.Clone(refusedDestinations), s.BridgeSubnets...)
+	return s.toNetProxySpec().BlockedDestinations(nilAllowsAll)
 }
 
-// excludeAddrs returns prefixes with each address in addrs removed, splitting
-// a prefix that holds one into the prefixes that cover the rest of it.
 func excludeAddrs(prefixes []netip.Prefix, addrs []netip.Addr) []netip.Prefix {
-	for _, addr := range addrs {
-		addr = addr.Unmap()
-		var kept []netip.Prefix
-		for _, prefix := range prefixes {
-			if !prefix.Contains(addr) {
-				kept = append(kept, prefix)
-				continue
-			}
-			// At each length below the address's, keep the half that does
-			// not hold it.
-			for bits := prefix.Bits(); bits < addr.BitLen(); bits++ {
-				half := netip.PrefixFrom(addr, bits+1).Masked().Addr().AsSlice()
-				half[bits/8] ^= 0x80 >> (bits % 8)
-				sibling, _ := netip.AddrFromSlice(half)
-				kept = append(kept, netip.PrefixFrom(sibling, bits+1))
-			}
-		}
-		prefixes = kept
-	}
-	return prefixes
+	return netproxy.ExcludeAddrs(prefixes, addrs)
 }
 
 // egressResult is the output of a successful SetupEgress call. It is passed to
@@ -210,14 +149,15 @@ type egressResult struct {
 // "squid" selects the default squid-based proxy. Any other value returns an
 // error so that misconfiguration is caught at startup.
 func newNetworkProxy(c *Client) (networkProxy, error) {
-	val := os.Getenv("TOOLHIVE_NETWORK_PROXY")
-	switch val {
-	case "", "squid":
-		return &squidProxy{client: c}, nil
-	case "envoy":
+	backend, err := netproxy.SelectedBackend()
+	if err != nil {
+		return nil, err
+	}
+	switch backend {
+	case netproxy.BackendEnvoy:
 		return &envoyProxy{client: c}, nil
 	default:
-		return nil, fmt.Errorf("unknown TOOLHIVE_NETWORK_PROXY value %q: supported values are \"squid\" (default), \"envoy\"", val)
+		return &squidProxy{client: c}, nil
 	}
 }
 

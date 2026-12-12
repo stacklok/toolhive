@@ -55,6 +55,17 @@ var _ = Describe("MCPExternalAuthConfig RedisStorageConfig CEL validation", func
 		},
 	}
 
+	// sentinelWithAuth returns a Sentinel config with Sentinel credentials.
+	sentinelWithAuth := func() *mcpv1beta1.RedisSentinelConfig {
+		return &mcpv1beta1.RedisSentinelConfig{
+			MasterName:    "mymaster",
+			SentinelAddrs: []string{"sentinel-0.example.com:26379"},
+			SentinelAuth: &mcpv1beta1.RedisACLUserConfig{
+				PasswordSecretRef: &mcpv1beta1.SecretKeyRef{Name: "sentinel-credentials", Key: "password"},
+			},
+		}
+	}
+
 	BeforeEach(func() {
 		_ = k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
 	})
@@ -131,6 +142,86 @@ var _ = Describe("MCPExternalAuthConfig RedisStorageConfig CEL validation", func
 			},
 			shouldAdmit: false,
 			errMatch:    "clusterMode requires addr to be set",
+		},
+		{
+			name: "sentinelAuth without any TLS",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+			},
+			shouldAdmit: true,
+		},
+		{
+			name: "sentinelAuth with sentinelTls and tls",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				TLS:            &mcpv1beta1.RedisTLSConfig{},
+				SentinelTLS:    &mcpv1beta1.RedisTLSConfig{},
+			},
+			shouldAdmit: true,
+		},
+		{
+			name: "sentinelAuth with sentinelTls but without tls",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				SentinelTLS:    &mcpv1beta1.RedisTLSConfig{},
+			},
+			shouldAdmit: false,
+			errMatch:    "sentinelConfig.sentinelAuth with sentinelTls requires tls",
+		},
+		{
+			name: "sentinelAuth with verifying sentinelTls and unverified tls",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				TLS:            &mcpv1beta1.RedisTLSConfig{InsecureSkipVerify: true},
+				SentinelTLS:    &mcpv1beta1.RedisTLSConfig{},
+			},
+			shouldAdmit: false,
+			errMatch:    "sentinelConfig.sentinelAuth with a verifying sentinelTls requires a verifying tls",
+		},
+		{
+			name: "sentinelAuth with both TLS configs unverified",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				TLS:            &mcpv1beta1.RedisTLSConfig{InsecureSkipVerify: true},
+				SentinelTLS:    &mcpv1beta1.RedisTLSConfig{InsecureSkipVerify: true},
+			},
+			shouldAdmit: true,
+		},
+		{
+			name: "sentinelAuth with tls but without sentinelTls",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				TLS:            &mcpv1beta1.RedisTLSConfig{},
+			},
+			shouldAdmit: true,
+		},
+		{
+			name: "sentinelAuth with unverified sentinelTls and verifying tls",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: sentinelWithAuth(),
+				ACLUserConfig:  aclUserConfig,
+				TLS:            &mcpv1beta1.RedisTLSConfig{},
+				SentinelTLS:    &mcpv1beta1.RedisTLSConfig{InsecureSkipVerify: true},
+			},
+			shouldAdmit: true,
+		},
+		{
+			name: "sentinelTls without tls and without sentinelAuth",
+			redis: &mcpv1beta1.RedisStorageConfig{
+				SentinelConfig: &mcpv1beta1.RedisSentinelConfig{
+					MasterName:    "mymaster",
+					SentinelAddrs: []string{"sentinel-0.example.com:26379"},
+				},
+				ACLUserConfig: aclUserConfig,
+				SentinelTLS:   &mcpv1beta1.RedisTLSConfig{},
+			},
+			shouldAdmit: true,
 		},
 	}
 

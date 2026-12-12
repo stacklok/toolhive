@@ -944,42 +944,37 @@ func GenerateAuthServerEnvVars(
 		}
 	}
 
-	// Generate env vars for Redis ACL credentials if configured
+	// Generate env vars for Redis credentials if configured
 	if authConfig.Storage != nil &&
 		authConfig.Storage.Type == mcpv1beta1.AuthServerStorageTypeRedis &&
-		authConfig.Storage.Redis != nil &&
-		authConfig.Storage.Redis.ACLUserConfig != nil {
-		aclConfig := authConfig.Storage.Redis.ACLUserConfig
-
-		if aclConfig.UsernameSecretRef != nil {
-			envVars = append(envVars, corev1.EnvVar{
-				Name: authrunner.RedisUsernameEnvVar,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: aclConfig.UsernameSecretRef.Name,
-						},
-						Key: aclConfig.UsernameSecretRef.Key,
-					},
-				},
-			})
-		}
-
-		if aclConfig.PasswordSecretRef != nil {
-			envVars = append(envVars, corev1.EnvVar{
-				Name: authrunner.RedisPasswordEnvVar,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: aclConfig.PasswordSecretRef.Name,
-						},
-						Key: aclConfig.PasswordSecretRef.Key,
-					},
-				},
-			})
-		}
+		authConfig.Storage.Redis != nil {
+		envVars = append(envVars, redisCredentialEnvVars(authConfig.Storage.Redis)...)
 	}
 
+	return envVars
+}
+
+// redisCredentialEnvVars sources the Redis data-node ACL credentials and the
+// Sentinel credentials from their Secrets. The two sets use separate env vars,
+// so they never mix.
+func redisCredentialEnvVars(redis *mcpv1beta1.RedisStorageConfig) []corev1.EnvVar {
+	var envVars []corev1.EnvVar
+	if acl := redis.ACLUserConfig; acl != nil {
+		if acl.UsernameSecretRef != nil {
+			envVars = append(envVars, envVarFromSecretRef(authrunner.RedisUsernameEnvVar, acl.UsernameSecretRef))
+		}
+		if acl.PasswordSecretRef != nil {
+			envVars = append(envVars, envVarFromSecretRef(authrunner.RedisPasswordEnvVar, acl.PasswordSecretRef))
+		}
+	}
+	if sentinel := redis.SentinelConfig; sentinel != nil && sentinel.SentinelAuth != nil {
+		if ref := sentinel.SentinelAuth.UsernameSecretRef; ref != nil {
+			envVars = append(envVars, envVarFromSecretRef(authrunner.RedisSentinelUsernameEnvVar, ref))
+		}
+		if ref := sentinel.SentinelAuth.PasswordSecretRef; ref != nil {
+			envVars = append(envVars, envVarFromSecretRef(authrunner.RedisSentinelPasswordEnvVar, ref))
+		}
+	}
 	return envVars
 }
 
@@ -1426,16 +1421,11 @@ func buildStorageRunConfig(
 	}
 
 	if redisConfig.SentinelConfig != nil {
-		// Resolve Sentinel addresses (static or via Kubernetes Service discovery)
-		sentinelAddrs, err := resolveSentinelAddrs(redisConfig.SentinelConfig, namespace)
+		sentinelRC, err := buildSentinelRunConfig(redisConfig.SentinelConfig, namespace)
 		if err != nil {
-			return nil, fmt.Errorf("failed to resolve sentinel addresses: %w", err)
+			return nil, err
 		}
-		rc.SentinelConfig = &storage.SentinelRunConfig{
-			MasterName:    redisConfig.SentinelConfig.MasterName,
-			SentinelAddrs: sentinelAddrs,
-			DB:            int(redisConfig.SentinelConfig.DB),
-		}
+		rc.SentinelConfig = sentinelRC
 		rc.SentinelTLS = convertRedisTLSConfig(redisConfig.SentinelTLS, true)
 	}
 
@@ -1444,6 +1434,35 @@ func buildStorageRunConfig(
 		RedisConfig:   rc,
 		MaxDCRClients: maxDCRClients,
 	}, nil
+}
+
+// buildSentinelRunConfig resolves the Sentinel addresses and maps the
+// Sentinel credentials to the env var names set by GenerateAuthServerEnvVars.
+func buildSentinelRunConfig(
+	sentinel *mcpv1beta1.RedisSentinelConfig, namespace string,
+) (*storage.SentinelRunConfig, error) {
+	// Resolve Sentinel addresses (static or via Kubernetes Service discovery)
+	sentinelAddrs, err := resolveSentinelAddrs(sentinel, namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve sentinel addresses: %w", err)
+	}
+	rc := &storage.SentinelRunConfig{
+		MasterName:    sentinel.MasterName,
+		SentinelAddrs: sentinelAddrs,
+		DB:            int(sentinel.DB),
+	}
+	if auth := sentinel.SentinelAuth; auth != nil {
+		// Mirrors the CRD schema (passwordSecretRef is required) for
+		// defense-in-depth, like the aclUserConfig check in buildStorageRunConfig.
+		if auth.PasswordSecretRef == nil {
+			return nil, fmt.Errorf("sentinelConfig.sentinelAuth requires passwordSecretRef")
+		}
+		rc.SentinelAuth = &storage.ACLUserRunConfig{PasswordEnvVar: authrunner.RedisSentinelPasswordEnvVar}
+		if auth.UsernameSecretRef != nil {
+			rc.SentinelAuth.UsernameEnvVar = authrunner.RedisSentinelUsernameEnvVar
+		}
+	}
+	return rc, nil
 }
 
 // maxDCRClientsRunConfig converts the CRD's DCR client cap. Nil keeps the auth

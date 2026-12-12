@@ -340,3 +340,45 @@ func TestRequiresModeFromLayer(t *testing.T) {
 		})
 	}
 }
+
+// TestExtract_ForceDoesNotRemoveThroughSymlinkedParent covers a project that
+// commits a symlink in place of a directory on the install path, here
+// .claude/skills pointing outside the project. A forced reinstall must fail
+// before removing anything, rather than deleting the existing directory at
+// the symlink's target.
+func TestExtract_ForceDoesNotRemoveThroughSymlinkedParent(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		extract func([]byte, string, bool) (*ExtractResult, error)
+	}{
+		{name: "skill", extract: Extract},
+		{name: "plugin", extract: ExtractPlugin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+
+			outside := filepath.Join(base, "outside")
+			victim := filepath.Join(outside, "my-skill", "keep.txt")
+			require.NoError(t, os.MkdirAll(filepath.Dir(victim), 0o750))
+			require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o600))
+
+			project := filepath.Join(base, "project")
+			require.NoError(t, os.MkdirAll(filepath.Join(project, ".claude"), 0o750))
+			require.NoError(t, os.Symlink(outside, filepath.Join(project, ".claude", "skills")))
+
+			layer := makeLayerData(t, []ociskills.FileEntry{
+				{Path: "SKILL.md", Content: []byte("# Skill"), Mode: 0o644},
+			})
+			_, err = tc.extract(layer, filepath.Join(project, ".claude", "skills", "my-skill"), true)
+			require.ErrorContains(t, err, "symlink")
+
+			content, err := os.ReadFile(victim)
+			require.NoError(t, err, "a file outside the project must not be removed")
+			assert.Equal(t, "keep", string(content))
+		})
+	}
+}

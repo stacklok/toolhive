@@ -1317,6 +1317,8 @@ func TestValidateCodeMode(t *testing.T) {
 func TestValidateAuthServerIntegration(t *testing.T) {
 	t.Parallel()
 
+	optionalUpstream := false
+
 	// Helper to build a minimal valid auth server RunConfig.
 	validASRunConfig := func(issuer string, upstreamName string) *authserver.RunConfig {
 		return &authserver.RunConfig{
@@ -1766,6 +1768,73 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 				Issuer: "http://localhost:9090",
 				Upstreams: []authserver.UpstreamRunConfig{
 					{Name: "github", Type: authserver.UpstreamProviderTypeOIDC},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "primary_upstream_optional_rejected",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+					Authz: &AuthzConfig{Type: "cedar", PrimaryUpstreamProvider: "partner"},
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "github", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "partner", Type: authserver.UpstreamProviderTypeOIDC, Required: &optionalUpstream},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: true,
+			errMsg:  "the primary upstream must be required",
+		},
+		{
+			name: "primary_upstream_required_with_optional_sibling",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+					Authz: &AuthzConfig{Type: "cedar", PrimaryUpstreamProvider: "github"},
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "github", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "partner", Type: authserver.UpstreamProviderTypeOIDC, Required: &optionalUpstream},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "optional_upstream_without_primary_upstream_provider",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+					Authz: &AuthzConfig{Type: "cedar"},
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "github", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "partner", Type: authserver.UpstreamProviderTypeOIDC, Required: &optionalUpstream},
 				},
 				AllowedAudiences: []string{"https://my-vmcp"},
 			},

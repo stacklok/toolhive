@@ -697,6 +697,37 @@ route.
 >   on the previous configuration until the spec is fixed.
 > - Act on the startup WARNs before the release that refuses those layouts.
 
+**Optional upstreams**: by default the vMCP fails to start when any
+upstream cannot be reached, because an `oidc` upstream runs discovery at
+startup. A later upstream that only some users need can set `required: false`
+so the vMCP starts without it and retries discovery in the background:
+
+```yaml
+spec:
+  authServerConfig:
+    upstreamProviders:
+      - name: okta          # the first upstream must stay required
+        type: oidc
+        # ...
+      - name: partner
+        type: oidc
+        required: false     # oidc with a clientId only, no dcrConfig
+        oidcConfig:
+          issuerUrl: https://idp.partner.example.com
+          clientId: vmcp
+          # ...
+```
+
+While the upstream is unavailable, a user whose chain reaches it is sent
+back to the client with `error=temporarily_unavailable`, and the
+VirtualMCPServer shows the condition `UpstreamDiscoveryFailed=True` naming it.
+Admission rejects `required: false` on the first upstream. On an `oauth2`
+upstream, with `dcrConfig`, or on the upstream named by
+`primaryUpstreamProvider`, the operator rejects it instead: the
+VirtualMCPServer shows `AuthServerConfigValidated=False` and phase `Failed`.
+The field defaults to `true`. See
+[Optional Upstreams at Startup](../arch/10-virtual-mcp-architecture.md#optional-upstreams-at-startup).
+
 **Which token's claims a policy sees**: Cedar reads the primary upstream
 provider's *access token*. Claims that token asserts always win. Providers
 routinely split what they assert across their two tokens — `email` and group

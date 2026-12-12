@@ -1562,6 +1562,12 @@ func buildUpstreamRunConfig(
 		Name: provider.Name,
 		Type: authserver.UpstreamProviderType(provider.Type),
 	}
+	// Only an explicit false reaches the RunConfig. The CRD defaults Required
+	// to true, and copying that default would change the generated config, and
+	// with it the config hash, of every existing deployment.
+	if !provider.IsRequired() {
+		config.Required = k8sptr.To(false)
+	}
 
 	switch provider.Type {
 	case mcpv1beta1.UpstreamProviderTypeOIDC:

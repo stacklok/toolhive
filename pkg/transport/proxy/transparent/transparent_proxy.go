@@ -577,20 +577,25 @@ func (p *TransparentProxy) serverInitialized() bool {
 }
 
 // RoundTrip forwards req to the backend (see roundTripUpstream) and refuses an
-// event-stream answer to a request method that has no use for one (see
+// event-stream answer to a request that has no use for one (see
 // refuseUnexpectedEventStream). The check covers every response roundTripUpstream
 // returns, including those of the recovery replay paths, and runs before
 // ReverseProxy writes any of it to the client.
 func (t *tracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.roundTripUpstream(req)
+	var postWithoutID bool
+	resp, err := t.roundTripUpstream(req, &postWithoutID)
 	if err != nil || resp == nil {
 		return resp, err
 	}
-	return t.refuseUnexpectedEventStream(req, resp), nil
+	return t.refuseUnexpectedEventStream(req, resp, postWithoutID), nil
 }
 
+// roundTripUpstream forwards req to the backend. When req is a POST whose body
+// decoded to a notification or a response (a message with no request id), it
+// sets *postWithoutID so RoundTrip can refuse an event stream answering it.
+//
 // nolint:gocyclo // This function handles multiple request types and is complex by design
-func (t *tracingTransport) roundTripUpstream(req *http.Request) (*http.Response, error) {
+func (t *tracingTransport) roundTripUpstream(req *http.Request, postWithoutID *bool) (*http.Response, error) {
 	// Always rewrite Host header to match the target URL to avoid "Invalid Host" errors
 	// from backends with strict host validation (e.g., Django ALLOWED_HOSTS, FastAPI TrustedHostMiddleware).
 	// Without this, the backend receives the proxy's Host header (e.g., Kubernetes service DNS name)
@@ -635,7 +640,9 @@ func (t *tracingTransport) roundTripUpstream(req *http.Request) (*http.Response,
 		if err != nil {
 			return mcp.ClassificationErrorResponse(req, nil, err), nil
 		}
-		if rpcRequest, ok := msg.(*jsonrpc2.Request); ok {
+		rpcRequest, isRequest := msg.(*jsonrpc2.Request)
+		*postWithoutID = !isRequest || !rpcRequest.ID.IsValid()
+		if isRequest {
 			sawInitialize = rpcRequest.Method == "initialize"
 			if rpcRequest.ID.IsValid() {
 				requestID = rpcRequest.ID.Raw()

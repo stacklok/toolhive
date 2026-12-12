@@ -609,3 +609,49 @@ func TestModernListOptional_NamesDelegatedCredentialFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestModernEnumerate_PreservesToolMeta(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "tools/list", r.Header.Get("Mcp-Method"))
+		id, _ := modernReq(t, r)
+		writeModernResult(t, w, id, map[string]any{
+			"tools": []any{
+				map[string]any{
+					"name":        "with_meta",
+					"inputSchema": map[string]any{"type": "object"},
+					"_meta":       map[string]any{"io.example/activityTitle": "Listing items"},
+				},
+				map[string]any{
+					"name":        "empty_meta",
+					"inputSchema": map[string]any{"type": "object"},
+					"_meta":       map[string]any{},
+				},
+				map[string]any{
+					"name":        "no_meta",
+					"inputSchema": map[string]any{"type": "object"},
+				},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	h := newProbeClient(t)
+	target := &vmcp.BackendTarget{WorkloadID: "b", BaseURL: srv.URL, TransportType: "streamable-http"}
+	caps := &mcpmcp.ServerCapabilities{Tools: &struct {
+		ListChanged bool `json:"listChanged,omitempty"`
+	}{}}
+
+	list, err := h.modernEnumerate(context.Background(), target, caps)
+	require.NoError(t, err)
+	require.Len(t, list.Tools, 3)
+
+	byName := map[string]vmcp.Tool{}
+	for _, tool := range list.Tools {
+		byName[tool.Name] = tool
+	}
+	assert.Equal(t, map[string]any{"io.example/activityTitle": "Listing items"}, byName["with_meta"].Meta)
+	assert.Nil(t, byName["empty_meta"].Meta)
+	assert.Nil(t, byName["no_meta"].Meta)
+}

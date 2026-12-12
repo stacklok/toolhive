@@ -721,7 +721,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		slog.Warn("failed to create client manager", "error", err)
 	} else {
-		if err := clientManager.AddServerToClients(ctx, r.Config.ContainerName, serverURL, transportType, r.Config.Group); err != nil {
+		if err := clientManager.AddServerToClients(
+			ctx, r.Config.ContainerName, serverURL, transportType, r.Config.ProxyMode, r.Config.Group,
+		); err != nil {
 			slog.Warn("failed to add server to client configurations", "error", err)
 		}
 	}

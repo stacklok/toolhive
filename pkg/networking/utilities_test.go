@@ -486,7 +486,24 @@ func TestIsPrivateIP(t *testing.T) {
 		{"documentation TEST-NET-2", "198.51.100.1", true},
 		{"documentation TEST-NET-3", "203.0.113.1", true},
 		{"public IPv4", "8.8.8.8", false},
-		{"public IPv6", "2001:db8::1", false},
+		{"public IPv6", "2001:4860:4860::8888", false},
+
+		// IANA special-purpose ranges.
+		{"IETF protocol assignments", "192.0.0.1", true},
+		{"IETF protocol assignments PCP anycast", "192.0.0.9", true},
+		{"6to4 relay anycast", "192.88.99.1", true},
+		{"benchmarking IPv4", "198.18.0.1", true},
+		{"discard-only", "100::1", true},
+		{"dummy IPv6 prefix", "100:0:0:1::1", true},
+		{"IETF protocol assignments IPv6 PCP anycast", "2001:1::1", true},
+		{"IETF protocol assignments IPv6 benchmarking", "2001:2::1", true},
+		{"IETF protocol assignments IPv6 ORCHIDv2", "2001:20::1", true},
+		{"IETF protocol assignments IPv6 last address", "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff", true},
+		{"just outside IETF protocol assignments IPv6", "2001:200::1", false},
+		{"documentation IPv6 2001:db8::/32", "2001:db8::1", true},
+		{"documentation IPv6 3fff::/20", "3fff::1", true},
+		{"SRv6 SIDs", "5f00::1", true},
+		{"deprecated site-local", "fec0::1", true},
 
 		// Unspecified / "this host" / reserved ranges (defense-in-depth).
 		{"unspecified IPv4", "0.0.0.0", true},

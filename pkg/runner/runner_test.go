@@ -21,6 +21,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -118,6 +119,41 @@ func TestRunner_SetPrometheusHandler(t *testing.T) {
 	runner.SetPrometheusHandler(handler)
 
 	assert.NotNil(t, runner.prometheusHandler)
+}
+
+// TestRunner_GetConfig_ReportsAuditConfig verifies the configuration a runner
+// hands to its middleware carries the run's audit configuration, nil when audit
+// is not configured: the same setting that adds the audit middleware to the
+// chain.
+func TestRunner_GetConfig_ReportsAuditConfig(t *testing.T) {
+	t.Parallel()
+
+	configured := &audit.Config{LogFile: "/var/log/audit.log"}
+	tests := []struct {
+		name        string
+		auditConfig *audit.Config
+	}{
+		{name: "audit configured", auditConfig: configured},
+		{name: "audit not configured"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			runConfig := NewRunConfig()
+			runConfig.AuditConfig = tt.auditConfig
+			runner := NewRunner(runConfig, statusesmocks.NewMockStatusManager(gomock.NewController(t)))
+
+			reporter, ok := runner.GetConfig().(obo.AuditConfigured)
+			require.True(t, ok, "the runner configuration reports its audit configuration")
+			if tt.auditConfig == nil {
+				assert.Nil(t, reporter.GetAuditConfig())
+				return
+			}
+			assert.Same(t, tt.auditConfig, reporter.GetAuditConfig())
+		})
+	}
 }
 
 func TestRunner_GetConfig(t *testing.T) {

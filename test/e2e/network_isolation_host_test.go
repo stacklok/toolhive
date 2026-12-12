@@ -117,9 +117,86 @@ func dockerNetworkIsInternal(networkName string) bool {
 	return strings.TrimSpace(string(out)) == "true"
 }
 
-// internalGatewayDenyProfile allows all outbound traffic through the proxy, so
-// only the gateway policy decides whether a gateway is reachable.
+// internalGatewayDenyProfile allows all outbound traffic through the proxy.
+// Besides the gateway policy, such a profile also refuses the bridge subnets,
+// which hold every bridge gateway; gatewayNamedProfile leaves only the gateway
+// policy.
 const internalGatewayDenyProfile = `{"name":"internal-gateway-deny","network":{"outbound":{"insecure_allow_all":true}}}`
+
+// gatewayNamedProfile names a gateway address exactly in allow_host, with port
+// in allow_port unless it is 0, so only the gateway policy can refuse it: a
+// profile that allows any host also refuses the bridge subnets, which hold
+// every bridge gateway, and a profile that does not name the gateway refuses
+// it as an unlisted host.
+func gatewayNamedProfile(gatewayIP string, port int) string {
+	ports := ""
+	if port != 0 {
+		ports = fmt.Sprintf(`,"allow_port":[%d]`, port)
+	}
+	return fmt.Sprintf(`{"name":"gateway-named","network":{"outbound":{"allow_host":[%q]%s}}}`, gatewayIP, ports)
+}
+
+// externalNetworkGateway returns the IPv4 gateway of toolhive-external,
+// creating the network the way thv does first when no workload has yet, so a
+// profile can name the gateway before the workload starts.
+func externalNetworkGateway() string {
+	if exec.Command("docker", "network", "inspect", "toolhive-external").Run() != nil {
+		//nolint:gosec // fixed command
+		out, err := exec.Command("docker", "network", "create",
+			"--label", "toolhive=true", "--label", "toolhive-name=toolhive-external", "toolhive-external").CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "already exists") {
+			ExpectWithOffset(1, err).ToNot(HaveOccurred(), "should create toolhive-external: %s", out)
+		}
+	}
+	gateway, ok := dockerNetworkGatewayForFamily("toolhive-external", false)
+	ExpectWithOffset(1, ok).To(BeTrue(), "toolhive-external should have an IPv4 gateway")
+	return gateway
+}
+
+// startExternalHTTPService starts a test-controlled HTTP service container on
+// toolhive-external, where it stands in for another workload's container,
+// waits until it answers there, and returns its URL by address on that
+// network.
+func startExternalHTTPService(name string) string {
+	const networkName = "toolhive-external"
+	externalNetworkGateway() // creates the network when no workload has yet
+	//nolint:gosec // fixed command and test-controlled arguments
+	out, err := exec.Command("docker", "run", "-d", "--rm", "--name", name, "--network", networkName,
+		images.NetworkFixtureImage, "python", "-m", "http.server", "8080", "--bind", "0.0.0.0",
+	).CombinedOutput()
+	ExpectWithOffset(1, err).ToNot(HaveOccurred(), "should start container test service: %s", out)
+	DeferCleanup(func() { _ = exec.Command("docker", "stop", name).Run() })
+
+	target := fmt.Sprintf("http://%s:8080/", dockerContainerIPv4(name, networkName))
+	EventuallyWithOffset(1, func() error {
+		output, requestErr := directHTTPRequestFromNetwork(networkName, target)
+		if requestErr != nil {
+			return fmt.Errorf("%w: %s", requestErr, output)
+		}
+		return nil
+	}, 30*time.Second, time.Second).Should(Succeed(), "container test service should become reachable on %s", networkName)
+	return target
+}
+
+// dockerNetworkSubnets returns the IPAM subnets of the named network.
+func dockerNetworkSubnets(networkName string) []string {
+	//nolint:gosec // network name is a fixed test input
+	out, err := exec.Command("docker", "network", "inspect", networkName,
+		"-f", "{{json .IPAM.Config}}").CombinedOutput()
+	ExpectWithOffset(1, err).ToNot(HaveOccurred(), "should inspect network %q: %s", networkName, out)
+	var configs []struct {
+		Subnet string `json:"Subnet"`
+	}
+	ExpectWithOffset(1, json.Unmarshal(out, &configs)).To(Succeed(), "should decode network %q IPAM config", networkName)
+	var subnets []string
+	for _, config := range configs {
+		if prefix, parseErr := netip.ParsePrefix(config.Subnet); parseErr == nil {
+			subnets = append(subnets, prefix.Masked().String())
+		}
+	}
+	ExpectWithOffset(1, subnets).ToNot(BeEmpty(), "network %q should have a subnet", networkName)
+	return subnets
+}
 
 // requestHostFromInternalNetwork checks that the workload's internal network
 // leaves the host without an address in either family, then sends a request

@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive-core/redisconn"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/sessionbinding"
 	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 )
 
@@ -211,4 +214,101 @@ func TestDelegatedSessionOwnershipThroughLoadIfOwner(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, send("client", sid, list).StatusCode)
 	require.Equal(t, []string{"", sid}, forwarded, "the owner must still reach the backend with the same session ID")
+}
+
+// TestSessionReplayAcrossWorkloadsSharingRedis checks that a session opened on
+// one workload cannot be used on another workload that shares the same Redis.
+// The same principal is allowed on both, so only the key prefix keeps them
+// apart: with different prefixes B answers 404 without calling any backend,
+// and with the same prefix (the control) B routes to A's backend.
+func TestSessionReplayAcrossWorkloadsSharingRedis(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name             string
+		prefixA, prefixB string
+		wantStatus       int
+		wantBackendA     int32
+	}{
+		{
+			name:       "different prefixes",
+			prefixA:    "thv:proxy:session:{workload::a}:",
+			prefixB:    "thv:proxy:session:{workload::b}:",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:         "same prefix routes to the other workload's backend",
+			prefixA:      "thv:proxy:session:",
+			prefixB:      "thv:proxy:session:",
+			wantStatus:   http.StatusOK,
+			wantBackendA: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			mr := miniredis.RunT(t)
+			authenticate := types.NamedMiddleware{Name: "test-auth", Function: func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					identity := &auth.Identity{
+						PrincipalInfo: auth.PrincipalInfo{Claims: map[string]any{"iss": "issuer", "sub": "owner"}},
+						Token:         "token",
+					}
+					next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
+				})
+			}}
+			startWorkload := func(prefix, sid string) (string, *atomic.Int32) {
+				t.Helper()
+				var calls atomic.Int32
+				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					body, _ := io.ReadAll(r.Body)
+					if strings.Contains(string(body), `"initialize"`) {
+						w.Header().Set("Mcp-Session-Id", sid)
+					}
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(backend.Close)
+				storage, err := sessionredis.NewRedisStorage(
+					t.Context(), redisconn.Config{Addr: mr.Addr()}, prefix, time.Hour)
+				require.NoError(t, err)
+				proxy := NewTransparentProxyWithOptions("127.0.0.1", 0, backend.URL, nil, nil, nil, false, false,
+					"streamable-http", nil, nil, nil, "", false, []types.NamedMiddleware{authenticate},
+					WithSessionStorage(storage))
+				require.NoError(t, proxy.Start(t.Context()))
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					require.NoError(t, proxy.Stop(ctx))
+				})
+				return "http://" + proxy.listener.Addr().String() + "/mcp", &calls
+			}
+			urlA, backendA := startWorkload(tt.prefixA, "backend-a-session")
+			urlB, backendB := startWorkload(tt.prefixB, "backend-b-session")
+
+			send := func(url, sid, body string) *http.Response {
+				t.Helper()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(body))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				if sid != "" {
+					req.Header.Set("Mcp-Session-Id", sid)
+				}
+				resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				return resp
+			}
+			init := send(urlA, "", `{"jsonrpc":"2.0","id":1,"method":"initialize"}`)
+			require.Equal(t, http.StatusOK, init.StatusCode)
+			sid := init.Header.Get("Mcp-Session-Id")
+			require.Equal(t, "backend-a-session", sid)
+			backendA.Store(0)
+
+			replay := send(urlB, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+
+			require.Equal(t, tt.wantStatus, replay.StatusCode)
+			require.Equal(t, tt.wantBackendA, backendA.Load(), "calls to A's backend")
+			require.Zero(t, backendB.Load(), "B must never call its own backend with A's session")
+		})
+	}
 }

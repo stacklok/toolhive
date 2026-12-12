@@ -69,6 +69,8 @@ var (
 	_ upstream.OAuth2Provider           = (*optionalUpstream)(nil)
 	_ upstream.IdleConnectionCloser     = (*optionalUpstream)(nil)
 	_ upstream.ClientCredentialsUpdater = (*optionalUpstream)(nil)
+	_ upstream.ResponseIssuerReporter   = (*optionalUpstream)(nil)
+	_ upstream.TokenEndpointReporter    = (*optionalUpstream)(nil)
 )
 
 // newOptionalUpstream wraps provider, which is nil when it could not be
@@ -141,6 +143,25 @@ func (o *optionalUpstream) CloseIdleConnections() {
 	if closer, ok := o.provider().(upstream.IdleConnectionCloser); ok {
 		closer.CloseIdleConnections()
 	}
+}
+
+// AuthorizationResponseIssuer forwards to the real provider when it has been
+// constructed and reports its issuer. The placeholder reports none: no
+// authorization leg starts through it, so no response can be due.
+func (o *optionalUpstream) AuthorizationResponseIssuer() (string, bool) {
+	if reporter, ok := o.provider().(upstream.ResponseIssuerReporter); ok {
+		return reporter.AuthorizationResponseIssuer()
+	}
+	return "", false
+}
+
+// TokenEndpointURL forwards to the real provider when it has been constructed
+// and reports its token endpoint. The placeholder reports none.
+func (o *optionalUpstream) TokenEndpointURL() string {
+	if reporter, ok := o.provider().(upstream.TokenEndpointReporter); ok {
+		return reporter.TokenEndpointURL()
+	}
+	return ""
 }
 
 // UpdateClientCredentials forwards to the real provider when it has been

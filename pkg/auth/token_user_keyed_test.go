@@ -57,7 +57,7 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 		return jwt.MapClaims{"iss": issuer, "sub": sub, claimnames.TokenSessionIDKey: tsid}
 	}
 	blank := userSeen{"", true, "", true}
-	user := userSeen{sub, true, sub, true}
+	user := userSeen{"platform-" + sub, true, "platform-" + sub, true}
 	identityFallback := userSeen{"", false, "platform-" + sub, true}
 
 	tests := []struct {
@@ -134,6 +134,10 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 			route:       AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
 		},
 		{
+			name: "unbound (whitespace-only embedded issuer): key untouched", validatorIss: issuer, embeddedIss: "  ",
+			route: AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
+		},
+		{
 			name: "unbound (no validator issuer): key untouched", validatorIss: "", embeddedIss: issuer,
 			route: AdmissionRouteUnspecified, tsid: "t", wantRead: true, wantSeen: identityFallback, wantCreds: true,
 		},
@@ -160,10 +164,17 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 			var seen userSeen
+			identity := &Identity{
+				PrincipalInfo:  PrincipalInfo{Subject: sub, PlatformUserID: "platform-" + sub},
+				AdmissionRoute: tt.route,
+			}
 			if tt.wantRead {
 				reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), gomock.Any()).
 					DoAndReturn(func(ctx context.Context, _ string) (map[string]upstreamtoken.UpstreamCredential, map[string]error, error) {
 						seen = observeUser(ctx)
+						got, ok := IdentityFromContext(ctx)
+						require.True(t, ok)
+						require.Same(t, identity, got)
 						if tt.readerErr != nil {
 							return nil, nil, tt.readerErr
 						}
@@ -171,37 +182,32 @@ func TestLoadUpstreamTokens_UserKeying(t *testing.T) {
 					})
 			}
 
-			v := &TokenValidator{
-				issuer: tt.validatorIss, embeddedAuthServerIssuer: tt.embeddedIss, upstreamTokenReader: reader,
-			}
-			ctx := WithIdentity(context.Background(), &Identity{PrincipalInfo: PrincipalInfo{
-				Subject: sub, PlatformUserID: "platform-" + sub,
-			}})
+			v := &TokenValidator{issuer: tt.validatorIss, embeddedAuthServerIssuer: tt.embeddedIss}
+			ctx := context.Background()
 			if tt.ctxUser != "" {
 				ctx = WithPlatformUser(ctx, tt.ctxUser)
 			}
 
-			got, failed, err := v.loadUpstreamTokens(ctx, claimsWith(tt.tsid), tt.route)
+			err := v.admissionPolicy().LoadUpstreamTokens(ctx, reader, VerifiedToken{Claims: claimsWith(tt.tsid)}, identity)
 			if tt.wantRead {
 				require.Equal(t, tt.wantSeen, seen)
 			}
 			if tt.wantErr {
-				require.Error(t, err)
+				require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
 				require.Equal(t, tt.wantErrIsNoUsr, errors.Is(err, upstreamtoken.ErrNoCanonicalUser))
 				return
 			}
 			require.NoError(t, err)
-			require.Nil(t, failed)
 			if tt.wantCreds {
-				require.Equal(t, creds, got)
+				require.Equal(t, map[string]string{"github": "gh"}, identity.UpstreamTokens)
 			} else {
-				require.Nil(t, got)
+				require.Nil(t, identity.UpstreamTokens)
 			}
 		})
 	}
 }
 
-func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
+func TestSessionlessGrant_TokenSessionID(t *testing.T) {
 	t.Parallel()
 
 	const issuer = "https://as.example.com"
@@ -221,17 +227,24 @@ func TestIsSessionlessGrant_TokenSessionID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			v := &TokenValidator{issuer: issuer, embeddedAuthServerIssuer: issuer}
+			var reader upstreamtoken.TokenReader
 			if tt.hasReader {
-				v.upstreamTokenReader = upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+				mock := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+				mock.EXPECT().GetAllUpstreamCredentials(gomock.Any(), gomock.Any()).
+					Return(nil, nil, nil).AnyTimes()
+				reader = mock
 			}
-			claims := jwt.MapClaims{"iss": issuer, claimnames.NoUpstreamSessionKey: true}
+			claims := jwt.MapClaims{"sub": "user", "iss": issuer, claimnames.NoUpstreamSessionKey: true}
 			if tt.tsid != nil {
 				claims[claimnames.TokenSessionIDKey] = tt.tsid
 			}
 
-			got := v.isSessionlessGrant(&Identity{}, claims, provenanceSignedEmbeddedKey)
+			token := VerifiedToken{Raw: "token", Claims: claims, KeySource: KeySourceEmbedded}
+			identity, err := v.admissionPolicy().Identity(token)
+			require.NoError(t, err)
+			require.NoError(t, v.admissionPolicy().LoadUpstreamTokens(context.Background(), reader, token, identity))
 
-			require.Equal(t, tt.want, got)
+			require.Equal(t, tt.want, identity.SessionlessGrant)
 		})
 	}
 }

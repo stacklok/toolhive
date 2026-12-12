@@ -487,6 +487,12 @@ Three formats supported:
 }
 ```
 
+With network isolation, this allows any host, including LAN, VPN and other
+private addresses, but not loopback, link-local or cloud metadata addresses, nor
+the container runtime's own networks unless the workload runs with
+`--allow-docker-gateway` (see
+[Private and metadata destinations](#private-and-metadata-destinations)).
+
 **Whitelist hosts:**
 ```json
 {
@@ -501,7 +507,10 @@ Three formats supported:
 Entries match the host the workload asks the egress proxy for, as text. A
 request for an IP address matches only if that address is itself listed; the
 proxy does not look up the address's reverse DNS name to match it against a
-host-name entry. Both the Squid and Envoy backends behave this way.
+host-name entry. Both the Squid and Envoy backends behave this way. A
+`*.example.com` entry matches the domain's subdomains on both backends; Squid's
+`dstdomain` does not read `*.` as a wildcard, so ToolHive writes it there as
+`.example.com`.
 
 **Whitelist ports:**
 ```json
@@ -632,7 +641,9 @@ hardcoded-address fallback. No extra discovery container is created.
 **any port**, for Podman as well as Docker. Merely adding a host alias to an
 outbound allowlist does not override the default host deny. Previously, Podman
 host aliases resolving to non-bridge IPs could escape that protection; they now
-require this explicit opt-in.
+require this explicit opt-in. Under a profile that allows any host, and for
+wildcard `allow_host` matches, it also lifts the refusal of the runtime's bridge
+subnets (see [Private and metadata destinations](#private-and-metadata-destinations)).
 
 This policy is a **deployment-time snapshot**, taken after DNS startup (including
 any startup network recreation), not continuous runtime discovery. Redeploy
@@ -645,8 +656,9 @@ archive read; Kubernetes uses its separate network policy path.
 
 The DNS, egress and ingress sidecars of every isolated workload join one bridge
 network, `toolhive-external`, which gives them a route out. Workloads without
-network isolation join it too, and on it they can open connections to each
-other. The ingress publishes its port on `127.0.0.1` only, but that limits who
+network isolation join it too when they run in bridge mode (the default; `host`,
+`none` and other custom network modes do not join it), and on it they can open
+connections to each other. The ingress publishes its port on `127.0.0.1` only, but that limits who
 reaches it from the host, not from other containers. Other clients can also
 reach the published port the way the host does:
 
@@ -675,8 +687,24 @@ the MCP server: Squid with a `req_header` ACL and
 `request_headers_to_remove`. A request without the token gets `403 Forbidden`.
 The proxy runner sends the token on every request to the ingress, including
 health checks and session re-initialization, and overwrites any value a client
-supplies. Only the proxy runner knows the token, so this closes every path
-above, whatever address the request arrives from.
+supplies. Those requests never go through an HTTP proxy from the runner's
+environment (`HTTP_PROXY`), even when `--target-host` is a name, so the token
+goes only to the ingress. Only the proxy runner is given the token, so this
+closes every path above, whatever address the request arrives from. The
+ingress checks that the token is present, not which process sent the request:
+anything that reads the token (see below) gets through as the runner does.
+
+A health check that the ingress itself refuses fails, so a stale or mismatched
+token (for example after another proxy runner recreated the ingress) makes
+`/health` report the workload unhealthy instead of staying green while every
+MCP request fails. The runner tells the ingress's refusal from a `403` the MCP
+server returns, which still counts as healthy: both ingresses add
+`X-ToolHive-Ingress-Refused: true` to their own refusals (Squid with
+`reply_header_add` on every reply to a request without the token, Envoy with a
+`local_reply_config` mapper on its local `403`) and strip that header from the
+MCP server's responses. A `403` that an MCP server's own Squid or Envoy sends,
+with `X-Squid-Error` or `RBAC: access denied`, therefore still counts as
+healthy.
 
 Neither ingress checks the `Host` header, so the proxy runner is admitted
 whatever `--target-host` it uses, and `inbound.allow_host` has no effect. A
@@ -771,6 +799,118 @@ allowed.
   deploy, with or without network isolation.
 - `inbound.allow_host` no longer lets other containers call the MCP server
   through the ingress.
+
+##### Private and metadata destinations
+
+The egress proxy refuses some destination addresses before any allow rule when
+the permission profile allows any host: `insecure_allow_all` (as the built-in
+`network` profile does, which images without registry metadata and `npx://`,
+`uvx://` and `go://` builds get by default), `allow_port` without `allow_host`,
+or, on the Squid backend, a profile with no `network` section. An `outbound`
+section with neither hosts nor ports (the built-in `none` profile) denies
+everything on both backends and is not affected. The list holds only
+destinations no workload has a reason to reach:
+
+| Addresses | Refused |
+| --- | --- |
+| Loopback and "this network": `0.0.0.0/8`, `127.0.0.0/8`, `::`, `::1` | Always |
+| Link-local and cloud metadata: `169.254.0.0/16` (instance metadata at `169.254.169.254`, ECS task credentials, the EKS Pod Identity agent), `fe80::/10`, `100.100.100.200` (Alibaba), `168.63.129.16` (Azure WireServer), `192.0.0.192` (Oracle), `fd00:ec2::254` (AWS over IPv6) | Always |
+| The container runtime's own networks: the subnets of every bridge network (`toolhive-external`, the workloads' internal networks, the default bridge), read from the runtime together with the gateways when the workload is deployed | Unless `--allow-docker-gateway` (API field `allow_docker_gateway`) |
+| Docker gateways and host aliases | Unless `--allow-docker-gateway` (see [Host gateway protection](#host-gateway-protection-docker-and-podman)), for every profile |
+
+Every IPv4 range is also refused in the IPv6 forms that embed it, which reach
+the IPv4 address through a translator or tunnel. On Envoy these are
+IPv4-mapped `::ffff:0:0/96`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16`, so the
+result does not depend on how Envoy treats an IPv6 literal; Envoy resolves IPv4
+only, so these are dormant today. Squid matches an IPv4-mapped address against
+the IPv4 range itself, and its `dst` ACL lists the NAT64, 6to4 and
+IPv4-compatible (`::a.b.c.d`) forms. They matter only where the host has IPv6
+egress and a NAT64 or 6to4 path.
+
+Under `--allow-docker-gateway` the gateway addresses are cut out of the refused
+ranges, so a gateway inside one (Podman's `169.254.1.2`) stays reachable, and
+on Squid the refusal is checked before the gateway allow. A `dst` ACL matches
+a name when any of its addresses matches, so checking the gateway allow first
+would also admit a name that resolves to a gateway and to a refused address.
+
+The bridge subnets are read from every bridge network on the host, not only
+ToolHive's: networks created by Docker Compose, kind's `172.18.0.0/16` and its
+IPv6 subnet, and so on. A route that falls inside one of them, such as a VPN
+route to `172.18.5.0/24` on native Linux, is refused too; name the host in
+`allow_host`, or use `--allow-docker-gateway`, to reach it. On Podman,
+netavark does not isolate bridge networks from each other by default, so an
+allow-any-host workload may have reached containers on the `podman` network
+(`10.88.0.0/16`) by address; it no longer can. The Podman behaviour has not
+been verified.
+
+`0.0.0.0/8` covers the unspecified address, which reaches the proxy's own
+host. The host stays reachable on its LAN address, and so does anything that
+publishes a port on `0.0.0.0`: the LAN is not refused.
+
+Everything else stays reachable, including `10.0.0.0/8`, the rest of
+`172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`: LAN hosts,
+on-premises services, corporate VPNs and split-horizon names, Tailscale. A
+profile that allows any host is therefore not an SSRF boundary for the LAN.
+When ToolHive deploys a network-isolated workload whose profile allows any
+host, it logs a `WARN` that says the workload can reach private networks and
+that an `allow_host` list limits it: when the run configuration is built (shown
+by `thv run`, or in the API server's log; not for remote servers, which have no
+egress proxy) and at deploy time (in the proxy runner log,
+`thv logs <name> --proxy`).
+
+A profile that lists hosts in `allow_host` (without `insecure_allow_all`)
+reaches the hosts it names exactly, and IP literals it lists, wherever they
+resolve, including loopback and metadata addresses: no list is applied to it
+at all. Naming a host is the decision to allow it, and the allowlist already
+refuses every other host. So `allow_host: ["169.254.169.254"]`, or an exact name
+that resolves there, reaches the metadata service. A wildcard entry
+(`.example.com` or `*.example.com`) is different, since whoever controls the
+domain can point a subdomain at any address (`.nip.io` names resolve to the
+address they spell). Requests that a wildcard entry matches and no exact entry
+does get the same refused list as an allow-any-host profile. On Envoy the list
+lives in the shared DNS cache, so a profile with a wildcard entry also applies
+it to its exact host names; its IP-literal entries stay exempt. A profile that
+sets `insecure_allow_all` and also lists hosts is treated as allow-all.
+
+The check applies to the address the proxy connects to, not just the name in
+the request:
+
+- **Envoy** removes refused addresses from the DNS cache's answers
+  (`resolved_address_filter`) before the cluster can pick them, for host names
+  and IP literals alike, including short and decimal IPv4 forms such as
+  `127.1`. A name that re-resolves to a refused address (DNS rebinding) never
+  becomes eligible for a connection. Envoy resolves IPv4 only (`V4_ONLY`), so
+  IPv6 literals are not reachable through it at all.
+- **Squid** (the default backend) uses a `dst` ACL, which resolves the
+  request's host and matches if any of its addresses is refused. Squid then
+  connects using the same cached DNS answer, which it keeps for at least
+  `negative_dns_ttl` (one minute by default) even when the record's TTL is
+  shorter. Squid has no check at connection time, so when the cached answer
+  expires between the check and the connection, Squid resolves the name again
+  and connects to whatever the new answer is. **This is a DNS rebinding bypass,
+  not a theoretical one:** the attacker runs the name's DNS server, so they see
+  when Squid looked the name up and know when the entry expires, and a stream of
+  requests across that instant can land one on a refused address about once a
+  minute, with the response telling them when it worked. The same applies to
+  the existing gateway deny. The user guide, the `--allow-docker-gateway` help
+  and the refusal page say so too. Use the Envoy backend
+  (`TOOLHIVE_NETWORK_PROXY=envoy`) for workloads with a profile that allows
+  any host when this matters.
+
+A refused request gets a `403` from Squid with the `ERR_TOOLHIVE_PRIVATE_ADDRESS`
+page (`X-Squid-Error: ERR_TOOLHIVE_PRIVATE_ADDRESS`), which says why, names
+`--allow-docker-gateway` and the API field, and carries the rebinding caveat.
+The page and the ingress refusal header need a Squid that understands
+`deny_info` with a custom page and `reply_header_add`; an older image pinned
+with `TOOLHIVE_EGRESS_IMAGE` may fail to parse the generated configuration.
+An HTTPS client sends `CONNECT` and only sees that its `CONNECT` got `403`.
+Envoy answers `503` with `DNS resolution failure`, since the refused answers
+are removed from the DNS result; the reply does not name the cause.
+
+These rules apply when ToolHive deploys the workload: a running workload keeps
+its old egress proxy until it is stopped and started again (`thv stop <name>`,
+then `thv start <name>`); `thv restart` does nothing to a workload that is
+still running.
 
 ##### Network isolation requires bridge networking
 
@@ -894,6 +1034,11 @@ field, so it needs no change to `toolhive-core`.
 ```
 
 **Use for**: API calls, web scraping, external services
+
+With network isolation, this profile reaches the internet and private
+networks, but not loopback, link-local or cloud metadata addresses, nor the
+container runtime's own networks unless `--allow-docker-gateway`. See
+[Private and metadata destinations](#private-and-metadata-destinations).
 
 **Implementation**: `github.com/stacklok/toolhive-core/permissions`
 

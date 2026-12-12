@@ -14,9 +14,11 @@ import (
 )
 
 // UpstreamInjectStrategy passes an upstream provider's access token through to
-// the backend as a Bearer token. Non-delegated routes use Identity.UpstreamTokens.
+// the backend as a Bearer token. Interactive and unspecified routes use
+// Identity.UpstreamTokens. Direct admission uses that map for other providers
+// but refuses the direct identity's own provider with ErrDirectCredentialNotForwardable.
 // Delegated admission uses a UserCredentialReader keyed by platform user ID and
-// provider, without falling back to the identity's token map.
+// provider, without falling back to the identity's token map. Unknown routes are refused.
 //
 // UpstreamInject.ProviderName must match an entry in AuthServer.Upstreams.
 type UpstreamInjectStrategy struct {
@@ -41,10 +43,7 @@ func (*UpstreamInjectStrategy) Name() string {
 // This method:
 //  1. Skips authentication for health check requests (no user identity to inject)
 //  2. Retrieves the authenticated identity from the request context
-//  3. Resolves the upstream token for the configured provider name. For a delegated
-//     identity (AdmissionRoute delegated) it reads the credential through the configured
-//     UserCredentialReader by platform user ID and provider, with no fallback; otherwise
-//     it reads Identity.UpstreamTokens
+//  3. Resolves the configured provider's access token using the route rules above
 //  4. Sets the Authorization header with the upstream token as a Bearer token
 //
 // Parameters:

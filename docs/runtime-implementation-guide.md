@@ -136,6 +136,7 @@ When isolateNetwork=true, instantiate the following topology:
     - Termination point for all outbound HTTP/HTTPS; other protocols are not guaranteed and should be blocked by default.
     - Inject HTTP(S)_PROXY and NO_PROXY environment variables into the workload.
     - Admit only clients on the workload's internal network, so no other container can use the proxy to reach the workload's MCP container.
+    - When the profile allows any host, and for hosts matched by a wildcard `allow_host` entry, refuse loopback, link-local and cloud metadata addresses, and the runtime's own container networks unless `DeployWorkloadOptions.AllowDockerGateway` is set (see `docs/arch/05-runconfig-and-permissions.md`). Check the address actually connected to, not only the requested name, so DNS rebinding cannot bypass it.
   - DNS
     - Provide controlled name resolution, ensuring outbound destinations match permitted hosts.
   - Ingress proxy (HTTP)

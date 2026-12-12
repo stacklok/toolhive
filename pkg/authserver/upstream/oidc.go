@@ -559,6 +559,18 @@ func (*OIDCProviderImpl) validateIDToken(
 	return token, nil
 }
 
+var _ ResponseIssuerReporter = (*OIDCProviderImpl)(nil)
+
+// AuthorizationResponseIssuer returns the issuer of the discovery document,
+// which validateDiscoveryDocument has checked against the configured issuer,
+// and whether the document advertises authorization_response_iss_parameter_supported.
+func (p *OIDCProviderImpl) AuthorizationResponseIssuer() (string, bool) {
+	if p.endpoints == nil {
+		return "", false
+	}
+	return p.endpoints.Issuer, p.endpoints.AuthorizationResponseIssParameterSupported
+}
+
 // supportsPKCE checks if the provider advertises S256 PKCE support.
 func (p *OIDCProviderImpl) supportsPKCE() bool {
 	if p.endpoints == nil {

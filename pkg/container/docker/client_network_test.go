@@ -123,11 +123,11 @@ func TestDiscoverBridgeGateways(t *testing.T) {
 	}}
 	inspects := map[string]mobyclient.NetworkInspectResult{
 		"bridge-a": {Network: network.Inspect{Network: network.Network{ID: "bridge-a", Driver: "bridge", IPAM: network.IPAM{Config: []network.IPAMConfig{
-			{Gateway: netip.MustParseAddr("2001:db8::1")},
-			{Gateway: netip.MustParseAddr("192.168.5.1")},
+			{Subnet: netip.MustParsePrefix("2001:db8::/64"), Gateway: netip.MustParseAddr("2001:db8::1")},
+			{Subnet: netip.MustParsePrefix("192.168.5.0/24"), Gateway: netip.MustParseAddr("192.168.5.1")},
 		}}}}},
 		"bridge-b": {Network: network.Inspect{Network: network.Network{ID: "bridge-b", Driver: "bridge", IPAM: network.IPAM{Config: []network.IPAMConfig{
-			{Gateway: netip.MustParseAddr("192.168.5.1")},
+			{Subnet: netip.MustParsePrefix("192.168.5.0/24"), Gateway: netip.MustParseAddr("192.168.5.1")},
 		}}}}},
 	}
 	api := fakeBridgeNetworkAPI{
@@ -137,12 +137,16 @@ func TestDiscoverBridgeGateways(t *testing.T) {
 		},
 	}
 
-	gateways, err := (&Client{bridgeAPI: api}).discoverBridgeGateways(t.Context())
+	gateways, subnets, err := (&Client{bridgeAPI: api}).discoverBridgeGateways(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{
 		netip.MustParseAddr("192.168.5.1"),
 		netip.MustParseAddr("2001:db8::1"),
 	}, gateways)
+	require.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("192.168.5.0/24"),
+		netip.MustParsePrefix("2001:db8::/64"),
+	}, subnets)
 }
 
 func TestDiscoverBridgeGatewaysPodmanSkipsGatewaylessNetworks(t *testing.T) {
@@ -169,7 +173,7 @@ func TestDiscoverBridgeGatewaysPodmanSkipsGatewaylessNetworks(t *testing.T) {
 		},
 	}
 
-	gateways, err := (&Client{runtimeType: runtime.TypePodman, bridgeAPI: api}).discoverBridgeGateways(t.Context())
+	gateways, _, err := (&Client{runtimeType: runtime.TypePodman, bridgeAPI: api}).discoverBridgeGateways(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.89.2.1")}, gateways)
 }
@@ -258,7 +262,7 @@ func TestDiscoverBridgeGatewaysFailsClosed(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			gateways, err := (&Client{runtimeType: tt.runtime, bridgeAPI: tt.api}).discoverBridgeGateways(t.Context())
+			gateways, _, err := (&Client{runtimeType: tt.runtime, bridgeAPI: tt.api}).discoverBridgeGateways(t.Context())
 			require.ErrorContains(t, err, tt.wantError)
 			require.Empty(t, gateways)
 		})
@@ -286,7 +290,7 @@ func TestDiscoverBridgeGatewaysRelistsOnceOnConcurrentRemoval(t *testing.T) {
 		},
 	}
 
-	gateways, err := (&Client{bridgeAPI: api}).discoverBridgeGateways(t.Context())
+	gateways, _, err := (&Client{bridgeAPI: api}).discoverBridgeGateways(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.0.0.1")}, gateways)
 	require.Equal(t, 2, lists)
@@ -295,7 +299,7 @@ func TestDiscoverBridgeGatewaysRelistsOnceOnConcurrentRemoval(t *testing.T) {
 func TestDiscoverBridgeGatewaysHasNoFallback(t *testing.T) {
 	t.Parallel()
 
-	gateways, err := (&Client{}).discoverBridgeGateways(t.Context())
+	gateways, _, err := (&Client{}).discoverBridgeGateways(t.Context())
 	require.Error(t, err)
 	require.Nil(t, gateways)
 }

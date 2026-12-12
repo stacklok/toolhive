@@ -17,7 +17,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
+
+// configMapGVK is the kind of the ConfigMap owners used in these tests.
+var configMapGVK = corev1.SchemeGroupVersion.WithKind("ConfigMap")
 
 func TestGet(t *testing.T) {
 	t.Parallel()
@@ -501,63 +505,83 @@ func TestUpsertWithOwnerReference(t *testing.T) {
 		assert.True(t, *ownerRef.BlockOwnerDeletion)
 	})
 
-	t.Run("successfully updates configmap with owner reference", func(t *testing.T) {
+	t.Run("updates only a configmap the owner controls", func(t *testing.T) {
 		t.Parallel()
 
-		ctx := t.Context()
-
-		// Create an owner object
 		owner := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "owner-configmap",
-				Namespace: "default",
-				UID:       "test-uid-67890",
+			ObjectMeta: metav1.ObjectMeta{Name: "owner-configmap", Namespace: "default", UID: "owner-uid"},
+		}
+		otherController := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-owner", Namespace: "default", UID: "other-uid"},
+		}
+
+		tests := []struct {
+			name            string
+			ownerRefs       []metav1.OwnerReference
+			wantErr         bool
+			wantValue       string
+			wantOwnerRefUID string
+		}{
+			{
+				name:            "owned configmap is updated",
+				ownerRefs:       []metav1.OwnerReference{*metav1.NewControllerRef(owner, configMapGVK)},
+				wantValue:       "new-value",
+				wantOwnerRefUID: "owner-uid",
+			},
+			{
+				name:            "configmap controlled by another owner is refused",
+				ownerRefs:       []metav1.OwnerReference{*metav1.NewControllerRef(otherController, configMapGVK)},
+				wantErr:         true,
+				wantValue:       "old-value",
+				wantOwnerRefUID: "other-uid",
+			},
+			{
+				name:      "un-owned configmap is refused, not adopted",
+				wantErr:   true,
+				wantValue: "old-value",
 			},
 		}
 
-		// Create existing configmap without owner reference
-		existingConfigMap := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-configmap",
-				Namespace: "default",
-			},
-			Data: map[string]string{
-				"key": "old-value",
-			},
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+
+				existing := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "existing-configmap",
+						Namespace:       "default",
+						OwnerReferences: tt.ownerRefs,
+					},
+					Data: map[string]string{"key": "old-value"},
+				}
+				configMapsClient := NewClient(
+					fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build(), scheme)
+
+				desired := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{Name: "existing-configmap", Namespace: "default"},
+					Data:       map[string]string{"key": "new-value"},
+				}
+				result, err := configMapsClient.UpsertWithOwnerReference(t.Context(), desired, owner)
+
+				if tt.wantErr {
+					require.True(t, ownership.IsNotControlled(err), "want NotControlledError, got %v", err)
+					assert.Equal(t, "unchanged", string(result))
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, "updated", string(result))
+				}
+
+				retrieved, err := configMapsClient.Get(t.Context(), "existing-configmap", "default")
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantValue, retrieved.Data["key"])
+				if tt.wantOwnerRefUID == "" {
+					assert.Empty(t, retrieved.OwnerReferences)
+				} else {
+					require.Len(t, retrieved.OwnerReferences, 1)
+					assert.Equal(t, tt.wantOwnerRefUID, string(retrieved.OwnerReferences[0].UID))
+				}
+			})
 		}
-
-		fakeClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithObjects(owner, existingConfigMap).
-			Build()
-
-		client := NewClient(fakeClient, scheme)
-
-		updatedConfigMap := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-configmap",
-				Namespace: "default",
-			},
-			Data: map[string]string{
-				"key": "new-value",
-			},
-		}
-
-		result, err := client.UpsertWithOwnerReference(ctx, updatedConfigMap, owner)
-
-		require.NoError(t, err)
-		assert.Equal(t, "updated", string(result))
-
-		// Verify the configmap was updated with owner reference
-		retrieved, err := client.Get(ctx, "existing-configmap", "default")
-		require.NoError(t, err)
-		assert.Equal(t, "new-value", retrieved.Data["key"])
-		assert.Len(t, retrieved.OwnerReferences, 1)
-
-		ownerRef := retrieved.OwnerReferences[0]
-		assert.Equal(t, "ConfigMap", ownerRef.Kind)
-		assert.Equal(t, "owner-configmap", ownerRef.Name)
-		assert.Equal(t, owner.UID, ownerRef.UID)
 	})
 
 	t.Run("owner reference is set correctly", func(t *testing.T) {
@@ -636,11 +660,12 @@ func TestUpsertWithOwnerReference(t *testing.T) {
 			},
 		}
 
-		// Create configmap with initial data
+		// Create configmap with initial data, already controlled by owner
 		existingConfigMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "update-test-configmap",
-				Namespace: "default",
+				Name:            "update-test-configmap",
+				Namespace:       "default",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, configMapGVK)},
 			},
 			Data: map[string]string{
 				"initial-key": "initial-value",
@@ -747,8 +772,9 @@ func TestUpsertWithOwnerReference(t *testing.T) {
 
 		existingConfigMap := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-configmap",
-				Namespace: "default",
+				Name:            "existing-configmap",
+				Namespace:       "default",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(owner, configMapGVK)},
 			},
 			Data: map[string]string{
 				"key": "old-value",

@@ -30,6 +30,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/tokenexchange"
+	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/subject"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -685,7 +686,7 @@ func (c *RunConfig) Validate() error {
 	); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(normalized.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	if err := c.validateResolveIssuers(normalized.TrustedIssuers); err != nil {
@@ -848,12 +849,16 @@ func (l *TLSListenerRunConfig) validate() error {
 }
 
 // validateUpstreams checks the run-config view of the upstream list: which
-// upstreams may be optional and the upstream filter. Optional upstreams are
-// checked here as well as in Config.Validate(): DCR registration runs in
-// buildUpstreamConfigs before Config.Validate() is reached, and the DCR check
-// needs the run-config shape.
+// upstreams may be optional, the redirect URIs and OAuth 2.0 issuers the
+// callback relies on, and the upstream filter. Optional upstreams and the
+// callback settings are checked here as well as in Config.Validate(): DCR
+// registration runs in buildUpstreamConfigs before Config.Validate() is
+// reached, and these checks must fail before it.
 func (c *RunConfig) validateUpstreams() error {
 	if err := validateOptionalUpstreams(c.Upstreams); err != nil {
+		return err
+	}
+	if err := c.ValidateUpstreamCallbacks(); err != nil {
 		return err
 	}
 	return c.validateUpstreamFilter()
@@ -1002,6 +1007,13 @@ func validateDelegateClientViews(
 	for _, client := range clients {
 		if client.ClientID == "" {
 			return fmt.Errorf("delegate_clients: client_id is required")
+		}
+		// A SPIFFE client's act.sub is its SPIFFE ID, so no OAuth client may
+		// have an ID that reads as one. EmbeddedAuthServerConfig.ValidateInboundGrants
+		// mirrors this check at reconcile time.
+		if spiffeauth.HasSPIFFEPrefix(client.ClientID) {
+			return fmt.Errorf(
+				"delegate_clients: client_id %q must not start with \"spiffe:\" (reserved for SPIFFE IDs)", client.ClientID)
 		}
 		if _, ok := seen[client.ClientID]; ok {
 			return fmt.Errorf("delegate_clients: duplicate client_id %q", client.ClientID)
@@ -1436,8 +1448,23 @@ type OIDCUpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI string `json:"redirect_uri,omitempty" yaml:"redirect_uri,omitempty"`
@@ -1510,6 +1537,28 @@ type OAuth2UpstreamRunConfig struct {
 	// TokenEndpoint is the URL for the OAuth token endpoint.
 	TokenEndpoint string `json:"token_endpoint" yaml:"token_endpoint"`
 
+	// Issuer is the issuer identifier the upstream puts in the iss parameter
+	// of its authorization responses (RFC 9207). Optional. It must be exactly
+	// the value the upstream sends in iss, so no trailing slash unless the
+	// upstream sends one, and it must not have a query or fragment. There are
+	// two cases:
+	//   - Set it only for an upstream that sends iss in every authorization
+	//     response (GitHub, for one, does not): with two or more upstreams, a
+	//     response without iss is then refused. With it, the upstream can
+	//     share a callback route with other upstreams, because iss tells its
+	//     responses apart (see RedirectURI).
+	//   - An upstream that is a second client at the authorization server of
+	//     an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for
+	//     Google Drive) does not need it when both use the same token
+	//     endpoint: its responses, which carry the OIDC upstream's issuer, are
+	//     accepted because the code goes back to the server that issued it.
+	//     With a different token endpoint, set it, or those responses are
+	//     refused as the other upstream's.
+	//
+	// Upstreams with the same issuer are not told apart: a code is bound to
+	// the client it was issued to.
+	Issuer string `json:"issuer,omitempty" yaml:"issuer,omitempty"`
+
 	// ClientID is the OAuth 2.0 client identifier registered with the upstream IDP.
 	// Mutually exclusive with DCRConfig: when DCRConfig is set, ClientID is obtained
 	// at runtime via RFC 7591 Dynamic Client Registration and must be left empty.
@@ -1538,8 +1587,23 @@ type OAuth2UpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI string `json:"redirect_uri,omitempty" yaml:"redirect_uri,omitempty"`
@@ -1608,9 +1672,10 @@ type OAuth2UpstreamRunConfig struct {
 	AllowPrivateIPs bool `json:"allow_private_ips,omitempty" yaml:"allow_private_ips,omitempty"`
 
 	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-	// endpoint URLs for this upstream. Only for in-cluster development
-	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-	// where TLS is not available. Never set this in production.
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	//nolint:lll // field tags require full JSON+YAML names
 	InsecureAllowHTTP bool `json:"insecure_allow_http,omitempty" yaml:"insecure_allow_http,omitempty"`
 }
@@ -2673,7 +2738,7 @@ func (c *Config) validateDelegationConfig() error {
 	if err := c.validateActorProfilesRegistered(); err != nil {
 		return err
 	}
-	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences); err != nil {
+	if err := validateTrustedIssuers(c.TrustedIssuers, c.Issuer, c.AllowedAudiences, c.ScopesSupported); err != nil {
 		return err
 	}
 	return validateResolveIssuerUpstream(c.TrustedIssuers, c.signInUpstream())
@@ -2865,9 +2930,15 @@ func (c *Config) validateDelegationTokenLifespan() error {
 // so both this path and MCPExternalAuthConfig's admission-time
 // ValidateInboundGrants get it from the one place, rather than each
 // re-implementing the same check.
-func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences []string) error {
+func validateTrustedIssuers(
+	issuers []tokenexchange.TrustedIssuer, selfIssuer string, allowedAudiences, scopesSupported []string,
+) error {
 	if err := tokenexchange.ValidateTrustedIssuers(issuers, selfIssuer, allowedAudiences); err != nil {
 		return fmt.Errorf("trusted_issuers: %w", err)
+	}
+	effectiveScopes := scopesSupported
+	if len(effectiveScopes) == 0 {
+		effectiveScopes = registration.DefaultScopes
 	}
 	for _, issuer := range issuers {
 		if issuer.JWTBearerGrant == nil {
@@ -2880,6 +2951,11 @@ func validateTrustedIssuers(issuers []tokenexchange.TrustedIssuer, selfIssuer st
 						"trusted_issuers: issuer_url %q: jwt_bearer_grant %s resource %q is not in allowed_audiences",
 						issuer.IssuerURL, binding.Label(), resource)
 				}
+			}
+			scopesLabel := fmt.Sprintf(
+				"trusted_issuers: issuer_url %q: jwt_bearer_grant %s scopes", issuer.IssuerURL, binding.Label())
+			if err := registration.ValidateScopeSubset(binding.Scopes, effectiveScopes, scopesLabel); err != nil {
+				return err
 			}
 		}
 	}
@@ -3148,6 +3224,7 @@ func validateZeroUpstreamMode(
 func (c *Config) validateUpstreams() error {
 	// Track names for uniqueness checking
 	seenNames := make(map[string]bool)
+	redirects := make([]upstreamRedirect, 0, len(c.Upstreams))
 
 	for i := range c.Upstreams {
 		up := &c.Upstreams[i]
@@ -3169,6 +3246,12 @@ func (c *Config) validateUpstreams() error {
 		if err := validateUpstreamRequired(i, up.Name, up.Type, up.IsRequired()); err != nil {
 			return err
 		}
+		redirects = append(redirects, upstreamRedirect{name: up.Name, uri: up.redirectURI()})
+	}
+
+	// A Config built without a RunConfig reaches this check only here.
+	if err := validateCallbackRoutes(redirects); err != nil {
+		return err
 	}
 
 	return validateZeroUpstreamMode(
@@ -3288,6 +3371,99 @@ func (u *UpstreamConfig) redirectURI() string {
 		return u.OIDCConfig.RedirectURI
 	}
 	return ""
+}
+
+// CallbackConfigError reports an upstream whose redirect URI or OAuth 2.0
+// issuer the callback cannot work with: a redirect URI that names a
+// per-upstream callback route followed by a slash, which the router does not
+// serve, or an issuer that is not a valid URL or has a query or fragment. Only a configuration change can
+// fix it.
+type CallbackConfigError struct {
+	// Upstream names the upstream at fault.
+	Upstream string
+	// Detail says what is wrong and how to fix it.
+	Detail string
+}
+
+// Error implements error.
+func (e *CallbackConfigError) Error() string {
+	return fmt.Sprintf("upstream %q: %s", e.Upstream, e.Detail)
+}
+
+// ValidateUpstreamCallbacks checks the settings the callback relies on to
+// tell which upstream answered: the redirect URIs (see validateCallbackRoutes)
+// and the issuer of each OAuth 2.0 upstream, which must be a valid https URL
+// (http with InsecureAllowHTTP) without a query or fragment (RFC 9207 section
+// 2, by way of RFC 8414). Validate runs it, and so can a caller that
+// builds a RunConfig, so a bad value fails before DCR registers anything at an
+// upstream. It returns a *CallbackConfigError.
+func (c *RunConfig) ValidateUpstreamCallbacks() error {
+	for i := range c.Upstreams {
+		up := &c.Upstreams[i]
+		if up.OAuth2Config == nil || up.OAuth2Config.Issuer == "" {
+			continue
+		}
+		err := networking.ValidateEndpointURLWithInsecure(
+			up.OAuth2Config.Issuer, c.InsecureAllowHTTP || up.OAuth2Config.InsecureAllowHTTP)
+		if err != nil {
+			return &CallbackConfigError{Upstream: up.Name, Detail: fmt.Sprintf("invalid issuer: %v", err)}
+		}
+		if strings.ContainsAny(up.OAuth2Config.Issuer, "?#") {
+			return &CallbackConfigError{Upstream: up.Name, Detail: "invalid issuer: it must not have a query or fragment"}
+		}
+	}
+	redirects := make([]upstreamRedirect, 0, len(c.Upstreams))
+	for i := range c.Upstreams {
+		up := &c.Upstreams[i]
+		r := upstreamRedirect{name: up.Name}
+		switch {
+		case up.OIDCConfig != nil:
+			r.uri = up.OIDCConfig.RedirectURI
+		case up.OAuth2Config != nil:
+			r.uri = up.OAuth2Config.RedirectURI
+		}
+		redirects = append(redirects, r)
+	}
+	return validateCallbackRoutes(redirects)
+}
+
+// upstreamRedirect is an upstream's name and redirect URI.
+type upstreamRedirect struct {
+	name, uri string
+}
+
+// validateCallbackRoutes returns a *CallbackConfigError for an upstream whose
+// redirect URI names a per-upstream callback route followed by a slash
+// (.../oauth/callback/{name}/), which the router does not serve. An empty
+// redirect URI (a DCR upstream's default, {issuer}/oauth/callback) passes. A
+// single upstream is not checked, as before per-upstream routes existed.
+func validateCallbackRoutes(redirects []upstreamRedirect) error {
+	if len(redirects) < 2 {
+		return nil
+	}
+	for _, up := range redirects {
+		if handlers.CallbackRouteWithTrailingSlash(up.uri) {
+			return &CallbackConfigError{
+				Upstream: up.name,
+				Detail: fmt.Sprintf("the redirect URI (redirect_uri / redirectUri) %s ends in a slash, "+
+					"but the callback routes are served without one; remove the trailing slash and "+
+					"register the URI without it at that upstream", redirectURIForLog(up.uri)),
+			}
+		}
+	}
+	return nil
+}
+
+// redirectURIForLog returns uri reduced to scheme, host and path, which is
+// all a log line or error about a redirect URI needs: the query, fragment and
+// any user information are dropped. A URI that does not parse is returned as
+// "<invalid URI>".
+func redirectURIForLog(uri string) string {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return "<invalid URI>"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}).String()
 }
 
 // validateUpstreamFilter rejects an UpstreamFilter configured with fewer than

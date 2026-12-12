@@ -1668,8 +1668,9 @@ an embedded auth server, an omitted `subjectTokenProviderName` defaults to
 the auth server's upstream (`authtypes.DefaultSubjectProviderName`), and is
 rejected with `ErrAmbiguousSubjectProvider` when there is more than one
 upstream. Health-check probes carry no user and skip the exchange. A conditional-access
-or claims challenge fails the backend request and writes an
-`obo_token_exchange` audit event. The error returned to the MCP client names
+or claims challenge fails the backend request and, when audit is enabled,
+writes an `obo_token_exchange` audit event (see `docs/middleware.md`). The
+error returned to the MCP client names
 at most the failure class (denied, invalid grant, or transient); a rejected
 client credential reads as a plain "token exchange failed", since it is the
 operator's problem. Entra's error code and description go to the vMCP log
@@ -1688,10 +1689,36 @@ Exchanged tokens are cached to avoid repeated exchange calls.
 
 On `AdmissionRouteDelegated`, `upstream_inject` reads the configured provider's
 access token for the resolved user through a `UserCredentialReader` supplied by
-the embedder. If the reader is absent or the lookup fails, the backend request
-fails closed without falling back to session-loaded credentials. Interactive
-and unspecified routes are unchanged. See [delegated strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp)
+the embedder. `token_exchange`, `aws_sts`, and `obo` do the same when a subject
+provider is named; `xaa` reads the configured provider's ID token instead. If
+the reader is absent or the lookup fails, the backend request fails closed
+without falling back to session-loaded credentials. Interactive and unspecified
+routes are unchanged. See [delegated strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp)
 and [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+Embedders that verify third-party access tokens themselves can use
+[direct admission](17-token-exchange-delegation.md#direct-admission-for-embedders)
+instead.
+
+### Upstream Callback Routes
+
+With multiple upstream providers, each provider returns the browser to the
+callback route its redirect URI points at on the embedded authorization server:
+`/oauth/callback` by default (`{resourceUrl}/oauth/callback`), or
+`/oauth/callback/{name}` when `redirectUri` names that route. The callback
+completes a leg only when the response arrives on the route of the provider the
+leg was sent to, and refuses a response whose RFC 9207 `iss` names another
+provider, unless both providers redeem codes at the same token endpoint. It
+requires `iss` from a provider that advertises it or has
+`oauth2Config.issuer` set. Providers that share a route and do not promise
+`iss` cannot be told apart, so the auth server logs a WARN at startup naming
+each such provider and the redirect URI to register instead. Give those
+providers (an OAuth 2.0 provider without `issuer`, such as GitHub) a route of
+their own. A later release will refuse such layouts and default every provider
+after the first to its own route. A per-provider route followed by a slash (with
+two or more providers), or an OAuth 2.0 `issuer` that is not a valid URL or has a query or fragment, is a terminal
+`AuthServerConfigInvalid` condition naming the provider, with Ready=False; the
+existing Deployment keeps running on the previous config. See
+[Callback routes](11-auth-server-storage.md#callback-routes).
 
 ### Per-User Upstream Filtering
 

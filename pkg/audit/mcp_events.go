@@ -64,6 +64,13 @@ const (
 	EventTypeHTTPRequest = coreaudit.EventTypeHTTPRequest
 )
 
+// EventTypeOBOTokenExchange is the type of the audit event an On-Behalf-Of token
+// exchange writes when Entra refuses it with a conditional-access or claims
+// challenge. Unlike the other event types, the audit middleware does not write
+// it: the OBO middleware and the vMCP OBO auth strategy do, under the same event
+// filter (Config.EventTypes and Config.ExcludeEventTypes).
+const EventTypeOBOTokenExchange = "obo_token_exchange" //nolint:gosec // G101: an event type name, not a credential.
+
 // MCP target types for audit events
 const (
 	// TargetTypeTool represents a tool target

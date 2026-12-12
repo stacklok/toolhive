@@ -71,13 +71,22 @@ When ToolHive connects to a remote MCP server ([`pkg/auth/remote/handler.go`](..
    - Falls back to `{baseURL}/.well-known/oauth-protected-resource` (root-level)
 
 ### Discovery Priority Chain
-ToolHive follows this priority order for discovering the OAuth issuer ([`pkg/auth/remote/handler.go`](../pkg/auth/remote/handler.go)):
+The remote auth handler (`thv run`, [`pkg/auth/remote/handler.go`](../pkg/auth/remote/handler.go)) follows this priority order for discovering the OAuth issuer (`thv proxy` auto-detection in `cmd/thv/app/proxy.go` still passes `WWW-Authenticate` `realm` directly):
 
 **Phase 1: WWW-Authenticate Header Detection**
 1. **Configured Issuer**: Uses `--remote-auth-issuer` flag if provided (highest priority)
-2. **WWW-Authenticate Header**: Checks for `Bearer` scheme with:
-   - **Realm-Derived**: Derives from `realm` parameter (RFC 8414)
-   - **Resource Metadata**: Fetches from `resource_metadata` URL (RFC 9728)
+2. **WWW-Authenticate Header**: Checks for `Bearer` scheme in RFC 9728 / MCP order:
+   - **Resource Metadata (Preferred)**: Fetches from `resource_metadata` URL (RFC 9728) and validates that its `resource` field is present and matches the target remote URL (or `--remote-auth-resource` if configured) per RFC 9728 §3.3; a missing or mismatched `resource` fails hard rather than falling back to `realm`
+   - **Realm-Derived (Fallback)**: Derives from `realm` parameter (RFC 8414) only when `resource_metadata` is absent or discovery fails
+
+**Scope Discovery**
+When `--remote-auth-scopes` is not explicitly configured:
+1. When `--remote-auth-issuer` is configured, ToolHive keeps scopes empty (rather than adopting `WWW-Authenticate` `scope` values from the remote server).
+2. Otherwise uses the `scope` parameter from the `WWW-Authenticate` challenge when present.
+3. Otherwise uses `scopes_supported` from RFC 9728 Protected Resource Metadata when present.
+4. Otherwise leaves scopes empty (or uses `openid profile` on the well-known fallback path; note that static clients falling through to OIDC discovery in `pkg/auth/oauth/oidc.go` still default empty scopes to `openid profile email`), never requesting the authorization server's full `scopes_supported` list.
+5. On fresh interactive authorization (never on cached refresh-token renewal), when non-empty base scopes were resolved above, no pre-registered client credentials are configured (`--remote-auth-client-id` / `--remote-auth-client-secret`), and the authorization server advertises `offline_access` in `scopes_supported` with `refresh_token` in `grant_types_supported` (or omits `grant_types_supported`, treated as a deliberate lenient heuristic since RFC 8414 §2 defaults an omitted list to `["authorization_code", "implicit"]`), ToolHive appends `offline_access` so long-lived proxies request offline access. (Strict OIDC Core §11 servers may also require `prompt=consent`, which can be set via `oauth_config.oauth_params` in the registry or `oauth_params` in the API when endpoints are configured or discovered from metadata/DCR — there is no CLI flag for `oauth_params` today, and the OIDC-discovery fallback in `CreateOAuthConfigFromOIDC` does not forward `OAuthParams`. If a DCR server returns a non-empty `scope` in its RFC 7591 §3.2.1 response that omits the auto-added `offline_access`, ToolHive drops only `offline_access` while preserving all other requested scopes.) When no base scopes are available, ToolHive leaves the `scope` parameter omitted rather than sending `offline_access` alone.
+6. Explicitly configured `--remote-auth-scopes` are preserved verbatim without modification.
 
 **Phase 2: Well-Known URI Fallback (MCP Specification Requirement)**
 When no WWW-Authenticate header is present, tries RFC 9728 well-known URIs:
@@ -107,17 +116,16 @@ graph TD
     WK3 -->|404| E[No Authentication Required]
     WK4 --> K[Fetch Resource Metadata]
 
-    F --> G{Has Realm URL?}
-    G -->|Yes| H[Derive Issuer from Realm]
-    H --> I[OIDC Discovery]
-
     F --> J{Has resource_metadata?}
     J -->|Yes| K
     K --> L[Validate Auth Servers]
     L --> M[Use First Valid Server]
 
-    F --> S{No Realm/Metadata?}
-    S -->|Yes| T[Probe Well-Known Endpoints]
+    J -->|No / Failed| G{Has Realm URL?}
+    G -->|Yes| H[Derive Issuer from Realm]
+    H --> I[OIDC Discovery]
+
+    G -->|No| T[Probe Well-Known Endpoints]
     T --> U{Found Valid Issuer?}
     U -->|Yes| V[Use Discovered Issuer]
     U -->|No| W[Derive from URL]
@@ -429,15 +437,19 @@ A remote MCP server picks the authorization server, and with a client ID metadat
 
 Which issuer a response must name:
 
-- **Endpoints discovered from metadata the remote MCP server pointed at.** The expected issuer is the metadata's `issuer` when that issuer is the URL the metadata was discovered at, so the document came from the issuer's own well-known location. When the metadata names another issuer, ToolHive fetches that issuer's own metadata, which must name the same issuer (RFC 8414 section 3.3), and expects the claimed issuer only if that document lists exactly the same authorization and token endpoints. This is the case for servers that republish their authorization server's metadata on their own origin. Otherwise, or if that fetch fails, the expected issuer is the URL the metadata was discovered at. The extra fetch follows the same HTTPS, redirect and private-address rules as the rest of discovery.
+- **Endpoints discovered from metadata the remote MCP server pointed at.** The expected issuer is the metadata's `issuer` when that issuer is the URL the metadata was discovered at, so the document came from the issuer's own well-known location. When the metadata names another issuer, ToolHive fetches that issuer's own metadata, which must name the same issuer (RFC 8414 section 3.3), and expects the claimed issuer only if one of its documents (OpenID Connect or OAuth) lists exactly the same authorization and token endpoints. This is the case for servers that republish their authorization server's metadata on their own origin. Whether `iss` is required then follows the issuer's own metadata, not the copy. Otherwise, or if that fetch fails, the expected issuer is the URL the metadata was discovered at. The extra fetch follows the same HTTPS, redirect and private-address rules as the rest of discovery. At most five entries of the protected resource metadata's `authorization_servers` list are tried.
 - **Metadata of a `--remote-auth-issuer` you configured.** The metadata's `issuer`, as published. No other server is contacted to check it.
-- **Only one of `--remote-auth-authorize-url` and `--remote-auth-token-url` set, without `--remote-auth-issuer`.** The other endpoint is discovered from the metadata of the issuer the remote server names, fetched from that issuer and required to name it, and responses are checked against that issuer. The configured endpoint may be on another host than that issuer (for example a token endpoint on `oauth2.googleapis.com` next to the issuer `accounts.google.com`). When the configured endpoint is the authorization endpoint, `iss` is not required, because it may front another server.
-- **Both endpoints configured.** `iss` is compared only when `--remote-auth-issuer` is set as well. Otherwise it is not checked.
+- **Only one of `--remote-auth-authorize-url` and `--remote-auth-token-url` set.** The other endpoint is discovered from the metadata of the issuer (the configured issuer if one is set, otherwise the one the remote server names), fetched from that issuer and required to name it, and responses are checked against that issuer. `iss` is required when that metadata advertises support, unless the configured endpoint is the authorization endpoint, because it may front another server. The configured endpoint may be on another host than that issuer (for example a token endpoint on `oauth2.googleapis.com` next to the issuer `accounts.google.com`).
+- **Both endpoints configured.** `iss` is compared only when an issuer is configured as well, and is never required. Otherwise it is not checked.
+
+An issuer next to configured endpoints comes from `oauth_config.issuer` in the registry or the API: on `thv run` and `thv proxy`, `--remote-auth-issuer` cannot be combined with `--remote-auth-authorize-url` or `--remote-auth-token-url`.
+
+The browser sign-in of `thv registry login` and `thv llm` checks `iss` the same way: responses must name the configured issuer, as its verified metadata names it, and `iss` is required when that metadata advertises support.
 
 How the response is checked:
 
 - If `iss` is present it must equal the expected issuer. Comparison is exact, except that an issuer with no path may differ by a trailing slash. Otherwise the sign-in fails, the code is not sent anywhere, the browser shows a generic error, and ToolHive logs a warning naming the expected issuer. The received value is not logged.
-- If the metadata advertises `authorization_response_iss_parameter_supported: true`, a response without `iss` is refused too. With both endpoints configured, `iss` is never required.
+- If the metadata advertises `authorization_response_iss_parameter_supported: true`, in either the OpenID Connect or the OAuth document of the same issuer, a response without `iss` is refused too. With both endpoints configured, `iss` is never required.
 
 Limits: the `iss` check only detects a mix-up when the authorization server sends `iss`. ToolHive cannot tell which server answered when a server omits it. Many widely used authorization servers do not send it, so for them this is a partial mitigation. Metadata that names another issuer whose own metadata cannot be fetched or lists different endpoints still works with a server that omits `iss`, but fails with one that sends it. The same applies to metadata that claims a genuine server's issuer and points at that server's real endpoints with extra request parameters (such as `resource`) in their query: it does not match the issuer's own metadata, so it is refused only when that server sends `iss`. Configure `--remote-auth-issuer` for servers you rely on.
 

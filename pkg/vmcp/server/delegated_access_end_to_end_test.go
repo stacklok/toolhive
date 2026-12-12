@@ -298,7 +298,7 @@ func TestDelegatedAccessRefreshesExpiredGitHubRow(t *testing.T) {
 							assert.Nil(t, id.UpstreamTokens, "a delegated token must not fill Identity.UpstreamTokens")
 						case auth.AdmissionRouteInteractive:
 							assert.NotEmpty(t, id.UpstreamTokens)
-						case auth.AdmissionRouteUnspecified:
+						case auth.AdmissionRouteUnspecified, auth.AdmissionRouteDirect:
 							t.Errorf("unexpected admission route %q", id.AdmissionRoute)
 						}
 					}
@@ -457,7 +457,7 @@ func startDelegatedFixture(t *testing.T, backend string) *delegatedFixture {
 
 	cfg2 := chainAS2Config(f.as2Issuer, f.as1Issuer, clientACfg.JWKSFile, "")
 	gh := helpers.NewOAuth2Upstream(delegatedGitHub, f.githubURL)
-	gh.OAuth2Config.RedirectURI = f.as2Issuer + "/oauth/callback"
+	gh.OAuth2Config.RedirectURI = f.as2Issuer + "/oauth/callback/" + delegatedGitHub
 	gh.OAuth2Config.InsecureAllowHTTP, gh.OAuth2Config.AllowPrivateIPs = true, true
 	cfg2.Upstreams = []authserver.UpstreamRunConfig{company(f.as2Issuer), gh}
 	clientBCfg.Audiences = []string{chainResource}
@@ -538,7 +538,7 @@ func startGitHubUpstream(t *testing.T) *githubUpstream {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /authorize", func(w http.ResponseWriter, r *http.Request) {
 		callback, err := url.Parse(r.URL.Query().Get("redirect_uri"))
-		if err != nil || callback.Path != "/oauth/callback" || callback.Hostname() != "127.0.0.1" {
+		if err != nil || callback.Path != "/oauth/callback/"+delegatedGitHub || callback.Hostname() != "127.0.0.1" {
 			http.Error(w, "unexpected callback", http.StatusBadRequest)
 			return
 		}
@@ -629,7 +629,7 @@ func (f *delegatedFixture) login(t *testing.T, issuer, audience, subject string,
 		code, upstreamState := callback.Query().Get("code"), callback.Query().Get("state")
 		require.NotEmpty(t, code, callback.String())
 		require.NotEmpty(t, upstreamState)
-		result, err := browser.Callback(code, upstreamState)
+		result, err := browser.Callback(callback.Path, code, upstreamState)
 		require.NoError(t, err)
 		status := http.StatusFound
 		if i == len(upstreams)-1 {

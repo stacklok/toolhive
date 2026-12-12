@@ -486,15 +486,19 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig"
                     },
                     "insecure_allow_http": {
-                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs for this upstream. Only for in-cluster development\nenvironments (e.g. an OAuth2 provider served over HTTP in a kind cluster)\nwhere TLS is not available. Never set this in production.",
+                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs, and a plain-HTTP issuer, for this upstream. Only for\nin-cluster development environments (e.g. an OAuth2 provider served over\nHTTP in a kind cluster) where TLS is not available. Never set this in\nproduction.",
                         "type": "boolean"
+                    },
+                    "issuer": {
+                        "description": "Issuer is the issuer identifier the upstream puts in the iss parameter\nof its authorization responses (RFC 9207). Optional. It must be exactly\nthe value the upstream sends in iss, so no trailing slash unless the\nupstream sends one, and it must not have a query or fragment. There are\ntwo cases:\n  - Set it only for an upstream that sends iss in every authorization\n    response (GitHub, for one, does not): with two or more upstreams, a\n    response without iss is then refused. With it, the upstream can\n    share a callback route with other upstreams, because iss tells its\n    responses apart (see RedirectURI).\n  - An upstream that is a second client at the authorization server of\n    an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for\n    Google Drive) does not need it when both use the same token\n    endpoint: its responses, which carry the OIDC upstream's issuer, are\n    accepted because the code goes back to the server that issued it.\n    With a different token endpoint, set it, or those responses are\n    refused as the other upstream's.\n\nUpstreams with the same issuer are not told apart: a code is bound to\nthe client it was issued to.",
+                        "type": "string"
                     },
                     "omit_scope_on_refresh": {
                         "description": "OmitScopeOnRefresh stops the ` + "`" + `scope` + "`" + ` parameter from being sent on\nrefresh_token grant requests. Scopes are still sent on the authorization\nrequest. Useful for providers that reject ` + "`" + `scope` + "`" + ` on refresh, such as\nSalesforce. See upstream.CommonOAuthConfig.",
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -575,7 +579,7 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -1288,6 +1292,14 @@ const docTemplate = `{
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
                     },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "subject": {
                         "type": "string"
                     }
@@ -1927,7 +1939,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "allow_docker_gateway": {
-                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.",
+                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.\nIt also lets a profile that allows any host, and hosts matched by a\nwildcard allow_host entry, reach other containers on the runtime's bridge\nnetworks; loopback, link-local and cloud metadata addresses stay refused.",
                         "type": "boolean"
                     },
                     "allowed_origins": {
@@ -2248,7 +2260,7 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "key_prefix": {
-                        "description": "KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.",
+                        "description": "KeyPrefix is the Redis key prefix of this workload's MCP session records,\nused as-is. Workloads that set the same prefix share sessions. When empty,\nthe proxy runner uses \"thv:proxy:session:{workload:\u003cnamespace\u003e:\u003cname\u003e}:\",\nwhere namespace is the pod's namespace in Kubernetes and empty elsewhere,\nand fails to start if the name is empty or contains ':', '{' or '}', or,\nin Kubernetes, the pod namespace cannot be read. The operator always sets\na prefix scoped to the MCPServer or MCPRemoteProxy.",
                         "type": "string"
                     },
                     "tls": {
@@ -3621,7 +3633,7 @@ const docTemplate = `{
                 "description": "Request to create a new workload",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -4558,7 +4570,7 @@ const docTemplate = `{
                 "description": "Request to update an existing workload (name cannot be changed)",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -6044,6 +6056,14 @@ const docTemplate = `{
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"

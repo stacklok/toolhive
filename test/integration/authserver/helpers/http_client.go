@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -164,14 +165,15 @@ func (c *OAuthClient) ApproveConsent(page *http.Response, origin string) (*http.
 	return resp, nil
 }
 
-// Callback drives the upstream callback leg: GET /oauth/callback with the given
-// code and internal state, carrying the browser-binding cookies remembered from
+// Callback drives the upstream callback leg: GET route (the callback route of
+// the upstream that answers, /oauth/callback or /oauth/callback/{name}) with
+// the given code and internal state, carrying the browser-binding cookies remembered from
 // the earlier legs. The client does not follow redirects, so the returned
 // response exposes what the server issues — an onward redirect to the next
 // upstream, or a redirect back to the client with an authorization code.
-func (c *OAuthClient) Callback(code, state string) (*http.Response, error) {
+func (c *OAuthClient) Callback(route, code, state string) (*http.Response, error) {
 	params := url.Values{"code": {code}, "state": {state}}
-	req, err := http.NewRequest(http.MethodGet, c.baseURL+"/oauth/callback?"+params.Encode(), nil)
+	req, err := http.NewRequest(http.MethodGet, c.baseURL+route+"?"+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +186,28 @@ func (c *OAuthClient) Callback(code, state string) (*http.Response, error) {
 	}
 	c.rememberCookies(resp)
 	return resp, nil
+}
+
+// ReturnFromUpstream drives the upstream callback leg the way an honest
+// upstream answers authorizeURL, the authorization request the auth server
+// sent it: it returns the browser to the path of that request's redirect_uri,
+// on this client's base URL, with code and the request's state. Following the
+// redirect_uri the auth server actually sent, rather than an expected route,
+// catches a redirect URI that points at a route the auth server does not serve
+// for that upstream. See Callback for the response.
+func (c *OAuthClient) ReturnFromUpstream(authorizeURL, code string) (*http.Response, error) {
+	authorize, err := url.Parse(authorizeURL)
+	if err != nil {
+		return nil, err
+	}
+	redirect, err := url.Parse(authorize.Query().Get("redirect_uri"))
+	if err != nil {
+		return nil, err
+	}
+	if redirect.Path == "" {
+		return nil, fmt.Errorf("authorization request %s carries no redirect_uri", authorizeURL)
+	}
+	return c.Callback(redirect.Path, code, authorize.Query().Get("state"))
 }
 
 // rememberCookies records the cookies set on resp by name.

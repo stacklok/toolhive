@@ -122,6 +122,13 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 		DeferCleanup(func() { _ = os.RemoveAll(profileDir) })
 		profilePath := filepath.Join(profileDir, "allow-network.json")
 		Expect(os.WriteFile(profilePath, []byte(internalGatewayDenyProfile), 0o600)).To(Succeed())
+		// The safe target sits on a Docker bridge, which an allow-all profile
+		// refuses as well. This profile names the test hosts exactly, so the
+		// gateway filter is the only one that can refuse them.
+		namedProfilePath := filepath.Join(profileDir, "named-hosts.json")
+		namedProfile := fmt.Sprintf(`{"name":"named-hosts","network":{"outbound":{`+
+			`"allow_host":["rebind.gateway.test","static.gateway.test","safe.target.test"],"allow_port":[%d]}}}`, port)
+		Expect(os.WriteFile(namedProfilePath, []byte(namedProfile), 0o600)).To(Succeed())
 
 		workloadName := "nie-dns-bootstrap-" + suffix
 		DeferCleanup(func() {
@@ -130,7 +137,7 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 			}
 		})
 		e2e.NewTHVCommand(config, "run", "--name", workloadName, "--isolate-network",
-			"--permission-profile", profilePath, "fetch").
+			"--permission-profile", namedProfilePath, "fetch").
 			WithEnv("TOOLHIVE_NETWORK_PROXY=envoy").ExpectSuccess()
 		Expect(e2e.WaitForMCPServer(config, workloadName, 180*time.Second)).To(Succeed())
 
@@ -210,8 +217,9 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 		allowBootstrapPath, allowEnvoyImage := inspectEnvoyFixture(allowWorkload + "-egress")
 		allowBootstrap, err := os.ReadFile(allowBootstrapPath)
 		Expect(err).ToNot(HaveOccurred())
-		Expect(string(allowBootstrap)).ToNot(ContainSubstring("resolved_address_filter"),
-			"the explicit gateway opt-in must omit resolved-address filtering")
+		Expect(string(allowBootstrap)).To(ContainSubstring("resolved_address_filter"),
+			"the gateway opt-in lifts the gateways and container networks; loopback and link-local stay filtered")
+		Expect(string(allowBootstrap)).To(ContainSubstring(`"address_prefix":"169.254.0.0"`))
 		allowFixture := "nie-envoy-dns-allow-" + suffix
 		allowNetwork := fmt.Sprintf("toolhive-%s-internal", allowWorkload)
 		startEnvoyDNSFixture(allowFixture, networkName, allowNetwork, dnsIP, allowBootstrapPath, allowEnvoyImage)
@@ -227,6 +235,13 @@ var _ = Describe("Envoy resolved-address filtering", Label("proxy", "network", "
 			"the explicit gateway opt-in must allow the same CNAME target")
 		Expect(dockerLogCount(gatewayContainer, "ACCEPT "+gatewayMarker)).To(BeNumerically(">", gatewayAcceptBaseline),
 			"the opt-in control must prove the gateway canary remains reachable through Envoy")
+
+		// The gateway opt-in also lifts the container networks, so the
+		// allow-all profile reaches the safe target on its Docker bridge.
+		Eventually(func() string {
+			return allowProxy.get(fmt.Sprintf("http://safe.target.test:%d/", port)).body
+		}, 30*time.Second, time.Second).Should(ContainSubstring(safeMarker),
+			"the gateway opt-in must let an allow-all profile reach a container")
 	})
 })
 

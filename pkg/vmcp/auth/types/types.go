@@ -15,8 +15,13 @@ package types
 import "errors"
 
 // ErrUpstreamTokenNotFound is returned when a required upstream provider token
-// is not present in the identity's UpstreamTokens map.
+// is absent or empty in the identity's UpstreamTokens or UpstreamIDTokens map.
 var ErrUpstreamTokenNotFound = errors.New("upstream token not found")
+
+// ErrDirectCredentialNotForwardable is returned when an outgoing strategy
+// attempts to forward or present a direct identity's own-provider token in a
+// role other than an exchange subject token (for example upstream_inject or xaa).
+var ErrDirectCredentialNotForwardable = errors.New("direct credential cannot be forwarded")
 
 // Strategy type identifiers used to identify authentication strategies.
 const (
@@ -140,9 +145,11 @@ type TokenExchangeConfig struct {
 	// Defaults to "urn:ietf:params:oauth:token-type:access_token" if not specified.
 	SubjectTokenType string `json:"subjectTokenType,omitempty" yaml:"subjectTokenType,omitempty"`
 
-	// SubjectProviderName selects which upstream provider's token to use as the
-	// subject token. When set, the token is looked up from Identity.UpstreamTokens
-	// instead of using Identity.Token.
+	// SubjectProviderName selects the provider for the exchange subject token.
+	// An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+	// The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+	// Other named providers use the delegated credential reader on the delegated
+	// route and Identity.UpstreamTokens on the other supported routes.
 	// When left empty and an embedded authorization server is configured, the system
 	// automatically populates this field with the first configured upstream provider name.
 	// Set it explicitly to override that default or to select a specific provider when
@@ -158,6 +165,9 @@ type TokenExchangeConfig struct {
 type UpstreamInjectConfig struct {
 	// ProviderName is the name of the upstream provider configured in the
 	// embedded authorization server. Must match an entry in AuthServer.Upstreams.
+	// On the direct route, the own-provider token stays in Identity.Token, not
+	// in either upstream token map, and upstream_inject refuses that provider
+	// with ErrDirectCredentialNotForwardable.
 	ProviderName string `json:"providerName" yaml:"providerName"`
 }
 
@@ -218,10 +228,11 @@ type OBOConfig struct {
 	// +listType=atomic
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
-	// SubjectTokenProviderName selects which upstream provider's token to use as the
-	// subject (assertion) token for the OBO exchange. When set, the token is looked
-	// up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-	// inbound end-user token (Identity.Token) is used directly. Behind an embedded
+	// SubjectTokenProviderName selects the provider for the OBO assertion token.
+	// An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+	// The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+	// Other named providers use the delegated credential reader on the delegated
+	// route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
 	// auth server an omitted value defaults to its upstream provider, and is an
 	// error when it has more than one (see DefaultSubjectProviderName).
 	// Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -269,10 +280,12 @@ type AwsStsConfig struct {
 	// SessionNameClaim is the JWT claim to use for the role session name.
 	SessionNameClaim string `json:"sessionNameClaim,omitempty" yaml:"sessionNameClaim,omitempty"`
 
-	// SubjectProviderName selects which upstream provider's token to use as the
-	// web identity token for AssumeRoleWithWebIdentity. When set, the token is
-	// looked up from Identity.UpstreamTokens instead of the request's
-	// Authorization header.
+	// SubjectProviderName selects the provider for the web identity token used by
+	// AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+	// provider, uses Identity.Token. The direct token is not stored in
+	// Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+	// use the delegated credential reader or Identity.UpstreamTokens, depending
+	// on the route.
 	SubjectProviderName string `json:"subjectProviderName,omitempty" yaml:"subjectProviderName,omitempty"`
 }
 
@@ -330,6 +343,9 @@ type XAAConfig struct {
 	Scopes []string `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 
 	// SubjectProviderName selects which upstream provider's ID token to use.
+	// A direct identity's own-provider access token stays in Identity.Token, not
+	// in either upstream token map. xaa refuses that provider with
+	// ErrDirectCredentialNotForwardable instead of using it as an ID token.
 	// Auto-populated when embedded AS is active.
 	SubjectProviderName string `json:"subjectProviderName,omitempty" yaml:"subjectProviderName,omitempty"`
 

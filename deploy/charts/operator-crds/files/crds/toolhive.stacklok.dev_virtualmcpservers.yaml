@@ -223,8 +223,10 @@ spec:
                           type: array
                           x-kubernetes-list-type: atomic
                         clientId:
-                          description: ClientID is the OAuth client_id presented at
-                            the token endpoint.
+                          description: |-
+                            ClientID is the OAuth client_id presented at the token endpoint. It must
+                            not start with "spiffe:" (any case): that namespace is reserved for the
+                            SPIFFE IDs of SPIFFE clients.
                           maxLength: 256
                           minLength: 1
                           type: string
@@ -485,6 +487,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -634,7 +652,8 @@ spec:
                             clientId:
                               description: |-
                                 ClientID is the explicit OAuth client_id. It is never derived from a
-                                SPIFFE ID.
+                                SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+                                reserved for the SPIFFE IDs of SPIFFE clients.
                               maxLength: 253
                               minLength: 1
                               type: string
@@ -763,8 +782,10 @@ spec:
                                   type: array
                                   x-kubernetes-list-type: atomic
                                 clientId:
-                                  description: ClientID is the OAuth client_id presented
-                                    at the token endpoint.
+                                  description: |-
+                                    ClientID is the OAuth client_id presented at the token endpoint. It must
+                                    not start with "spiffe:" (any case): that namespace is reserved for the
+                                    SPIFFE IDs of SPIFFE clients.
                                   maxLength: 256
                                   minLength: 1
                                   type: string
@@ -1789,6 +1810,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -2290,10 +2327,28 @@ spec:
                             insecureAllowHTTP:
                               description: |-
                                 InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-                                endpoint URLs for this upstream. Only for in-cluster development
-                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-                                where TLS is not available. Never set this in production.
+                                endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+                                in-cluster development environments (e.g. an OAuth2 provider served over
+                                HTTP in a kind cluster) where TLS is not available. Never set this in
+                                production.
                               type: boolean
+                            issuer:
+                              description: |-
+                                Issuer is the issuer identifier the upstream puts in the iss parameter of its
+                                authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+                                iss, so no trailing slash unless the IdP sends one, and must not have a query or
+                                fragment. There are two cases:
+                                - Set it only for an upstream that sends iss in every authorization response
+                                  (GitHub, for one, does not): with more than one provider, a response without iss
+                                  is then refused. With it, the provider can share a callback route with other
+                                  providers, because iss tells its responses apart (see redirectUri).
+                                - A provider that is a second client at the authorization server of an OIDC
+                                  provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+                                  it when both use the same token endpoint: its responses, which carry the OIDC
+                                  provider's issuer, are accepted. With a different token endpoint, set it, or those
+                                  responses are refused as the other provider's.
+                              pattern: ^https?://.*$
+                              type: string
                             omitScopeOnRefresh:
                               description: |-
                                 OmitScopeOnRefresh stops the scope parameter from being sent on
@@ -2309,7 +2364,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -2755,7 +2819,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -4589,10 +4662,12 @@ spec:
                                   type: string
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                    looked up from Identity.UpstreamTokens instead of the request's
-                                    Authorization header.
+                                    SubjectProviderName selects the provider for the web identity token used by
+                                    AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                    provider, uses Identity.Token. The direct token is not stored in
+                                    Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                    use the delegated credential reader or Identity.UpstreamTokens, depending
+                                    on the route.
                                   type: string
                               required:
                               - region
@@ -4666,10 +4741,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectTokenProviderName:
                                   description: |-
-                                    SubjectTokenProviderName selects which upstream provider's token to use as the
-                                    subject (assertion) token for the OBO exchange. When set, the token is looked
-                                    up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                    inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                    SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                     auth server an omitted value defaults to its upstream provider, and is an
                                     error when it has more than one (see DefaultSubjectProviderName).
                                     Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -4713,9 +4789,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                    instead of using Identity.Token.
+                                    SubjectProviderName selects the provider for the exchange subject token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes.
                                     When left empty and an embedded authorization server is configured, the system
                                     automatically populates this field with the first configured upstream provider name.
                                     Set it explicitly to override that default or to select a specific provider when
@@ -4747,6 +4825,9 @@ spec:
                                   description: |-
                                     ProviderName is the name of the upstream provider configured in the
                                     embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                    On the direct route, the own-provider token stays in Identity.Token, not
+                                    in either upstream token map, and upstream_inject refuses that provider
+                                    with ErrDirectCredentialNotForwardable.
                                   type: string
                               required:
                               - providerName
@@ -4788,6 +4869,9 @@ spec:
                                 subjectProviderName:
                                   description: |-
                                     SubjectProviderName selects which upstream provider's ID token to use.
+                                    A direct identity's own-provider access token stays in Identity.Token, not
+                                    in either upstream token map. xaa refuses that provider with
+                                    ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                     Auto-populated when embedded AS is active.
                                   type: string
                                 subjectTokenType:
@@ -4907,10 +4991,12 @@ spec:
                                 type: string
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                  looked up from Identity.UpstreamTokens instead of the request's
-                                  Authorization header.
+                                  SubjectProviderName selects the provider for the web identity token used by
+                                  AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                  provider, uses Identity.Token. The direct token is not stored in
+                                  Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                  use the delegated credential reader or Identity.UpstreamTokens, depending
+                                  on the route.
                                 type: string
                             required:
                             - region
@@ -4984,10 +5070,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectTokenProviderName:
                                 description: |-
-                                  SubjectTokenProviderName selects which upstream provider's token to use as the
-                                  subject (assertion) token for the OBO exchange. When set, the token is looked
-                                  up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                  inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                  SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                   auth server an omitted value defaults to its upstream provider, and is an
                                   error when it has more than one (see DefaultSubjectProviderName).
                                   Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -5031,9 +5118,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                  instead of using Identity.Token.
+                                  SubjectProviderName selects the provider for the exchange subject token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes.
                                   When left empty and an embedded authorization server is configured, the system
                                   automatically populates this field with the first configured upstream provider name.
                                   Set it explicitly to override that default or to select a specific provider when
@@ -5065,6 +5154,9 @@ spec:
                                 description: |-
                                   ProviderName is the name of the upstream provider configured in the
                                   embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                  On the direct route, the own-provider token stays in Identity.Token, not
+                                  in either upstream token map, and upstream_inject refuses that provider
+                                  with ErrDirectCredentialNotForwardable.
                                 type: string
                             required:
                             - providerName
@@ -5106,6 +5198,9 @@ spec:
                               subjectProviderName:
                                 description: |-
                                   SubjectProviderName selects which upstream provider's ID token to use.
+                                  A direct identity's own-provider access token stays in Identity.Token, not
+                                  in either upstream token map. xaa refuses that provider with
+                                  ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                   Auto-populated when embedded AS is active.
                                 type: string
                               subjectTokenType:
@@ -5974,8 +6069,21 @@ spec:
                     minimum: 0
                     type: integer
                   keyPrefix:
-                    description: KeyPrefix is an optional prefix for all Redis keys
-                      used by ToolHive
+                    description: |-
+                      KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+
+                      The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+                      to this prefix (default "thv:proxy:session:" for MCPServer and
+                      MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+                      one resource share sessions while resources that exist at the same time
+                      never read each other's. A prefix set here gets the segment too, so
+                      upgrading from a version without it changes every session key once:
+                      existing sessions are reset, including while the Deployment rolls. The
+                      prefix must not contain '{' or '}', because the segment is the Redis
+                      Cluster hash tag. The segment does not include the resource UID: a
+                      resource deleted and recreated under the same kind, namespace and name
+                      reaches the old sessions still inside their TTL. Clusters that share one
+                      Redis server must each use their own prefix or database.
                     type: string
                   passwordRef:
                     description: PasswordRef is a reference to a Secret key containing
@@ -6636,8 +6744,10 @@ spec:
                           type: array
                           x-kubernetes-list-type: atomic
                         clientId:
-                          description: ClientID is the OAuth client_id presented at
-                            the token endpoint.
+                          description: |-
+                            ClientID is the OAuth client_id presented at the token endpoint. It must
+                            not start with "spiffe:" (any case): that namespace is reserved for the
+                            SPIFFE IDs of SPIFFE clients.
                           maxLength: 256
                           minLength: 1
                           type: string
@@ -6898,6 +7008,22 @@ spec:
                                         - message: claim name must not have leading
                                             or trailing white space
                                           rule: self.name == self.name.trim()
+                                      scopes:
+                                        description: |-
+                                          Scopes are the scopes this binding may grant for each of its
+                                          allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                          ["wag"]; the auth server refuses it otherwise when it validates the
+                                          policy. Every value must be in the server's supported scopes: the
+                                          oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                          config, or openid, profile, email and offline_access when those are empty.
+                                        items:
+                                          maxLength: 256
+                                          minLength: 1
+                                          type: string
+                                        maxItems: 50
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
                                       subject:
                                         description: Subject is an exact assertion
                                           sub value. Wildcards are not supported.
@@ -7047,7 +7173,8 @@ spec:
                             clientId:
                               description: |-
                                 ClientID is the explicit OAuth client_id. It is never derived from a
-                                SPIFFE ID.
+                                SPIFFE ID, and must not start with "spiffe:" (any case): that namespace is
+                                reserved for the SPIFFE IDs of SPIFFE clients.
                               maxLength: 253
                               minLength: 1
                               type: string
@@ -7176,8 +7303,10 @@ spec:
                                   type: array
                                   x-kubernetes-list-type: atomic
                                 clientId:
-                                  description: ClientID is the OAuth client_id presented
-                                    at the token endpoint.
+                                  description: |-
+                                    ClientID is the OAuth client_id presented at the token endpoint. It must
+                                    not start with "spiffe:" (any case): that namespace is reserved for the
+                                    SPIFFE IDs of SPIFFE clients.
                                   maxLength: 256
                                   minLength: 1
                                   type: string
@@ -8202,6 +8331,22 @@ spec:
                                     - message: claim name must not have leading or
                                         trailing white space
                                       rule: self.name == self.name.trim()
+                                  scopes:
+                                    description: |-
+                                      Scopes are the scopes this binding may grant for each of its
+                                      allowedResources. Only allowed when acceptedAssertionTypes is exactly
+                                      ["wag"]; the auth server refuses it otherwise when it validates the
+                                      policy. Every value must be in the server's supported scopes: the
+                                      oidcConfigRef scopes of the MCPServer or VirtualMCPServer that uses this
+                                      config, or openid, profile, email and offline_access when those are empty.
+                                    items:
+                                      maxLength: 256
+                                      minLength: 1
+                                      type: string
+                                    maxItems: 50
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: set
                                   subject:
                                     description: Subject is an exact assertion sub
                                       value. Wildcards are not supported.
@@ -8703,10 +8848,28 @@ spec:
                             insecureAllowHTTP:
                               description: |-
                                 InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-                                endpoint URLs for this upstream. Only for in-cluster development
-                                environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-                                where TLS is not available. Never set this in production.
+                                endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+                                in-cluster development environments (e.g. an OAuth2 provider served over
+                                HTTP in a kind cluster) where TLS is not available. Never set this in
+                                production.
                               type: boolean
+                            issuer:
+                              description: |-
+                                Issuer is the issuer identifier the upstream puts in the iss parameter of its
+                                authorization responses (RFC 9207). It must be exactly the value the IdP sends in
+                                iss, so no trailing slash unless the IdP sends one, and must not have a query or
+                                fragment. There are two cases:
+                                - Set it only for an upstream that sends iss in every authorization response
+                                  (GitHub, for one, does not): with more than one provider, a response without iss
+                                  is then refused. With it, the provider can share a callback route with other
+                                  providers, because iss tells its responses apart (see redirectUri).
+                                - A provider that is a second client at the authorization server of an OIDC
+                                  provider (Google sign-in plus an OAuth 2.0 provider for Google Drive) does not need
+                                  it when both use the same token endpoint: its responses, which carry the OIDC
+                                  provider's issuer, are accepted. With a different token endpoint, set it, or those
+                                  responses are refused as the other provider's.
+                              pattern: ^https?://.*$
+                              type: string
                             omitScopeOnRefresh:
                               description: |-
                                 OmitScopeOnRefresh stops the scope parameter from being sent on
@@ -8722,7 +8885,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -9168,7 +9340,16 @@ spec:
                                 RedirectURI is the callback URL where the upstream IdP will redirect after authentication.
                                 When not specified, defaults to `{resourceUrl}/oauth/callback` where `resourceUrl` is the
                                 URL associated with the resource (e.g., MCPServer or vMCP) using this config.
-                                Its hostname must match the browser-facing authorization endpoint (`issuer`, or
+                                A path ending in `/oauth/callback/{segment}` points at that per-provider callback route.
+                                With more than one provider, the route a response arrives on and its RFC 9207 iss are
+                                how the auth server tells which provider answered. Give each provider whose IdP does
+                                not send iss (an OAuth 2.0 provider without `issuer`, such as GitHub) its own route,
+                                `{resourceUrl}/oauth/callback/{name}`: providers that share a route and send no iss
+                                cannot be told apart, and the auth server logs a warning at startup naming each such
+                                provider and the URI to register. A later release will refuse those layouts and default
+                                every provider after the first to its own route. With two or more providers, a
+                                per-provider route followed by a slash fails validation.
+                                Register this URI with the upstream IdP. Its hostname must match the browser-facing authorization endpoint (the auth server's `issuer`, or
                                 `authorizationEndpointBaseUrl` when set): the callback is bound to the browser that
                                 started the login by a host-only cookie, so a different host rejects every browser login.
                               type: string
@@ -11002,10 +11183,12 @@ spec:
                                   type: string
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                    looked up from Identity.UpstreamTokens instead of the request's
-                                    Authorization header.
+                                    SubjectProviderName selects the provider for the web identity token used by
+                                    AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                    provider, uses Identity.Token. The direct token is not stored in
+                                    Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                    use the delegated credential reader or Identity.UpstreamTokens, depending
+                                    on the route.
                                   type: string
                               required:
                               - region
@@ -11079,10 +11262,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectTokenProviderName:
                                   description: |-
-                                    SubjectTokenProviderName selects which upstream provider's token to use as the
-                                    subject (assertion) token for the OBO exchange. When set, the token is looked
-                                    up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                    inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                    SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                     auth server an omitted value defaults to its upstream provider, and is an
                                     error when it has more than one (see DefaultSubjectProviderName).
                                     Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -11126,9 +11310,11 @@ spec:
                                   x-kubernetes-list-type: atomic
                                 subjectProviderName:
                                   description: |-
-                                    SubjectProviderName selects which upstream provider's token to use as the
-                                    subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                    instead of using Identity.Token.
+                                    SubjectProviderName selects the provider for the exchange subject token.
+                                    An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                    The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                    Other named providers use the delegated credential reader on the delegated
+                                    route and Identity.UpstreamTokens on the other supported routes.
                                     When left empty and an embedded authorization server is configured, the system
                                     automatically populates this field with the first configured upstream provider name.
                                     Set it explicitly to override that default or to select a specific provider when
@@ -11160,6 +11346,9 @@ spec:
                                   description: |-
                                     ProviderName is the name of the upstream provider configured in the
                                     embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                    On the direct route, the own-provider token stays in Identity.Token, not
+                                    in either upstream token map, and upstream_inject refuses that provider
+                                    with ErrDirectCredentialNotForwardable.
                                   type: string
                               required:
                               - providerName
@@ -11201,6 +11390,9 @@ spec:
                                 subjectProviderName:
                                   description: |-
                                     SubjectProviderName selects which upstream provider's ID token to use.
+                                    A direct identity's own-provider access token stays in Identity.Token, not
+                                    in either upstream token map. xaa refuses that provider with
+                                    ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                     Auto-populated when embedded AS is active.
                                   type: string
                                 subjectTokenType:
@@ -11320,10 +11512,12 @@ spec:
                                 type: string
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  web identity token for AssumeRoleWithWebIdentity. When set, the token is
-                                  looked up from Identity.UpstreamTokens instead of the request's
-                                  Authorization header.
+                                  SubjectProviderName selects the provider for the web identity token used by
+                                  AssumeRoleWithWebIdentity. An unnamed provider, or a direct identity's own
+                                  provider, uses Identity.Token. The direct token is not stored in
+                                  Identity.UpstreamTokens or Identity.UpstreamIDTokens. Other named providers
+                                  use the delegated credential reader or Identity.UpstreamTokens, depending
+                                  on the route.
                                 type: string
                             required:
                             - region
@@ -11397,10 +11591,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectTokenProviderName:
                                 description: |-
-                                  SubjectTokenProviderName selects which upstream provider's token to use as the
-                                  subject (assertion) token for the OBO exchange. When set, the token is looked
-                                  up from Identity.UpstreamTokens[SubjectTokenProviderName]; when omitted, the
-                                  inbound end-user token (Identity.Token) is used directly. Behind an embedded
+                                  SubjectTokenProviderName selects the provider for the OBO assertion token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes. Behind an embedded
                                   auth server an omitted value defaults to its upstream provider, and is an
                                   error when it has more than one (see DefaultSubjectProviderName).
                                   Matches the operator CRD's SubjectTokenProviderName field; the OBO
@@ -11444,9 +11639,11 @@ spec:
                                 x-kubernetes-list-type: atomic
                               subjectProviderName:
                                 description: |-
-                                  SubjectProviderName selects which upstream provider's token to use as the
-                                  subject token. When set, the token is looked up from Identity.UpstreamTokens
-                                  instead of using Identity.Token.
+                                  SubjectProviderName selects the provider for the exchange subject token.
+                                  An unnamed provider, or a direct identity's own provider, uses Identity.Token.
+                                  The direct token is not stored in Identity.UpstreamTokens or Identity.UpstreamIDTokens.
+                                  Other named providers use the delegated credential reader on the delegated
+                                  route and Identity.UpstreamTokens on the other supported routes.
                                   When left empty and an embedded authorization server is configured, the system
                                   automatically populates this field with the first configured upstream provider name.
                                   Set it explicitly to override that default or to select a specific provider when
@@ -11478,6 +11675,9 @@ spec:
                                 description: |-
                                   ProviderName is the name of the upstream provider configured in the
                                   embedded authorization server. Must match an entry in AuthServer.Upstreams.
+                                  On the direct route, the own-provider token stays in Identity.Token, not
+                                  in either upstream token map, and upstream_inject refuses that provider
+                                  with ErrDirectCredentialNotForwardable.
                                 type: string
                             required:
                             - providerName
@@ -11519,6 +11719,9 @@ spec:
                               subjectProviderName:
                                 description: |-
                                   SubjectProviderName selects which upstream provider's ID token to use.
+                                  A direct identity's own-provider access token stays in Identity.Token, not
+                                  in either upstream token map. xaa refuses that provider with
+                                  ErrDirectCredentialNotForwardable instead of using it as an ID token.
                                   Auto-populated when embedded AS is active.
                                 type: string
                               subjectTokenType:
@@ -12387,8 +12590,21 @@ spec:
                     minimum: 0
                     type: integer
                   keyPrefix:
-                    description: KeyPrefix is an optional prefix for all Redis keys
-                      used by ToolHive
+                    description: |-
+                      KeyPrefix is an optional prefix for all Redis keys used by ToolHive.
+
+                      The operator appends a per-resource segment "{<kind>:<namespace>:<name>}:"
+                      to this prefix (default "thv:proxy:session:" for MCPServer and
+                      MCPRemoteProxy, "thv:vmcp:session:" for VirtualMCPServer), so replicas of
+                      one resource share sessions while resources that exist at the same time
+                      never read each other's. A prefix set here gets the segment too, so
+                      upgrading from a version without it changes every session key once:
+                      existing sessions are reset, including while the Deployment rolls. The
+                      prefix must not contain '{' or '}', because the segment is the Redis
+                      Cluster hash tag. The segment does not include the resource UID: a
+                      resource deleted and recreated under the same kind, namespace and name
+                      reaches the old sessions still inside their TTL. Clusters that share one
+                      Redis server must each use their own prefix or database.
                     type: string
                   passwordRef:
                     description: PasswordRef is a reference to a Secret key containing

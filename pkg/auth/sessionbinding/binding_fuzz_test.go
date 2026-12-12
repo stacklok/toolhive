@@ -4,6 +4,7 @@
 package sessionbinding
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,9 @@ func FuzzParse(f *testing.F) {
 		"\x00sub",
 		"iss\x00",
 		"iss\x00sub\x00extra",
+		"iss\x00sub\x00direct",
+		"iss\x00sub\x00direct\x00provider",
+		"iss\x00sub\x00direct\x00client\x00actor-iss\x00actor-sub",
 		"iss\x00sub\x00delegated\x00client\x00actor-issuer",
 		"iss\x00sub\x00delegated\x00client\x00actor-issuer\x00actor-subject\x00extra",
 		"",
@@ -30,6 +34,10 @@ func FuzzParse(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, s string) {
 		b, ok := parseBinding(s)
+		parts := strings.SplitN(s, "\x00", 4)
+		if len(parts) >= 3 && parts[2] == "direct" {
+			require.False(t, ok, "direct is not a wire route")
+		}
 		iss, sub, _ := Parse(s)
 		oldIss, oldSub, oldOK := parseV069(s)
 		require.Equal(t, oldOK, ok && b.route == "")
@@ -43,6 +51,36 @@ func FuzzParse(f *testing.F) {
 		formatted, err := formatBinding(b)
 		require.NoError(t, err)
 		require.Equal(t, s, formatted)
+	})
+}
+
+// FuzzFromIdentityDirect pins legacy bindings and requires admitted provenance.
+func FuzzFromIdentityDirect(f *testing.F) {
+	f.Add("issuer", "subject", "provider")
+	f.Add("issuer\x00extra", "subject", "provider")
+	f.Add("issuer", "", "provider")
+	f.Add("unauthenticated", "subject", "provider")
+
+	f.Fuzz(func(t *testing.T, iss, sub, provider string) {
+		if provider == "" {
+			provider = "provider"
+		}
+		direct := identity(iss, sub, "token")
+		require.NoError(t, direct.AdmitDirect(provider))
+		want, wantErr := formatV069(iss, sub)
+		got, err := FromIdentity(direct)
+		require.Equal(t, want, got)
+		if wantErr == nil {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrInvalidBinding)
+		}
+
+		handSet := identity(iss, sub, "token")
+		handSet.AdmissionRoute = auth.AdmissionRouteDirect
+		got, err = FromIdentity(handSet)
+		require.ErrorIs(t, err, ErrInvalidBinding)
+		require.Empty(t, got)
 	})
 }
 

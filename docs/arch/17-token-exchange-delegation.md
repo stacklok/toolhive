@@ -507,8 +507,9 @@ with a `token_exchange` block, `checkSourcePolicy` and
    external-issuer authorization below is skipped entirely
    (`validateExternalToken` never calls `resolveActorAuthorization` when
    `may_act` is present), and `checkDelegationConsent` enforces `may_act.sub`
-   against the resolved actor (for a SPIFFE client, the client ID is also
-   accepted). A malformed `may_act` is rejected outright by
+   against the resolved actor. For a SPIFFE client the resolved actor is its
+   verified SPIFFE ID, and a `may_act` that names its client ID is accepted
+   too. A malformed `may_act` is rejected outright by
    `validateMayActShape`, not silently ignored. On the external path,
    `may_act.iss` is mandatory, not merely constrained when present as on the
    self-issued path — `validateMayActShape`'s `requireIss` parameter is `true`
@@ -620,40 +621,73 @@ with a `token_exchange` block, `checkSourcePolicy` and
 RFC 8693 also defines an optional `actor_token`/`actor_token_type` pair,
 which `resolveActorIdentity` (`handler.go`) supports for self-issued actor
 tokens only — an `actor_token` validated against any other issuer is
-rejected. Two claims on the `actor_token` matter, and they play different
-roles:
+rejected. An `actor_token` can confirm who the caller is, but it cannot name
+anyone else, so it never changes the resolved actor; it is accepted for compatibility (an authorization-details hook still sees `ActorTokenPresent` in `ExchangeContext`).
+No token ToolHive issues has a client that is not a SPIFFE client as its
+`sub`, so in practice every `actor_token` from such a client is rejected. Two
+claims on it are checked:
 
-- **`client_id`** is the authenticated-client binding: it must equal the
-  authenticated OAuth client ID (the client fosite already authenticated for
-  this request). This is the same role a `client_id` claim plays on a normal
-  issued token — it says which client the token was minted for.
-- **`sub`** is the actor identity that flows into the delegated token's
-  `act.sub`, in the same slot the authenticated client ID would otherwise
-  occupy. It is not required to equal the client ID: this is what lets a
-  single OAuth client present a more specific actor identity (e.g. a
-  particular agent instance or delegate persona) than its own `client_id`.
+- **`client_id`** must equal the authenticated OAuth client ID (the client
+  fosite already authenticated for this request). This is the same role a
+  `client_id` claim plays on a normal issued token — it says which client the
+  token was minted for.
+- **`sub`** must equal the caller's own identity: the verified SPIFFE ID for a
+  SPIFFE client, the client ID for every other client. Otherwise the request
+  fails with `invalid_request` and the hint `The actor token's subject does not
+  match the authenticated workload.` (SPIFFE client) or `The actor token's
+  subject does not match the authenticated client.` (any other client), and
+  the server logs a warning naming the `client_id`.
 
-Presenting a distinct `sub` this way does not itself grant any extra
-privilege — the resulting actor identity still has to clear
-`checkDelegationConsent` above like any other actor identity would (via
-`may_act`, `ExternalActor`, the `client_id` binding, or the configured-
-delegate exemption).
+So the outermost `act.sub` of the issued token is always the caller's own
+identity, with or without an `actor_token`.
 
-An authenticated SPIFFE client cannot present a distinct actor this way: its
-actor token's `sub` must equal the client's verified SPIFFE ID, or the request
-fails with `invalid_request`. See [SPIFFE association
-declarations](18-spiffe-association-declarations.md).
+The `sub` rule is what keeps a client from acting as someone whose token it
+holds. A client that is not a SPIFFE client cannot get a `client_credentials`
+token, so every self-issued token it holds names someone else: a user it
+logged in, or a subject it exchanged. For example, a delegate client D that
+exchanges workload A's token receives `{sub: A, client_id: D, act: {sub: D}}`.
+If D could present that token as its `actor_token` with `sub` taken as the
+actor, D would become `act.sub = A` and satisfy a `may_act` meant for A. For a
+SPIFFE client the same rule stops workload B from presenting workload A's
+`client_credentials` token when both share a client ID. See [SPIFFE
+association declarations](18-spiffe-association-declarations.md).
 
-A SPIFFE client that sends no `actor_token` is in the same position. Its
-acting party is its verified SPIFFE ID, not its client ID, so the outermost
-`act.sub` of the issued token is the workload's SPIFFE ID. The `client_id`
-claim is still the client ID. Non-SPIFFE clients without an `actor_token` keep
-their client ID as the outermost `act.sub`. See [Workloads that share a client
-ID](18-spiffe-association-declarations.md) for the full rules.
+A client that needs an actor identity different from its own does not get one
+from plain token exchange. That is available only through an actor profile on
+ID-JAG issuance; see [Actor-token validation at ID-JAG
+issuance](#actor-token-validation-at-id-jag-issuance).
 
-Plain token exchange is unchanged for every client, including a client with an
-`actor_profile`. The profile applies only to ID-JAG issuance from an exchange
-grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
+For a SPIFFE client the acting party is its verified SPIFFE ID, not its client
+ID, so the outermost `act.sub` of the issued token is the workload's SPIFFE ID.
+The `client_id` claim is still the client ID. See [Workloads that share a
+client ID](18-spiffe-association-declarations.md) for the full rules.
+
+The one exception is a SPIFFE client exchanging its own marked
+`client_credentials` token: a token with no `act`, whose `sub` is the client's
+SPIFFE ID, that was issued to the client's own client ID and carries the
+no-upstream-session marker. This holds with or without an `actor_token` naming
+the workload itself. Nobody acts for anyone else, so the issued token gets no
+new `act` hop and keeps the marker. The client's own previously delegated token
+still gets a hop. See [Workloads that share a client
+ID](18-spiffe-association-declarations.md) for the conditions.
+
+Client IDs and SPIFFE IDs share `act.sub`, so client IDs in the SPIFFE ID
+namespace (starting with `spiffe:`, any case) are rejected.
+`RunConfig.Validate()` and `NewSPIFFETrustConfig` reject a SPIFFE association
+`clientId` with that prefix, and both `RunConfig.Validate()` and
+`Config.Validate()` reject such a delegate client ID. The operator rejects both
+at reconcile time (`ValidateInboundGrants`), and client registration in storage
+refuses the prefix. A
+stored client that is not a SPIFFE client and whose own ID still has the
+prefix, such as one an embedder wrote before the rule, cannot become `act.sub`
+either: its exchange fails with `unauthorized_client`, with or without an
+`actor_token`, and the server logs a warning naming the `client_id`. With that
+in place, an `actor_token` cannot put a SPIFFE ID in `act.sub` for any other
+client, because its `sub` must equal the client ID.
+
+Plain token exchange for a client with an `actor_profile` follows the same
+rules as for any other client. The profile applies only to ID-JAG issuance
+from an exchange grant; see [Actor-token validation at ID-JAG issuance](#actor-token-validation-at-id-jag-issuance).
 
 `actor_token_type` only accepts `access_token` or `jwt`; `id_token` is
 rejected outright. Similarly, `subject_token_type` accepts `access_token` or
@@ -878,8 +912,8 @@ including an empty `token_exchange: {}`, fails validation. It has two values:
   it also narrows `may_act`: a token whose `may_act` names this client is still
   refused when the client it was issued to is not listed. If the token passes
   and also carries `may_act`, `may_act.sub` must match the resolved actor as
-  well: the `actor_token` subject when one is supplied, otherwise the
-  authenticated client ID. The source check itself always uses the
+  well: the caller's own identity, which an `actor_token` cannot change. The
+  source check itself always uses the
   authenticated client. Both checks must pass and neither overrides the other.
 - **`any`.** The client keeps the blanket trust described above: it may
   exchange any self-issued subject token. The startup WARN is logged with
@@ -1569,6 +1603,7 @@ validator answer such a token with `401 invalid_token`.
 ```yaml
 issuer: https://tickets-as.example.com
 allowed_audiences: [https://tickets.mcp.example.com/mcp]
+scopes_supported: [openid, offline_access, tickets:read, comments:write, tickets:close]
 trusted_issuers:
   - name: platform-a
     issuer_url: https://agents.platform-a.example
@@ -1583,6 +1618,7 @@ inbound_grants:
         subject_bindings:
           - claim: {name: roles, value: databases-team}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
+            scopes: [tickets:read, comments:write]
           - claim: {name: team, value: sre}
             allowed_resources: [https://tickets.mcp.example.com/mcp]
 ```
@@ -1688,6 +1724,48 @@ instead of a subject: `claim: {name, value}`. A binding sets exactly one of
   white space.
 - Plain `subject` bindings still work on a WAG issuer.
 
+**Scopes.** A binding in a `[wag]` policy may list `scopes`, each of which
+must be in `scopes_supported`. They apply to every resource the binding lists.
+A redemption is granted scopes by these rules:
+
+- The ceiling is the union, in binding order without duplicates, of the
+  `scopes` of the matching bindings that list the requested resource. A
+  binding that matches but does not list the resource adds nothing.
+- If the WAG has a `scope` claim, it must be a string of space-separated
+  scopes, and the ceiling is narrowed to the scopes it names. Treating the
+  claim as a ceiling that can only remove scopes is this server's design
+  choice. draft-carleton-workload-authz-grant-02 (section 5.1) says only that
+  the server decides under its own policy and may grant a subset of the
+  asserted scopes; it does not make the claim a ceiling or forbid adding
+  scopes. `scp` is never read for a WAG.
+- With no `scope` request parameter, the whole (narrowed) ceiling is granted.
+  With a `scope` parameter, each requested scope must be in the ceiling and
+  only the requested scopes are granted. A requested scope outside it is
+  refused with `invalid_scope`. This includes any `scope` parameter sent when
+  the matching bindings list no scopes. When the ceiling is not empty but the
+  `scope` claim leaves nothing of it and no scope is requested, the redemption
+  is refused with `invalid_scope` too, because an empty grant cannot be
+  written as a valid `scope` value. When the bindings list no scopes and none
+  is requested, the redemption succeeds with an empty grant, as before.
+- The granted scopes appear in the response `scope` member and in the access
+  token's `scp` claim.
+
+For example, with bindings `roles=dbteam -> [tickets] scopes [tickets:read,
+comments:write]` and `roles=dbteam -> [logs] scopes [logs:read]`, a WAG with
+`roles: ["dbteam"]` redeemed for the tickets resource and no `scope` parameter
+is granted `tickets:read comments:write`, never `logs:read`. The same WAG with
+the claim `"scope": "tickets:read logs:read"` is granted `tickets:read`. With
+`scope=tickets:close` it is refused with `invalid_scope`. With the claim
+`"scope": ["tickets:read"]` it is refused with `invalid_grant`.
+
+An agent whose claims match several bindings for the same resource gets the
+union of their scopes: `roles: ["dbteam", "closers"]` with a second binding
+`closers -> [tickets] scopes [tickets:close]` is granted all three scopes.
+Bindings only add scopes; there are no deny bindings. Because a binding's scopes
+apply to each resource it lists, give each resource its own binding when the
+scopes should differ. Plain JWT-bearer and ID-JAG redemptions are unchanged:
+they accept no binding scopes and grant none.
+
 **Assertion rules.** These are the ID-JAG rules, shared through one code path:
 the `aud` must hold exactly one value, which is this server's issuer
 identifier or its token endpoint URL (or a value in a configured
@@ -1733,12 +1811,16 @@ too:
 | `cnf` present | `invalid_assertion: The WAG assertion must not carry a 'cnf' claim.` |
 | Issuer does not list `wag`, or the tenant claim does not match | `invalid_assertion: The WAG assertion issuer is not enabled for this grant.` |
 | No `jti` | `invalid_assertion: The WAG assertion must carry a 'jti' claim.` |
+| `scope` claim present but not a string | `invalid_assertion: The WAG assertion scope claim must be a string.` |
 | `authorization_details` claim | `invalid_assertion: The assertion must not carry an 'authorization_details' claim.` |
 | `authorization_details` request parameter, one non-empty value (a single empty value counts as absent) | `400 invalid_authorization_details`, `parameter_not_allowed` |
 | `authorization_details` request parameter, repeated (empty values included) | `400 invalid_request`, `The authorization_details parameter must not be repeated.` |
 | Lifetime above `max_assertion_age`, replay, expired | the existing `invalid_assertion` hints |
 | `resource` missing or repeated | `400 invalid_request` |
 | No binding matches, or none lists the resource | `400 invalid_target`, `resource_denied` |
+| `scope` request parameter repeated (empty values included) | `400 invalid_request`, `The scope parameter must not be repeated.` |
+| Requested scope outside the ceiling, including any requested scope when the matching bindings list no scopes | `400 invalid_scope`, text naming the scope |
+| No scope requested, the ceiling is not empty, and the `scope` claim leaves nothing of it | `400 invalid_scope`, `The WAG scope claim leaves no scope to grant.` |
 | JWKS unavailable | `503 temporarily_unavailable`, `issuer_unavailable` |
 
 **Security.**
@@ -1760,11 +1842,12 @@ too:
   ID-JAG, in any spelling (RFC 8725 Section 3.12). This is what makes it safe
   to accept the issuer as a WAG `aud`.
 - **Cedar and permit-all.** Authorization policies see the subject
-  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants no
-  scopes, and the policies do not see the platform's claims. A permit-all
-  policy on a resource therefore admits every agent whose claims match a
-  binding. The `no_upstream_session` claim and the client prefix mark a class
-  of tokens that have no upstream session and came from the JWT-bearer grant.
+  `<iss>#<sub>` and the internal `synthetic:jwt-bearer-` client. A WAG grants
+  only the scopes its bindings list (see Scopes above), and the policies do
+  not see the platform's claims. A permit-all policy on a resource therefore
+  admits every agent whose claims match a binding. The `no_upstream_session`
+  claim and the client prefix mark a class of tokens that have no upstream
+  session and came from the JWT-bearer grant.
   Plain JWT-bearer tokens carry both too, so they do not show that a token
   came from a WAG. Write policies on the subject if the claim binding is too
   coarse.
@@ -3752,21 +3835,25 @@ unrestricted token. The ID-JAG draft (section 4.4.1) defines the claim, and the
 ID-JAG handler processes it and carries the entries its hooks keep into the
 token.
 
-**Admission route.** The token validator records how it admitted a request's
-token in `Identity.AdmissionRoute`. Only the token validator sets it. It is
-internal provenance and is left out of `PrincipalInfo` and the JSON form of the
+**Admission route.** `Identity.AdmissionRoute` records how a request's token
+was admitted. `auth.AdmissionPolicy.Identity` (which `TokenValidator` calls)
+can set `interactive` or `delegated` but never sets `direct`; only an embedder
+calling `Identity.AdmitDirect` sets that route. The route is internal
+provenance and is left out of `PrincipalInfo` and the JSON form of the
 identity.
 
 | Value | Meaning |
 | --- | --- |
 | `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
 | `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
-| (empty) | An admitted token that fits neither route. This is the zero value, `AdmissionRouteUnspecified`. |
+| `direct` (`AdmissionRouteDirect`) | An embedder verified a third-party access token and called `Identity.AdmitDirect` with its provider. |
+| (empty) | An admitted token with no classified route. This is the zero value, `AdmissionRouteUnspecified`. |
 
 The validator classifies a route only when all of these hold:
 
 - It is bound to the embedded authorization server, meaning its own issuer is
-  the embedded server's issuer.
+  the embedded server's issuer, and the token's `iss` and `aud` match the
+  issuer and audience the policy names.
 - The JWT was verified with the embedded server's in-process signing keys. A
   key found only through the HTTP JWKS fallback, or an introspection response,
   gets no route. A validator bound to the embedded server but given no
@@ -3776,9 +3863,45 @@ The validator classifies a route only when all of these hold:
   for another resource on the same authorization server would otherwise be
   given a route.
 
-`SessionlessGrant` is looser on one point: any verified JWT signature counts,
-but claims from an introspection response never do, because they are the
-introspection endpoint's word, not a signature this validator checked.
+An external verifier can use the same admission policy by passing its verified
+claims and key source to `auth.AdmissionPolicy.Identity`, with the policy set to
+reflect the issuer and audience the verifier enforces. `Identity` sets the route,
+`SessionlessGrant`, and `AdmittedAfterExpiry`. On a policy bound to the embedded
+issuer, it refuses a token with the delegated-access marker that does not qualify
+for the delegated route. The caller maps `PlatformUserID` if it needs a value
+other than `sub`, then calls `auth.AdmissionPolicy.LoadUpstreamTokens` if it has
+an upstream token reader. Publishing the identity for audit remains the caller's job.
+
+The reader gets the token session ID (`tsid`). For user-keyed storage, the policy
+and route determine which user the reader sees:
+
+- **Bound, interactive:** `PlatformUserID` must be non-empty and takes precedence
+  over any user already on the context.
+- **Bound, any other route:** the reader sees no canonical user, so user-keyed
+  storage loads nothing.
+- **Unbound:** the context is left alone. An existing canonical user wins; if
+  none is set, readers using `auth.CanonicalUserFromContext` fall back to
+  `PlatformUserID`, while embedded user-keyed storage sees no user.
+
+See the Go doc comments for `auth.AdmissionPolicy.Identity` in
+[`pkg/auth/admission.go`](../../pkg/auth/admission.go) and
+`auth.AdmissionPolicy.LoadUpstreamTokens` in
+[`pkg/auth/upstream_load.go`](../../pkg/auth/upstream_load.go) for error types,
+nil-map and reauthentication semantics, expired-admission handling, and
+`SessionlessGrant` clearing rules. `LoadUpstreamTokens` does not cover delegated
+credentials, which are read per request, or user-keyed loading without a session.
+
+A token whose `iss` or `aud` does not match the policy gets no route and no
+`SessionlessGrant`.
+
+`SessionlessGrant` requires a verified JWT signature (not introspection), a bound
+issuer that matches `iss`, a matching `aud` if configured, and proof of a
+session-less mint (a well-formed `act` chain or `no_upstream_session: true`).
+Unlike a route, it needs neither the in-process key nor a configured audience.
+Passing a non-`KeySourceNone` key source (including `KeySourceOther`) with a bound
+`EmbeddedIssuer` asserts that the verifier trusts the verifying key specifically
+for `EmbeddedIssuer`. Checking `iss` after verification with an unpartitioned
+multi-issuer key set is not enough.
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a
@@ -3836,8 +3959,41 @@ a nested `act: null` just ends the chain. Without an actor, the binding isolates
 only if each uses its own `client_id`. See
 [vMCP Session Ownership](10-virtual-mcp-architecture.md#session-ownership).
 The vMCP capability cache uses the same session binding in its key, so
-delegated and interactive identities never share a cached view, and an identity
-whose binding fails bypasses the cache.
+delegated and interactive identities never share a cached view. The cache key
+also includes direct admission status and the direct provider, so direct
+identities never share a cached view with interactive or unspecified identities
+or with identities admitted for a different direct provider. An identity whose
+binding fails bypasses the cache.
+
+### Direct admission for embedders
+
+A program that embeds ToolHive's handlers and verifies tokens itself can call
+`Identity.AdmitDirect(provider)` after verifying a third-party access token and
+before publishing the identity to the request context. `AdmitDirect` records
+provenance; it does not verify the token. If `AdmitDirect` returns an error, it
+leaves `Identity` unchanged, so the embedder must stop rather than publish it.
+`Identity.DirectProvider()` reports the provider only on the direct route. The
+bearer stays in `Identity.Token`; its provider must not have an entry in
+`UpstreamTokens` or `UpstreamIDTokens`.
+
+Session binding requires admission through `AdmitDirect` and uses the same
+`iss` + NUL + `sub` binding as interactive and unspecified identities. A direct
+route without an admitted provider returns `ErrInvalidBinding`. The provider,
+client, and actor do not contribute to this binding.
+
+The shared outgoing credential resolver uses `Identity.Token` as the exchange
+subject for `token_exchange`, `obo`, and `aws_sts` when the configured provider
+is the direct identity's own provider or no provider is named. `upstream_inject`
+and `xaa` refuse the own provider with `ErrDirectCredentialNotForwardable`
+without reading the maps. Other named providers read the appropriate upstream
+token map. Unknown routes fail closed for every use, including unnamed subjects.
+
+These rules apply to the built-in resolver; out-of-tree strategies can still
+read `Identity` directly. `AdmissionPolicy.LoadUpstreamTokens` rejects direct
+identities with an error when a reader is configured. Embedders must not
+configure Cedar's `primaryUpstreamProvider` to be the direct provider. STS
+accepts the token only when the IAM OIDC provider trusts its audience, and STS
+does not preserve `act`.
 
 ### Delegated upstream credentials in vMCP
 
@@ -3847,6 +4003,21 @@ than the acting agent, through `upstreamtoken.UserCredentialReader`. If the
 reader is missing or the read fails, the strategy fails closed; it never falls
 back to `Identity.UpstreamTokens` or the incoming bearer token. Interactive and
 unspecified routes are unchanged. See [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+
+The built-in `token_exchange`, `aws_sts`, and `obo` strategies also accept a
+credential reader at construction. With a named subject provider, these
+strategies read its access token through the reader on the delegated route and
+fail closed if it is unavailable. Interactive and unspecified routes read
+`Identity.UpstreamTokens`; direct identities follow the rules above. With no
+subject provider, supported routes use the incoming token.
+
+`xaa` also accepts a credential reader and reads the user's stored ID token for
+its configured subject provider on the delegated route. Before exchanging the
+token, it checks `exp` with zero skew locally and returns a
+`DelegatedAuthRequiredError` when the ID token is missing, malformed, or
+expired so the caller can prompt the user to reconnect the provider. Interactive
+and unspecified routes keep reading `Identity.UpstreamIDTokens` and leave
+expiry checks to the IdP; direct identities follow the rules above.
 
 If the read says the user must authorize the provider while vMCP lists a
 backend's tools, the backend stays in the view with no capabilities. An embedder

@@ -24,6 +24,8 @@ import (
 
 	josev3 "github.com/go-jose/go-jose/v3"
 	"github.com/go-jose/go-jose/v4"
+
+	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
 // ToFositeKey copies key into the go-jose v3 type fosite expects.
@@ -97,6 +99,11 @@ func FromFositeKeySet(jwks *josev3.JSONWebKeySet) *jose.JSONWebKeySet {
 //     deeper than 10000 levels, far below the depth that overflows go-jose v3.
 //     A JWS header and JWT claims are JSON objects, so conforming tokens pass.
 //
+// The protected header must also be no longer than
+// oauthproto.MaxJWSHeaderLength. go-jose parses every x5c certificate in the
+// header, and a certificate can hold many small entries that each become a
+// much larger parsed value, so a long header is refused before it is decoded.
+//
 // The check mirrors how go-jose v3's ParseSigned reads its input: whitespace
 // is stripped, input starting with "{" is the JSON serialization (whose
 // unprotected headers can also carry a key), the compact form must have
@@ -112,7 +119,7 @@ func IsUnsafeJWS(token string) bool {
 		}
 		return r
 	}, token)
-	if strings.HasPrefix(token, "{") || strings.Count(token, ".") != 2 {
+	if strings.HasPrefix(token, "{") || strings.Count(token, ".") != 2 || oauthproto.JWSHeaderTooLong(token) {
 		return true
 	}
 	rawHeader, rest, _ := strings.Cut(token, ".")

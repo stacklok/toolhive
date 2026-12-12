@@ -357,6 +357,10 @@ func TestOptionalUpstream_Delegation(t *testing.T) {
 		assert.ErrorIs(t, o.UpdateClientCredentials(upstream.ClientCredentials{ClientID: "c"}),
 			upstream.ErrUpstreamUnavailable)
 		o.CloseIdleConnections() // no provider, nothing to drain, must not panic
+		issuer, required := o.AuthorizationResponseIssuer()
+		assert.Empty(t, issuer)
+		assert.False(t, required)
+		assert.Empty(t, o.TokenEndpointURL())
 	})
 
 	t.Run("resolved wrapper delegates every call", func(t *testing.T) {
@@ -395,6 +399,12 @@ func TestOptionalUpstream_Delegation(t *testing.T) {
 		authURL, err := o.AuthorizationURL("state", "challenge")
 		require.NoError(t, err)
 		assert.Contains(t, authURL, "client_id=replaced-client")
+		responseIssuer, _ := o.AuthorizationResponseIssuer()
+		assert.Equal(t, issuer.URL, responseIssuer, "the discovered issuer is forwarded")
+		reporter, ok := inner.(upstream.TokenEndpointReporter)
+		require.True(t, ok)
+		assert.NotEmpty(t, o.TokenEndpointURL())
+		assert.Equal(t, reporter.TokenEndpointURL(), o.TokenEndpointURL(), "the discovered token endpoint is forwarded")
 	})
 }
 

@@ -660,7 +660,7 @@ func TestExtractSubjects(t *testing.T) {
 		}
 
 		req := httptest.NewRequest("GET", "/test", nil)
-		// Shaped like what auth.claimsToIdentity produces for a 14-hop token:
+		// Shaped like what auth.AdmissionPolicy.Identity produces for a 14-hop token:
 		// the identity-layer parse caps at auth.DefaultMaxDelegationDepth (10),
 		// truncating the chain even though the raw "act" claim has all 14 hops.
 		parsed := coreaudit.ParseDelegationChain(claims["act"], auth.DefaultMaxDelegationDepth)
@@ -795,7 +795,7 @@ func TestExtractDelegationChainFromIdentity(t *testing.T) {
 	})
 
 	// The following two cases share an identity shaped exactly like what
-	// auth.claimsToIdentity produces for a 14-hop token: the identity-layer
+	// auth.AdmissionPolicy.Identity produces for a 14-hop token: the identity-layer
 	// parse always caps at auth.DefaultMaxDelegationDepth (10), so
 	// DelegationChain holds only the first 10 actors, truncated, with the
 	// full 14-hop chain still available in the raw "act" claim.
@@ -2176,7 +2176,7 @@ func TestAuditor_DelegationDepthDefaultIsCore(t *testing.T) {
 				subs[i] = fmt.Sprintf("agent-%d", i+1)
 			}
 			act := nestedActClaim(subs...)
-			// Shaped like auth.claimsToIdentity's output: the identity layer
+			// Shaped like auth.AdmissionPolicy.Identity's output: the identity layer
 			// parses at ToolHive's minting cap and keeps the raw claim.
 			identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
 				Subject:         "user-123",

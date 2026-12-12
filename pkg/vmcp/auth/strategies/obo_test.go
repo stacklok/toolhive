@@ -23,6 +23,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/obo/entra"
 	"github.com/stacklok/toolhive/pkg/auth/obo/exchange"
+	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	healthcontext "github.com/stacklok/toolhive/pkg/vmcp/health/context"
 )
@@ -31,7 +32,11 @@ const (
 	oboTestTokenURL = "https://login.microsoftonline.com/contoso.onmicrosoft.com/oauth2/v2.0/token"
 	oboTestClientID = "client-123"
 	oboTestSubject  = "user-123"
-	oboTestScope    = "api://backend/.default"
+	oboTestOID      = "00000000-0000-0000-0000-0000000000b2"
+	oboTestTenantID = "0a1b2c3d-0000-4000-8000-0123456789ab"
+	// oboTestIssuer is the v2.0 issuer of oboTestTenantID on the authority of oboTestTokenURL.
+	oboTestIssuer = "https://login.microsoftonline.com/" + oboTestTenantID + "/v2.0"
+	oboTestScope  = "api://backend/.default"
 )
 
 // oboStubExchanger is a configurable exchange.Exchanger test double recording the last
@@ -66,11 +71,15 @@ func (m oboMapEnv) LookupEnv(key string) (string, bool) {
 }
 
 // oboStrategyWithStub returns a Strategy whose Exchanger is always stub and whose
-// audit records go to auditLogger (nil for the default).
+// audit records go to auditLogger; with a nil auditLogger audit is off.
 func oboStrategyWithStub(stub *oboStubExchanger, auditLogger *slog.Logger) *OBOStrategy {
-	return newOBOStrategy(oboMapEnv{}, auditLogger, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+	var opts []OBOOption
+	if auditLogger != nil {
+		opts = append(opts, WithOBOAudit(auditLogger, true))
+	}
+	return newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
 		return stub, nil
-	})
+	}, opts...)
 }
 
 // validOBOStrategy returns a well-formed obo BackendAuthStrategy with the client
@@ -90,8 +99,12 @@ func validOBOStrategy() *authtypes.BackendAuthStrategy {
 // oboInboundIdentity returns an Identity carrying token as the inbound subject.
 func oboInboundIdentity(token string) *auth.Identity {
 	return &auth.Identity{
-		PrincipalInfo: auth.PrincipalInfo{Subject: oboTestSubject},
-		Token:         token,
+		PrincipalInfo: auth.PrincipalInfo{
+			Subject: oboTestSubject, Claims: map[string]any{
+				"oid": oboTestOID, "tid": oboTestTenantID, "iss": "https://sts.windows.net/" + oboTestTenantID + "/",
+			},
+		},
+		Token: token,
 	}
 }
 
@@ -152,6 +165,41 @@ func TestOBOAuthenticate_UpstreamProviderSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Bearer backend-token", req.Header.Get("Authorization"))
 	assert.Equal(t, "upstream-token", stub.lastUserToken, "the named provider token is the subject")
+}
+
+func TestOBOAuthenticate_SubjectTokenRoutes(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range backendSubjectTokenRouteCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, reader := tt.setup(t)
+			var opts []OBOOption
+			if reader != nil {
+				opts = append(opts, WithUserCredentialReader(reader))
+			}
+			s := NewOBOStrategy(oboMapEnv{}, opts...)
+			stub := &oboStubExchanger{token: "backend-token"}
+			s.buildExchanger = func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+				return stub, nil
+			}
+
+			backendStrategy := validOBOStrategy()
+			backendStrategy.OBO.SubjectTokenProviderName = tt.provider()
+			req, err := oboServeAuthenticate(ctx, t, s, backendStrategy)
+			tt.checkError(t, err)
+			if tt.refused() {
+				assert.Zero(t, stub.calls, "subject lookup failures must not reach the exchanger")
+				assert.Empty(t, req.Header.Get("Authorization"))
+				return
+			}
+
+			assert.Equal(t, 1, stub.calls)
+			assert.Equal(t, tt.wantToken, stub.lastUserToken)
+			assert.Equal(t, "Bearer backend-token", req.Header.Get("Authorization"))
+		})
+	}
 }
 
 // TestOBOAuthenticate_SubjectErrors covers the missing-identity / missing-token
@@ -286,7 +334,7 @@ func TestOBOAuthenticate_ConfigAndBuildErrors(t *testing.T) {
 
 			stub := &oboStubExchanger{token: "unused"}
 			var builds atomic.Int32
-			s := newOBOStrategy(oboMapEnv{}, nil, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+			s := newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
 				builds.Add(1)
 				if tt.buildErr != nil {
 					return nil, tt.buildErr
@@ -386,16 +434,186 @@ func TestOBOAuthenticate_ConditionalAccess_FailsFastWithAudit(t *testing.T) {
 	assert.Contains(t, out, "denied")
 	assert.Contains(t, out, "interaction_required")
 	assert.Contains(t, out, oboAuditComponent, "the audit source is local to this outgoing-auth component")
-	assert.Contains(t, out, oboTestSubject, "the audit record identifies the denied subject")
+	assert.Contains(t, out, oboTestOID, "the audit record identifies the denied user by object id")
+	assert.Contains(t, out, oboTestIssuer, "the audit record names the issuer of the object id")
+	assert.NotContains(t, out, "AADSTS50076", "the provider's free-text description is not recorded")
 	assert.NotContains(t, out, userToken, "the audit record must not contain the user token")
 	assert.NotContains(t, out, claims, "the audit record must not contain the raw claims challenge")
+}
+
+// TestOBOAuthenticate_ConditionalAccess_AuditIssuerFollowsTokenURL proves a token
+// that ToolHive's own authorization server issued names its user through an
+// upstream_subject claim only when the claim was issued by the tenant of the
+// backend's token endpoint.
+func TestOBOAuthenticate_ConditionalAccess_AuditIssuerFollowsTokenURL(t *testing.T) {
+	t.Parallel()
+
+	const tenantIssuer = "https://login.microsoftonline.com/contoso.onmicrosoft.com/v2.0"
+	tests := []struct {
+		name       string
+		issuer     string
+		wantUserID bool
+	}{
+		{name: "issuer of the tenant", issuer: tenantIssuer, wantUserID: true},
+		{name: "issuer of another tenant", issuer: "https://login.microsoftonline.com/other/v2.0"},
+		{name: "no issuer"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			upstream := map[string]any{"claim": "oid", "value": oboTestOID}
+			if tt.issuer != "" {
+				upstream["iss"] = tt.issuer
+			}
+			identity := &auth.Identity{
+				PrincipalInfo: auth.PrincipalInfo{
+					Subject: oboTestSubject,
+					Claims:  map[string]any{"https://toolhive.dev/upstream_subject": upstream},
+				},
+				Token: "user-token",
+			}
+			exErr := &entra.ExchangeError{Kind: entra.KindInteractionRequired, OAuthError: "interaction_required"}
+
+			var auditBuf bytes.Buffer
+			auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s := oboStrategyWithStub(&oboStubExchanger{err: exErr}, auditLogger)
+
+			_, err := oboServeAuthenticate(auth.WithIdentity(t.Context(), identity), t, s, validOBOStrategy())
+			require.ErrorIs(t, err, entra.ErrInteractionRequired)
+
+			assert.Contains(t, auditBuf.String(), obo.AuditEventType, "the event is written either way")
+			if tt.wantUserID {
+				assert.Contains(t, auditBuf.String(), oboTestOID)
+				assert.Contains(t, auditBuf.String(), `"issuer":"`+tt.issuer+`"`, "the issuer of the upstream_subject claim")
+			} else {
+				assert.NotContains(t, auditBuf.String(), oboTestOID)
+				assert.NotContains(t, auditBuf.String(), `"issuer"`, "no issuer without a user_id")
+			}
+		})
+	}
+}
+
+// TestOBOAuthenticate_ConditionalAccess_AuditGatedOff proves that without audit
+// enabled a conditional-access denial still fails fast and writes no audit event.
+func TestOBOAuthenticate_ConditionalAccess_AuditGatedOff(t *testing.T) {
+	t.Parallel()
+
+	var auditBuf bytes.Buffer
+	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	stub := &oboStubExchanger{err: &entra.ExchangeError{
+		Kind: entra.KindInteractionRequired, OAuthError: "interaction_required", HTTPStatus: http.StatusUnauthorized,
+	}}
+	s := newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+		return stub, nil
+	}, WithOBOAudit(auditLogger, false))
+	ctx := auth.WithIdentity(t.Context(), oboInboundIdentity("user-token"))
+
+	req, err := oboServeAuthenticate(ctx, t, s, validOBOStrategy())
+
+	require.ErrorIs(t, err, entra.ErrInteractionRequired)
+	assert.Empty(t, req.Header.Get("Authorization"))
+	assert.Empty(t, auditBuf.String(), "audit is not enabled, so no audit event is written")
+}
+
+// TestOBOStrategy_EmbedderLoggerAndGate proves a strategy built directly with
+// WithOBOAudit writes its event to the caller's logger when audit is enabled,
+// and writes nothing when it is not.
+func TestOBOStrategy_EmbedderLoggerAndGate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		enabled   bool
+		wantEvent bool
+	}{
+		{name: "audit enabled", enabled: true, wantEvent: true},
+		{name: "audit disabled", enabled: false, wantEvent: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"interaction_required","error_description":"AADSTS50079: MFA"}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			var auditBuf bytes.Buffer
+			auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s := NewOBOStrategy(oboMapEnv{}, WithOBOAudit(auditLogger, tt.enabled))
+
+			backend := validOBOStrategy()
+			backend.OBO.TokenURL = srv.URL + "/tenant/oauth2/v2.0/token"
+			ctx := auth.WithIdentity(t.Context(), oboInboundIdentity("user-token"))
+
+			_, err := oboServeAuthenticate(ctx, t, s, backend)
+
+			require.ErrorIs(t, err, entra.ErrInteractionRequired)
+			if tt.wantEvent {
+				assert.Contains(t, auditBuf.String(), obo.AuditEventType)
+				assert.Contains(t, auditBuf.String(), oboTestOID)
+			} else {
+				assert.Empty(t, auditBuf.String())
+			}
+		})
+	}
+}
+
+// TestOBOStrategy_CombinesAuditAndCredentialOptions proves NewOBOStrategy
+// accepts both WithOBOAudit and shared strategy Options (such as
+// WithUserCredentialReader) in the same call, and ignores nil options.
+func TestOBOStrategy_CombinesAuditAndCredentialOptions(t *testing.T) {
+	t.Parallel()
+
+	reader := delegatedReaderFunc(func(_ context.Context, userID, provider string) (*upstreamtoken.UpstreamCredential, error) {
+		assert.Equal(t, "user-123", userID)
+		assert.Equal(t, "entra", provider)
+		return &upstreamtoken.UpstreamCredential{AccessToken: "delegated-entra-token"}, nil
+	})
+	var auditBuf bytes.Buffer
+	auditLogger := slog.New(slog.NewJSONHandler(&auditBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	stub := &oboStubExchanger{err: &entra.ExchangeError{
+		Kind:       entra.KindInteractionRequired,
+		OAuthError: "interaction_required",
+		HTTPStatus: http.StatusUnauthorized,
+	}}
+	s := NewOBOStrategy(
+		oboMapEnv{},
+		nil,
+		Option(nil),
+		WithOBOAudit(auditLogger, true),
+		WithUserCredentialReader(reader),
+	)
+	s.buildExchanger = func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+		return stub, nil
+	}
+
+	backend := validOBOStrategy()
+	backend.OBO.SubjectTokenProviderName = "entra"
+	identity := oboInboundIdentity("session-token")
+	identity.AdmissionRoute = auth.AdmissionRouteDelegated
+	identity.PlatformUserID = "user-123"
+	ctx := auth.WithIdentity(t.Context(), identity)
+
+	_, err := oboServeAuthenticate(ctx, t, s, backend)
+
+	require.ErrorIs(t, err, entra.ErrInteractionRequired)
+	assert.Equal(t, "delegated-entra-token", stub.lastUserToken)
+	assert.Contains(t, auditBuf.String(), obo.AuditEventType)
+	assert.Contains(t, auditBuf.String(), oboTestOID)
 }
 
 // TestOBOAuthenticate_ExchangeErrorMapping proves every exchange failure
 // returns an error that still matches its entra sentinel but carries none of
 // Entra's provider detail (the error reaches MCP clients via the tool error),
 // injects nothing, and that only a conditional-access denial emits the audit
-// record — which keeps the detail server-side. Every other failure keeps it in
+// record, which holds no provider detail. Every other failure keeps it in
 // the diagnostic log instead, at DEBUG for invalid_grant and WARN otherwise; a
 // non-entra error is logged without its message.
 func TestOBOAuthenticate_ExchangeErrorMapping(t *testing.T) {
@@ -486,7 +704,9 @@ func TestOBOAuthenticate_ExchangeErrorMapping(t *testing.T) {
 			}
 
 			if tt.wantAudit {
-				assert.Contains(t, auditBuf.String(), description, "the audit record keeps the provider detail server-side")
+				assert.Contains(t, auditBuf.String(), obo.AuditEventType)
+				assert.NotContains(t, auditBuf.String(), description, "the audit record holds no provider free text")
+				assert.NotContains(t, auditBuf.String(), oauthError, "an unclassified error code is recorded as other")
 			} else {
 				assert.Empty(t, auditBuf.String(), "only conditional-access denials emit the audit record")
 			}
@@ -501,7 +721,7 @@ func TestOBOAuthenticate_CachesExchangerPerConfig(t *testing.T) {
 
 	builds := 0
 	stub := &oboStubExchanger{token: "backend-token"}
-	s := newOBOStrategy(oboMapEnv{}, nil, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+	s := newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
 		builds++
 		return stub, nil
 	})
@@ -655,7 +875,7 @@ func TestOBOGetOrCreateExchanger_BuildsOnceUnderContention(t *testing.T) {
 
 	var builds atomic.Int32
 	allBuilding := make(chan struct{})
-	s := newOBOStrategy(oboMapEnv{}, nil, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
+	s := newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, _ string) (exchange.Exchanger, error) {
 		if builds.Add(1) == callers {
 			close(allBuilding)
 		}
@@ -701,7 +921,7 @@ func TestOBOGetOrCreateExchanger_RotatedSecretReplacesOld(t *testing.T) {
 	const failingSecret = "secret-v3-fails"
 	errBuild := errors.New("build failed")
 	builds := 0
-	s := newOBOStrategy(oboMapEnv{}, nil, func(_ *authtypes.OBOConfig, secret string) (exchange.Exchanger, error) {
+	s := newOBOStrategy(oboMapEnv{}, func(_ *authtypes.OBOConfig, secret string) (exchange.Exchanger, error) {
 		builds++
 		if secret == failingSecret {
 			return nil, errBuild

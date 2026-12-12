@@ -6,6 +6,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -28,7 +29,7 @@ type PrincipalInfo struct {
 
 	// PlatformUserID is the platform's canonical user identifier.
 	//
-	// It defaults to the sub claim (see claimsToIdentity). That default is
+	// It defaults to the sub claim (see AdmissionPolicy.Identity). That default is
 	// correct for standalone OSS use (where sub IS the canonical local User.ID)
 	// and for AS-bearer paths under an enterprise directory binding (where the
 	// AS-minted sub equals the directory user_id). It is INCORRECT for any
@@ -41,7 +42,7 @@ type PrincipalInfo struct {
 	// platform-user key is set); an unresolved PlatformUserID from a corporate-IdP
 	// bearer will silently mis-key writes.
 	//
-	// Only claimsToIdentity populates this field today. Other Identity
+	// Only AdmissionPolicy.Identity populates this field today. Other Identity
 	// constructors in this repo (local.go, anonymous.go) intentionally leave it
 	// unset for now: standalone OSS keys upstream-token storage on the session,
 	// not PlatformUserID, so those paths have no canonical-user reader to
@@ -74,13 +75,16 @@ type PrincipalInfo struct {
 	DelegationChain *audit.DelegationChain `json:"delegation,omitempty"`
 }
 
-// AdmissionRoute identifies how TokenValidator admitted a token minted by the
-// embedded authorization server.
+// AdmissionRoute identifies how a request's token was admitted.
+// AdmissionPolicy.Identity (which TokenValidator uses) classifies tokens from
+// the embedded authorization server; an embedder sets AdmissionRouteDirect
+// only through Identity.AdmitDirect. Consumers must compare for equality with
+// a specific route, never with != AdmissionRouteUnspecified.
 type AdmissionRoute string
 
 const (
-	// AdmissionRouteUnspecified is the zero value: the token is neither
-	// interactive nor delegated, so it carries no route.
+	// AdmissionRouteUnspecified is the zero value: an admitted token with no
+	// classified route (neither interactive, delegated, nor direct).
 	AdmissionRouteUnspecified AdmissionRoute = ""
 	// AdmissionRouteInteractive is a token minted from an interactive login
 	// session: it carries a token session ID and neither the delegated-access
@@ -91,6 +95,14 @@ const (
 	// no usable tsid, validated with a configured audience (so its "aud" was
 	// checked).
 	AdmissionRouteDelegated AdmissionRoute = "delegated"
+	// AdmissionRouteDirect marks an identity whose bearer token is a third-party
+	// access token verified by an embedder. It is set only through
+	// Identity.AdmitDirect, never by AdmissionPolicy.Identity or TokenValidator.
+	// Consumers checking for a direct identity must use Identity.DirectProvider
+	// rather than comparing AdmissionRoute == AdmissionRouteDirect, and consumers
+	// switching on AdmissionRoute must fail closed if DirectProvider reports no
+	// provider.
+	AdmissionRouteDirect AdmissionRoute = "direct"
 )
 
 // Identity represents an authenticated user or service account.
@@ -126,31 +138,44 @@ type Identity struct {
 	// Metadata stores additional identity information.
 	Metadata map[string]string
 
-	// SessionlessGrant is true only when TokenValidator validated this token as a
-	// signed JWT (never an introspection response) for the configured embedded
-	// authorization-server issuer, no upstream session credentials were loaded,
-	// and the token affirmatively proves that it was minted by a session-less
-	// grant. It is internal runtime provenance and is intentionally not included
-	// in PrincipalInfo or MarshalJSON.
+	// SessionlessGrant is set by AdmissionPolicy.Identity (which TokenValidator
+	// uses). It is true only when the token was verified as a signed JWT (never
+	// an introspection response), the policy is bound to the embedded
+	// authorization-server issuer and the token's iss claim matches it, the aud
+	// claim matches the policy's audience when the policy has one, and the token
+	// affirmatively proves that it was minted by a session-less grant. Whoever
+	// loads upstream credentials into UpstreamTokens must clear it.
+	// With a reader, AdmissionPolicy.LoadUpstreamTokens clears it for a
+	// filled UpstreamTokens and for a token with a usable tsid (a non-empty string
+	// tsid in the raw verified claims, not in Identity.Claims), even when it skips
+	// the load, and it is final when the function returns, whatever the error. A
+	// caller that loads credentials another way must do both itself. It is
+	// internal runtime provenance and is intentionally not included in
+	// PrincipalInfo or MarshalJSON.
 	SessionlessGrant bool
 
-	// AdmissionRoute records how TokenValidator admitted this token. It is set
-	// only by TokenValidator, and only when the validator is bound to the
-	// embedded authorization server and the JWT was verified with the
-	// in-process key provider (WithKeyProvider). A key found only through the
-	// HTTP JWKS fallback, or an introspection response, gets no route, so a
-	// validator bound without WithKeyProvider never assigns one.
-	// Both routes also require a configured audience. It is internal
-	// provenance and is intentionally not included in PrincipalInfo,
-	// SafeIdentity, or MarshalJSON. Consumers that grant anything must compare
-	// for equality with AdmissionRouteDelegated (or AdmissionRouteInteractive),
-	// never with != AdmissionRouteUnspecified.
+	// AdmissionRoute records how the token was admitted. AdmissionPolicy.Identity
+	// (which TokenValidator uses) sets interactive or delegated only when the
+	// policy is bound to the embedded authorization server, the token's iss and
+	// aud claims match the policy, and the JWT was verified with the in-process
+	// key (KeySourceEmbedded; TokenValidator needs WithKeyProvider for this). A
+	// key found only through the HTTP JWKS fallback, or an introspection
+	// response, gets no route. Both routes also require a configured audience.
+	// Only AdmitDirect sets AdmissionRouteDirect, never AdmissionPolicy.Identity
+	// or TokenValidator. This is internal provenance and is intentionally not
+	// included in PrincipalInfo, SafeIdentity, or MarshalJSON. Consumers that
+	// grant anything must compare for equality with a specific route, never with
+	// != AdmissionRouteUnspecified.
 	AdmissionRoute AdmissionRoute
 
-	// AdmittedAfterExpiry is the exp of a token that TokenValidator accepted
-	// after it expired, through WithExpiredTokenAdmission; it is zero for every
-	// other identity. Such an identity has no upstream tokens, and consumers
-	// must not let it start anything new. It is internal provenance and is
+	directProvider string
+
+	// AdmittedAfterExpiry is the exp of a token that the verifier accepted
+	// after it expired (TokenValidator does so through WithExpiredTokenAdmission;
+	// an external verifier passes it in VerifiedToken); AdmissionPolicy.Identity
+	// copies it here. It is zero for every other identity.
+	// LoadUpstreamTokens skips the load for such an identity, and consumers must
+	// not let it start anything new. It is internal provenance and is
 	// intentionally not included in PrincipalInfo, SafeIdentity, or
 	// MarshalJSON.
 	AdmittedAfterExpiry time.Time
@@ -158,18 +183,22 @@ type Identity struct {
 	// UpstreamTokens maps upstream provider names to their access tokens.
 	// This is populated by the auth middleware when an embedded auth server
 	// is active and the JWT contains a token session ID (tsid claim).
+	// It never holds a direct identity's own-provider token; that stays in Token.
 	// Redacted in MarshalJSON() to prevent token leakage.
 	//
 	// State semantics:
 	//   - nil            — no upstream credentials were loaded for this identity.
 	//                      Either the incoming JWT carried no tsid claim, the
 	//                      token was accepted after it expired (see
-	//                      AdmittedAfterExpiry), or the Identity came from a
+	//                      AdmittedAfterExpiry), no upstream token reader was
+	//                      configured, a bound non-interactive route got
+	//                      ErrNoCanonicalUser from the reader (no session of the
+	//                      embedded server), or the Identity came from a
 	//                      constructor that has no upstream session at all:
 	//                      local.go, anonymous.go, or middleware validating a JWT
 	//                      from an IdP other than the embedded auth server (see
 	//                      the PlatformUserID note above).
-	//   - empty map      — never produced by TokenValidator, which answers 401
+	//   - empty map      — never produced by LoadUpstreamTokens, which fails with a reauth error
 	//                      when a tsid session holds no usable access token;
 	//                      a consumer that meets one denies it like a session
 	//                      lacking the pinned provider's credential.
@@ -177,9 +206,14 @@ type Identity struct {
 	//                      stored access token strings.
 	//
 	// A nil map therefore says only that no credential was loaded, never why.
-	// Authorization code must use SessionlessGrant or AdmissionRoute, which
-	// TokenValidator sets only for a signed embedded-auth-server token, from the
-	// claims it carries.
+	// Authorization code must use SessionlessGrant or the specific AdmissionRoute
+	// rather than infer provenance from the map. AdmissionPolicy.Identity sets
+	// interactive, delegated, or SessionlessGrant only for a signed
+	// embedded-auth-server token, from the claims it carries; AdmitDirect sets
+	// AdmissionRouteDirect. Whoever loads credentials into this map must clear
+	// SessionlessGrant when it does, and also for a token with a usable tsid even
+	// when it skips the load. With a reader, AdmissionPolicy.LoadUpstreamTokens
+	// does both; a caller that loads credentials another way must do them itself.
 	//
 	// MUST NOT be mutated after the Identity is placed in the publicly-reachable
 	// request context. It MAY be mutated while the Identity is reachable only via
@@ -192,7 +226,8 @@ type Identity struct {
 	// is active and the JWT contains a token session ID (tsid claim).
 	// Each value is the rotated ID token when a refresh produced one
 	// (OIDC Core 1.0 §12.2), otherwise the original JWT captured at the initial
-	// OIDC login.
+	// OIDC login. It never holds a direct identity's own-provider token; that
+	// access token stays in Token.
 	//
 	// An OIDC upstream verified that token when it was received. A `type: oauth2`
 	// upstream stores whatever id_token its token response carried, unvalidated:
@@ -251,6 +286,41 @@ type Identity struct {
 	// Redacted in MarshalJSON() to prevent token leakage.
 	// MUST NOT be mutated after the Identity is placed in the request context.
 	UpstreamIDTokens map[string]string
+}
+
+// AdmitDirect marks i as a direct identity after the embedder has verified its
+// access token and before the identity is shared. It modifies i only on success.
+func (i *Identity) AdmitDirect(provider string) error {
+	switch {
+	case i == nil:
+		return errors.New("cannot admit a nil identity")
+	case i.Token == "":
+		return errors.New("identity has no token")
+	case provider == "":
+		return errors.New("direct admission requires a provider")
+	case i.AdmissionRoute != AdmissionRouteUnspecified:
+		return errors.New("identity already has an admission route")
+	case i.SessionlessGrant:
+		return errors.New("cannot admit a sessionless grant directly")
+	}
+	if _, exists := i.UpstreamTokens[provider]; exists {
+		return errors.New("direct provider already has an upstream access token entry")
+	}
+	if _, exists := i.UpstreamIDTokens[provider]; exists {
+		return errors.New("direct provider already has an upstream ID token entry")
+	}
+	i.AdmissionRoute = AdmissionRouteDirect
+	i.directProvider = provider
+	return nil
+}
+
+// DirectProvider returns the provider recorded by AdmitDirect, if the identity
+// is on the direct route and has an admitted provider.
+func (i *Identity) DirectProvider() (string, bool) {
+	if i != nil && i.AdmissionRoute == AdmissionRouteDirect && i.directProvider != "" {
+		return i.directProvider, true
+	}
+	return "", false
 }
 
 // String returns a string representation of the Identity with sensitive fields redacted.

@@ -120,6 +120,56 @@ func TestCachingAggregator_IdentityBinding(t *testing.T) {
 	}
 }
 
+func TestCachingAggregator_DirectIdentity(t *testing.T) {
+	t.Parallel()
+
+	direct := func(user, provider string) *auth.Identity {
+		id := cacheTestIdentity(auth.AdmissionRouteUnspecified, cacheTestIssuer, user, "", "")
+		id.Token = "verified-token"
+		require.NoError(t, id.AdmitDirect(provider))
+		return id
+	}
+	const user = "user-1"
+	base := direct(user, "provider-a")
+	for _, tc := range []struct {
+		name          string
+		first, second *auth.Identity
+		shareKey      bool
+	}{
+		{"interactive vs direct", cacheTestIdentity(auth.AdmissionRouteInteractive, cacheTestIssuer, user, "", ""), base, false},
+		{"unspecified vs direct", cacheTestIdentity(auth.AdmissionRouteUnspecified, cacheTestIssuer, user, "", ""), base, false},
+		{"different direct providers", base, direct(user, "provider-b"), false},
+		{"same direct provider", base, direct(user, "provider-a"), true},
+		{"platform user ID and direct provider boundary", direct("user1", "2"), direct("user", "12"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			firstCtx := auth.WithIdentity(t.Context(), tc.first)
+			secondCtx := auth.WithIdentity(t.Context(), tc.second)
+			firstKey, err := aggregator.CacheKeyForTest(firstCtx, testBackends)
+			require.NoError(t, err)
+			secondKey, err := aggregator.CacheKeyForTest(secondCtx, testBackends)
+			require.NoError(t, err)
+			if !tc.shareKey {
+				require.NotEqual(t, firstKey, secondKey)
+				assertIndependentCapabilitySweeps(t, tc.first, tc.second, true)
+				return
+			}
+
+			require.Equal(t, firstKey, secondKey)
+			mock := mocks.NewMockAggregator(gomock.NewController(t))
+			caps := &aggregator.AggregatedCapabilities{}
+			mock.EXPECT().AggregateCapabilities(gomock.Any(), testBackends).Return(caps, nil).Times(1)
+			c := aggregator.NewCachingAggregator(mock, time.Hour)
+			for _, ctx := range []context.Context{firstCtx, secondCtx} {
+				got := receive(t, callAsync(ctx, c))
+				require.NoError(t, got.err)
+				assert.Same(t, caps, got.caps)
+			}
+		})
+	}
+}
+
 func TestCachingAggregator_InvalidBindingsBypassCacheAndSingleflight(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -130,6 +180,7 @@ func TestCachingAggregator_InvalidBindingsBypassCacheAndSingleflight(t *testing.
 		{"interactive without issuer", auth.AdmissionRouteInteractive, ""},
 		{"unspecified without issuer", auth.AdmissionRouteUnspecified, ""},
 		{"delegated without client", auth.AdmissionRouteDelegated, cacheTestIssuer},
+		{"direct without admission", auth.AdmissionRouteDirect, cacheTestIssuer},
 		{"unknown route", "future-route", cacheTestIssuer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,20 @@ var allowedSignatureAlgorithms = []jose.SignatureAlgorithm{
 	jose.RS384,
 	jose.RS512,
 	jose.EdDSA,
+}
+
+// parseSignedJWT parses a compact JWS with the accepted algorithms. It refuses
+// a protected header longer than oauthproto.MaxJWSHeaderLength before go-jose
+// decodes it, since subject tokens and assertions reach this parser before
+// their signature is checked.
+func parseSignedJWT(rawToken string) (*jwt.JSONWebToken, error) {
+	if oauthproto.JWSHeaderTooLong(rawToken) {
+		// The caller answers with a generic error, so name the limit here.
+		slog.Debug("refused JWT whose protected header is too long",
+			"max_header_length", oauthproto.MaxJWSHeaderLength)
+		return nil, fmt.Errorf("protected header exceeds %d characters", oauthproto.MaxJWSHeaderLength)
+	}
+	return jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
 }
 
 // ValidatedClaims holds the verified claims extracted from a subject token.
@@ -182,7 +197,7 @@ func NewSelfIssuedTokenValidator(
 //
 // Returns the validated claims on success, or a descriptive error on failure.
 func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := parseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
@@ -253,7 +268,7 @@ func (v *SelfIssuedTokenValidator) Validate(_ context.Context, rawToken string) 
 // is enough to trust the token's claims to refuse it, never to accept it, which
 // is why it is separate from Validate.
 func (v *SelfIssuedTokenValidator) signedByThisServer(rawToken string) (*ValidatedClaims, error) {
-	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
+	parsedToken, err := parseSignedJWT(rawToken)
 	if err != nil {
 		return nil, fmt.Errorf("token is not a valid JWT: %w", err)
 	}
@@ -526,9 +541,10 @@ func assignClaim(vc *ValidatedClaims, key string, val any) {
 // selfIssuer is this authorization server's own issuer identifier. When
 // may_act carries an "iss" member, RFC 8693 §4.4 uses it together with "sub"
 // to identify the actor's namespace; this server only ever grants delegation
-// to its own clients (checkDelegationConsent compares may_act.sub against a
-// ToolHive client ID), so an "iss" naming any other issuer would mean sub is
-// being read out of the wrong namespace. Requiring iss == selfIssuer when
+// to its own actors (checkDelegationConsent compares may_act.sub against the
+// resolved actor: a ToolHive client ID, or the verified SPIFFE ID of a SPIFFE
+// client), so an "iss" naming any other issuer would mean
+// sub is being read out of the wrong namespace. Requiring iss == selfIssuer when
 // present — same fail-closed treatment as a malformed sub — prevents that
 // namespace confusion.
 //

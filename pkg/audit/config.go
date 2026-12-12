@@ -34,6 +34,12 @@ type Config struct {
 	// This takes precedence over EventTypes.
 	// +optional
 	ExcludeEventTypes []string `json:"excludeEventTypes,omitempty" yaml:"excludeEventTypes,omitempty"`
+	// AdditionalSubjectClaims names top-level claims from the authenticated identity to add
+	// to HTTP and workflow audit subjects. Only nonempty string values are recorded, under
+	// their original names. Built-in and embedder-supplied subjects take precedence.
+	// An omitted or empty list adds nothing.
+	// +optional
+	AdditionalSubjectClaims []string `json:"additionalSubjectClaims,omitempty" yaml:"additionalSubjectClaims,omitempty"`
 	// IncludeRequestData determines whether to include request data in audit logs.
 	// +kubebuilder:default=false
 	// +optional

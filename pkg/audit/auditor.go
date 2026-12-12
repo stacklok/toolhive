@@ -110,7 +110,7 @@ func NewAuditorWithTransport(config *Config, transportType string, opts ...Optio
 		transportType:   transportType,
 		logWriter:       logWriter,
 		subjectEnricher: o.subjectEnricher,
-		builder:         newEventBuilder(cmp.Or(config.Component, ComponentToolHive), o),
+		builder:         newEventBuilder(cmp.Or(config.Component, ComponentToolHive), o, config.AdditionalSubjectClaims),
 		refusalLimiter:  o.refusalLimiter,
 	}, nil
 }
@@ -732,7 +732,7 @@ func (a *Auditor) extractSubjects(r *http.Request, eventType string) map[string]
 		subjects = extractSubjectsFromIdentity(identity)
 	}
 
-	applySubjectEnricher(r.Context(), a.subjectEnricher, identity, eventType, subjects)
+	mergeAdditionalSubjects(r.Context(), a.subjectEnricher, a.config.AdditionalSubjectClaims, identity, eventType, subjects)
 
 	// If no user found in claims, set anonymous
 	if subjects[SubjectKeyUser] == "" {

@@ -40,8 +40,33 @@ var subjectEnricherCases = []struct {
 	name         string
 	identity     *auth.Identity
 	enricher     SubjectEnricher
+	claimNames   []string
 	wantSubjects map[string]any
 }{
+	{
+		name: "configured claims add only selected top-level nonempty strings",
+		identity: &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+			Subject: "user-123",
+			Claims: map[string]any{
+				"tenant_id": "acme", "example.org/team": "support", "empty": "",
+				"groups": []string{"staff"}, "level": 1, "other": "not selected",
+				"nested":  map[string]any{"name": "not a top-level key"},
+				"user_id": "not the subject", "user": "not the display name",
+			},
+		}},
+		claimNames: []string{"tenant_id", "example.org/team", "empty", "missing", "groups", "level", "nested.name", "user_id", "user"},
+		wantSubjects: map[string]any{
+			SubjectKeyUserID: "user-123", SubjectKeyUser: "anonymous", "tenant_id": "acme", "example.org/team": "support",
+		},
+	},
+	{
+		name:       "empty configured claim list adds nothing from the identity",
+		identity:   enricherTestIdentity(),
+		claimNames: []string{},
+		wantSubjects: map[string]any{
+			SubjectKeyUserID: "user-123", SubjectKeyUser: "Jane Doe",
+		},
+	},
 	{
 		name:     "no enricher leaves subjects unchanged",
 		identity: enricherTestIdentity(),
@@ -147,6 +172,31 @@ var subjectEnricherCases = []struct {
 	},
 }
 
+func TestWorkflowBuilderAddsConfiguredClaimsWithoutOverwritingEmbedderSubjects(t *testing.T) {
+	t.Parallel()
+
+	enricher := func(context.Context) map[string]string {
+		return map[string]string{"cid": "from embedder", "region": "eu"}
+	}
+	logger, buf := newHandlerLogger()
+	auditor, err := NewWorkflowAuditor(&Config{AdditionalSubjectClaims: []string{"cid", "tenant_id"}},
+		WithLogger(logger), WithActorResolver(userResolver), WithSubjectEnricher(enricher))
+	require.NoError(t, err)
+	identity := enricherTestIdentity() // cid is "okta-client" on the identity
+	identity.Claims["tenant_id"] = "acme"
+	auditor.LogStepStarted(auth.WithIdentity(t.Context(), identity), "wf-1", "step-1", "tool", "be1.echo")
+
+	subjects := eventMap(t, requireOneEvent(t, decodeLines(t, buf.String())), "subjects")
+	assert.Equal(t, "from embedder", subjects["cid"])
+	assert.Equal(t, "eu", subjects["region"])
+	assert.Equal(t, "acme", subjects["tenant_id"])
+}
+
+func TestAdditionalSubjectsWithoutIdentityAddsNoClaims(t *testing.T) {
+	t.Parallel()
+	assert.Empty(t, additionalSubjects(t.Context(), nil, []string{"tenant_id"}, EventTypeMCPToolCall, nil))
+}
+
 // eventSubjects decodes the single audit event in buf and returns its
 // subjects object.
 func eventSubjects(t *testing.T, buf *bytes.Buffer) map[string]any {
@@ -166,7 +216,8 @@ func TestAuditorMiddleware_SubjectEnricher(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			auditor, err := NewAuditorWithTransport(&Config{}, "streamable-http", WithSubjectEnricher(tt.enricher))
+			cfg := &Config{AdditionalSubjectClaims: tt.claimNames}
+			auditor, err := NewAuditorWithTransport(cfg, "streamable-http", WithSubjectEnricher(tt.enricher))
 			require.NoError(t, err)
 			var buf bytes.Buffer
 			auditor.auditLogger = NewAuditLogger(&buf)
@@ -192,7 +243,7 @@ func TestWorkflowAuditor_SubjectEnricher(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			auditor, err := NewWorkflowAuditor(&Config{}, WithSubjectEnricher(tt.enricher))
+			auditor, err := NewWorkflowAuditor(&Config{AdditionalSubjectClaims: tt.claimNames}, WithSubjectEnricher(tt.enricher))
 			require.NoError(t, err)
 			var buf bytes.Buffer
 			auditor.auditLogger = NewAuditLogger(&buf)

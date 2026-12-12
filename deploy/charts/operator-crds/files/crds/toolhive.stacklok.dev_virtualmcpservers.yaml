@@ -3404,6 +3404,15 @@ spec:
                       When present, audit logs include MCP protocol operations.
                       See audit.Config for available configuration options.
                     properties:
+                      additionalSubjectClaims:
+                        description: |-
+                          AdditionalSubjectClaims names top-level claims from the authenticated identity to add
+                          to HTTP and workflow audit subjects. Only nonempty string values are recorded, under
+                          their original names. Built-in and embedder-supplied subjects take precedence.
+                          An omitted or empty list adds nothing.
+                        items:
+                          type: string
+                        type: array
                       component:
                         description: Component is the component name to use in audit
                           events.
@@ -9925,6 +9934,15 @@ spec:
                       When present, audit logs include MCP protocol operations.
                       See audit.Config for available configuration options.
                     properties:
+                      additionalSubjectClaims:
+                        description: |-
+                          AdditionalSubjectClaims names top-level claims from the authenticated identity to add
+                          to HTTP and workflow audit subjects. Only nonempty string values are recorded, under
+                          their original names. Built-in and embedder-supplied subjects take precedence.
+                          An omitted or empty list adds nothing.
+                        items:
+                          type: string
+                        type: array
                       component:
                         description: Component is the component name to use in audit
                           events.

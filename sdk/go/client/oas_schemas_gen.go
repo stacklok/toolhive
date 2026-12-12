@@ -28,6 +28,12 @@ func (s AddRegistryNotImplemented) Read(p []byte) (n int, err error) {
 // AuditConfig contains the audit logging configuration.
 // Ref: #/components/schemas/AuditConfig
 type AuditConfig struct {
+	// AdditionalSubjectClaims names top-level claims from the authenticated identity to add
+	// to HTTP and workflow audit subjects. Only nonempty string values are recorded, under
+	// their original names. Built-in and embedder-supplied subjects take precedence.
+	// An omitted or empty list adds nothing.
+	// +optional.
+	AdditionalSubjectClaims []string `json:"additionalSubjectClaims"`
 	// Component is the component name to use in audit events.
 	// +optional.
 	Component OptString `json:"component"`
@@ -73,6 +79,11 @@ type AuditConfig struct {
 	// +kubebuilder:default=16
 	// +optional.
 	MaxDelegationDepth OptInt `json:"maxDelegationDepth"`
+}
+
+// GetAdditionalSubjectClaims returns the value of AdditionalSubjectClaims.
+func (s *AuditConfig) GetAdditionalSubjectClaims() []string {
+	return s.AdditionalSubjectClaims
 }
 
 // GetComponent returns the value of Component.
@@ -123,6 +134,11 @@ func (s *AuditConfig) GetMaxDataSize() OptInt {
 // GetMaxDelegationDepth returns the value of MaxDelegationDepth.
 func (s *AuditConfig) GetMaxDelegationDepth() OptInt {
 	return s.MaxDelegationDepth
+}
+
+// SetAdditionalSubjectClaims sets the value of AdditionalSubjectClaims.
+func (s *AuditConfig) SetAdditionalSubjectClaims(val []string) {
+	s.AdditionalSubjectClaims = val
 }
 
 // SetComponent sets the value of Component.

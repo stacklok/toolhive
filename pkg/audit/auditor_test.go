@@ -1481,6 +1481,23 @@ func newToolsCallRequest() *http.Request {
 	return req
 }
 
+func TestMiddlewareDoesNotUseToolArgumentsOrHeadersAsSubjectClaims(t *testing.T) {
+	t.Parallel()
+
+	auditor, logs := newBufferAuditorWithConfig(t, &Config{AdditionalSubjectClaims: []string{"tenant_id"}})
+	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{Subject: "user-123"}}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","arguments":{"tenant_id":"requested"}}}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("tenant_id", "from-header")
+	handler := innerAuthAs(identity)(mcp.ParsingMiddleware(statusHandler(http.StatusOK)))
+	auditor.Middleware(handler).ServeHTTP(httptest.NewRecorder(), req)
+
+	subjects := eventSubjects(t, logs)
+	assert.Equal(t, "user-123", subjects[SubjectKeyUserID])
+	assert.NotContains(t, subjects, "tenant_id")
+}
+
 func TestMiddlewareReadErrorDoesNotMarkRequestOversized(t *testing.T) {
 	t.Parallel()
 	auditor, logs := newBufferAuditorWithConfig(t, &Config{IncludeRequestData: true, MaxDataSize: 10})

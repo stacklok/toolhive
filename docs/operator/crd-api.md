@@ -40,6 +40,7 @@ _Appears in:_
 | `component` _string_ | Component is the component name to use in audit events. |  | Optional: \{\} <br /> |
 | `eventTypes` _string array_ | EventTypes specifies which event types to audit. If empty, all events are audited. |  | Optional: \{\} <br /> |
 | `excludeEventTypes` _string array_ | ExcludeEventTypes specifies which event types to exclude from auditing.<br />This takes precedence over EventTypes. |  | Optional: \{\} <br /> |
+| `additionalSubjectClaims` _string array_ | AdditionalSubjectClaims names top-level claims from the authenticated identity to add<br />to HTTP and workflow audit subjects. Only nonempty string values are recorded, under<br />their original names. Built-in and embedder-supplied subjects take precedence.<br />An omitted or empty list adds nothing. |  | Optional: \{\} <br /> |
 | `includeRequestData` _boolean_ | IncludeRequestData determines whether to include request data in audit logs. | false | Optional: \{\} <br /> |
 | `includeResponseData` _boolean_ | IncludeResponseData determines whether to include response data in audit logs. | false | Optional: \{\} <br /> |
 | `detectApplicationErrors` _boolean_ | DetectApplicationErrors controls whether the audit middleware inspects<br />JSON-RPC response bodies for application-level errors when the HTTP<br />status code indicates success (2xx). When enabled, a small prefix of<br />the response body is buffered to detect JSON-RPC error fields,<br />independent of the IncludeResponseData setting. | true | Optional: \{\} <br /> |

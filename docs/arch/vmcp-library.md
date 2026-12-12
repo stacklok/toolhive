@@ -266,6 +266,48 @@ that pass the four existing arguments compile unchanged. Code that assigns the
 function to a variable or field of a non-variadic function type no longer
 compiles; wrap it in a closure.
 
+### Per-backend list exclusions
+
+vMCP lists every kind a backend advertises: tools, prompts, resources, and
+resource templates. To stop vMCP from listing some of them for one backend, set
+`ListExclusions` on the `vmcp.Backend` you register:
+
+```go
+backend := vmcp.Backend{
+	ID:      "inventory",
+	BaseURL: "https://inventory.example.com/mcp",
+	// ...
+	ListExclusions: vmcp.ListExclusions{
+		Prompts:           true,
+		Resources:         true,
+		ResourceTemplates: true,
+	},
+}
+```
+
+This is useful when a backend serves some lists under different credentials
+than others, for example when its tool list is open but its other lists need
+authentication.
+
+- The zero value excludes nothing, so a backend that does not set the field
+  keeps listing everything it advertises.
+- vMCP never sends the list request for an excluded kind. This holds on the
+  2025-11-25 and 2026-07-28 listing paths, on refresh, when a persistent
+  2025-11-25 session initializes, and in health probes. Filtering the results
+  afterwards would still send the request.
+- An excluded kind adds no items and no routes for that backend. Other
+  backends are unaffected.
+- `Resources` and `ResourceTemplates` are separate. Either can be excluded
+  while the other is still listed.
+- Protocol negotiation, outbound credentials, and authorization do not change.
+- There is no config field or CRD setting for it. Set it only in Go.
+- A persistent 2025-11-25 session lists the backend once, when the session
+  opens. After you change a backend's exclusions, reconnect sessions that are
+  already open to drop entries listed before the change.
+
+For where the exclusion applies, see
+[Aggregation Pipeline](10-virtual-mcp-architecture.md#aggregation-pipeline).
+
 ## `pkg/vmcp/` Stability Table
 
 The table below maps every sub-package to its stability level per RFC THV-0059. Verify against the merged RFC if there is a discrepancy.

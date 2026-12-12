@@ -46,6 +46,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
 	healthcontext "github.com/stacklok/toolhive/pkg/vmcp/health/context"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/backendtelemetry"
+	"github.com/stacklok/toolhive/pkg/vmcp/internal/originpin"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/pagination"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/useragent"
 )
@@ -580,14 +581,22 @@ func (h *httpBackendClient) newStreamableHTTPClient(
 // downstream client; SSE carries those requests on the already-open event
 // stream, so no continuous-listening option is needed. Non-forwarding calls get
 // the plain client, byte-for-byte the pre-forwarding construction.
+//
+// The client is pinned to the origin of target.BaseURL (see originpin): the
+// backend's "endpoint" event names the URL that client messages are POSTed to,
+// and without the pin it could send those credentialed POSTs to another host.
 func (*httpBackendClient) newSSEClient(
 	ctx context.Context, target *vmcp.BackendTarget,
 	baseTransport http.RoundTripper, forwarding bool, fwd *boundForwarders,
 ) (*client.Client, error) {
+	pinned, err := originpin.NewRoundTripper(baseTransport, target.BaseURL, target.WorkloadID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create SSE client: %w", err)
+	}
 	c, err := client.NewSSEMCPClient(
 		target.BaseURL,
 		// timeout 0: SSE is one long-lived stream, so no client timeout.
-		transport.WithHTTPClient(newBackendHTTPClient(baseTransport, 0)),
+		transport.WithHTTPClient(newBackendHTTPClient(pinned, 0)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create SSE client: %w", err)

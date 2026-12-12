@@ -27,6 +27,7 @@ import (
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/conversion"
 	"github.com/stacklok/toolhive/pkg/vmcp/headerforward"
+	"github.com/stacklok/toolhive/pkg/vmcp/internal/originpin"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/pagination"
 	"github.com/stacklok/toolhive/pkg/vmcp/internal/useragent"
 )
@@ -727,7 +728,16 @@ func createMCPClient(
 		// including body reads, which would kill the stream after the timeout.
 		// CheckRedirect: keep in sync with pkg/vmcp/client.newBackendHTTPClient (see
 		// the streamable case above). No Timeout: long-lived SSE stream.
-		httpClient := &http.Client{Transport: base, CheckRedirect: networking.SameHostRedirectPolicy()}
+		//
+		// The backend's "endpoint" event names the URL client messages are POSTed
+		// to, and each POST is a new request that CheckRedirect does not see, so
+		// the transport is pinned to the origin of target.BaseURL (keep in sync
+		// with pkg/vmcp/client.newSSEClient).
+		pinned, pinErr := originpin.NewRoundTripper(base, target.BaseURL, target.WorkloadID)
+		if pinErr != nil {
+			return nil, fmt.Errorf("failed to create %s client: %w", target.TransportType, pinErr)
+		}
+		httpClient := &http.Client{Transport: pinned, CheckRedirect: networking.SameHostRedirectPolicy()}
 		c, err = mcpclient.NewSSEMCPClient(
 			target.BaseURL,
 			mcptransport.WithHTTPClient(httpClient),

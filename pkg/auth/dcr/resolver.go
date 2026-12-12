@@ -325,6 +325,17 @@ func newDCRStepError(step, issuer, redirectURI string, err error) *dcrStepError 
 	}
 }
 
+// ErrRegistrationNotOffered is returned by ResolveCredentials when the
+// upstream's OpenID Connect discovery document omits
+// registration_endpoint. An OIDC provider that leaves the field out does
+// not offer dynamic client registration, and no default registration path
+// exists to fall back to, so the resolver refuses to guess one. Callers
+// can test for it with errors.Is and tell the operator to configure a
+// registration endpoint explicitly or register a client out of band. The
+// message carries no URL or other upstream-supplied value, so it is safe
+// to surface and log as-is.
+var ErrRegistrationNotOffered = errors.New("dcr: upstream does not offer dynamic client registration")
+
 // ResolveCredentials performs Dynamic Client Registration for req against
 // the upstream authorization server identified by req.DiscoveryURL or
 // req.RegistrationEndpoint, caching the resulting credentials in cache.
@@ -1210,10 +1221,16 @@ type dcrEndpoints struct {
 // does not re-check that case.
 //
 // When metadata is returned but omits registration_endpoint and the caller
-// configured none, the resolver synthesises {origin}/register — a convention
-// used by nanobot and Hydra for providers that ship DCR without advertising
-// it in discovery. Origin is taken from the upstream issuer, not this
-// caller's issuer, so the synthesised endpoint lands at the upstream.
+// configured none, what happens depends on which document DiscoveryURL
+// names. For RFC 8414 authorization server metadata the resolver
+// synthesises {origin}/register — a convention used by nanobot and Hydra
+// for providers that ship DCR without advertising it in discovery. Origin
+// is taken from the upstream issuer, not this caller's issuer, so the
+// synthesised endpoint lands at the upstream. For an OpenID Connect
+// discovery document the omission means the provider does not offer
+// dynamic registration — neither RFC 7591 nor OpenID Connect Dynamic
+// Client Registration 1.0 defines a default registration path — so the
+// resolver fails with ErrRegistrationNotOffered instead of guessing one.
 func resolveDCREndpoints(
 	ctx context.Context,
 	req *Request,
@@ -1268,7 +1285,8 @@ func resolveDCREndpoints(
 	discoveryClient.CheckRedirect = networking.SameHostRedirectPolicy()
 
 	metadata, err := oauthproto.FetchAuthorizationServerMetadataFromURL(ctx, req.DiscoveryURL, upstreamIssuer, discoveryClient)
-	return endpointsFromMetadata(metadata, err, upstreamIssuer, req.RegistrationEndpoint)
+	return endpointsFromMetadata(metadata, err, upstreamIssuer, req.RegistrationEndpoint,
+		discoveryDocumentIsOIDC(req.DiscoveryURL))
 }
 
 // resolveUpstreamKeyIdentity returns the stable identifier for the upstream
@@ -1317,6 +1335,23 @@ func resolveUpstreamKeyIdentity(req *Request) (string, error) {
 		return req.RegistrationEndpoint, nil
 	}
 	return deriveExpectedIssuerFromDiscoveryURL(req.DiscoveryURL)
+}
+
+// discoveryDocumentIsOIDC reports whether discoveryURL names an OpenID
+// Connect discovery document: the /.well-known/openid-configuration
+// segment either ends the path (suffix-append form, possibly behind a
+// tenant prefix) or opens it with a tenant path behind it (path-insertion
+// form) — the same two positions deriveExpectedIssuerFromDiscoveryURL
+// recognises for the segment. Any other URL (the RFC 8414 well-known
+// path, or a custom metadata URL whose shape cannot be told from the URL)
+// reports false, so the RFC 8414 synthesis fallback keeps applying there.
+func discoveryDocumentIsOIDC(discoveryURL string) bool {
+	const oidcSuffix = "/.well-known/openid-configuration"
+	u, err := url.Parse(discoveryURL)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(u.Path, oidcSuffix) || strings.HasPrefix(u.Path, oidcSuffix+"/")
 }
 
 // deriveExpectedIssuerFromDiscoveryURL recovers the issuer identifier the
@@ -1403,7 +1438,10 @@ func deriveExpectedIssuerFromDiscoveryURL(discoveryURL string) (string, error) {
 
 // endpointsFromMetadata converts a FetchAuthorizationServerMetadata* result
 // into a dcrEndpoints bundle. Handles the ErrRegistrationEndpointMissing
-// sentinel by synthesising {origin}/register.
+// sentinel by synthesising {origin}/register, unless oidcDiscovery says
+// the document came from the OpenID Connect discovery path — there the
+// missing endpoint means the provider does not offer dynamic
+// registration, and the result is ErrRegistrationNotOffered.
 //
 // configuredRegistrationEndpoint, when non-empty, is the caller's
 // RegistrationEndpoint (already validated by resolveDCREndpoints). It
@@ -1432,6 +1470,7 @@ func endpointsFromMetadata(
 	fetchErr error,
 	upstreamIssuer string,
 	configuredRegistrationEndpoint string,
+	oidcDiscovery bool,
 ) (*dcrEndpoints, error) {
 	if fetchErr != nil && !errors.Is(fetchErr, oauthproto.ErrRegistrationEndpointMissing) {
 		return nil, fmt.Errorf("discover authorization server metadata: %w", fetchErr)
@@ -1463,6 +1502,16 @@ func endpointsFromMetadata(
 
 	registrationEndpoint := metadata.RegistrationEndpoint
 	if errors.Is(fetchErr, oauthproto.ErrRegistrationEndpointMissing) {
+		if oidcDiscovery {
+			// The document came from /.well-known/openid-configuration.
+			// An OIDC provider that leaves registration_endpoint out does
+			// not offer dynamic registration: neither RFC 7591 nor OpenID
+			// Connect Dynamic Client Registration 1.0 defines a default
+			// registration path to guess. Fail with the distinct error so
+			// the operator learns the cause instead of a generic
+			// registration failure against a path nobody advertised.
+			return nil, ErrRegistrationNotOffered
+		}
 		// Metadata is otherwise valid — synthesise the registration
 		// endpoint from the upstream issuer's origin.
 		// FetchAuthorizationServerMetadata* deliberately returns

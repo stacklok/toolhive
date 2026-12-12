@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -65,6 +65,20 @@ type assertionJWTKey struct {
 	jti     string
 }
 
+// clientAssertionKey scopes a client assertion JTI replay marker to its client
+// per RFC 7519 §4.1.7 and RFC 7521 §5.2.
+type clientAssertionKey struct {
+	clientID string
+	jti      string
+}
+
+// pkceChallengeKey scopes a PKCE code_challenge reuse marker to its client
+// per RFC 9700 §2.1.1.
+type pkceChallengeKey struct {
+	clientID  string
+	challenge string
+}
+
 // exchangeGrantMarker is the replay marker for the subject access token behind
 // a top-level exchange grant. It holds the grant's signature so a later
 // replay-revoke can find the grant.
@@ -97,7 +111,7 @@ type MemoryStorage struct {
 	// client's fields and must re-derive the same guarantee on read-back via
 	// storedClient.Reserved (see clientFromStored in redis.go). No equivalent
 	// marker is needed here.
-	clients map[string]fosite.Client
+	clients map[string]oauth2.Client
 
 	// dcrClientExpiry holds the expiry of every client in clients counted by
 	// CountsTowardDCRCap, and cimdClientExpiry that of every other client
@@ -144,15 +158,15 @@ type MemoryStorage struct {
 
 	// authCodes maps authorization code -> Requester. Codes are one-time-use;
 	// invalidatedCodes tracks used codes to return ErrInvalidatedAuthorizeCode.
-	authCodes map[string]*timedEntry[fosite.Requester]
+	authCodes map[string]*timedEntry[oauth2.Requester]
 
 	// accessTokens maps token signature -> Requester. The signature is derived
 	// from the token value, enabling O(1) lookup when validating bearer tokens.
-	accessTokens map[string]*timedEntry[fosite.Requester]
+	accessTokens map[string]*timedEntry[oauth2.Requester]
 
 	// refreshTokens maps token signature -> Requester. Linked to access tokens
 	// via request ID for token rotation per RFC 6749.
-	refreshTokens map[string]*timedEntry[fosite.Requester]
+	refreshTokens map[string]*timedEntry[oauth2.Requester]
 
 	// rotatedRefreshTokens maps the signature of a rotated refresh token ->
 	// tombstone. A presented token found here is reuse, unless it was rotated
@@ -166,7 +180,10 @@ type MemoryStorage struct {
 
 	// pkceRequests maps code signature -> Requester containing the PKCE challenge.
 	// Validated during token exchange per RFC 7636.
-	pkceRequests map[string]*timedEntry[fosite.Requester]
+	pkceRequests map[string]*timedEntry[oauth2.Requester]
+
+	// pkceChallenges tracks used PKCE code_challenge values per client per RFC 9700 §2.1.1.
+	pkceChallenges map[pkceChallengeKey]time.Time
 
 	// upstreamTokens maps (sessionID, providerName) -> timedEntry for multi-provider support.
 	upstreamTokens map[upstreamKey]*timedEntry[*UpstreamTokens]
@@ -200,8 +217,8 @@ type MemoryStorage struct {
 	// Kept separate from authCodes to return the Requester with ErrInvalidatedAuthorizeCode.
 	invalidatedCodes map[string]*timedEntry[bool]
 
-	// clientAssertionJWTs tracks JTIs to prevent JWT replay attacks per RFC 7523.
-	clientAssertionJWTs map[string]time.Time
+	// clientAssertionJWTs tracks JTIs per client to prevent JWT replay attacks per RFC 7523.
+	clientAssertionJWTs map[clientAssertionKey]time.Time
 
 	// assertionJWTs tracks consumed assertion JWTs by purpose, issuer, and JTI.
 	assertionJWTs map[assertionJWTKey]time.Time
@@ -287,13 +304,14 @@ func WithMaxDCRClients(n int) MemoryStorageOption {
 // and starts the background cleanup goroutine.
 func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 	s := &MemoryStorage{
-		clients:                    make(map[string]fosite.Client),
-		authCodes:                  make(map[string]*timedEntry[fosite.Requester]),
-		accessTokens:               make(map[string]*timedEntry[fosite.Requester]),
-		refreshTokens:              make(map[string]*timedEntry[fosite.Requester]),
+		clients:                    make(map[string]oauth2.Client),
+		authCodes:                  make(map[string]*timedEntry[oauth2.Requester]),
+		accessTokens:               make(map[string]*timedEntry[oauth2.Requester]),
+		refreshTokens:              make(map[string]*timedEntry[oauth2.Requester]),
 		rotatedRefreshTokens:       make(map[string]*timedEntry[rotatedRefreshToken]),
 		revokedGrants:              make(map[string]time.Time),
-		pkceRequests:               make(map[string]*timedEntry[fosite.Requester]),
+		pkceRequests:               make(map[string]*timedEntry[oauth2.Requester]),
+		pkceChallenges:             make(map[pkceChallengeKey]time.Time),
 		upstreamTokens:             make(map[upstreamKey]*timedEntry[*UpstreamTokens]),
 		pendingAuthorizations:      make(map[string]*timedEntry[*PendingAuthorization]),
 		consentSessions:            make(map[string]*timedEntry[*ConsentSession]),
@@ -303,7 +321,7 @@ func NewMemoryStorage(opts ...MemoryStorageOption) *MemoryStorage {
 		pendingDeviceLogins:        make(map[string]*timedEntry[*PendingDeviceLogin]),
 		pendingDeviceConfirmations: make(map[string]*timedEntry[*PendingDeviceConfirmation]),
 		invalidatedCodes:           make(map[string]*timedEntry[bool]),
-		clientAssertionJWTs:        make(map[string]time.Time),
+		clientAssertionJWTs:        make(map[clientAssertionKey]time.Time),
 		assertionJWTs:              make(map[assertionJWTKey]time.Time),
 		exchangeGrants:             make(map[string]*ExchangeGrant),
 		exchangeGrantJTIs:          make(map[assertionJWTKey]exchangeGrantMarker),
@@ -473,10 +491,17 @@ func (s *MemoryStorage) cleanupExpired() {
 		}
 	}
 
-	var expiredJWTs []string
+	var expiredJWTs []clientAssertionKey
 	for k, v := range s.clientAssertionJWTs {
 		if now.After(v) {
 			expiredJWTs = append(expiredJWTs, k)
+		}
+	}
+
+	var expiredPKCEChallenges []pkceChallengeKey
+	for k, v := range s.pkceChallenges {
+		if now.After(v) {
+			expiredPKCEChallenges = append(expiredPKCEChallenges, k)
 		}
 	}
 
@@ -522,6 +547,7 @@ func (s *MemoryStorage) cleanupExpired() {
 		len(expiredRefreshTokens) == 0 &&
 		len(expiredRotatedRefreshTokens) == 0 &&
 		len(expiredPKCERequests) == 0 &&
+		len(expiredPKCEChallenges) == 0 &&
 		len(expiredUpstreamTokens) == 0 &&
 		len(expiredPendingAuthorizations) == 0 &&
 		len(expiredConsentSessions) == 0 &&
@@ -577,6 +603,12 @@ func (s *MemoryStorage) cleanupExpired() {
 
 	for _, k := range expiredPKCERequests {
 		delete(s.pkceRequests, k)
+	}
+
+	for _, k := range expiredPKCEChallenges {
+		if exp, ok := s.pkceChallenges[k]; ok && now.After(exp) {
+			delete(s.pkceChallenges, k)
+		}
 	}
 
 	for _, k := range expiredUpstreamTokens {
@@ -638,7 +670,7 @@ func (s *MemoryStorage) cleanupExpired() {
 
 // snapshotRequester copies request-owned data while retaining the concrete client reference.
 // GetID may initialize an empty ID on the caller's Request during creation.
-func snapshotRequester(request fosite.Requester) *fosite.Request {
+func snapshotRequester(request oauth2.Requester) *oauth2.Request {
 	form := request.GetRequestForm()
 	var formCopy url.Values
 	if form != nil {
@@ -648,7 +680,7 @@ func snapshotRequester(request fosite.Requester) *fosite.Request {
 		}
 	}
 
-	snapshot := &fosite.Request{
+	snapshot := &oauth2.Request{
 		ID:                request.GetID(),
 		RequestedAt:       request.GetRequestedAt(),
 		Client:            request.GetClient(),
@@ -656,15 +688,17 @@ func snapshotRequester(request fosite.Requester) *fosite.Request {
 		GrantedScope:      slices.Clone(request.GetGrantedScopes()),
 		RequestedAudience: slices.Clone(request.GetRequestedAudience()),
 		GrantedAudience:   slices.Clone(request.GetGrantedAudience()),
+		RequestedResource: slices.Clone(request.GetRequestedResource()),
+		GrantedResource:   slices.Clone(request.GetGrantedResource()),
 		Form:              formCopy,
 	}
 	if session := request.GetSession(); session != nil {
 		snapshot.Session = session.Clone()
 	}
-	if langContext, ok := request.(fosite.G11NContext); ok {
+	if langContext, ok := request.(oauth2.G11NContext); ok {
 		snapshot.Lang = langContext.GetLang()
 	}
-	// Requester implementations other than fosite.Request may return an empty ID.
+	// Requester implementations other than oauth2.Request may return an empty ID.
 	// Initialize the copy before publishing it so Get never writes under RLock.
 	snapshot.GetID()
 	return snapshot
@@ -677,7 +711,7 @@ func snapshotRequester(request fosite.Requester) *fosite.Request {
 // (AccessToken, RefreshToken, AuthorizeCode) have different lifetimes, and Session
 // stores per-token-type expiration. The Session is the natural container for token
 // metadata, while Requester holds the full authorization context.
-func getExpirationFromRequester(request fosite.Requester, tokenType fosite.TokenType, defaultTTL time.Duration) time.Time {
+func getExpirationFromRequester(request oauth2.Requester, tokenType oauth2.TokenType, defaultTTL time.Duration) time.Time {
 	if request == nil {
 		return time.Now().Add(defaultTTL)
 	}
@@ -700,7 +734,7 @@ func getExpirationFromRequester(request fosite.Requester, tokenType fosite.Token
 // regardless of the new client's origin. /oauth/register is unauthenticated,
 // so this must never clobber an existing client; operator-declared clients
 // reconcile through ReconcileConfiguredClient instead.
-func (s *MemoryStorage) RegisterClient(_ context.Context, client fosite.Client) error {
+func (s *MemoryStorage) RegisterClient(_ context.Context, client oauth2.Client) error {
 	id := client.GetID()
 	if registration.IsConfigured(client) {
 		return fmt.Errorf("client %q must not carry the configured stamp; use ReconcileConfiguredClient", id)
@@ -738,7 +772,7 @@ func (s *MemoryStorage) RegisterClient(_ context.Context, client fosite.Client) 
 // against the DCR cap is refused, so this path cannot bypass the cap. A new
 // CIMD row beyond maxCIMDClients is refused with a *ClientCapacityError;
 // replacing an existing one always succeeds.
-func (s *MemoryStorage) UpsertDCRIssuedClient(_ context.Context, client fosite.Client) error {
+func (s *MemoryStorage) UpsertDCRIssuedClient(_ context.Context, client oauth2.Client) error {
 	if !registration.DCRIssued(client) {
 		return fmt.Errorf("client %q must carry the DCR-issued marker to use UpsertDCRIssuedClient", client.GetID())
 	}
@@ -772,7 +806,7 @@ func (s *MemoryStorage) UpsertDCRIssuedClient(_ context.Context, client fosite.C
 // ConfiguredClientConflict refuses (or the record is DCR-issued), in which
 // case it returns ErrAlreadyExists. See the ClientRegistry interface doc for
 // the full contract.
-func (s *MemoryStorage) ReconcileConfiguredClient(_ context.Context, client fosite.Client) error {
+func (s *MemoryStorage) ReconcileConfiguredClient(_ context.Context, client oauth2.Client) error {
 	if registration.DCRIssued(client) {
 		return fmt.Errorf("configured client %q must not carry the DCR-issued marker", client.GetID())
 	}
@@ -798,7 +832,7 @@ func (s *MemoryStorage) ReconcileConfiguredClient(_ context.Context, client fosi
 // fingerprints of the row it replaced, or replaced=false when it created a
 // new row. The caller logs the replacement after the lock is released.
 func (s *MemoryStorage) reconcileConfiguredClientLocked(
-	id string, client fosite.Client,
+	id string, client oauth2.Client,
 ) (existingFP, incomingFP ClientFingerprint, replaced bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -829,7 +863,7 @@ func (s *MemoryStorage) reconcileConfiguredClientLocked(
 
 // liveClientLocked returns the client stored at id, or false when there is
 // none or it has expired. Callers must hold s.mu.
-func (s *MemoryStorage) liveClientLocked(id string, now time.Time) (fosite.Client, bool) {
+func (s *MemoryStorage) liveClientLocked(id string, now time.Time) (oauth2.Client, bool) {
 	client, ok := s.clients[id]
 	if !ok {
 		return nil, false
@@ -851,7 +885,7 @@ func (s *MemoryStorage) clientExpiryLocked(id string) (time.Time, bool) {
 }
 
 // expiryMapFor returns the expiry map a DCR-issued client belongs in.
-func (s *MemoryStorage) expiryMapFor(client fosite.Client) map[string]time.Time {
+func (s *MemoryStorage) expiryMapFor(client oauth2.Client) map[string]time.Time {
 	if CountsTowardDCRCap(client) {
 		return s.dcrClientExpiry
 	}
@@ -860,7 +894,7 @@ func (s *MemoryStorage) expiryMapFor(client fosite.Client) map[string]time.Time 
 
 // putExpiringClientLocked stores a DCR-issued client at id, expiring at
 // expiry. Callers must hold s.mu for writing.
-func (s *MemoryStorage) putExpiringClientLocked(id string, client fosite.Client, expiry time.Time) {
+func (s *MemoryStorage) putExpiringClientLocked(id string, client oauth2.Client, expiry time.Time) {
 	s.clients[id] = client
 	delete(s.dcrClientExpiry, id)
 	delete(s.cimdClientExpiry, id)
@@ -871,7 +905,7 @@ func (s *MemoryStorage) putExpiringClientLocked(id string, client fosite.Client,
 // putPermanentClientLocked stores a client without the DCR-issued marker at
 // id; it never expires. It clears the configured stamp; the caller sets it
 // afterwards when the write is a reconcile. Callers must hold s.mu for writing.
-func (s *MemoryStorage) putPermanentClientLocked(id string, client fosite.Client) {
+func (s *MemoryStorage) putPermanentClientLocked(id string, client oauth2.Client) {
 	s.clients[id] = client
 	delete(s.dcrClientExpiry, id)
 	delete(s.cimdClientExpiry, id)
@@ -911,7 +945,7 @@ func (s *MemoryStorage) CountDCRClients(_ context.Context) (int64, error) {
 // signal RedisStorage.RenewClientTTL uses. A pre-provisioned client never
 // expires, so it needs no renewal. A client that is absent or expired stays
 // absent, matching RedisStorage's PEXPIRE no-op on a missing key.
-func (s *MemoryStorage) RenewClientTTL(_ context.Context, client fosite.Client) error {
+func (s *MemoryStorage) RenewClientTTL(_ context.Context, client oauth2.Client) error {
 	if client == nil || !registration.DCRIssued(client) {
 		return nil
 	}
@@ -934,7 +968,7 @@ func (s *MemoryStorage) RenewClientTTL(_ context.Context, client fosite.Client) 
 // -----------------------
 
 // GetClient loads the client by its ID or returns an error if the client does not exist.
-func (s *MemoryStorage) GetClient(_ context.Context, id string) (fosite.Client, error) {
+func (s *MemoryStorage) GetClient(_ context.Context, id string) (oauth2.Client, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -946,7 +980,7 @@ func (s *MemoryStorage) GetClient(_ context.Context, id string) (fosite.Client, 
 	if dcrErr := registration.ValidatePrivateKeyJWTClientKeys(client); dcrErr != nil {
 		slog.Debug("rejecting client whose signing keys no longer meet server policy",
 			"client_id", id, "reason", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
+		return nil, oauth2.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
 	}
 	if _, stamped := s.configured[id]; stamped && !IsReservedPlaceholder(client) {
 		marked, ok := registration.MarkConfigured(client)
@@ -966,26 +1000,47 @@ func (s *MemoryStorage) GetClient(_ context.Context, id string) (fosite.Client, 
 // or, worse, permanently reserved.
 const AssertionReservationTTL = 30 * time.Second
 
+// CreateClient, UpdateClient, and DeleteClient implement oauth2.ClientRegistrationManager.
+// ToolHive manages client persistence through RegisterClient, UpsertDCRIssuedClient,
+// and ReconcileConfiguredClient rather than the provider's RFC 7591/7592 handlers.
+
+// CreateClient is unsupported; returns oauth2.ErrNotFound.
+func (*MemoryStorage) CreateClient(_ context.Context, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+// UpdateClient is unsupported; returns oauth2.ErrNotFound.
+func (*MemoryStorage) UpdateClient(_ context.Context, _ string, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+// DeleteClient is unsupported; returns oauth2.ErrNotFound.
+func (*MemoryStorage) DeleteClient(_ context.Context, _ string) error {
+	return oauth2.ErrNotFound
+}
+
 // ClientAssertionJWTValid atomically reserves jti for a short window,
-// returning fosite.ErrJTIKnown if it is already reserved or was previously
+// returning oauth2.ErrJTIKnown if it is already reserved or was previously
 // consumed and not yet expired. This is the only atomic checkpoint in
-// fosite's two-call client-assertion replay protocol (Valid, then
+// the provider's two-call client-assertion replay protocol (Valid, then
 // SetClientAssertionJWT with the real expiry once the rest of the assertion
 // has been validated) — without it, two concurrent requests presenting the
 // same assertion could both observe jti as unused before either recorded it.
-// jti length is bounded here too, before it's ever stored, since fosite
+// jti length is bounded here too, before it's ever stored, since the provider
 // hands it to us before parsing exp.
-func (s *MemoryStorage) ClientAssertionJWTValid(_ context.Context, jti string) error {
+func (s *MemoryStorage) ClientAssertionJWTValid(_ context.Context, clientID, jti string) error {
 	if len(jti) > server.MaxAssertionJTILength {
 		return fmt.Errorf("jti exceeds maximum length of %d bytes", server.MaxAssertionJTILength)
 	}
+
+	key := clientAssertionKey{clientID: clientID, jti: jti}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	if exp, ok := s.clientAssertionJWTs[jti]; ok && now.Before(exp) {
-		return fosite.ErrJTIKnown
+	if exp, ok := s.clientAssertionJWTs[key]; ok && now.Before(exp) {
+		return oauth2.ErrJTIKnown
 	}
 
 	// Clean up expired JTIs while the lock is already held.
@@ -995,7 +1050,7 @@ func (s *MemoryStorage) ClientAssertionJWTValid(_ context.Context, jti string) e
 		}
 	}
 
-	s.clientAssertionJWTs[jti] = now.Add(AssertionReservationTTL)
+	s.clientAssertionJWTs[key] = now.Add(AssertionReservationTTL)
 	return nil
 }
 
@@ -1009,7 +1064,7 @@ func (s *MemoryStorage) ClientAssertionJWTValid(_ context.Context, jti string) e
 // a deadline decades out and growing this map indefinitely. Unconditional
 // overwrite, not a fresh atomic check: only the caller that already won
 // ClientAssertionJWTValid's reservation reaches this call.
-func (s *MemoryStorage) SetClientAssertionJWT(_ context.Context, jti string, deadline time.Time) error {
+func (s *MemoryStorage) SetClientAssertionJWT(_ context.Context, clientID, jti string, deadline time.Time) error {
 	if err := server.ValidateClientAssertionMarkerDeadline(deadline, time.Now()); err != nil {
 		return err
 	}
@@ -1017,7 +1072,7 @@ func (s *MemoryStorage) SetClientAssertionJWT(_ context.Context, jti string, dea
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.clientAssertionJWTs[jti] = deadline
+	s.clientAssertionJWTs[clientAssertionKey{clientID: clientID, jti: jti}] = deadline
 	return nil
 }
 
@@ -1037,7 +1092,7 @@ func (s *MemoryStorage) ConsumeAssertionJWT(_ context.Context, purpose, issuer, 
 
 	if storedExp, ok := s.assertionJWTs[key]; ok {
 		if storedExp.After(now) {
-			return fosite.ErrJTIKnown
+			return oauth2.ErrJTIKnown
 		}
 		delete(s.assertionJWTs, key)
 	}
@@ -1091,7 +1146,7 @@ func (s *MemoryStorage) CreateExchangeGrant(_ context.Context, g *ExchangeGrant)
 	if g.SourceJTI != "" {
 		key = assertionJWTKey{purpose: ExchangeGrantAssertionPurpose, issuer: g.SourceIssuer, jti: g.SourceJTI}
 		if m, ok := s.exchangeGrantJTIs[key]; ok && !now.After(m.expiresAt) {
-			return fosite.ErrJTIKnown
+			return oauth2.ErrJTIKnown
 		}
 	}
 
@@ -1145,12 +1200,12 @@ func (s *MemoryStorage) RevokeExchangeGrant(_ context.Context, signature string,
 // -----------------------
 
 // CreateAuthorizeCodeSession stores the authorization request for a given authorization code.
-func (s *MemoryStorage) CreateAuthorizeCodeSession(_ context.Context, code string, request fosite.Requester) error {
+func (s *MemoryStorage) CreateAuthorizeCodeSession(_ context.Context, code string, request oauth2.Requester) error {
 	if code == "" {
-		return fosite.ErrInvalidRequest.WithHint("authorization code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("authorization code cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -1158,9 +1213,9 @@ func (s *MemoryStorage) CreateAuthorizeCodeSession(_ context.Context, code strin
 
 	now := time.Now()
 	stored := snapshotRequester(request)
-	expiresAt := getExpirationFromRequester(stored, fosite.AuthorizeCode, DefaultAuthCodeTTL)
+	expiresAt := getExpirationFromRequester(stored, oauth2.AuthorizeCode, DefaultAuthCodeTTL)
 
-	s.authCodes[code] = &timedEntry[fosite.Requester]{
+	s.authCodes[code] = &timedEntry[oauth2.Requester]{
 		value:     stored,
 		createdAt: now,
 		expiresAt: expiresAt,
@@ -1170,9 +1225,9 @@ func (s *MemoryStorage) CreateAuthorizeCodeSession(_ context.Context, code strin
 
 // GetAuthorizeCodeSession retrieves the authorization request for a given code.
 // If the authorization code has been invalidated, it returns ErrInvalidatedAuthorizeCode
-// along with the request (as required by fosite). Expired codes are rejected
+// along with the request (as required by the provider). Expired codes are rejected
 // with a not-found error, after the invalidation check so reuse is still detected.
-func (s *MemoryStorage) GetAuthorizeCodeSession(_ context.Context, code string, _ fosite.Session) (fosite.Requester, error) {
+func (s *MemoryStorage) GetAuthorizeCodeSession(_ context.Context, code string, _ oauth2.Session) (oauth2.Requester, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1184,8 +1239,8 @@ func (s *MemoryStorage) GetAuthorizeCodeSession(_ context.Context, code string, 
 
 	// Check if the code has been invalidated
 	if s.invalidatedCodes[code] != nil {
-		// Must return the request along with the error as per fosite documentation
-		return snapshotRequester(entry.value), fosite.ErrInvalidatedAuthorizeCode
+		// Must return the request along with the error as per provider documentation
+		return snapshotRequester(entry.value), oauth2.ErrInvalidatedAuthorizeCode
 	}
 
 	if time.Now().After(entry.expiresAt) {
@@ -1221,12 +1276,12 @@ func (s *MemoryStorage) InvalidateAuthorizeCodeSession(_ context.Context, code s
 // -----------------------
 
 // CreateAccessTokenSession stores the access token session.
-func (s *MemoryStorage) CreateAccessTokenSession(_ context.Context, signature string, request fosite.Requester) error {
+func (s *MemoryStorage) CreateAccessTokenSession(_ context.Context, signature string, request oauth2.Requester) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("access token signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("access token signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -1234,9 +1289,9 @@ func (s *MemoryStorage) CreateAccessTokenSession(_ context.Context, signature st
 
 	now := time.Now()
 	stored := snapshotRequester(request)
-	expiresAt := getExpirationFromRequester(stored, fosite.AccessToken, DefaultAccessTokenTTL)
+	expiresAt := getExpirationFromRequester(stored, oauth2.AccessToken, DefaultAccessTokenTTL)
 
-	s.accessTokens[signature] = &timedEntry[fosite.Requester]{
+	s.accessTokens[signature] = &timedEntry[oauth2.Requester]{
 		value:     stored,
 		createdAt: now,
 		expiresAt: expiresAt,
@@ -1249,7 +1304,7 @@ func (s *MemoryStorage) CreateAccessTokenSession(_ context.Context, signature st
 // The session parameter is a prototype for deserialization in persistent backends.
 // Our in-memory implementation ignores it because it snapshots Requesters in memory.
 // A persistent backend may instead use it to choose a deserialization type.
-func (s *MemoryStorage) GetAccessTokenSession(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+func (s *MemoryStorage) GetAccessTokenSession(_ context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1281,12 +1336,12 @@ func (s *MemoryStorage) DeleteAccessTokenSession(_ context.Context, signature st
 // The accessSignature parameter is used to link the refresh token to its access token.
 // TODO: Store the accessSignature in a refreshToAccess map to enable direct lookup
 // during token rotation instead of O(n) scan by request ID in RotateRefreshToken.
-func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature string, _ string, request fosite.Requester) error {
+func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature string, _ string, request oauth2.Requester) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -1294,9 +1349,9 @@ func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature s
 
 	now := time.Now()
 	stored := snapshotRequester(request)
-	expiresAt := getExpirationFromRequester(stored, fosite.RefreshToken, DefaultRefreshTokenTTL)
+	expiresAt := getExpirationFromRequester(stored, oauth2.RefreshToken, DefaultRefreshTokenTTL)
 
-	s.refreshTokens[signature] = &timedEntry[fosite.Requester]{
+	s.refreshTokens[signature] = &timedEntry[oauth2.Requester]{
 		value:     stored,
 		createdAt: now,
 		expiresAt: expiresAt,
@@ -1304,27 +1359,51 @@ func (s *MemoryStorage) CreateRefreshTokenSession(_ context.Context, signature s
 	return nil
 }
 
+// UpdateRefreshTokenSession replaces the stored request for an active refresh token.
+func (s *MemoryStorage) UpdateRefreshTokenSession(_ context.Context, signature string, request oauth2.Requester) error {
+	if signature == "" {
+		return oauth2.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
+	}
+	if request == nil {
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.refreshTokens[signature]
+	if !ok {
+		return NotFoundRFC6749Error("Refresh token not found")
+	}
+
+	stored := snapshotRequester(request)
+	entry.value = stored
+	entry.expiresAt = getExpirationFromRequester(stored, oauth2.RefreshToken, DefaultRefreshTokenTTL)
+	return nil
+}
+
 // GetRefreshTokenSession retrieves the refresh token session by its signature.
 //
-// A live token whose grant is marked revoked is reported as inactive, so fosite
-// deletes it and revokes the grant again. A rotated token is answered in one of
+// A live token whose grant is marked revoked is reported as inactive, so the
+// provider revokes the grant again. A rotated token is answered in one of
 // two ways. Within RecentRotationWindow of its rotation it is reported as not
 // found, as before rotation tombstones existed. After that it is reported as
-// reuse: a requester carrying only the request ID is returned together with
-// fosite.ErrInactiveToken, so fosite revokes the grant.
-func (s *MemoryStorage) GetRefreshTokenSession(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+// reuse: a requester carrying the request ID and client ID is returned together
+// with oauth2.ErrInactiveToken, so the provider revokes the grant.
+func (s *MemoryStorage) GetRefreshTokenSession(_ context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	s.mu.RLock()
 
 	if entry, ok := s.refreshTokens[signature]; ok {
 		if id := entry.value.GetID(); id != "" {
 			if expiresAt, revoked := s.revokedGrants[id]; revoked && !s.now().After(expiresAt) {
 				attrs := []any{"request_id", id}
-				if c := entry.value.GetClient(); c != nil {
-					attrs = append(attrs, "client_id", c.GetID())
+				client := entry.value.GetClient()
+				if client != nil {
+					attrs = append(attrs, "client_id", client.GetID())
 				}
 				s.mu.RUnlock()
 				slog.Warn("refresh token of a revoked grant refused", attrs...)
-				return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+				return &oauth2.Request{ID: id, Client: client}, oauth2.ErrInactiveToken
 			}
 		}
 		defer s.mu.RUnlock()
@@ -1338,7 +1417,10 @@ func (s *MemoryStorage) GetRefreshTokenSession(_ context.Context, signature stri
 			if tomb.value.requestID == "" {
 				return nil, errors.New("rotated refresh token record has no request ID")
 			}
-			return &fosite.Request{ID: tomb.value.requestID}, fosite.ErrInactiveToken
+			return &oauth2.Request{
+				ID:     tomb.value.requestID,
+				Client: &oauth2.DefaultClient{ID: tomb.value.clientID},
+			}, oauth2.ErrInactiveToken
 		}
 	}
 
@@ -1398,7 +1480,7 @@ func (s *MemoryStorage) RotateRefreshToken(_ context.Context, requestID string, 
 
 	entry, ok := s.refreshTokens[refreshTokenSignature]
 	if !ok {
-		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+		return fmt.Errorf("refresh token already rotated or revoked: %w", oauth2.ErrSerializationFailure)
 	}
 
 	var clientID string
@@ -1470,6 +1552,17 @@ func (s *MemoryStorage) RevokeRefreshToken(_ context.Context, requestID string) 
 		}
 	}
 
+	// Mark the grant revoked so any racing successor token created by another
+	// worker or replica is refused on first use. Authelia's
+	// RevokeRefreshTokenFamily revokes via RevokeRefreshToken directly without
+	// calling DeleteRefreshTokenSession on the replayed tombstone.
+	if requestID != "" {
+		now := s.now()
+		if exp, marked := s.revokedGrants[requestID]; !marked || now.After(exp) {
+			s.revokedGrants[requestID] = now.Add(RevokedGrantTTL)
+		}
+	}
+
 	return nil
 }
 
@@ -1485,22 +1578,22 @@ func (s *MemoryStorage) RevokeRefreshTokenMaybeGracePeriod(ctx context.Context, 
 // -----------------------
 
 // CreatePKCERequestSession stores the PKCE request session.
-func (s *MemoryStorage) CreatePKCERequestSession(_ context.Context, signature string, request fosite.Requester) error {
+func (s *MemoryStorage) CreatePKCERequestSession(_ context.Context, signature string, request oauth2.Requester) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("PKCE signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("PKCE signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
+	now := s.now()
 	stored := snapshotRequester(request)
-	expiresAt := getExpirationFromRequester(stored, fosite.AuthorizeCode, DefaultPKCETTL)
+	expiresAt := getExpirationFromRequester(stored, oauth2.AuthorizeCode, DefaultPKCETTL)
 
-	s.pkceRequests[signature] = &timedEntry[fosite.Requester]{
+	s.pkceRequests[signature] = &timedEntry[oauth2.Requester]{
 		value:     stored,
 		createdAt: now,
 		expiresAt: expiresAt,
@@ -1509,7 +1602,7 @@ func (s *MemoryStorage) CreatePKCERequestSession(_ context.Context, signature st
 }
 
 // GetPKCERequestSession retrieves the PKCE request session by its signature.
-func (s *MemoryStorage) GetPKCERequestSession(_ context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+func (s *MemoryStorage) GetPKCERequestSession(_ context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1533,6 +1626,23 @@ func (s *MemoryStorage) DeletePKCERequestSession(_ context.Context, signature st
 	return nil
 }
 
+// SetPKCEChallengeUsed atomically records that clientID used challenge until expiresAt
+// per RFC 9700 §2.1.1, returning oauth2.ErrPKCEChallengeReused if an unexpired record
+// already exists for that (clientID, challenge) pair.
+func (s *MemoryStorage) SetPKCEChallengeUsed(_ context.Context, clientID, challenge string, expiresAt time.Time) error {
+	key := pkceChallengeKey{clientID: clientID, challenge: challenge}
+	now := s.now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if exp, ok := s.pkceChallenges[key]; ok && exp.After(now) {
+		return oauth2.ErrPKCEChallengeReused
+	}
+	s.pkceChallenges[key] = expiresAt
+	return nil
+}
+
 // -----------------------
 // Upstream Token Storage
 // -----------------------
@@ -1541,10 +1651,10 @@ func (s *MemoryStorage) DeletePKCERequestSession(_ context.Context, signature st
 // coordination of a logical upstream-token row.
 func (*MemoryStorage) ResolveUpstreamTokenRowID(_ context.Context, sessionID, providerName string) (UpstreamTokenRowID, error) {
 	if sessionID == "" {
-		return "", fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return "", oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return "", fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return "", oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 	return NewUpstreamTokenRowID(sessionID, providerName), nil
 }
@@ -1553,10 +1663,10 @@ func (*MemoryStorage) ResolveUpstreamTokenRowID(_ context.Context, sessionID, pr
 // A defensive copy is made to prevent aliasing issues.
 func (s *MemoryStorage) StoreUpstreamTokens(_ context.Context, sessionID, providerName string, tokens *UpstreamTokens) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	s.mu.Lock()
@@ -1575,10 +1685,10 @@ func (s *MemoryStorage) CompareAndSwapUpstreamTokens(
 	_ context.Context, sessionID, providerName, expectedRefreshToken string, tokens *UpstreamTokens,
 ) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	s.mu.Lock()
@@ -1646,10 +1756,10 @@ func cloneUpstreamTokens(t *UpstreamTokens) *UpstreamTokens {
 // Returns a defensive copy to prevent aliasing issues.
 func (s *MemoryStorage) GetUpstreamTokens(_ context.Context, sessionID, providerName string) (*UpstreamTokens, error) {
 	if sessionID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	s.mu.RLock()
@@ -1720,10 +1830,10 @@ func (s *MemoryStorage) DeleteUpstreamTokens(_ context.Context, sessionID string
 // leaving sibling providers' rows intact. Absent row returns nil (not ErrNotFound).
 func (s *MemoryStorage) DeleteUpstreamTokensForProvider(_ context.Context, sessionID, providerName string) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	s.mu.Lock()
@@ -1757,10 +1867,10 @@ func compareExpiry(a, b time.Time) int {
 // See the interface declaration in types.go for the full contract.
 func (s *MemoryStorage) GetLatestUpstreamTokensForUser(_ context.Context, userID, providerID string) (*UpstreamTokens, error) {
 	if userID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("user ID cannot be empty")
 	}
 	if providerID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("provider ID cannot be empty")
 	}
 
 	s.mu.RLock()
@@ -1792,10 +1902,10 @@ func (s *MemoryStorage) GetLatestUpstreamTokensForUser(_ context.Context, userID
 // the upstream IDP callback.
 func (s *MemoryStorage) StorePendingAuthorization(_ context.Context, state string, pending *PendingAuthorization) error {
 	if state == "" {
-		return fosite.ErrInvalidRequest.WithHint("state cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("state cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending authorization cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending authorization cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -1923,10 +2033,10 @@ func (s *MemoryStorage) DeletePendingAuthorization(_ context.Context, state stri
 // callback.
 func (s *MemoryStorage) StorePendingDeviceLogin(_ context.Context, state string, pending *PendingDeviceLogin) error {
 	if state == "" {
-		return fosite.ErrInvalidRequest.WithHint("state cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("state cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending device login cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending device login cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -2001,10 +2111,10 @@ func (s *MemoryStorage) StorePendingDeviceConfirmation(
 	_ context.Context, token string, pending *PendingDeviceConfirmation,
 ) error {
 	if token == "" {
-		return fosite.ErrInvalidRequest.WithHint("token cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("token cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending device confirmation cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending device confirmation cannot be nil")
 	}
 
 	s.mu.Lock()
@@ -2117,16 +2227,16 @@ func (s *MemoryStorage) getUnexpiredDeviceRequestEntry(deviceCode string) (*time
 // DeviceCode and UserCode.
 func (s *MemoryStorage) StoreDeviceRequest(_ context.Context, device *DeviceRequest) error {
 	if device == nil {
-		return fosite.ErrInvalidRequest.WithHint("device request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("device request cannot be nil")
 	}
 	if device.DeviceCode == "" {
-		return fosite.ErrInvalidRequest.WithHint("device code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("device code cannot be empty")
 	}
 	if device.UserCode == "" {
-		return fosite.ErrInvalidRequest.WithHint("user code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("user code cannot be empty")
 	}
 	if device.Status != DeviceRequestStatusPending {
-		return fosite.ErrInvalidRequest.WithHint("device request must be created with pending status")
+		return oauth2.ErrInvalidRequest.WithHint("device request must be created with pending status")
 	}
 
 	s.mu.Lock()
@@ -2264,10 +2374,10 @@ func providerIdentityKey(providerID, providerSubject string) string {
 // Returns ErrAlreadyExists if a user with the same ID already exists.
 func (s *MemoryStorage) CreateUser(_ context.Context, user *User) error {
 	if user == nil {
-		return fosite.ErrInvalidRequest.WithHint("user cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("user cannot be nil")
 	}
 	if user.ID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("user ID cannot be empty")
 	}
 
 	s.mu.Lock()

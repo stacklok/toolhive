@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -150,10 +150,10 @@ func guardUserCtx() context.Context {
 	return serveridentity.WithCanonicalUser(context.Background(), guardUserID)
 }
 
-func guardRequestFor(subject, tsid string) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(session.New(subject, tsid, testClientID, session.UserClaims{}))
+func guardRequestFor(subject, tsid string) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(session.New(subject, tsid, testClientID, session.UserClaims{}))
 	req.GrantTypes = []string{"refresh_token"}
-	req.Client = &fosite.DefaultClient{ID: testClientID}
+	req.Client = &oauth2.DefaultClient{ID: testClientID}
 	req.SetID(guardTestRequestID)
 	return req
 }
@@ -471,7 +471,7 @@ func runUserKeyedGuardCase(t *testing.T, warns *warnRecorder, tt userKeyedGuardC
 	}
 
 	if tt.wantRefuse {
-		require.ErrorIs(t, handleErr, fosite.ErrInvalidGrant)
+		require.ErrorIs(t, handleErr, oauth2.ErrInvalidGrant)
 	} else {
 		require.NoError(t, handleErr)
 	}
@@ -613,7 +613,7 @@ func TestUserKeyedUpstreamRefreshGuard_Storage(t *testing.T) {
 
 			err = guard.HandleTokenEndpointRequest(context.Background(), guardRequestFor(guardUserID, tt.tsid))
 			if tt.wantRefuse {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+				require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
 			} else {
 				require.NoError(t, err)
 			}
@@ -826,7 +826,7 @@ type userKeyedRememberedEnv struct {
 	wrapper   *storage.UserKeyedUpstreamStorage
 	idp       *countingIdP
 	refresher *upstreamTokenRefresher
-	req       *fosite.AccessRequest
+	req       *oauth2.AccessRequest
 }
 
 func newUserKeyedRememberedEnv(t *testing.T) *userKeyedRememberedEnv {
@@ -947,7 +947,7 @@ func TestUserKeyedUpstreamRefreshGuard_RememberedRejection(t *testing.T) {
 			}
 			assert.Equal(t, callsBefore+int32(tt.wantIdPCalls), env.idp.calls.Load(), "calls that reach the IdP")
 			if tt.wantRefuse {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+				require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
 				assert.True(t, env.revoked(t), "a rejection the IdP just gave revokes the refresh token")
 			} else {
 				require.NoError(t, err)

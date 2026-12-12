@@ -30,6 +30,22 @@ func redisAssertionJWTKey(prefix, purpose, issuer, jti string) string {
 	return fmt.Sprintf("%s%s:%x", prefix, storage.KeyTypeAssertionJWT, digest)
 }
 
+// redisClientAssertionJWTKey returns the client-scoped replay key for a
+// private_key_jwt client assertion JTI (RFC 7519 §4.1.7, RFC 7521 §5.2).
+func redisClientAssertionJWTKey(prefix, clientID, jti string) string {
+	tuple := fmt.Sprintf("%d:%s%d:%s", len(clientID), clientID, len(jti), jti)
+	digest := sha256.Sum256([]byte(tuple))
+	return fmt.Sprintf("%s%s:%x", prefix, storage.KeyTypeJWT, digest)
+}
+
+// redisPKCEChallengeKey returns the client-scoped replay key for a PKCE
+// code_challenge (RFC 9700 §2.1.1).
+func redisPKCEChallengeKey(prefix, clientID, challenge string) string {
+	tuple := fmt.Sprintf("%d:%s%d:%s", len(clientID), clientID, len(challenge), challenge)
+	digest := sha256.Sum256([]byte(tuple))
+	return fmt.Sprintf("%s%s:%x", prefix, storage.KeyTypePKCEChallenge, digest)
+}
+
 // redisProviderKey generates a Redis key for provider identities.
 // Uses length-prefixed format to handle colons in provider IDs/subjects.
 func redisProviderKey(prefix, providerID, providerSubject string) string {

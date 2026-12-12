@@ -30,9 +30,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
@@ -1283,11 +1283,11 @@ func TestEmbeddedAuthServerConsentOptionConstructors(t *testing.T) {
 		ctx := context.Background()
 		baseStorage := storage.NewMemoryStorage()
 		t.Cleanup(func() { require.NoError(t, baseStorage.Close()) })
-		client := &fosite.DefaultClient{
+		client := &oauth2.DefaultClient{
 			ID:            "exempt-client",
-			Secret:        []byte("test-secret"),
-			GrantTypes:    fosite.Arguments{"authorization_code"},
-			ResponseTypes: fosite.Arguments{"code"},
+			ClientSecret:  oauth2.NewPlainTextClientSecret("test-secret"),
+			GrantTypes:    oauth2.Arguments{"authorization_code"},
+			ResponseTypes: oauth2.Arguments{"code"},
 			RedirectURIs:  []string{"https://client.example.com/callback"},
 		}
 		require.NoError(t, baseStorage.RegisterClient(ctx, client))
@@ -2205,7 +2205,7 @@ func TestCreateStorage_NoAuthRedisConnects(t *testing.T) {
 	// A real write/read round-trip proves the unauthenticated client is usable,
 	// not merely that construction's ping succeeded.
 	ctx := context.Background()
-	require.NoError(t, stor.RegisterClient(ctx, &fosite.DefaultClient{ID: "noauth-client"}))
+	require.NoError(t, stor.RegisterClient(ctx, &oauth2.DefaultClient{ID: "noauth-client"}))
 	got, err := stor.GetClient(ctx, "noauth-client")
 	require.NoError(t, err)
 	assert.Equal(t, "noauth-client", got.GetID())
@@ -2658,7 +2658,7 @@ func TestNewEmbeddedAuthServerWithStorage_SPIFFECollisionPrecedesDCR(t *testing.
 
 	upstreamServer, requestCount := newMockAuthorizationServer(t)
 	stor := storage.NewMemoryStorage()
-	require.NoError(t, stor.RegisterClient(context.Background(), &fosite.DefaultClient{ID: "spiffe-client"}))
+	require.NoError(t, stor.RegisterClient(context.Background(), &oauth2.DefaultClient{ID: "spiffe-client"}))
 
 	cfg := &authserver.RunConfig{
 		TLSListener:       writeTestSPIFFEListener(t),
@@ -2829,7 +2829,7 @@ type dcrStorageDecorator struct {
 	storage.DCRCredentialStore
 }
 
-func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request fosite.Requester) error {
+func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request oauth2.Requester) error {
 	s.authorizeCodeSessions.Add(1)
 	return s.MemoryStorage.CreateAuthorizeCodeSession(ctx, code, request)
 }
@@ -2837,7 +2837,7 @@ func (s *sessionRecordingStorage) CreateAuthorizeCodeSession(ctx context.Context
 func (s *sessionRecordingStorage) CreateAccessTokenSession(
 	ctx context.Context,
 	signature string,
-	request fosite.Requester,
+	request oauth2.Requester,
 ) error {
 	s.accessTokenSessions.Add(1)
 	return s.MemoryStorage.CreateAccessTokenSession(ctx, signature, request)
@@ -2847,7 +2847,7 @@ func (s *sessionRecordingStorage) CreateRefreshTokenSession(
 	ctx context.Context,
 	signature string,
 	accessSignature string,
-	request fosite.Requester,
+	request oauth2.Requester,
 ) error {
 	s.refreshTokenSessions.Add(1)
 	return s.MemoryStorage.CreateRefreshTokenSession(ctx, signature, accessSignature, request)
@@ -3451,7 +3451,7 @@ func TestNewEmbeddedAuthServer_StorageOnDCRFailure(t *testing.T) {
 				assert.Equal(t, int32(1), tracker.closeCount.Load())
 			} else {
 				assert.Zero(t, tracker.closeCount.Load())
-				require.NoError(t, base.RegisterClient(t.Context(), &fosite.DefaultClient{ID: "still-usable"}))
+				require.NoError(t, base.RegisterClient(t.Context(), &oauth2.DefaultClient{ID: "still-usable"}))
 			}
 		})
 	}

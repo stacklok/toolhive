@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -64,7 +64,7 @@ func withClientClock(now func() time.Time) MemoryStorageOption {
 // dcrClient builds a DCR-issued public client (carrying registration.DCRIssued's
 // marker) for tests that exercise eviction/renewal gating, which requires the
 // real marker rather than a bare mockClient.
-func dcrClient(t *testing.T, id string) fosite.Client {
+func dcrClient(t *testing.T, id string) oauth2.Client {
 	t.Helper()
 	client, err := registration.New(registration.Config{
 		ID:                      id,
@@ -80,19 +80,19 @@ func dcrClient(t *testing.T, id string) fosite.Client {
 
 type mockSession struct {
 	subject   string
-	expiresAt map[fosite.TokenType]time.Time
+	expiresAt map[oauth2.TokenType]time.Time
 }
 
 func newMockSession() *mockSession {
-	return &mockSession{subject: "test-subject", expiresAt: make(map[fosite.TokenType]time.Time)}
+	return &mockSession{subject: "test-subject", expiresAt: make(map[oauth2.TokenType]time.Time)}
 }
 
-func (s *mockSession) SetExpiresAt(key fosite.TokenType, exp time.Time) { s.expiresAt[key] = exp }
-func (s *mockSession) GetExpiresAt(key fosite.TokenType) time.Time      { return s.expiresAt[key] }
+func (s *mockSession) SetExpiresAt(key oauth2.TokenType, exp time.Time) { s.expiresAt[key] = exp }
+func (s *mockSession) GetExpiresAt(key oauth2.TokenType) time.Time      { return s.expiresAt[key] }
 func (*mockSession) GetUsername() string                                { return "" }
 func (s *mockSession) GetSubject() string                               { return s.subject }
-func (s *mockSession) Clone() fosite.Session {
-	clone := &mockSession{subject: s.subject, expiresAt: make(map[fosite.TokenType]time.Time)}
+func (s *mockSession) Clone() oauth2.Session {
+	clone := &mockSession{subject: s.subject, expiresAt: make(map[oauth2.TokenType]time.Time)}
 	for k, v := range s.expiresAt {
 		clone.expiresAt[k] = v
 	}
@@ -109,43 +109,50 @@ type mockClient struct {
 	public        bool
 }
 
-func (c *mockClient) GetID() string                      { return c.id }
-func (c *mockClient) GetHashedSecret() []byte            { return c.secret }
-func (c *mockClient) GetRedirectURIs() []string          { return c.redirectURIs }
-func (c *mockClient) GetGrantTypes() fosite.Arguments    { return c.grantTypes }
-func (c *mockClient) GetResponseTypes() fosite.Arguments { return c.responseTypes }
-func (c *mockClient) GetScopes() fosite.Arguments        { return c.scopes }
-func (c *mockClient) IsPublic() bool                     { return c.public }
-func (*mockClient) GetAudience() fosite.Arguments        { return nil }
+func (c *mockClient) GetID() string { return c.id }
+func (c *mockClient) GetClientSecret() oauth2.ClientSecret {
+	if len(c.secret) == 0 {
+		return nil
+	}
+	return registration.NewSHA256ClientSecret(c.secret)
+}
+func (*mockClient) GetClientSecretPlainText() ([]byte, bool, error) { return nil, false, nil }
+func (c *mockClient) GetRedirectURIs() []string                     { return c.redirectURIs }
+func (c *mockClient) GetGrantTypes() oauth2.Arguments               { return c.grantTypes }
+func (c *mockClient) GetResponseTypes() oauth2.Arguments            { return c.responseTypes }
+func (c *mockClient) GetScopes() oauth2.Arguments                   { return c.scopes }
+func (c *mockClient) IsPublic() bool                                { return c.public }
+func (*mockClient) GetAudience() oauth2.Arguments                   { return nil }
+func (*mockClient) GetResource() oauth2.Arguments                   { return nil }
 
 type mockRequester struct {
 	id                string
 	requestedAt       time.Time
-	client            fosite.Client
-	requestedScopes   fosite.Arguments
-	requestedAudience fosite.Arguments
-	grantedScopes     fosite.Arguments
-	grantedAudience   fosite.Arguments
+	client            oauth2.Client
+	requestedScopes   oauth2.Arguments
+	requestedAudience oauth2.Arguments
+	grantedScopes     oauth2.Arguments
+	grantedAudience   oauth2.Arguments
 	form              url.Values
-	session           fosite.Session
+	session           oauth2.Session
 }
 
-func newMockRequester(id string, client fosite.Client) *mockRequester {
+func newMockRequester(id string, client oauth2.Client) *mockRequester {
 	return &mockRequester{
 		id: id, requestedAt: time.Now(), client: client,
-		requestedScopes: fosite.Arguments{"openid", "profile"}, grantedScopes: fosite.Arguments{"openid"},
-		requestedAudience: fosite.Arguments{}, grantedAudience: fosite.Arguments{},
+		requestedScopes: oauth2.Arguments{"openid", "profile"}, grantedScopes: oauth2.Arguments{"openid"},
+		requestedAudience: oauth2.Arguments{}, grantedAudience: oauth2.Arguments{},
 		form: make(url.Values), session: newMockSession(),
 	}
 }
 
-func newMockRequesterWithExpiration(id string, client fosite.Client, tokenType fosite.TokenType, expiresAt time.Time) *mockRequester {
+func newMockRequesterWithExpiration(id string, client oauth2.Client, tokenType oauth2.TokenType, expiresAt time.Time) *mockRequester {
 	session := newMockSession()
 	session.SetExpiresAt(tokenType, expiresAt)
 	return &mockRequester{
 		id: id, requestedAt: time.Now(), client: client,
-		requestedScopes: fosite.Arguments{"openid", "profile"}, grantedScopes: fosite.Arguments{"openid"},
-		requestedAudience: fosite.Arguments{}, grantedAudience: fosite.Arguments{},
+		requestedScopes: oauth2.Arguments{"openid", "profile"}, grantedScopes: oauth2.Arguments{"openid"},
+		requestedAudience: oauth2.Arguments{}, grantedAudience: oauth2.Arguments{},
 		form: make(url.Values), session: session,
 	}
 }
@@ -153,23 +160,32 @@ func newMockRequesterWithExpiration(id string, client fosite.Client, tokenType f
 func (r *mockRequester) SetID(id string)                           { r.id = id }
 func (r *mockRequester) GetID() string                             { return r.id }
 func (r *mockRequester) GetRequestedAt() time.Time                 { return r.requestedAt }
-func (r *mockRequester) GetClient() fosite.Client                  { return r.client }
-func (r *mockRequester) GetRequestedScopes() fosite.Arguments      { return r.requestedScopes }
-func (r *mockRequester) GetRequestedAudience() fosite.Arguments    { return r.requestedAudience }
-func (r *mockRequester) SetRequestedScopes(s fosite.Arguments)     { r.requestedScopes = s }
-func (r *mockRequester) SetRequestedAudience(aud fosite.Arguments) { r.requestedAudience = aud }
+func (r *mockRequester) SetRequestedAt(rat time.Time)              { r.requestedAt = rat }
+func (r *mockRequester) GetClient() oauth2.Client                  { return r.client }
+func (r *mockRequester) GetRequestedScopes() oauth2.Arguments      { return r.requestedScopes }
+func (r *mockRequester) GetRequestedAudience() oauth2.Arguments    { return r.requestedAudience }
+func (r *mockRequester) SetRequestedScopes(s oauth2.Arguments)     { r.requestedScopes = s }
+func (r *mockRequester) SetRequestedAudience(aud oauth2.Arguments) { r.requestedAudience = aud }
 func (r *mockRequester) AppendRequestedScope(scope string) {
 	r.requestedScopes = append(r.requestedScopes, scope)
 }
-func (r *mockRequester) GetGrantedScopes() fosite.Arguments   { return r.grantedScopes }
-func (r *mockRequester) GetGrantedAudience() fosite.Arguments { return r.grantedAudience }
-func (r *mockRequester) GrantScope(scope string)              { r.grantedScopes = append(r.grantedScopes, scope) }
-func (r *mockRequester) GrantAudience(aud string)             { r.grantedAudience = append(r.grantedAudience, aud) }
-func (r *mockRequester) GetSession() fosite.Session           { return r.session }
-func (r *mockRequester) SetSession(s fosite.Session)          { r.session = s }
-func (r *mockRequester) GetRequestForm() url.Values           { return r.form }
-func (*mockRequester) Merge(_ fosite.Requester)               {}
-func (r *mockRequester) Sanitize(_ []string) fosite.Requester { return r }
+func (r *mockRequester) GetGrantedScopes() oauth2.Arguments                          { return r.grantedScopes }
+func (r *mockRequester) GetGrantedAudience() oauth2.Arguments                        { return r.grantedAudience }
+func (r *mockRequester) GrantScope(scope string)                                     { r.grantedScopes = append(r.grantedScopes, scope) }
+func (r *mockRequester) GrantAudience(aud string)                                    { r.grantedAudience = append(r.grantedAudience, aud) }
+func (*mockRequester) GetRequestedResource() oauth2.Arguments                        { return nil }
+func (*mockRequester) SetRequestedResource(oauth2.Arguments)                         {}
+func (*mockRequester) GetGrantedResource() oauth2.Arguments                          { return nil }
+func (*mockRequester) GrantResource(string)                                          {}
+func (*mockRequester) GetRequestedAuthorizationDetails() oauth2.AuthorizationDetails { return nil }
+func (*mockRequester) SetRequestedAuthorizationDetails(oauth2.AuthorizationDetails)  {}
+func (*mockRequester) GetGrantedAuthorizationDetails() oauth2.AuthorizationDetails   { return nil }
+func (*mockRequester) SetGrantedAuthorizationDetails(oauth2.AuthorizationDetails)    {}
+func (r *mockRequester) GetSession() oauth2.Session                                  { return r.session }
+func (r *mockRequester) SetSession(s oauth2.Session)                                 { r.session = s }
+func (r *mockRequester) GetRequestForm() url.Values                                  { return r.form }
+func (*mockRequester) Merge(_ oauth2.Requester)                                      {}
+func (r *mockRequester) Sanitize(_ []string) oauth2.Requester                        { return r }
 
 // --- Test Helpers ---
 
@@ -185,12 +201,12 @@ func requireNotFoundError(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNotFound, "should match storage.ErrNotFound")
-	assert.ErrorIs(t, err, fosite.ErrNotFound, "should match fosite.ErrNotFound")
+	assert.ErrorIs(t, err, oauth2.ErrNotFound, "should match oauth2.ErrNotFound")
 }
 
 // requireStampedCopy asserts got is the configured-stamped read-back of want,
 // and that the value held in s.clients is want itself, never a wrapper.
-func requireStampedCopy(t *testing.T, s *MemoryStorage, want, got fosite.Client) {
+func requireStampedCopy(t *testing.T, s *MemoryStorage, want, got oauth2.Client) {
 	t.Helper()
 	s.mu.RLock()
 	assert.Same(t, want, s.clients[want.GetID()])
@@ -299,7 +315,7 @@ func TestMemoryStorage_RegisterClient_AlwaysCreateOnly(t *testing.T) {
 
 	tests := []struct {
 		name     string
-		existing fosite.Client
+		existing oauth2.Client
 	}{
 		{"existing is DCR-issued", nil}, // replaced with dcrClient(t, id) below
 		{"existing is pre-provisioned", &mockClient{id: "existing"}},
@@ -337,8 +353,8 @@ func TestMemoryStorage_RegisterClient_AlwaysCreateOnly(t *testing.T) {
 func TestMemoryStorage_ReconcileConfiguredClient(t *testing.T) {
 	t.Parallel()
 
-	newConfigured := func(id string, scopes []string) fosite.Client {
-		return &fosite.DefaultClient{ID: id, Scopes: scopes, Public: false}
+	newConfigured := func(id string, scopes []string) oauth2.Client {
+		return &oauth2.DefaultClient{ID: id, Scopes: scopes, Public: false}
 	}
 
 	t.Run("creates when absent", func(t *testing.T) {
@@ -463,7 +479,7 @@ func TestMemoryStorage_UpsertDCRIssuedClient(t *testing.T) {
 		s := NewMemoryStorage()
 		defer s.Close()
 
-		configured := &fosite.DefaultClient{ID: "https://cimd.example/configured.json", Public: false}
+		configured := &oauth2.DefaultClient{ID: "https://cimd.example/configured.json", Public: false}
 		require.NoError(t, s.ReconcileConfiguredClient(ctx, configured))
 
 		err := s.UpsertDCRIssuedClient(ctx, dcrClient(t, "https://cimd.example/configured.json"))
@@ -567,7 +583,7 @@ func TestMemoryStorage_RegisterClient_CapIgnoresUncountedClients(t *testing.T) {
 	ctx := t.Context()
 	s, _ := newClockedMemoryStorage(t, 2)
 
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "configured-1"}))
+	require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "configured-1"}))
 	require.NoError(t, s.UpsertDCRIssuedClient(ctx, dcrClient(t, "https://cimd.example/client.json")))
 	require.NoError(t, s.RegisterClient(ctx, dcrClient(t, "dcr-1")))
 	require.NoError(t, s.RegisterClient(ctx, dcrClient(t, "dcr-2")),
@@ -575,7 +591,7 @@ func TestMemoryStorage_RegisterClient_CapIgnoresUncountedClients(t *testing.T) {
 	require.ErrorIs(t, s.RegisterClient(ctx, dcrClient(t, "dcr-3")), ErrClientCapacity)
 
 	// At the cap, uncounted clients are still accepted.
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "configured-2"}))
+	require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "configured-2"}))
 	require.NoError(t, s.UpsertDCRIssuedClient(ctx, dcrClient(t, "https://cimd.example/other.json")))
 
 	count, err := s.CountDCRClients(ctx)
@@ -745,7 +761,7 @@ func TestMemoryStorage_ClientExpiry(t *testing.T) {
 		ctx := t.Context()
 		s, clock := newClockedMemoryStorage(t, 0)
 
-		require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "permanent"}))
+		require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "permanent"}))
 		clock.Advance(10 * DefaultDCRClientTTL)
 		_, err := s.GetClient(ctx, "permanent")
 		require.NoError(t, err)
@@ -757,7 +773,7 @@ func TestMemoryStorage_ClientExpiry(t *testing.T) {
 		s, clock := newClockedMemoryStorage(t, 0)
 
 		require.NoError(t, s.RegisterClient(ctx, dcrClient(t, "expiring")))
-		require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "permanent"}))
+		require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "permanent"}))
 		clock.Advance(DefaultUnusedDCRClientTTL)
 		s.cleanupExpired()
 
@@ -780,7 +796,7 @@ func TestMemoryStorage_CountDCRClients(t *testing.T) {
 	require.NoError(t, s.RegisterClient(ctx, dcrClient(t, "dcr-1")))
 	clock.Advance(time.Hour)
 	require.NoError(t, s.RegisterClient(ctx, dcrClient(t, "dcr-2")))
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, &fosite.DefaultClient{ID: "configured"}))
+	require.NoError(t, s.ReconcileConfiguredClient(ctx, &oauth2.DefaultClient{ID: "configured"}))
 
 	count, err := s.CountDCRClients(ctx)
 	require.NoError(t, err)
@@ -831,22 +847,22 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 	}{
 		{"unknown JTI is valid", nil, "unknown-jti", nil},
 		{"known JTI is invalid", func(ctx context.Context, s *MemoryStorage) {
-			_ = s.SetClientAssertionJWT(ctx, "test-jti", time.Now().Add(time.Minute))
-		}, "test-jti", fosite.ErrJTIKnown},
+			_ = s.SetClientAssertionJWT(ctx, "test-client", "test-jti", time.Now().Add(time.Minute))
+		}, "test-jti", oauth2.ErrJTIKnown},
 		{"refused past deadline leaves jti reserved", func(ctx context.Context, s *MemoryStorage) {
-			_ = s.ClientAssertionJWTValid(ctx, "past-jti")
-			_ = s.SetClientAssertionJWT(ctx, "past-jti", time.Now().Add(-time.Hour)) // refused
-		}, "past-jti", fosite.ErrJTIKnown},
+			_ = s.ClientAssertionJWTValid(ctx, "test-client", "past-jti")
+			_ = s.SetClientAssertionJWT(ctx, "test-client", "past-jti", time.Now().Add(-time.Hour)) // refused
+		}, "past-jti", oauth2.ErrJTIKnown},
 		{"deadline just in the past is refused and leaves jti reserved", func(ctx context.Context, s *MemoryStorage) {
-			_ = s.ClientAssertionJWTValid(ctx, "edge-jti")
-			_ = s.SetClientAssertionJWT(ctx, "edge-jti", time.Now().Add(-time.Second)) // refused
-		}, "edge-jti", fosite.ErrJTIKnown},
+			_ = s.ClientAssertionJWTValid(ctx, "test-client", "edge-jti")
+			_ = s.SetClientAssertionJWT(ctx, "test-client", "edge-jti", time.Now().Add(-time.Second)) // refused
+		}, "edge-jti", oauth2.ErrJTIKnown},
 		{"JTI stays known until a deadline that is about to pass", func(ctx context.Context, s *MemoryStorage) {
-			_ = s.SetClientAssertionJWT(ctx, "grace-jti", time.Now().Add(5*time.Second))
-		}, "grace-jti", fosite.ErrJTIKnown},
+			_ = s.SetClientAssertionJWT(ctx, "test-client", "grace-jti", time.Now().Add(5*time.Second))
+		}, "grace-jti", oauth2.ErrJTIKnown},
 		{"expired marker is valid", func(_ context.Context, s *MemoryStorage) {
 			s.mu.Lock()
-			s.clientAssertionJWTs["expired-jti"] = time.Now().Add(-time.Hour)
+			s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "expired-jti"}] = time.Now().Add(-time.Hour)
 			s.mu.Unlock()
 		}, "expired-jti", nil},
 	}
@@ -857,7 +873,7 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 				if tt.setup != nil {
 					tt.setup(ctx, s)
 				}
-				err := s.ClientAssertionJWTValid(ctx, tt.jti)
+				err := s.ClientAssertionJWTValid(ctx, "test-client", tt.jti)
 				if tt.wantErr != nil {
 					assert.ErrorIs(t, err, tt.wantErr)
 				} else {
@@ -869,25 +885,25 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 
 	t.Run("excessive lifetime is invalid_client", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-			err := s.SetClientAssertionJWT(ctx, "long-jti", time.Now().Add(time.Hour))
+			err := s.SetClientAssertionJWT(ctx, "test-client", "long-jti", time.Now().Add(time.Hour))
 
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Equal(t, 401, rfcErr.CodeField)
 		})
 	})
 
 	t.Run("deadline in the past is invalid_client and writes no marker", func(t *testing.T) {
 		withStorage(t, func(_ context.Context, s *MemoryStorage) {
-			err := s.SetClientAssertionJWT(context.Background(), "bad-jti", time.Now().Add(-time.Hour))
+			err := s.SetClientAssertionJWT(context.Background(), "test-client", "bad-jti", time.Now().Add(-time.Hour))
 
-			var rfcErr *fosite.RFC6749Error
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Contains(t, rfcErr.HintField, "has expired or has no 'exp'")
 			s.mu.RLock()
-			_, exists := s.clientAssertionJWTs["bad-jti"]
+			_, exists := s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "bad-jti"}]
 			s.mu.RUnlock()
 			assert.False(t, exists)
 		})
@@ -896,10 +912,10 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 	t.Run("the deadline it is given is stored exactly", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			deadline := time.Now().Add(2 * time.Minute)
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "exact-jti", deadline))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "exact-jti", deadline))
 
 			s.mu.RLock()
-			stored := s.clientAssertionJWTs["exact-jti"]
+			stored := s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "exact-jti"}]
 			s.mu.RUnlock()
 			assert.True(t, deadline.Equal(stored), "the backend must not add retention of its own")
 		})
@@ -908,12 +924,12 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 	t.Run("deadline cap allows the retention extra", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			maxDeadline := server.ClientAssertionMaxMarkerAhead
-			require.NoError(t, s.SetClientAssertionJWT(ctx, "cap-ok-jti", time.Now().Add(maxDeadline-5*time.Second)))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "cap-ok-jti", time.Now().Add(maxDeadline-5*time.Second)))
 
-			err := s.SetClientAssertionJWT(ctx, "cap-over-jti", time.Now().Add(maxDeadline+5*time.Second))
-			var rfcErr *fosite.RFC6749Error
+			err := s.SetClientAssertionJWT(ctx, "test-client", "cap-over-jti", time.Now().Add(maxDeadline+5*time.Second))
+			var rfcErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &rfcErr)
-			assert.Equal(t, fosite.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
+			assert.Equal(t, oauth2.ErrInvalidClient.ErrorField, rfcErr.ErrorField)
 			assert.Contains(t, rfcErr.HintField, "must be at most")
 		})
 	})
@@ -921,16 +937,16 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 	t.Run("cleanup expired JTIs on valid check", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			s.mu.Lock()
-			s.clientAssertionJWTs["old-jti"] = time.Now().Add(-time.Hour)
+			s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "old-jti"}] = time.Now().Add(-time.Hour)
 			s.mu.Unlock()
 
 			// Cleanup now happens in ClientAssertionJWTValid (the atomic
 			// reservation checkpoint), not SetClientAssertionJWT, since
-			// fosite always calls Valid before Set on every assertion.
-			require.NoError(t, s.ClientAssertionJWTValid(ctx, "new-jti"))
+			// the provider always calls Valid before Set on every assertion.
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "new-jti"))
 
 			s.mu.RLock()
-			_, exists := s.clientAssertionJWTs["old-jti"]
+			_, exists := s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "old-jti"}]
 			s.mu.RUnlock()
 			assert.False(t, exists, "expired JTI should have been cleaned up")
 		})
@@ -940,7 +956,7 @@ func TestMemoryStorage_ClientAssertionJWT(t *testing.T) {
 // TestMemoryStorage_ClientAssertionJWT_ConcurrentReplay proves
 // ClientAssertionJWTValid's reservation is atomic: of many goroutines
 // racing to validate the identical jti, exactly one must observe it as
-// unused. Before the reserve-then-confirm fix, fosite's separate
+// unused. Before the reserve-then-confirm fix, the provider's separate
 // Valid-then-Set calls let concurrent requests carrying the same assertion
 // both pass the check before either recorded it.
 func TestMemoryStorage_ClientAssertionJWT_ConcurrentReplay(t *testing.T) {
@@ -952,7 +968,7 @@ func TestMemoryStorage_ClientAssertionJWT_ConcurrentReplay(t *testing.T) {
 		for range attempts {
 			go func() {
 				defer wg.Done()
-				if err := s.ClientAssertionJWTValid(ctx, "race-jti"); err == nil {
+				if err := s.ClientAssertionJWTValid(ctx, "test-client", "race-jti"); err == nil {
 					succeeded.Add(1)
 				}
 			}()
@@ -967,7 +983,7 @@ func TestMemoryStorage_ConsumeAssertionJWT(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 		exp := time.Now().Add(time.Hour)
 		require.NoError(t, s.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "shared-jti", exp))
-		require.ErrorIs(t, s.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "shared-jti", exp), fosite.ErrJTIKnown)
+		require.ErrorIs(t, s.ConsumeAssertionJWT(ctx, "jwt-bearer", "https://issuer.example", "shared-jti", exp), oauth2.ErrJTIKnown)
 
 		for _, assertion := range []struct {
 			purpose string
@@ -1012,7 +1028,7 @@ func TestMemoryStorage_ConsumeAssertionJWT_Concurrent(t *testing.T) {
 					successes.Add(1)
 					return
 				}
-				if !errors.Is(err, fosite.ErrJTIKnown) {
+				if !errors.Is(err, oauth2.ErrJTIKnown) {
 					errs <- err
 				}
 			}()
@@ -1040,9 +1056,9 @@ func TestMemoryStorage_ConsumeAssertionJWT_Concurrent(t *testing.T) {
 
 type tokenSessionOps struct {
 	name      string
-	tokenType fosite.TokenType
-	create    func(context.Context, *MemoryStorage, string, fosite.Requester) error
-	get       func(context.Context, *MemoryStorage, string) (fosite.Requester, error)
+	tokenType oauth2.TokenType
+	create    func(context.Context, *MemoryStorage, string, oauth2.Requester) error
+	get       func(context.Context, *MemoryStorage, string) (oauth2.Requester, error)
 	delete    func(context.Context, *MemoryStorage, string) error
 }
 
@@ -1050,22 +1066,22 @@ func getTokenSessionTestCases() []tokenSessionOps {
 	return []tokenSessionOps{
 		{
 			name:      "AuthorizeCode",
-			tokenType: fosite.AuthorizeCode,
-			create: func(ctx context.Context, s *MemoryStorage, sig string, r fosite.Requester) error {
+			tokenType: oauth2.AuthorizeCode,
+			create: func(ctx context.Context, s *MemoryStorage, sig string, r oauth2.Requester) error {
 				return s.CreateAuthorizeCodeSession(ctx, sig, r)
 			},
-			get: func(ctx context.Context, s *MemoryStorage, sig string) (fosite.Requester, error) {
+			get: func(ctx context.Context, s *MemoryStorage, sig string) (oauth2.Requester, error) {
 				return s.GetAuthorizeCodeSession(ctx, sig, nil)
 			},
 			delete: nil, // AuthorizeCode uses invalidation, not deletion
 		},
 		{
 			name:      "AccessToken",
-			tokenType: fosite.AccessToken,
-			create: func(ctx context.Context, s *MemoryStorage, sig string, r fosite.Requester) error {
+			tokenType: oauth2.AccessToken,
+			create: func(ctx context.Context, s *MemoryStorage, sig string, r oauth2.Requester) error {
 				return s.CreateAccessTokenSession(ctx, sig, r)
 			},
-			get: func(ctx context.Context, s *MemoryStorage, sig string) (fosite.Requester, error) {
+			get: func(ctx context.Context, s *MemoryStorage, sig string) (oauth2.Requester, error) {
 				return s.GetAccessTokenSession(ctx, sig, nil)
 			},
 			delete: func(ctx context.Context, s *MemoryStorage, sig string) error {
@@ -1074,11 +1090,11 @@ func getTokenSessionTestCases() []tokenSessionOps {
 		},
 		{
 			name:      "RefreshToken",
-			tokenType: fosite.RefreshToken,
-			create: func(ctx context.Context, s *MemoryStorage, sig string, r fosite.Requester) error {
+			tokenType: oauth2.RefreshToken,
+			create: func(ctx context.Context, s *MemoryStorage, sig string, r oauth2.Requester) error {
 				return s.CreateRefreshTokenSession(ctx, sig, "access-sig", r)
 			},
-			get: func(ctx context.Context, s *MemoryStorage, sig string) (fosite.Requester, error) {
+			get: func(ctx context.Context, s *MemoryStorage, sig string) (oauth2.Requester, error) {
 				return s.GetRefreshTokenSession(ctx, sig, nil)
 			},
 			delete: func(ctx context.Context, s *MemoryStorage, sig string) error {
@@ -1087,11 +1103,11 @@ func getTokenSessionTestCases() []tokenSessionOps {
 		},
 		{
 			name:      "PKCE",
-			tokenType: fosite.AuthorizeCode, // PKCE uses authorize code expiration
-			create: func(ctx context.Context, s *MemoryStorage, sig string, r fosite.Requester) error {
+			tokenType: oauth2.AuthorizeCode, // PKCE uses authorize code expiration
+			create: func(ctx context.Context, s *MemoryStorage, sig string, r oauth2.Requester) error {
 				return s.CreatePKCERequestSession(ctx, sig, r)
 			},
-			get: func(ctx context.Context, s *MemoryStorage, sig string) (fosite.Requester, error) {
+			get: func(ctx context.Context, s *MemoryStorage, sig string) (oauth2.Requester, error) {
 				return s.GetPKCERequestSession(ctx, sig, nil)
 			},
 			delete: func(ctx context.Context, s *MemoryStorage, sig string) error {
@@ -1155,26 +1171,26 @@ func TestMemoryStorage_TokenSessionSnapshots(t *testing.T) {
 				sess.SetExpiresAt(tc.tokenType, expires)
 				sess.JWTClaims.Extra["profile"] = map[string]any{"roles": []string{"reader"}}
 				sess.JWTHeader.Extra["metadata"] = map[string]any{"tags": []string{"original"}}
-				request := &fosite.Request{
+				request := &oauth2.Request{
 					ID:                "req-1",
 					Client:            client,
-					RequestedScope:    fosite.Arguments{"openid", "profile"},
-					GrantedScope:      fosite.Arguments{"openid"},
-					RequestedAudience: fosite.Arguments{"api-1"},
-					GrantedAudience:   fosite.Arguments{"api-1"},
+					RequestedScope:    oauth2.Arguments{"openid", "profile"},
+					GrantedScope:      oauth2.Arguments{"openid"},
+					RequestedAudience: oauth2.Arguments{"api-1"},
+					GrantedAudience:   oauth2.Arguments{"api-1"},
 					Form:              url.Values{"state": {"initial"}},
 					Session:           sess,
 				}
 				require.NoError(t, tc.create(ctx, s, "sig-123", request))
 
-				checkSnapshot := func(got fosite.Requester) {
+				checkSnapshot := func(got oauth2.Requester) {
 					t.Helper()
 					require.NotNil(t, got)
 					assert.Equal(t, "req-1", got.GetID())
-					assert.Equal(t, fosite.Arguments{"openid", "profile"}, got.GetRequestedScopes())
-					assert.Equal(t, fosite.Arguments{"openid"}, got.GetGrantedScopes())
-					assert.Equal(t, fosite.Arguments{"api-1"}, got.GetRequestedAudience())
-					assert.Equal(t, fosite.Arguments{"api-1"}, got.GetGrantedAudience())
+					assert.Equal(t, oauth2.Arguments{"openid", "profile"}, got.GetRequestedScopes())
+					assert.Equal(t, oauth2.Arguments{"openid"}, got.GetGrantedScopes())
+					assert.Equal(t, oauth2.Arguments{"api-1"}, got.GetRequestedAudience())
+					assert.Equal(t, oauth2.Arguments{"api-1"}, got.GetGrantedAudience())
 					assert.Equal(t, url.Values{"state": {"initial"}}, got.GetRequestForm())
 					assert.Same(t, client, got.GetClient())
 					assert.Equal(t, "client-1", got.GetClient().GetID())
@@ -1240,7 +1256,7 @@ func TestMemoryStorage_TokenSessions_ConcurrentGetAndMutate(t *testing.T) {
 			withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 				sess := authsession.New("subject", "upstream-1", "client-1", authsession.UserClaims{})
 				sess.SetExpiresAt(tc.tokenType, time.Now().Add(time.Hour))
-				request := &fosite.Request{ID: "req-1", Client: testClient(), Session: sess}
+				request := &oauth2.Request{ID: "req-1", Client: testClient(), Session: sess}
 				require.NoError(t, tc.create(ctx, s, "sig-123", request))
 
 				const workers = 20
@@ -1254,8 +1270,8 @@ func TestMemoryStorage_TokenSessions_ConcurrentGetAndMutate(t *testing.T) {
 							return
 						}
 						// Same writes fosite's HandleTokenEndpointRequest performs.
-						got.GetSession().SetExpiresAt(fosite.AccessToken, time.Now().Add(time.Duration(i)*time.Second))
-						got.GetSession().SetExpiresAt(fosite.RefreshToken, time.Now().Add(time.Duration(i)*time.Second))
+						got.GetSession().SetExpiresAt(oauth2.AccessToken, time.Now().Add(time.Duration(i)*time.Second))
+						got.GetSession().SetExpiresAt(oauth2.RefreshToken, time.Now().Add(time.Duration(i)*time.Second))
 					})
 				}
 				done := make(chan struct{})
@@ -1279,7 +1295,7 @@ func TestMemoryStorage_AuthorizeCode_ExpiredRejected(t *testing.T) {
 
 	t.Run("expired code is not returned", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-			request := newMockRequesterWithExpiration("req-1", testClient(), fosite.AuthorizeCode, time.Now().Add(-time.Second))
+			request := newMockRequesterWithExpiration("req-1", testClient(), oauth2.AuthorizeCode, time.Now().Add(-time.Second))
 			require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "expired-code", request))
 
 			got, err := s.GetAuthorizeCodeSession(ctx, "expired-code", nil)
@@ -1290,7 +1306,7 @@ func TestMemoryStorage_AuthorizeCode_ExpiredRejected(t *testing.T) {
 
 	t.Run("unexpired code is returned", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-			request := newMockRequesterWithExpiration("req-1", testClient(), fosite.AuthorizeCode, time.Now().Add(time.Minute))
+			request := newMockRequesterWithExpiration("req-1", testClient(), oauth2.AuthorizeCode, time.Now().Add(time.Minute))
 			require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "valid-code", request))
 
 			got, err := s.GetAuthorizeCodeSession(ctx, "valid-code", nil)
@@ -1303,12 +1319,12 @@ func TestMemoryStorage_AuthorizeCode_ExpiredRejected(t *testing.T) {
 	// when it sees ErrInvalidatedAuthorizeCode together with the original request.
 	t.Run("invalidated code still reports reuse after expiry", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-			request := newMockRequesterWithExpiration("req-1", testClient(), fosite.AuthorizeCode, time.Now().Add(-time.Second))
+			request := newMockRequesterWithExpiration("req-1", testClient(), oauth2.AuthorizeCode, time.Now().Add(-time.Second))
 			require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "used-code", request))
 			require.NoError(t, s.InvalidateAuthorizeCodeSession(ctx, "used-code"))
 
 			got, err := s.GetAuthorizeCodeSession(ctx, "used-code", nil)
-			require.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+			require.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 			require.NotNil(t, got)
 			assert.Equal(t, "req-1", got.GetID())
 		})
@@ -1317,7 +1333,7 @@ func TestMemoryStorage_AuthorizeCode_ExpiredRejected(t *testing.T) {
 
 func TestMemoryStorage_TokenSessionLazyID(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-		request := &fosite.Request{}
+		request := &oauth2.Request{}
 		require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "code", request))
 		id := request.GetID()
 		require.NotEmpty(t, id)
@@ -1335,7 +1351,7 @@ func TestMemoryStorage_TokenSessionLazyID(t *testing.T) {
 
 func TestMemoryStorage_AuthorizeCode_InvalidatedSnapshot(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-		request := &fosite.Request{ID: "req-1", RequestedScope: fosite.Arguments{"openid"},
+		request := &oauth2.Request{ID: "req-1", RequestedScope: oauth2.Arguments{"openid"},
 			Session: authsession.New("subject", "upstream-1", "", authsession.UserClaims{})}
 		require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "code-123", request))
 		request.SetID("changed-source")
@@ -1343,18 +1359,18 @@ func TestMemoryStorage_AuthorizeCode_InvalidatedSnapshot(t *testing.T) {
 		require.NoError(t, s.InvalidateAuthorizeCodeSession(ctx, "code-123"))
 
 		first, err := s.GetAuthorizeCodeSession(ctx, "code-123", nil)
-		require.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+		require.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 		require.NotNil(t, first)
 		assert.Equal(t, "req-1", first.GetID())
-		assert.Equal(t, fosite.Arguments{"openid"}, first.GetRequestedScopes())
+		assert.Equal(t, oauth2.Arguments{"openid"}, first.GetRequestedScopes())
 		first.SetID("changed-returned")
 		first.GetRequestedScopes()[0] = "changed"
 
 		second, err := s.GetAuthorizeCodeSession(ctx, "code-123", nil)
-		require.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+		require.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 		require.NotNil(t, second)
 		assert.Equal(t, "req-1", second.GetID())
-		assert.Equal(t, fosite.Arguments{"openid"}, second.GetRequestedScopes())
+		assert.Equal(t, oauth2.Arguments{"openid"}, second.GetRequestedScopes())
 	})
 }
 
@@ -1368,7 +1384,7 @@ func TestMemoryStorage_AuthorizeCode_Invalidation(t *testing.T) {
 
 			retrieved, err := s.GetAuthorizeCodeSession(ctx, "code-123", nil)
 			require.Error(t, err)
-			assert.ErrorIs(t, err, fosite.ErrInvalidatedAuthorizeCode)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidatedAuthorizeCode)
 			assert.NotNil(t, retrieved, "must return request with invalidated error")
 		})
 	})
@@ -1401,7 +1417,7 @@ func TestMemoryStorage_RotateRefreshToken(t *testing.T) {
 
 			_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 			requireNotFoundError(t, err)
-			assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+			assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 			_, err = s.GetAccessTokenSession(ctx, "access-sig", nil)
 			requireNotFoundError(t, err)
 		})
@@ -1410,7 +1426,7 @@ func TestMemoryStorage_RotateRefreshToken(t *testing.T) {
 	t.Run("rotate non-existent token fails with a serialization failure", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			err := s.RotateRefreshToken(ctx, "non-existent", "non-existent")
-			require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+			require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 		})
 	})
 }
@@ -1421,7 +1437,7 @@ func newRotatedMemoryStorage(t *testing.T) (*MemoryStorage, *manualClock) {
 	t.Helper()
 	s, clock := newClockedMemoryStorage(t, 0)
 	ctx := t.Context()
-	request := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+	request := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 	require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig", "access-sig", request))
 	require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig"))
 	return s, clock
@@ -1438,11 +1454,11 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		clock.Advance(RecentRotationWindow - time.Millisecond)
 		_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 		requireNotFoundError(t, err)
-		assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
+		assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
 
 		clock.Advance(time.Millisecond)
 		got, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
-		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		require.NotNil(t, got)
 		assert.Equal(t, "request-123", got.GetID())
 	})
@@ -1455,7 +1471,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		require.NoError(t, s.CreateAccessTokenSession(ctx, "winner-access", winner))
 
 		err := s.RotateRefreshToken(ctx, "request-123", "refresh-sig")
-		require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+		require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 
 		_, err = s.GetAccessTokenSession(ctx, "winner-access", nil)
 		require.NoError(t, err)
@@ -1470,7 +1486,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-9"))
 
 		err := s.RotateRefreshToken(ctx, "request-9", "sig-9")
-		require.ErrorIs(t, err, fosite.ErrSerializationFailure)
+		require.ErrorIs(t, err, oauth2.ErrSerializationFailure)
 	})
 
 	t.Run("delete on a tombstone returns nil and keeps it", func(t *testing.T) {
@@ -1483,7 +1499,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
 		_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
-		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 	})
 
 	t.Run("delete without a live row or tombstone is not found", func(t *testing.T) {
@@ -1530,7 +1546,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 				switch {
 				case err == nil:
 					wins.Add(1)
-				case errors.Is(err, fosite.ErrSerializationFailure):
+				case errors.Is(err, oauth2.ErrSerializationFailure):
 					losses.Add(1)
 				}
 			})
@@ -1562,7 +1578,7 @@ func TestMemoryStorage_RotatedRefreshToken_ReuseWarnedOnce(t *testing.T) {
 	assert.Len(t, logs.WarnsFor(testClient().GetID()), 1, "replays must not warn again")
 
 	// A second rotated token of the same grant is the same reuse.
-	request := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+	request := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 	require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig-2", "", request))
 	require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig-2"))
 	clock.Advance(RecentRotationWindow)
@@ -1581,11 +1597,11 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
-		successor := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+		successor := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", successor))
 
 		got, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		require.NotNil(t, got)
 		assert.Equal(t, "request-123", got.GetID())
 
@@ -1604,12 +1620,12 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
 		require.NoError(t, s.RevokeAccessToken(ctx, "request-123"))
 
-		request := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+		request := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", request))
 		require.NoError(t, s.CreateAccessTokenSession(ctx, "gap-access-sig", request))
 
 		_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-		require.ErrorIs(t, err, fosite.ErrInactiveToken)
+		require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "successor-sig"))
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
 		require.NoError(t, s.RevokeAccessToken(ctx, "request-123"))
@@ -1627,7 +1643,7 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		clock.Advance(RecentRotationWindow)
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
-		other := newMockRequesterWithExpiration("request-456", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+		other := newMockRequesterWithExpiration("request-456", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "other-sig", "", other))
 
 		got, err := s.GetRefreshTokenSession(ctx, "other-sig", nil)
@@ -1651,7 +1667,7 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		// The successor row expires an hour from now, well before the clock
 		// advance below. GetRefreshTokenSession does not check row expiry, so
 		// only the marker decides the outcome here.
-		successor := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+		successor := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", successor))
 		clock.Advance(RevokedGrantTTL + time.Second)
 		_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
@@ -1680,8 +1696,8 @@ func TestMemoryStorage_RotatedRefreshToken_EmptyRequestID(t *testing.T) {
 	got, err := s.GetRefreshTokenSession(ctx, "empty-sig", nil)
 	require.Error(t, err)
 	assert.Nil(t, got)
-	assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
-	assert.NotErrorIs(t, err, fosite.ErrNotFound)
+	assert.NotErrorIs(t, err, oauth2.ErrInactiveToken)
+	assert.NotErrorIs(t, err, oauth2.ErrNotFound)
 
 	require.Error(t, s.DeleteRefreshTokenSession(ctx, "empty-sig"))
 }
@@ -1851,7 +1867,7 @@ func TestMemoryStorage_UpstreamTokens(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			err := s.StoreUpstreamTokens(ctx, "session-1", "", &UpstreamTokens{AccessToken: "test"})
 			require.Error(t, err)
-			assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	})
 
@@ -1859,7 +1875,7 @@ func TestMemoryStorage_UpstreamTokens(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			_, err := s.GetUpstreamTokens(ctx, "session-1", "")
 			require.Error(t, err)
-			assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	})
 
@@ -2157,7 +2173,7 @@ func TestMemoryStorage_GetLatestUpstreamTokensForUser(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			_, err := s.GetLatestUpstreamTokensForUser(ctx, "", "prov-X")
 			require.Error(t, err)
-			require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	})
 
@@ -2165,7 +2181,7 @@ func TestMemoryStorage_GetLatestUpstreamTokensForUser(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 			_, err := s.GetLatestUpstreamTokensForUser(ctx, "user-A", "")
 			require.Error(t, err)
-			require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+			require.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 		})
 	})
 
@@ -2688,8 +2704,8 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 		{
 			name: "auth codes",
 			setup: func(ctx context.Context, s *MemoryStorage) {
-				_ = s.CreateAuthorizeCodeSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, fosite.AuthorizeCode, time.Now().Add(-time.Hour)))
-				_ = s.CreateAuthorizeCodeSession(ctx, "valid", newMockRequesterWithExpiration("val", client, fosite.AuthorizeCode, time.Now().Add(time.Hour)))
+				_ = s.CreateAuthorizeCodeSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, oauth2.AuthorizeCode, time.Now().Add(-time.Hour)))
+				_ = s.CreateAuthorizeCodeSession(ctx, "valid", newMockRequesterWithExpiration("val", client, oauth2.AuthorizeCode, time.Now().Add(time.Hour)))
 			},
 			getStats: func(st Stats) int { return st.AuthCodes },
 			verifyGone: func(ctx context.Context, s *MemoryStorage) error {
@@ -2704,8 +2720,8 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 		{
 			name: "access tokens",
 			setup: func(ctx context.Context, s *MemoryStorage) {
-				_ = s.CreateAccessTokenSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, fosite.AccessToken, time.Now().Add(-time.Hour)))
-				_ = s.CreateAccessTokenSession(ctx, "valid", newMockRequesterWithExpiration("val", client, fosite.AccessToken, time.Now().Add(time.Hour)))
+				_ = s.CreateAccessTokenSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, oauth2.AccessToken, time.Now().Add(-time.Hour)))
+				_ = s.CreateAccessTokenSession(ctx, "valid", newMockRequesterWithExpiration("val", client, oauth2.AccessToken, time.Now().Add(time.Hour)))
 			},
 			getStats: func(st Stats) int { return st.AccessTokens },
 			verifyGone: func(ctx context.Context, s *MemoryStorage) error {
@@ -2720,8 +2736,8 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 		{
 			name: "refresh tokens",
 			setup: func(ctx context.Context, s *MemoryStorage) {
-				_ = s.CreateRefreshTokenSession(ctx, "expired", "a", newMockRequesterWithExpiration("exp", client, fosite.RefreshToken, time.Now().Add(-time.Hour)))
-				_ = s.CreateRefreshTokenSession(ctx, "valid", "a", newMockRequesterWithExpiration("val", client, fosite.RefreshToken, time.Now().Add(time.Hour)))
+				_ = s.CreateRefreshTokenSession(ctx, "expired", "a", newMockRequesterWithExpiration("exp", client, oauth2.RefreshToken, time.Now().Add(-time.Hour)))
+				_ = s.CreateRefreshTokenSession(ctx, "valid", "a", newMockRequesterWithExpiration("val", client, oauth2.RefreshToken, time.Now().Add(time.Hour)))
 			},
 			getStats: func(st Stats) int { return st.RefreshTokens },
 			verifyGone: func(ctx context.Context, s *MemoryStorage) error {
@@ -2736,8 +2752,8 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 		{
 			name: "PKCE requests",
 			setup: func(ctx context.Context, s *MemoryStorage) {
-				_ = s.CreatePKCERequestSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, fosite.AuthorizeCode, time.Now().Add(-time.Hour)))
-				_ = s.CreatePKCERequestSession(ctx, "valid", newMockRequesterWithExpiration("val", client, fosite.AuthorizeCode, time.Now().Add(time.Hour)))
+				_ = s.CreatePKCERequestSession(ctx, "expired", newMockRequesterWithExpiration("exp", client, oauth2.AuthorizeCode, time.Now().Add(-time.Hour)))
+				_ = s.CreatePKCERequestSession(ctx, "valid", newMockRequesterWithExpiration("val", client, oauth2.AuthorizeCode, time.Now().Add(time.Hour)))
 			},
 			getStats: func(st Stats) int { return st.PKCERequests },
 			verifyGone: func(ctx context.Context, s *MemoryStorage) error {
@@ -2771,13 +2787,17 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 			setup: func(_ context.Context, s *MemoryStorage) {
 				// Add directly to avoid cleanup-on-set behavior
 				s.mu.Lock()
-				s.clientAssertionJWTs["expired"] = time.Now().Add(-time.Hour)
-				s.clientAssertionJWTs["valid"] = time.Now().Add(time.Hour)
+				s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "expired"}] = time.Now().Add(-time.Hour)
+				s.clientAssertionJWTs[clientAssertionKey{clientID: "test-client", jti: "valid"}] = time.Now().Add(time.Hour)
 				s.mu.Unlock()
 			},
-			getStats:   func(st Stats) int { return st.ClientAssertionJWTs },
-			verifyGone: func(ctx context.Context, s *MemoryStorage) error { return s.ClientAssertionJWTValid(ctx, "expired") }, // Should be valid (no error) when cleaned
-			verifyKeep: func(ctx context.Context, s *MemoryStorage) error { return s.ClientAssertionJWTValid(ctx, "valid") },   // Should return ErrJTIKnown
+			getStats: func(st Stats) int { return st.ClientAssertionJWTs },
+			verifyGone: func(ctx context.Context, s *MemoryStorage) error {
+				return s.ClientAssertionJWTValid(ctx, "test-client", "expired")
+			}, // Should be valid (no error) when cleaned
+			verifyKeep: func(ctx context.Context, s *MemoryStorage) error {
+				return s.ClientAssertionJWTValid(ctx, "test-client", "valid")
+			}, // Should return ErrJTIKnown
 		},
 	}
 
@@ -2792,7 +2812,7 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 				assert.Equal(t, 1, tc.getStats(s.Stats()))
 				if tc.name == "client assertion JWTs" {
 					require.NoError(t, tc.verifyGone(ctx, s), "expired JTI should be valid (cleaned)")
-					assert.ErrorIs(t, tc.verifyKeep(ctx, s), fosite.ErrJTIKnown, "valid JTI should still be known")
+					assert.ErrorIs(t, tc.verifyKeep(ctx, s), oauth2.ErrJTIKnown, "valid JTI should still be known")
 				} else {
 					requireNotFoundError(t, tc.verifyGone(ctx, s))
 					require.NoError(t, tc.verifyKeep(ctx, s))
@@ -2862,7 +2882,7 @@ func TestMemoryStorage_CleanupExpired(t *testing.T) {
 
 	t.Run("cleanup expired invalidated codes", func(t *testing.T) {
 		withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-			request := newMockRequesterWithExpiration("req-1", client, fosite.AuthorizeCode, time.Now().Add(time.Hour))
+			request := newMockRequesterWithExpiration("req-1", client, oauth2.AuthorizeCode, time.Now().Add(time.Hour))
 			require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "code-1", request))
 			require.NoError(t, s.InvalidateAuthorizeCodeSession(ctx, "code-1"))
 
@@ -2889,7 +2909,7 @@ func TestMemoryStorage_CleanupLoop(t *testing.T) {
 		defer storage.Close()
 
 		client := testClient()
-		expiredRequest := newMockRequesterWithExpiration("exp", client, fosite.AuthorizeCode, time.Now().Add(-time.Hour))
+		expiredRequest := newMockRequesterWithExpiration("exp", client, oauth2.AuthorizeCode, time.Now().Add(-time.Hour))
 		require.NoError(t, storage.CreateAuthorizeCodeSession(ctx, "expired", expiredRequest))
 		assert.Equal(t, 1, storage.Stats().AuthCodes)
 
@@ -2941,7 +2961,7 @@ func TestMemoryStorage_Stats(t *testing.T) {
 		_ = s.CreatePKCERequestSession(ctx, "pkce-1", request)
 		_ = s.StoreUpstreamTokens(ctx, "upstream-1", "provider-a", &UpstreamTokens{AccessToken: "test"})
 		_ = s.InvalidateAuthorizeCodeSession(ctx, "code-1")
-		_ = s.SetClientAssertionJWT(ctx, "jti-1", time.Now().Add(time.Minute))
+		_ = s.SetClientAssertionJWT(ctx, "test-client", "jti-1", time.Now().Add(time.Minute))
 
 		now := time.Now()
 		_ = s.CreateUser(ctx, &User{ID: "user-1", CreatedAt: now, UpdatedAt: now})
@@ -2970,13 +2990,13 @@ func TestGetExpirationFromRequester(t *testing.T) {
 
 	tests := []struct {
 		name      string
-		requester fosite.Requester
-		tokenType fosite.TokenType
+		requester oauth2.Requester
+		tokenType oauth2.TokenType
 		expected  time.Duration // 0 means use default
 	}{
-		{"nil requester", nil, fosite.AccessToken, 0},
-		{"nil session", &mockRequester{session: nil}, fosite.AccessToken, 0},
-		{"zero expiration", &mockRequester{session: newMockSession()}, fosite.AccessToken, 0},
+		{"nil requester", nil, oauth2.AccessToken, 0},
+		{"nil session", &mockRequester{session: nil}, oauth2.AccessToken, 0},
+		{"zero expiration", &mockRequester{session: newMockSession()}, oauth2.AccessToken, 0},
 	}
 
 	defaultTTL := time.Hour
@@ -2995,8 +3015,8 @@ func TestGetExpirationFromRequester(t *testing.T) {
 		t.Parallel()
 		expectedExp := time.Now().Add(2 * time.Hour)
 		session := newMockSession()
-		session.SetExpiresAt(fosite.AccessToken, expectedExp)
-		exp := getExpirationFromRequester(&mockRequester{session: session}, fosite.AccessToken, time.Hour)
+		session.SetExpiresAt(oauth2.AccessToken, expectedExp)
+		exp := getExpirationFromRequester(&mockRequester{session: session}, oauth2.AccessToken, time.Hour)
 		assert.WithinDuration(t, expectedExp, exp, time.Second)
 	})
 }
@@ -3014,37 +3034,37 @@ func TestMemoryStorage_InputValidation(t *testing.T) {
 	}{
 		{"CreateAuthorizeCodeSession empty code", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateAuthorizeCodeSession(ctx, "", newMockRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAuthorizeCodeSession nil request", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateAuthorizeCodeSession(ctx, "code", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAccessTokenSession empty signature", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateAccessTokenSession(ctx, "", newMockRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateAccessTokenSession nil request", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateAccessTokenSession(ctx, "sig", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateRefreshTokenSession empty signature", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateRefreshTokenSession(ctx, "", "a", newMockRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateRefreshTokenSession nil request", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateRefreshTokenSession(ctx, "sig", "a", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreatePKCERequestSession empty signature", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreatePKCERequestSession(ctx, "", newMockRequester("r", client))
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreatePKCERequestSession nil request", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreatePKCERequestSession(ctx, "sig", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StoreUpstreamTokens empty sessionID", func(ctx context.Context, s *MemoryStorage) error {
 			return s.StoreUpstreamTokens(ctx, "", "provider-a", &UpstreamTokens{AccessToken: "t"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StorePendingAuthorization empty state", func(ctx context.Context, s *MemoryStorage) error {
 			return s.StorePendingAuthorization(ctx, "", &PendingAuthorization{ClientID: "c"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"StorePendingAuthorization nil pending", func(ctx context.Context, s *MemoryStorage) error {
 			return s.StorePendingAuthorization(ctx, "state", nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 	}
 
 	for _, tt := range tests {
@@ -3383,22 +3403,22 @@ func TestMemoryStorage_UserInputValidation(t *testing.T) {
 	}{
 		{"CreateUser nil user", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateUser(ctx, nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateUser empty ID", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateUser(ctx, &User{ID: ""})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity nil identity", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateProviderIdentity(ctx, nil)
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty user ID", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateProviderIdentity(ctx, &ProviderIdentity{UserID: "", ProviderID: "google", ProviderSubject: "sub"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty provider ID", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateProviderIdentity(ctx, &ProviderIdentity{UserID: "user-1", ProviderID: "", ProviderSubject: "sub"})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 		{"CreateProviderIdentity empty provider subject", func(ctx context.Context, s *MemoryStorage) error {
 			return s.CreateProviderIdentity(ctx, &ProviderIdentity{UserID: "user-1", ProviderID: "google", ProviderSubject: ""})
-		}, fosite.ErrInvalidRequest},
+		}, oauth2.ErrInvalidRequest},
 	}
 
 	for _, tt := range tests {
@@ -3773,7 +3793,7 @@ func TestMemoryStorage_DCRCredentials_UpdateInvalidInputRejected(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 		_, err := s.UpdateDCRCredentialsIfPresent(ctx, nil)
 		require.Error(t, err)
-		assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+		assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 	})
 }
 
@@ -3945,7 +3965,7 @@ func TestMemoryStorage_DCRCredentials_UpdateIfUnchangedInvalidInput(t *testing.T
 			withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 				_, err := s.UpdateDCRCredentialsIfUnchanged(ctx, tt.creds, tt.expected)
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+				assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 			})
 		})
 	}
@@ -3986,7 +4006,7 @@ func TestMemoryStorage_DCRCredentials_UpdateIfUnchangedConcurrent(t *testing.T) 
 // fail-loud-on-invalid-input contract: nil creds, an unpopulated Key
 // (empty Issuer, UpstreamID, RedirectURI, or ScopesHash), and missing RFC 7591
 // mandatory response fields (ClientID, AuthorizationEndpoint,
-// TokenEndpoint) must be rejected with fosite.ErrInvalidRequest rather
+// TokenEndpoint) must be rejected with oauth2.ErrInvalidRequest rather
 // than producing a working-looking write that fails downstream at the
 // upstream's token endpoint.
 func TestMemoryStorage_DCRCredentials_StoreInvalidInputRejected(t *testing.T) {
@@ -4073,7 +4093,7 @@ func TestMemoryStorage_DCRCredentials_StoreInvalidInputRejected(t *testing.T) {
 			withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 				_, err := s.StoreDCRCredentialsIfAbsent(ctx, tc.mutator(validCreds()))
 				require.Error(t, err)
-				assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+				assert.ErrorIs(t, err, oauth2.ErrInvalidRequest)
 				// Confirm the rejection did not partially populate the store.
 				assert.Equal(t, 0, s.Stats().DCRCredentials,
 					"rejected Store must not leave any entry behind")
@@ -4380,10 +4400,10 @@ func TestMemoryStorage_RevokedGrant_RefusalWarns(t *testing.T) {
 	clock.Advance(RecentRotationWindow)
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
-	successor := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
+	successor := newMockRequesterWithExpiration("request-123", testClient(), oauth2.RefreshToken, clock.Now().Add(time.Hour))
 	require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", successor))
 	_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
-	require.ErrorIs(t, err, fosite.ErrInactiveToken)
+	require.ErrorIs(t, err, oauth2.ErrInactiveToken)
 
 	const msg = "refresh token of a revoked grant refused"
 	require.Equal(t, 1, logs.LogCount(slog.LevelWarn, msg))

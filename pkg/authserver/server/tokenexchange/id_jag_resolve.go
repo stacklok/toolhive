@@ -8,8 +8,8 @@ import (
 	"errors"
 	"log/slog"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -36,7 +36,7 @@ const (
 // issuer it resolves the subject, then evaluates the actor policy with the
 // resolved user, so every refusal happens before anything is consumed.
 func (h *IDJAGHandler) idJAGRedemption(
-	ctx context.Context, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, client fosite.Client, resource string,
+	ctx context.Context, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, client oauth2.Client, resource string,
 ) (redemption, error) {
 	d := redemption{
 		claims:   claims,
@@ -79,13 +79,13 @@ func (h *IDJAGHandler) idJAGRedemption(
 // resource-scoped is refused first: nothing else bounds the resource of a
 // marked token on this server's side for such a client.
 func (h *IDJAGHandler) resolveSubject(
-	ctx context.Context, claims *ValidatedClaims, client fosite.Client,
+	ctx context.Context, claims *ValidatedClaims, client oauth2.Client,
 ) (string, error) {
 	clientID := client.GetID()
 	if server.IsUnscopedDCRClient(client) {
 		h.logSubjectRefusal(ctx, claims.Issuer, clientID, reasonClientNotPermitted)
 		return "", errorsx.WithStack(
-			redemptionRefusal(fosite.ErrAccessDenied.ErrorField, reasonClientNotPermitted, hintClientNotPermitted))
+			redemptionRefusal(oauth2.ErrAccessDenied.ErrorField, reasonClientNotPermitted, hintClientNotPermitted))
 	}
 	if h.resolver == nil {
 		h.logSubjectRefusal(ctx, claims.Issuer, clientID, reasonResolverUnavailable)

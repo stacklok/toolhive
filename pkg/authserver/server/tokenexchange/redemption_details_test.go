@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -44,7 +44,7 @@ const (
 
 // detailsProcessingFailed is what the client sees for a hook failure or a hook
 // that returned an entry the ID-JAG did not sign.
-var detailsProcessingFailed = fosite.ErrServerError.
+var detailsProcessingFailed = oauth2.ErrServerError.
 	WithDescription("The authorization_details could not be processed.").GetDescription()
 
 type grantHook = func(context.Context, authorizationdetails.Request) (authorizationdetails.Result, error)
@@ -141,7 +141,7 @@ func withDetails(t *testing.T, claims *ValidatedClaims, raw string) *ValidatedCl
 // step. It returns the request, the response and the consumer.
 func redeemIDJAG(
 	t *testing.T, claims *ValidatedClaims, registry *authorizationdetails.Registry, form url.Values,
-) (*fosite.AccessRequest, *fosite.AccessResponse, *recordingAssertionConsumer, error) {
+) (*oauth2.AccessRequest, *oauth2.AccessResponse, *recordingAssertionConsumer, error) {
 	t.Helper()
 	consumer := &recordingAssertionConsumer{}
 	h := newIDJAGTestHandler(t, &testJWTBearerAssertionValidator{claims: claims}, consumer)
@@ -151,7 +151,7 @@ func redeemIDJAG(
 	if err := h.HandleTokenEndpointRequest(context.Background(), req); err != nil {
 		return req, nil, consumer, err
 	}
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, h.PopulateTokenEndpointResponse(context.Background(), req, resp))
 	return req, resp, consumer, nil
 }

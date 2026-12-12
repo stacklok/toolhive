@@ -6,7 +6,7 @@ package handlers
 import (
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -24,9 +24,9 @@ func newConsentPolicyTestHandler(
 
 	stor := mocks.NewMockStorage(gomock.NewController(t))
 	config := &server.AuthorizationServerConfig{
-		Config: &fosite.Config{AccessTokenIssuer: issuer},
+		Config: &oauth2.Config{Issuer: issuer},
 	}
-	provider := fosite.NewOAuth2Provider(stor, config.Config)
+	provider := oauth2.New(stor, config.Config)
 	var upstreams []NamedUpstream
 	if upstreamCount > 0 {
 		upstreams = []NamedUpstream{{Name: "default", Provider: &mockIDPProvider{}}}

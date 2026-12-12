@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -203,7 +203,7 @@ func RunExchangeGrantStorageContract(t *testing.T, newStore ExchangeGrantStoreFa
 		// Same signature and same jti: the signature check wins.
 		err := store.CreateExchangeGrant(ctx, ContractGrant("sig-1"))
 		require.ErrorIs(t, err, storage.ErrAlreadyExists)
-		assert.NotErrorIs(t, err, fosite.ErrJTIKnown)
+		assert.NotErrorIs(t, err, oauth2.ErrJTIKnown)
 	})
 
 	t.Run("reused jti is refused and writes nothing", func(t *testing.T) {
@@ -213,7 +213,7 @@ func RunExchangeGrantStorageContract(t *testing.T, newStore ExchangeGrantStoreFa
 
 		reuse := ContractGrant("sig-2")
 		reuse.SourceJTI = "jti-sig-1"
-		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), fosite.ErrJTIKnown)
+		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), oauth2.ErrJTIKnown)
 
 		_, err := store.GetExchangeGrant(ctx, "sig-2")
 		assert.ErrorIs(t, err, storage.ErrNotFound)
@@ -238,10 +238,10 @@ func RunExchangeGrantStorageContract(t *testing.T, newStore ExchangeGrantStoreFa
 		reuse.SourceJTI = "jti-sig-1"
 
 		advance(10 * time.Minute) // exactly SourceExpiresAt
-		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), fosite.ErrJTIKnown)
+		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), oauth2.ErrJTIKnown)
 
 		advance(storage.ExchangeGrantMarkerMargin) // exactly SourceExpiresAt + margin
-		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), fosite.ErrJTIKnown)
+		require.ErrorIs(t, store.CreateExchangeGrant(ctx, reuse), oauth2.ErrJTIKnown)
 
 		advance(time.Second) // just past it
 		require.NoError(t, store.CreateExchangeGrant(ctx, reuse))
@@ -290,7 +290,7 @@ func RunExchangeGrantStorageContract(t *testing.T, newStore ExchangeGrantStoreFa
 			switch {
 			case err == nil:
 				ok++
-			case errors.Is(err, fosite.ErrJTIKnown):
+			case errors.Is(err, oauth2.ErrJTIKnown):
 				known++
 			default:
 				t.Errorf("unexpected error: %v", err)

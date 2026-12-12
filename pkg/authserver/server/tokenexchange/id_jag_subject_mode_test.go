@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -109,7 +109,7 @@ func TestIDJAGHandler_SubjectMode(t *testing.T) {
 			h.resolver = resolver
 			req := newIDJAGRequest(t, newTestJWKS(t), idJAGTestClientID)
 			if tt.clientAudience != nil {
-				req.Client = &fosite.DefaultClient{ID: idJAGTestClientID, Audience: tt.clientAudience}
+				req.Client = &oauth2.DefaultClient{ID: idJAGTestClientID, Audience: tt.clientAudience}
 			}
 			original := req.GetSession()
 

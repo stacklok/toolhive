@@ -12,8 +12,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
@@ -52,7 +52,7 @@ type idJAGDecision struct {
 // so a refused entry never reaches the actor validator. It writes nothing and
 // never calls the actor validator, because it runs in both handler phases.
 func (h *RefreshTokenHandler) decideIDJAG(
-	ctx context.Context, requester fosite.AccessRequester, policy ConfiguredClientPolicy,
+	ctx context.Context, requester oauth2.AccessRequester, policy ConfiguredClientPolicy,
 	log *slog.Logger, now time.Time,
 ) (*idJAGDecision, error) {
 	clientID := requester.GetClient().GetID()
@@ -142,7 +142,7 @@ func (h *RefreshTokenHandler) decideIDJAG(
 // which ends at its own short expiry, but a grant that expires meanwhile is
 // refused as invalid_grant by the mint's bounds check, on either path.
 func (h *RefreshTokenHandler) issueIDJAG(
-	ctx context.Context, d *idJAGDecision, responder fosite.AccessResponder,
+	ctx context.Context, d *idJAGDecision, responder oauth2.AccessResponder,
 ) error {
 	mint, now := d.mint, h.clock()
 	var res ActorResult
@@ -239,9 +239,9 @@ func (h *RefreshTokenHandler) validateIDJAGActor(
 	res, checkedAt, reason, err := validateActor(ctx, d.actor.Validator, h.actorLimiter, req, h.clock, h.actorTimeout)
 	if err != nil {
 		attrs := []any{"reason", reason}
-		// Every error validateActor returns is an *fosite.RFC6749Error; its
+		// Every error validateActor returns is an *oauth2.RFC6749Error; its
 		// cause is absent only for an expired result.
-		var oauthErr *fosite.RFC6749Error
+		var oauthErr *oauth2.RFC6749Error
 		if errors.As(err, &oauthErr) && oauthErr.Unwrap() != nil {
 			attrs = append(attrs, "error", oauthErr.Unwrap())
 		}

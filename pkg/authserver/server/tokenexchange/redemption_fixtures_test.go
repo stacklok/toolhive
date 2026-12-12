@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,9 +45,9 @@ func testIssuanceDeps(validator JWTBearerAssertionValidator, trustedIssuers []Tr
 		validator:     validator,
 		tokenEndpoint: testTokenEndpoint,
 		consumer:      &recordingAssertionConsumer{},
-		config: &fosite.Config{
-			AccessTokenLifespan:      time.Hour,
-			AudienceMatchingStrategy: fosite.DefaultAudienceMatchingStrategy,
+		config: &oauth2.Config{
+			AccessTokenLifespan: time.Hour,
+			AudienceStrategy:    oauth2.PrefixResourceStrategy,
 		},
 		strategy:       &mockAccessTokenStrategy{},
 		tokenStorage:   &mockAccessTokenStorage{},
@@ -58,7 +58,7 @@ func testIssuanceDeps(validator JWTBearerAssertionValidator, trustedIssuers []Tr
 // setASIssuer sets the server issuer the way the factory does: the compose-time
 // value and the provider the profile reads per request.
 func (d *issuanceDeps) setASIssuer(issuer string) {
-	d.config.AccessTokenIssuer = issuer
+	d.config.Issuer = issuer
 	d.asIssuer = issuer
 }
 

@@ -9,7 +9,8 @@ import (
 	"net/http"
 	"net/url"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 )
 
 // privateKeyJWTAssertionType is the client_assertion_type for private_key_jwt
@@ -18,21 +19,10 @@ const privateKeyJWTAssertionType = "urn:ietf:params:oauth:client-assertion-type:
 
 // isPrivateKeyJWTRequest reports whether form asks for private_key_jwt client
 // authentication with a client_assertion. A request that sets only the type
-// is left to fosite, which refuses it as invalid_request.
+// without a client_assertion is handled separately in AuthenticateClient and
+// refused as invalid_request (HTTP 400).
 func isPrivateKeyJWTRequest(form url.Values) bool {
 	return form.Get("client_assertion_type") == privateKeyJWTAssertionType && form.Get("client_assertion") != ""
-}
-
-// clientAssertionClaimErrors are the messages of the claim validation errors
-// that fosite returns unwrapped, as plain errors, when it parses a client
-// assertion (see fosite/token/jwt MapClaims.Valid). fosite returns the bare
-// errors.New value and drops the ValidationError flags, so there is nothing
-// typed to match. TestClientAssertionErrorStrategy runs real fosite, so a
-// changed message fails that test on upgrade.
-var clientAssertionClaimErrors = map[string]struct{}{
-	"Token is expired":         {},
-	"Token used before issued": {},
-	"Token is not valid yet":   {},
 }
 
 type clientAssertionStoreFailureKey struct{}
@@ -41,11 +31,11 @@ type clientAssertionStoreFailure struct{ err error }
 
 // RecordClientAssertionStoreFailure lets a storage backend report that it could
 // not check or record a client assertion's jti for a reason other than a replay.
-// fosite discards the error ClientAssertionJWTValid returns, so the client
-// authentication strategy reads the recorded error from the context instead. For
-// both calls, the recorded error tells the strategy that the failure is a storage
-// failure rather than a verdict on the assertion, so it is returned as
-// server_error. Storage decorators must pass ctx through to the backend unchanged.
+// Authelia wraps ClientAssertionJWTValid errors with ErrInvalidClient unless
+// they satisfy IntrospectionServerFailure; recording storage failures on the
+// context lets clientAssertionErrorStrategy uniformly surface backend errors as
+// server_error (HTTP 500) across both the provider path and the clock-skew
+// recovery path. Storage decorators must pass ctx through to the backend unchanged.
 func RecordClientAssertionStoreFailure(ctx context.Context, err error) {
 	if f, ok := ctx.Value(clientAssertionStoreFailureKey{}).(*clientAssertionStoreFailure); ok {
 		f.err = err
@@ -55,73 +45,82 @@ func RecordClientAssertionStoreFailure(ctx context.Context, err error) {
 // NewClientAssertionStoreFailureContext returns a context on which
 // RecordClientAssertionStoreFailure records, and a function that returns what
 // was recorded (nil if nothing was). The client authentication strategy uses it
-// around fosite; storage tests use it to check what a backend reports.
+// around the provider; storage tests use it to check what a backend reports.
 func NewClientAssertionStoreFailureContext(ctx context.Context) (context.Context, func() error) {
 	failure := &clientAssertionStoreFailure{}
 	return context.WithValue(ctx, clientAssertionStoreFailureKey{}, failure), func() error { return failure.err }
 }
 
-// newClientAssertionErrorStrategy makes every rejected private_key_jwt client
-// assertion surface as invalid_client, as RFC 6749 section 5.2 requires for a
-// failed client authentication.
+// clientAssertionErrorStrategy normalizes private_key_jwt client-assertion
+// errors so rejected assertions surface as invalid_client (HTTP 401) per
+// RFC 6749 section 5.2 while preserving ToolHive's documented wire contracts:
 //
-// fosite already does this for most failures, but a few escape with another
-// error: an expired, not-yet-valid or future-issued assertion comes back as a
-// plain error (HTTP 500 server_error), and an unknown signing key or a reused
-// jti comes back as invalid_request / jti_known (HTTP 400). A request that sets
-// client_assertion_type but omits client_assertion stays invalid_request (HTTP
-// 400), as RFC 6749 section 5.2 says for a missing parameter. Errors that are
-// not a verdict on the assertion are not rewritten into invalid_client: a
-// misconfiguration is returned unchanged, and a storage failure while checking
-// or recording the jti is reported by the storage backend through
-// RecordClientAssertionStoreFailure and returned as server_error (HTTP 500).
-func newClientAssertionErrorStrategy(next fosite.ClientAuthenticationStrategy) fosite.ClientAuthenticationStrategy {
-	return func(ctx context.Context, r *http.Request, form url.Values) (fosite.Client, error) {
-		if !isPrivateKeyJWTRequest(form) {
-			return next(ctx, r, form)
-		}
-		ctx, storeFailure := NewClientAssertionStoreFailureContext(ctx)
-		client, err := next(ctx, r, form)
-		if err == nil {
-			return client, nil
-		}
-		if failure := storeFailure(); failure != nil {
-			return nil, fosite.ErrServerError.WithWrap(failure).WithDebug(failure.Error())
-		}
-		return client, mapClientAssertionError(err)
-	}
+//   - A request that sets client_assertion_type without client_assertion is
+//     refused with invalid_request (HTTP 400) per RFC 6749 section 5.2.
+//   - JWT time-claim validation errors (wrapped inside ErrInvalidClient by
+//     Authelia) receive ToolHive's documented iat/nbf/exp hint.
+//   - Any invalid_request or jti_known error returned during assertion
+//     verification is rewritten to invalid_client.
+//   - Storage failures recorded via RecordClientAssertionStoreFailure surface
+//     as server_error (HTTP 500) rather than an authentication verdict.
+type clientAssertionErrorStrategy struct {
+	next oauth2.ClientAuthenticationStrategy
 }
 
-// isClientAssertionTimeError reports whether err is one of the bare time
-// validation errors in clientAssertionClaimErrors.
-func isClientAssertionTimeError(err error) bool {
-	var rfcErr *fosite.RFC6749Error
-	if errors.As(err, &rfcErr) {
-		return false
+func newClientAssertionErrorStrategy(next oauth2.ClientAuthenticationStrategy) oauth2.ClientAuthenticationStrategy {
+	return &clientAssertionErrorStrategy{next: next}
+}
+
+func (s *clientAssertionErrorStrategy) AuthMethodsSupported(ctx context.Context) []string {
+	return s.next.AuthMethodsSupported(ctx)
+}
+
+func (s *clientAssertionErrorStrategy) AuthenticateClient(
+	ctx context.Context, r *http.Request, form url.Values, strategy oauth2.EndpointClientAuthStrategy,
+) (oauth2.Client, string, error) {
+	if form.Get("client_assertion_type") == privateKeyJWTAssertionType && form.Get("client_assertion") == "" {
+		return nil, "", oauth2.ErrInvalidRequest.WithHint(
+			"The request parameter 'client_assertion' must be set when using 'client_assertion_type' of " +
+				"'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'.")
 	}
-	_, ok := clientAssertionClaimErrors[err.Error()]
-	return ok
+	if !isPrivateKeyJWTRequest(form) {
+		return s.next.AuthenticateClient(ctx, r, form, strategy)
+	}
+	ctx, storeFailure := NewClientAssertionStoreFailureContext(ctx)
+	client, method, err := s.next.AuthenticateClient(ctx, r, form, strategy)
+	if err == nil {
+		return client, method, nil
+	}
+	if failure := storeFailure(); failure != nil {
+		return nil, "", oauth2.ErrServerError.WithWrap(failure).WithDebug(failure.Error())
+	}
+	return client, method, mapClientAssertionError(err)
+}
+
+// isClientAssertionTimeError reports whether err is a JWT time-claim validation
+// failure (expired, used before issued, or not valid yet) and nothing else.
+func isClientAssertionTimeError(err error) bool {
+	var valErr *jwt.ValidationError
+	if errors.As(err, &valErr) && valErr.Errors != 0 {
+		const timeFlags = jwt.ValidationErrorExpired | jwt.ValidationErrorIssuedAt | jwt.ValidationErrorNotValidYet
+		return valErr.Errors&^timeFlags == 0
+	}
+	return false
 }
 
 func mapClientAssertionError(err error) error {
-	var rfcErr *fosite.RFC6749Error
-	if errors.As(err, &rfcErr) {
-		switch rfcErr.ErrorField {
-		// invalid_request: fosite's findPublicKey reports an unknown kid or no
-		// matching key this way. It also covers "server configuration does not
-		// support OpenID Connect specific authentication methods", which fosite
-		// returns when the client is not an OpenIDConnectClient, as for a SPIFFE
-		// static client; that case is remapped here to invalid_client too.
-		// jti_known: a replayed jti.
-		case fosite.ErrInvalidRequest.ErrorField, fosite.ErrJTIKnown.ErrorField:
-			return fosite.ErrInvalidClient.WithHint(rfcErr.HintField).WithWrap(err)
-		}
-		return err
-	}
 	if isClientAssertionTimeError(err) {
-		return fosite.ErrInvalidClient.
+		return oauth2.ErrInvalidClient.
 			WithHint("The 'client_assertion' claims could not be validated, check the iat, nbf and exp values.").
 			WithWrap(err)
+	}
+	var rfcErr *oauth2.RFC6749Error
+	if errors.As(err, &rfcErr) {
+		switch rfcErr.ErrorField {
+		case oauth2.ErrInvalidRequest.ErrorField, oauth2.ErrJTIKnown.ErrorField:
+			return oauth2.ErrInvalidClient.WithHint(rfcErr.HintField).WithWrap(err)
+		}
+		return err
 	}
 	return err
 }

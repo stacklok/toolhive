@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"net/url"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 )
@@ -20,9 +20,9 @@ type issuanceDeps struct {
 	validator        JWTBearerAssertionValidator
 	tokenEndpoint    string
 	consumer         storage.AssertionJWTConsumer
-	config           *fosite.Config
-	strategy         oauth2.AccessTokenStrategy
-	tokenStorage     oauth2.AccessTokenStorage
+	config           *oauth2.Config
+	strategy         hoauth2.AccessTokenStrategy
+	tokenStorage     hoauth2.AccessTokenStorage
 	trustedIssuers   []TrustedIssuer // resolved, NOT filtered by assertion type
 	allowedAudiences []string        // read by grantProfile and the ID-JAG handler
 

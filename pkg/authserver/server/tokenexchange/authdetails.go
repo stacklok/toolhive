@@ -12,8 +12,8 @@ import (
 	"net/url"
 	"slices"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -98,7 +98,7 @@ func (h *Handler) parseAuthorizationDetails(form url.Values, clientID string) (*
 func (*Handler) grantAuthorizationDetails(
 	ctx context.Context,
 	pending *authorizationdetails.Pending,
-	requester fosite.AccessRequester,
+	requester oauth2.AccessRequester,
 	params *formParams,
 	claims *ValidatedClaims,
 	actorSub string,
@@ -130,7 +130,7 @@ func (*Handler) grantAuthorizationDetails(
 // echoAuthorizationDetails adds the granted authorization_details to the
 // response. The value is the granted JSON that grantAuthorizationDetails
 // stored in the form; without a registry the parameter is never echoed.
-func (h *Handler) echoAuthorizationDetails(requester fosite.AccessRequester, responder fosite.AccessResponder) {
+func (h *Handler) echoAuthorizationDetails(requester oauth2.AccessRequester, responder oauth2.AccessResponder) {
 	if h.authorizationDetailsRegistry == nil {
 		return
 	}
@@ -153,7 +153,7 @@ func grantFailure(ctx context.Context, clientID string, err error, level func(re
 		slog.Log(ctx, level(rejectHookRejected), "authorization_details rejected",
 			"client_id", clientID, "reason", rejectHookRejected,
 			"code", string(typed.Code), "hook_reason", typed.Reason)
-		return &fosite.RFC6749Error{
+		return &oauth2.RFC6749Error{
 			ErrorField:       string(typed.Code),
 			DescriptionField: typed.Reason,
 			CodeField:        http.StatusBadRequest,
@@ -163,7 +163,7 @@ func grantFailure(ctx context.Context, clientID string, err error, level func(re
 		"client_id", clientID, "reason", rejectHookFailed)
 	// The error text may hold internal data, so it is never logged or
 	// returned to the client.
-	return errorsx.WithStack(fosite.ErrServerError.WithDescription("The authorization_details could not be processed."))
+	return errorsx.WithStack(oauth2.ErrServerError.WithDescription("The authorization_details could not be processed."))
 }
 
 func warnAuthorizationDetailsRejected(clientID, reason string) {
@@ -172,16 +172,16 @@ func warnAuthorizationDetailsRejected(clientID, reason string) {
 
 // repeatedAuthorizationDetailsError is returned when the authorization_details
 // parameter appears more than once.
-func repeatedAuthorizationDetailsError() *fosite.RFC6749Error {
-	return &fosite.RFC6749Error{
+func repeatedAuthorizationDetailsError() *oauth2.RFC6749Error {
+	return &oauth2.RFC6749Error{
 		ErrorField:       string(authorizationdetails.CodeInvalidRequest),
 		DescriptionField: "The authorization_details parameter must not be repeated.",
 		CodeField:        http.StatusBadRequest,
 	}
 }
 
-func invalidAuthorizationDetailsError() *fosite.RFC6749Error {
-	return &fosite.RFC6749Error{
+func invalidAuthorizationDetailsError() *oauth2.RFC6749Error {
+	return &oauth2.RFC6749Error{
 		ErrorField:       string(authorizationdetails.CodeInvalidAuthorizationDetails),
 		DescriptionField: "The authorization_details parameter is invalid.",
 		CodeField:        http.StatusBadRequest,

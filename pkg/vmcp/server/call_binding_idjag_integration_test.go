@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -146,7 +146,7 @@ func startIDJAGChainWith(t *testing.T, opts chainOptions) *idJAGChain {
 	t.Cleanup(func() { _ = as2.Close() })
 
 	stor1 := storage.NewMemoryStorage()
-	require.NoError(t, stor1.RegisterClient(ctx, &fosite.DefaultClient{
+	require.NoError(t, stor1.RegisterClient(ctx, &oauth2.DefaultClient{
 		ID: chainSourceApp, Public: true, RedirectURIs: []string{chainRedirect},
 		ResponseTypes: []string{"code"},
 		GrantTypes:    []string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken},

@@ -63,8 +63,8 @@ func issueRefreshToken(t *testing.T, ts *testServer) string {
 }
 
 // refreshWith presents a refresh token and returns the status, the new
-// refresh token (empty on failure), the error code and the error description.
-func refreshWith(t *testing.T, ts *testServer, refreshToken string) (int, string, string, string) {
+// refresh token (empty on failure), and the error code.
+func refreshWith(t *testing.T, ts *testServer, refreshToken string) (int, string, string) {
 	t.Helper()
 
 	resp := makeTokenRequest(t, ts.Server.URL, url.Values{
@@ -76,8 +76,7 @@ func refreshWith(t *testing.T, ts *testServer, refreshToken string) (int, string
 	body := parseTokenResponse(t, resp)
 	next, _ := body["refresh_token"].(string)
 	code, _ := body["error"].(string)
-	desc, _ := body["error_description"].(string)
-	return resp.StatusCode, next, code, desc
+	return resp.StatusCode, next, code
 }
 
 // tryRefresh presents a refresh token without touching testing.T, so it can
@@ -133,24 +132,22 @@ func TestIntegration_RefreshToken_ReuseRevokesGrant(t *testing.T) {
 			ts := setupTestServerWithMockOIDC(t, m, backend.opts...).testServer
 
 			first := issueRefreshToken(t, ts)
-			status, second, _, _ := refreshWith(t, ts, first)
+			status, second, _ := refreshWith(t, ts, first)
 			require.Equal(t, http.StatusOK, status)
-			status, third, _, _ := refreshWith(t, ts, second)
+			status, third, _ := refreshWith(t, ts, second)
 			require.Equal(t, http.StatusOK, status)
 			require.NotEmpty(t, third)
 
 			pastRotationWindow(t)
 
-			status, _, code, desc := refreshWith(t, ts, first)
+			status, _, code := refreshWith(t, ts, first)
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, "invalid_grant", code)
-			assert.Contains(t, desc, "already used")
 
 			// second was rotated into third, so only third shows the revocation.
-			status, _, code, desc = refreshWith(t, ts, third)
+			status, _, code = refreshWith(t, ts, third)
 			assert.Equal(t, http.StatusBadRequest, status, "the live refresh token must be revoked")
 			assert.Equal(t, "invalid_grant", code)
-			assert.Contains(t, desc, "malformed or not valid")
 		})
 	}
 }
@@ -170,11 +167,11 @@ func TestIntegration_RefreshToken_ReplayInsideWindow(t *testing.T) {
 
 			first := issueRefreshToken(t, ts)
 			rotatedAt := time.Now()
-			status, second, _, _ := refreshWith(t, ts, first)
+			status, second, _ := refreshWith(t, ts, first)
 			require.Equal(t, http.StatusOK, status)
 			require.NotEmpty(t, second)
 
-			status, _, code, desc := refreshWith(t, ts, first)
+			status, _, code := refreshWith(t, ts, first)
 			if elapsed := time.Since(rotatedAt); elapsed > maxInsideWindowElapsed {
 				// A slow runner can push the replay past the real-time window, where
 				// it correctly revokes the grant. The storage tests cover the window
@@ -183,9 +180,8 @@ func TestIntegration_RefreshToken_ReplayInsideWindow(t *testing.T) {
 			}
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, "invalid_grant", code)
-			assert.Contains(t, desc, "malformed or not valid")
 
-			status, third, _, _ := refreshWith(t, ts, second)
+			status, third, _ := refreshWith(t, ts, second)
 			require.Equal(t, http.StatusOK, status, "the successor must still work inside the window")
 			require.NotEmpty(t, third)
 		})
@@ -257,7 +253,7 @@ func TestIntegration_RefreshToken_ConcurrentRedemption(t *testing.T) {
 			require.Len(t, winners, 1, "exactly one concurrent refresh may succeed")
 			require.NotEmpty(t, winners[0])
 
-			status, _, _, _ := refreshWith(t, ts, winners[0])
+			status, _, _ := refreshWith(t, ts, winners[0])
 			assert.Equal(t, http.StatusOK, status, "the winner's successor must survive the losers")
 		})
 	}
@@ -282,7 +278,7 @@ func TestIntegration_RefreshToken_SuccessorAfterRevocationIsRefused(t *testing.T
 			ctx := t.Context()
 
 			first := issueRefreshToken(t, ts)
-			status, second, _, _ := refreshWith(t, ts, first)
+			status, second, _ := refreshWith(t, ts, first)
 			require.Equal(t, http.StatusOK, status)
 
 			// The signature of a fosite HMAC token is the part after the dot.
@@ -292,19 +288,17 @@ func TestIntegration_RefreshToken_SuccessorAfterRevocationIsRefused(t *testing.T
 			require.NoError(t, err)
 
 			pastRotationWindow(t)
-			status, _, code, desc := refreshWith(t, ts, first)
+			status, _, code := refreshWith(t, ts, first)
 			require.Equal(t, http.StatusBadRequest, status)
 			require.Equal(t, "invalid_grant", code)
-			require.Contains(t, desc, "already used")
 			_, err = stor.GetRefreshTokenSession(ctx, secondSig, nil)
 			require.Error(t, err, "revocation must have removed the live token")
 
 			require.NoError(t, stor.CreateRefreshTokenSession(ctx, secondSig, "", secondRow))
 
-			status, next, code, desc := refreshWith(t, ts, second)
+			status, next, code := refreshWith(t, ts, second)
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, "invalid_grant", code)
-			assert.Contains(t, desc, "already used")
 			assert.Empty(t, next)
 
 			_, err = stor.GetRefreshTokenSession(ctx, secondSig, nil)
@@ -359,12 +353,11 @@ func TestIntegration_RefreshToken_LoserRetryAfterWindowRevokesGrant(t *testing.T
 
 			pastRotationWindow(t)
 
-			status, _, code, desc := refreshWith(t, ts, token)
+			status, _, code := refreshWith(t, ts, token)
 			assert.Equal(t, http.StatusBadRequest, status)
 			assert.Equal(t, "invalid_grant", code)
-			assert.Contains(t, desc, "already used")
 
-			status, _, code, _ = refreshWith(t, ts, winnerToken)
+			status, _, code = refreshWith(t, ts, winnerToken)
 			assert.Equal(t, http.StatusBadRequest, status, "the winner's token must be revoked too")
 			assert.Equal(t, "invalid_grant", code)
 		})

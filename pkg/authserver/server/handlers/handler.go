@@ -27,8 +27,8 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-chi/chi/v5"
-	"github.com/ory/fosite"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
@@ -73,7 +73,7 @@ func (u *NamedUpstream) callbackRoute() string {
 
 // Handler provides HTTP handlers for the OAuth authorization server endpoints.
 type Handler struct {
-	provider  fosite.OAuth2Provider
+	provider  oauth2.Provider
 	config    *server.AuthorizationServerConfig
 	storage   storage.Storage
 	upstreams []NamedUpstream
@@ -82,7 +82,7 @@ type Handler struct {
 	// storage.ClientStoreBelowCIMD), selected once at construction.
 	// callbackClient reads it only when the CIMD fetch limiter refuses the
 	// ordinary lookup.
-	continuationFallback fosite.ClientManager
+	continuationFallback oauth2.ClientManager
 	// tokenOnly is derived at construction from the absence of upstreams and is
 	// the single source of truth for token-only capability behavior.
 	tokenOnly    bool
@@ -319,7 +319,7 @@ func WithConnectEntryPoint() Option {
 // upstreams defines the ordered sequence of upstream providers consulted
 // during multi-upstream authorization flows (e.g., sequential token acquisition).
 //
-// Returns an error if config is nil, if config's embedded *fosite.Config is
+// Returns an error if config is nil, if config's embedded *oauth2.Config is
 // nil, if the connect return URL is invalid, or if any entry has an empty name,
 // a nil provider, or a duplicate name.
 // Upstream names must be unique: upstreamByName returns the
@@ -328,7 +328,7 @@ func WithConnectEntryPoint() Option {
 // here is far easier to diagnose than a nil-deref panic or a shadowed provider
 // deep inside an HTTP handler at request time.
 func NewHandler(
-	provider fosite.OAuth2Provider,
+	provider oauth2.Provider,
 	config *server.AuthorizationServerConfig,
 	stor storage.Storage,
 	upstreams []NamedUpstream,
@@ -336,7 +336,7 @@ func NewHandler(
 ) (*Handler, error) {
 	if config == nil || config.Config == nil {
 		return nil, fmt.Errorf(
-			"handlers: AuthorizationServerConfig with embedded *fosite.Config must be non-nil")
+			"handlers: AuthorizationServerConfig with embedded *oauth2.Config must be non-nil")
 	}
 	if err := validateNamedUpstreams(upstreams); err != nil {
 		return nil, err
@@ -906,5 +906,5 @@ func (h *Handler) upstreamByName(name string) (upstream.OAuth2Provider, bool) {
 // that h.config and h.config.Config are non-nil, so this method does not
 // re-validate.
 func (h *Handler) issuer() string {
-	return h.config.AccessTokenIssuer
+	return h.config.Issuer
 }

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -49,8 +49,8 @@ func userKeyedOpts(backend []testServerOption, opts ...testServerOption) []testS
 	return append(append([]testServerOption{withUserKeyedUpstreamStorage()}, backend...), opts...)
 }
 
-func userKeyedSecondClient() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
+func userKeyedSecondClient() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
 		ID:            userKeyedSecondClientID,
 		RedirectURIs:  []string{testRedirectURI},
 		ResponseTypes: []string{"code"},

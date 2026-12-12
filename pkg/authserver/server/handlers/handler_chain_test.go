@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -431,13 +431,8 @@ func TestNextMissingUpstream_StorageError(t *testing.T) {
 	storageErr := errors.New("connection refused")
 	stor.EXPECT().GetAllUpstreamTokens(gomock.Any(), gomock.Any()).Return(nil, storageErr).Times(1)
 
-	jwtStrategy := compose.NewOAuth2JWTStrategy(
-		func(_ context.Context) (any, error) {
-			return rsaKey, nil
-		},
-		compose.NewOAuth2HMACStrategy(oauth2Config.Config),
-		oauth2Config.Config,
-	)
+	jwtStrategy, err := server.NewSigner(oauth2Config.SigningKey).AccessTokenStrategy(oauth2Config.Config, false)
+	require.NoError(t, err)
 
 	provider := compose.Compose(
 		oauth2Config.Config,
@@ -475,16 +470,16 @@ func TestHandler_issuer(t *testing.T) {
 		expected string
 	}{
 		{
-			name: "returns configured AccessTokenIssuer",
+			name: "returns configured Issuer",
 			config: &server.AuthorizationServerConfig{
-				Config: &fosite.Config{AccessTokenIssuer: "https://as.example.com"},
+				Config: &oauth2.Config{Issuer: "https://as.example.com"},
 			},
 			expected: "https://as.example.com",
 		},
 		{
-			name: "returns empty string when AccessTokenIssuer is unset",
+			name: "returns empty string when Issuer is unset",
 			config: &server.AuthorizationServerConfig{
-				Config: &fosite.Config{},
+				Config: &oauth2.Config{},
 			},
 			expected: "",
 		},

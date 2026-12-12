@@ -6,7 +6,7 @@ package consentpolicy
 import (
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
@@ -18,48 +18,48 @@ func TestIsBackChannelOnlyClient(t *testing.T) {
 
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		want   bool
 	}{
 		{
 			name: "interactive authorization client",
-			client: &fosite.DefaultClient{
-				GrantTypes:    fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
-				ResponseTypes: fosite.Arguments{oauthproto.ResponseTypeCode},
+			client: &oauth2.DefaultClient{
+				GrantTypes:    oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
+				ResponseTypes: oauth2.Arguments{oauthproto.ResponseTypeCode},
 			},
 		},
 		{
 			name: "delegate-shaped client with authorization_code and token exchange",
-			client: &fosite.DefaultClient{
-				GrantTypes: fosite.Arguments{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeTokenExchange},
+			client: &oauth2.DefaultClient{
+				GrantTypes: oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeTokenExchange},
 			},
 		},
 		{
 			name: "no response types",
-			client: noResponseClient{DefaultClient: &fosite.DefaultClient{
-				GrantTypes: fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
+			client: noResponseClient{DefaultClient: &oauth2.DefaultClient{
+				GrantTypes: oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
 			}},
 			want: true,
 		},
 		{
 			name: "token exchange only",
-			client: &fosite.DefaultClient{
-				GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange},
+			client: &oauth2.DefaultClient{
+				GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange},
 			},
 			want: true,
 		},
 		{
 			name: "token exchange and jwt-bearer without authorization_code",
-			client: &fosite.DefaultClient{
-				GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeJWTBearer},
+			client: &oauth2.DefaultClient{
+				GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeJWTBearer},
 			},
 			want: true,
 		},
 		{
 			name: "explicit back-channel marker despite interactive metadata",
-			client: &markedInteractiveClient{DefaultClient: &fosite.DefaultClient{
-				GrantTypes:    fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
-				ResponseTypes: fosite.Arguments{oauthproto.ResponseTypeCode},
+			client: &markedInteractiveClient{DefaultClient: &oauth2.DefaultClient{
+				GrantTypes:    oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
+				ResponseTypes: oauth2.Arguments{oauthproto.ResponseTypeCode},
 			}},
 			want: true,
 		},
@@ -76,34 +76,34 @@ func TestIsBackChannelOnlyClient(t *testing.T) {
 func TestIsEligibleClient(t *testing.T) {
 	t.Parallel()
 
-	validClient := func() *fosite.DefaultClient {
-		return &fosite.DefaultClient{
+	validClient := func() *oauth2.DefaultClient {
+		return &oauth2.DefaultClient{
 			ID:            "client",
-			Secret:        []byte("secret"),
-			GrantTypes:    fosite.Arguments{oauthproto.GrantTypeAuthorizationCode},
-			ResponseTypes: fosite.Arguments{oauthproto.ResponseTypeCode},
+			ClientSecret:  registration.NewSHA256ClientSecretFromPlaintext([]byte("secret")),
+			GrantTypes:    oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode},
+			ResponseTypes: oauth2.Arguments{oauthproto.ResponseTypeCode},
 			RedirectURIs:  []string{"https://client.example/callback"},
 		}
 	}
 	tests := []struct {
 		name   string
-		client fosite.Client
+		client oauth2.Client
 		want   bool
 	}{
 		{name: "eligible confidential authorization client", client: validClient(), want: true},
 		{name: "nil client"},
-		{name: "public client", client: func() *fosite.DefaultClient { c := validClient(); c.Public = true; return c }()},
-		{name: "missing authorization-code grant", client: func() *fosite.DefaultClient {
+		{name: "public client", client: func() *oauth2.DefaultClient { c := validClient(); c.Public = true; return c }()},
+		{name: "missing authorization-code grant", client: func() *oauth2.DefaultClient {
 			c := validClient()
-			c.GrantTypes = fosite.Arguments{"refresh_token"}
+			c.GrantTypes = oauth2.Arguments{"refresh_token"}
 			return c
 		}()},
-		{name: "missing code response type", client: func() *fosite.DefaultClient {
+		{name: "missing code response type", client: func() *oauth2.DefaultClient {
 			c := validClient()
-			c.ResponseTypes = fosite.Arguments{"token"}
+			c.ResponseTypes = oauth2.Arguments{"token"}
 			return c
 		}()},
-		{name: "missing redirect URI", client: func() *fosite.DefaultClient { c := validClient(); c.RedirectURIs = nil; return c }()},
+		{name: "missing redirect URI", client: func() *oauth2.DefaultClient { c := validClient(); c.RedirectURIs = nil; return c }()},
 		{name: "marked back-channel client with otherwise valid metadata", client: &markedInteractiveClient{DefaultClient: validClient()}},
 	}
 	for _, tt := range tests {
@@ -115,13 +115,13 @@ func TestIsEligibleClient(t *testing.T) {
 }
 
 type noResponseClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 }
 
-func (noResponseClient) GetResponseTypes() fosite.Arguments { return nil }
+func (noResponseClient) GetResponseTypes() oauth2.Arguments { return nil }
 
 type markedInteractiveClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	registration.BackChannelOnlyMarker
 }
 

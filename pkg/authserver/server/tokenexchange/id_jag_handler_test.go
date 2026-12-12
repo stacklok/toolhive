@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -100,16 +100,16 @@ func newIDJAGTestHandlerWithIssuer(
 	return newTestIDJAGHandler(t, deps)
 }
 
-func newIDJAGRequest(t *testing.T, tj *testJWKS, clientID string) *fosite.AccessRequest {
+func newIDJAGRequest(t *testing.T, tj *testJWKS, clientID string) *oauth2.AccessRequest {
 	t.Helper()
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 	req.Form = url.Values{
 		"assertion": {signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG)},
 		"resource":  {idJAGTestResource},
 	}
 	if clientID != "" {
-		req.Client = &fosite.DefaultClient{ID: clientID, Audience: []string{idJAGTestResource}}
+		req.Client = &oauth2.DefaultClient{ID: clientID, Audience: []string{idJAGTestResource}}
 	}
 	return req
 }
@@ -122,34 +122,34 @@ func TestIDJAGHandler_MatchingAndClientAuth(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		grantTypes  fosite.Arguments
+		grantTypes  oauth2.Arguments
 		assertion   string
 		wantHandles bool
 	}{
 		{
 			name:        "ID-JAG assertion matches",
-			grantTypes:  fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes:  oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:   signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
 			wantHandles: true,
 		},
 		{
 			name:       "plain assertion is left for the unbound handler",
-			grantTypes: fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes: oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:  signAssertionWithType(t, tj, nil),
 		},
 		{
 			name:       "JWT typ is left for the unbound handler",
-			grantTypes: fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes: oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:  signAssertionWithType(t, tj, "JWT"),
 		},
 		{
 			name:       "media-type ID-JAG typ is left for the unbound handler",
-			grantTypes: fosite.Arguments{oauthproto.GrantTypeJWTBearer},
+			grantTypes: oauth2.Arguments{oauthproto.GrantTypeJWTBearer},
 			assertion:  signAssertionWithType(t, tj, "application/"+oauthproto.JWTTypeIDJAG),
 		},
 		{
 			name:       "other grant does not match",
-			grantTypes: fosite.Arguments{"client_credentials"},
+			grantTypes: oauth2.Arguments{"client_credentials"},
 			assertion:  signAssertionWithType(t, tj, oauthproto.JWTTypeIDJAG),
 		},
 	}
@@ -233,9 +233,9 @@ func TestIDJAGHandler_ClientGrantAndAudience(t *testing.T) {
 		gated      bool
 		grantTypes []string
 		audience   []string
-		strategy   fosite.AudienceMatchingStrategy // nil keeps the default
+		strategy   oauth2.AudienceStrategy // nil keeps the default
 		dcrIssued  bool
-		client     fosite.Client // overrides the client built from grantTypes and audience
+		client     oauth2.Client // overrides the client built from grantTypes and audience
 		wantErrIs  error         // for refusals without a reason code
 		wantDesc   string        // exact error_description of an access_denied refusal
 	}{
@@ -250,7 +250,7 @@ func TestIDJAGHandler_ClientGrantAndAudience(t *testing.T) {
 			gated:      true,
 			grantTypes: []string{oauthproto.GrantTypeTokenExchange},
 			audience:   []string{idJAGTestResource},
-			wantErrIs:  fosite.ErrUnauthorizedClient,
+			wantErrIs:  oauth2.ErrUnauthorizedClient,
 		},
 		{
 			name:       "ungated client is not held to its grants",
@@ -274,7 +274,7 @@ func TestIDJAGHandler_ClientGrantAndAudience(t *testing.T) {
 			// because NewStaticDelegateClient leaves that rule to config.
 			name:  "static client with jwt-bearer and no audiences is refused the resource",
 			gated: true,
-			client: func() fosite.Client {
+			client: func() oauth2.Client {
 				c, err := registration.NewStaticDelegateClient(registration.Config{
 					ID: idJAGTestClientID, Secret: "s", Scopes: []string{"openid"},
 					GrantTypes: []string{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeJWTBearer},
@@ -288,7 +288,7 @@ func TestIDJAGHandler_ClientGrantAndAudience(t *testing.T) {
 			name:       "configured audience strategy is applied",
 			grantTypes: []string{oauthproto.GrantTypeJWTBearer},
 			audience:   []string{idJAGTestResource},
-			strategy:   func(_, _ []string) error { return fosite.ErrInvalidRequest },
+			strategy:   func(_, _ []string) error { return oauth2.ErrInvalidRequest },
 			wantDesc:   "resource_denied",
 		},
 		{
@@ -309,9 +309,9 @@ func TestIDJAGHandler_ClientGrantAndAudience(t *testing.T) {
 			}
 			req := newIDJAGRequest(t, tj, idJAGTestClientID)
 			if tt.strategy != nil {
-				h.audienceStrategy = &fosite.Config{AudienceMatchingStrategy: tt.strategy}
+				h.audienceStrategy = &oauth2.Config{AudienceStrategy: tt.strategy}
 			}
-			var client fosite.Client = &fosite.DefaultClient{ID: idJAGTestClientID, GrantTypes: tt.grantTypes, Audience: tt.audience}
+			var client oauth2.Client = &oauth2.DefaultClient{ID: idJAGTestClientID, GrantTypes: tt.grantTypes, Audience: tt.audience}
 			if tt.client != nil {
 				client = tt.client
 			}
@@ -366,8 +366,8 @@ func TestIDJAGHandler_PopulateGatesOnOwnMatcher(t *testing.T) {
 	// otherwise-complete session. The redeemer is a named field, not an
 	// embedded type, so no method is promoted that could answer for it.
 	req := newJWTBearerRequest(map[string][]string{"assertion": {signAssertionWithType(t, tj, nil)}})
-	err := h.PopulateTokenEndpointResponse(context.Background(), req, fosite.NewAccessResponse())
-	assert.ErrorIs(t, err, fosite.ErrUnknownRequest)
+	err := h.PopulateTokenEndpointResponse(context.Background(), req, oauth2.NewAccessResponse())
+	assert.ErrorIs(t, err, oauth2.ErrUnknownRequest)
 }
 
 func TestIDJAGHandler_MaxAgeIsCheckedBeforeResource(t *testing.T) {
@@ -381,7 +381,7 @@ func TestIDJAGHandler_MaxAgeIsCheckedBeforeResource(t *testing.T) {
 
 	err := h.HandleTokenEndpointRequest(context.Background(), req)
 	requireRefusal(t, err, "invalid_grant", "invalid_assertion: The JWT bearer assertion exceeds the configured maximum age.")
-	assert.NotErrorIs(t, err, fosite.ErrInvalidRequest)
+	assert.NotErrorIs(t, err, oauth2.ErrInvalidRequest)
 }
 
 const (
@@ -515,7 +515,7 @@ func TestIDJAGHandler_LogsDraftDepartures(t *testing.T) {
 				req := newIDJAGRequest(t, tj, idJAGTestClientID)
 				require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 				// The outcome is the one an unlogged redemption produces.
-				assert.Equal(t, fosite.Arguments{idJAGTestResource}, req.GetGrantedAudience())
+				assert.Equal(t, oauth2.Arguments{idJAGTestResource}, req.GetGrantedAudience())
 				issued, ok := req.GetSession().(*session.Session)
 				require.True(t, ok)
 				assert.Equal(t, idJAGTestIssuer+"#"+idJAGTestSubject, issued.GetSubject())
@@ -558,31 +558,31 @@ func TestIDJAGHandler_RefusedRedemptionLogsNoDeparture(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		prepare      func(claims *ValidatedClaims, consumer *recordingAssertionConsumer, req *fosite.AccessRequest)
+		prepare      func(claims *ValidatedClaims, consumer *recordingAssertionConsumer, req *oauth2.AccessRequest)
 		wantErr      error
 		wantDesc     string // exact error_description, when set
 		wantConsumed bool
 	}{
 		{
 			name: "resource the client may not target",
-			prepare: func(_ *ValidatedClaims, _ *recordingAssertionConsumer, req *fosite.AccessRequest) {
-				req.Client = &fosite.DefaultClient{ID: idJAGTestClientID, Audience: []string{idJAGTestOtherAud}}
+			prepare: func(_ *ValidatedClaims, _ *recordingAssertionConsumer, req *oauth2.AccessRequest) {
+				req.Client = &oauth2.DefaultClient{ID: idJAGTestClientID, Audience: []string{idJAGTestOtherAud}}
 			},
 			wantDesc: "resource_denied",
 		},
 		{
 			name: "replayed assertion",
-			prepare: func(_ *ValidatedClaims, consumer *recordingAssertionConsumer, _ *fosite.AccessRequest) {
-				consumer.err = fosite.ErrJTIKnown
+			prepare: func(_ *ValidatedClaims, consumer *recordingAssertionConsumer, _ *oauth2.AccessRequest) {
+				consumer.err = oauth2.ErrJTIKnown
 			},
-			wantErr: fosite.ErrInvalidGrant,
+			wantErr: oauth2.ErrInvalidGrant,
 		},
 		{
 			name: "assertion expired by the lifetime check",
-			prepare: func(claims *ValidatedClaims, _ *recordingAssertionConsumer, _ *fosite.AccessRequest) {
+			prepare: func(claims *ValidatedClaims, _ *recordingAssertionConsumer, _ *oauth2.AccessRequest) {
 				claims.Expiry = time.Now().Add(-time.Minute)
 			},
-			wantErr:      fosite.ErrInvalidGrant,
+			wantErr:      oauth2.ErrInvalidGrant,
 			wantConsumed: true,
 		},
 	}
@@ -623,10 +623,10 @@ func TestIDJAGHandler_ReplayAfterAcceptanceLogsNothingNew(t *testing.T) {
 	before := len(nonEmptyLines(out))
 	require.Equal(t, 1, before)
 
-	consumer.err = fosite.ErrJTIKnown
+	consumer.err = oauth2.ErrJTIKnown
 	err := h.HandleTokenEndpointRequest(t.Context(), newIDJAGRequest(t, tj, idJAGTestClientID))
 
-	require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+	require.ErrorIs(t, err, oauth2.ErrInvalidGrant)
 	assert.Len(t, nonEmptyLines(out), before)
 }
 
@@ -699,8 +699,8 @@ func TestIDJAGHandler_ResourceDefaultsFromClaim(t *testing.T) {
 			claim:        []any{bound},
 			wantAudience: bound,
 		},
-		{name: "absent param and two-value claim is refused", claim: []any{bound, unbound}, wantErrIs: fosite.ErrInvalidRequest},
-		{name: "absent param and no claim is refused", wantErrIs: fosite.ErrInvalidRequest},
+		{name: "absent param and two-value claim is refused", claim: []any{bound, unbound}, wantErrIs: oauth2.ErrInvalidRequest},
+		{name: "absent param and no claim is refused", wantErrIs: oauth2.ErrInvalidRequest},
 		{
 			name:     "malformed claim is an invalid assertion whatever the param",
 			form:     func(f url.Values) { f.Set("resource", bound) },
@@ -773,13 +773,13 @@ func TestIDJAGHandler_ResourceDefaultsFromClaim(t *testing.T) {
 			name:      "empty param wins over the claim",
 			form:      func(f url.Values) { f.Set("resource", "") },
 			claim:     bound,
-			wantErrIs: fosite.ErrInvalidRequest,
+			wantErrIs: oauth2.ErrInvalidRequest,
 		},
 		{
 			name:      "repeated params win over the claim",
 			form:      func(f url.Values) { f["resource"] = []string{bound, bound} },
 			claim:     bound,
-			wantErrIs: fosite.ErrInvalidRequest,
+			wantErrIs: oauth2.ErrInvalidRequest,
 		},
 		{
 			name:      "claim outside the subject binding is refused as a requested one is",
@@ -826,20 +826,20 @@ func TestIDJAGHandler_ResourceDefaultsFromClaim(t *testing.T) {
 				tt.form(req.Form)
 			}
 			if tt.clientAud != nil {
-				req.Client = &fosite.DefaultClient{ID: idJAGTestClientID, Audience: tt.clientAud}
+				req.Client = &oauth2.DefaultClient{ID: idJAGTestClientID, Audience: tt.clientAud}
 			}
 
 			err := h.HandleTokenEndpointRequest(t.Context(), req)
 			if tt.wantErrIs == nil && tt.wantCode == "" {
 				require.NoError(t, err)
-				assert.Equal(t, fosite.Arguments{tt.wantAudience}, req.GetGrantedAudience())
+				assert.Equal(t, oauth2.Arguments{tt.wantAudience}, req.GetGrantedAudience())
 				assert.NotEmpty(t, consumer.key, "an accepted redemption consumes the assertion")
 				return
 			}
 			require.Error(t, err)
 			switch {
 			case tt.wantCode != "":
-				var oauthErr *fosite.RFC6749Error
+				var oauthErr *oauth2.RFC6749Error
 				require.True(t, errors.As(err, &oauthErr))
 				assert.Equal(t, tt.wantCode, oauthErr.ErrorField)
 				assert.Equal(t, http.StatusBadRequest, oauthErr.CodeField)
@@ -848,8 +848,8 @@ func TestIDJAGHandler_ResourceDefaultsFromClaim(t *testing.T) {
 				}
 			default:
 				assert.ErrorIs(t, err, tt.wantErrIs)
-				if errors.Is(tt.wantErrIs, fosite.ErrInvalidRequest) {
-					var oauthErr *fosite.RFC6749Error
+				if errors.Is(tt.wantErrIs, oauth2.ErrInvalidRequest) {
+					var oauthErr *oauth2.RFC6749Error
 					require.True(t, errors.As(err, &oauthErr))
 					assert.Equal(t, requestedResourceHint, oauthErr.HintField)
 				}
@@ -1025,8 +1025,8 @@ func TestIDJAGIssuanceHandler_RegistersWithNoIDJAGIssuers(t *testing.T) {
 func assertIssuerNotEnabled(t *testing.T, err error) {
 	t.Helper()
 	require.Error(t, err)
-	assert.ErrorIs(t, err, fosite.ErrInvalidGrant)
-	var rfcErr *fosite.RFC6749Error
+	assert.ErrorIs(t, err, oauth2.ErrInvalidGrant)
+	var rfcErr *oauth2.RFC6749Error
 	require.True(t, errors.As(err, &rfcErr))
 	assert.Contains(t, rfcErr.GetDescription(), "issuer is not enabled for this grant")
 }
@@ -1093,9 +1093,9 @@ func TestJWTBearerAssertionTypeGating(t *testing.T) {
 	// The request form doesn't carry the issuer; newPlainHandler already bound
 	// it into the validator's returned claims, which is what policy lookup
 	// keys on.
-	newPlainRequest := func() *fosite.AccessRequest {
-		req := fosite.NewAccessRequest(&session.Session{})
-		req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+	newPlainRequest := func() *oauth2.AccessRequest {
+		req := oauth2.NewAccessRequest(&session.Session{})
+		req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 		req.Form = url.Values{
 			"assertion": {signAssertionWithType(t, tj, nil)},
 			"resource":  {idJAGTestResource},
@@ -1142,7 +1142,7 @@ func TestJWTBearerAssertionTypeGating(t *testing.T) {
 }
 
 // jwtBearerFactoryStorage satisfies the factory closure's storage parameter:
-// fosite.Storage, oauth2.AccessTokenStorage and storage.AssertionJWTConsumer.
+// oauth2.Storage, oauth2.AccessTokenStorage and storage.AssertionJWTConsumer.
 type jwtBearerFactoryStorage struct {
 	fakeFactoryStorage
 	*recordingAssertionConsumer
@@ -1206,9 +1206,9 @@ func TestJWTBearerIssuanceFactory_GatesOnAcceptedAssertionTypes(t *testing.T) {
 			require.True(t, ok, "factory closure must return *JWTBearerHandler, got %T", result)
 
 			tj := newTestJWKS(t)
-			plainRequest := func() *fosite.AccessRequest {
-				req := fosite.NewAccessRequest(&session.Session{})
-				req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeJWTBearer}
+			plainRequest := func() *oauth2.AccessRequest {
+				req := oauth2.NewAccessRequest(&session.Session{})
+				req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeJWTBearer}
 				req.Form = url.Values{
 					"assertion": {signAssertionWithType(t, tj, nil)},
 					"resource":  {idJAGTestResource},
@@ -1266,7 +1266,7 @@ func TestIDJAGIssuanceFactory_PassesInputsToHandler(t *testing.T) {
 	redeem := func(t *testing.T, handler *IDJAGHandler, clientID string) error {
 		t.Helper()
 		req := newIDJAGRequest(t, newTestJWKS(t), "")
-		req.Client = &fosite.DefaultClient{ID: clientID, Audience: []string{idJAGTestResource}}
+		req.Client = &oauth2.DefaultClient{ID: clientID, Audience: []string{idJAGTestResource}}
 		return handler.HandleTokenEndpointRequest(context.Background(), req)
 	}
 
@@ -1275,7 +1275,7 @@ func TestIDJAGIssuanceFactory_PassesInputsToHandler(t *testing.T) {
 		handler := build(t, []string{explicitID})
 
 		requireRefusal(t, redeem(t, handler, explicitID), "unauthorized_client",
-			fosite.ErrUnauthorizedClient.WithHint("The client is not registered for the jwt-bearer grant.").GetDescription())
+			oauth2.ErrUnauthorizedClient.WithHint("The client is not registered for the jwt-bearer grant.").GetDescription())
 		assert.NoError(t, redeem(t, handler, idJAGTestClientID), "a client that is not listed is unaffected")
 	})
 
@@ -1286,10 +1286,10 @@ func TestIDJAGIssuanceFactory_PassesInputsToHandler(t *testing.T) {
 		// The option copies the map, so a later change does not reach the handler.
 		lifespans[idJAGTestClientID] = time.Hour
 		req := newIDJAGRequest(t, newTestJWKS(t), "")
-		req.Client = &fosite.DefaultClient{ID: idJAGTestClientID, Audience: []string{idJAGTestResource}}
+		req.Client = &oauth2.DefaultClient{ID: idJAGTestClientID, Audience: []string{idJAGTestResource}}
 
 		require.NoError(t, handler.HandleTokenEndpointRequest(context.Background(), req))
-		assert.WithinDuration(t, time.Now().Add(30*time.Second), req.GetSession().GetExpiresAt(fosite.AccessToken), 5*time.Second)
+		assert.WithinDuration(t, time.Now().Add(30*time.Second), req.GetSession().GetExpiresAt(oauth2.AccessToken), 5*time.Second)
 	})
 
 	t.Run("allowed audiences become the governed resources", func(t *testing.T) {

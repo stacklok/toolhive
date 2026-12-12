@@ -23,8 +23,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/compose"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/compose"
 	"github.com/spiffe/go-spiffe/v2/bundle/jwtbundle"
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"golang.org/x/time/rate"
@@ -665,9 +665,9 @@ func hasPrivateKeyJWTDelegateClient(clients []DelegateClient) bool {
 // built, before it is written, so a bad ID aborts startup without leaving new
 // delegate rows in shared storage; any other ID is read from stor.
 func validateConsentExemptClients(
-	ctx context.Context, stor storage.Storage, delegates []fosite.Client, clientIDs []string,
+	ctx context.Context, stor storage.Storage, delegates []oauth2.Client, clientIDs []string,
 ) error {
-	byID := make(map[string]fosite.Client, len(delegates))
+	byID := make(map[string]oauth2.Client, len(delegates))
 	for _, delegate := range delegates {
 		byID[delegate.GetID()] = delegate
 	}
@@ -688,8 +688,8 @@ func validateConsentExemptClients(
 
 // buildDelegateClients builds the configured delegate clients in memory
 // without touching storage.
-func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, error) {
-	clients := make([]fosite.Client, 0, len(delegateClients))
+func buildDelegateClients(delegateClients []DelegateClient) ([]oauth2.Client, error) {
+	clients := make([]oauth2.Client, 0, len(delegateClients))
 	for _, delegateClient := range delegateClients {
 		client, err := registration.NewStaticDelegateClient(registration.Config{
 			ID:                                delegateClient.ClientID,
@@ -712,7 +712,7 @@ func buildDelegateClients(delegateClients []DelegateClient) ([]fosite.Client, er
 
 // registerDelegateClients writes the built delegate clients to stor, replacing
 // any stored row at the same ID.
-func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []fosite.Client) error {
+func registerDelegateClients(ctx context.Context, stor storage.Storage, clients []oauth2.Client) error {
 	for _, client := range clients {
 		if err := stor.ReconcileConfiguredClient(ctx, client); err != nil {
 			return fmt.Errorf("failed to register delegate client %q: %w", client.GetID(), err)
@@ -798,7 +798,7 @@ func newSPIFFEClientResolver(registry *SPIFFEAssociationRegistry) oauthserver.SP
 	return func(
 		_ context.Context, spiffeID, clientID string, method spiffeauth.SPIFFEAuthenticationMethod,
 		credentialExpiry time.Time,
-	) (fosite.Client, error) {
+	) (oauth2.Client, error) {
 		client, err := registry.Resolve(spiffeID, clientID, method, credentialExpiry)
 		if err != nil {
 			return nil, err
@@ -1052,7 +1052,7 @@ func discoverExchangeGrantStorage(
 func buildProvider(
 	cfg Config, authServerConfig *oauthserver.AuthorizationServerConfig, stor storage.Storage,
 	refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) (_ fosite.OAuth2Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
+) (_ oauth2.Provider, _ *tokenexchange.MultiIssuerTokenValidator, retErr error) {
 	delegateIDs := delegateClientIDs(cfg.DelegateClients)
 	clientPolicies, policyErr := configuredClientPolicies(cfg.DelegateClients, cfg.ActorTokenValidators)
 	if policyErr != nil {
@@ -1183,7 +1183,7 @@ func buildTokenExchangeFactories(
 // checks only the first upstream, the identity provider.
 func refreshGrantValidatorChain(
 	cfg Config, stor storage.Storage, refresher storage.UpstreamTokenRefresher, upstreams []handlers.NamedUpstream,
-) ([]fosite.TokenEndpointHandler, error) {
+) ([]oauth2.TokenEndpointHandler, error) {
 	if cfg.DisableUpstreamRefreshGuard || refresher == nil {
 		return cfg.RefreshGrantHandlers, nil
 	}
@@ -1199,7 +1199,7 @@ func refreshGrantValidatorChain(
 	if err != nil {
 		return nil, fmt.Errorf("failed to create upstream refresh guard: %w", err)
 	}
-	return append([]fosite.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
+	return append([]oauth2.TokenEndpointHandler{guard}, cfg.RefreshGrantHandlers...), nil
 }
 
 // buildJWTBearerFactoriesForConfig builds the JWT-bearer and ID-JAG factories
@@ -1525,8 +1525,8 @@ func createProvider(
 	stor storage.Storage,
 	signer *oauthserver.Signer,
 	extraFactories ...oauthserver.Factory,
-) (fosite.OAuth2Provider, error) {
-	slog.Debug("configuring fosite OAuth2 provider",
+) (oauth2.Provider, error) {
+	slog.Debug("configuring OAuth2 provider",
 		"key_id", authServerConfig.SigningKey.KeyID,
 		"algorithm", authServerConfig.SigningKey.Algorithm,
 	)
@@ -1624,11 +1624,11 @@ func logUpstreamRedirectURIs(upstreams []UpstreamConfig) {
 }
 
 // wrapComposeFactory adapts a compose.Factory to a server.Factory.
-// Compose factories take (fosite.Configurator, interface{}, interface{}) while
-// server factories take (*AuthorizationServerConfig, fosite.Storage, any).
-// The embedded *fosite.Config satisfies fosite.Configurator.
+// Compose factories take (oauth2.Configurator, any, any) while
+// server factories take (*AuthorizationServerConfig, oauth2.Storage, any).
+// The embedded *oauth2.Config satisfies oauth2.Configurator.
 func wrapComposeFactory(cf compose.Factory) oauthserver.Factory {
-	return func(config *oauthserver.AuthorizationServerConfig, storage fosite.Storage, strategy any) (any, error) {
+	return func(config *oauthserver.AuthorizationServerConfig, storage oauth2.Storage, strategy any) (any, error) {
 		return cf(config.Config, storage, strategy), nil
 	}
 }

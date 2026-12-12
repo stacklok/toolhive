@@ -88,8 +88,8 @@ func ValidateRedirectURI(uri string, policy RedirectURIPolicy) error {
 	return nil
 }
 
-// Copies of fosite's redirect predicates, so this package does not link
-// fosite; redirect_parity_test.go keeps them in step.
+// Copies of authelia.com/provider/oauth2's redirect predicates, so this package
+// does not link the OAuth2 provider; redirect_parity_test.go keeps them in step.
 
 func isValidRedirectURI(u *url.URL) bool {
 	return govalidator.IsRequestURL(u.String()) && u.Fragment == ""
@@ -104,6 +104,6 @@ func isRedirectURISecureStrict(u *url.URL) bool {
 }
 
 func isLocalhostRedirect(u *url.URL) bool {
-	hn := u.Hostname()
+	hn := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	return strings.HasSuffix(hn, ".localhost") || net.ParseIP(hn).IsLoopback() || hn == "localhost"
 }

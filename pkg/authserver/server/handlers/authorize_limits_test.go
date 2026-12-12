@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
@@ -28,7 +28,7 @@ func authorizeParams() url.Values {
 		"redirect_uri":          {testAuthRedirectURI},
 		"response_type":         {"code"},
 		"state":                 {"client-state"},
-		"code_challenge":        {"challenge123"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
 		"scope":                 {"openid profile"},
 	}
@@ -60,7 +60,7 @@ func TestNewHandler_AuthorizeRateLimit(t *testing.T) {
 			t.Parallel()
 			stor := storage.NewMemoryStorage()
 			t.Cleanup(func() { _ = stor.Close() })
-			cfg := &server.AuthorizationServerConfig{Config: &fosite.Config{AccessTokenIssuer: "https://test-authserver"}}
+			cfg := &server.AuthorizationServerConfig{Config: &oauth2.Config{Issuer: "https://test-authserver"}}
 
 			h, err := NewHandler(nil, cfg, stor, nil, tc.opts...)
 			if tc.wantErr {

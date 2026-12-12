@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	poauth2 "authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -501,7 +501,7 @@ func TestUpstreamRefreshGuard_AsksIdPDespiteRememberedRejection(t *testing.T) {
 	guard.recheckDelay = 0
 
 	err = guard.HandleTokenEndpointRequest(ctx, guardTestRequest(guardTestTSID, "refresh_token"))
-	require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+	require.ErrorIs(t, err, poauth2.ErrInvalidGrant)
 	assert.Equal(t, callsBefore+1, env.idp.calls.Load(), "the guard must ask the IdP exactly once")
 
 	_, err = env.stor.GetUpstreamTokens(ctx, guardTestTSID, "idp")
@@ -554,7 +554,7 @@ func TestUpstreamRefreshGuard_RecordsFreshRejection(t *testing.T) {
 	guard.recheckDelay = 0
 
 	err = guard.HandleTokenEndpointRequest(ctx, guardTestRequest(guardTestTSID, "refresh_token"))
-	require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+	require.ErrorIs(t, err, poauth2.ErrInvalidGrant)
 	callsAfterGuard := env.idp.calls.Load()
 	require.Positive(t, callsAfterGuard)
 
@@ -753,7 +753,7 @@ func TestUpstreamRefreshGuard_RetriesRememberedRejection(t *testing.T) {
 			assert.Equal(t, callsBefore+1, env.idp.calls.Load(), "only the second call reaches the IdP")
 			got, getErr := env.stor.GetUpstreamTokens(ctx, guardTestTSID, "idp")
 			if tt.wantRefuse {
-				require.ErrorIs(t, err, fosite.ErrInvalidGrant)
+				require.ErrorIs(t, err, poauth2.ErrInvalidGrant)
 				assert.ErrorIs(t, getErr, storage.ErrNotFound, "a rejection from the IdP drops the rows")
 				return
 			}

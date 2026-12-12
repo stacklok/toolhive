@@ -20,9 +20,9 @@ package session
 import (
 	"encoding/json"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/fosite/token/jwt"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/token/jwt"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 )
@@ -33,7 +33,7 @@ import (
 // The factory is primarily used during deserialization where the clientID may be empty
 // because the client_id claim is preserved in the JWT claims Extra map from the original
 // serialized session data.
-type Factory func(subject, idpSessionID, clientID string) fosite.Session
+type Factory func(subject, idpSessionID, clientID string) oauth2.Session
 
 // UserClaims holds optional user profile claims from the upstream IDP.
 // Using a struct avoids parameter-ordering mistakes in function signatures
@@ -46,11 +46,11 @@ type UserClaims struct {
 }
 
 // UpstreamSession is an interface for sessions that support IDP linking and JWT claims.
-// It embeds oauth2.JWTSessionContainer (which includes fosite.Session, GetJWTClaims,
+// It embeds hoauth2.JWTSessionContainer (which includes oauth2.Session, GetJWTClaims,
 // and GetJWTHeader) and adds IDP session tracking.
 // This interface is used by the storage layer for serialization/deserialization.
 type UpstreamSession interface {
-	oauth2.JWTSessionContainer
+	hoauth2.JWTSessionContainer
 	GetIDPSessionID() string
 }
 
@@ -95,21 +95,21 @@ func (u UpstreamSubject) IsComplete() bool {
 	return u.Issuer != "" && u.Subject != "" && u.StableClaim != "" && u.StableValue != ""
 }
 
-// Session extends fosite's JWT session with an IDP session reference.
+// Session extends the provider's JWT session with an IDP session reference.
 // This allows the authorization server to link issued tokens to
 // upstream IDP tokens stored separately.
 //
-// Most methods are provided by the embedded *oauth2.JWTSession. This type
+// Most methods are provided by the embedded *hoauth2.JWTSession. This type
 // adds IDP session tracking and verified upstream identity provenance; Clone()
 // preserves those fields along with the embedded JWT session.
 //
 // Concurrency: Sessions are designed to be request-scoped and are not
 // safe for concurrent access from multiple goroutines. This follows
-// Fosite's design pattern where sessions are created per-request,
+// the provider's design pattern where sessions are created per-request,
 // populated by handlers, and then persisted to storage. The storage
 // layer is responsible for thread-safe access to stored sessions.
 type Session struct {
-	*oauth2.JWTSession
+	*hoauth2.JWTSession
 
 	// UpstreamSessionID links this session to stored upstream IDP tokens.
 	// This ID is used to retrieve the IDP tokens from storage.
@@ -170,7 +170,7 @@ func New(subject, idpSessionID, clientID string, claims UserClaims) *Session {
 	}
 
 	return &Session{
-		JWTSession: &oauth2.JWTSession{
+		JWTSession: &hoauth2.JWTSession{
 			JWTClaims: &jwt.JWTClaims{
 				Subject: subject,
 				Extra:   claimsExtra,
@@ -178,7 +178,7 @@ func New(subject, idpSessionID, clientID string, claims UserClaims) *Session {
 			JWTHeader: &jwt.Headers{
 				Extra: make(map[string]any),
 			},
-			Subject: subject, // Also set on JWTSession for fosite compatibility
+			Subject: subject,
 		},
 		UpstreamSessionID: idpSessionID,
 	}
@@ -187,14 +187,14 @@ func New(subject, idpSessionID, clientID string, claims UserClaims) *Session {
 // Clone creates a deep copy of the session.
 // This overrides the embedded JWTSession.Clone() to also copy UpstreamSessionID
 // and the verified upstream identity.
-func (s *Session) Clone() fosite.Session {
+func (s *Session) Clone() oauth2.Session {
 	if s == nil {
 		return nil
 	}
 
-	var jwtSession *oauth2.JWTSession
+	var jwtSession *hoauth2.JWTSession
 	if s.JWTSession != nil {
-		jwtSession = s.JWTSession.Clone().(*oauth2.JWTSession)
+		jwtSession = s.JWTSession.Clone().(*hoauth2.JWTSession)
 	}
 
 	return &Session{
@@ -202,6 +202,21 @@ func (s *Session) Clone() fosite.Session {
 		UpstreamSessionID: s.UpstreamSessionID,
 		VerifiedUpstream:  s.VerifiedUpstream,
 	}
+}
+
+// GetJWTHeader returns the session's JWT headers without injecting a default
+// "typ" claim. authelia.com/provider/oauth2's embedded JWTSession.GetJWTHeader
+// mutates the header to add typ: "at+jwt" when absent, which would override
+// ToolHive's configurable AccessTokenType ("JWT" vs "at+jwt") and persist a
+// per-session typ across config changes.
+func (s *Session) GetJWTHeader() *jwt.Headers {
+	if s.JWTSession == nil {
+		s.JWTSession = &hoauth2.JWTSession{}
+	}
+	if s.JWTHeader == nil {
+		s.JWTHeader = &jwt.Headers{Extra: make(map[string]any)}
+	}
+	return s.JWTHeader
 }
 
 // UnmarshalJSON decodes a session as encoding/json would, except that the

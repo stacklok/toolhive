@@ -13,8 +13,8 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/ory/fosite"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
@@ -220,7 +220,7 @@ func setRedemptionDetails(issued *session.Session, granted json.RawMessage) {
 // echoRedemptionDetails returns the entries the issued token carries in the
 // token response's authorization_details member, which the draft requires
 // whether or not the redemption asked.
-func echoRedemptionDetails(requester fosite.AccessRequester, responder fosite.AccessResponder) {
+func echoRedemptionDetails(requester oauth2.AccessRequester, responder oauth2.AccessResponder) {
 	issued, ok := requester.GetSession().(*session.Session)
 	if !ok || issued == nil || issued.JWTSession == nil || issued.JWTClaims == nil {
 		return

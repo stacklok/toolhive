@@ -71,7 +71,7 @@ Delegate clients and other clients (`private_key_jwt`, `client_secret`, DCR and 
 
 ### client_credentials requests
 
-The `client_credentials` grant is handled by `Handler` in `pkg/authserver/server/clientcredentials/handler.go`, a thin wrapper around Fosite's stock client-credentials handler. It adds the association policy checks and the lifetime cap below, and then lets Fosite issue and sign the token. A request is handled as follows:
+The `client_credentials` grant is handled by `Handler` in `pkg/authserver/server/clientcredentials/handler.go`, a thin wrapper around Authelia OAuth2's stock client-credentials handler. It adds the association policy checks and the lifetime cap below, and then lets the OAuth2 provider issue and sign the token. A request is handled as follows:
 
 - The client must be an authenticated SPIFFE client (JWT-SVID or X.509-SVID) whose association lists `client_credentials`. Any other client, or a SPIFFE client without the grant, gets `unauthorized_client`. This check runs before the scope and resource checks, so a client without the grant learns nothing about its lists.
 - The request must carry exactly one non-empty `resource`. A missing, empty or repeated `resource` is rejected with `invalid_target`. Any `audience` parameter is rejected with `invalid_target`; this grant takes `resource` only.
@@ -172,10 +172,10 @@ A **removed** association's active policy does take effect on a successful resta
 
 JWT-SVID client authentication is enforced for configured associations whose trust domain uses a `file` bundle source. The client-authentication strategy (`newSPIFFEClientAuthenticationStrategy` in `pkg/authserver/server/spiffe_client_auth.go`) picks a path in this order:
 
-1. If any `client_assertion_type` form value is the SPIFFE JWT type and a SPIFFE resolver is configured, the SPIFFE JWT path runs and the TLS client certificate is ignored. A leaf certificate presented alongside the assertion is transport identity, not a second credential. The shared dispatcher is otherwise untouched, so an entirely non-SPIFFE request (including RFC 7523 private-key JWT) still reaches Fosite's default strategy. Within the SPIFFE JWT path, a duplicate or otherwise ambiguous `client_assertion_type` is rejected.
-2. If no SPIFFE resolver is configured, the request goes to Fosite's default strategy unchanged.
+1. If any `client_assertion_type` form value is the SPIFFE JWT type and a SPIFFE resolver is configured, the SPIFFE JWT path runs and the TLS client certificate is ignored. A leaf certificate presented alongside the assertion is transport identity, not a second credential. The shared dispatcher is otherwise untouched, so an entirely non-SPIFFE request (including RFC 7523 private-key JWT) still reaches the OAuth2 provider's default strategy. Within the SPIFFE JWT path, a duplicate or otherwise ambiguous `client_assertion_type` is rejected.
+2. If no SPIFFE resolver is configured, the request goes to the OAuth2 provider's default strategy unchanged.
 3. If any `client_id` form value names a configured association whose methods include `spiffe_x509`, the X.509 path runs (see below).
-4. Otherwise the request goes to Fosite's default strategy and any peer certificate is ignored. A presented SVID is transport identity unless the requested client is registered for `spiffe_x509`, so JWT-SVID clients, delegate clients (`client_secret_post`, `private_key_jwt`, HTTP Basic) and public, DCR or CIMD clients keep working when their mesh presents an SVID on every outbound connection.
+4. Otherwise the request goes to the OAuth2 provider's default strategy and any peer certificate is ignored. A presented SVID is transport identity unless the requested client is registered for `spiffe_x509`, so JWT-SVID clients, delegate clients (`client_secret_post`, `private_key_jwt`, HTTP Basic) and public, DCR or CIMD clients keep working when their mesh presents an SVID on every outbound connection.
 
 The server's own registration, never trial and error, picks the verifier, so exactly one runs per request. The X.509 path never falls back to the default strategy, and a failed default strategy never retries the X.509 path. A SPIFFE client cannot authenticate through the default strategy: it has no secret and is not public.
 
@@ -205,7 +205,7 @@ The `spiffe_x509` and `spiffe_jwt` client authentication methods, and the `urn:i
 
 ### Known limitation: JWT-SVID replay
 
-A JWT-SVID is a bearer credential, and the SPIFFE path has no application-level replay protection: no `jti` persistence, nonce, or proof-of-possession binding. Its `jti` is not stored, and the replay store that Fosite uses for `private_key_jwt` is wired only into the default strategy. A captured valid assertion can therefore be reused until its expiry, subject to these limits:
+A JWT-SVID is a bearer credential, and the SPIFFE path has no application-level replay protection: no `jti` persistence, nonce, or proof-of-possession binding. Its `jti` is not stored, and the replay store that the OAuth2 provider uses for `private_key_jwt` is wired only into the default strategy. A captured valid assertion can therefore be reused until its expiry, subject to these limits:
 
 - The assertion's sole audience must be the authorization-server issuer.
 - The assertion's remaining validity must not exceed six minutes when it is checked (`maxSPIFFEJWTAssertionRemainingValidity` in `pkg/authserver/server/spiffe_client_auth.go`): the five-minute issuer lifetime plus one minute of clock skew. Separately, the one-minute leeway that go-spiffe inherits from go-jose accepts an assertion for up to one minute after its `exp`. The `client_credentials` grant refuses such an assertion.
@@ -220,7 +220,7 @@ With the `client_credentials` grant, each request that presents a replayed SVID 
 
 X.509-SVID client authentication is implemented in `authenticateSPIFFEX509Client` and `verifySPIFFEX509` (`pkg/authserver/server/spiffe_client_auth.go`). The strategy reads the client certificate from `r.TLS` itself. There is no separate middleware and no identity in the request context.
 
-**When it applies.** The X.509 path is used when any `client_id` form value names a configured association that enables `spiffe_x509` and the request carries no SPIFFE JWT assertion type. It then fails closed on any error, including a missing certificate, a certificate without a `spiffe` URI SAN, or a malformed SPIFFE ID. It never falls back to another client-authentication method. Every `client_id` value is checked, so a duplicated `client_id` where one value names such an association still reaches the exact-`client_id` check and is rejected. This holds on every endpoint that authenticates clients through Fosite's strategy and is served on the TLS listener, such as the token endpoint and the device authorization endpoint. For any other client, a presented certificate is ignored (see the routing order under JWT-SVID client authentication).
+**When it applies.** The X.509 path is used when any `client_id` form value names a configured association that enables `spiffe_x509` and the request carries no SPIFFE JWT assertion type. It then fails closed on any error, including a missing certificate, a certificate without a `spiffe` URI SAN, or a malformed SPIFFE ID. It never falls back to another client-authentication method. Every `client_id` value is checked, so a duplicated `client_id` where one value names such an association still reaches the exact-`client_id` check and is rejected. This holds on every endpoint that authenticates clients through the OAuth2 provider's strategy and is served on the TLS listener, such as the token endpoint and the device authorization endpoint. For any other client, a presented certificate is ignored (see the routing order under JWT-SVID client authentication).
 
 **Request rules.**
 

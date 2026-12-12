@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -113,23 +113,30 @@ func buildTestAuthServerConfig(t *testing.T) *server.AuthorizationServerConfig {
 	return cfg
 }
 
-// fakeClientManager is a no-op fosite.ClientManager (the entirety of
-// fosite.Storage) so fakeFactoryStorage satisfies the factory closure's
-// storage fosite.Storage parameter without needing a real client store —
+// fakeClientManager is a no-op oauth2.ClientManager (the entirety of
+// oauth2.Storage) so fakeFactoryStorage satisfies the factory closure's
+// storage oauth2.Storage parameter without needing a real client store —
 // the closure only type-asserts storage to oauth2.AccessTokenStorage, it
 // never calls a ClientManager method.
 type fakeClientManager struct{}
 
-func (fakeClientManager) GetClient(context.Context, string) (fosite.Client, error) {
-	return nil, fosite.ErrNotFound
+func (fakeClientManager) GetClient(context.Context, string) (oauth2.Client, error) {
+	return nil, oauth2.ErrNotFound
 }
-func (fakeClientManager) ClientAssertionJWTValid(context.Context, string) error { return nil }
-func (fakeClientManager) SetClientAssertionJWT(context.Context, string, time.Time) error {
+func (fakeClientManager) CreateClient(context.Context, oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+func (fakeClientManager) UpdateClient(context.Context, string, oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+func (fakeClientManager) DeleteClient(context.Context, string) error                    { return oauth2.ErrNotFound }
+func (fakeClientManager) ClientAssertionJWTValid(context.Context, string, string) error { return nil }
+func (fakeClientManager) SetClientAssertionJWT(context.Context, string, string, time.Time) error {
 	return nil
 }
 
 // fakeFactoryStorage combines the no-op ClientManager with the package's
-// existing mockAccessTokenStorage so it satisfies both fosite.Storage (the
+// existing mockAccessTokenStorage so it satisfies both oauth2.Storage (the
 // closure's declared parameter type) and oauth2.AccessTokenStorage (what the
 // closure actually type-asserts against).
 type fakeFactoryStorage struct {

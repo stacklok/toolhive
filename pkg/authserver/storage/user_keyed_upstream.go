@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/authserver/identity"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
@@ -264,14 +264,14 @@ func userRowSessionID(userID string) string {
 // tokens to persist. The returned tokens are a copy; the caller's are not mutated.
 func userRowForWrite(ctx context.Context, tokens *UpstreamTokens) (string, *UpstreamTokens, error) {
 	if tokens == nil {
-		return "", nil, fosite.ErrInvalidRequest.WithHint("upstream tokens cannot be nil for user-keyed storage")
+		return "", nil, oauth2.ErrInvalidRequest.WithHint("upstream tokens cannot be nil for user-keyed storage")
 	}
 	ctxUser, err := canonicalUser(ctx)
 	if err != nil {
 		return "", nil, err
 	}
 	if tokens.UserID == "" {
-		return "", nil, fosite.ErrInvalidRequest.WithHint("upstream tokens must carry a user ID")
+		return "", nil, oauth2.ErrInvalidRequest.WithHint("upstream tokens must carry a user ID")
 	}
 	if tokens.UserID != ctxUser {
 		return "", nil, ErrInvalidBinding

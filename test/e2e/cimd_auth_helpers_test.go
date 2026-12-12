@@ -29,7 +29,7 @@ type cimdAuthRequest struct {
 }
 
 // cimdMockAuthServer is a minimal httptest-based mock authorization server
-// for CIMD testing. Unlike OIDCMockServer (Fosite-backed), this server accepts
+// for CIMD testing. Unlike OIDCMockServer (oauth2-provider-backed), this server accepts
 // any HTTPS URL as a client_id, which is required to verify CIMD behaviour.
 type cimdMockAuthServer struct {
 	server          *httptest.Server

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -40,8 +40,8 @@ const (
 )
 
 var (
-	issueActorFailure = fosite.ErrServerError.WithHint("The actor token could not be validated.").GetDescription()
-	issueMintFailure  = fosite.ErrServerError.WithHint("The ID-JAG could not be minted.").GetDescription()
+	issueActorFailure = oauth2.ErrServerError.WithHint("The actor token could not be validated.").GetDescription()
+	issueMintFailure  = oauth2.ErrServerError.WithHint("The ID-JAG could not be minted.").GetDescription()
 )
 
 // issuePolicies configures two clients with the same ID-JAG target: one with
@@ -93,10 +93,10 @@ func issueGrants(extra ...storage.ExchangeGrant) map[string]storage.ExchangeGran
 
 // issueRequest asks client for an ID-JAG from the grant with signature sig.
 // The profile client presents the actor token; the plain client presents none.
-func issueRequest(client, sig string) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
-	req.Client = &fosite.DefaultClient{ID: client, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}}
+func issueRequest(client, sig string) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
+	req.Client = &oauth2.DefaultClient{ID: client, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}}
 	req.Form = url.Values{
 		"grant_type":           {oauthproto.GrantTypeTokenExchange},
 		"subject_token":        {"rt." + sig},
@@ -114,10 +114,10 @@ func issueRequest(client, sig string) *fosite.AccessRequest {
 
 // issueBothPhases runs the request through both handler phases, as fosite
 // does, and returns the response and the first error.
-func issueBothPhases(ctx context.Context, h *tokenexchange.RefreshTokenHandler, req *fosite.AccessRequest) (
-	*fosite.AccessResponse, error,
+func issueBothPhases(ctx context.Context, h *tokenexchange.RefreshTokenHandler, req *oauth2.AccessRequest) (
+	*oauth2.AccessResponse, error,
 ) {
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	if err := h.HandleTokenEndpointRequest(ctx, req); err != nil {
 		return resp, err
 	}
@@ -126,9 +126,9 @@ func issueBothPhases(ctx context.Context, h *tokenexchange.RefreshTokenHandler, 
 
 // requireIssueError checks the status, error and error_description err sends,
 // and returns the fosite error.
-func requireIssueError(t *testing.T, err error, code int, errorField, description string) *fosite.RFC6749Error {
+func requireIssueError(t *testing.T, err error, code int, errorField, description string) *oauth2.RFC6749Error {
 	t.Helper()
-	var rfc *fosite.RFC6749Error
+	var rfc *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &rfc)
 	assert.Equal(t, errorField, rfc.ErrorField)
 	assert.Equal(t, code, rfc.CodeField)
@@ -215,7 +215,7 @@ func TestIDJAGActorValidationRequest(t *testing.T) {
 			req.Form.Set("act", `{"iss":"https://evil.example","sub":"attacker"}`)
 			require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 			assert.Zero(t, calls, "the first phase never calls the validator")
-			resp := fosite.NewAccessResponse()
+			resp := oauth2.NewAccessResponse()
 			require.NoError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp))
 			assert.Equal(t, map[string]any{"iss": "https://agents.example.com", "sub": "agent-1"},
 				mintedClaims(t, resp.GetAccessToken())["act"], "act comes from the registration and the answer, not the form")
@@ -386,9 +386,9 @@ func TestIDJAGActorNotCalledAfterEarlierRefusal(t *testing.T) {
 			// Each phase decides on its own, so both refuse.
 			for _, err := range []error{
 				h.HandleTokenEndpointRequest(t.Context(), req),
-				h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse()),
+				h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse()),
 			} {
-				var rfc *fosite.RFC6749Error
+				var rfc *oauth2.RFC6749Error
 				require.ErrorAs(t, err, &rfc)
 				assert.Equal(t, tc.code, rfc.ErrorField)
 				if tc.desc != "" {

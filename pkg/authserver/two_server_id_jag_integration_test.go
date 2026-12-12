@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/oauth2-proxy/mockoidc"
-	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -91,7 +91,7 @@ func startAS2With(
 
 	stor := storage.NewMemoryStorage()
 	t.Cleanup(func() { assert.NoError(t, stor.Close()) })
-	require.NoError(t, stor.RegisterClient(t.Context(), &fosite.DefaultClient{
+	require.NoError(t, stor.RegisterClient(t.Context(), &oauth2.DefaultClient{
 		ID: xrtSourceApp, Public: true, RedirectURIs: []string{cfgRedirectURI}, ResponseTypes: []string{"code"},
 		GrantTypes: []string{oauthproto.GrantTypeAuthorizationCode},
 		Scopes:     []string{"openid", "profile", "offline_access"}, Audience: resources,
@@ -348,10 +348,9 @@ func TestIDJAGRedemptionIssuesNoRefreshToken(t *testing.T) {
 			})
 			require.Equal(t, http.StatusOK, res.status, res.body)
 			assert.NotContains(t, res.body, "refresh_token")
-			// Redemption grants no scope. fosite encodes "granted nothing" as an
-			// empty scope member, which RFC 6749 section 3.3 requires because it
-			// differs from the requested scope.
-			assert.Equal(t, "", res.body["scope"])
+			// Redemption grants no scope. Per RFC 6749 section 3.3, an empty
+			// scope value is disallowed, so the provider omits the scope member.
+			assert.NotContains(t, res.body, "scope")
 			assert.Equal(t, "bearer", res.body["token_type"])
 			access := accessTokenClaims(t, as2.embedded, res.str(t, "access_token"))
 			assert.Equal(t, wantSub, access["sub"])

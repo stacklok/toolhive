@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -220,9 +220,9 @@ func TestNotFoundRFC6749Error(t *testing.T) {
 
 	err := NotFoundRFC6749Error("item not found")
 	assert.ErrorIs(t, err, ErrNotFound)
-	assert.ErrorIs(t, err, fosite.ErrNotFound)
+	assert.ErrorIs(t, err, oauth2.ErrNotFound)
 
-	var fositeErr *fosite.RFC6749Error
+	var fositeErr *oauth2.RFC6749Error
 	if assert.True(t, errors.As(err, &fositeErr)) {
 		assert.NotNil(t, fositeErr)
 	}
@@ -362,7 +362,7 @@ func TestUpstreamTokenRowIDResolution(t *testing.T) {
 
 			for _, input := range [][2]string{{"", "provider"}, {"session", ""}} {
 				_, err := tt.resolver.ResolveUpstreamTokenRowID(context.Background(), input[0], input[1])
-				if !errors.Is(err, fosite.ErrInvalidRequest) {
+				if !errors.Is(err, oauth2.ErrInvalidRequest) {
 					t.Errorf("resolve(%q, %q) error = %v, want invalid request", input[0], input[1], err)
 				}
 			}
@@ -692,7 +692,7 @@ func TestProviderIdentityBindingHelpers(t *testing.T) {
 // ResourceScopedClient and SPIFFEIdentityClient, so only the reserved gate in
 // FingerprintOfClient keeps its values out of the fingerprint.
 type resourceIdentityClient struct {
-	*fosite.DefaultClient
+	*oauth2.DefaultClient
 	resources []string
 	identity  string
 }
@@ -704,12 +704,12 @@ func TestClientFingerprintReservedWiring(t *testing.T) {
 	t.Parallel()
 
 	placeholder := inertPlaceholderClient{
-		DefaultClient:       &fosite.DefaultClient{ID: "p", Scopes: []string{"a"}},
+		DefaultClient:       &oauth2.DefaultClient{ID: "p", Scopes: []string{"a"}},
 		resources:           []string{"res-a"},
 		identityFingerprint: "id-a",
 	}
 	nonPlaceholder := resourceIdentityClient{
-		DefaultClient: &fosite.DefaultClient{ID: "d", Scopes: []string{"a"}},
+		DefaultClient: &oauth2.DefaultClient{ID: "d", Scopes: []string{"a"}},
 		resources:     []string{"res-a"},
 		identity:      "id-a",
 	}

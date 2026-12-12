@@ -155,12 +155,14 @@ func TestEmbeddedAuthServer_AuthorizationFlow(t *testing.T) {
 
 	t.Run("Authorization endpoint redirects to upstream IDP", func(t *testing.T) {
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid"},
-			"state":         {"test-state-12345"},
-			"resource":      {cfg.AllowedAudiences[0]}, // RFC 8707 resource
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid"},
+			"state":                 {"test-state-12345"},
+			"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+			"code_challenge_method": {"S256"},
+			"resource":              {cfg.AllowedAudiences[0]}, // RFC 8707 resource
 		}
 
 		resp, err := client.StartAuthorization(params)
@@ -186,11 +188,13 @@ func TestEmbeddedAuthServer_AuthorizationFlow(t *testing.T) {
 
 	t.Run("Authorization without resource defaults to sole audience", func(t *testing.T) {
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid"},
-			"state":         {"test-state-no-resource"},
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid"},
+			"state":                 {"test-state-no-resource"},
+			"code_challenge":        {"n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg"},
+			"code_challenge_method": {"S256"},
 			// Missing resource parameter
 		}
 
@@ -499,10 +503,7 @@ func TestEmbeddedAuthServer_TokenEndpoint(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, http.StatusBadRequest, statusCode)
-		assert.Contains(t, result, "error")
-		// fosite returns "invalid_request" for malformed requests
-		// that don't match any valid grant type handler
-		assert.Contains(t, []string{"unsupported_grant_type", "invalid_request"}, result["error"])
+		assert.Equal(t, "unsupported_grant_type", result["error"])
 	})
 
 	t.Run("Token request without required params returns error", func(t *testing.T) {
@@ -516,8 +517,8 @@ func TestEmbeddedAuthServer_TokenEndpoint(t *testing.T) {
 		result, statusCode, err := client.ExchangeToken(params)
 		require.NoError(t, err)
 
-		assert.Equal(t, http.StatusBadRequest, statusCode)
-		assert.Contains(t, result, "error")
+		assert.Equal(t, http.StatusUnauthorized, statusCode)
+		assert.Equal(t, "invalid_client", result["error"])
 	})
 }
 
@@ -737,12 +738,14 @@ func TestEmbeddedAuthServer_BaselineClientScopes_RegressionForDCRScopeNarrowing(
 		// registered client only had "openid" in its scope set. Post-fix: the
 		// client has "openid offline_access" so the authorize request succeeds.
 		params := url.Values{
-			"response_type": {"code"},
-			"client_id":     {clientID},
-			"redirect_uri":  {"http://localhost:8080/callback"},
-			"scope":         {"openid offline_access"},
-			"state":         {"test-state-baseline-regression"},
-			"resource":      {cfg.AllowedAudiences[0]},
+			"response_type":         {"code"},
+			"client_id":             {clientID},
+			"redirect_uri":          {"http://localhost:8080/callback"},
+			"scope":                 {"openid offline_access"},
+			"state":                 {"test-state-baseline-regression"},
+			"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+			"code_challenge_method": {"S256"},
+			"resource":              {cfg.AllowedAudiences[0]},
 		}
 
 		resp, err := client.StartAuthorization(params)

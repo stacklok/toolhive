@@ -15,13 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"authelia.com/provider/oauth2"
 	"github.com/go-jose/go-jose/v4"
-	"github.com/ory/fosite"
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive-core/redisconn"
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/oauth2jose"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -161,6 +161,8 @@ type storedSession struct {
 	GrantedScopes     []string            `json:"granted_scopes"`
 	RequestedAudience []string            `json:"requested_audience"`
 	GrantedAudience   []string            `json:"granted_audience"`
+	RequestedResource []string            `json:"requested_resource,omitempty"`
+	GrantedResource   []string            `json:"granted_resource,omitempty"`
 	Form              map[string][]string `json:"form"`
 	RequestID         string              `json:"request_id"`
 	Session           json.RawMessage     `json:"session"`
@@ -203,7 +205,7 @@ func NewRedisStorageWithClient(
 // defaultSessionFactory creates session prototypes for deserialization.
 // Name and email are empty because they are preserved in the JWT Extra map
 // from the serialized session data during deserialization.
-func defaultSessionFactory(subject, idpSessionID, clientID string) fosite.Session {
+func defaultSessionFactory(subject, idpSessionID, clientID string) oauth2.Session {
 	return session.New(subject, idpSessionID, clientID, session.UserClaims{})
 }
 
@@ -409,19 +411,10 @@ func publicJSONWebKeySet(jwks *jose.JSONWebKeySet) *jose.JSONWebKeySet {
 //
 // A row with Configured set is returned through registration.MarkConfigured
 // before either DCR rule above (dcr_issued, legacy public+TTL) is applied.
-func clientFromStored(stored storedClient, hasTTL bool) fosite.Client {
-	// A reserved SPIFFE placeholder is re-wrapped in the exact inert type it
-	// was built with, ignoring whatever GrantTypes/ResponseTypes/Secret/
-	// Public happen to be on the row: a bare *fosite.DefaultClient would
-	// otherwise satisfy fosite's own zero-value defaulting for
-	// GetGrantTypes/GetResponseTypes (["authorization_code"] / ["code"]) on
-	// this exact reconstruction path, undoing the guarantee the placeholder
-	// exists to provide. This check must run before the method-based branch
-	// below: a reserved row never carries a TokenEndpointAuthMethod, but even
-	// if it somehow did, Reserved must still win.
+func clientFromStored(stored storedClient, hasTTL bool) oauth2.Client {
 	if stored.Reserved {
 		return storage.NewInertPlaceholderClient(
-			&fosite.DefaultClient{
+			&oauth2.DefaultClient{
 				ID:       stored.ID,
 				Scopes:   stored.Scopes,
 				Audience: stored.Audience,
@@ -434,9 +427,9 @@ func clientFromStored(stored storedClient, hasTTL bool) fosite.Client {
 
 	method := stored.TokenEndpointAuthMethod
 	if method == "" {
-		client := &fosite.DefaultClient{
+		client := &oauth2.DefaultClient{
 			ID:            stored.ID,
-			Secret:        stored.Secret,
+			ClientSecret:  registration.NewSHA256ClientSecret(stored.Secret),
 			RedirectURIs:  stored.RedirectURIs,
 			GrantTypes:    stored.GrantTypes,
 			ResponseTypes: stored.ResponseTypes,
@@ -452,10 +445,10 @@ func clientFromStored(stored storedClient, hasTTL bool) fosite.Client {
 		}
 		return client
 	}
-	oidcClient := &fosite.DefaultOpenIDConnectClient{
-		DefaultClient: &fosite.DefaultClient{
+	jarClient := &oauth2.DefaultJARClient{
+		DefaultClient: &oauth2.DefaultClient{
 			ID:            stored.ID,
-			Secret:        stored.Secret,
+			ClientSecret:  registration.NewSHA256ClientSecret(stored.Secret),
 			RedirectURIs:  stored.RedirectURIs,
 			GrantTypes:    stored.GrantTypes,
 			ResponseTypes: stored.ResponseTypes,
@@ -463,42 +456,42 @@ func clientFromStored(stored storedClient, hasTTL bool) fosite.Client {
 			Audience:      stored.Audience,
 			Public:        stored.Public && method == oauthproto.TokenEndpointAuthMethodNone,
 		},
-		TokenEndpointAuthMethod:           method,
-		JSONWebKeys:                       fositejose.ToFositeKeySet(stored.JSONWebKeys.keySet()),
-		TokenEndpointAuthSigningAlgorithm: stored.TokenEndpointAuthSigningAlgorithm,
+		TokenEndpointAuthMethod:     method,
+		JSONWebKeys:                 oauth2jose.ToProviderKeySet(stored.JSONWebKeys.keySet()),
+		TokenEndpointAuthSigningAlg: stored.TokenEndpointAuthSigningAlgorithm,
 	}
 	if stored.Configured {
-		return markConfiguredFromStored(oidcClient)
+		return markConfiguredFromStored(jarClient)
 	}
 	if stored.DCRIssued {
-		return registration.MarkDCRIssuedWithName(oidcClient, stored.ClientName)
+		return registration.MarkDCRIssuedWithName(jarClient, stored.ClientName)
 	}
-	return oidcClient
+	return jarClient
 }
 
 // markConfiguredFromStored stamps a client clientFromStored just rebuilt. Both
 // shapes it builds are accepted by MarkConfigured; if that ever changes, the
 // row reads back as an inert placeholder instead of unstamped.
-func markConfiguredFromStored(client fosite.Client) fosite.Client {
+func markConfiguredFromStored(client oauth2.Client) oauth2.Client {
 	marked, ok := registration.MarkConfigured(client)
 	if !ok {
-		return storage.NewInertPlaceholderClient(&fosite.DefaultClient{ID: client.GetID()}, nil, "")
+		return storage.NewInertPlaceholderClient(&oauth2.DefaultClient{ID: client.GetID()}, nil, "")
 	}
 	return marked
 }
 
 // buildStoredClient converts client to its serializable form. Record the
 // registered auth method when the client exposes one. Clients that don't
-// implement fosite.OpenIDConnectClient (e.g. pre-provisioned confidential
-// clients built as bare *fosite.DefaultClient) leave the field empty on
+// implement oauth2.AuthenticationMethodClient (e.g. pre-provisioned confidential
+// clients built as bare *oauth2.DefaultClient) leave the field empty on
 // purpose: Public alone carries the meaning it already carries, and
 // clientFromStored treats the empty method as a legacy row. Do NOT substitute
 // a "none" fallback here — that would silently reclassify a confidential row
 // as public on read-back.
-func buildStoredClient(client fosite.Client) storedClient {
+func buildStoredClient(client oauth2.Client) storedClient {
 	stored := storedClient{
 		ID:            client.GetID(),
-		Secret:        client.GetHashedSecret(),
+		Secret:        registration.ClientSecretHash(client.GetClientSecret()),
 		RedirectURIs:  client.GetRedirectURIs(),
 		GrantTypes:    client.GetGrantTypes(),
 		ResponseTypes: client.GetResponseTypes(),
@@ -520,10 +513,10 @@ func buildStoredClient(client fosite.Client) storedClient {
 			stored.IdentityFingerprint = identity.IdentityFingerprint()
 		}
 	}
-	if oidcClient, ok := client.(fosite.OpenIDConnectClient); ok {
-		stored.TokenEndpointAuthMethod = oidcClient.GetTokenEndpointAuthMethod()
-		stored.JSONWebKeys = newStoredJWKS(publicJSONWebKeySet(fositejose.FromFositeKeySet(oidcClient.GetJSONWebKeys())))
-		stored.TokenEndpointAuthSigningAlgorithm = oidcClient.GetTokenEndpointAuthSigningAlgorithm()
+	if authClient, ok := client.(oauth2.AuthenticationMethodClient); ok {
+		stored.TokenEndpointAuthMethod = registration.RawTokenEndpointAuthMethod(client)
+		stored.JSONWebKeys = newStoredJWKS(publicJSONWebKeySet(oauth2jose.FromProviderKeySet(authClient.GetJSONWebKeys())))
+		stored.TokenEndpointAuthSigningAlgorithm = authClient.GetTokenEndpointAuthSigningAlg()
 	}
 	stored.DCRIssued = registration.DCRIssued(client)
 	if stored.DCRIssued {
@@ -538,7 +531,7 @@ func buildStoredClient(client fosite.Client) storedClient {
 // is unauthenticated, so this must never clobber an existing client;
 // operator-declared clients reconcile through ReconcileConfiguredClient
 // instead.
-func (s *RedisStorage) RegisterClient(ctx context.Context, client fosite.Client) error {
+func (s *RedisStorage) RegisterClient(ctx context.Context, client oauth2.Client) error {
 	if registration.IsConfigured(client) {
 		return fmt.Errorf("client %q must not carry the configured stamp; use ReconcileConfiguredClient", client.GetID())
 	}
@@ -694,7 +687,7 @@ func (s *RedisStorage) CountDCRClients(ctx context.Context) (int64, error) {
 // DefaultDCRClientTTL: this row is TTL-bounded like any other DCR-issued
 // client. A client counted against the DCR cap is refused, so this path can
 // neither bypass the cap nor leave the index out of step.
-func (s *RedisStorage) UpsertDCRIssuedClient(ctx context.Context, client fosite.Client) error {
+func (s *RedisStorage) UpsertDCRIssuedClient(ctx context.Context, client oauth2.Client) error {
 	if !registration.DCRIssued(client) {
 		return fmt.Errorf("client %q must carry the DCR-issued marker to use UpsertDCRIssuedClient", client.GetID())
 	}
@@ -807,7 +800,7 @@ const maxConfiguredClientReconcileRetries = 5
 // itself, up to a bounded count. A configured client is stored with ttl=0
 // (operator-declared clients never expire), clearing any TTL the row might
 // have inherited.
-func (s *RedisStorage) ReconcileConfiguredClient(ctx context.Context, client fosite.Client) error {
+func (s *RedisStorage) ReconcileConfiguredClient(ctx context.Context, client oauth2.Client) error {
 	if registration.DCRIssued(client) {
 		return fmt.Errorf("configured client %q must not carry the DCR-issued marker", client.GetID())
 	}
@@ -902,7 +895,7 @@ func (s *RedisStorage) ReconcileConfiguredClient(ctx context.Context, client fos
 // client shape (see DCRIssued and clientFromStored for why), and issuing GET
 // then TTL as two separate round trips would leave a window where a
 // concurrent RenewClientTTL or expiry changes the answer between them.
-func (s *RedisStorage) GetClient(ctx context.Context, id string) (fosite.Client, error) {
+func (s *RedisStorage) GetClient(ctx context.Context, id string) (oauth2.Client, error) {
 	key := redisKey(s.keyPrefix, storage.KeyTypeClient, id)
 
 	pipe := s.client.Pipeline()
@@ -937,13 +930,13 @@ func (s *RedisStorage) GetClient(ctx context.Context, id string) (fosite.Client,
 	if stored.JSONWebKeys != nil && stored.JSONWebKeys.invalid {
 		slog.DebugContext(ctx, "rejecting client whose signing keys no longer meet server policy",
 			"client_id", id, "reason", "stored JSON Web Key Set does not decode")
-		return nil, fosite.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
+		return nil, oauth2.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
 	}
 	client := clientFromStored(stored, hasTTL)
 	if dcrErr := registration.ValidatePrivateKeyJWTClientKeys(client); dcrErr != nil {
 		slog.DebugContext(ctx, "rejecting client whose signing keys no longer meet server policy",
 			"client_id", id, "reason", dcrErr.ErrorDescription)
-		return nil, fosite.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
+		return nil, oauth2.ErrInvalidClient.WithHint("client signing keys no longer meet server policy")
 	}
 	return client, nil
 }
@@ -977,7 +970,7 @@ return 0
 // existing permanent confidential client an expiry on its first token request after
 // upgrade. PEXPIRE on a missing key is a no-op, so a client whose row has already
 // expired (or a non-persisted CIMD client) is safely ignored.
-func (s *RedisStorage) RenewClientTTL(ctx context.Context, client fosite.Client) error {
+func (s *RedisStorage) RenewClientTTL(ctx context.Context, client oauth2.Client) error {
 	if client == nil || !registration.DCRIssued(client) {
 		return nil
 	}
@@ -992,26 +985,45 @@ func (s *RedisStorage) RenewClientTTL(ctx context.Context, client fosite.Client)
 	).Err()
 }
 
+// CreateClient, UpdateClient, and DeleteClient implement oauth2.ClientRegistrationManager.
+// ToolHive manages client persistence through RegisterClient, UpsertDCRIssuedClient,
+// and ReconcileConfiguredClient rather than the provider's RFC 7591/7592 handlers.
+
+// CreateClient is unsupported; returns oauth2.ErrNotFound.
+func (*RedisStorage) CreateClient(_ context.Context, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+// UpdateClient is unsupported; returns oauth2.ErrNotFound.
+func (*RedisStorage) UpdateClient(_ context.Context, _ string, _ oauth2.Client) error {
+	return oauth2.ErrNotFound
+}
+
+// DeleteClient is unsupported; returns oauth2.ErrNotFound.
+func (*RedisStorage) DeleteClient(_ context.Context, _ string) error {
+	return oauth2.ErrNotFound
+}
+
 // ClientAssertionJWTValid atomically reserves jti for a short window via
-// Redis SET NX, returning fosite.ErrJTIKnown if it is already reserved or
+// Redis SET NX, returning oauth2.ErrJTIKnown if it is already reserved or
 // was previously consumed and not yet expired. This is the only atomic
-// checkpoint in fosite's two-call client-assertion replay protocol (Valid,
+// checkpoint in the provider's two-call client-assertion replay protocol (Valid,
 // then SetClientAssertionJWT with the real expiry once the rest of the
 // assertion has been validated) — an Exists-then-Set pair (the prior
 // implementation) lets two concurrent requests presenting the same
 // assertion both observe jti as unused before either records it. jti
-// length is bounded here too, before it's ever sent to Redis, since fosite
+// length is bounded here too, before it's ever sent to Redis, since the provider
 // hands it to us before parsing exp.
-func (s *RedisStorage) ClientAssertionJWTValid(ctx context.Context, jti string) error {
+func (s *RedisStorage) ClientAssertionJWTValid(ctx context.Context, clientID, jti string) error {
 	if len(jti) > server.MaxAssertionJTILength {
 		return fmt.Errorf("jti exceeds maximum length of %d bytes", server.MaxAssertionJTILength)
 	}
 
-	key := redisKey(s.keyPrefix, storage.KeyTypeJWT, jti)
+	key := redisClientAssertionJWTKey(s.keyPrefix, clientID, jti)
 	_, err := s.client.SetArgs(ctx, key, "1", redis.SetArgs{TTL: storage.AssertionReservationTTL, Mode: "NX"}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
-			return fosite.ErrJTIKnown
+			return oauth2.ErrJTIKnown
 		}
 		err = fmt.Errorf("failed to reserve JWT: %w", err)
 		server.RecordClientAssertionStoreFailure(ctx, err)
@@ -1032,13 +1044,13 @@ func (s *RedisStorage) ClientAssertionJWTValid(ctx context.Context, jti string) 
 // atomic check: only the caller that already won ClientAssertionJWTValid's
 // reservation reaches this call. The check must precede Set: go-redis sends no
 // expiry for a non-positive duration other than -1ns, which it sends as KEEPTTL.
-func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, jti string, deadline time.Time) error {
+func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, clientID, jti string, deadline time.Time) error {
 	now := time.Now()
 	if err := server.ValidateClientAssertionMarkerDeadline(deadline, now); err != nil {
 		return err
 	}
 
-	key := redisKey(s.keyPrefix, storage.KeyTypeJWT, jti)
+	key := redisClientAssertionJWTKey(s.keyPrefix, clientID, jti)
 
 	if err := s.client.Set(ctx, key, "1", deadline.Sub(now)).Err(); err != nil {
 		err = fmt.Errorf("failed to record client assertion JWT: %w", err)
@@ -1050,7 +1062,7 @@ func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, jti string, de
 
 // ConsumeAssertionJWT atomically records an assertion JWT as consumed until its
 // expiry. Reusing an unexpired (purpose, issuer, jti) tuple returns
-// fosite.ErrJTIKnown. Redis errors are returned so callers fail closed rather
+// oauth2.ErrJTIKnown. Redis errors are returned so callers fail closed rather
 // than accepting an assertion whose replay status is unknown.
 func (s *RedisStorage) ConsumeAssertionJWT(ctx context.Context, purpose, issuer, jti string, exp time.Time) error {
 	ttl := time.Until(exp)
@@ -1062,7 +1074,7 @@ func (s *RedisStorage) ConsumeAssertionJWT(ctx context.Context, purpose, issuer,
 	_, err := s.client.SetArgs(ctx, key, "1", redis.SetArgs{TTL: ttl, Mode: "NX"}).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
-			return fosite.ErrJTIKnown
+			return oauth2.ErrJTIKnown
 		}
 		return fmt.Errorf("consume assertion JWT replay marker: %w", err)
 	}
@@ -1074,16 +1086,16 @@ func (s *RedisStorage) ConsumeAssertionJWT(ctx context.Context, purpose, issuer,
 // -----------------------
 
 // CreateAuthorizeCodeSession stores the authorization request for a given authorization code.
-func (s *RedisStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request fosite.Requester) error {
+func (s *RedisStorage) CreateAuthorizeCodeSession(ctx context.Context, code string, request oauth2.Requester) error {
 	if code == "" {
-		return fosite.ErrInvalidRequest.WithHint("authorization code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("authorization code cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypeAuthCode, code)
-	ttl := getTTLFromRequester(request, fosite.AuthorizeCode, storage.DefaultAuthCodeTTL)
+	ttl := getTTLFromRequester(request, oauth2.AuthorizeCode, storage.DefaultAuthCodeTTL)
 
 	data, err := marshalRequester(request)
 	if err != nil {
@@ -1097,7 +1109,7 @@ func (s *RedisStorage) CreateAuthorizeCodeSession(ctx context.Context, code stri
 // Matches memory.go's pattern: get the auth code data first, then check if
 // invalidated. InvalidateAuthorizeCodeSession extends the auth code TTL to match
 // the invalidation marker, so the data is always available when the marker exists.
-func (s *RedisStorage) GetAuthorizeCodeSession(ctx context.Context, code string, _ fosite.Session) (fosite.Requester, error) {
+func (s *RedisStorage) GetAuthorizeCodeSession(ctx context.Context, code string, _ oauth2.Session) (oauth2.Requester, error) {
 	key := redisKey(s.keyPrefix, storage.KeyTypeAuthCode, code)
 	data, err := s.client.Get(ctx, key).Bytes()
 	if err != nil {
@@ -1122,7 +1134,7 @@ func (s *RedisStorage) GetAuthorizeCodeSession(ctx context.Context, code string,
 		// Must return the request along with the error as per fosite documentation.
 		// Fosite needs the Requester to extract the request ID for token revocation
 		// during replay attack handling (RFC 6819).
-		return request, fosite.ErrInvalidatedAuthorizeCode
+		return request, oauth2.ErrInvalidatedAuthorizeCode
 	}
 
 	return request, nil
@@ -1160,16 +1172,16 @@ func (s *RedisStorage) InvalidateAuthorizeCodeSession(ctx context.Context, code 
 // -----------------------
 
 // CreateAccessTokenSession stores the access token session.
-func (s *RedisStorage) CreateAccessTokenSession(ctx context.Context, signature string, request fosite.Requester) error {
+func (s *RedisStorage) CreateAccessTokenSession(ctx context.Context, signature string, request oauth2.Requester) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("access token signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("access token signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypeAccess, signature)
-	ttl := getTTLFromRequester(request, fosite.AccessToken, storage.DefaultAccessTokenTTL)
+	ttl := getTTLFromRequester(request, oauth2.AccessToken, storage.DefaultAccessTokenTTL)
 
 	data, err := marshalRequester(request)
 	if err != nil {
@@ -1187,7 +1199,7 @@ func (s *RedisStorage) CreateAccessTokenSession(ctx context.Context, signature s
 }
 
 // GetAccessTokenSession retrieves the access token session by its signature.
-func (s *RedisStorage) GetAccessTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+func (s *RedisStorage) GetAccessTokenSession(ctx context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	key := redisKey(s.keyPrefix, storage.KeyTypeAccess, signature)
 
 	data, err := s.client.Get(ctx, key).Bytes()
@@ -1235,17 +1247,17 @@ func (s *RedisStorage) DeleteAccessTokenSession(ctx context.Context, signature s
 
 // CreateRefreshTokenSession stores the refresh token session.
 func (s *RedisStorage) CreateRefreshTokenSession(
-	ctx context.Context, signature string, _ string, request fosite.Requester,
+	ctx context.Context, signature string, _ string, request oauth2.Requester,
 ) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypeRefresh, signature)
-	ttl := getTTLFromRequester(request, fosite.RefreshToken, storage.DefaultRefreshTokenTTL)
+	ttl := getTTLFromRequester(request, oauth2.RefreshToken, storage.DefaultRefreshTokenTTL)
 
 	data, err := marshalRequester(request)
 	if err != nil {
@@ -1260,6 +1272,35 @@ func (s *RedisStorage) CreateRefreshTokenSession(
 	pipe.Expire(ctx, reqIDKey, ttl)
 	_, err = pipe.Exec(ctx)
 	return err
+}
+
+// UpdateRefreshTokenSession replaces the stored request for an active refresh token.
+func (s *RedisStorage) UpdateRefreshTokenSession(
+	ctx context.Context, signature string, request oauth2.Requester,
+) error {
+	if signature == "" {
+		return oauth2.ErrInvalidRequest.WithHint("refresh token signature cannot be empty")
+	}
+	if request == nil {
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
+	}
+
+	key := redisKey(s.keyPrefix, storage.KeyTypeRefresh, signature)
+	ttl := getTTLFromRequester(request, oauth2.RefreshToken, storage.DefaultRefreshTokenTTL)
+
+	data, err := marshalRequester(request)
+	if err != nil {
+		return fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	_, err = s.client.SetArgs(ctx, key, data, redis.SetArgs{TTL: ttl, Mode: "XX"}).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return storage.NotFoundRFC6749Error("Refresh token not found")
+		}
+		return fmt.Errorf("failed to update refresh token: %w", err)
+	}
+	return nil
 }
 
 // rotatedRefreshTombstone is the value stored under KeyTypeRotatedRefresh.
@@ -1315,7 +1356,7 @@ return 1
 // only the request ID is returned together with fosite.ErrInactiveToken, so
 // fosite revokes the grant. Both keys are read in one MGET so a concurrent
 // rotation cannot make the token look absent.
-func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	vals, err := s.client.MGet(ctx,
 		redisKey(s.keyPrefix, storage.KeyTypeRefresh, signature),
 		redisKey(s.keyPrefix, storage.KeyTypeRotatedRefresh, signature),
@@ -1356,13 +1397,16 @@ func (s *RedisStorage) GetRefreshTokenSession(ctx context.Context, signature str
 	if s.now().Sub(time.UnixMilli(tomb.RotatedAtMs)) < storage.RecentRotationWindow {
 		return nil, storage.NotFoundRFC6749Error("Refresh token not found")
 	}
-	return &fosite.Request{ID: tomb.RequestID}, fosite.ErrInactiveToken
+	return &oauth2.Request{
+		ID:     tomb.RequestID,
+		Client: &oauth2.DefaultClient{ID: tomb.ClientID},
+	}, oauth2.ErrInactiveToken
 }
 
 // refuseIfGrantRevoked reports a live refresh token whose grant is marked
-// revoked as inactive, so fosite deletes the row and revokes the grant again.
+// revoked as inactive, so the provider revokes the grant again.
 // A failed marker read is returned as a plain error, so no tokens are issued.
-func (s *RedisStorage) refuseIfGrantRevoked(ctx context.Context, requester fosite.Requester) (fosite.Requester, error) {
+func (s *RedisStorage) refuseIfGrantRevoked(ctx context.Context, requester oauth2.Requester) (oauth2.Requester, error) {
 	id := requester.GetID()
 	if id == "" {
 		return requester, nil
@@ -1373,11 +1417,12 @@ func (s *RedisStorage) refuseIfGrantRevoked(ctx context.Context, requester fosit
 	}
 	if n > 0 {
 		attrs := []any{"request_id", id}
-		if c := requester.GetClient(); c != nil {
-			attrs = append(attrs, "client_id", c.GetID())
+		client := requester.GetClient()
+		if client != nil {
+			attrs = append(attrs, "client_id", client.GetID())
 		}
 		slog.Warn("refresh token of a revoked grant refused", attrs...)
-		return &fosite.Request{ID: id}, fosite.ErrInactiveToken
+		return &oauth2.Request{ID: id, Client: client}, oauth2.ErrInactiveToken
 	}
 	return requester, nil
 }
@@ -1502,7 +1547,7 @@ func (s *RedisStorage) RotateRefreshToken(ctx context.Context, requestID string,
 		return fmt.Errorf("failed to rotate refresh token: %w", err)
 	}
 	if moved == 0 {
-		return fosite.ErrSerializationFailure.WithDebug("refresh token already rotated or revoked")
+		return fmt.Errorf("refresh token already rotated or revoked: %w", oauth2.ErrSerializationFailure)
 	}
 
 	// Delete all access tokens associated with this request ID
@@ -1558,6 +1603,15 @@ func (s *RedisStorage) RevokeRefreshToken(ctx context.Context, requestID string)
 	// Clean up the index
 	warnOnCleanupErr(s.client.Del(ctx, reqIDKey).Err(), "Del", reqIDKey)
 
+	// Mark the grant revoked so any racing successor token written by another
+	// replica is refused on first use. Authelia's RevokeRefreshTokenFamily
+	// revokes via RevokeRefreshToken directly without calling
+	// DeleteRefreshTokenSession on the replayed tombstone.
+	if requestID != "" {
+		markerKey := redisKey(s.keyPrefix, storage.KeyTypeRevokedGrant, requestID)
+		warnOnCleanupErr(s.client.SetNX(ctx, markerKey, 1, storage.RevokedGrantTTL).Err(), "SetNX", markerKey)
+	}
+
 	return nil
 }
 
@@ -1572,16 +1626,16 @@ func (s *RedisStorage) RevokeRefreshTokenMaybeGracePeriod(ctx context.Context, r
 // -----------------------
 
 // CreatePKCERequestSession stores the PKCE request session.
-func (s *RedisStorage) CreatePKCERequestSession(ctx context.Context, signature string, request fosite.Requester) error {
+func (s *RedisStorage) CreatePKCERequestSession(ctx context.Context, signature string, request oauth2.Requester) error {
 	if signature == "" {
-		return fosite.ErrInvalidRequest.WithHint("PKCE signature cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("PKCE signature cannot be empty")
 	}
 	if request == nil {
-		return fosite.ErrInvalidRequest.WithHint("request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("request cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypePKCE, signature)
-	ttl := getTTLFromRequester(request, fosite.AuthorizeCode, storage.DefaultPKCETTL)
+	ttl := getTTLFromRequester(request, oauth2.AuthorizeCode, storage.DefaultPKCETTL)
 
 	data, err := marshalRequester(request)
 	if err != nil {
@@ -1592,7 +1646,7 @@ func (s *RedisStorage) CreatePKCERequestSession(ctx context.Context, signature s
 }
 
 // GetPKCERequestSession retrieves the PKCE request session by its signature.
-func (s *RedisStorage) GetPKCERequestSession(ctx context.Context, signature string, _ fosite.Session) (fosite.Requester, error) {
+func (s *RedisStorage) GetPKCERequestSession(ctx context.Context, signature string, _ oauth2.Session) (oauth2.Requester, error) {
 	key := redisKey(s.keyPrefix, storage.KeyTypePKCE, signature)
 
 	data, err := s.client.Get(ctx, key).Bytes()
@@ -1618,6 +1672,26 @@ func (s *RedisStorage) DeletePKCERequestSession(ctx context.Context, signature s
 		return storage.NotFoundRFC6749Error("PKCE request not found")
 	}
 
+	return nil
+}
+
+// SetPKCEChallengeUsed atomically records that clientID used challenge until expiresAt
+// per RFC 9700 §2.1.1, returning oauth2.ErrPKCEChallengeReused if an unexpired record
+// already exists for that (clientID, challenge) pair.
+func (s *RedisStorage) SetPKCEChallengeUsed(ctx context.Context, clientID, challenge string, expiresAt time.Time) error {
+	ttl := expiresAt.Sub(s.now())
+	if ttl <= 0 {
+		return nil
+	}
+
+	key := redisPKCEChallengeKey(s.keyPrefix, clientID, challenge)
+	_, err := s.client.SetArgs(ctx, key, "1", redis.SetArgs{TTL: ttl, Mode: "NX"}).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return oauth2.ErrPKCEChallengeReused
+		}
+		return fmt.Errorf("failed to record PKCE challenge use: %w", err)
+	}
 	return nil
 }
 
@@ -1896,10 +1970,10 @@ func (s *RedisStorage) StoreUpstreamTokens(
 	tokens *storage.UpstreamTokens,
 ) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	key := redisUpstreamKey(s.keyPrefix, sessionID, providerName)
@@ -1941,10 +2015,10 @@ func (s *RedisStorage) CompareAndSwapUpstreamTokens(
 	ctx context.Context, sessionID, providerName, expectedRefreshToken string, tokens *storage.UpstreamTokens,
 ) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	key := redisUpstreamKey(s.keyPrefix, sessionID, providerName)
@@ -1988,10 +2062,10 @@ func (s *RedisStorage) ResolveUpstreamTokenRowID(
 	providerName string,
 ) (storage.UpstreamTokenRowID, error) {
 	if sessionID == "" {
-		return "", fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return "", oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return "", fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return "", oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 	return storage.NewUpstreamTokenRowID(redisUpstreamKey(s.keyPrefix, sessionID, providerName)), nil
 }
@@ -2001,10 +2075,10 @@ func (s *RedisStorage) ResolveUpstreamTokenRowID(
 // a defensive copy - callers cannot modify the stored data by mutating the return value.
 func (s *RedisStorage) GetUpstreamTokens(ctx context.Context, sessionID, providerName string) (*storage.UpstreamTokens, error) {
 	if sessionID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	key := redisUpstreamKey(s.keyPrefix, sessionID, providerName)
@@ -2193,10 +2267,10 @@ return 1
 // key itself is not deleted; Redis drops a set when its last member is removed.
 func (s *RedisStorage) DeleteUpstreamTokensForProvider(ctx context.Context, sessionID, providerName string) error {
 	if sessionID == "" {
-		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("session ID cannot be empty")
 	}
 	if providerName == "" {
-		return fosite.ErrInvalidRequest.WithHint("provider name cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("provider name cannot be empty")
 	}
 
 	key := redisUpstreamKey(s.keyPrefix, sessionID, providerName)
@@ -2223,10 +2297,10 @@ func (s *RedisStorage) GetLatestUpstreamTokensForUser(
 	providerID string,
 ) (*storage.UpstreamTokens, error) {
 	if userID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("user ID cannot be empty")
 	}
 	if providerID == "" {
-		return nil, fosite.ErrInvalidRequest.WithHint("provider ID cannot be empty")
+		return nil, oauth2.ErrInvalidRequest.WithHint("provider ID cannot be empty")
 	}
 
 	setKey := redisSetKey(s.keyPrefix, storage.KeyTypeUserUpstream, userID)
@@ -2899,10 +2973,10 @@ type storedPendingAuthorization struct {
 // StorePendingAuthorization stores a pending authorization request.
 func (s *RedisStorage) StorePendingAuthorization(ctx context.Context, state string, pending *storage.PendingAuthorization) error {
 	if state == "" {
-		return fosite.ErrInvalidRequest.WithHint("state cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("state cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending authorization cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending authorization cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypePending, state)
@@ -3043,10 +3117,10 @@ type storedPendingDeviceLogin struct {
 // StorePendingDeviceLogin stores a pending device-flow verification-page login.
 func (s *RedisStorage) StorePendingDeviceLogin(ctx context.Context, state string, pending *storage.PendingDeviceLogin) error {
 	if state == "" {
-		return fosite.ErrInvalidRequest.WithHint("state cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("state cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending device login cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending device login cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypePendingDeviceLogin, state)
@@ -3142,10 +3216,10 @@ func (s *RedisStorage) StorePendingDeviceConfirmation(
 	ctx context.Context, token string, pending *storage.PendingDeviceConfirmation,
 ) error {
 	if token == "" {
-		return fosite.ErrInvalidRequest.WithHint("token cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("token cannot be empty")
 	}
 	if pending == nil {
-		return fosite.ErrInvalidRequest.WithHint("pending device confirmation cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("pending device confirmation cannot be nil")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypePendingDeviceConfirmation, token)
@@ -3304,16 +3378,16 @@ func (stored *storedDeviceRequest) toDeviceRequest() *storage.DeviceRequest {
 // half-written pair is ever left behind.
 func (s *RedisStorage) StoreDeviceRequest(ctx context.Context, device *storage.DeviceRequest) error {
 	if device == nil {
-		return fosite.ErrInvalidRequest.WithHint("device request cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("device request cannot be nil")
 	}
 	if device.DeviceCode == "" {
-		return fosite.ErrInvalidRequest.WithHint("device code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("device code cannot be empty")
 	}
 	if device.UserCode == "" {
-		return fosite.ErrInvalidRequest.WithHint("user code cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("user code cannot be empty")
 	}
 	if device.Status != storage.DeviceRequestStatusPending {
-		return fosite.ErrInvalidRequest.WithHint("device request must be created with pending status")
+		return oauth2.ErrInvalidRequest.WithHint("device request must be created with pending status")
 	}
 
 	deviceKey := redisKey(s.keyPrefix, storage.KeyTypeDeviceCode, device.DeviceCode)
@@ -3588,10 +3662,10 @@ type storedUser struct {
 // CreateUser creates a new user account.
 func (s *RedisStorage) CreateUser(ctx context.Context, user *storage.User) error {
 	if user == nil {
-		return fosite.ErrInvalidRequest.WithHint("user cannot be nil")
+		return oauth2.ErrInvalidRequest.WithHint("user cannot be nil")
 	}
 	if user.ID == "" {
-		return fosite.ErrInvalidRequest.WithHint("user ID cannot be empty")
+		return oauth2.ErrInvalidRequest.WithHint("user ID cannot be empty")
 	}
 
 	key := redisKey(s.keyPrefix, storage.KeyTypeUser, user.ID)
@@ -4067,16 +4141,12 @@ func (s *RedisStorage) GetUserProviderIdentities(ctx context.Context, userID str
 // including JWT claims, headers, and upstream session IDs. This is critical
 // for token refresh — fosite's JWT strategy requires the session to implement
 // oauth2.JWTSessionContainer, which redisSession did not.
-func marshalRequester(request fosite.Requester) ([]byte, error) {
+func marshalRequester(request oauth2.Requester) ([]byte, error) {
 	sessionData, err := json.Marshal(request.GetSession())
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal session: %w", err)
 	}
 
-	// A clientless grant (fosite's CanSkipClientAuth) is expected to attach a
-	// synthetic client (see NewSyntheticClient) rather than leave this nil;
-	// this fallback only guards against a future clientless grant that
-	// forgets to.
 	var clientID string
 	if client := request.GetClient(); client != nil {
 		clientID = client.GetID()
@@ -4089,6 +4159,8 @@ func marshalRequester(request fosite.Requester) ([]byte, error) {
 		GrantedScopes:     request.GetGrantedScopes(),
 		RequestedAudience: request.GetRequestedAudience(),
 		GrantedAudience:   request.GetGrantedAudience(),
+		RequestedResource: request.GetRequestedResource(),
+		GrantedResource:   request.GetGrantedResource(),
 		Form:              request.GetRequestForm(),
 		RequestID:         request.GetID(),
 		Session:           sessionData,
@@ -4097,17 +4169,17 @@ func marshalRequester(request fosite.Requester) ([]byte, error) {
 	return json.Marshal(stored)
 }
 
-// unmarshalRequester deserializes a fosite.Requester from JSON.
+// unmarshalRequester deserializes an oauth2.Requester from JSON.
 // It requires storage access to look up the client and a session factory
 // to create the correct session type for deserialization.
 //
 // The client lookup goes to this backend directly, below ClientAdmissionStorage,
 // so it is identity-only: it names the client a stored session belongs to and
-// does not prove that client is still admitted. That is safe because fosite
+// does not prove that client is still admitted. That is safe because the provider
 // always compares the session's client ID with the client the request
 // authenticated through the admitted store, and a removed client cannot
 // authenticate. Do not use a rehydrated client as an authentication result.
-func unmarshalRequester(ctx context.Context, data []byte, s *RedisStorage) (fosite.Requester, error) {
+func unmarshalRequester(ctx context.Context, data []byte, s *RedisStorage) (oauth2.Requester, error) {
 	var stored storedSession
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
@@ -4116,18 +4188,10 @@ func unmarshalRequester(ctx context.Context, data []byte, s *RedisStorage) (fosi
 	// A synthetic client (see NewSyntheticClient) was never registered via
 	// RegisterClient, so its ID alone reconstructs it rather than looking it
 	// up through the client registry.
-	var client fosite.Client
+	var client oauth2.Client
 	if storage.IsSyntheticClientID(stored.ClientID) {
 		client = storage.NewSyntheticClient(stored.ClientID)
 	} else {
-		// This lookup consults only this storage's own client rows: a client
-		// that was resolved dynamically at authorize time but never persisted
-		// would fail exactly here, surfacing to the client as a bare
-		// invalid_grant at the token endpoint — so log the client id and the
-		// underlying error once, which otherwise leave no server-side trace
-		// (see issue #6187). The returned error deliberately does not repeat
-		// the client id: all four call sites propagate it up to fosite, which
-		// would otherwise report the same failure to the operator twice.
 		fetchedClient, err := s.GetClient(ctx, stored.ClientID)
 		if err != nil {
 			slog.WarnContext(ctx, "failed to resolve client for stored session",
@@ -4146,7 +4210,7 @@ func unmarshalRequester(ctx context.Context, data []byte, s *RedisStorage) (fosi
 		}
 	}
 
-	return &fosite.Request{
+	return &oauth2.Request{
 		ID:                stored.RequestID,
 		RequestedAt:       stored.RequestedAt,
 		Client:            client,
@@ -4154,13 +4218,15 @@ func unmarshalRequester(ctx context.Context, data []byte, s *RedisStorage) (fosi
 		GrantedScope:      stored.GrantedScopes,
 		RequestedAudience: stored.RequestedAudience,
 		GrantedAudience:   stored.GrantedAudience,
+		RequestedResource: stored.RequestedResource,
+		GrantedResource:   stored.GrantedResource,
 		Form:              url.Values(stored.Form),
 		Session:           sess,
 	}, nil
 }
 
-// getTTLFromRequester extracts the TTL from a fosite.Requester session.
-func getTTLFromRequester(request fosite.Requester, tokenType fosite.TokenType, defaultTTL time.Duration) time.Duration {
+// getTTLFromRequester extracts the TTL from an oauth2.Requester session.
+func getTTLFromRequester(request oauth2.Requester, tokenType oauth2.TokenType, defaultTTL time.Duration) time.Duration {
 	if request == nil {
 		return defaultTTL
 	}

@@ -4,7 +4,7 @@
 package server
 
 import (
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -27,7 +27,7 @@ const ReasonDPoPNotSupported = "dpop_not_supported"
 //
 // It lives in this package, not in tokenexchange, because package handlers
 // calls it and must not import tokenexchange and its dependencies.
-func OwnsResourceParameter(requester fosite.AccessRequester) bool {
+func OwnsResourceParameter(requester oauth2.AccessRequester) bool {
 	return requester.GetGrantTypes().ExactOne(oauthproto.GrantTypeTokenExchange) &&
 		requester.GetRequestForm().Get("requested_token_type") == oauthproto.TokenTypeIDJAG
 }

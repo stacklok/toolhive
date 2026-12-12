@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -44,7 +44,7 @@ const (
 
 // serverErrorDescription is what the client sees when the subject cannot be
 // resolved.
-var serverErrorDescription = fosite.ErrServerError.WithHint("The subject could not be resolved.").GetDescription()
+var serverErrorDescription = oauth2.ErrServerError.WithHint("The subject could not be resolved.").GetDescription()
 
 func upstreamSubjectClaim(iss, claim, value any) map[string]any {
 	return map[string]any{"iss": iss, "claim": claim, "value": value}
@@ -69,9 +69,9 @@ type resolveFixture struct {
 	consumer *recordingAssertionConsumer
 	log      *strings.Builder
 	// client redeems; the zero value is a plain client, as in the handler tests.
-	client fosite.Client
+	client oauth2.Client
 	// req is the request the last redeem completed.
-	req *fosite.AccessRequest
+	req *oauth2.AccessRequest
 }
 
 // newResolveFixture builds a resolve handler whose resolver is set directly,
@@ -90,7 +90,7 @@ func newResolveFixture(t *testing.T, resolver subject.Resolver) *resolveFixture 
 	buf.Reset()
 	return &resolveFixture{
 		h: h, policy: h.policies[idJAGTestIssuer], consumer: consumer, log: &buf,
-		client: &fosite.DefaultClient{ID: idJAGTestClientID},
+		client: &oauth2.DefaultClient{ID: idJAGTestClientID},
 	}
 }
 
@@ -134,7 +134,7 @@ func TestIDJAGResolve_RefusedBeforeResolver(t *testing.T) {
 	tests := []struct {
 		name         string
 		upstream     any
-		client       fosite.Client // nil keeps the fixture's plain client
+		client       oauth2.Client // nil keeps the fixture's plain client
 		dropResource bool
 		wantCode     string
 		wantDesc     string
@@ -150,7 +150,7 @@ func TestIDJAGResolve_RefusedBeforeResolver(t *testing.T) {
 		{name: "value empty", upstream: upstreamSubjectClaim(resolveTestUpstreamIssuer, "oid", ""),
 			wantCode: "invalid_grant", wantDesc: badDesc, wantReason: reasonUpstreamSubjectBad},
 		{name: "client not permitted", upstream: validUpstreamSubject(),
-			client:   registration.MarkDCRIssued(&fosite.DefaultClient{ID: idJAGTestClientID}),
+			client:   registration.MarkDCRIssued(&oauth2.DefaultClient{ID: idJAGTestClientID}),
 			wantCode: "access_denied", wantDesc: "client_not_permitted: " + hintClientNotPermitted,
 			wantReason: reasonClientNotPermitted},
 		// A resolve redemption takes its resource from the signed claim only.
@@ -259,12 +259,12 @@ func TestIDJAGResolve_FoundIssuesMarkedSessionlessToken(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, resolveTestUser, sess.GetSubject())
 	assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.DelegatedAccessKey])
-	assert.Equal(t, fosite.Arguments{idJAGTestResource}, f.req.GetGrantedAudience())
+	assert.Equal(t, oauth2.Arguments{idJAGTestResource}, f.req.GetGrantedAudience())
 	assert.NotContains(t, sess.JWTClaims.Extra, claimnames.TokenSessionIDKey)
 	assert.Equal(t, true, sess.JWTClaims.Extra[claimnames.NoUpstreamSessionKey])
 
 	assert.Empty(t, f.req.GetGrantedScopes())
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, f.h.PopulateTokenEndpointResponse(t.Context(), f.req, resp))
 	assert.NotEmpty(t, resp.GetAccessToken())
 	assert.NotContains(t, resp.ToMap(), "refresh_token")
@@ -290,7 +290,7 @@ func TestIDJAGResolve_FillsClientLifespan(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, d.delegatedAccess)
 	assert.Equal(t, 20*time.Minute, d.clientLifespan)
-	assert.WithinDuration(t, time.Now().Add(delegatedAccessMarkerCap), f.req.GetSession().GetExpiresAt(fosite.AccessToken),
+	assert.WithinDuration(t, time.Now().Add(delegatedAccessMarkerCap), f.req.GetSession().GetExpiresAt(oauth2.AccessToken),
 		5*time.Second)
 }
 
@@ -357,7 +357,7 @@ func TestIDJAGResolve_NamespacedSession(t *testing.T) {
 	h := newQuietIDJAGHandler(t, deps)
 
 	d, err := h.idJAGRedemption(context.Background(), validIDJAGClaims(), h.policies[idJAGTestIssuer],
-		&fosite.DefaultClient{ID: idJAGTestClientID}, idJAGTestResource)
+		&oauth2.DefaultClient{ID: idJAGTestClientID}, idJAGTestResource)
 	require.NoError(t, err)
 	req := newIDJAGRequest(t, newTestJWKS(t), idJAGTestClientID)
 	require.NoError(t, h.redeemer.complete(context.Background(), req, d))

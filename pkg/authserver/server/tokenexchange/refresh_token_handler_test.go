@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -58,8 +58,8 @@ func TestHandlersClaimDisjointRequests(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			req := fosite.NewAccessRequest(&session.Session{})
-			req.GrantTypes = fosite.Arguments{tt.grantType}
+			req := oauth2.NewAccessRequest(&session.Session{})
+			req.GrantTypes = oauth2.Arguments{tt.grantType}
 			req.Form = tt.form
 
 			assert.Equal(t, tt.wantRefresh, (&RefreshTokenHandler{}).CanHandleTokenEndpointRequest(t.Context(), req))
@@ -122,7 +122,7 @@ func TestCheckLoginToken(t *testing.T) {
 			mutate(claims)
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, &fakeGrantStore{})
 			err := h.HandleTokenEndpointRequest(t.Context(), refreshRequestForTest(brokerClientForTest()))
-			var oauthErr *fosite.RFC6749Error
+			var oauthErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &oauthErr)
 			assert.Equal(t, "invalid_request", oauthErr.ErrorField)
 			assert.Equal(t, reasonSubjectInvalid, oauthErr.GetDescription(), "missing_jti stays the generic refusal, not the policy reason")
@@ -231,7 +231,7 @@ func TestRefreshTokenHandlerOfflineAccess(t *testing.T) {
 			store := &fakeGrantStore{}
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: claims}, store)
 			if tt.refreshScopes != nil {
-				h.refreshScopes = &fosite.Config{RefreshTokenScopes: tt.refreshScopes}
+				h.refreshScopes = &oauth2.Config{RefreshTokenScopes: tt.refreshScopes}
 			}
 			req := refreshRequestForTest(brokerClientForTest())
 			err := h.HandleTokenEndpointRequest(t.Context(), req)
@@ -240,7 +240,7 @@ func TestRefreshTokenHandlerOfflineAccess(t *testing.T) {
 				return
 			}
 			requireOAuthError(t, err, "invalid_request", tt.wantReason)
-			err = h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+			err = h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 			requireOAuthError(t, err, "invalid_request", tt.wantReason)
 			assert.Empty(t, store.created, "a refusal creates no grant")
 		})
@@ -291,9 +291,9 @@ func TestCheckExchangeGrantSubject(t *testing.T) {
 }
 
 // fakeRefreshStrategy returns a fixed token and signature.
-type fakeRefreshStrategy struct{ oauth2.RefreshTokenStrategy }
+type fakeRefreshStrategy struct{ hoauth2.RefreshTokenStrategy }
 
-func (fakeRefreshStrategy) GenerateRefreshToken(context.Context, fosite.Requester) (string, string, error) {
+func (fakeRefreshStrategy) GenerateRefreshToken(context.Context, oauth2.Requester) (string, string, error) {
 	return "token.sig", "sig", nil
 }
 
@@ -356,7 +356,7 @@ func newRefreshHandlerForTest(t *testing.T, v *stubSubjectValidator, store *fake
 		store:         store,
 		selfValidator: v,
 		registry:      registry,
-		refreshScopes: &fosite.Config{RefreshTokenScopes: server.RefreshTokenScopes()},
+		refreshScopes: &oauth2.Config{RefreshTokenScopes: server.RefreshTokenScopes()},
 		clientPolicies: map[string]ConfiguredClientPolicy{testRefreshClient: {
 			SubjectTokenAudiences: []string{testRefreshAPIAud},
 			AllowedSourceClients:  []string{testRefreshSourceClient},
@@ -365,9 +365,9 @@ func newRefreshHandlerForTest(t *testing.T, v *stubSubjectValidator, store *fake
 	}
 }
 
-func refreshRequestForTest(client fosite.Client) *fosite.AccessRequest {
-	req := fosite.NewAccessRequest(&session.Session{})
-	req.GrantTypes = fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+func refreshRequestForTest(client oauth2.Client) *oauth2.AccessRequest {
+	req := oauth2.NewAccessRequest(&session.Session{})
+	req.GrantTypes = oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 	req.Client = client
 	req.Form = url.Values{
 		"grant_type":           {oauthproto.GrantTypeTokenExchange},
@@ -380,9 +380,9 @@ func refreshRequestForTest(client fosite.Client) *fosite.AccessRequest {
 	return req
 }
 
-func brokerClientForTest() *fosite.DefaultClient {
-	return &fosite.DefaultClient{
-		ID: testRefreshClient, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}, Public: false,
+func brokerClientForTest() *oauth2.DefaultClient {
+	return &oauth2.DefaultClient{
+		ID: testRefreshClient, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}, Public: false,
 	}
 }
 
@@ -396,7 +396,7 @@ func validLoginClaims() *ValidatedClaims {
 
 func requireOAuthError(t *testing.T, err error, code, description string) {
 	t.Helper()
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &oauthErr)
 	assert.Equal(t, code, oauthErr.ErrorField)
 	if description != "" {
@@ -409,13 +409,13 @@ func TestRefreshTokenHandlerClientChecks(t *testing.T) {
 
 	tests := []struct {
 		name string
-		cli  *fosite.DefaultClient
+		cli  *oauth2.DefaultClient
 		code string
 	}{
 		{name: "public client", code: "invalid_grant",
-			cli: &fosite.DefaultClient{ID: testRefreshClient, Public: true, GrantTypes: fosite.Arguments{oauthproto.GrantTypeTokenExchange}}},
+			cli: &oauth2.DefaultClient{ID: testRefreshClient, Public: true, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeTokenExchange}}},
 		{name: "client without the token-exchange grant", code: "unauthorized_client",
-			cli: &fosite.DefaultClient{ID: testRefreshClient, GrantTypes: fosite.Arguments{oauthproto.GrantTypeRefreshToken}}},
+			cli: &oauth2.DefaultClient{ID: testRefreshClient, GrantTypes: oauth2.Arguments{oauthproto.GrantTypeRefreshToken}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -424,7 +424,7 @@ func TestRefreshTokenHandlerClientChecks(t *testing.T) {
 			h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, store)
 			req := refreshRequestForTest(tt.cli)
 			requireOAuthError(t, h.HandleTokenEndpointRequest(t.Context(), req), tt.code, "")
-			requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse()), tt.code, "")
+			requireOAuthError(t, h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse()), tt.code, "")
 			assert.Empty(t, store.created)
 		})
 	}
@@ -436,7 +436,7 @@ func TestRefreshTokenHandlerIssuesGrant(t *testing.T) {
 	store := &fakeGrantStore{}
 	h := newRefreshHandlerForTest(t, &stubSubjectValidator{claims: validLoginClaims()}, store)
 	req := refreshRequestForTest(brokerClientForTest())
-	resp := fosite.NewAccessResponse()
+	resp := oauth2.NewAccessResponse()
 	require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 	require.Empty(t, store.created, "handling writes nothing")
 	require.NoError(t, h.PopulateTokenEndpointResponse(t.Context(), req, resp))
@@ -486,7 +486,7 @@ func TestRefreshTokenHandlerInternalFailureIsGeneric(t *testing.T) {
 		{
 			name:     "strategy error",
 			setup:    func(_ *testing.T, h *RefreshTokenHandler, _ *fakeGrantStore) { h.strategy = failingRefreshStrategy{} },
-			wantDesc: fosite.ErrServerError.WithHint("The refresh token could not be issued.").GetDescription(),
+			wantDesc: oauth2.ErrServerError.WithHint("The refresh token could not be issued.").GetDescription(),
 			leaks:    []string{"kid-42"},
 		},
 		{
@@ -506,9 +506,9 @@ func TestRefreshTokenHandlerInternalFailureIsGeneric(t *testing.T) {
 			tt.setup(t, h, store)
 			req := refreshRequestForTest(brokerClientForTest())
 
-			err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+			err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 			requireOAuthError(t, err, "server_error", tt.wantDesc)
-			var oauthErr *fosite.RFC6749Error
+			var oauthErr *oauth2.RFC6749Error
 			require.ErrorAs(t, err, &oauthErr)
 			for _, leak := range tt.leaks {
 				assert.NotContains(t, oauthErr.GetDescription(), leak)
@@ -590,7 +590,7 @@ func TestRefreshTokenHandlerShapeRefusalLog(t *testing.T) {
 
 	err := h.HandleTokenEndpointRequest(t.Context(), req)
 
-	var oauthErr *fosite.RFC6749Error
+	var oauthErr *oauth2.RFC6749Error
 	require.ErrorAs(t, err, &oauthErr)
 	assert.Equal(t, http.StatusBadRequest, oauthErr.CodeField)
 	assert.Equal(t, "invalid_request", oauthErr.ErrorField)
@@ -617,7 +617,7 @@ func TestRefreshTokenHandlerDecidesAgainBeforeIssuing(t *testing.T) {
 		v.mu.Lock()
 		v.err = errors.New("expired")
 		v.mu.Unlock()
-		err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+		err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 		requireOAuthError(t, err, "invalid_request", reasonSubjectInvalid)
 		assert.Empty(t, store.created, "no grant is created")
 	})
@@ -629,8 +629,8 @@ func TestRefreshTokenHandlerDecidesAgainBeforeIssuing(t *testing.T) {
 		req := refreshRequestForTest(brokerClientForTest())
 		require.NoError(t, h.HandleTokenEndpointRequest(t.Context(), req))
 
-		store.err = fosite.ErrJTIKnown
-		err := h.PopulateTokenEndpointResponse(t.Context(), req, fosite.NewAccessResponse())
+		store.err = oauth2.ErrJTIKnown
+		err := h.PopulateTokenEndpointResponse(t.Context(), req, oauth2.NewAccessResponse())
 		requireOAuthError(t, err, "invalid_request", "token_used")
 		assert.Empty(t, store.created, "no grant is created")
 	})
@@ -760,9 +760,9 @@ func TestRefreshTokenFactoryRequiresSigner(t *testing.T) {
 }
 
 // failingRefreshStrategy fails to generate a token. Its message must not reach the client.
-type failingRefreshStrategy struct{ oauth2.RefreshTokenStrategy }
+type failingRefreshStrategy struct{ hoauth2.RefreshTokenStrategy }
 
-func (failingRefreshStrategy) GenerateRefreshToken(context.Context, fosite.Requester) (string, string, error) {
+func (failingRefreshStrategy) GenerateRefreshToken(context.Context, oauth2.Requester) (string, string, error) {
 	return "", "", errors.New("signing key kid-42 is missing")
 }
 
@@ -776,12 +776,12 @@ func TestRefreshTokenFactoryClosure(t *testing.T) {
 		wantErr   string
 	}{
 		{name: "strategy without refresh support", strategy: "not a strategy",
-			wantErr: "does not implement oauth2.RefreshTokenStrategy"},
+			wantErr: "does not implement hoauth2.RefreshTokenStrategy"},
 		{name: "no signing keys", strategy: fakeRefreshStrategy{},
 			configure: func(c *server.AuthorizationServerConfig) { c.SigningJWKS = nil },
 			wantErr:   "JWKS must not be nil"},
 		{name: "no access token issuer", strategy: fakeRefreshStrategy{},
-			configure: func(c *server.AuthorizationServerConfig) { c.AccessTokenIssuer = "" },
+			configure: func(c *server.AuthorizationServerConfig) { c.Issuer = "" },
 			wantErr:   "issuer must not be empty"},
 		{name: "valid", strategy: fakeRefreshStrategy{}},
 	}
@@ -792,7 +792,7 @@ func TestRefreshTokenFactoryClosure(t *testing.T) {
 			factory, err := RefreshTokenFactory(map[string]ConfiguredClientPolicy{}, signer)
 			require.NoError(t, err)
 			cfg := &server.AuthorizationServerConfig{
-				Config:      &fosite.Config{AccessTokenIssuer: "https://issuer.example.com"},
+				Config:      &oauth2.Config{Issuer: "https://issuer.example.com"},
 				SigningJWKS: newTestJWKS(t).jwks,
 			}
 			if tt.configure != nil {
@@ -831,7 +831,7 @@ func buildRefreshTokenHandler(
 func invokeRefreshTokenFactory(t *testing.T, factory server.Factory) *RefreshTokenHandler {
 	t.Helper()
 	got, err := factory(&server.AuthorizationServerConfig{
-		Config:      &fosite.Config{AccessTokenIssuer: testIssuer},
+		Config:      &oauth2.Config{Issuer: testIssuer},
 		SigningJWKS: newTestJWKS(t).jwks,
 	}, nil, hmacStrategy{})
 	require.NoError(t, err)
@@ -892,8 +892,8 @@ func newBufferLogger() (*slog.Logger, *strings.Builder) {
 // debug field (logged by the token endpoint, never sent) holds the cause.
 func requireServerFailure(t *testing.T, err error, hint string, debugContains ...string) {
 	t.Helper()
-	requireOAuthError(t, err, "server_error", fosite.ErrServerError.WithHint(hint).GetDescription())
-	rfcErr := fosite.ErrorToRFC6749Error(err)
+	requireOAuthError(t, err, "server_error", oauth2.ErrServerError.WithHint(hint).GetDescription())
+	rfcErr := oauth2.ErrorToRFC6749Error(err)
 	for _, want := range debugContains {
 		assert.NotContains(t, rfcErr.GetDescription(), want, "the cause must not reach the client description")
 		assert.Contains(t, rfcErr.DebugField, want)
@@ -923,7 +923,7 @@ func TestRefreshTokenHandlerServerFailureCause(t *testing.T) {
 		require.NoError(t, err)
 		buf.Reset()
 
-		err = h.issue(t.Context(), refreshRequestForTest(brokerClientForTest()), decision, fosite.NewAccessResponse())
+		err = h.issue(t.Context(), refreshRequestForTest(brokerClientForTest()), decision, oauth2.NewAccessResponse())
 		requireServerFailure(t, err, hintIssueFailed, "redis exploded")
 		warns := logLinesAt(buf, "WARN")
 		require.Len(t, warns, 1)

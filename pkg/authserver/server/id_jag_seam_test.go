@@ -7,7 +7,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/ory/fosite"
+	"authelia.com/provider/oauth2"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/stacklok/toolhive/pkg/oauthproto"
@@ -16,22 +16,22 @@ import (
 func TestOwnsResourceParameter(t *testing.T) {
 	t.Parallel()
 
-	exchange := fosite.Arguments{oauthproto.GrantTypeTokenExchange}
+	exchange := oauth2.Arguments{oauthproto.GrantTypeTokenExchange}
 	requestedIDJAG := url.Values{"requested_token_type": {oauthproto.TokenTypeIDJAG}}
 
 	tests := []struct {
 		name   string
-		grants fosite.Arguments
+		grants oauth2.Arguments
 		form   url.Values
 		want   bool
 	}{
 		{name: "token exchange asking for an ID-JAG", grants: exchange, form: requestedIDJAG, want: true},
 		{
 			name:   "grant_type with two values",
-			grants: fosite.Arguments{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeRefreshToken},
+			grants: oauth2.Arguments{oauthproto.GrantTypeTokenExchange, oauthproto.GrantTypeRefreshToken},
 			form:   requestedIDJAG,
 		},
-		{name: "other grant type", grants: fosite.Arguments{oauthproto.GrantTypeAuthorizationCode}, form: requestedIDJAG},
+		{name: "other grant type", grants: oauth2.Arguments{oauthproto.GrantTypeAuthorizationCode}, form: requestedIDJAG},
 		{name: "requested_token_type absent", grants: exchange, form: url.Values{}},
 		{
 			name:   "requested_token_type access token",
@@ -57,7 +57,7 @@ func TestOwnsResourceParameter(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			requester := &fosite.AccessRequest{GrantTypes: tt.grants, Request: fosite.Request{Form: tt.form}}
+			requester := &oauth2.AccessRequest{GrantTypes: tt.grants, Request: oauth2.Request{Form: tt.form}}
 			assert.Equal(t, tt.want, OwnsResourceParameter(requester))
 		})
 	}

@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ory/fosite"
-	"github.com/ory/fosite/handler/oauth2"
-	"github.com/ory/x/errorsx"
+	"authelia.com/provider/oauth2"
+	hoauth2 "authelia.com/provider/oauth2/handler/oauth2"
+	"authelia.com/provider/oauth2/x/errorsx"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/session"
@@ -27,8 +27,8 @@ import (
 // from both handlers at request time.
 type redeemer struct {
 	consumer storage.AssertionJWTConsumer
-	config   *fosite.Config
-	helper   *oauth2.HandleHelper
+	config   *oauth2.Config
+	helper   *hoauth2.HandleHelper
 
 	// detailsWarned records the (key, reason) pairs whose
 	// authorization_details refusal was already logged at Warn. The key is
@@ -107,7 +107,7 @@ func newRedeemer(deps issuanceDeps) *redeemer {
 	return &redeemer{
 		consumer: deps.consumer,
 		config:   deps.config,
-		helper: &oauth2.HandleHelper{
+		helper: &hoauth2.HandleHelper{
 			AccessTokenStrategy: deps.strategy,
 			AccessTokenStorage:  deps.tokenStorage,
 			Config:              deps.config,
@@ -118,7 +118,7 @@ func newRedeemer(deps issuanceDeps) *redeemer {
 // complete finishes a redemption whose front half accepted the assertion: it
 // consumes the assertion, bounds the token lifetime, and installs the session
 // and granted audience on req.
-func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d redemption) error {
+func (r *redeemer) complete(ctx context.Context, req oauth2.AccessRequester, d redemption) error {
 	// Consume before issuing. This intentionally fails closed: if issuance fails
 	// after this point, the assertion remains consumed rather than becoming
 	// replayable.
@@ -132,15 +132,15 @@ func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d r
 	clientID := d.syntheticClientID
 	if clientID != "" {
 		// Callers set syntheticClientID for a grant that skips client
-		// authentication (CanSkipClientAuth), where fosite never populates the
+		// authentication (CanSkipClientAuth), where the provider never populates the
 		// request's client. Attach a synthetic one so every storage backend's
 		// marshal path (which calls GetClient unconditionally) has a real,
 		// non-nil client to serialize.
-		accessRequest, ok := req.(*fosite.AccessRequest)
+		accessRequest, ok := req.(*oauth2.AccessRequest)
 		if !ok {
-			return errorsx.WithStack(fosite.ErrServerError.WithHint("The JWT-bearer grant requires a *fosite.AccessRequest."))
+			return errorsx.WithStack(oauth2.ErrServerError.WithHint("The JWT-bearer grant requires a *oauth2.AccessRequest."))
 		}
-		// Always replace any resolved caller client. Fosite accepts a supplied
+		// Always replace any resolved caller client. The provider accepts a supplied
 		// public client_id without a secret; retaining it could renew a DCR client
 		// registration TTL after a clientless grant succeeds.
 		accessRequest.Client = storage.NewSyntheticClient(clientID)
@@ -158,7 +158,7 @@ func (r *redeemer) complete(ctx context.Context, req fosite.AccessRequester, d r
 // populate issues an access token bounded by the session expiry complete set.
 // Each handler gates on its own CanHandleTokenEndpointRequest before calling
 // it.
-func (r *redeemer) populate(ctx context.Context, req fosite.AccessRequester, resp fosite.AccessResponder) error {
+func (r *redeemer) populate(ctx context.Context, req oauth2.AccessRequester, resp oauth2.AccessResponder) error {
 	if err := issueBoundedAccessToken(ctx, r.helper, r.config.GetAccessTokenLifespan(ctx), req, resp,
 		func() error { return invalidAssertion("The JWT bearer assertion has expired.") }); err != nil {
 		return err
@@ -174,13 +174,13 @@ func (r *redeemer) consumeAssertion(
 	ctx context.Context, purpose, issuer, replayKey string, expiry time.Time,
 ) error {
 	if err := r.consumer.ConsumeAssertionJWT(ctx, purpose, issuer, replayKey, expiry); err != nil {
-		if errors.Is(err, fosite.ErrJTIKnown) {
+		if errors.Is(err, oauth2.ErrJTIKnown) {
 			return invalidAssertion("The JWT bearer assertion has already been used.")
 		}
 		// A non-ErrJTIKnown failure here is a storage/operational problem (e.g. a
 		// replay-store outage), not evidence the caller sent a bad assertion —
 		// it must not be indistinguishable from a genuine invalid_grant.
-		return errorsx.WithStack(fosite.ErrServerError.WithHint("The JWT bearer assertion could not be consumed.").
+		return errorsx.WithStack(oauth2.ErrServerError.WithHint("The JWT bearer assertion could not be consumed.").
 			WithWrap(err).WithDebug(err.Error()))
 	}
 	return nil
@@ -261,6 +261,6 @@ func newRedemptionSession(d redemption, clientID string, expiresAt time.Time) *s
 		issuedSession.JWTClaims.Extra[claimnames.DelegatedAccessKey] = true
 	}
 	setRedemptionDetails(issuedSession, d.authorizationDetails)
-	issuedSession.SetExpiresAt(fosite.AccessToken, expiresAt)
+	issuedSession.SetExpiresAt(oauth2.AccessToken, expiresAt)
 	return issuedSession
 }

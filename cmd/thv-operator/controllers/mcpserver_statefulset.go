@@ -167,11 +167,11 @@ func (r *MCPServerReconciler) createWorkloadObjectIfMissing(
 		return false, fmt.Errorf("failed to get workload %T %s: %w", obj, key.Name, err)
 	}
 	// Server-side apply is required here, as a named exception to the operator's
-	// merge-patch rule (.claude/rules/operator.md): the placeholder only works if
-	// it is written under the runner's field manager, so that the runner's own
-	// apply takes over its fields and drops the ones it does not set (replicas: 0,
-	// the placeholder annotation). A merge patch cannot write under another
-	// manager's name.
+	// merge-patch rule (the forbidigo exclusion in .golangci.yml names this
+	// file): the placeholder only works if it is written under the runner's
+	// field manager, so that the runner's own apply takes over its fields and
+	// drops the ones it does not set (replicas: 0, the placeholder annotation).
+	// A merge patch cannot write under another manager's name.
 	placeholder, err := buildPlaceholder()
 	if err != nil {
 		return false, fmt.Errorf("failed to build workload %T %s: %w", obj, key.Name, err)

@@ -3759,8 +3759,8 @@ stored upstream credentials may read them for a marked token. Nothing in the
 shape of `sub` can say this: a synthetic subject, made for an upstream provider
 with no userinfo endpoint, looks like a real one.
 
-**Meaning.** Consumers check only that the claim is present and never read its
-value. The marker counts only on a token the embedded authorization server
+**Meaning.** Presence of the claim decides that a token must be delegated or
+refused; only the boolean `true` is admitted. The marker counts only on a token the embedded authorization server
 issued and the consumer validated against that server's own keys. The same claim
 on a token from any other issuer means nothing to a consumer. Middleware sees
 the claim in the validated raw claims, but it is left out of `Identity.Claims`,
@@ -3844,10 +3844,18 @@ identity.
 
 | Value | Meaning |
 | --- | --- |
-| `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, and no proof of a session-less mint: no well-formed `act` chain and no `no_upstream_session` claim set to `true`. |
-| `delegated` | The token carries the delegated-access marker (any value) and has no usable `tsid`: the claim is absent, empty or not a string. |
+| `interactive` | The token came from an interactive login. It carries a non-empty token session ID (`tsid`), no delegated-access marker, no `act` claim at all (any value, including `null`, `{}` or a malformed one), and no `no_upstream_session` claim set to `true`. |
+| `delegated` | The token carries the delegated-access marker set to the boolean `true` and has no usable `tsid`: the claim is absent, empty or not a string. |
 | `direct` (`AdmissionRouteDirect`) | An embedder verified a third-party access token and called `Identity.AdmitDirect` with its provider. |
-| (empty) | An admitted token with no classified route. This is the zero value, `AdmissionRouteUnspecified`. |
+| (empty) | An admitted token with no classified route (neither interactive, delegated, nor direct). This is the zero value, `AdmissionRouteUnspecified`. |
+
+The marker is recognised by its presence. Only the boolean `true` admits the
+delegated route; any other value (`false`, the string `"true"`, `null`, a
+number) is refused on a bound policy. The logged reason is `marker_not_true`
+unless an earlier check fails first (key source, audience, or a usable
+`tsid`). The embedded server only mints it as `true`, and checking presence
+means a marked token is either admitted as delegated or refused. It
+never falls back to ordinary admission.
 
 The validator classifies a route only when all of these hold:
 
@@ -3894,34 +3902,50 @@ credentials, which are read per request, or user-keyed loading without a session
 A token whose `iss` or `aud` does not match the policy gets no route and no
 `SessionlessGrant`.
 
-`SessionlessGrant` requires a verified JWT signature (not introspection), a bound
-issuer that matches `iss`, a matching `aud` if configured, and proof of a
-session-less mint (a well-formed `act` chain or `no_upstream_session: true`).
-Unlike a route, it needs neither the in-process key nor a configured audience.
-Passing a non-`KeySourceNone` key source (including `KeySourceOther`) with a bound
-`EmbeddedIssuer` asserts that the verifier trusts the verifying key specifically
-for `EmbeddedIssuer`. Checking `iss` after verification with an unpartitioned
-multi-issuer key set is not enough.
+`SessionlessGrant` has the same precondition as a route, plus no usable `tsid`
+and proof of a session-less mint: a well-formed, untruncated `act` chain whose
+current actor names a `sub` and whose every hop names an `iss` or a `sub` (an
+empty `act` object is not proof), or
+`no_upstream_session: true`. It needs a JWT signature made with the embedded
+server's in-process key, a bound issuer that matches `iss`, and a configured
+audience that matches `aud`. A session-less grant is a claim about how the
+embedded server minted the token. Only a signature from its in-process key
+proves that it did, and without an audience check a token minted for another
+resource on the same server would qualify.
+
+The interactive route is stricter about `act` than the grant. A present `act`
+key of any kind keeps a token off the interactive route, even when the chain
+would not count as proof for the grant. A token with a `tsid` and `act: {}` has
+no route and no grant, and so does a token with a `tsid` and `act: null` or a
+malformed `act`.
+
+A validator bound to the embedded issuer that verifies a token with a key from
+the HTTP JWKS (it has no in-process key provider, or the key was found only
+through the JWKS fallback), or that has no audience configured, sets
+`SessionlessGrant` to false. Under a pinned `primaryUpstreamProvider`, a token
+for which no upstream credentials were loaded is then denied with "no
+session-less grant provenance".
 
 An unmarked token that fits neither route is still served as before, including
 loading its upstream tokens when applicable, except with user-keyed storage on a
 validator bound to the embedded issuer, where it loads nothing: this covers a
 validator without an audience, without an in-process key provider, a token
-verified through the JWKS fallback, and a token with a `tsid` plus proof of a
-session-less mint. `auth.NewTokenValidator` refuses to start a bound validator
-without an audience or key provider when its upstream token reader reports
-user-keyed storage. See
+verified through the JWKS fallback, and a token with a `tsid` plus any `act`
+claim or `no_upstream_session: true`. `auth.NewTokenValidator` refuses to start
+a bound validator without an audience or key provider when its upstream token
+reader reports user-keyed storage. See
 [Validator rule for embedded-issuer tokens](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
 For a validator bound to the
 embedded issuer, a marked token that cannot be classified as `delegated` is
-rejected instead. This includes a token with a usable `tsid`, validation without
-an audience, and validation through introspection or HTTP JWKS fallback rather
-than the in-process keys. The middleware returns HTTP 401 `invalid_token` before
+rejected instead. This includes a token with a usable `tsid`, a marker whose
+value is not the boolean `true`, validation without an audience, and validation
+through introspection or HTTP JWKS fallback rather than the in-process keys. The
+middleware returns HTTP 401 `invalid_token` before
 loading any upstream credentials.
 
-When the validator has an upstream token reader, a token that carries a
-non-empty `tsid` is never `SessionlessGrant`, even if it also carries a proof of
-a session-less mint. The authorization server never issues that combination.
+A token that carries a usable (non-empty string) `tsid` is never
+`SessionlessGrant`, with or without an upstream token reader, even if it also
+carries a proof of a session-less mint. The authorization server never issues that combination.
 
 An unmarked token validated without an audience gets no route, even one that
 would otherwise be interactive. With session-keyed storage it is

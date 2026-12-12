@@ -1292,8 +1292,8 @@ token. The admission route is described under "Admission route" in
 [Token Exchange and Delegation](17-token-exchange-delegation.md). A token is
 interactive only when the validator is bound to the embedded issuer, has an
 audience configured and verified the JWT with the embedded server's in-process
-keys, and the token has a `tsid` and neither a delegated-access marker nor
-proof of a session-less mint. Four effects:
+keys, and the token has a usable (non-empty string) `tsid`, no delegated-access marker, no `act` claim
+of any kind, and no `no_upstream_session` claim set to `true`. Four effects:
 
 - On that load path, `auth.CanonicalUserFromContext` no longer falls back to
   `Identity.PlatformUserID`.
@@ -1302,8 +1302,7 @@ proof of a session-less mint. Four effects:
   the empty user; the validator then loads nothing and does not fail the
   request. An empty but non-nil result is not the same: for a token with a
   `tsid` the validator answers 401, because the session then holds no upstream
-  access token. Any other error from the load fails the request with 503. With user-keyed storage, such a token loads nothing and
-  the request is not failed.
+  access token. Any other error from the load fails the request with 503.
 - A validator bound to the embedded issuer that has no audience, or no
   in-process key provider, gives every token the empty route. With user-keyed
   storage an interactive token then loads no upstream tokens, so embedders

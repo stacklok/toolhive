@@ -407,6 +407,13 @@ func (r *Runner) Run(ctx context.Context) error {
 			)
 		}
 
+		if r.Config.OIDCConfig == nil || strings.TrimSpace(r.Config.OIDCConfig.Audience) == "" {
+			return errors.New(
+				"embedded authorization server requires an OIDC audience (oidc_config.audience): " +
+					"the token validator needs it to admit tokens the embedded server minted",
+			)
+		}
+
 		var err error
 		r.embeddedAuthServer, err = authserverrunner.NewEmbeddedAuthServer(
 			ctx, r.Config.EmbeddedAuthServerConfig, authserverrunner.WithListenerHost(r.bindHost()),

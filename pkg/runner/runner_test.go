@@ -993,6 +993,53 @@ func TestRunner_RejectsMultiUpstreamConfig(t *testing.T) {
 	assert.Contains(t, err.Error(), "does not support multiple upstream providers")
 }
 
+func TestRunner_RejectsEmbeddedAuthServerWithoutAudience(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		oidc *auth.TokenValidatorConfig
+	}{
+		{name: "no oidc config", oidc: nil},
+		{name: "empty audience", oidc: &auth.TokenValidatorConfig{Issuer: "http://localhost:8080"}},
+		{name: "blank audience", oidc: &auth.TokenValidatorConfig{Issuer: "http://localhost:8080", Audience: "  "}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			runConfig := NewRunConfig()
+			runConfig.OIDCConfig = tt.oidc
+			runConfig.EmbeddedAuthServerConfig = &authserver.RunConfig{
+				SchemaVersion: authserver.CurrentSchemaVersion,
+				Issuer:        "http://localhost:8080",
+				Upstreams: []authserver.UpstreamRunConfig{{
+					Name: "github",
+					Type: authserver.UpstreamProviderTypeOAuth2,
+					OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+						AuthorizationEndpoint: "https://github.com/authorize",
+						TokenEndpoint:         "https://github.com/token",
+						ClientID:              "id1",
+						RedirectURI:           "http://localhost:8080/oauth/callback",
+					},
+				}},
+				AllowedAudiences: []string{"https://mcp.example.com"},
+			}
+			runConfig.Transport = types.TransportTypeStdio
+			runConfig.Host = "localhost"
+			runConfig.Name = "test"
+
+			err := NewRunner(runConfig, statusesmocks.NewMockStatusManager(ctrl)).Run(context.Background())
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "requires an OIDC audience")
+		})
+	}
+}
+
 func TestRunner_RejectsNegativeMaxRequestBodySize(t *testing.T) {
 	t.Parallel()
 

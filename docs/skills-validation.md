@@ -95,7 +95,10 @@ definition is reported once, on its own line.
 
 **`ref-unresolved`** checks link and image destinations and link reference
 definitions, resolved against the directory of the file that contains them. A
-link to an existing directory counts as resolved.
+link to an existing directory counts as resolved. A link whose path passes
+through a symlinked directory that leads outside the skill directory (the
+plugin directory for a bundled skill) counts as unresolved, and its target is
+not scanned.
 
 A standalone skill with `toolhive.requires-mode: embedded` gets each
 `toolhive.requires` dependency installed in a subdirectory named after it (the

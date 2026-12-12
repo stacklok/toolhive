@@ -354,6 +354,30 @@ func TestValidateSkillDir_LinkedMarkdown(t *testing.T) {
 	}
 }
 
+func TestValidateSkillDir_LinkThroughEscapingSymlink(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+
+	// A symlinked directory inside the skill points outside it. A link through
+	// it is not followed, so the markdown file outside is never scanned.
+	outside := t.TempDir()
+	writeTree(t, outside, map[string]string{"a.md": "[gone](gone.md)\n"})
+	dir := makeSkillDir(t, "sk", refFrontmatter+"[a](docs/a.md)\n")
+	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "docs")))
+
+	result, err := ValidateSkillDir(dir)
+	require.NoError(t, err)
+	var hits []refHit
+	for _, f := range result.Findings {
+		if f.Rule == RuleRefUnresolved || f.Rule == RuleRefEscapesRoot {
+			hits = append(hits, refHit{f.Rule, f.File, f.Line})
+		}
+	}
+	assert.Equal(t, []refHit{{RuleRefUnresolved, SkillMDFile, 5}}, hits)
+}
+
 func TestValidateSkillDir_ReferenceLimits(t *testing.T) {
 	t.Parallel()
 

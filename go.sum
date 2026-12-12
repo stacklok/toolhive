@@ -631,8 +631,8 @@ github.com/shibumi/go-pathspec v1.3.0 h1:QUyMZhFo0Md5B8zV8x2tesohbb5kfbpTi9rBnKh
 github.com/shibumi/go-pathspec v1.3.0/go.mod h1:Xutfslp817l2I1cZvgcfeMQJG5QnU2lh5tVaaMCl3jE=
 github.com/shirou/gopsutil/v4 v4.26.11 h1:o1ZqIGUDTc3L0t245IEnQI3Yso8EVFunN/Kb2DpqTsc=
 github.com/shirou/gopsutil/v4 v4.26.11/go.mod h1:hBBe7kP+fLoN6mB78ZXDHZ2sYFI25yHyrErDVCvNb2M=
-github.com/sigstore/protobuf-specs v0.5.3-0.20261203203448-755809c7f712 h1:O5oP52q3JhwTPqGB4fwRFPnQueXxnAPuorQQ0PIKS3Y=
-github.com/sigstore/protobuf-specs v0.5.3-0.20261203203448-755809c7f712/go.mod h1:1QTwiRx4i1dbHGub43GV+0G/Y1rZdlyJDxPmJ+6RUOk=
+github.com/sigstore/protobuf-specs v0.5.3-0.20261208155605-835da66e062c h1:A7Hz7kWQZqDaU1bTXhb3VI0MpudQV5I7cO7lIACol3M=
+github.com/sigstore/protobuf-specs v0.5.3-0.20261208155605-835da66e062c/go.mod h1:1QTwiRx4i1dbHGub43GV+0G/Y1rZdlyJDxPmJ+6RUOk=
 github.com/sigstore/rekor v1.6.5 h1:kGFQOB4lHKkkrzKp04iXHbuMDKwoeyRxE9UDdhys5mI=
 github.com/sigstore/rekor v1.6.5/go.mod h1:EDA4HB8gRb+kSeOOwM7vBsL/00TLCT4CnZzmYGhBRBo=
 github.com/sigstore/rekor-tiles/v2 v2.4.2 h1:Qvt1L8oWkQpAK5lr8QnKuE0JYnA44kMWUvXl4hhxD+I=

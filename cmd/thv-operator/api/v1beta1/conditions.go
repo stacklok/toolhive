@@ -19,4 +19,11 @@ const (
 	// backend and apply it, and it has no effect on a backend that no
 	// VirtualMCPServer discovers.
 	ConditionReasonAppliedByVirtualMCPServer = "AppliedByVirtualMCPServer"
+
+	// ConditionReasonResourceNotOwned indicates that an object the resource
+	// needs (for example its Deployment, Service or ConfigMap) already exists
+	// under the same name but is not controlled by the resource. The operator
+	// does not update or adopt that object; it is reported on a False Ready
+	// condition until the object is deleted or renamed.
+	ConditionReasonResourceNotOwned = "ResourceNotOwned"
 )

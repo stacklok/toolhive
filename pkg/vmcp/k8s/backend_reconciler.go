@@ -55,7 +55,9 @@ const (
 //  2. If not found (deleted) → Remove from registry
 //  3. If groupRef doesn't match → Remove from registry (moved to different group)
 //  4. Convert to vmcp.Backend using discoverer
-//  5. If conversion fails or returns nil (auth failed) → Remove from registry
+//  5. If conversion fails or returns nil (auth failed, no URL) → Reserve its ID
+//     (removed from the backends, ID still known to composite step resolution);
+//     a Registry that is not a vmcp.ReservingRegistry removes it instead
 //  6. Apply config-level outgoing auth (same semantics as startup discovery)
 //  7. Upsert backend to registry (triggers version increment + cache invalidation)
 type BackendReconciler struct {
@@ -67,7 +69,9 @@ type BackendReconciler struct {
 	// GroupRef is the MCPGroup name to filter workloads (format: "group-name")
 	GroupRef string
 
-	// Registry is the DynamicRegistry to update when backends change
+	// Registry is the DynamicRegistry to update when backends change. When it
+	// is also a vmcp.ReservingRegistry, a group member that cannot be
+	// converted is reserved rather than removed.
 	Registry vmcp.DynamicRegistry
 
 	// Discoverer converts K8s resources to vmcp.Backend (reuses existing code)
@@ -259,6 +263,16 @@ func (r *BackendReconciler) removeBackendFromRegistry(ctx context.Context, backe
 	return ctrl.Result{}, nil
 }
 
+// reserveBackend reserves backendID when the registry is a
+// vmcp.ReservingRegistry and otherwise removes it, which is what a registry
+// without reservations did before they existed.
+func (r *BackendReconciler) reserveBackend(backendID string) error {
+	if reserver, ok := r.Registry.(vmcp.ReservingRegistry); ok {
+		return reserver.Reserve(backendID)
+	}
+	return r.Registry.Remove(backendID)
+}
+
 // convertAndUpsertBackend converts a backend resource to vmcp.Backend and upserts to registry.
 func (r *BackendReconciler) convertAndUpsertBackend(
 	ctx context.Context,
@@ -274,13 +288,17 @@ func (r *BackendReconciler) convertAndUpsertBackend(
 	}
 
 	// Convert to vmcp.Backend using discoverer (handles auth resolution, URL discovery)
+	// A group member that cannot be converted stays a member: it is reserved,
+	// not removed, so it is never routed to but its ID stays known and a
+	// composite step naming it is never resolved to another backend's tool
+	// (router.ResolveToolRef).
 	backend, err := r.Discoverer.GetWorkloadAsVMCPBackend(ctx, workload)
 	if err != nil {
 		ctxLogger.Error(err, "Failed to convert workload to backend", "workload", workload.Name)
-		// Remove from registry if conversion fails (could be auth failure)
-		// Ignore removal errors and return the original conversion error for requeue
-		if removeErr := r.Registry.Remove(backendID); removeErr != nil {
-			ctxLogger.Error(removeErr, "Failed to remove backend after conversion error")
+		// Reserve if conversion fails (could be auth failure)
+		// Ignore reservation errors and return the original conversion error for requeue
+		if reserveErr := r.reserveBackend(backendID); reserveErr != nil {
+			ctxLogger.Error(reserveErr, "Failed to reserve backend after conversion error")
 		}
 		return ctrl.Result{}, err
 	}
@@ -288,8 +306,13 @@ func (r *BackendReconciler) convertAndUpsertBackend(
 	// backend is nil if auth resolution failed or workload not accessible
 	// This is a security-critical check - we MUST NOT add backends without valid auth
 	if backend == nil {
-		ctxLogger.Info("Backend conversion returned nil (auth failure or no URL)", "backendID", backendID)
-		return r.removeBackendFromRegistry(ctx, backendID, "Auth failure or no URL")
+		ctxLogger.Info("Backend conversion returned nil (auth failure or no URL), reserving its ID",
+			"backendID", backendID)
+		if err := r.reserveBackend(backendID); err != nil {
+			ctxLogger.Error(err, "Failed to reserve backend in registry")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
 	}
 
 	// Apply config-level outgoing auth with the same precedence startup discovery

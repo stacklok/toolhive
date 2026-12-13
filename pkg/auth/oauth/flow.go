@@ -45,6 +45,22 @@ type Config struct {
 	// TokenURL is the token endpoint URL
 	TokenURL string
 
+	// Issuer is the issuer identifier of the authorization server that AuthURL
+	// and TokenURL belong to. The callback refuses an authorization response
+	// whose RFC 9207 iss parameter names any other issuer, before the code and
+	// the PKCE verifier are sent to TokenURL. This is the client's mix-up
+	// defense (RFC 9700 section 4.4): state passes through whichever
+	// authorization server the flow starts at, so it cannot tell that server's
+	// response from one it obtained from another server with this flow's
+	// parameters. Empty disables the check.
+	Issuer string
+
+	// RequireIssParameter refuses an authorization response that carries no
+	// iss parameter. Set it when the metadata of Issuer advertises
+	// authorization_response_iss_parameter_supported (RFC 9207 section 3).
+	// It has no effect when Issuer is empty.
+	RequireIssParameter bool
+
 	// Scopes are the OAuth scopes to request
 	Scopes []string
 
@@ -378,6 +394,20 @@ func (f *Flow) handleCallback(tokenChan chan<- *oauth2.Token, errorChan chan<- e
 		// Parse query parameters
 		query := r.URL.Query()
 
+		// Check which authorization server answered (RFC 9207 section 2.4)
+		// before acting on the response, error responses included: a code
+		// another server issued must never reach this flow's token endpoint.
+		// The WARN is the operator-visible signal and names the cause; the
+		// flow fails with the generic error, so the cause is reported once.
+		if err := f.validateResponseIssuer(query); err != nil {
+			slog.Warn("Refusing OAuth authorization response that was not issued by the authorization server "+
+				"this flow was started with; its code is not redeemed",
+				"expected_issuer", f.config.Issuer, "error", err)
+			f.writeErrorPage(w, errUnexpectedAuthorizationServer)
+			errorChan <- errUnexpectedAuthorizationServer
+			return
+		}
+
 		// Check for error
 		if errParam := query.Get("error"); errParam != "" {
 			errDesc := query.Get("error_description")
@@ -432,6 +462,43 @@ func (f *Flow) handleCallback(tokenChan chan<- *oauth2.Token, errorChan chan<- e
 		// Send token
 		tokenChan <- token
 	}
+}
+
+// errUnexpectedAuthorizationServer is what the browser is shown, and what the
+// flow fails with, when an authorization response fails
+// validateResponseIssuer. The cause goes to the WARN log only.
+var errUnexpectedAuthorizationServer = errors.New(
+	"the authorization response came from a different authorization server than the one ToolHive started the sign-in with")
+
+// validateResponseIssuer checks the iss parameter of an authorization response
+// against the issuer this flow was started with (RFC 9207 section 2.4). A
+// missing iss is accepted unless the issuer advertised that it always sends
+// one, because a client cannot tell responses apart from servers that do not.
+// Issuers are compared with oauthproto.IssuersEqual, which is exact apart from
+// the trailing slash of an origin-only issuer.
+func (f *Flow) validateResponseIssuer(query url.Values) error {
+	if f.config.Issuer == "" {
+		return nil
+	}
+	values, present := query["iss"]
+	if !present {
+		if f.config.RequireIssParameter {
+			return fmt.Errorf("authorization response is missing the iss parameter that %q advertises (RFC 9207)",
+				f.config.Issuer)
+		}
+		return nil
+	}
+	if len(values) != 1 {
+		return fmt.Errorf("authorization response carries %d iss parameters, expected one from %q",
+			len(values), f.config.Issuer)
+	}
+	if !oauthproto.IssuersEqual(f.config.Issuer, values[0]) {
+		// The received value is attacker-controlled and unbounded, and this
+		// error is logged before state is checked, so it is left out.
+		return fmt.Errorf("authorization response names another issuer than %q (RFC 9207 mix-up defense)",
+			f.config.Issuer)
+	}
+	return nil
 }
 
 // setSecurityHeaders sets common security headers for all responses

@@ -303,6 +303,11 @@ whole catalogue:
 | Value | Raw little-endian float32 vector, 4 bytes per dimension |
 | TTL | Fixed 7 days from when a replica wrote the vector; reads do not extend it |
 
+`<keyPrefix>` is the effective session key prefix. For a VirtualMCPServer the
+operator scopes it as `<spec.sessionStorage.keyPrefix or
+thv:vmcp:session:>{virtualmcpserver:<namespace>:<name>}:`, so the replicas of
+one VirtualMCPServer share vectors and different VirtualMCPServers do not.
+
 A key is written only when a replica embeds its vector. A replica that already
 holds the vector never writes it again, so a vector in constant use still
 expires 7 days after it was written, and the next cold replica re-embeds it.

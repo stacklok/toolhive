@@ -89,13 +89,54 @@ and the user guide's
 an agent to a subset of its own user's objects needs narrower credentials from
 the backend itself, such as a token scoped to one repository.
 
+### Numbers authorization cannot read exactly
+
+Authorizers read every JSON number in a request's arguments as a 64-bit
+floating-point value: Cedar converts that value to a `decimal`, and the HTTP
+PDP authorizer (`httpv1`) re-encodes it in the PORC it sends. The MCP server,
+however, receives the request's original bytes. For a number that does not
+survive that reading, such as the integer 9007199254740993 (above 2^53, read as
+9007199254740992) or 0.10000000000000000001 (read as 0.1), a policy would
+decide on one value while a backend that parses numbers exactly executes
+another.
+
+When authorization is enabled, the authorization middleware therefore refuses
+a request that hands its arguments to the authorizer (`tools/call`, including
+the tool a `call_tool` meta-tool names, and `prompts/get`) when a number in its
+`params.arguments` is changed by that reading. This holds even when no policy
+reads that argument: a `tools/call` carrying a 64-bit ID such as a snowflake ID,
+or a nanosecond timestamp, as a JSON number is refused. Numbers elsewhere in
+`params`, such as a numeric `_meta.progressToken`, are not checked, and neither
+are requests that hand the authorizer no arguments: `resources/read`,
+`resources/subscribe`, `skills/get`, `completion/complete`, list operations,
+`find_tool`, and protocol messages such as `ping` and notifications. The
+refusal is HTTP 400 with JSON-RPC error `-32600` (`Invalid Request`) and the
+request's id, before any authorizer or the backend sees the request, and it is
+recorded by the audit middleware as a denial. ToolHive logs one warning,
+`rejected invalid MCP JSON-RPC message` with `reason=inexact_number` and the
+method; the number itself is not logged. It applies to Cedar and `httpv1`
+alike. A number whose shortest decimal form reads back unchanged, such as
+`0.1`, `1e2`, `1.0` or `9007199254740992`, is not affected. A number literal
+longer than 1 KiB is refused without being compared; no number that reads back
+unchanged needs that many characters. Without authorization, nothing is checked
+and such a request is forwarded unchanged.
+
+Virtual MCP does not refuse these requests: it decodes each request and
+re-encodes the arguments it sends to the backend, so its Cedar policies and the
+backend act on the same rounded value.
+
+Clients should send large integer IDs, and any value that needs more than about
+15 significant digits, as JSON strings.
+
 ### Virtual MCP parity
 
 Virtual MCP (`vmcp`) enforces the same Cedar policies through its core admission
 seam rather than HTTP middleware, but the client-facing behavior matches a
 single-server `thv run`: a denied `tools/call`, `resources/read`, or `prompts/get`
 is rejected with **HTTP 403** and a JSON-RPC error whose code is `403`, and the
-denied request is audited with outcome `denied`. The denial message is kind-only
+denied request is audited with outcome `denied` and
+`metadata.extra.denial_reason` `policy_denied`, as the single-server
+authorization middleware records its denials. The denial message is kind-only
 (for example, `call denied by authorization policy`) and never reveals the
 capability name or whether it exists, so it cannot be used to enumerate the
 server.
@@ -302,7 +343,7 @@ Client metadata is self-reported. The [MCP schema](https://raw.githubusercontent
 discourages changing behavior based on it; `auto` is an explicit compatibility
 exception that changes only refusal encoding. It cannot distinguish clients that
 provide no usable identifying information. Both refusal encodings audit as
-`denied`, and the gateway never retries a denied tool call automatically.
+`denied`, with no `denial_reason`, and the gateway never retries a denied tool call automatically.
 
 Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
 every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
@@ -1340,7 +1381,12 @@ Two grants mint a token that is not tied to any upstream IdP login, so no
 upstream credential can ever exist for it:
 
 - **RFC 8693 delegation** — the token carries an `act` claim naming the actor
-  that obtained it on the subject's behalf.
+  that obtained it on the subject's behalf. The one exception is a SPIFFE
+  client that exchanges its own `client_credentials` token: nobody acts for
+  anyone else, so the issued token has no `act` claim. It keeps the
+  `https://toolhive.dev/no_upstream_session: true` marker from that subject
+  token instead. ToolHive's authorization server stamps the marker on every
+  `client_credentials` token, a grant only SPIFFE clients can use.
 - **RFC 7523 JWT-bearer** — the subject is a machine identity asserted by a
   separate trust root. ToolHive's authorization server stamps
   `https://toolhive.dev/no_upstream_session: true` on these tokens, because the
@@ -1377,7 +1423,32 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. The exception is a SPIFFE client that exchanges its own `client_credentials` token (the subject token's `sub` is its own SPIFFE ID, it was issued to the same client ID, it has no `act`, and it carries the no-upstream-session marker). That exchange adds no `act` hop: the issued token has no `act`, its `sub` is the workload's SPIFFE ID, and it keeps the no-upstream-session marker. A policy keyed on `principal.claim_act.sub` therefore does not match a self-exchanged token.
+
+To name a workload in a policy that must match both kinds of token, bind the policy to the SPIFFE association first and then match the claim that names the party making the request:
+
+- **Scope to the SPIFFE association with `thv_client_id`.** `thv_claim_source == "request:no-upstream-session"` only means the token has no upstream login — ID-JAG and JWT-bearer redemptions receive the same label, and ID-JAG copies an externally asserted `act` claim. Pinning `thv_client_id` to a SPIFFE association's client ID excludes those grants, because a SPIFFE association can only use `client_credentials` and RFC 8693 token exchange and cannot share its `client_id` with another client. On its own, `thv_client_id` matches every workload of the association (see [The calling client and its scopes](#the-calling-client-and-its-scopes)).
+- **When the token has `act`**, match the outermost `act.sub`. Do not use `claim_sub` for this: on a delegated token `sub` names the subject, not the actor, so a rule on `claim_sub == A` also matches a token where another workload D acts for A.
+- **When the token has no `act`** (a `client_credentials` or self-exchanged token under that association), match `claim_sub`.
+- **Check `thv_scopes`** for the required scope rather than relying on `claim_scope` string matching.
+
+```plain
+permit(principal, action == Action::"call_tool", resource) when {
+  principal.thv_claim_source == "request:no-upstream-session" &&
+  principal has thv_client_id &&
+  principal.thv_client_id == "my-spiffe-agents" &&
+  principal has thv_scopes &&
+  principal.thv_scopes.contains("mcp:tools") &&
+  ((principal has claim_act &&
+    principal.claim_act.sub == "spiffe://example.org/ns/default/agent") ||
+   (!(principal has claim_act) &&
+    principal.claim_sub == "spiffe://example.org/ns/default/agent"))
+};
+```
+
+Apply the same two-branch match to workload-scoped `forbid` rules as well: a `forbid` keyed only on `principal.claim_act.sub` does not match a `client_credentials` or self-exchanged token from that workload.
+
+See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied
@@ -1458,8 +1529,12 @@ JSON numbers become Cedar `decimal` values, so compare them with the decimal
 methods (`greaterThan`, `lessThanOrEqual`, and so on) and `decimal("...")`
 literals. The `<`, `<=`, `>` and `>=` operators do not accept decimals and raise
 an error on one. ToolHive reads every JSON number as a 64-bit floating-point
-value first, so a number with more than about 15 significant digits may be
-rounded, and the rules below apply to the rounded value.
+value first, and the rules below apply to that value. A request to a `thv run`
+proxy whose arguments hold a number that this reading would change, such as the
+integer 9007199254740993 (above 2^53, read as 9007199254740992) or
+0.10000000000000000001 (read as 0.1), is refused before any policy runs; see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly).
+Numbers such as `0.1`, `1e2` and `1.0` are not affected.
 
 A tool call made from a vMCP code-mode script (`execute_tool_script`) follows
 the same rules. Before the call is authorized, its arguments are encoded as
@@ -1475,8 +1550,11 @@ invalid byte with U+FFFD, so the policy and the backend both see the replaced
 value.
 
 Because a script's integers become JSON numbers, an integer above 2^53 reaches
-the policy and the backend rounded to the nearest 64-bit float, exactly as it
-does over HTTP. Pass large integer IDs from a script as strings. An integer
+the policy and the backend rounded to the nearest 64-bit float, so both act on
+the same rounded value. A `thv run` proxy instead forwards the original bytes
+to the backend, so it refuses such a request (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)).
+Pass large integer IDs from a script as strings. An integer
 beyond the 64-bit integer range is passed as a string, so a decimal method or
 `<` comparison on it is an evaluation error, and the request is denied.
 
@@ -1596,9 +1674,11 @@ response in a session, including each page, is merged into that session's record
   `sessionid`). On the SSE stream, the session is taken from the request, or else from
   the stream's `endpoint` event. The same session id presented by another caller is a
   different session.
-- A request that carries no session id, carries conflicting ones, or spells a session
-  query parameter in another letter case (such as `SessionId`) neither records nor uses
-  hints: every call it makes gets the MCP defaults described below. The proxy does
+- A request that carries no session id, carries conflicting ones, or has a query
+  parameter that another parser may read as a session parameter (another letter case
+  such as `SessionId` or `sessıonId`, other separators such as `session-id` or
+  `session.id`, bracket or dot forms such as `sessionId[]` or `sessionId.x`, or an empty
+  name) neither records nor uses hints: every call it makes gets the MCP defaults described below. The proxy does
   not fall back to scoping by user, because nothing ties a sessionless list to the
   backend state a later sessionless call runs against: the backend may annotate per
   request, and with authentication off every client is the same user.
@@ -1910,6 +1990,16 @@ Otherwise, those fields will not be present in the PORC, which may cause:
 Each PDP implementation handles missing context fields differently. Consult your
 PDP's documentation to understand how it treats missing fields in authorization
 decisions.
+
+**Numeric precision**: Numbers in `context.mcp.args` are 64-bit floating-point
+values re-encoded by ToolHive, not the client's original text. A request whose
+arguments hold a number that this would change, such as an integer above 2^53,
+is refused with `-32600` before the PDP is called (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)),
+so a PDP never decides on a rounded value the backend would read differently.
+The refusal applies whether or not `include_args` is set.
+Clients that need large integer IDs or high-precision decimals should send them
+as JSON strings, and PDP policies should compare them as strings.
 
 **Recommendation**: Start with both options disabled (the default) and only enable
 them when your policies explicitly require those fields. This minimizes the data

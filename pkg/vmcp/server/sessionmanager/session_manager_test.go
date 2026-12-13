@@ -2468,20 +2468,22 @@ func TestSessionManager_LookupOwner(t *testing.T) {
 		t.Parallel()
 		mr := miniredis.RunT(t)
 		storage := newSharedRedisStorageWithTTL(t, mr, 30*time.Minute)
-		created, err := storage.Create(context.Background(), "sess-ttl",
+		// The Redis store only accepts canonical UUIDs, which is all vMCP mints.
+		const sessionID = "6f1c2d3e-4b5a-4c6d-8e7f-0a1b2c3d4e5f"
+		created, err := storage.Create(context.Background(), sessionID,
 			map[string]string{sessiontypes.MetadataKeyIdentityBinding: owner})
 		require.NoError(t, err)
 		require.True(t, created)
 		sm := &Manager{storage: storage}
 
 		mr.FastForward(29 * time.Minute)
-		got, err := sm.LookupOwner(context.Background(), "sess-ttl")
+		got, err := sm.LookupOwner(context.Background(), sessionID)
 		require.NoError(t, err)
 		assert.Equal(t, owner, got)
 
 		// Past the original TTL: a renewing read would have kept the key alive.
 		mr.FastForward(2 * time.Minute)
-		_, err = sm.LookupOwner(context.Background(), "sess-ttl")
+		_, err = sm.LookupOwner(context.Background(), sessionID)
 		assert.ErrorIs(t, err, transportsession.ErrSessionNotFound,
 			"an ownership lookup must not keep the session alive")
 	})

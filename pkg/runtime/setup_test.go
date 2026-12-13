@@ -77,3 +77,27 @@ func TestSetup_ForwardsContainerFlags(t *testing.T) {
 		})
 	}
 }
+
+// TestSetup_ReturnsIngressToken verifies that Setup hands the proxy runner the
+// ingress token the deployer set while creating the ingress proxy.
+func TestSetup_ReturnsIngressToken(t *testing.T) {
+	t.Parallel()
+
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	ctrl := gomock.NewController(t)
+	deployer := mocks.NewMockDeployer(ctrl)
+	deployer.EXPECT().
+		DeployWorkload(gomock.Any(), "img", "name", gomock.Any(), gomock.Any(), gomock.Any(),
+			gomock.Any(), "streamable-http", gomock.Any(), true).
+		DoAndReturn(func(_, _, _, _, _, _, _, _ any, opts *rt.DeployWorkloadOptions, _ bool) (int, error) {
+			opts.IngressToken = token
+			return 18080, nil
+		})
+
+	result, err := Setup(t.Context(), types.TransportTypeStreamableHTTP, deployer, "name", "img", nil,
+		map[string]string{}, map[string]string{}, &permissions.Profile{}, "", true, false, false, nil,
+		"127.0.0.1", 8080, "127.0.0.1", nil, nil, 0)
+	require.NoError(t, err)
+	assert.Equal(t, token, result.IngressToken)
+	assert.Equal(t, "http://127.0.0.1:18080", result.TargetURI)
+}

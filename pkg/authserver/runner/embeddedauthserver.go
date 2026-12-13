@@ -726,7 +726,7 @@ func (e *EmbeddedAuthServer) Issuer() string {
 
 // Handler returns the HTTP handler for OAuth/OIDC endpoints.
 // The handler uses internal chi routing and serves all endpoints:
-//   - /oauth/authorize, /oauth/callback, /oauth/token, /oauth/register
+//   - /oauth/authorize, /oauth/callback[/{upstream}], /oauth/token, /oauth/register
 //   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
@@ -1118,7 +1118,7 @@ func buildOneUpstreamConfig(
 	// consumeOIDCResolution (run-config fields) and applyResolutionTo*Config
 	// (inline-only fields) is documented in dcr_adapter.go — both calls must
 	// be paired to produce a fully-resolved DCR client.
-	applyDCRResolutionToConfig(cfg, rcCopy.Type, resolution)
+	applyDCRResolutionToConfig(cfg, rcCopy.Type, req, resolution)
 
 	return cfg, recheck, nil
 }
@@ -1178,10 +1178,13 @@ func resolveUpstreamDCR(
 
 // applyDCRResolutionToConfig overlays the DCR-resolved ClientSecret and
 // TokenEndpointAuthMethod onto the built provider config. No-op when
-// resolution is nil (no DCR was performed).
+// resolution is nil (no DCR was performed). req is the request resolution
+// answered; the OAuth2 overlay compares a discovered token endpoint against
+// its operator-configured URLs.
 func applyDCRResolutionToConfig(
 	cfg *authserver.UpstreamConfig,
 	upstreamType authserver.UpstreamProviderType,
+	req *dcr.Request,
 	resolution *dcr.Resolution,
 ) {
 	if resolution == nil {
@@ -1195,7 +1198,7 @@ func applyDCRResolutionToConfig(
 		}
 	case authserver.UpstreamProviderTypeOAuth2:
 		if cfg.OAuth2Config != nil {
-			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, resolution)
+			applied := applyResolutionToOAuth2Config(*cfg.OAuth2Config, req, resolution)
 			cfg.OAuth2Config = &applied
 		}
 	}
@@ -1333,6 +1336,7 @@ func buildPureOAuth2Config(rc *authserver.UpstreamRunConfig, insecureAllowHTTP b
 		},
 		AuthorizationEndpoint:   oauth2.AuthorizationEndpoint,
 		TokenEndpoint:           oauth2.TokenEndpoint,
+		Issuer:                  oauth2.Issuer,
 		TokenEndpointAuthMethod: authMethod,
 		UserInfo:                convertUserInfoConfig(oauth2.UserInfo),
 		CAFilePath:              oauth2.CAFilePath,

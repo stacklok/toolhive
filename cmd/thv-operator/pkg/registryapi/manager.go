@@ -16,6 +16,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/imagepullsecrets"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/configmaps"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/registryapi/config"
 )
 
@@ -77,7 +78,7 @@ func (m *manager) ReconcileAPIService(
 		return &Error{
 			Err:             err,
 			Message:         fmt.Sprintf("Failed to upsert registry server config config map: %v", err),
-			ConditionReason: "ConfigMapFailed",
+			ConditionReason: conditionReason(err, "ConfigMapFailed"),
 		}
 	}
 
@@ -89,7 +90,7 @@ func (m *manager) ReconcileAPIService(
 		return &Error{
 			Err:             err,
 			Message:         fmt.Sprintf("Failed to ensure RBAC resources: %v", err),
-			ConditionReason: "RBACFailed",
+			ConditionReason: conditionReason(err, "RBACFailed"),
 		}
 	}
 
@@ -100,7 +101,7 @@ func (m *manager) ReconcileAPIService(
 		return &Error{
 			Err:             err,
 			Message:         fmt.Sprintf("Failed to ensure deployment: %v", err),
-			ConditionReason: "DeploymentFailed",
+			ConditionReason: conditionReason(err, "DeploymentFailed"),
 		}
 	}
 
@@ -110,7 +111,7 @@ func (m *manager) ReconcileAPIService(
 		return &Error{
 			Err:             err,
 			Message:         fmt.Sprintf("Failed to ensure service: %v", err),
-			ConditionReason: "ServiceFailed",
+			ConditionReason: conditionReason(err, "ServiceFailed"),
 		}
 	}
 
@@ -195,4 +196,13 @@ func labelsForRegistryAPI(mcpRegistry *mcpv1beta1.MCPRegistry, resourceName stri
 		"app.kubernetes.io/managed-by":       "toolhive-operator",
 		"toolhive.stacklok.io/registry-name": mcpRegistry.Name,
 	}
+}
+
+// conditionReason returns ConditionReasonResourceNotOwned when err reports an
+// existing object the MCPRegistry does not control, and fallback otherwise.
+func conditionReason(err error, fallback string) string {
+	if ownership.IsNotControlled(err) {
+		return mcpv1beta1.ConditionReasonResourceNotOwned
+	}
+	return fallback
 }

@@ -11,6 +11,8 @@ import (
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 
 	mcpv1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
@@ -77,6 +79,12 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 		}
 	}
 
+	scopedBinding := func(scopes ...string) mcpv1beta1.JWTBearerSubjectBinding {
+		b := subjectBinding("workload")
+		b.Scopes = scopes
+		return b
+	}
+
 	both := claimBinding("roles", "databases-team")
 	both.Subject = "workload"
 
@@ -129,6 +137,8 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 			mutate: canonical(grant([]mcpv1beta1.JWTBearerAssertionType{"wag2"}, subjectBinding("workload")))},
 		{name: "duplicate subjects are refused", errMatch: "must not contain duplicate subjects",
 			mutate: canonical(grant(nil, subjectBinding("workload"), subjectBinding("workload")))},
+		{name: "binding with scopes and [wag] is admitted", shouldAdmit: true,
+			mutate: canonical(withTenant(grant(wagTypes, scopedBinding("tickets:read", "comments:write"))))},
 		{name: "empty claim name is refused", errMatch: "should be at least 1 chars long",
 			mutate: canonical(withTenant(grant(wagTypes, claimBinding("", "databases-team"))))},
 	}
@@ -198,6 +208,26 @@ var _ = Describe("MCPExternalAuthConfig WAG CEL validation", Label("k8s", "valid
 			Expect(err.Error()).To(ContainSubstring(test.errMatch))
 		})
 	}
+
+	It("refuses an empty scopes list on a binding", func() {
+		config := baseConfig("wag-cel-empty-scopes")
+		canonical(withTenant(grant(wagTypes, claimBinding("roles", "databases-team"))))(config.Spec.EmbeddedAuthServer)
+		raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(config)
+		Expect(err).NotTo(HaveOccurred())
+		policies, found, err := unstructured.NestedSlice(raw, "spec", "embeddedAuthServer", "inboundGrants", "jwtBearer", "issuerPolicies")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(found).To(BeTrue())
+		bindings := policies[0].(map[string]any)["subjectBindings"].([]any)
+		bindings[0].(map[string]any)["scopes"] = []any{}
+		Expect(unstructured.SetNestedSlice(raw, policies, "spec", "embeddedAuthServer", "inboundGrants", "jwtBearer", "issuerPolicies")).To(Succeed())
+
+		u := &unstructured.Unstructured{Object: raw}
+		u.SetGroupVersionKind(mcpv1beta1.GroupVersion.WithKind("MCPExternalAuthConfig"))
+		err = k8sClient.Create(ctx, u)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("should have at least 1 items"))
+		Expect(err.Error()).To(ContainSubstring("subjectBindings[0].scopes"))
+	})
 
 	It("reconciles a WAG claim-binding config to Valid=True", func() {
 		name := "wag-cel-reconciles-valid"

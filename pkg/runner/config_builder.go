@@ -1304,6 +1304,14 @@ func (b *runConfigBuilder) validateConfig(imageMetadata *regtypes.ImageMetadata)
 	if err = b.reconcileNetworkIsolation(); err != nil {
 		return err
 	}
+	// Warn where the user is: the deploy-time warning lands in the detached
+	// runner's log. A nil network profile is left out, since only the Squid
+	// backend treats it as allow-all, and so are remote servers, which have no
+	// egress proxy.
+	if c.IsolateNetwork && c.RemoteURL == "" && c.PermissionProfile != nil &&
+		networking.AllowsAnyHost(c.PermissionProfile.Network) {
+		slog.Warn(networking.AnyHostWarning, "workload", c.Name)
+	}
 
 	// Process volume mounts
 	if err = b.processVolumeMounts(); err != nil {

@@ -6,6 +6,8 @@ package vmcp
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -178,6 +180,35 @@ type DynamicRegistry interface {
 	Version() uint64
 }
 
+// ReservedIDLister is implemented by a registry that holds configured group
+// members without a routable backend (reserved members). It is optional: the
+// core type-asserts a BackendRegistry for it, and a registry that does not
+// implement it has no reserved members.
+type ReservedIDLister interface {
+	// ReservedIDs returns the reserved member IDs, as a fresh slice the caller
+	// owns. Order is not guaranteed.
+	ReservedIDs() []string
+}
+
+// ReservingRegistry is a DynamicRegistry that can also reserve group members.
+// NewDynamicRegistry returns one.
+type ReservingRegistry interface {
+	DynamicRegistry
+	ReservedIDLister
+
+	// Reserve records backendID as a configured group member that has no
+	// routable backend, for example a Kubernetes workload whose pod has no URL
+	// yet or whose conversion failed. It removes any backend registered under
+	// that ID, so a reserved member is never listed or routed to. Its ID stays
+	// known through ReservedIDs, so a composite step naming it is never
+	// resolved to another backend's tool. Upsert and Remove clear the
+	// reservation. Increments Version() on every call.
+	//
+	// Returns:
+	//   - error: Returns error if backendID is empty
+	Reserve(backendID string) error
+}
+
 // dynamicRegistry is a mutable implementation that supports thread-safe
 // backend updates with version tracking for cache invalidation.
 //
@@ -185,6 +216,7 @@ type DynamicRegistry interface {
 type dynamicRegistry struct {
 	mu       sync.RWMutex
 	backends map[string]Backend
+	reserved map[string]struct{}
 	version  uint64
 }
 
@@ -199,7 +231,7 @@ type dynamicRegistry struct {
 // Initial backends are considered the baseline state, not mutations. This ensures:
 //   - Cache coherence: Discovery manager caches capabilities with version 0 at startup
 //   - Consistency: All servers starting with same backends have same initial version
-//   - Predictability: Version only increments for runtime changes (Upsert/Remove)
+//   - Predictability: Version only increments for runtime changes (Upsert/Remove/Reserve)
 //
 // Version increments only occur when backends are added/removed AFTER initialization,
 // which triggers cache invalidation in the discovery manager.
@@ -208,7 +240,7 @@ type dynamicRegistry struct {
 //   - backends: Optional list of initial backends to register
 //
 // Returns:
-//   - DynamicRegistry: A mutable registry instance starting at version 0
+//   - ReservingRegistry: A mutable registry instance starting at version 0
 //
 // Example:
 //
@@ -216,9 +248,10 @@ type dynamicRegistry struct {
 //	registry := vmcp.NewDynamicRegistry([]Backend{backend1, backend2})
 //	// Add a third backend, version = 1 (triggers cache invalidation)
 //	err := registry.Upsert(backend3)
-func NewDynamicRegistry(backends []Backend) DynamicRegistry {
+func NewDynamicRegistry(backends []Backend) ReservingRegistry {
 	reg := &dynamicRegistry{
 		backends: make(map[string]Backend),
+		reserved: make(map[string]struct{}),
 		version:  0, // Initial state is version 0, regardless of backend count
 	}
 	for _, b := range backends {
@@ -301,6 +334,7 @@ func (r *dynamicRegistry) Upsert(backend Backend) error {
 
 	// Go automatically makes a copy when passing by value and storing in the map
 	r.backends[backend.ID] = backend
+	delete(r.reserved, backend.ID)
 	r.version++ // Always increment - see design trade-off in godoc
 
 	return nil
@@ -340,13 +374,39 @@ func (r *dynamicRegistry) Remove(backendID string) error {
 	defer r.mu.Unlock()
 
 	delete(r.backends, backendID)
+	delete(r.reserved, backendID)
 	r.version++
 
 	return nil
 }
 
+// Reserve removes any backend registered under backendID and records the ID
+// as a configured member without a routable backend. See ReservingRegistry.
+func (r *dynamicRegistry) Reserve(backendID string) error {
+	if backendID == "" {
+		return fmt.Errorf("backend ID cannot be empty")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	delete(r.backends, backendID)
+	r.reserved[backendID] = struct{}{}
+	r.version++
+
+	return nil
+}
+
+// ReservedIDs returns the reserved member IDs. Thread-safe for concurrent access.
+func (r *dynamicRegistry) ReservedIDs() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	return slices.Collect(maps.Keys(r.reserved))
+}
+
 // Version returns the current registry version.
-// Increments on every mutation (Upsert/Remove).
+// Increments on every mutation (Upsert/Remove/Reserve).
 // Thread-safe for concurrent access.
 func (r *dynamicRegistry) Version() uint64 {
 	r.mu.RLock()

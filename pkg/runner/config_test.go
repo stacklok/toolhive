@@ -930,10 +930,10 @@ func TestRunConfigBuilder(t *testing.T) {
 	permissionProfile := permissions.ProfileNone
 	targetHost := localhostStr
 	mcpTransport := "sse"
-	// Find available ports dynamically to avoid flaky failures when a
-	// hardcoded port happens to be in use on the CI runner.
-	proxyPort := networking.FindAvailable()
-	require.NotZero(t, proxyPort, "should find an available proxy port")
+	// Pass 0 so the builder selects a free proxy port itself. Pre-picking one
+	// races with other parallel tests that open sockets before the builder
+	// re-checks it. The target port is not checked against host availability.
+	proxyPort := 0
 	targetPort := networking.FindAvailable()
 	require.NotZero(t, targetPort, "should find an available target port")
 	envVars := map[string]string{"TEST_ENV": "test_value"}
@@ -997,7 +997,7 @@ func TestRunConfigBuilder(t *testing.T) {
 
 	// Check transport settings
 	assert.Equal(t, types.TransportTypeSSE, config.Transport, "Transport should be set to SSE")
-	assert.Equal(t, proxyPort, config.Port, "ProxyPort should match")
+	assert.NotZero(t, config.Port, "ProxyPort should be selected by the builder")
 	assert.Equal(t, targetPort, config.TargetPort, "TargetPort should match")
 
 	// Check OIDC config

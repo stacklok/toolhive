@@ -824,6 +824,7 @@ func TestEnsureRBACResources(t *testing.T) {
 	}, role)
 	assert.NoError(t, err)
 	assert.Equal(t, remoteProxyRBACRules, role.Rules)
+	assert.Empty(t, role.Rules, "a remote proxy makes no Kubernetes API calls")
 
 	// Verify RoleBinding
 	rb := &rbacv1.RoleBinding{}
@@ -848,30 +849,33 @@ func TestMCPRemoteProxyEnsureRBACResources_Update(t *testing.T) {
 
 	saName := proxyRunnerServiceAccountNameForRemoteProxy(proxy.Name)
 
-	// Pre-create RBAC resources with outdated rules
+	// Pre-create RBAC resources with the rules earlier versions granted
 	existingSA := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 	}
 	existingRole := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 		Rules: []rbacv1.PolicyRule{
 			{
 				APIGroups: []string{""},
-				Resources: []string{"pods"},
-				Verbs:     []string{"get"},
+				Resources: []string{"configmaps", "secrets"},
+				Verbs:     []string{"get", "list", "watch"},
 			},
 		},
 	}
 	existingRB := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      saName,
-			Namespace: proxy.Namespace,
+			Name:            saName,
+			Namespace:       proxy.Namespace,
+			OwnerReferences: controlledBy(proxy, "MCPRemoteProxy"),
 		},
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
@@ -908,7 +912,7 @@ func TestMCPRemoteProxyEnsureRBACResources_Update(t *testing.T) {
 		Namespace: proxy.Namespace,
 	}, role)
 	assert.NoError(t, err)
-	assert.Equal(t, remoteProxyRBACRules, role.Rules, "Role should be updated with correct rules")
+	assert.Empty(t, role.Rules, "Role from an earlier version should lose its rules")
 }
 
 func TestMCPRemoteProxyEnsureRBACResources_Idempotency(t *testing.T) {

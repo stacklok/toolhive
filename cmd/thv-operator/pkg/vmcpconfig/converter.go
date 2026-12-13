@@ -21,6 +21,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/spectoconfig"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
+	"github.com/stacklok/toolhive/pkg/runner"
 	"github.com/stacklok/toolhive/pkg/telemetry"
 	"github.com/stacklok/toolhive/pkg/vmcp/auth/converters"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
@@ -181,15 +182,12 @@ func (c *Converter) Convert(
 	normalizedTelemetry := c.normalizeTelemetry(ctx, vmcp, telemetryCfg)
 	config.Telemetry = normalizedTelemetry
 
-	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
-		config.Audit = vmcp.Spec.Config.Audit
-	}
+	applyAudit(config, vmcp)
 
-	if config.Audit != nil && config.Audit.Component == "" {
-		config.Audit.Component = vmcp.Name
+	config.SessionStorage, err = convertSessionStorage(vmcp, c.defaultRedis)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to convert session storage: %w", err)
 	}
-
-	config.SessionStorage = convertSessionStorage(vmcp, c.defaultRedis)
 
 	// Apply operational defaults (fills missing values)
 	config.EnsureOperationalDefaults()
@@ -544,36 +542,63 @@ func (*Converter) normalizeTelemetry(
 	return nil
 }
 
+// applyAudit takes the audit config from spec.config when it is enabled and
+// defaults its component to the VirtualMCPServer name.
+func applyAudit(config *vmcpconfig.Config, vmcp *mcpv1beta1.VirtualMCPServer) {
+	if vmcp.Spec.Config.Audit != nil && vmcp.Spec.Config.Audit.Enabled {
+		config.Audit = vmcp.Spec.Config.Audit
+	}
+
+	if config.Audit != nil && config.Audit.Component == "" {
+		config.Audit.Component = vmcp.Name
+	}
+}
+
 // convertSessionStorage populates SessionStorage from the VirtualMCPServer spec.
 // Uses the injected global Redis default for absent or non-Redis storage,
 // preserving the existing VirtualMCPServer fallback policy.
+// The key prefix is always scoped to this VirtualMCPServer, so vMCPs that share
+// a Redis never resume, rewrite or delete each other's session records.
 // PasswordRef is K8s-specific and is resolved separately; the password is injected
 // as the THV_SESSION_REDIS_PASSWORD environment variable by the deployment builder.
 func convertSessionStorage(
 	vmcp *mcpv1beta1.VirtualMCPServer, defaults *controllerutil.DefaultRedisConfig,
-) *vmcpconfig.SessionStorageConfig {
+) (*vmcpconfig.SessionStorageConfig, error) {
+	keyPrefix := func(base string) (string, error) {
+		return runner.ScopedSessionKeyPrefix(cmp.Or(base, vmcpconfig.DefaultSessionKeyPrefix),
+			runner.SessionKeyKindVirtualMCPServer, vmcp.Namespace, vmcp.Name)
+	}
 	if vmcp.Spec.SessionStorage != nil &&
 		vmcp.Spec.SessionStorage.Provider == mcpv1beta1.SessionStorageProviderRedis {
+		prefix, err := keyPrefix(vmcp.Spec.SessionStorage.KeyPrefix)
+		if err != nil {
+			return nil, err
+		}
 		return &vmcpconfig.SessionStorageConfig{
 			Provider:  vmcp.Spec.SessionStorage.Provider,
 			Address:   vmcp.Spec.SessionStorage.Address,
 			DB:        vmcp.Spec.SessionStorage.DB,
-			KeyPrefix: vmcp.Spec.SessionStorage.KeyPrefix,
+			KeyPrefix: prefix,
 			// Explicit spec.sessionStorage.tls overrides global defaults (CEL rejects
 			// spec.config.sessionStorage.tls); CACertFile points at the CA bundle
 			// the deployment builder mounts from caCertSecretRef.
 			TLS: controllerutil.SessionRedisTLSConfig(vmcp.Spec.SessionStorage),
-		}
+		}, nil
 	}
 
 	if def := defaults; def != nil {
-		return &vmcpconfig.SessionStorageConfig{
-			Provider: mcpv1beta1.SessionStorageProviderRedis,
-			Address:  def.Addr,
-			TLS:      controllerutil.SessionRedisTLSConfig(def.SessionStorage()),
+		prefix, err := keyPrefix("")
+		if err != nil {
+			return nil, err
 		}
+		return &vmcpconfig.SessionStorageConfig{
+			Provider:  mcpv1beta1.SessionStorageProviderRedis,
+			Address:   def.Addr,
+			KeyPrefix: prefix,
+			TLS:       controllerutil.SessionRedisTLSConfig(def.SessionStorage()),
+		}, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // convertAuthServerConfig converts the inline EmbeddedAuthServerConfig from the

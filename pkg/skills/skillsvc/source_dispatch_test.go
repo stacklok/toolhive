@@ -206,6 +206,17 @@ func TestDispatchSourceOCIFallback(t *testing.T) {
 		require.ErrorIs(t, err, directFailure)
 	})
 
+	t.Run("ambiguous org/name conflict is returned without registry fallback", func(t *testing.T) {
+		t.Parallel()
+		// No SearchSkills expectation: a registry lookup fails the test.
+		svc := newDispatchTestService(t, regmocks.NewMockProvider(gomock.NewController(t)))
+		conflict := httperr.WithCode(errors.New("already installed from another source"), http.StatusConflict)
+		var probe dispatchProbe
+		_, err := dispatchSource(t.Context(), svc, "myorg/my-skill", probeOps(&probe, conflict))
+		require.ErrorIs(t, err, conflict)
+		assert.Nil(t, probe.registry)
+	})
+
 	t.Run("registry miss returns the original OCI error", func(t *testing.T) {
 		t.Parallel()
 		lookup := regmocks.NewMockProvider(gomock.NewController(t))

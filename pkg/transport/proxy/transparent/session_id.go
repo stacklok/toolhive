@@ -57,16 +57,18 @@ func rewriteSessionQuery(u *url.URL, id string) {
 // Mcp-Session-Id values received from upstream MCP servers.
 var mcpSessionNamespace = uuid.MustParse("6ba7b810-9dad-11d1-80b4-00c04fd430c8") // RFC 4122 URL namespace
 
-// normalizeSessionID returns id unchanged if it is already a valid UUID.
-// Otherwise it returns a deterministic UUID v5 derived from id, ensuring that
-// the session manager (which requires UUID-format IDs) can store sessions whose
-// Mcp-Session-Id was issued by an upstream server in a non-UUID format.
+// normalizeSessionID returns id unchanged if it is a UUID in canonical form
+// (uuid.UUID.String(), lowercase with hyphens). Every other value, including
+// "{...}", "urn:uuid:..." and uppercase spellings of a UUID, maps to a
+// deterministic UUID v5 of its exact bytes. The result is always canonical,
+// which the Redis session store requires, and distinct upstream tokens stay
+// distinct sessions: two spellings of one UUID never share a record.
 //
 // The mapping is stable: the same external id always produces the same UUID,
 // so the proxy can look up and delete sessions without maintaining a separate
 // reverse-mapping table.
 func normalizeSessionID(id string) string {
-	if _, err := uuid.Parse(id); err == nil {
+	if parsed, err := uuid.Parse(id); err == nil && parsed.String() == id {
 		return id
 	}
 	return uuid.NewSHA1(mcpSessionNamespace, []byte(id)).String()

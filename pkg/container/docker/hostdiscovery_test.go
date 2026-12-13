@@ -186,7 +186,8 @@ func TestPodmanProxyPreservesImageEntrypoints(t *testing.T) {
 					}
 					return container.CreateResponse{ID: "proxy"}, nil
 				}}}
-			spec := proxySpec{WorkloadName: "app", TransportType: "stdio", GatewayIPs: testGatewayIPs}
+			spec := proxySpec{WorkloadName: "app", TransportType: "stdio", GatewayIPs: testGatewayIPs,
+				InternalSubnets: testInternalSubnets}
 			if backend == "squid" {
 				_, err := (&squidProxy{client: c}).SetupEgress(t.Context(), spec)
 				require.NoError(t, err)
@@ -209,7 +210,8 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 				Permissions: &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{
 					AllowHost: []string{podmanGatewayHostname}, AllowPort: []int{443},
 				}}}
-			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses)
+			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses, testInternalSubnets,
+				spec.blockedDestinations(squidNilProfileAllowsAll))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, os.Remove(file)) })
 			data, err := os.ReadFile(file)
@@ -227,7 +229,8 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 				require.Less(t, strings.Index(text, rule), strings.Index(text, "http_access allow allowed_"))
 			}
 			filters := buildEgressHTTPFilters(spec)
-			rbac, ok := filters[0].TypedConfig.(*envoyHTTPRBAC)
+			// filters[0] admits only the workload's clients; the gateway rule follows.
+			rbac, ok := filters[1].TypedConfig.(*envoyHTTPRBAC)
 			require.True(t, ok)
 			require.Equal(t, strings.ToUpper(action), rbac.Rules.Action)
 			patterns := collectAuthorityRegexes(rbac)
@@ -242,6 +245,9 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 			} else {
 				require.Equal(t, &envoyAddressMatcher{Ranges: []envoyCIDRRange{
 					{AddressPrefix: "192.0.2.9", PrefixLen: 32}, {AddressPrefix: "2001:db8::9", PrefixLen: 128},
+					// The IPv6 forms that embed the IPv4 address.
+					{AddressPrefix: "::ffff:192.0.2.9", PrefixLen: 128}, {AddressPrefix: "64:ff9b::c000:209", PrefixLen: 128},
+					{AddressPrefix: "2002:c000:209::", PrefixLen: 48},
 				}}, cache.ResolvedAddressFilter)
 			}
 		})
@@ -294,7 +300,7 @@ func TestPodmanHostDiscoveryNative(t *testing.T) {
 	addresses, err := c.discoverHostAliases(ctx, id)
 	require.NoError(t, err)
 	require.NotEmpty(t, addresses)
-	gateways, err := c.discoverBridgeGateways(ctx)
+	gateways, _, err := c.discoverBridgeGateways(ctx)
 	require.NoError(t, err)
 	t.Logf("running DNS sidecar: host aliases %v; all bridge gateways %v", addresses, gateways)
 }

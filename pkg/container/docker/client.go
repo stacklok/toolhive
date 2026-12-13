@@ -127,7 +127,8 @@ type deployOps interface {
 		isolateNetwork bool,
 	) error
 	getContainerNetworkIP(ctx context.Context, containerName, networkName string) (string, error)
-	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error)
+	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error)
+	networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error)
 	// cleanupFailedIsolation best-effort removes the given sidecars and the
 	// internal network of a workload whose setup failed.
 	cleanupFailedIsolation(ctx context.Context, name, networkName string, sidecars []string)
@@ -205,12 +206,19 @@ func (c *Client) DeployWorkload(
 	var ignoreConfig *ignore.Config
 	if options != nil {
 		ignoreConfig = options.IgnoreConfig
+		// Set below only when this deployment creates an ingress, so options
+		// reused from an earlier deployment cannot make the proxy runner send
+		// an old token straight to an MCP server.
+		options.IngressToken = ""
 	}
 	permissionConfig, err := c.getPermissionConfigFromProfile(permissionProfile, transportType, ignoreConfig)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get permission config: %w", err)
 	}
 	permissionConfig.ReadOnlyRootfs = options != nil && options.ReadOnlyRootfs
+	if err := c.validateNetworkMode(ctx, permissionConfig.NetworkMode); err != nil {
+		return 0, err
+	}
 
 	// Determine if we should attach stdio
 	attachStdio := options == nil || options.AttachStdio
@@ -261,6 +269,9 @@ func (c *Client) DeployWorkload(
 		if err != nil {
 			return 0, err // extractFirstPort already wraps the error with context.
 		}
+		// The ingress admits only requests that carry this token, which the
+		// caller, the proxy runner, gets back in options.
+		options.IngressToken = newIngressToken()
 	}
 
 	networkIsolation := false
@@ -322,7 +333,7 @@ func (c *Client) DeployWorkload(
 
 		// Snapshot after DNS startup, which may recreate a missing network.
 		// Bridges or host mappings changed later require a workload redeploy.
-		gatewayIPs, err := c.ops.discoverBridgeGateways(ctx)
+		gatewayIPs, bridgeSubnets, err := c.ops.discoverBridgeGateways(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover Docker bridge gateways: %w", err)
 		}
@@ -334,15 +345,29 @@ func (c *Client) DeployWorkload(
 		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
 		gatewayIPs = slices.Compact(gatewayIPs)
 
+		// The running DNS sidecar pins the internal network.
+		internalSubnets, err := c.ops.networkSubnets(ctx, networkName)
+		if err != nil {
+			return 0, fmt.Errorf("failed to inspect internal network: %w", err)
+		}
+
 		pspec = proxySpec{
 			WorkloadName:       name,
 			Permissions:        permissionProfile.Network,
 			AllowDockerGateway: options != nil && options.AllowDockerGateway,
 			GatewayIPs:         gatewayIPs,
+			BridgeSubnets:      bridgeSubnets,
+			InternalSubnets:    internalSubnets,
+			IngressToken:       options.IngressToken,
 			TransportType:      transportType,
 			UpstreamPort:       upstreamPort,
 			AttachStdio:        attachStdio,
 			Endpoints:          externalEndpointsConfig,
+		}
+		// Squid treats a nil network profile as allow-all, Envoy as deny-all.
+		if _, squid := c.proxy.(*squidProxy); pspec.allowsAnyHost(squid) {
+			//nolint:gosec // G706: workload name from config
+			slog.Warn(networking.AnyHostWarning, "workload", name)
 		}
 
 		// SetupEgress runs before createMcpContainer so its env vars can be
@@ -1347,25 +1372,23 @@ func (c *Client) getContainerNetworkIP(ctx context.Context, containerName, netwo
 	return netSettings.IPAddress.String(), nil
 }
 
-// discoverBridgeGateways returns every gateway configured on every bridge
-// network. Networks are inspected by immutable ID; a concurrent deletion causes
-// one bounded relist before failing closed.
-func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, error) {
-	api := c.bridgeAPI
-	if api == nil {
-		if c.client == nil {
-			return nil, errors.New("docker client is unavailable")
-		}
-		api = c.client
+// discoverBridgeGateways returns every gateway and every subnet configured on
+// every bridge network. Networks are inspected by immutable ID; a concurrent
+// deletion causes one bounded relist before failing closed.
+func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error) {
+	api, err := c.bridgeNetworkAPI()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
 		networks, err := api.NetworkList(ctx, mobyclient.NetworkListOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("list Docker networks: %w", err)
+			return nil, nil, fmt.Errorf("list Docker networks: %w", err)
 		}
 
 		gateways := make(map[netip.Addr]struct{})
+		subnets := make(map[netip.Prefix]struct{})
 		relist := false
 		bridgeCount := 0
 		for _, summary := range networks.Items {
@@ -1373,10 +1396,10 @@ func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, erro
 				continue
 			}
 			if summary.ID == "" {
-				return nil, errors.New("docker daemon returned a bridge network without an ID")
+				return nil, nil, errors.New("docker daemon returned a bridge network without an ID")
 			}
 			bridgeCount++
-			networkGateways, err := inspectBridgeNetworkGateways(
+			networkGateways, networkSubnets, err := inspectBridgeNetworkGateways(
 				ctx,
 				api,
 				summary,
@@ -1387,24 +1410,29 @@ func (c *Client) discoverBridgeGateways(ctx context.Context) ([]netip.Addr, erro
 					relist = true
 					break
 				}
-				return nil, err
+				return nil, nil, err
 			}
 			for _, gateway := range networkGateways {
 				gateways[gateway] = struct{}{}
+			}
+			for _, subnet := range networkSubnets {
+				subnets[subnet] = struct{}{}
 			}
 		}
 		if relist {
 			continue
 		}
 		if bridgeCount == 0 || len(gateways) == 0 {
-			return nil, errors.New("docker daemon returned no bridge gateways")
+			return nil, nil, errors.New("docker daemon returned no bridge gateways")
 		}
 
 		result := slices.Collect(maps.Keys(gateways))
 		slices.SortFunc(result, netip.Addr.Compare)
-		return result, nil
+		subnetList := slices.Collect(maps.Keys(subnets))
+		slices.SortFunc(subnetList, netip.Prefix.Compare)
+		return result, subnetList, nil
 	}
-	return nil, errors.New("docker bridge networks changed during discovery")
+	return nil, nil, errors.New("docker bridge networks changed during discovery")
 }
 
 func inspectBridgeNetworkGateways(
@@ -1412,20 +1440,22 @@ func inspectBridgeNetworkGateways(
 	api bridgeNetworkAPI,
 	summary network.Summary,
 	allowAbsentGateways bool,
-) ([]netip.Addr, error) {
+) (gateways []netip.Addr, subnets []netip.Prefix, err error) {
 	inspected, err := api.NetworkInspect(ctx, summary.ID, mobyclient.NetworkInspectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("inspect Docker bridge network %s: %w", summary.ID, err)
+		return nil, nil, fmt.Errorf("inspect Docker bridge network %s: %w", summary.ID, err)
 	}
 	if inspected.Network.ID != summary.ID || inspected.Network.Driver != "bridge" {
-		return nil, fmt.Errorf("docker bridge network %s inspection returned inconsistent identity", summary.ID)
+		return nil, nil, fmt.Errorf("docker bridge network %s inspection returned inconsistent identity", summary.ID)
 	}
 	if len(inspected.Network.IPAM.Config) == 0 {
-		return nil, fmt.Errorf("docker bridge network %s has no IPAM configuration", summary.ID)
+		return nil, nil, fmt.Errorf("docker bridge network %s has no IPAM configuration", summary.ID)
 	}
 
-	gateways := make([]netip.Addr, 0, len(inspected.Network.IPAM.Config))
 	for _, config := range inspected.Network.IPAM.Config {
+		if config.Subnet.IsValid() {
+			subnets = append(subnets, config.Subnet.Masked())
+		}
 		if !config.Gateway.IsValid() {
 			if gatewayAbsentByDesign(inspected.Network.Options, config.Subnet) {
 				// The host holds no address on this network (for example a
@@ -1438,11 +1468,11 @@ func inspectBridgeNetworkGateways(
 				// during JSON decoding before discovery reaches this case.
 				continue
 			}
-			return nil, fmt.Errorf("docker bridge network %s has an invalid IPAM gateway", summary.ID)
+			return nil, nil, fmt.Errorf("docker bridge network %s has an invalid IPAM gateway", summary.ID)
 		}
 		gateways = append(gateways, config.Gateway.Unmap())
 	}
-	return gateways, nil
+	return gateways, subnets, nil
 }
 
 // DeleteNetwork deletes a network by name.
@@ -1965,8 +1995,7 @@ func mergeEnvVars(base, extra map[string]string) map[string]string {
 // setupIngressContainer creates the ingress Squid reverse-proxy container for
 // the workload and returns the host-side port it is bound on.
 func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstreamHost string, upstreamPort int,
-	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings,
-	networkPermissions *permissions.NetworkPermissions) (int, error) {
+	attachStdio bool, externalEndpointsConfig map[string]*network.EndpointSettings, ingressToken string) (int, error) {
 	// A random port avoids every same-image workload racing to bind the same
 	// preferred port when starting concurrently (see #6063).
 	squidPort, err := networking.FindOrUsePort(0)
@@ -1997,7 +2026,7 @@ func (c *Client) setupIngressContainer(ctx context.Context, containerName, upstr
 		squidExposedPorts,
 		externalEndpointsConfig,
 		squidPortBindings,
-		networkPermissions,
+		ingressToken,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create ingress container: %w", err)

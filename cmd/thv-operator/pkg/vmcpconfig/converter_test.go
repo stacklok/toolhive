@@ -1597,7 +1597,7 @@ func TestConverter_SessionStorage(t *testing.T) {
 				Provider:  "redis",
 				Address:   "redis:6379",
 				DB:        2,
-				KeyPrefix: "thv:",
+				KeyPrefix: "thv:{virtualmcpserver:default:test-vmcp}:",
 			},
 		},
 		{
@@ -1610,8 +1610,9 @@ func TestConverter_SessionStorage(t *testing.T) {
 				},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "redis:6380",
+				Provider:  "redis",
+				Address:   "redis:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp}:",
 				TLS: &redisconfig.TLSConfig{
 					CACertFile: "/etc/toolhive/session-redis-tls/ca.crt",
 				},
@@ -1630,9 +1631,10 @@ func TestConverter_SessionStorage(t *testing.T) {
 				TLS:      &redisconfig.TLSConfig{CACertFile: "/user/supplied/ca.crt", InsecureSkipVerify: true},
 			},
 			expectedStorage: &vmcpconfig.SessionStorageConfig{
-				Provider: "redis",
-				Address:  "redis:6380",
-				TLS:      &redisconfig.TLSConfig{},
+				Provider:  "redis",
+				Address:   "redis:6380",
+				KeyPrefix: "thv:vmcp:session:{virtualmcpserver:default:test-vmcp}:",
+				TLS:       &redisconfig.TLSConfig{},
 			},
 		},
 		{
@@ -2346,7 +2348,8 @@ func TestConvertSessionStorage_DefaultSelection(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			vmcp := &mcpv1beta1.VirtualMCPServer{Spec: mcpv1beta1.VirtualMCPServerSpec{}}
-			got := convertSessionStorage(vmcp, tt.defaults)
+			got, err := convertSessionStorage(vmcp, tt.defaults)
+			require.NoError(t, err)
 			if tt.defaults == nil {
 				assert.Nil(t, got)
 				return
@@ -2370,9 +2373,56 @@ func TestConvertSessionStorage_SpecTakesPrecedence(t *testing.T) {
 			},
 		},
 	}
-	got := convertSessionStorage(vmcp, defaults)
+	got, err := convertSessionStorage(vmcp, defaults)
+	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "local-redis:6379", got.Address)
+}
+
+// TestConvertSessionStorage_ScopesKeyPrefix checks that every VirtualMCPServer
+// gets its own session key space, so vMCPs sharing a Redis never resume,
+// rewrite or delete each other's session records.
+func TestConvertSessionStorage_ScopesKeyPrefix(t *testing.T) {
+	t.Parallel()
+
+	redisSpec := func(prefix string) *mcpv1beta1.SessionStorageConfig {
+		return &mcpv1beta1.SessionStorageConfig{
+			Provider: mcpv1beta1.SessionStorageProviderRedis, Address: "redis:6379", KeyPrefix: prefix,
+		}
+	}
+	tests := []struct {
+		name      string
+		namespace string
+		vmcpName  string
+		storage   *mcpv1beta1.SessionStorageConfig
+		defaults  *controllerutil.DefaultRedisConfig
+		want      string
+	}{
+		{name: "explicit redis without a prefix uses the vMCP default", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec(""), want: "thv:vmcp:session:{virtualmcpserver:team-a:gw}:"},
+		{name: "explicit prefix is kept as the base", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec("myapp:"), want: "myapp:{virtualmcpserver:team-a:gw}:"},
+		{name: "same name in another namespace is distinct", namespace: "team-b", vmcpName: "gw",
+			storage: redisSpec("myapp:"), want: "myapp:{virtualmcpserver:team-b:gw}:"},
+		{name: "prefix without a trailing colon becomes valid", namespace: "team-a", vmcpName: "gw",
+			storage: redisSpec("myapp"), want: "myapp{virtualmcpserver:team-a:gw}:"},
+		{name: "global default Redis is scoped too", namespace: "team-a", vmcpName: "gw",
+			defaults: &controllerutil.DefaultRedisConfig{Addr: "global-redis:6379"},
+			want:     "thv:vmcp:session:{virtualmcpserver:team-a:gw}:"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			vmcp := &mcpv1beta1.VirtualMCPServer{
+				ObjectMeta: metav1.ObjectMeta{Name: tt.vmcpName, Namespace: tt.namespace},
+				Spec:       mcpv1beta1.VirtualMCPServerSpec{SessionStorage: tt.storage},
+			}
+			got, err := convertSessionStorage(vmcp, tt.defaults)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, tt.want, got.KeyPrefix)
+		})
+	}
 }
 
 // TestConverter_PassthroughHeaders verifies that spec.passthroughHeaders is promoted
@@ -2492,7 +2542,8 @@ func TestConvertSessionStorage_GlobalTLS(t *testing.T) {
 			}
 			before := tt.storage.DeepCopy()
 			server := v1beta1test.NewVirtualMCPServer("vmcp", "default", v1beta1test.WithVMCPSessionStorage(tt.storage))
-			got := convertSessionStorage(server, defaults)
+			got, err := convertSessionStorage(server, defaults)
+			require.NoError(t, err)
 			require.NotNil(t, got)
 			assert.Equal(t, "redis", got.Provider)
 			assert.Equal(t, tt.wantAddr, got.Address)

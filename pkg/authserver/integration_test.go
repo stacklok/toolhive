@@ -3619,7 +3619,7 @@ func chainUpstreamOIDC(name string, m *mockoidc.MockOIDC) UpstreamConfig {
 			CommonOAuthConfig: upstream.CommonOAuthConfig{
 				ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 				Scopes:      []string{"openid", "profile", "email"},
-				RedirectURI: testIssuer + "/oauth/callback",
+				RedirectURI: testIssuer + "/oauth/callback/" + name,
 			},
 			Issuer: m.Issuer(),
 		},
@@ -3636,7 +3636,7 @@ func chainUpstreamOAuth2(name string, m *mockoidc.MockOIDC) UpstreamConfig {
 			CommonOAuthConfig: upstream.CommonOAuthConfig{
 				ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret,
 				Scopes:      []string{"openid", "profile", "email"},
-				RedirectURI: testIssuer + "/oauth/callback",
+				RedirectURI: testIssuer + "/oauth/callback/" + name,
 			},
 			AuthorizationEndpoint: m.AuthorizationEndpoint(),
 			TokenEndpoint:         m.TokenEndpoint(),
@@ -4633,14 +4633,16 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 	}
 
 	// 5. Build upstream configs from the two mockoidc instances.
-	// Both point their RedirectURI at our auth server's /oauth/callback.
+	// Each points its RedirectURI at its own callback route on our auth server:
+	// provider-1 is a plain OAuth2 upstream without an issuer, so it must not
+	// own /oauth/callback while provider-2's route sits under it.
 	cfg1 := m1.Config()
 	upstreamCfg1 := &upstream.OAuth2Config{
 		CommonOAuthConfig: upstream.CommonOAuthConfig{
 			ClientID:     cfg1.ClientID,
 			ClientSecret: cfg1.ClientSecret,
 			Scopes:       []string{"openid", "profile", "email"},
-			RedirectURI:  testIssuer + "/oauth/callback",
+			RedirectURI:  testIssuer + "/oauth/callback/provider-1",
 		},
 		AuthorizationEndpoint: m1.AuthorizationEndpoint(),
 		TokenEndpoint:         m1.TokenEndpoint(),
@@ -4658,7 +4660,7 @@ func setupTestServerWithTwoUpstreams(t *testing.T, m1, m2 *mockoidc.MockOIDC, op
 			ClientID:     cfg2.ClientID,
 			ClientSecret: cfg2.ClientSecret,
 			Scopes:       []string{"openid", "profile", "email"},
-			RedirectURI:  testIssuer + "/oauth/callback",
+			RedirectURI:  testIssuer + "/oauth/callback/provider-2",
 		},
 		AuthorizationEndpoint: m2.AuthorizationEndpoint(),
 		TokenEndpoint:         m2.TokenEndpoint(),

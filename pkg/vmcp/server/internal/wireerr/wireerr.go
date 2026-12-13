@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package wireerr builds and recognizes the JSON-RPC errors that vMCP's tool
-// handlers return to the MCP SDK to put on the wire as-is. It is the only vMCP
-// package that imports go-sdk's jsonrpc package, so the SDK rule below lives
-// in one place.
+// handlers return to the MCP SDK to put on the wire as-is. Apart from the
+// backend elicitation forwarder in pkg/vmcp/client, whose InvalidParams refusal
+// carries no data, it is the only vMCP package that imports go-sdk's jsonrpc
+// package, so the SDK rule below lives in one place.
 //
 // The rule: go-sdk puts a handler's error on the wire with its code and data
 // only when the error is a bare *jsonrpc.Error. For a wrapped one it keeps the

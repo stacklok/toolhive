@@ -33,6 +33,10 @@ import (
 // #nosec G101 -- This is an environment variable name, not a hardcoded credential
 const RedisPasswordEnvVar = "THV_SESSION_REDIS_PASSWORD"
 
+// DefaultSessionKeyPrefix is the Redis key prefix of vMCP session records
+// when SessionStorageConfig.KeyPrefix is empty.
+const DefaultSessionKeyPrefix = "thv:vmcp:session:"
+
 // Transport type constants for static backend configuration.
 // These define the allowed network transport protocols for vMCP backends in static mode.
 const (

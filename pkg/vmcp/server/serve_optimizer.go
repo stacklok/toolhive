@@ -168,7 +168,7 @@ func (s *Server) optimizerFindToolHandler(sessionID string, opt optimizer.Optimi
 		ctx, end := s.openRequests.begin(ctx, sessionID)
 		defer end()
 		if ctx.Err() != nil {
-			return legacyToolCallError(server.ClientSessionFromContext(ctx), context.Cause(ctx))
+			return legacyToolCallError(ctx, server.ClientSessionFromContext(ctx), context.Cause(ctx))
 		}
 
 		caller, _ := auth.IdentityFromContext(ctx)

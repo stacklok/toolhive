@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -350,14 +351,21 @@ func TestSubjectEnricher_PanicLogCarriesEventTypeAndStack(t *testing.T) {
 	require.NoError(t, err)
 	auditor.auditLogger = NewAuditLogger(&bytes.Buffer{})
 
+	// Identity mode logs every panic at ERROR with a stack, not only the first.
 	auditor.LogStepStarted(context.Background(), "wf-1", "s1", "tool", "be1.echo")
+	auditor.LogStepStarted(context.Background(), "wf-1", "s2", "tool", "be1.echo")
 
-	var entry map[string]any
-	require.NoError(t, json.Unmarshal(logs.Bytes(), &entry), "log output: %s", logs.String())
-	assert.Equal(t, "audit subject enricher panicked; extra subjects dropped", entry["msg"])
-	assert.Equal(t, EventTypeWorkflowStepStarted, entry["event_type"])
-	assert.Equal(t, "boom", entry["panic"])
-	assert.Contains(t, entry["stack"], "panickingTestEnricher")
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, lines, 2, "log output: %s", logs.String())
+	for _, line := range lines {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry), "log output: %s", logs.String())
+		assert.Equal(t, "ERROR", entry["level"])
+		assert.Equal(t, "audit subject enricher panicked; extra subjects dropped", entry["msg"])
+		assert.Equal(t, EventTypeWorkflowStepStarted, entry["event_type"])
+		assert.Equal(t, "boom", entry["panic"])
+		assert.Contains(t, entry["stack"], "panickingTestEnricher")
+	}
 }
 
 // panickingTestEnricher is a named enricher so the panic log test can find it

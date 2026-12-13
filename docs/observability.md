@@ -525,6 +525,21 @@ with the cap, the live count, the `Retry-After` value and the number of
 rejections since the previous line. On Redis, it also logs one WARN at startup
 when existing clients already fill the cap.
 
+### Audit Metrics
+
+#### `stacklok.audit.write.failures` (Counter)
+
+Total number of audit records the default logger of the audit middleware
+and the workflow auditor failed to write, in full or in part, to stdout or
+the audit log file. The `obo_token_exchange` events are not counted. Prometheus exports it as
+`stacklok_audit_write_failures_total`. It carries no attributes. It is
+emitted by toolhive-core's audit handler on the global meter provider, by
+`thv`, the proxy runner and the vMCP. A failed write is neither logged nor
+returned to the request, so alert on any increase, for example
+`increase(stacklok_audit_write_failures_total[15m]) > 0`. Events routed to an
+embedder-supplied audit logger are not counted here (see
+[Embedder-supplied logger](middleware.md#embedder-supplied-logger)).
+
 ## Span Attributes
 
 ### HTTP Attributes

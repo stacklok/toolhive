@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/auth/obo"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver"
@@ -117,6 +119,41 @@ func TestRunner_SetPrometheusHandler(t *testing.T) {
 	runner.SetPrometheusHandler(handler)
 
 	assert.NotNil(t, runner.prometheusHandler)
+}
+
+// TestRunner_GetConfig_ReportsAuditConfig verifies the configuration a runner
+// hands to its middleware carries the run's audit configuration, nil when audit
+// is not configured: the same setting that adds the audit middleware to the
+// chain.
+func TestRunner_GetConfig_ReportsAuditConfig(t *testing.T) {
+	t.Parallel()
+
+	configured := &audit.Config{LogFile: "/var/log/audit.log"}
+	tests := []struct {
+		name        string
+		auditConfig *audit.Config
+	}{
+		{name: "audit configured", auditConfig: configured},
+		{name: "audit not configured"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			runConfig := NewRunConfig()
+			runConfig.AuditConfig = tt.auditConfig
+			runner := NewRunner(runConfig, statusesmocks.NewMockStatusManager(gomock.NewController(t)))
+
+			reporter, ok := runner.GetConfig().(obo.AuditConfigured)
+			require.True(t, ok, "the runner configuration reports its audit configuration")
+			if tt.auditConfig == nil {
+				assert.Nil(t, reporter.GetAuditConfig())
+				return
+			}
+			assert.Same(t, tt.auditConfig, reporter.GetAuditConfig())
+		})
+	}
 }
 
 func TestRunner_GetConfig(t *testing.T) {
@@ -445,6 +482,53 @@ func TestWaitForInitializeSuccess(t *testing.T) {
 		err := waitForInitializeSuccess(ctx, server.URL, "streamable-http", false, 5*time.Second)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "context cancelled")
+	})
+
+	t.Run("Refuses cross-host redirect", func(t *testing.T) {
+		t.Parallel()
+
+		for _, transport := range []string{"streamable-http", "sse"} {
+			t.Run(transport, func(t *testing.T) {
+				t.Parallel()
+
+				var targetHits atomic.Int32
+				targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					targetHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(targetServer.Close)
+
+				redirectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, targetServer.URL, http.StatusTemporaryRedirect)
+				}))
+				t.Cleanup(redirectServer.Close)
+
+				err := waitForInitializeSuccess(context.Background(), redirectServer.URL, transport, false, 300*time.Millisecond)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "refusing cross-host redirect")
+				assert.Zero(t, targetHits.Load(), "readiness probe must not follow cross-host redirects")
+			})
+		}
+	})
+
+	t.Run("Follows same-host redirect", func(t *testing.T) {
+		t.Parallel()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/old" {
+				http.Redirect(w, r, "/ready", http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/ready" && r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(server.Close)
+
+		err := waitForInitializeSuccess(context.Background(), server.URL+"/old", "streamable-http", false, 5*time.Second)
+		require.NoError(t, err)
 	})
 }
 

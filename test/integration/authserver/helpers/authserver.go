@@ -77,7 +77,8 @@ func WithUpstreams(upstreams []authserver.UpstreamRunConfig) AuthServerOption {
 
 // NewOAuth2Upstream builds an OAuth2 upstream run config pointing at the given
 // mock upstream base URL. It has no userinfo endpoint, so the auth server resolves
-// a synthetic identity for it — sufficient for exercising chain traversal.
+// a synthetic identity for it — sufficient for exercising chain traversal. Its
+// redirect URI is left empty; NewTestAuthServerConfig fills in the default.
 func NewOAuth2Upstream(name, upstreamURL string) authserver.UpstreamRunConfig {
 	return authserver.UpstreamRunConfig{
 		Name: name,
@@ -86,7 +87,6 @@ func NewOAuth2Upstream(name, upstreamURL string) authserver.UpstreamRunConfig {
 			AuthorizationEndpoint: upstreamURL + "/authorize",
 			TokenEndpoint:         upstreamURL + "/token",
 			ClientID:              "test-client-id",
-			RedirectURI:           upstreamURL + "/callback",
 		},
 	}
 }
@@ -138,6 +138,17 @@ func NewTestAuthServerConfig(tb testing.TB, upstreamURL string, opts ...AuthServ
 					RedirectURI:           cfg.issuer + "/oauth/callback",
 				},
 			},
+		}
+	}
+
+	// A pre-provisioned upstream that leaves its redirect URI empty gets the
+	// default the operator gives it on the resource URL: the auth server's own
+	// /oauth/callback.
+	for i := range cfg.upstreams {
+		if oa := cfg.upstreams[i].OAuth2Config; oa != nil && oa.RedirectURI == "" {
+			withDefault := *oa
+			withDefault.RedirectURI = cfg.issuer + "/oauth/callback"
+			cfg.upstreams[i].OAuth2Config = &withDefault
 		}
 	}
 

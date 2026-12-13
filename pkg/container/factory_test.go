@@ -115,3 +115,17 @@ func TestAutoDetectRuntime_NoneAvailable(t *testing.T) {
 	assert.Nil(t, info)
 	assert.Empty(t, name)
 }
+
+// This test binary links no runtime package, so DefaultRegistry is empty.
+func TestNoRuntimeLinked(t *testing.T) {
+	t.Parallel()
+
+	_, err := NewFactory().Create(context.Background())
+	require.ErrorIs(t, err, ErrNoRuntimeLinked)
+	require.ErrorContains(t, err, "import github.com/stacklok/toolhive/pkg/container/builtin")
+
+	_, err = NewFactory().CreateWithRuntimeName(context.Background(), "docker")
+	require.ErrorIs(t, err, ErrNoRuntimeLinked)
+
+	require.ErrorIs(t, CheckRuntimeAvailable(), ErrNoRuntimeLinked)
+}

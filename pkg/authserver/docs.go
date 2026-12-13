@@ -64,7 +64,8 @@
 // also implements [storage.DCRCredentialStore] (and optional capability
 // interfaces for enabled features). Two backends are included:
 //   - In-memory storage (storage.NewMemoryStorage) for development and single-instance deployments
-//   - Redis storage (storage.NewRedisStorage) for multi-replica deployments (standalone, Cluster, Sentinel)
+//   - Redis storage (pkg/authserver/storage/redisstore) for multi-replica
+//     deployments (standalone, Cluster, Sentinel)
 //
 // # IDP Token Storage
 //

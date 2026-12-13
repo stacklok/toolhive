@@ -12,18 +12,21 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/authserver/server/session"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 	"github.com/stacklok/toolhive/pkg/oauthproto/cimd"
 )
@@ -1454,8 +1457,8 @@ func TestCIMDStorageDecorator_RenewClientTTL_RedisRowTTL(t *testing.T) {
 	opaque := registration.MarkDCRIssued(&fosite.DefaultClient{ID: "opaque-dcr-id", Public: true})
 	require.NoError(t, redisStore.RegisterClient(ctx, opaque))
 
-	cimdKey := redisKey(redisStore.keyPrefix, KeyTypeClient, cimdID)
-	opaqueKey := redisKey(redisStore.keyPrefix, KeyTypeClient, "opaque-dcr-id")
+	cimdKey := redisTestKey(KeyTypeClient, cimdID)
+	opaqueKey := redisTestKey(KeyTypeClient, "opaque-dcr-id")
 	// Stay inside the opaque row's DefaultUnusedDCRClientTTL so it is still
 	// live when renewed.
 	mr.FastForward(DefaultUnusedDCRClientTTL - time.Hour)
@@ -2261,4 +2264,99 @@ func TestCIMDStorageDecorator_RepeatFetchRenewsPersistedClient(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"https://example.com/callback-v2"}, stored.GetRedirectURIs(),
 		"the persisted row must be renewed with the newly-fetched document, not left stale")
+}
+
+// TestRedisStorage_CIMDBuiltClientRoundTrip pins that a client built by the
+// CIMD decorator survives UpsertDCRIssuedClient + GetClient intact, since the
+// decorator serves that row when its fetch limiter refuses a lookup.
+//
+//nolint:paralleltest // parallel execution handled by withRedisStorage helper
+func TestRedisStorage_CIMDBuiltClientRoundTrip(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s Storage, _ *miniredis.Miniredis) {
+		id := "https://client.example.com/metadata.json"
+		built := registration.MarkDCRIssued(buildFositeClient(fositeClientParams{
+			doc: &cimd.ClientMetadataDocument{
+				ClientID:     id,
+				RedirectURIs: []string{"https://client.example.com/cb", "http://localhost/cb"},
+			},
+			resolvedScopes:          []string{"openid", "profile"},
+			grantTypes:              []string{"authorization_code", "refresh_token"},
+			responseTypes:           []string{"code"},
+			tokenEndpointAuthMethod: defaultCIMDTokenEndpointAuthMethod,
+			allowedAudiences:        []string{"https://mcp.example.com"},
+		}))
+		require.NoError(t, s.UpsertDCRIssuedClient(ctx, built))
+
+		got, err := s.GetClient(ctx, id)
+		require.NoError(t, err)
+		assert.True(t, got.IsPublic())
+		assert.True(t, registration.DCRIssued(got))
+		assert.Equal(t, built.GetRedirectURIs(), got.GetRedirectURIs())
+		assert.ElementsMatch(t, built.GetGrantTypes(), got.GetGrantTypes())
+		assert.ElementsMatch(t, built.GetResponseTypes(), got.GetResponseTypes())
+		assert.ElementsMatch(t, built.GetScopes(), got.GetScopes())
+		assert.ElementsMatch(t, built.GetAudience(), got.GetAudience())
+		oidc, ok := got.(fosite.OpenIDConnectClient)
+		require.True(t, ok)
+		assert.Equal(t, oauthproto.TokenEndpointAuthMethodNone, oidc.GetTokenEndpointAuthMethod())
+		_, ok = registration.RegisteredLoopbackRedirectURI(got, "http://localhost:54321/cb")
+		assert.True(t, ok, "loopback dynamic-port matching must survive the round trip")
+	})
+}
+
+// TestRedisStorage_CIMDClientSessionRehydration is the issue #6187 scenario:
+// a session created for a CIMD-resolved client must survive rehydration, which
+// resolves the client through the bare RedisStorage row lookup rather than the
+// CIMD decorator. The decorator's write-through persistence is what makes that
+// row exist. The document server is shut down before rehydration to prove no
+// re-fetch is involved — the session survives even if the document has rotated
+// or disappeared since authorize time.
+//
+//nolint:paralleltest // parallel execution handled by withRedisStorage helper
+func TestRedisStorage_CIMDClientSessionRehydration(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s Storage, mr *miniredis.Miniredis) {
+		srv := serveCIMDDocWithFields(t, nil)
+		decorated, err := NewCIMDStorageDecorator(s, CIMDDecoratorConfig{
+			Enabled:           true,
+			CacheMaxSize:      10,
+			FallbackTTL:       time.Minute,
+			AllowHTTPLoopback: true,
+		})
+		require.NoError(t, err)
+		dec := decorated.(*CIMDStorageDecorator)
+
+		id := srv.URL + "/meta.json"
+		client, err := dec.fetchOrCached(ctx, id)
+		require.NoError(t, err)
+
+		// The persisted row must carry the anti-bloat TTL: unauthenticated
+		// authorize traffic can mint these rows, so they must never be
+		// permanent.
+		require.Positive(t, mr.TTL(redisTestKey(KeyTypeClient, id)),
+			"persisted CIMD client row must expire")
+
+		request := newSerializableRequester("req-cimd", client)
+		require.NoError(t, s.CreateAuthorizeCodeSession(ctx, "cimd-code", request))
+
+		srv.Close()
+
+		retrieved, err := s.GetAuthorizeCodeSession(ctx, "cimd-code", nil)
+		require.NoError(t, err,
+			"rehydration must find the persisted CIMD client without the decorator or a document re-fetch")
+		assert.Equal(t, id, retrieved.GetClient().GetID())
+	})
+}
+
+func newSerializableRequester(id string, client fosite.Client) fosite.Requester {
+	return &fosite.Request{
+		ID:                id,
+		RequestedAt:       time.Now(),
+		Client:            client,
+		RequestedScope:    fosite.Arguments{"openid", "profile"},
+		GrantedScope:      fosite.Arguments{"openid"},
+		RequestedAudience: fosite.Arguments{},
+		GrantedAudience:   fosite.Arguments{},
+		Form:              make(url.Values),
+		Session:           session.New("test-subject", "", "", session.UserClaims{}),
+	}
 }

@@ -34,10 +34,10 @@ func (*ClientCapacityError) Is(target error) bool {
 	return target == ErrClientCapacity
 }
 
-// newClientCapacityError builds a ClientCapacityError for the reached
+// NewClientCapacityError builds a ClientCapacityError for the reached
 // capacity from the oldest counted client's expiry. A past expiry yields a
 // zero RetryAfter.
-func newClientCapacityError(capacity int, oldestExpiry, now time.Time) *ClientCapacityError {
+func NewClientCapacityError(capacity int, oldestExpiry, now time.Time) *ClientCapacityError {
 	return &ClientCapacityError{Cap: capacity, RetryAfter: max(oldestExpiry.Sub(now), 0)}
 }
 
@@ -49,12 +49,12 @@ type DCRClientCounter interface {
 	CountDCRClients(ctx context.Context) (int64, error)
 }
 
-// countsTowardDCRCap reports whether client counts against the DCR client
+// CountsTowardDCRCap reports whether client counts against the DCR client
 // cap. That is every client carrying the registration.DCRIssued marker except
 // a CIMD client: the CIMD decorator persists its resolved clients with the
 // same marker so they expire, but they are not minted by /oauth/register and
 // are not counted. Operator-configured clients carry no marker.
-func countsTowardDCRCap(client fosite.Client) bool {
+func CountsTowardDCRCap(client fosite.Client) bool {
 	return registration.DCRIssued(client) && !oauthproto.IsClientIDMetadataDocumentURL(client.GetID())
 }
 

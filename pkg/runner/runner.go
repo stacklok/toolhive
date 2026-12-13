@@ -22,19 +22,24 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive-core/redisconn"
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	authserverrunner "github.com/stacklok/toolhive/pkg/authserver/runner"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
+	_ "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore" // registers Redis auth server storage
 	"github.com/stacklok/toolhive/pkg/client"
 	"github.com/stacklok/toolhive/pkg/config"
 	ct "github.com/stacklok/toolhive/pkg/container"
+	_ "github.com/stacklok/toolhive/pkg/container/builtin" // registers runtimes
 	rt "github.com/stacklok/toolhive/pkg/container/runtime"
 	"github.com/stacklok/toolhive/pkg/diagnostics"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/process"
+	"github.com/stacklok/toolhive/pkg/redisconfig/tlsload"
 	"github.com/stacklok/toolhive/pkg/runtime"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
@@ -42,6 +47,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/transport"
 	headerfwd "github.com/stacklok/toolhive/pkg/transport/middleware"
 	"github.com/stacklok/toolhive/pkg/transport/session"
+	sessionredis "github.com/stacklok/toolhive/pkg/transport/session/redisstore"
 	"github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/statuses"
 )
@@ -203,6 +209,15 @@ func (c *RunConfig) GetPort() int {
 	return c.Port
 }
 
+// GetAuditConfig returns the run's audit configuration, nil when audit is not
+// configured: the setting that adds the audit middleware to the chain. Other
+// middleware read it through types.MiddlewareRunner.GetConfig to write the audit
+// events they produce themselves to the same destination, under the same
+// event filter, as the audit middleware.
+func (c *RunConfig) GetAuditConfig() *audit.Config {
+	return c.AuditConfig
+}
+
 // parseProxyTimeout parses an optional Go duration string from RunConfig. An
 // empty string yields 0, which the proxy treats as "use the package default".
 // Negative durations and unparsable values are rejected.
@@ -253,6 +268,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	proxyReadTimeout, parseErr := parseProxyTimeout("proxy_read_timeout", r.Config.ProxyReadTimeout)
 	if parseErr != nil {
 		return parseErr
+	}
+
+	// Resolve the Redis session key prefix before the workload is deployed, so a
+	// runner that cannot scope its session keys refuses to start without having
+	// created the backend first.
+	sessionKeyPrefix, prefixErr := redisSessionKeyPrefix(r.Config)
+	if prefixErr != nil {
+		return prefixErr
 	}
 
 	// Create transport with runtime
@@ -535,6 +558,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			return fmt.Errorf("failed to set up workload: %w", err)
 		}
 		setupResult = result
+		transportConfig.IngressToken = setupResult.IngressToken
 
 		// Configure the transport with the setup results using options
 		transportOpts = append(transportOpts, transport.WithContainerName(setupResult.ContainerName))
@@ -547,20 +571,16 @@ func (r *Runner) Run(ctx context.Context) error {
 	// so sessions are shared across proxy replicas instead of being pod-local.
 	if r.Config.ScalingConfig != nil && r.Config.ScalingConfig.SessionRedis != nil {
 		redisCfg := r.Config.ScalingConfig.SessionRedis
-		keyPrefix := redisCfg.KeyPrefix
-		if keyPrefix == "" {
-			keyPrefix = "thv:proxy:session:"
-		}
-		tlsCfg, err := redisCfg.TLS.Load()
+		tlsCfg, err := tlsload.Load(redisCfg.TLS)
 		if err != nil {
 			return fmt.Errorf("redis session storage TLS configuration: %w", err)
 		}
-		storage, err := session.NewRedisStorage(ctx, redisconn.Config{
+		storage, err := sessionredis.NewRedisStorage(ctx, redisconn.Config{
 			Addr:     redisCfg.Address,
 			Password: os.Getenv(session.RedisPasswordEnvVar),
 			DB:       int(redisCfg.DB),
 			TLS:      tlsCfg,
-		}, keyPrefix, effectiveSessionTTL)
+		}, sessionKeyPrefix, effectiveSessionTTL)
 		if err != nil {
 			return fmt.Errorf("failed to create Redis session storage: %w", err)
 		}
@@ -568,7 +588,7 @@ func (r *Runner) Run(ctx context.Context) error {
 			"store", redisCfg.Address,
 			"address", redisCfg.Address,
 			"db", redisCfg.DB,
-			"key_prefix", keyPrefix,
+			"key_prefix", sessionKeyPrefix,
 		)
 		transportConfig.SessionStorage = storage
 	}
@@ -1297,9 +1317,13 @@ func waitForInitializeSuccess(
 
 	slog.Info("Waiting for MCP server to be ready", "endpoint", endpoint, "timeout", maxWaitTime)
 
-	// Create HTTP client with a reasonable timeout for requests
+	// Create HTTP client with a reasonable timeout for requests.
+	// Restrict redirects to the same host so a 3xx returned by a transparent
+	// proxy (which does not follow cross-host redirects itself) cannot steer
+	// the readiness probe onto another host.
 	httpClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:       10 * time.Second,
+		CheckRedirect: networking.SameHostRedirectPolicy(),
 	}
 
 	for {

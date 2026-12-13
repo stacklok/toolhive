@@ -720,7 +720,7 @@ func multiUpstreamProviders() (*mockIDPProvider, *mockIDPProvider, []NamedUpstre
 
 	upstreams := []NamedUpstream{
 		{Name: "provider-1", Provider: mockProvider1},
-		{Name: "provider-2", Provider: mockProvider2},
+		{Name: "provider-2", Provider: mockProvider2, CallbackRoute: CallbackPath + "/provider-2"},
 	}
 	return mockProvider1, mockProvider2, upstreams
 }
@@ -806,11 +806,39 @@ func bindConnectPending(
 
 // newCallbackRequest builds GET /oauth/callback?<query> carrying cookies.
 func newCallbackRequest(query string, cookies ...*http.Cookie) *http.Request {
-	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?"+query, nil)
+	return newCallbackRequestAt(CallbackPath, query, cookies...)
+}
+
+// newCallbackRequestAt builds GET <route>?<query> carrying cookies.
+func newCallbackRequestAt(route, query string, cookies ...*http.Cookie) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, route+"?"+query, nil)
 	for _, c := range cookies {
 		req.AddCookie(c)
 	}
 	return req
+}
+
+// perUpstreamRoute is the default callback route of the upstream at index i:
+// CallbackPath for the first and CallbackPath+"/{name}" for every later one.
+func perUpstreamRoute(i int, name string) string {
+	if i == 0 {
+		return CallbackPath
+	}
+	return CallbackPath + "/" + name
+}
+
+// newLegCallbackRequest builds the callback request for a leg sent to the
+// upstream named name: GET <route>?<query>, where route is that upstream's
+// callback route on h, the one an honest upstream returns the browser to.
+func newLegCallbackRequest(t *testing.T, h *Handler, name, query string, cookies ...*http.Cookie) *http.Request {
+	t.Helper()
+	for i := range h.upstreams {
+		if h.upstreams[i].Name == name {
+			return newCallbackRequestAt(h.upstreams[i].callbackRoute(), query, cookies...)
+		}
+	}
+	require.Failf(t, "unknown upstream", "no upstream named %q", name)
+	return nil
 }
 
 // bindingCookieFrom returns the browser-binding cookie that a redirect to an

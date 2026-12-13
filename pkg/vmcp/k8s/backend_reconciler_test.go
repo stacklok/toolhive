@@ -44,6 +44,7 @@ func (*mockDiscoverer) ListWorkloadsInGroup(_ context.Context, _ string) ([]work
 type mockRegistry struct {
 	upsertedBackends []vmcp.Backend
 	removedIDs       []string
+	reservedIDs      []string
 	version          uint64
 }
 
@@ -66,6 +67,22 @@ func (m *mockRegistry) Remove(backendID string) error {
 	}
 
 	return nil
+}
+
+func (m *mockRegistry) Reserve(backendID string) error {
+	m.reservedIDs = append(m.reservedIDs, backendID)
+	m.version++
+	for i, backend := range m.upsertedBackends {
+		if backend.ID == backendID {
+			m.upsertedBackends = append(m.upsertedBackends[:i], m.upsertedBackends[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func (m *mockRegistry) ReservedIDs() []string {
+	return m.reservedIDs
 }
 
 func (m *mockRegistry) Version() uint64 {
@@ -247,7 +264,9 @@ func TestReconcile_Deleted(t *testing.T) {
 	assert.Equal(t, "deleted-server", mockReg.removedIDs[0])
 }
 
-// TestReconcile_AuthFailure tests that nil backend (auth failed) removes from registry
+// TestReconcile_AuthFailure tests that a nil backend (auth failed, no URL)
+// is reserved rather than removed: the group member is not routable, but its
+// ID stays known so a composite step naming it is not resolved elsewhere.
 func TestReconcile_AuthFailure(t *testing.T) {
 	t.Parallel()
 
@@ -288,8 +307,8 @@ func TestReconcile_AuthFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
 	assert.Len(t, mockReg.upsertedBackends, 0, "Backend should NOT be upserted (auth failed)")
-	assert.Len(t, mockReg.removedIDs, 1, "Backend should be removed from registry")
-	assert.Equal(t, "test-server", mockReg.removedIDs[0])
+	assert.Empty(t, mockReg.removedIDs, "A group member must be reserved, not removed")
+	assert.Equal(t, []string{"test-server"}, mockReg.reservedIDs)
 }
 
 // TestReconcile_MCPRemoteProxy_Success tests successful MCPRemoteProxy reconciliation
@@ -338,7 +357,8 @@ func TestReconcile_MCPRemoteProxy_Success(t *testing.T) {
 	assert.Equal(t, "test-proxy", mockReg.upsertedBackends[0].ID)
 }
 
-// TestReconcile_ConversionError tests that conversion errors remove backend from registry
+// TestReconcile_ConversionError tests that a conversion error reserves the
+// group member's ID instead of removing it
 func TestReconcile_ConversionError(t *testing.T) {
 	t.Parallel()
 
@@ -380,8 +400,51 @@ func TestReconcile_ConversionError(t *testing.T) {
 	assert.Contains(t, err.Error(), "conversion failed")
 	assert.Equal(t, ctrl.Result{}, result)
 	assert.Len(t, mockReg.upsertedBackends, 0, "Backend should NOT be upserted")
-	assert.Len(t, mockReg.removedIDs, 1, "Backend should be removed from registry")
-	assert.Equal(t, "test-server", mockReg.removedIDs[0])
+	assert.Empty(t, mockReg.removedIDs, "A group member must be reserved, not removed")
+	assert.Equal(t, []string{"test-server"}, mockReg.reservedIDs)
+}
+
+// removeOnlyRegistry hides mockRegistry's Reserve and ReservedIDs, standing in
+// for a DynamicRegistry implementation that has no reservations.
+type removeOnlyRegistry struct {
+	vmcp.DynamicRegistry
+}
+
+// TestReconcile_NilBackendWithoutReservations tests that a registry that is
+// not a vmcp.ReservingRegistry gets the member removed, as before reservations.
+func TestReconcile_NilBackendWithoutReservations(t *testing.T) {
+	t.Parallel()
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, mcpv1beta1.AddToScheme(scheme))
+
+	mcpServer := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-server",
+			Namespace: "default",
+		},
+		Spec: mcpv1beta1.MCPServerSpec{
+			GroupRef: &mcpv1beta1.MCPGroupRef{Name: "test-group"},
+		},
+	}
+
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(mcpServer).
+		Build()
+
+	mockReg := &mockRegistry{}
+	reconciler := newTestReconciler(k8sClient, "default", "test-group",
+		removeOnlyRegistry{mockReg}, &mockDiscoverer{})
+
+	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Name: "test-server", Namespace: "default"},
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+	assert.Equal(t, []string{"test-server"}, mockReg.removedIDs)
+	assert.Empty(t, mockReg.reservedIDs)
 }
 
 // TestSetupWithManager_RegistersWatches tests that the reconciler has SetupWithManager method

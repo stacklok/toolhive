@@ -4,11 +4,8 @@
 package storage
 
 import (
-	"context"
 	"crypto/rsa"
-	"log/slog"
 	"math/big"
-	"sync"
 	"testing"
 
 	"github.com/go-jose/go-jose/v4"
@@ -18,6 +15,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver/internal/spiffetest"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/authserver/storage/internal/logtest"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -293,7 +291,7 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 
 					got, err := s.GetClient(ctx, id)
 					require.NoError(t, err)
-					assert.Equal(t, tt.wantReserved, isReservedPlaceholder(got), "reserved kind of the stored row")
+					assert.Equal(t, tt.wantReserved, IsReservedPlaceholder(got), "reserved kind of the stored row")
 					assert.Equal(t, tt.wantPublic, got.IsPublic())
 					assert.Equal(t, tt.wantDCR, registration.DCRIssued(got))
 					if tt.wantScopes != nil {
@@ -312,10 +310,10 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 						require.Error(t, registration.SHA256Hasher.Compare(ctx, got.GetHashedSecret(), []byte(tt.wantOldGone)))
 					}
 					if tt.wantReserved {
-						rc, ok := got.(resourceScopedClient)
+						rc, ok := got.(ResourceScopedClient)
 						require.True(t, ok)
 						assert.ElementsMatch(t, tt.wantResources, rc.Resources())
-						ic, ok := got.(spiffeIdentityClient)
+						ic, ok := got.(SPIFFEIdentityClient)
 						require.True(t, ok)
 						assert.Equal(t, tt.wantIdentity, ic.IdentityFingerprint())
 					}
@@ -323,71 +321,6 @@ func TestReconcileConfiguredClient_SharedBehaviour(t *testing.T) {
 			}
 		})
 	}
-}
-
-// capturedLogs records slog output for assertions.
-type capturedLogs struct {
-	mu      sync.Mutex
-	records []slog.Record
-}
-
-func (*capturedLogs) Enabled(context.Context, slog.Level) bool { return true }
-func (c *capturedLogs) WithAttrs([]slog.Attr) slog.Handler     { return c }
-func (c *capturedLogs) WithGroup(string) slog.Handler          { return c }
-
-func (c *capturedLogs) Handle(_ context.Context, r slog.Record) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.records = append(c.records, r)
-	return nil
-}
-
-// recordsAt returns the attributes of every record at the given level.
-func (c *capturedLogs) recordsAt(level slog.Level) []map[string]any {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []map[string]any
-	for _, r := range c.records {
-		if r.Level != level {
-			continue
-		}
-		attrs := map[string]any{}
-		r.Attrs(func(a slog.Attr) bool {
-			attrs[a.Key] = a.Value.Any()
-			return true
-		})
-		out = append(out, attrs)
-	}
-	return out
-}
-
-// warnsFor returns the attributes of every WARN record keyed on clientID.
-func (c *capturedLogs) warnsFor(clientID string) []map[string]any {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []map[string]any
-	for _, r := range c.records {
-		attrs := map[string]any{}
-		r.Attrs(func(a slog.Attr) bool {
-			attrs[a.Key] = a.Value.Any()
-			return true
-		})
-		if r.Level == slog.LevelWarn && attrs["client_id"] == clientID {
-			out = append(out, attrs)
-		}
-	}
-	return out
-}
-
-// captureSlog swaps slog's global default for a recorder until the test ends.
-// Tests using it must not call t.Parallel, since the default is process-wide.
-func captureSlog(t *testing.T) *capturedLogs {
-	t.Helper()
-	prev := slog.Default()
-	logs := &capturedLogs{}
-	slog.SetDefault(slog.New(logs))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-	return logs
 }
 
 // TestReconcileConfiguredClient_PolicyChangeWarning deliberately does not run
@@ -439,11 +372,11 @@ func TestReconcileConfiguredClient_PolicyChangeWarning(t *testing.T) {
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
 					testDelegateClient(t, id, tt.oldSecret, tt.oldScopes, tt.oldAudience)))
 
-				logs := captureSlog(t)
+				logs := logtest.Capture(t)
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
 					testDelegateClient(t, id, tt.newSecret, tt.newScopes, tt.newAudience)))
 
-				warns := logs.warnsFor(id)
+				warns := logs.WarnsFor(id)
 				require.Len(t, warns, tt.wantWarns)
 				if tt.wantWarns == 0 {
 					return
@@ -557,10 +490,10 @@ func TestReconcileConfiguredClient_ClientMetadataChangeWarning(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(), oldClient))
 
-				logs := captureSlog(t)
+				logs := logtest.Capture(t)
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(), newClient))
 
-				warns := logs.warnsFor(id)
+				warns := logs.WarnsFor(id)
 				require.Len(t, warns, tt.wantWarns)
 				for _, key := range tt.wantKeys {
 					assert.Contains(t, warns[0], key)
@@ -571,7 +504,7 @@ func TestReconcileConfiguredClient_ClientMetadataChangeWarning(t *testing.T) {
 
 				stored, err := s.GetClient(t.Context(), id)
 				require.NoError(t, err)
-				assert.Equal(t, fingerprintOfClient(newClient), fingerprintOfClient(stored))
+				assert.Equal(t, FingerprintOfClient(newClient), FingerprintOfClient(stored))
 			})
 		}
 	}
@@ -620,11 +553,11 @@ func TestReconcileConfiguredClient_PlaceholderReplacementWarning(t *testing.T) {
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
 					testPlaceholder(t, id, tt.oldIdentity, tt.oldScopes, tt.oldResources)))
 
-				logs := captureSlog(t)
+				logs := logtest.Capture(t)
 				require.NoError(t, s.ReconcileConfiguredClient(t.Context(),
 					testPlaceholder(t, id, tt.newIdentity, tt.newScopes, tt.newResources)))
 
-				warns := logs.warnsFor(id)
+				warns := logs.WarnsFor(id)
 				require.Len(t, warns, 1)
 				assert.Equal(t, tt.oldScopes, warns[0]["old_scopes"])
 				assert.Equal(t, tt.newScopes, warns[0]["new_scopes"])

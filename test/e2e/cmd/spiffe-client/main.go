@@ -35,7 +35,15 @@ import (
 	spiffeauth "github.com/stacklok/toolhive/pkg/authserver/spiffe"
 )
 
-const requestTimeout = 30 * time.Second
+const (
+	methodX509 = "x509"
+	methodJWT  = "jwt"
+	// methodNone sends the form with no client certificate and no client
+	// assertion, to test requests from an unauthenticated caller.
+	methodNone = "none"
+
+	requestTimeout = 30 * time.Second
+)
 
 // jwtSVIDSignatureAlgorithms are the algorithms go-spiffe accepts for JWT-SVIDs.
 var jwtSVIDSignatureAlgorithms = []jose.SignatureAlgorithm{
@@ -72,6 +80,8 @@ func run(args []string, stdout io.Writer) error {
 		return token(args[1:], stdout)
 	case "forged-token":
 		return forgedToken(args[1:], stdout)
+	case "exchange":
+		return exchange(args[1:], stdout)
 	default:
 		return errors.New("unknown command")
 	}
@@ -168,21 +178,11 @@ func token(args []string, stdout io.Writer) error {
 		return err
 	}
 
-	if *method != "x509" && *method != "jwt" {
+	if *method != methodX509 && *method != methodJWT {
 		return errors.New("token method must be x509 or jwt")
 	}
-	switch *method {
-	case "x509":
-		if err := configureX509Client(ctx, client, *socket); err != nil {
-			return err
-		}
-	case "jwt":
-		assertion, err := fetchJWTAssertion(ctx, *socket, *issuer)
-		if err != nil {
-			return err
-		}
-		form.Set("client_assertion_type", spiffeauth.SPIFFEJWTAssertionType)
-		form.Set("client_assertion", assertion)
+	if err := applyClientAuth(ctx, client, form, *method, *socket, *issuer); err != nil {
+		return err
 	}
 
 	return requestAndPrintToken(ctx, client, *issuer, *method, form, stdout)
@@ -208,7 +208,7 @@ func forgedToken(args []string, stdout io.Writer) error {
 	if flags.NArg() != 0 || !validIssuer(*issuer) || anyBlank(*clientID, *resource, *scope, *serverCAFile) {
 		return errors.New("forged-token requires all flags with a valid HTTPS issuer URL")
 	}
-	if *method != "x509" && *method != "jwt" {
+	if *method != methodX509 && *method != methodJWT {
 		return errors.New("forged-token method must be x509 or jwt")
 	}
 	id, err := spiffeid.FromString(*rawSPIFFEID)
@@ -228,7 +228,7 @@ func forgedToken(args []string, stdout io.Writer) error {
 		return err
 	}
 	switch *method {
-	case "x509":
+	case methodX509:
 		certificate, err := selfSignedX509SVID(id, key)
 		if err != nil {
 			return err
@@ -238,7 +238,7 @@ func forgedToken(args []string, stdout io.Writer) error {
 		// CAs, and this one never is.
 		client.Transport.(*http.Transport).TLSClientConfig.GetClientCertificate =
 			func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return certificate, nil }
-	case "jwt":
+	case methodJWT:
 		assertion, err := forgedJWTSVID(id, *issuer, *keyID, key)
 		if err != nil {
 			return err
@@ -302,6 +302,95 @@ func forgedJWTSVID(id spiffeid.ID, issuer, keyID string, key *ecdsa.PrivateKey) 
 	}).Serialize()
 }
 
+type exchangeOutput struct {
+	Status int    `json:"status"`
+	Body   string `json:"body"`
+}
+
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(value string) error {
+	*l = append(*l, value)
+	return nil
+}
+
+// exchange sends an RFC 8693 token exchange request and prints the HTTP
+// status and raw response body as JSON, so callers can inspect rejections as
+// well as issued tokens. It exits successfully for any HTTP response.
+func exchange(args []string, stdout io.Writer) error {
+	flags := flag.NewFlagSet("exchange", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	method := flags.String("method", "", "client authentication: x509, jwt or none")
+	socket := flags.String("socket", "", "SPIFFE Workload API Unix socket URL")
+	issuer := flags.String("issuer", "", "authorization server HTTPS issuer")
+	clientID := flags.String("client-id", "", "OAuth client ID")
+	subjectToken := flags.String("subject-token", "", "subject token")
+	subjectTokenType := flags.String("subject-token-type", "", "subject token type URN")
+	actorToken := flags.String("actor-token", "", "optional actor token")
+	scope := flags.String("scope", "", "optional OAuth scope")
+	serverCAFile := flags.String("server-ca-file", "", "authorization server public CA PEM file")
+	var resources, audiences stringList
+	flags.Var(&resources, "resource", "OAuth resource indicator (repeatable)")
+	flags.Var(&audiences, "audience", "OAuth audience (repeatable)")
+	if err := flags.Parse(args); err != nil {
+		return errors.New("invalid exchange arguments")
+	}
+	if *method != methodX509 && *method != methodJWT && *method != methodNone {
+		return errors.New("exchange method must be x509, jwt or none")
+	}
+	needsSocket := *method == methodX509 || *method == methodJWT
+	if flags.NArg() != 0 || !validIssuer(*issuer) || (needsSocket && !validSocket(*socket)) ||
+		anyBlank(*clientID, *subjectToken, *subjectTokenType, *serverCAFile) {
+		return errors.New("exchange requires issuer, client-id, subject-token, subject-token-type and server-ca-file")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+	form := exchangeForm(*clientID, *subjectToken, *subjectTokenType, *actorToken, *scope, resources, audiences)
+	client, err := tokenHTTPClient(*serverCAFile)
+	if err != nil {
+		return err
+	}
+	if err := applyClientAuth(ctx, client, form, *method, *socket, *issuer); err != nil {
+		return err
+	}
+
+	status, body, err := postForm(ctx, client, strings.TrimRight(*issuer, "/")+"/oauth/token", form)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(stdout).Encode(exchangeOutput{Status: status, Body: string(body)})
+}
+
+// exchangeForm builds the RFC 8693 request form. Optional members are added
+// only when set.
+func exchangeForm(
+	clientID, subjectToken, subjectTokenType, actorToken, scope string, resources, audiences []string,
+) url.Values {
+	form := url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"client_id":          {clientID},
+		"subject_token":      {subjectToken},
+		"subject_token_type": {subjectTokenType},
+	}
+	if len(resources) > 0 {
+		form["resource"] = resources
+	}
+	if len(audiences) > 0 {
+		form["audience"] = audiences
+	}
+	if scope != "" {
+		form.Set("scope", scope)
+	}
+	if actorToken != "" {
+		form.Set("actor_token", actorToken)
+		form.Set("actor_token_type", "urn:ietf:params:oauth:token-type:access_token")
+	}
+	return form
+}
+
 func clientCredentialsForm(clientID, resource, scope string) url.Values {
 	return url.Values{
 		"grant_type": {"client_credentials"},
@@ -324,6 +413,28 @@ func requestAndPrintToken(
 	}
 	_, err = fmt.Fprintln(stdout, accessToken)
 	return err
+}
+
+// applyClientAuth attaches the SPIFFE credential for method to the client or
+// form. The none method adds nothing. Call it before the client's first
+// request: a pooled connection opened without the certificate would be reused.
+func applyClientAuth(ctx context.Context, client *http.Client, form url.Values, method, socket, issuer string) error {
+	switch method {
+	case methodX509:
+		return configureX509Client(ctx, client, socket)
+	case methodJWT:
+		assertion, err := fetchJWTAssertion(ctx, socket, issuer)
+		if err != nil {
+			return err
+		}
+		form.Set("client_assertion_type", spiffeauth.SPIFFEJWTAssertionType)
+		form.Set("client_assertion", assertion)
+		return nil
+	case methodNone:
+		return nil
+	default:
+		return errors.New("method must be x509, jwt or none")
+	}
 }
 
 func configureX509Client(ctx context.Context, client *http.Client, socket string) error {
@@ -419,33 +530,49 @@ func discoverTokenEndpoint(ctx context.Context, client *http.Client, issuer, aut
 }
 
 func requestToken(ctx context.Context, client *http.Client, endpoint string, form url.Values) (string, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	status, body, err := postForm(ctx, client, endpoint, form)
 	if err != nil {
-		return "", fmt.Errorf("create token request: %w", err)
+		return "", err
 	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := client.Do(request)
-	if err != nil {
-		return "", fmt.Errorf("submit token request: %w", err)
-	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return "", fmt.Errorf("token endpoint returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+	if status != http.StatusOK {
+		if len(body) > 4096 {
+			body = body[:4096]
+		}
+		return "", fmt.Errorf("token endpoint returned HTTP %d: %s", status, strings.TrimSpace(string(body)))
 	}
 
 	var payload struct {
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return "", errors.New("decode token response")
 	}
 	if payload.AccessToken == "" {
 		return "", errors.New("token response did not include an access token")
 	}
 	return payload.AccessToken, nil
+}
+
+// postForm posts form to the token endpoint and returns the HTTP status and
+// body of whatever response comes back.
+func postForm(ctx context.Context, client *http.Client, endpoint string, form url.Values) (int, []byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, nil, fmt.Errorf("create token request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, nil, fmt.Errorf("submit token request: %w", err)
+	}
+	defer func() {
+		_ = response.Body.Close()
+	}()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("read token response: %w", err)
+	}
+	return response.StatusCode, body, nil
 }
 
 func anyBlank(values ...string) bool {

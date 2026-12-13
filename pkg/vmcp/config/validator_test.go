@@ -1713,6 +1713,34 @@ func TestValidateAuthServerIntegration(t *testing.T) {
 			errMsg:  "not found in auth server upstreams",
 		},
 		{
+			name: "upstream_callback_route_with_trailing_slash",
+			cfg: &Config{
+				IncomingAuth: &IncomingAuthConfig{
+					Type: IncomingAuthTypeOIDC,
+					OIDC: &OIDCConfig{
+						Issuer:   "http://localhost:9090",
+						Audience: "https://my-vmcp",
+					},
+				},
+				OutgoingAuth: &OutgoingAuthConfig{
+					Source: "inline",
+				},
+			},
+			rc: &authserver.RunConfig{
+				Issuer: "http://localhost:9090",
+				Upstreams: []authserver.UpstreamRunConfig{
+					{Name: "corp", Type: authserver.UpstreamProviderTypeOIDC},
+					{Name: "github", Type: authserver.UpstreamProviderTypeOAuth2,
+						OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
+							RedirectURI: "http://localhost:9090/oauth/callback/github/",
+						}},
+				},
+				AllowedAudiences: []string{"https://my-vmcp"},
+			},
+			wantErr: true,
+			errMsg:  `upstream "github": the redirect URI`,
+		},
+		{
 			name: "valid_mode_b_config",
 			cfg: &Config{
 				IncomingAuth: &IncomingAuthConfig{

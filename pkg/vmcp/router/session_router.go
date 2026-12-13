@@ -82,34 +82,97 @@ func compileResourceTemplates(rt *vmcp.RoutingTable) []compiledResourceTemplate 
 // filtering (compositetools.isToolStepAccessible) and per-step annotation
 // resolution (core.stepAnnotationResolver), so the two paths cannot drift.
 //
-// rt may be nil (returns "", false). Resolution order mirrors ResolveToolName:
-//  1. Exact key: the resolved/conflict-resolved name stored in rt.Tools.
-//  2. Dot convention "{workloadID}.{originalCapabilityName}": workload IDs
-//     are Kubernetes resource names (no dots), so the first dot separates the
-//     workload ID from the original backend capability name. A leading dot
-//     (dotIdx == 0) is rejected so an empty workload ID never matches.
+// rt may be nil (returns "", false). A reference is first checked for the dot
+// convention "{workloadID}.{originalCapabilityName}": the longest part of it
+// that precedes a dot and is a known workload (rt.WorkloadIDs, or the workload
+// of any target in rt.Tools) is the named workload. Every dot is tried because
+// CLI workload names may contain dots; a leading dot never yields a workload.
+//
+//  1. No known workload: the reference must be an exact key, the
+//     resolved/conflict-resolved name stored in rt.Tools (e.g.
+//     "my-backend_echo" under the prefix strategy).
+//  2. A known workload: the reference resolves only to that workload's tools,
+//     either an exact key it owns (the prefix strategy with a "{workload}."
+//     format advertises such names) or the one tool whose original capability
+//     name follows the workload's dot. An exact key owned by any other backend
+//     is never returned, even when the named workload has no routing entries
+//     (it is unhealthy, or a configured member that is not registered), so a
+//     backend cannot take a step meant for another one by advertising a tool
+//     literally named "{otherWorkload}.{tool}". Only the longest workload
+//     counts, whatever its health: with workloads "my" and "my.server",
+//     "my.server.tool" always means my.server's "tool" and never a tool of
+//     "my" named "server.tool".
 func ResolveToolRef(rt *vmcp.RoutingTable, stepTool string) (resolvedName string, ok bool) {
 	if rt == nil || rt.Tools == nil || stepTool == "" {
 		return "", false
 	}
 
-	// Fast path: exact key match.
-	if _, exists := rt.Tools[stepTool]; exists {
+	workload, capName := namedWorkload(rt, stepTool)
+	if workload == "" {
+		if _, exists := rt.Tools[stepTool]; exists {
+			return stepTool, true
+		}
+		return "", false
+	}
+
+	if target, exists := rt.Tools[stepTool]; exists && target.WorkloadID == workload {
 		return stepTool, true
 	}
 
-	// Fallback: dot convention "{workloadID}.{toolName}".
-	if dotIdx := strings.Index(stepTool, "."); dotIdx > 0 {
-		workloadID := stepTool[:dotIdx]
-		capName := stepTool[dotIdx+1:]
-		for resolvedName, target := range rt.Tools {
-			if target.WorkloadID == workloadID && target.GetBackendCapabilityName(resolvedName) == capName {
-				return resolvedName, true
-			}
+	match := ""
+	for name, target := range rt.Tools {
+		if target.WorkloadID != workload || target.GetBackendCapabilityName(name) != capName {
+			continue
+		}
+		if match != "" {
+			// Two candidates: the reference is ambiguous, refuse it.
+			return "", false
+		}
+		match = name
+	}
+	return match, match != ""
+}
+
+// PassedOverKeyOwner reports the workload owning the routing key stepTool when
+// ResolveToolRef refuses that exact key because stepTool names a different
+// known workload (named), so a caller can say why a step lost the key.
+func PassedOverKeyOwner(rt *vmcp.RoutingTable, stepTool string) (owner, named string, ok bool) {
+	if rt == nil {
+		return "", "", false
+	}
+	target, exists := rt.Tools[stepTool]
+	if !exists || target == nil {
+		return "", "", false
+	}
+	named, _ = namedWorkload(rt, stepTool)
+	if named == "" || named == target.WorkloadID {
+		return "", "", false
+	}
+	return target.WorkloadID, named, true
+}
+
+// namedWorkload returns the longest known workload that stepTool names before
+// one of its dots, and the capability name that follows that dot.
+func namedWorkload(rt *vmcp.RoutingTable, stepTool string) (workload, capName string) {
+	for i := strings.LastIndexByte(stepTool, '.'); i > 0; i = strings.LastIndexByte(stepTool[:i], '.') {
+		if isKnownWorkload(rt, stepTool[:i]) {
+			return stepTool[:i], stepTool[i+1:]
 		}
 	}
+	return "", ""
+}
 
-	return "", false
+// isKnownWorkload reports whether id is a workload in rt's aggregated view.
+func isKnownWorkload(rt *vmcp.RoutingTable, id string) bool {
+	if _, ok := rt.WorkloadIDs[id]; ok {
+		return true
+	}
+	for _, target := range rt.Tools {
+		if target.WorkloadID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // RouteTool resolves a tool name to its backend target using the session's
@@ -130,6 +193,8 @@ func ResolveToolRef(rt *vmcp.RoutingTable, stepTool string) (resolvedName string
 // The dot convention is necessary because composite workflow steps reference
 // tools by their pre-conflict-resolution name (e.g. "my-backend.echo"), while
 // the routing table may store them under a prefixed key ("my-backend_echo").
+// When a part before a dot names a known workload, only the longest such
+// workload's tools are considered (see ResolveToolRef).
 func (r *sessionRouter) RouteTool(_ context.Context, toolName string) (*vmcp.BackendTarget, error) {
 	resolvedName, ok := ResolveToolRef(r.routingTable, toolName)
 	if !ok {
@@ -138,12 +203,12 @@ func (r *sessionRouter) RouteTool(_ context.Context, toolName string) (*vmcp.Bac
 	return r.routingTable.Tools[resolvedName], nil
 }
 
-// ResolveToolName returns the routing table key (conflict-resolved name) for
-// toolName via ResolveToolRef. If toolName is an exact key it is returned
-// unchanged. If it uses the dot convention "{workloadID}.{originalCapabilityName}",
-// the matching routing table key is returned. Falls back to returning toolName
-// unchanged when the routing table is absent or the name cannot be resolved
-// (pass-through semantics, consistent with the Router interface contract).
+// ResolveToolName returns the routing table key (conflict-resolved name) that
+// ResolveToolRef resolves toolName to. An exact key is returned only when
+// ResolveToolRef accepts it: a key owned by another backend than the workload
+// toolName names is not. Falls back to returning toolName unchanged when the
+// routing table is absent or the name cannot be resolved (pass-through
+// semantics, consistent with the Router interface contract).
 func (r *sessionRouter) ResolveToolName(_ context.Context, toolName string) string {
 	if n, ok := ResolveToolRef(r.routingTable, toolName); ok {
 		return n

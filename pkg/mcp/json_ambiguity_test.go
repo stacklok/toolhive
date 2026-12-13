@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -47,6 +48,75 @@ func TestHasAmbiguousJSONMembers(t *testing.T) {
 			assert.Equal(t, tt.ambiguous, HasAmbiguousJSONMembers([]byte(tt.body)))
 		})
 	}
+}
+
+func TestArgumentsHaveInexactNumber(t *testing.T) {
+	t.Parallel()
+
+	// Positional forms of 1e308 and 5e-324: long, but each reads back unchanged.
+	largestPositional := "1" + strings.Repeat("0", 308)
+	smallestPositional := "0." + strings.Repeat("0", 323) + "5"
+
+	tests := []struct {
+		name    string
+		params  string
+		inexact bool
+	}{
+		{name: "2^53 is exact", params: `{"arguments":{"n":9007199254740992}}`},
+		{name: "2^53+1 rounds", params: `{"arguments":{"n":9007199254740993}}`, inexact: true},
+		{name: "negative 2^53 is exact", params: `{"arguments":{"n":-9007199254740992}}`},
+		{name: "negative 2^53+1 rounds", params: `{"arguments":{"n":-9007199254740993}}`, inexact: true},
+		{name: "decimal 0.1 round-trips", params: `{"arguments":{"n":0.1}}`},
+		{name: "exponent form", params: `{"arguments":{"n":1e2}}`},
+		{name: "integer with zero fraction", params: `{"arguments":{"n":9007199254740992.000}}`},
+		{name: "trailing zero fraction", params: `{"arguments":{"n":1.0}}`},
+		{name: "fraction beyond float64 precision", params: `{"arguments":{"n":0.10000000000000000001}}`, inexact: true},
+		{name: "exponent form of 2^53+1", params: `{"arguments":{"n":9.007199254740993e15}}`, inexact: true},
+		{name: "zeros in every form", params: `{"arguments":{"a":0,"b":-0,"c":0.000,"d":0e999999999}}`},
+		{name: "underflow to zero", params: `{"arguments":{"n":1e-999999999}}`, inexact: true},
+		{name: "overflow", params: `{"arguments":{"n":1e999999999}}`, inexact: true},
+		{name: "smallest subnormal round-trips", params: `{"arguments":{"n":5e-324}}`},
+		{name: "subnormal beyond precision", params: `{"arguments":{"n":4.9406564584124654e-324}}`, inexact: true},
+		{name: "largest float64 round-trips", params: `{"arguments":{"n":1.7976931348623157e308}}`},
+		{name: "1e308 written out", params: `{"arguments":{"n":` + largestPositional + `}}`},
+		{name: "5e-324 written out", params: `{"arguments":{"n":` + smallestPositional + `}}`},
+		{
+			name:    "literal over the length bound",
+			params:  `{"arguments":{"n":1.` + strings.Repeat("0", maxExactNumberLiteral) + `}}`,
+			inexact: true,
+		},
+		{name: "nested in arrays and objects", params: `{"arguments":{"a":[1,{"b":[2,{"c":9007199254740993}]}]}}`, inexact: true},
+		{name: "outside arguments", params: `{"name":"t","arguments":{},"_meta":{"progressToken":9007199254740993}}`},
+		{name: "no arguments member", params: `{"uri":"file:///a","n":9007199254740993}`},
+		{name: "case-variant member is not arguments", params: `{"Arguments":{"n":9007199254740993}}`},
+		{name: "large integer as string", params: `{"arguments":{"n":"9007199254740993"}}`},
+		{name: "numeric member name", params: `{"arguments":{"9007199254740993":1}}`},
+		{name: "no numbers", params: `{"name":"weather","arguments":{"city":"Paris"}}`},
+		{name: "params not an object", params: `[9007199254740993]`},
+		{name: "empty input", params: ``},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.inexact, ArgumentsHaveInexactNumber([]byte(tt.params)))
+		})
+	}
+}
+
+// TestArgumentsHaveInexactNumberLongLiteralIsCheap pins the CPU bound: compared
+// exactly as a big.Rat, a 1 followed by three million zeros costs several
+// seconds, so it must be refused on its length alone.
+func TestArgumentsHaveInexactNumberLongLiteralIsCheap(t *testing.T) {
+	t.Parallel()
+
+	params := []byte(`{"arguments":{"n":1.` + strings.Repeat("0", 3_000_000) + `}}`)
+	start := time.Now()
+	inexact := ArgumentsHaveInexactNumber(params)
+	elapsed := time.Since(start)
+
+	assert.True(t, inexact)
+	assert.Less(t, elapsed, time.Second, "a long literal must be decided without an exact comparison")
 }
 
 func TestFoldJSONMemberNameMatchesEqualFold(t *testing.T) {

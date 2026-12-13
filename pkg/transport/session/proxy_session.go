@@ -6,25 +6,21 @@ package session
 import (
 	"sync"
 	"time"
+
+	sessiontypes "github.com/stacklok/toolhive/pkg/transport/session/types"
 )
 
-// SessionType represents the type of session
+// SessionType is sessiontypes.SessionType.
 //
 //revive:disable-next-line:exported
-type SessionType string
+type SessionType = sessiontypes.SessionType
 
+// Re-exported from sessiontypes.
 const (
-	// SessionTypeMCP represents a standard MCP session
-	SessionTypeMCP SessionType = "mcp"
-	// SessionTypeSSE represents an SSE (Server-Sent Events) session
-	SessionTypeSSE SessionType = "sse"
-	// SessionTypeStreamable represents a streamable HTTP session
-	SessionTypeStreamable SessionType = "streamable"
-)
-
-const (
-	// DefaultSessionTTL is the default time-to-live for sessions (2 hours)
-	DefaultSessionTTL = 2 * time.Hour
+	SessionTypeMCP        = sessiontypes.SessionTypeMCP
+	SessionTypeSSE        = sessiontypes.SessionTypeSSE
+	SessionTypeStreamable = sessiontypes.SessionTypeStreamable
+	DefaultSessionTTL     = sessiontypes.DefaultSessionTTL
 )
 
 // ProxySession implements the Session interface for proxy sessions.

@@ -24,7 +24,9 @@ const TokenSessionIDKey = "tsid"
 // with upstream credentials" — states that are otherwise indistinguishable, as
 // both leave Identity.UpstreamTokens nil. pkg/authz/authorizers/cedar reads it
 // to decide whether request-token claims may drive policy. The RFC 8693
-// delegation grant needs no marker: its "act" claim already says so.
+// delegation grant needs no marker when it writes an "act" claim, since that
+// says so. A workload exchanging its own token has no one to act for and gets no
+// "act" hop, so the exchange copies the marker from the subject token instead.
 //
 // The name is collision-resistant per RFC 7519 Section 4.2, so a JWT from
 // another issuer the deployment trusts cannot assert it by accident. It is a

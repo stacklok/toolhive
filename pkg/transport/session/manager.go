@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	sessiontypes "github.com/stacklok/toolhive/pkg/transport/session/types"
 )
 
 const (
@@ -20,20 +22,8 @@ const (
 	cleanupOperationTimeout = 30 * time.Second
 )
 
-// Session interface defines the contract for all session types
-type Session interface {
-	ID() string
-	Type() SessionType
-	CreatedAt() time.Time
-	UpdatedAt() time.Time
-
-	// Data and metadata methods
-	GetData() interface{}
-	SetData(data interface{})
-	GetMetadata() map[string]string
-	GetMetadataValue(key string) (string, bool)
-	SetMetadata(key, value string)
-}
+// Session is sessiontypes.Session.
+type Session = sessiontypes.Session
 
 // Manager holds sessions with TTL cleanup.
 type Manager struct {

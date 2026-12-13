@@ -197,13 +197,13 @@ func TestConfiguredStamp_RedisOldFormatRows(t *testing.T) {
 		`"scopes":["a"],"audience":["https://api.example.com"],"identity_fingerprint":"identity",` +
 		`"public":false,"reserved":true}`
 
-	s, _ := newTestRedisStorage(t)
+	s, mr := newTestRedisStorage(t)
 	t.Cleanup(func() { _ = s.Close() })
 	ctx := t.Context()
 
 	placeholder := testPlaceholder(t, "old-spiffe", "identity", []string{"a"}, nil)
 	for id, raw := range map[string]string{"old-delegate": delegateJSON, "old-spiffe": placeholderJSON} {
-		require.NoError(t, s.client.Set(ctx, redisKey(s.keyPrefix, KeyTypeClient, id), raw, 0).Err())
+		require.NoError(t, mr.Set(redisTestKey(KeyTypeClient, id), raw))
 	}
 
 	t.Run("delegate reconciles and comes back stamped", func(t *testing.T) {
@@ -222,7 +222,7 @@ func TestConfiguredStamp_RedisOldFormatRows(t *testing.T) {
 
 		got, err := s.GetClient(ctx, "old-spiffe")
 		require.NoError(t, err)
-		assert.True(t, isReservedPlaceholder(got))
+		assert.True(t, IsReservedPlaceholder(got))
 		assert.False(t, registration.IsConfigured(got), "a reserved row is never wrapped")
 	})
 }
@@ -239,7 +239,7 @@ func TestConfiguredStamp_MemoryPlaceholderReconciledTwice(t *testing.T) {
 
 	got, err := s.GetClient(t.Context(), "spiffe-twice")
 	require.NoError(t, err)
-	assert.True(t, isReservedPlaceholder(got))
+	assert.True(t, IsReservedPlaceholder(got))
 	assert.False(t, registration.IsConfigured(got))
 }
 
@@ -252,7 +252,7 @@ func TestConfiguredStamp_RedisPublicRowWithTTLIsNotDCRIssued(t *testing.T) {
 
 	require.NoError(t, s.ReconcileConfiguredClient(ctx,
 		&fosite.DefaultClient{ID: stampTestClientID, Public: true, RedirectURIs: []string{"http://127.0.0.1/cb"}}))
-	mr.SetTTL(redisKey(s.keyPrefix, KeyTypeClient, stampTestClientID), time.Hour)
+	mr.SetTTL(redisTestKey(KeyTypeClient, stampTestClientID), time.Hour)
 
 	got, err := s.GetClient(ctx, stampTestClientID)
 	require.NoError(t, err)

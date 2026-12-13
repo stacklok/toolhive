@@ -44,6 +44,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 
 	srv, issuer, embedded, _ := startEmbeddedAuthServer(t, func(cfg *authserver.RunConfig, _ string) {
 		cfg.AllowedAudiences = []string{cfgAudienceA}
+		cfg.ScopesSupported = []string{"openid", "offline_access", "tickets:read", "comments:write", "tickets:close"}
 		cfg.InboundGrants = &authserver.InboundGrantsRunConfig{
 			JWTBearer: &authserver.JWTBearerInboundGrantRunConfig{
 				IssuerPolicies: []authserver.JWTBearerIssuerPolicyRunConfig{{
@@ -62,6 +63,7 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 					SubjectBindings: []tokenexchange.JWTBearerSubjectBinding{{
 						Claim:            &tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
 						AllowedResources: []string{cfgAudienceA},
+						Scopes:           []string{"tickets:read", "comments:write"},
 					}},
 				}},
 			},
@@ -120,6 +122,65 @@ func TestWAGGrantThroughEmbeddedAuthServer(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, denied.status, denied.body)
 		assert.Equal(t, "invalid_target", denied.body["error"])
 		assert.Equal(t, "resource_denied", denied.body["error_description"])
+	})
+
+	t.Run("binding scopes are granted and bound a requested scope", func(t *testing.T) {
+		t.Parallel()
+		platformWAG := func(jti string, extra map[string]any) string {
+			extra["roles"] = []string{"databases-team"}
+			extra["tenant"] = "acme"
+			return signAssertionClaims(t, idpKey, oauthproto.JWTTypeWAG, jwt.Claims{
+				Issuer: wagPlatformIssuer, Subject: "agent-scoped", Audience: jwt.Audience{issuer}, ID: jti,
+			}, extra)
+		}
+		redeemScope := func(assertion, scope string) tokenResult {
+			return postToken(t, srv.URL, clientAuth{}, url.Values{
+				"grant_type": {oauthproto.GrantTypeJWTBearer},
+				"assertion":  {assertion},
+				"resource":   {cfgAudienceA},
+				"scope":      {scope},
+			})
+		}
+
+		all := redeem(t, platformWAG("scoped-jti-all", map[string]any{}))
+		require.Equal(t, http.StatusOK, all.status, all.body)
+		assert.ElementsMatch(t, []string{"tickets:read", "comments:write"}, strings.Fields(all.str(t, "scope")))
+		assert.ElementsMatch(t, []any{"tickets:read", "comments:write"},
+			accessTokenClaims(t, embedded, all.str(t, "access_token"))["scp"])
+
+		narrowed := redeem(t, platformWAG("scoped-jti-narrowed", map[string]any{"scope": "tickets:read tickets:close"}))
+		require.Equal(t, http.StatusOK, narrowed.status, narrowed.body)
+		assert.Equal(t, "tickets:read", narrowed.str(t, "scope"))
+
+		requested := redeemScope(platformWAG("scoped-jti-requested", map[string]any{}), "comments:write")
+		require.Equal(t, http.StatusOK, requested.status, requested.body)
+		assert.Equal(t, "comments:write", requested.str(t, "scope"))
+
+		outside := redeemScope(platformWAG("scoped-jti-outside", map[string]any{}), "tickets:close")
+		assert.Equal(t, http.StatusBadRequest, outside.status, outside.body)
+		assert.Equal(t, "invalid_scope", outside.body["error"])
+		assert.Contains(t, outside.body["error_description"], "'tickets:close'")
+
+		emptied := redeem(t, platformWAG("scoped-jti-emptied", map[string]any{"scope": "tickets:close"}))
+		assert.Equal(t, http.StatusBadRequest, emptied.status, emptied.body)
+		assert.Equal(t, "invalid_scope", emptied.body["error"])
+		assert.Contains(t, emptied.body["error_description"], "leaves no scope to grant")
+
+		repeated := postToken(t, srv.URL, clientAuth{}, url.Values{
+			"grant_type": {oauthproto.GrantTypeJWTBearer},
+			"assertion":  {platformWAG("scoped-jti-repeated", map[string]any{})},
+			"resource":   {cfgAudienceA},
+			"scope":      {"tickets:read", "tickets:close"},
+		})
+		assert.Equal(t, http.StatusBadRequest, repeated.status, repeated.body)
+		assert.Equal(t, "invalid_request", repeated.body["error"])
+		assert.Contains(t, repeated.body["error_description"], "must not be repeated")
+
+		malformed := redeem(t, platformWAG("scoped-jti-malformed", map[string]any{"scope": []string{"tickets:read"}}))
+		assert.Equal(t, http.StatusBadRequest, malformed.status, malformed.body)
+		assert.Equal(t, "invalid_grant", malformed.body["error"])
+		assert.Equal(t, "invalid_assertion: The WAG assertion scope claim must be a string.",
+			malformed.body["error_description"])
 	})
 
 	t.Run("a WAG for another tenant is refused and not consumed", func(t *testing.T) {

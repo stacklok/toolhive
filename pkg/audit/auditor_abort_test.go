@@ -78,6 +78,38 @@ func TestMiddlewareAuditsPanicsAndAbortedResponses(t *testing.T) {
 		assert.Equal(t, OutcomeError, events[0]["outcome"])
 	})
 
+	t.Run("aborted response preserves body omission reasons", func(t *testing.T) {
+		t.Parallel()
+		auditor, logBuf := newBufferAuditorWithConfig(t, &Config{
+			IncludeRequestData:  true,
+			IncludeResponseData: true,
+			MaxDataSize:         10,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader("abcdefghijk"))
+		recorder := httptest.NewRecorder()
+		handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, err := w.Write([]byte("abcdef"))
+			require.NoError(t, err)
+			_, err = w.Write([]byte("ghijk"))
+			require.NoError(t, err)
+			panic(http.ErrAbortHandler)
+		})
+
+		assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			auditor.Middleware(handler).ServeHTTP(recorder, req)
+		})
+
+		assert.Equal(t, "abcdefghijk", recorder.Body.String())
+		events := decodeAuditEvents(t, logBuf)
+		require.Len(t, events, 1)
+		assert.Equal(t, OutcomeFailure, events[0]["outcome"])
+		assert.NotContains(t, events[0], "data")
+		extra := events[0]["metadata"].(map[string]any)["extra"].(map[string]any)
+		assert.Equal(t, "max_data_size_exceeded", extra["request_body_omitted_reason"])
+		assert.Equal(t, "max_data_size_exceeded", extra["response_body_omitted_reason"])
+		assert.NotContains(t, extra, MetadataExtraKeyResponseSize)
+	})
+
 	t.Run("client disconnecting mid-response through reverse proxy is audited", func(t *testing.T) {
 		t.Parallel()
 

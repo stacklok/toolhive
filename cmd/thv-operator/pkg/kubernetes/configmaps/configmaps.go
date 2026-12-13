@@ -11,6 +11,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 // Client provides convenience methods for working with Kubernetes ConfigMaps.
@@ -83,6 +85,8 @@ func (c *Client) Upsert(ctx context.Context, configMap *corev1.ConfigMap) (contr
 // upsert creates or updates a Kubernetes ConfigMap.
 // If owner is provided, sets a controller reference to establish ownership.
 // This ensures the configmap is garbage collected when the owner is deleted.
+// An existing ConfigMap that owner does not control is neither updated nor
+// adopted; upsert returns an *ownership.NotControlledError instead.
 // Returns the operation result (Created, Updated, or Unchanged) and any error.
 func (c *Client) upsert(
 	ctx context.Context,
@@ -106,6 +110,12 @@ func (c *Client) upsert(
 	existing.Namespace = configMap.Namespace
 
 	result, err := controllerutil.CreateOrUpdate(ctx, c.client, existing, func() error {
+		if owner != nil && existing.ResourceVersion != "" {
+			if err := ownership.RequireControlledBy(existing, owner); err != nil {
+				return err
+			}
+		}
+
 		// Set the desired state
 		existing.Data = desiredData
 		existing.BinaryData = desiredBinaryData

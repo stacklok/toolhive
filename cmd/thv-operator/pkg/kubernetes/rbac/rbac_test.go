@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/stacklok/toolhive/cmd/thv-operator/internal/testutil"
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 // createTestOwner creates a ConfigMap to use as an owner for testing owner references.
@@ -52,6 +53,11 @@ func assertOwnerReference(t *testing.T, refs []metav1.OwnerReference, owner clie
 	assert.True(t, *ownerRef.Controller)
 	assert.NotNil(t, ownerRef.BlockOwnerDeletion)
 	assert.True(t, *ownerRef.BlockOwnerDeletion)
+}
+
+// ownedBy returns the owner references of an object controlled by owner.
+func ownedBy(owner *corev1.ConfigMap) []metav1.OwnerReference {
+	return []metav1.OwnerReference{*metav1.NewControllerRef(owner, owner.GroupVersionKind())}
 }
 
 // getServiceAccount reads a ServiceAccount in the "default" namespace through the rbac Client's underlying client.
@@ -122,8 +128,9 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 
 		existingSA := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-sa",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-sa",
+				Namespace:       "default",
 			},
 		}
 
@@ -199,8 +206,9 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 
 		existingSA := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-sa",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-sa",
+				Namespace:       "default",
 			},
 		}
 
@@ -217,10 +225,12 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 
 		client := NewClient(fakeClient, scheme)
 
+		// A label change makes the upsert issue an Update
 		serviceAccount := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "existing-sa",
 				Namespace: "default",
+				Labels:    map[string]string{"changed": "true"},
 			},
 		}
 
@@ -246,8 +256,9 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 		// Simulate an existing ServiceAccount with OpenShift-managed secrets
 		existingSA := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "openshift-sa",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "openshift-sa",
+				Namespace:       "default",
 				Labels: map[string]string{
 					"original": "label",
 				},
@@ -318,8 +329,9 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 
 		existingSA := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "empty-slice-sa",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "empty-slice-sa",
+				Namespace:       "default",
 			},
 			Secrets: []corev1.ObjectReference{
 				{Name: "openshift-sa-token-abc123"},
@@ -369,8 +381,9 @@ func TestUpsertServiceAccountWithOwnerReference(t *testing.T) {
 
 		existingSA := &corev1.ServiceAccount{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "explicit-sa",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "explicit-sa",
+				Namespace:       "default",
 			},
 			Secrets: []corev1.ObjectReference{
 				{Name: "old-token"},
@@ -477,8 +490,9 @@ func TestUpsertRoleWithOwnerReference(t *testing.T) {
 
 		existingRole := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-role",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-role",
+				Namespace:       "default",
 			},
 			Rules: []rbacv1.PolicyRule{
 				{
@@ -573,8 +587,9 @@ func TestUpsertRoleWithOwnerReference(t *testing.T) {
 
 		existingRole := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-role",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-role",
+				Namespace:       "default",
 			},
 			Rules: []rbacv1.PolicyRule{
 				{
@@ -671,72 +686,103 @@ func TestUpsertRoleBindingWithOwnerReference_RoleRef(t *testing.T) {
 		assert.Equal(t, "cluster-admin", retrieved.RoleRef.Name)
 	})
 
-	t.Run("RoleRef is NOT changed on update", func(t *testing.T) {
+	t.Run("updates only an owned RoleBinding and replaces one with a stale RoleRef", func(t *testing.T) {
 		t.Parallel()
 
-		ctx := t.Context()
-
-		// Set CreationTimestamp to simulate an existing object
-		creationTime := metav1.Now()
-		existingRB := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "immutable-rb",
-				Namespace:         "default",
-				CreationTimestamp: creationTime,
-			},
-			RoleRef: rbacv1.RoleRef{
-				APIGroup: "rbac.authorization.k8s.io",
-				Kind:     "Role",
-				Name:     "immutable-role",
-			},
-			Subjects: []rbacv1.Subject{
-				{
-					Kind: "User",
-					Name: "user1",
-				},
-			},
-		}
-
 		owner := createTestOwner("owner-cm", "test-uid-roleref-update")
+		otherController := createTestOwner("other-owner", "other-uid")
+		roleRef := rbacv1.RoleRef{APIGroup: RBACAPIGroup, Kind: "Role", Name: "immutable-role"}
+		staleRoleRef := rbacv1.RoleRef{APIGroup: RBACAPIGroup, Kind: "Role", Name: "renamed-role"}
 
-		fakeClient := fake.NewClientBuilder().
-			WithScheme(scheme).
-			WithObjects(owner, existingRB).
-			Build()
-
-		client := NewClient(fakeClient, scheme)
-
-		// Attempt to update with different RoleRef
-		updatedRB := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "immutable-rb",
-				Namespace: "default",
+		tests := []struct {
+			name              string
+			ownerRefs         []metav1.OwnerReference
+			existingRoleRef   rbacv1.RoleRef
+			wantErr           bool
+			wantNotControlled bool
+			wantRoleRef       rbacv1.RoleRef
+			wantSubject       string
+		}{
+			{
+				name:            "owned RoleBinding with the same RoleRef is updated",
+				ownerRefs:       ownedBy(owner),
+				existingRoleRef: roleRef,
+				wantRoleRef:     roleRef,
+				wantSubject:     "user2",
 			},
-			RoleRef: rbacv1.RoleRef{
-				APIGroup: "rbac.authorization.k8s.io",
-				Kind:     "ClusterRole",
-				Name:     "different-role",
+			{
+				name:            "owned RoleBinding with a different RoleRef is replaced",
+				ownerRefs:       ownedBy(owner),
+				existingRoleRef: staleRoleRef,
+				wantRoleRef:     roleRef,
+				wantSubject:     "user2",
 			},
-			Subjects: []rbacv1.Subject{
-				{
-					Kind: "User",
-					Name: "user2",
-				},
+			{
+				name:              "RoleBinding controlled by another owner is refused",
+				ownerRefs:         ownedBy(otherController),
+				existingRoleRef:   roleRef,
+				wantErr:           true,
+				wantNotControlled: true,
+				wantRoleRef:       roleRef,
+				wantSubject:       "user1",
+			},
+			{
+				name:              "un-owned RoleBinding is refused, not adopted",
+				existingRoleRef:   roleRef,
+				wantErr:           true,
+				wantNotControlled: true,
+				wantRoleRef:       roleRef,
+				wantSubject:       "user1",
+			},
+			{
+				name:              "un-owned RoleBinding with a different RoleRef is refused, not replaced",
+				existingRoleRef:   staleRoleRef,
+				wantErr:           true,
+				wantNotControlled: true,
+				wantRoleRef:       staleRoleRef,
+				wantSubject:       "user1",
 			},
 		}
 
-		result, err := client.UpsertRoleBindingWithOwnerReference(ctx, updatedRB, owner)
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
 
-		require.NoError(t, err)
-		assert.Equal(t, "updated", string(result))
+				ctx := t.Context()
+				existingRB := &rbacv1.RoleBinding{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            "immutable-rb",
+						Namespace:       "default",
+						OwnerReferences: tt.ownerRefs,
+					},
+					RoleRef:  tt.existingRoleRef,
+					Subjects: []rbacv1.Subject{{Kind: "User", Name: "user1"}},
+				}
+				client := NewClient(fake.NewClientBuilder().WithScheme(scheme).WithObjects(existingRB).Build(), scheme)
 
-		// Verify RoleRef was NOT changed (immutability preserved)
-		retrieved, err := getRoleBinding(ctx, client, "immutable-rb")
-		require.NoError(t, err)
-		assert.Equal(t, "Role", retrieved.RoleRef.Kind)
-		assert.Equal(t, "immutable-role", retrieved.RoleRef.Name)
-		// But subjects should be updated
-		assert.Equal(t, "user2", retrieved.Subjects[0].Name)
+				updatedRB := &rbacv1.RoleBinding{
+					ObjectMeta: metav1.ObjectMeta{Name: "immutable-rb", Namespace: "default"},
+					RoleRef:    roleRef,
+					Subjects:   []rbacv1.Subject{{Kind: "User", Name: "user2"}},
+				}
+				result, err := client.UpsertRoleBindingWithOwnerReference(ctx, updatedRB, owner)
+
+				if tt.wantErr {
+					require.Error(t, err)
+					assert.Equal(t, tt.wantNotControlled, ownership.IsNotControlled(err))
+					assert.Equal(t, "unchanged", string(result))
+				} else {
+					require.NoError(t, err)
+					assert.Equal(t, "updated", string(result))
+				}
+
+				retrieved, err := getRoleBinding(ctx, client, "immutable-rb")
+				require.NoError(t, err)
+				assert.Equal(t, tt.wantRoleRef, retrieved.RoleRef)
+				assert.Equal(t, tt.wantSubject, retrieved.Subjects[0].Name)
+				assert.Equal(t, tt.ownerRefs, retrieved.OwnerReferences)
+			})
+		}
 	})
 }
 
@@ -804,8 +850,9 @@ func TestUpsertRoleBindingWithOwnerReference(t *testing.T) {
 
 		existingRB := &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-rb",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-rb",
+				Namespace:       "default",
 			},
 			RoleRef: rbacv1.RoleRef{
 				APIGroup: "rbac.authorization.k8s.io",
@@ -912,8 +959,9 @@ func TestUpsertRoleBindingWithOwnerReference(t *testing.T) {
 
 		existingRB := &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "existing-rb",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "existing-rb",
+				Namespace:       "default",
 			},
 			RoleRef: rbacv1.RoleRef{
 				APIGroup: "rbac.authorization.k8s.io",
@@ -1059,11 +1107,13 @@ func TestEnsureRBACResources(t *testing.T) {
 		t.Parallel()
 
 		ctx := t.Context()
+		owner := createTestOwner("test-owner", "test-uid")
 
 		existingRole := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-rbac",
-				Namespace: "default",
+				OwnerReferences: ownedBy(owner),
+				Name:            "test-rbac",
+				Namespace:       "default",
 			},
 			Rules: []rbacv1.PolicyRule{
 				{
@@ -1080,8 +1130,6 @@ func TestEnsureRBACResources(t *testing.T) {
 			Build()
 
 		client := NewClient(fakeClient, scheme)
-
-		owner := createTestOwner("test-owner", "test-uid")
 
 		newRules := []rbacv1.PolicyRule{
 			{

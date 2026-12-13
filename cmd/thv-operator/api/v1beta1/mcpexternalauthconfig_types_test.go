@@ -1251,6 +1251,9 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 			AllowedResources: []string{"https://mcp.example.com"},
 		}}
 	}
+	scopedBindings := []JWTBearerSubjectBinding{{
+		Subject: "workload", AllowedResources: []string{"https://mcp.example.com"}, Scopes: []string{"tickets:read"},
+	}}
 	grant := func(
 		types []JWTBearerAssertionType, audiences []string, bindings []JWTBearerSubjectBinding,
 	) JWTBearerGrantConfig {
@@ -1317,6 +1320,12 @@ func TestEmbeddedAuthServerConfig_ValidateInboundGrants_JWTBearerAssertionTypes(
 		{name: "jwt_bearer with claim binding rejected",
 			types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, bindings: claimBindings("roles"),
 			wantErr: "require accepted_assertion_types [wag]"},
+		{name: "wag with binding scopes accepted", types: wag, bindings: scopedBindings, single: true},
+		{name: "jwt_bearer with binding scopes rejected",
+			types: []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer}, bindings: scopedBindings,
+			wantErr: "scopes require accepted_assertion_types [wag]"},
+		{name: "unset assertion types with binding scopes rejected", bindings: scopedBindings,
+			wantErr: "scopes require accepted_assertion_types [wag]"},
 		{name: "reserved claim name rejected", types: wag, bindings: claimBindings("nickname"), tenant: acme,
 			wantErr: `claim name "nickname" is reserved`},
 	}
@@ -1422,6 +1431,23 @@ func TestBuildJWTBearerSubjectBindings(t *testing.T) {
 		require.NotNil(t, got[0].Claim)
 		assert.Equal(t, tokenexchange.JWTBearerClaimMatch{Name: "roles", Value: "databases-team"}, *got[0].Claim)
 		assert.Empty(t, got[0].Subject)
+	})
+
+	t.Run("scopes are copied without aliasing", func(t *testing.T) {
+		t.Parallel()
+		in := []JWTBearerSubjectBinding{{
+			Claim:            &JWTBearerClaimMatch{Name: "roles", Value: "databases-team"},
+			AllowedResources: []string{"https://mcp.example.com"},
+			Scopes:           []string{"tickets:read", "comments:write"},
+		}, {
+			Subject: "workload", AllowedResources: []string{"https://mcp.example.com"},
+		}}
+		got := BuildJWTBearerSubjectBindings(in)
+		require.Len(t, got, 2)
+		assert.Equal(t, []string{"tickets:read", "comments:write"}, got[0].Scopes)
+		assert.Empty(t, got[1].Scopes)
+		in[0].Scopes[0] = "mutated"
+		assert.Equal(t, []string{"tickets:read", "comments:write"}, got[0].Scopes)
 	})
 
 	t.Run("mutating the input afterwards leaves the output unchanged", func(t *testing.T) {
@@ -2695,6 +2721,94 @@ func TestMCPExternalAuthConfig_DelegateClientsRejectUnsafeHTTP(t *testing.T) {
 	err := config.Validate()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "insecure_allow_http")
+}
+
+func TestEmbeddedAuthServerConfig_ValidateInboundGrants_ReservedSPIFFEPrefix(t *testing.T) {
+	t.Parallel()
+
+	delegate := func(clientID string) DelegateClientConfig {
+		return DelegateClientConfig{
+			ClientID:        clientID,
+			ClientSecretRef: &SecretKeyRef{Name: "delegate-secret", Key: "client-secret"},
+			Scopes:          []string{"openid"},
+			Audiences:       []string{"https://mcp.example.com"},
+		}
+	}
+
+	spiffeClient := func(clientID string) SPIFFEClientConfig {
+		return SPIFFEClientConfig{
+			TrustDomainRef:   "example",
+			PrincipalPattern: "spiffe://example.org/ns/default/agent",
+			ClientID:         clientID,
+			Methods:          []SPIFFEAuthenticationMethod{SPIFFEAuthenticationMethodX509},
+			Resources:        []string{"https://mcp.example.com"},
+			Scopes:           []string{"openid"},
+			GrantTypes:       []string{"urn:ietf:params:oauth:grant-type:token-exchange"},
+		}
+	}
+
+	tests := []struct {
+		name    string
+		config  EmbeddedAuthServerConfig
+		wantErr string
+	}{
+		{
+			name: "legacy delegate client ID with spiffe: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer:          "https://auth.example.com",
+				DelegateClients: []DelegateClientConfig{delegate("spiffe://example.org/ns/default/agent")},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "canonical delegate client ID with uppercase SPIFFE: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					TokenExchange: &TokenExchangeInboundGrantConfig{
+						DelegateClients: []DelegateClientConfig{delegate("SPIFFE:agent")},
+					},
+				},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "SPIFFE association client ID with mixed-case SpIfFe: prefix is rejected",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					SPIFFEClientAuth: []SPIFFEClientConfig{spiffeClient("SpIfFe:agent")},
+				},
+			},
+			wantErr: `must not start with "spiffe:"`,
+		},
+		{
+			name: "ordinary client IDs pass",
+			config: EmbeddedAuthServerConfig{
+				Issuer: "https://auth.example.com",
+				InboundGrants: &InboundGrantsConfig{
+					TokenExchange: &TokenExchangeInboundGrantConfig{
+						DelegateClients: []DelegateClientConfig{delegate("my-delegate")},
+					},
+					SPIFFEClientAuth: []SPIFFEClientConfig{spiffeClient("my-spiffe-client")},
+				},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := tt.config.ValidateInboundGrants()
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestEmbeddedAuthServerConfig_SyntheticIdentityUpstreams(t *testing.T) {

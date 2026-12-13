@@ -28,7 +28,7 @@ import (
 )
 
 // dualEraRedisKeyPrefix is the vMCP session-storage key prefix used by this
-// spec. It must end in ':' (pkg/transport/session/session_data_storage_redis.go
+// spec. It must end in ':' (pkg/transport/session/redisstore/data_storage.go
 // requires it to avoid key collisions across tenants), and is shared as a
 // package-level constant because the concurrency and Redis-outage specs that
 // build on this one (added in later steps of this file's plan) key their own
@@ -433,7 +433,8 @@ var _ = Describe("VirtualMCPServer Dual-Era Backends over Redis Session Storage"
 		}
 
 		By("Confirming Redis stores session state only for the Legacy backend")
-		backendIDs, err := readRedisSessionBackendIDs(redisName, dualEraRedisKeyPrefix, sessionID)
+		backendIDs, err := readRedisSessionBackendIDs(
+			redisName, vmcpSessionKeyPrefix(dualEraRedisKeyPrefix, vmcpServerName), sessionID)
 		Expect(err).ToNot(HaveOccurred())
 		// True regardless of the health monitor's MCPRevision cache state:
 		//  - The actual state here is warm: this file's BeforeAll era gate already

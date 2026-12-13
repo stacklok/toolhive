@@ -18,61 +18,19 @@ import (
 
 	v1beta1 "github.com/stacklok/toolhive/cmd/thv-operator/api/v1beta1"
 	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/ratelimit/contract"
 	"github.com/stacklok/toolhive/pkg/ratelimit/internal/bucket"
 )
 
-// Limiter checks rate limits for an MCP server.
-type Limiter interface {
-	// Allow checks whether a request is permitted.
-	// toolName is the MCP tool being called (empty for non-tool requests).
-	// userID is the authenticated user (empty for unauthenticated requests).
-	Allow(ctx context.Context, toolName, userID string) (*Decision, error)
-}
+// Limiter is an alias of contract.Limiter.
+type Limiter = contract.Limiter
 
-// failOpenObserver records the policy decision made by production enforcement
-// adapters after the built-in limiter returns an infrastructure error.
-type failOpenObserver interface {
-	recordFailOpen(context.Context)
-}
+// Decision is an alias of contract.Decision.
+type Decision = contract.Decision
 
-// Decision holds the result of a rate limit check.
-type Decision struct {
-	// Allowed is true when the request may proceed.
-	Allowed bool
-
-	// RetryAfter is populated when Allowed is false.
-	// It indicates the minimum wait before the next request may succeed.
-	RetryAfter time.Duration
-}
-
-// Allow checks whether identity may call toolName through limiter. When the
-// built-in limiter returns an infrastructure error, Allow records fail-open
-// observability before preserving the error for the HTTP or vMCP adapter to log
-// and apply its existing fail-open behavior.
+// Allow checks whether identity may call toolName through limiter; see contract.Allow.
 func Allow(ctx context.Context, limiter Limiter, identity *auth.Identity, toolName string) error {
-	if limiter == nil {
-		return nil
-	}
-
-	// When no identity is present (unauthenticated), userID stays empty and
-	// per-user buckets are skipped — only shared limits apply. CEL validation
-	// ensures perUser rate limits require auth to be enabled.
-	var userID string
-	if identity != nil {
-		userID = identity.Subject
-	}
-
-	decision, err := limiter.Allow(ctx, toolName, userID)
-	if err != nil {
-		if observer, ok := limiter.(failOpenObserver); ok {
-			observer.recordFailOpen(ctx)
-		}
-		return err
-	}
-	if !decision.Allowed {
-		return &RateLimitedError{RetryAfter: decision.RetryAfter}
-	}
-	return nil
+	return contract.Allow(ctx, limiter, identity, toolName)
 }
 
 // NewLimiter constructs a Limiter from CRD configuration.
@@ -180,9 +138,10 @@ type limiter struct {
 	perUserTools map[string]bucketSpec          // tool name -> per-user bucket spec; nil when none
 }
 
-var _ failOpenObserver = (*limiter)(nil)
+var _ contract.FailOpenObserver = (*limiter)(nil)
 
-func (l *limiter) recordFailOpen(ctx context.Context) {
+// RecordFailOpen records that enforcement let a request through after a limiter error.
+func (l *limiter) RecordFailOpen(ctx context.Context) {
 	l.telemetry.recordFailOpen(ctx)
 	recordRateLimitSpanOutcome(ctx, rateLimitDecisionAllowed, rateLimitRejectedByNone, true)
 }

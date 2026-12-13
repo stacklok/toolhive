@@ -190,3 +190,177 @@ func (mr *MockDynamicRegistryMockRecorder) Version() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Version", reflect.TypeOf((*MockDynamicRegistry)(nil).Version))
 }
+
+// MockReservedIDLister is a mock of ReservedIDLister interface.
+type MockReservedIDLister struct {
+	ctrl     *gomock.Controller
+	recorder *MockReservedIDListerMockRecorder
+	isgomock struct{}
+}
+
+// MockReservedIDListerMockRecorder is the mock recorder for MockReservedIDLister.
+type MockReservedIDListerMockRecorder struct {
+	mock *MockReservedIDLister
+}
+
+// NewMockReservedIDLister creates a new mock instance.
+func NewMockReservedIDLister(ctrl *gomock.Controller) *MockReservedIDLister {
+	mock := &MockReservedIDLister{ctrl: ctrl}
+	mock.recorder = &MockReservedIDListerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockReservedIDLister) EXPECT() *MockReservedIDListerMockRecorder {
+	return m.recorder
+}
+
+// ReservedIDs mocks base method.
+func (m *MockReservedIDLister) ReservedIDs() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReservedIDs")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// ReservedIDs indicates an expected call of ReservedIDs.
+func (mr *MockReservedIDListerMockRecorder) ReservedIDs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReservedIDs", reflect.TypeOf((*MockReservedIDLister)(nil).ReservedIDs))
+}
+
+// MockReservingRegistry is a mock of ReservingRegistry interface.
+type MockReservingRegistry struct {
+	ctrl     *gomock.Controller
+	recorder *MockReservingRegistryMockRecorder
+	isgomock struct{}
+}
+
+// MockReservingRegistryMockRecorder is the mock recorder for MockReservingRegistry.
+type MockReservingRegistryMockRecorder struct {
+	mock *MockReservingRegistry
+}
+
+// NewMockReservingRegistry creates a new mock instance.
+func NewMockReservingRegistry(ctrl *gomock.Controller) *MockReservingRegistry {
+	mock := &MockReservingRegistry{ctrl: ctrl}
+	mock.recorder = &MockReservingRegistryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockReservingRegistry) EXPECT() *MockReservingRegistryMockRecorder {
+	return m.recorder
+}
+
+// Count mocks base method.
+func (m *MockReservingRegistry) Count() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Count")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// Count indicates an expected call of Count.
+func (mr *MockReservingRegistryMockRecorder) Count() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Count", reflect.TypeOf((*MockReservingRegistry)(nil).Count))
+}
+
+// Get mocks base method.
+func (m *MockReservingRegistry) Get(ctx context.Context, backendID string) *vmcp.Backend {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Get", ctx, backendID)
+	ret0, _ := ret[0].(*vmcp.Backend)
+	return ret0
+}
+
+// Get indicates an expected call of Get.
+func (mr *MockReservingRegistryMockRecorder) Get(ctx, backendID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Get", reflect.TypeOf((*MockReservingRegistry)(nil).Get), ctx, backendID)
+}
+
+// List mocks base method.
+func (m *MockReservingRegistry) List(ctx context.Context) []vmcp.Backend {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "List", ctx)
+	ret0, _ := ret[0].([]vmcp.Backend)
+	return ret0
+}
+
+// List indicates an expected call of List.
+func (mr *MockReservingRegistryMockRecorder) List(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "List", reflect.TypeOf((*MockReservingRegistry)(nil).List), ctx)
+}
+
+// Remove mocks base method.
+func (m *MockReservingRegistry) Remove(backendID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Remove", backendID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Remove indicates an expected call of Remove.
+func (mr *MockReservingRegistryMockRecorder) Remove(backendID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Remove", reflect.TypeOf((*MockReservingRegistry)(nil).Remove), backendID)
+}
+
+// Reserve mocks base method.
+func (m *MockReservingRegistry) Reserve(backendID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Reserve", backendID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Reserve indicates an expected call of Reserve.
+func (mr *MockReservingRegistryMockRecorder) Reserve(backendID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Reserve", reflect.TypeOf((*MockReservingRegistry)(nil).Reserve), backendID)
+}
+
+// ReservedIDs mocks base method.
+func (m *MockReservingRegistry) ReservedIDs() []string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReservedIDs")
+	ret0, _ := ret[0].([]string)
+	return ret0
+}
+
+// ReservedIDs indicates an expected call of ReservedIDs.
+func (mr *MockReservingRegistryMockRecorder) ReservedIDs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReservedIDs", reflect.TypeOf((*MockReservingRegistry)(nil).ReservedIDs))
+}
+
+// Upsert mocks base method.
+func (m *MockReservingRegistry) Upsert(backend vmcp.Backend) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Upsert", backend)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Upsert indicates an expected call of Upsert.
+func (mr *MockReservingRegistryMockRecorder) Upsert(backend any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Upsert", reflect.TypeOf((*MockReservingRegistry)(nil).Upsert), backend)
+}
+
+// Version mocks base method.
+func (m *MockReservingRegistry) Version() uint64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Version")
+	ret0, _ := ret[0].(uint64)
+	return ret0
+}
+
+// Version indicates an expected call of Version.
+func (mr *MockReservingRegistryMockRecorder) Version() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Version", reflect.TypeOf((*MockReservingRegistry)(nil).Version))
+}

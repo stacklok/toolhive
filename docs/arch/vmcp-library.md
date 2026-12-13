@@ -23,6 +23,17 @@ import (
 
 The `pkg/vmcp/` root package (`github.com/stacklok/toolhive/pkg/vmcp`) contains only shared domain types (`types.go`, `errors.go`) and is always safe to import.
 
+### Backends linked by import
+
+Kubernetes-, Redis- and SQLite-backed implementations live in their own packages, so an embedder that keeps state in memory compiles none of them. Import the package (a blank import is enough) to use the backend; without it, the constructor returns an error naming the package.
+
+| Backend | Import |
+|---------|--------|
+| Redis session storage (`sessionStorage.provider: redis`) and Redis-shared optimizer embeddings | `pkg/vmcp/server/redisstorage` |
+| Optimizer tool store (`optimizer.NewOptimizerFactory`) | `pkg/vmcp/optimizer/sqlitestore` |
+| Runtime workload discovery (`aggregator.NewBackendDiscoverer`) | `pkg/vmcp/discovery/environment` |
+| Redis auth server storage (storage type `redis`) | `pkg/authserver/storage/redisstore` |
+
 ### Reference Implementation: brood-box
 
 [`github.com/stacklok/brood-box`](https://github.com/stacklok/brood-box) embeds `pkg/vmcp/` under `internal/infra/mcp/`. It demonstrates the recommended pattern:
@@ -147,28 +158,41 @@ call from it is refused. See
 
 ### Delegated upstream credentials
 
-If you build your own outgoing auth registry with
-`vmcpauth.NewDefaultOutgoingAuthRegistry()`, construct and register the
-`upstream_inject` strategy with an `upstreamtoken.UserCredentialReader`:
+Build an outgoing auth registry with `vmcpauth.NewDefaultOutgoingAuthRegistry()`
+and pass an `upstreamtoken.UserCredentialReader` to the strategies you register:
 
 ```go
 registry := vmcpauth.NewDefaultOutgoingAuthRegistry()
-strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
-if err := registry.RegisterStrategy(authtypes.StrategyTypeUpstreamInject, strategy); err != nil {
-	return fmt.Errorf("register upstream_inject strategy: %w", err)
+withReader := strategies.WithUserCredentialReader(reader)
+for _, strategy := range []vmcpauth.Strategy{
+	strategies.NewUpstreamInjectStrategy(withReader),
+	strategies.NewTokenExchangeStrategy(envReader, withReader),
+	strategies.NewAwsStsStrategy(withReader),
+	strategies.NewOBOStrategy(envReader, withReader),
+	strategies.NewXAAStrategy(envReader, withReader),
+} {
+	if err := registry.RegisterStrategy(strategy.Name(), strategy); err != nil {
+		return fmt.Errorf("register %s strategy: %w", strategy.Name(), err)
+	}
 }
 ```
 
-`factory.NewOutgoingAuthRegistry`, and therefore the stock `thv vmcp serve`,
-does not pass a reader yet, so delegated requests to `upstream_inject` backends
-fail closed there. You cannot patch the factory's registry afterwards, because
-`RegisterStrategy` rejects a name that is already registered. Build the registry
-with `NewDefaultOutgoingAuthRegistry` instead.
+On `AdmissionRouteDelegated`, `upstream_inject` reads the provider's access
+token, as do `token_exchange`, `aws_sts`, and `obo` when a subject provider is
+named. When no subject provider is named, those three exchange strategies use
+`Identity.Token` and do not need a reader. `xaa` reads the provider's ID token
+and checks its expiry locally with zero clock skew before exchanging it.
 
-On `AdmissionRouteDelegated`, a nil reader fails closed with `upstream
-credential unavailable`; the strategy does not fall back to credentials on
-`Identity.UpstreamTokens`. Interactive and unspecified routes still use
-`Identity.UpstreamTokens`.
+`factory.NewOutgoingAuthRegistry`, and therefore the stock `thv vmcp serve`,
+does not pass a reader yet. All five strategies fail closed there when a
+delegated request requires a provider credential. `RegisterStrategy` rejects
+names that are already registered, so build a new registry rather than trying
+to replace strategies in the factory's registry.
+
+When a reader is required but missing, the strategy fails with `upstream
+credential unavailable` rather than falling back to the identity's token maps.
+Interactive and unspecified routes still use `Identity.UpstreamTokens` for
+provider access tokens and `Identity.UpstreamIDTokens` for provider ID tokens.
 
 The reader must read user-keyed storage, because the strategy looks credentials
 up by platform user ID. ToolHive's in-process reader over storage that is not
@@ -179,6 +203,18 @@ unless the reader implements `upstreamtoken.UserKeyedReader`. When using
 ToolHive's in-process reader over user-keyed storage, follow the [incoming validator startup requirements](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
 See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for how missing or unavailable credentials affect discovery and tool calls.
+
+### Direct admission
+
+To use direct admission, call `Identity.AdmitDirect(provider)` after verifying
+a third-party access token and before publishing the identity to the request
+context. Check the returned error: `AdmitDirect` leaves the identity unchanged
+on error, so stop without publishing it if admission fails. Keep the direct
+provider out of both `UpstreamTokens` and `UpstreamIDTokens`. Do not call
+`AdmissionPolicy.LoadUpstreamTokens` for a direct identity (with a reader it
+returns an error) or set Cedar's `primaryUpstreamProvider` to the direct
+provider.
+See [Direct admission for embedders](17-token-exchange-delegation.md#direct-admission-for-embedders).
 
 ### Sign-in tools for pending backends
 
@@ -245,15 +281,19 @@ The table below maps every sub-package to its stability level per RFC THV-0059. 
 | `pkg/vmcp/auth` | Stable | Incoming/outgoing auth interfaces; `IncomingAuthenticator`, `OutgoingAuthRegistry` |
 | `pkg/vmcp/client` | Stable | Backend HTTP client; used for all backend MCP calls |
 | `pkg/vmcp/health` | Stable | Health monitor; `HealthMonitor` interface and implementations |
-| `pkg/vmcp/status` | Stable | `StatusReporter` interface; CLI and K8s reporter implementations |
+| `pkg/vmcp/status` | Stable | `Reporter` (alias of `vmcp.StatusReporter`); CLI and K8s reporter implementations |
 | `pkg/vmcp/optimizer` | Experimental | Optimizer interface and TEI integration; tier API may evolve |
+| `pkg/vmcp/optimizer/sqlitestore` | Experimental | Links the SQLite tool store into `NewOptimizerFactory`; `WithSharedEmbeddings` |
 | `pkg/vmcp/cli` | Experimental | New in Phase 4; `Serve`, `Init`, `Validate` entry points may change before stabilisation |
 | `pkg/vmcp/callbinding` | Experimental | Call-bound access tokens: `Config`, `New` and `Binding` (shared by the server and the token validator through `Binding.TokenValidatorOption`), `ExpiredTokenAdmission` and `ValidateExpiredTokenAdmission` (admission after `exp`, off by default and set only in Go), the `Record` interface and `MemoryRecord`, `FromClaims` and `Token`, `ReadListResponse`, `ListResponse` and `ListParamsCarryCursor`, the refusal reasons. `ArgumentsSHA256` is a wire contract shared with the clients that request these tokens: it changes only with a new entry type |
 | `pkg/vmcp/composer` | Experimental | Composite tool DAG executor; workflow API not yet stable |
+| `pkg/vmcp/discovery` | Experimental | Workload `Discoverer` contract and the runtime discoverer registry |
+| `pkg/vmcp/discovery/environment` | Experimental | Links runtime workload discovery: Kubernetes workloads or the local workload manager |
+| `pkg/vmcp/server/redisstorage` | Experimental | Links Redis session storage and Redis-shared optimizer embeddings into the server |
 | `pkg/vmcp/conversion` | Internal | CRD-to-config conversion; K8s-specific, not for local embedding |
 | `pkg/vmcp/headerforward` | Internal | Per-backend HTTP header-forwarding round-tripper; the root `headerforward` package only; `pkg/vmcp/headerforward/wirefmt` is a separate wire-format helper used by aggregator/workloads/cli/operator |
 | `pkg/vmcp/k8s` | Internal | Kubernetes-specific discovery; not for local embedding |
-| `pkg/vmcp/workloads` | Internal | Backend workload helpers for K8s mode; not for local embedding |
+| `pkg/vmcp/workloads` | Internal | Kubernetes workload discoverer; aliases the `pkg/vmcp/discovery` contract; not for local embedding |
 | `pkg/vmcp/schema` | Internal | MCP schema parsing; subject to change |
 
 ## Stability Declaration Convention

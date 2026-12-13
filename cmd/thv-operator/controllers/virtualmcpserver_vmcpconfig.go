@@ -22,6 +22,7 @@ import (
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/runconfig/configmap/checksum"
 	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/virtualmcpserverstatus"
 	operatorvmcpconfig "github.com/stacklok/toolhive/cmd/thv-operator/pkg/vmcpconfig"
+	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/groups"
 	vmcptypes "github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
@@ -171,9 +172,9 @@ func (r *VirtualMCPServerReconciler) handleConvertError(
 	statusManager virtualmcpserverstatus.StatusManager,
 	err error,
 ) error {
-	var delegateErr *operatorvmcpconfig.DelegateClientConfigValidationError
-	if stderrors.As(err, &delegateErr) {
-		message := fmt.Sprintf("invalid delegate clients in spec.authServerConfig: %v", delegateErr)
+	// The resource stops reading Ready, like the unsupported-auth case below,
+	// while the previously published config keeps serving.
+	authServerConfigInvalid := func(message string) error {
 		statusManager.SetPhase(mcpv1beta1.VirtualMCPServerPhaseFailed)
 		statusManager.SetMessage(message)
 		statusManager.SetAuthServerConfigValidatedCondition(
@@ -181,8 +182,27 @@ func (r *VirtualMCPServerReconciler) handleConvertError(
 			message,
 			metav1.ConditionFalse,
 		)
+		statusManager.SetReadyCondition(
+			mcpv1beta1.ConditionReasonAuthServerConfigInvalid,
+			message,
+			metav1.ConditionFalse,
+		)
 		statusManager.SetObservedGeneration(vmcp.Generation)
 		return &SpecValidationError{Message: message}
+	}
+
+	// Checked before the delegate-client error, which wraps whatever the auth
+	// server config conversion returned when delegate clients are configured.
+	var callbackErr *authserver.CallbackConfigError
+	if stderrors.As(err, &callbackErr) {
+		return authServerConfigInvalid(
+			fmt.Sprintf("invalid upstream provider callback settings in spec.authServerConfig: %v", callbackErr))
+	}
+
+	var delegateErr *operatorvmcpconfig.DelegateClientConfigValidationError
+	if stderrors.As(err, &delegateErr) {
+		return authServerConfigInvalid(
+			fmt.Sprintf("invalid delegate clients in spec.authServerConfig: %v", delegateErr))
 	}
 
 	// The converter resolves every auth entry declared in spec.outgoingAuth and

@@ -51,9 +51,19 @@ func proxyEndpoint(service string) string {
 // createOBOMCPServer creates a token-recording MCPServer that authenticates
 // the incoming Entra user token and exchanges it through oboConfig.
 func createOBOMCPServer(name, oboConfig string) {
+	createOBOMCPServerWithAudit(name, oboConfig, false)
+}
+
+// createOBOMCPServerWithAudit is createOBOMCPServer with the MCPServer's audit
+// logging switched on or off. The OBO middleware writes its audit event only
+// when the run has audit configured.
+func createOBOMCPServerWithAudit(name, oboConfig string, audit bool) {
 	server := newRecorderMCPServer(name)
 	server.Spec.OIDCConfigRef = oidcRef(oidcConfigName)
 	server.Spec.ExternalAuthConfigRef = &mcpv1beta1.ExternalAuthConfigRef{Name: oboConfig}
+	if audit {
+		server.Spec.Audit = &mcpv1beta1.AuditConfig{Enabled: true}
+	}
 	gomega.Expect(k8sClient.Create(ctx, server)).To(gomega.Succeed())
 	waitMCPServerReady(name)
 }
@@ -371,9 +381,9 @@ var _ = ginkgo.Describe("Entra OBO: exchange failures", ginkgo.Label(entraLiveLa
 		}
 		const name = "obo-conditional-access"
 		createOBOConfig(name, proxySecretName, cfg.conditionalAccessScope)
-		// The OBO middleware emits its audit event whether or not the
-		// MCPServer enables audit, so the server needs no audit config.
-		createOBOMCPServer(name, name)
+		// The OBO middleware writes its audit event only when the MCPServer
+		// enables audit.
+		createOBOMCPServerWithAudit(name, name, true)
 		endpoint := proxyEndpoint(controllerutil.CreateProxyServiceName(name))
 		gomega.Expect(initializeStatus(endpoint, user.token)).To(gomega.Equal(http.StatusForbidden))
 

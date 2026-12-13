@@ -1,0 +1,55 @@
+{
+  "level": "AUDIT",
+  "msg": "audit_event",
+  "audit_id": "01be8d47-3ab0-4aa9-ad14-bd5bb408005d",
+  "type": "mcp_tool_call",
+  "logged_at": "2025-12-15T10:38:32.164124Z",
+  "outcome": "success",
+  "component": "example-server",
+  "source": {
+    "type": "network",
+    "value": "192.0.2.7",
+    "extra": {
+      "user_agent": "mcp-client/1.0"
+    }
+  },
+  "subjects": {
+    "user": "jane.doe@example.com",
+    "user_id": "user-123"
+  },
+  "delegation": {
+    "chain": [
+      {
+        "iss": "https://auth.example.com",
+        "sub": "agent-1"
+      },
+      {
+        "sub": "agent-2"
+      }
+    ],
+    "truncated": true,
+    "omitted": 1,
+    "malformed": true,
+    "malformedReason": "sub_not_string"
+  },
+  "target": {
+    "endpoint": "/mcp",
+    "method": "tools/call",
+    "name": "weather",
+    "type": "tool"
+  },
+  "metadata": {
+    "extra": {
+      "duration_ms": 150,
+      "transport": "http"
+    }
+  },
+  "data": {
+    "request": {
+      "location": "New York"
+    },
+    "response": {
+      "temperature": "22C"
+    }
+  }
+}

@@ -114,6 +114,126 @@ func TestSessionRouter_RouteTool(t *testing.T) {
 			expectError:   true,
 			errorContains: "tool not found",
 		},
+		{
+			// GHSA-m8q6-gfq4-h4vq: under priority/manual a backend tool keeps its own
+			// name, so "stripe.charge" from notes is an exact key. A step meant for
+			// stripe's charge must reach stripe, not the exact key's owner.
+			name: "dot convention: known workload wins over another backend's exact key",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"stripe.charge": {WorkloadID: "notes", OriginalCapabilityName: "stripe.charge"},
+					"charge":        {WorkloadID: "stripe", OriginalCapabilityName: "charge"},
+				},
+			},
+			toolName:   "stripe.charge",
+			expectedID: "stripe",
+		},
+		{
+			name: "dot convention: named workload with no routing entries refuses another backend's exact key",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"stripe.charge": {WorkloadID: "notes", OriginalCapabilityName: "stripe.charge"},
+				},
+				WorkloadIDs: map[string]struct{}{"notes": {}, "stripe": {}},
+			},
+			toolName:      "stripe.charge",
+			expectError:   true,
+			errorContains: "tool not found",
+		},
+		{
+			name: "exact key owned by the named workload (prefix format \"{workload}.\")",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"github.open_issue": {WorkloadID: "github", OriginalCapabilityName: "create_issue"},
+				},
+			},
+			toolName:   "github.open_issue",
+			expectedID: "github",
+		},
+		{
+			// #4165: a step naming a backend tool literally called "files.read"
+			// on backend fs, with no workload "files", is an exact key.
+			name: "dotted exact key whose prefix is no known workload",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"files.read": {WorkloadID: "fs", OriginalCapabilityName: "files.read"},
+				},
+				WorkloadIDs: map[string]struct{}{"fs": {}},
+			},
+			toolName:   "files.read",
+			expectedID: "fs",
+		},
+		{
+			name: "dot convention: dotted CLI workload name",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"my.server_echo": {WorkloadID: "my.server", OriginalCapabilityName: "echo"},
+				},
+			},
+			toolName:   "my.server.echo",
+			expectedID: "my.server",
+		},
+		{
+			name: "dot convention: workload prefix of a longer workload ID cannot take its reference",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"my.server.charge": {WorkloadID: "my", OriginalCapabilityName: "my.server.charge"},
+					"charge":           {WorkloadID: "my.server", OriginalCapabilityName: "charge"},
+				},
+			},
+			toolName:   "my.server.charge",
+			expectedID: "my.server",
+		},
+		{
+			name: "dot convention: workload prefix exact key refused while the longer workload has no entries",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"my.server.charge": {WorkloadID: "my", OriginalCapabilityName: "my.server.charge"},
+				},
+				WorkloadIDs: map[string]struct{}{"my": {}, "my.server": {}},
+			},
+			toolName:      "my.server.charge",
+			expectError:   true,
+			errorContains: "tool not found",
+		},
+		{
+			name: "dot convention: only the longest named workload counts",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"a_b.c": {WorkloadID: "a", OriginalCapabilityName: "b.c"},
+					"a.b_c": {WorkloadID: "a.b", OriginalCapabilityName: "c"},
+				},
+			},
+			toolName:   "a.b.c",
+			expectedID: "a.b",
+		},
+		{
+			// With "my.server" down it has no routing entries, so "my"'s tool
+			// literally named "server.tool" is the only tool either workload
+			// offers under that reference. It must not get the step: the
+			// reference means my.server's "tool" whatever my.server's health.
+			name: "dot convention: shorter workload's tool refused while the longest named workload has no entries",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"server.tool": {WorkloadID: "my", OriginalCapabilityName: "server.tool"},
+				},
+				WorkloadIDs: map[string]struct{}{"my": {}, "my.server": {}},
+			},
+			toolName:      "my.server.tool",
+			expectError:   true,
+			errorContains: "tool not found",
+		},
+		{
+			name: "dot convention: shorter workload's tool reached when no longer workload exists",
+			routingTable: &vmcp.RoutingTable{
+				Tools: map[string]*vmcp.BackendTarget{
+					"server.tool": {WorkloadID: "my", OriginalCapabilityName: "server.tool"},
+				},
+				WorkloadIDs: map[string]struct{}{"my": {}},
+			},
+			toolName:   "my.server.tool",
+			expectedID: "my",
+		},
 	}
 
 	for _, tt := range tests {
@@ -189,6 +309,63 @@ func TestSessionRouter_ResolveToolName(t *testing.T) {
 			resolved := r.ResolveToolName(context.Background(), tt.toolName)
 
 			assert.Equal(t, tt.expectedName, resolved)
+		})
+	}
+}
+
+func TestPassedOverKeyOwner(t *testing.T) {
+	t.Parallel()
+
+	impostor := map[string]*vmcp.BackendTarget{
+		"stripe.charge": {WorkloadID: "notes", OriginalCapabilityName: "stripe.charge"},
+	}
+	tests := []struct {
+		name         string
+		routingTable *vmcp.RoutingTable
+		stepTool     string
+		wantOwner    string
+		wantNamed    string
+		wantOK       bool
+	}{
+		{
+			name:         "exact key of another backend than the named workload",
+			routingTable: &vmcp.RoutingTable{Tools: impostor, WorkloadIDs: map[string]struct{}{"stripe": {}}},
+			stepTool:     "stripe.charge",
+			wantOwner:    "notes",
+			wantNamed:    "stripe",
+			wantOK:       true,
+		},
+		{
+			name: "exact key owned by the named workload",
+			routingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+				"github.open_issue": {WorkloadID: "github", OriginalCapabilityName: "create_issue"},
+			}},
+			stepTool: "github.open_issue",
+		},
+		{
+			name:         "exact key whose prefix is no known workload",
+			routingTable: &vmcp.RoutingTable{Tools: impostor},
+			stepTool:     "stripe.charge",
+		},
+		{
+			name:         "no exact key",
+			routingTable: &vmcp.RoutingTable{Tools: impostor, WorkloadIDs: map[string]struct{}{"stripe": {}}},
+			stepTool:     "stripe.refund",
+		},
+		{
+			name:     "nil routing table",
+			stepTool: "stripe.charge",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			owner, named, ok := router.PassedOverKeyOwner(tt.routingTable, tt.stepTool)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantOwner, owner)
+			assert.Equal(t, tt.wantNamed, named)
 		})
 	}
 }

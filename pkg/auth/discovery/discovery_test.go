@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -1475,6 +1476,125 @@ func TestCreateOAuthConfig_DiscoveredTokenEndpoint(t *testing.T) {
 	}
 }
 
+// TestCreateOAuthConfig_PinnedTokenURLWins covers the OIDC discovery branch:
+// a token URL pinned without an authorization URL replaces whatever token
+// endpoint the issuer's metadata names, so a static client secret is posted
+// only to the operator's endpoint. Without a pin, the discovered endpoint is
+// used as before.
+func TestCreateOAuthConfig_PinnedTokenURLWins(t *testing.T) {
+	t.Parallel()
+
+	const pinnedToken = "https://idp.example.com/token"
+
+	const foreignToken = "https://attacker.example.com/token"
+
+	tests := []struct {
+		name         string
+		clientSecret string
+		pinnedToken  bool
+		foreignToken bool
+		wantToken    func(issuer string) string
+	}{
+		{name: "static secret, pinned token URL replaces a foreign discovered one",
+			clientSecret: "static-secret", pinnedToken: true, foreignToken: true,
+			wantToken: func(string) string { return pinnedToken }},
+		{name: "public client keeps a pinned token URL", pinnedToken: true,
+			wantToken: func(string) string { return pinnedToken }},
+		{name: "public client follows a foreign discovered token endpoint", foreignToken: true,
+			wantToken: func(string) string { return foreignToken }},
+		{name: "nothing pinned uses the discovered token endpoint",
+			wantToken: func(issuer string) string { return issuer + "/token" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			tokenEndpoint := func(issuer string) string { return issuer + "/token" }
+			if tt.foreignToken {
+				tokenEndpoint = func(string) string { return foreignToken }
+			}
+			issuerURL := startIssuerServer(t, tokenEndpoint, &hits)
+
+			flowConfig := &OAuthFlowConfig{
+				ClientID:        "test-client",
+				ClientSecret:    tt.clientSecret,
+				AllowPrivateIPs: true,
+			}
+			if tt.pinnedToken {
+				flowConfig.TokenURL = pinnedToken
+			}
+
+			cfg, err := createOAuthConfig(context.Background(), issuerURL, flowConfig)
+			require.NoError(t, err)
+			assert.Equal(t, issuerURL+"/authorize", cfg.AuthURL)
+			assert.Equal(t, tt.wantToken(issuerURL), cfg.TokenURL)
+			// A single pinned endpoint keeps the OIDC default scopes it had
+			// before the pin was honoured.
+			assert.Equal(t, []string{"openid", "profile", "email"}, cfg.Scopes)
+		})
+	}
+}
+
+// TestCreateOAuthConfig_ValidatesLonePinnedEndpoint pins that a single pinned
+// endpoint gets the same URL check two pinned endpoints get, before any
+// discovery request is made.
+func TestCreateOAuthConfig_ValidatesLonePinnedEndpoint(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		config  OAuthFlowConfig
+		wantErr string
+	}{
+		{name: "plain-http authorize URL",
+			config:  OAuthFlowConfig{AuthorizeURL: "http://idp.example.com/authorize"},
+			wantErr: "invalid authorization URL"},
+		{name: "plain-http token URL",
+			config:  OAuthFlowConfig{TokenURL: "http://idp.example.com/token"},
+			wantErr: "invalid token URL"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(server.Close)
+
+			config := tt.config
+			config.ClientID = "test-client"
+			config.AllowPrivateIPs = true
+			_, err := createOAuthConfig(context.Background(), server.URL, &config)
+
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Zero(t, hits.Load(), "no discovery request may be made")
+		})
+	}
+}
+
+// TestCreateOAuthConfig_CarriesResponseIssuer pins that the issuer resolved
+// for already-known endpoints reaches the flow's RFC 9207 callback check.
+func TestCreateOAuthConfig_CarriesResponseIssuer(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := createOAuthConfig(context.Background(), "https://as.example.com", &OAuthFlowConfig{
+		ClientID:               "test-client",
+		AuthorizeURL:           "https://as.example.com/authorize",
+		TokenURL:               "https://as.example.com/token",
+		ResponseIssuer:         "https://as.example.com",
+		ResponseIssuerRequired: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "https://as.example.com", cfg.Issuer)
+	assert.True(t, cfg.RequireIssParameter)
+}
+
 // TestNewDetectionClient_BoundsIdleConnectionPool pins that the auth-detection
 // client bounds its idle-connection pool. This is one of the exact sites #6483
 // names; a zero IdleConnTimeout would pin a socket and its goroutine pair for
@@ -1505,5 +1625,99 @@ func TestNewResourceMetadataTransport_BoundsIdleConnectionPool(t *testing.T) {
 		assert.Equal(t, 4, transport.MaxIdleConnsPerHost)
 		assert.Equal(t, blockPrivateIPs, transport.DisableKeepAlives,
 			"blockPrivateIPs must disable keep-alive so pooling cannot skip the per-dial SSRF check")
+	}
+}
+
+// fixedPeerConn is a net.Conn whose only behaviour is reporting a peer address.
+type fixedPeerConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c fixedPeerConn) RemoteAddr() net.Addr { return c.remote }
+
+// TestPeerRecorder drives the GotConn hook DetectAuthenticationFromServer
+// installs with the peers a real detection could see, including a public one
+// after a private one, as a DNS answer that changes mid-detection would give.
+// An end-to-end public peer is not reachable from a unit test: the detection
+// client has no dial seam, and test hosts have no bindable public address.
+func TestPeerRecorder(t *testing.T) {
+	t.Parallel()
+
+	loopback := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 443}
+	rfc1918 := &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 443}
+	public := &net.TCPAddr{IP: net.ParseIP("93.184.216.34"), Port: 443}
+	teredo := &net.TCPAddr{IP: net.ParseIP("2001:0:4136:e378:8000:63bf:3fff:fdd2"), Port: 443}
+	unix := &net.UnixAddr{Name: "/tmp/sock", Net: "unix"}
+
+	tests := []struct {
+		name              string
+		peers             []net.Addr
+		wantReachedPublic bool
+	}{
+		{name: "no connection"},
+		{name: "loopback only", peers: []net.Addr{loopback}},
+		{name: "private only", peers: []net.Addr{rfc1918, loopback}},
+		{name: "public peer", peers: []net.Addr{public}, wantReachedPublic: true},
+		{name: "private then public", peers: []net.Addr{rfc1918, public}, wantReachedPublic: true},
+		{name: "non-TCP peer counts as public", peers: []net.Addr{unix}, wantReachedPublic: true},
+		// Refused as a dial target, but it may front any public host.
+		{name: "Teredo peer counts as public", peers: []net.Addr{teredo}, wantReachedPublic: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var recorder peerRecorder
+			for _, peer := range tt.peers {
+				recorder.gotConn(httptrace.GotConnInfo{Conn: fixedPeerConn{remote: peer}})
+			}
+			assert.Equal(t, tt.wantReachedPublic, recorder.reachedPublic.Load())
+		})
+	}
+}
+
+// TestDetectAuthenticationFromServer_RecordsPrivatePeer pins that detection
+// against a server it reached on a private (here loopback) address does not
+// report a public peer, so callers may keep the private-IP exception.
+func TestDetectAuthenticationFromServer_RecordsPrivatePeer(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="https://auth.example.com"`)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	authInfo, err := DetectAuthenticationFromServer(context.Background(), server.URL, nil)
+	require.NoError(t, err)
+	require.NotNil(t, authInfo)
+	assert.False(t, authInfo.ReachedPublicAddress)
+}
+
+// TestCreateOAuthConfig_LonePinnedTokenURLOffIssuerHost pins that a token URL
+// pinned on another host than the issuer, as with a Google-style static client
+// (issuer accounts.google.com, token endpoint oauth2.googleapis.com), is not
+// refused, whether the issuer is server-supplied or operator-configured. The
+// authorization response is still checked against the discovered issuer.
+func TestCreateOAuthConfig_LonePinnedTokenURLOffIssuerHost(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	issuerURL := startIssuerServer(t, func(issuer string) string { return issuer + "/token" }, &hits)
+
+	for _, issuerTrusted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("issuerTrusted=%v", issuerTrusted), func(t *testing.T) {
+			t.Parallel()
+			cfg, err := createOAuthConfig(context.Background(), issuerURL, &OAuthFlowConfig{
+				ClientID:        "test-client",
+				ClientSecret:    "static-secret",
+				TokenURL:        "https://oauth2.googleapis.com/token",
+				IssuerTrusted:   issuerTrusted,
+				AllowPrivateIPs: true,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "https://oauth2.googleapis.com/token", cfg.TokenURL)
+			assert.Equal(t, issuerURL, cfg.Issuer)
+		})
 	}
 }

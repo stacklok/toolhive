@@ -22,7 +22,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/lockfile"
 	"github.com/stacklok/toolhive/pkg/process"
 	"github.com/stacklok/toolhive/pkg/state"
-	"github.com/stacklok/toolhive/pkg/transport"
 	transporttypes "github.com/stacklok/toolhive/pkg/transport/types"
 	"github.com/stacklok/toolhive/pkg/workloads/types"
 )
@@ -158,10 +157,10 @@ func (f *fileStatusManager) populateRemoteWorkloadData(ctx context.Context, work
 
 	proxyURL := ""
 	if config.Port > 0 {
-		proxyURL = transport.GenerateMCPServerURL(
+		proxyURL = transporttypes.GenerateMCPServerURL(
 			transportType.String(),
 			config.ProxyMode,
-			transport.LocalhostIPv4,
+			transporttypes.LocalhostIPv4,
 			config.Port,
 			workload.Name,
 			config.RemoteURL,

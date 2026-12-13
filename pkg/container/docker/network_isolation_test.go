@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	mobyclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
@@ -236,7 +237,7 @@ func TestDiscoverBridgeGatewaysSkipsHostIsolatedNetworks(t *testing.T) {
 				},
 			}
 
-			gateways, err := (&Client{runtimeType: runtime.TypeDocker, bridgeAPI: api}).discoverBridgeGateways(t.Context())
+			gateways, _, err := (&Client{runtimeType: runtime.TypeDocker, bridgeAPI: api}).discoverBridgeGateways(t.Context())
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
@@ -370,4 +371,118 @@ func fetchFromNetwork(ctx context.Context, image, networkName string, target net
 func dockerCLI(ctx context.Context, args ...string) (string, error) {
 	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput() //nolint:gosec // G204: test-controlled args
 	return string(out), err
+}
+
+func TestNetworkSubnets(t *testing.T) {
+	t.Parallel()
+
+	const name = "toolhive-app-internal"
+	ipam := func(configs ...network.IPAMConfig) mobyclient.NetworkInspectResult {
+		return mobyclient.NetworkInspectResult{Network: network.Inspect{Network: network.Network{
+			Name: name, IPAM: network.IPAM{Config: configs},
+		}}}
+	}
+	dualStack := []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16"), netip.MustParsePrefix("fd00:18::/64")}
+	tests := []struct {
+		name    string
+		result  mobyclient.NetworkInspectResult
+		err     error
+		want    []netip.Prefix
+		wantErr string
+	}{
+		{
+			name: "dual-stack network",
+			result: ipam(network.IPAMConfig{Subnet: netip.MustParsePrefix("172.18.0.0/16")},
+				network.IPAMConfig{Subnet: netip.MustParsePrefix("fd00:18::/64")}),
+			want: dualStack,
+		},
+		{
+			name:   "subnet is masked",
+			result: ipam(network.IPAMConfig{Subnet: netip.MustParsePrefix("172.18.0.7/16")}),
+			want:   dualStack[:1],
+		},
+		{name: "no subnet fails closed", result: ipam(), wantErr: "has no subnet"},
+		{name: "invalid subnet fails closed", result: ipam(network.IPAMConfig{}), wantErr: "invalid subnet"},
+		{name: "another network fails closed", result: mobyclient.NetworkInspectResult{Network: network.Inspect{
+			Network: network.Network{Name: "other"}}}, wantErr: `returned network "other"`},
+		{name: "inspect error fails closed", err: errors.New("daemon unavailable"), wantErr: "daemon unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			api := fakeBridgeNetworkAPI{inspect: func(inspected string) (mobyclient.NetworkInspectResult, error) {
+				require.Equal(t, name, inspected)
+				return tt.result, tt.err
+			}}
+			got, err := (&Client{bridgeAPI: api}).networkSubnets(t.Context(), name)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestValidateNetworkMode covers the network modes that would put a workload
+// inside a ToolHive container's network namespace or on a ToolHive network,
+// from where it could reach another workload's MCP container directly.
+func TestValidateNetworkMode(t *testing.T) {
+	t.Parallel()
+
+	containers := map[string]container.InspectResponse{
+		"victim-ingress": {Config: &container.Config{Labels: map[string]string{"toolhive": "true"}}},
+		"vpn":            {Config: &container.Config{Labels: map[string]string{"app": "vpn"}}},
+	}
+	networks := map[string]network.Network{
+		"0123abcd":  {Name: "toolhive-victim-internal"},
+		"mine":      {Name: "mine"},
+		"relabeled": {Name: "relabeled", Labels: map[string]string{"toolhive": "true"}},
+	}
+	tests := []struct {
+		mode    string
+		wantErr string
+	}{
+		{mode: ""},
+		{mode: "bridge"},
+		{mode: "host"},
+		{mode: "none"},
+		{mode: "container:vpn"},
+		{mode: "container:gone"},
+		{mode: "mine"},
+		{mode: "not-a-network"},
+		{mode: "container:victim-ingress", wantErr: "shares the network namespace of a container managed by ToolHive"},
+		{mode: "toolhive-external", wantErr: "names a network managed by ToolHive"},
+		{mode: "toolhive-victim-internal", wantErr: "names a network managed by ToolHive"},
+		{mode: "0123abcd", wantErr: "names a network managed by ToolHive"},
+		{mode: "relabeled", wantErr: "names a network managed by ToolHive"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.mode, func(t *testing.T) {
+			t.Parallel()
+
+			c := &Client{
+				api: &fakeDockerAPI{inspectFunc: func(_ context.Context, id string) (container.InspectResponse, error) {
+					if found, ok := containers[id]; ok {
+						return found, nil
+					}
+					return container.InspectResponse{}, errdefs.ErrNotFound
+				}},
+				bridgeAPI: fakeBridgeNetworkAPI{inspect: func(id string) (mobyclient.NetworkInspectResult, error) {
+					if found, ok := networks[id]; ok {
+						return mobyclient.NetworkInspectResult{Network: network.Inspect{Network: found}}, nil
+					}
+					return mobyclient.NetworkInspectResult{}, errdefs.ErrNotFound
+				}},
+			}
+			err := c.validateNetworkMode(t.Context(), tt.mode)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }

@@ -126,13 +126,15 @@ type Request struct {
 
 // ExchangeContext is the part of a Request only RFC 8693 token exchange has.
 type ExchangeContext struct {
-	// Actor is the resolved actor. Without an actor_token it equals the
-	// client ID, or the verified SPIFFE ID for a SPIFFE client. On a token
-	// exchange that mints an ID-JAG for a client with an actor profile, the
-	// actor token is validated only after the hooks run, so Actor is empty
-	// and ActorTokenPresent is true.
+	// Actor is the acting party: the client ID, or the verified SPIFFE ID for
+	// a SPIFFE client. An actor_token never changes it. On a token exchange
+	// that mints an ID-JAG for a client with an actor profile, the actor token
+	// is validated only after the hooks run, so Actor is empty and
+	// ActorTokenPresent is true.
 	Actor string
-	// ActorTokenPresent reports whether the request carried an actor_token.
+	// ActorTokenPresent reports whether the request carried an actor_token. On
+	// a plain exchange it adds no identity information: an accepted actor_token
+	// names Actor.
 	ActorTokenPresent bool
 	// RequestedTokenType is the requested_token_type of the request.
 	RequestedTokenType string

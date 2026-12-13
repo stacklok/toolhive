@@ -59,9 +59,9 @@ jobs:
     steps:
       # Unlike every other checkout in this repository, this one keeps its
       # credentials on purpose. The job holds contents: write precisely so
-      # Claude can push commits to a pull request, and that push uses the
-      # credential actions/checkout leaves in .git/config. Setting
-      # persist-credentials: false here would break the action.
+      # Claude can push commits to a pull request. The action replaces the
+      # credential checkout leaves in .git/config with its own app token in
+      # the origin URL, and the push uses that.
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7   # zizmor: ignore[artipacked]
         with:
@@ -77,12 +77,20 @@ jobs:
 
       - name: Run Claude Code
         id: claude
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           ANTHROPIC_BASE_URL: ${{ vars.ANTHROPIC_BASE_URL }}
+          # Keep the API key and GitHub tokens out of the environment of the
+          # commands the agent runs (best effort, per the action's docs).
+          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
         with:
           anthropic_api_key: ${{ secrets.STACKLOK_GATEWAY_KEY_CLAUDE_TAG }}
           # Limit preapproved tools; these commands can execute repository code
-          # and are not a sandbox against prompt injection.
+          # and are not a sandbox against prompt injection. The agent reads
+          # issue and pull request text written by anyone, so its GitHub MCP
+          # tools are read-only and it publishes work by pushing commits with
+          # git. This removes the direct write path only: code run through
+          # Bash(go *) or Bash(git *) can still read the app token in
+          # .git/config, and that token can write issues and pull requests.
           claude_args: >-
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__*"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(task *),Bash(go *),Bash(git *),Bash(helm-docs *),mcp__github__issue_read,mcp__github__pull_request_read,mcp__github__get_issue,mcp__github__get_issue_comments,mcp__github__get_pull_request,mcp__github__get_pull_request_files,mcp__github__get_pull_request_diff,mcp__github__get_pull_request_comments,mcp__github__get_pull_request_review_comments,mcp__github__get_pull_request_reviews,mcp__github__get_pull_request_status,mcp__github__get_commit,mcp__github__get_file_contents,mcp__github__list_commits,mcp__github__search_code,mcp__github__search_issues,mcp__github__search_pull_requests"

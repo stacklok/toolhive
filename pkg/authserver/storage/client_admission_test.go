@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
+	"github.com/stacklok/toolhive/pkg/authserver/storage/internal/logtest"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -230,7 +231,7 @@ func TestClassifyClient(t *testing.T) {
 
 // Not parallel: it swaps the process-wide slog default to observe the log line.
 func TestClientAdmissionStorage_WarnsOncePerDeniedClient(t *testing.T) { //nolint:paralleltest // swaps slog default
-	logs := captureSlog(t)
+	logs := logtest.Capture(t)
 
 	base := configuredClientBackends()[0].new(t)
 	ids := []string{"denied-a", "denied-b"}
@@ -247,7 +248,7 @@ func TestClientAdmissionStorage_WarnsOncePerDeniedClient(t *testing.T) { //nolin
 		}
 	}
 	for _, id := range ids {
-		assert.Len(t, logs.warnsFor(id), 1, "one WARN per denied ID: %s", id)
+		assert.Len(t, logs.WarnsFor(id), 1, "one WARN per denied ID: %s", id)
 	}
 }
 

@@ -15,7 +15,7 @@ import (
 	time "time"
 
 	auth "github.com/stacklok/toolhive/pkg/auth"
-	session "github.com/stacklok/toolhive/pkg/transport/session"
+	types "github.com/stacklok/toolhive/pkg/transport/session/types"
 	vmcp "github.com/stacklok/toolhive/pkg/vmcp"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -283,10 +283,10 @@ func (mr *MockMultiSessionMockRecorder) Tools() *gomock.Call {
 }
 
 // Type mocks base method.
-func (m *MockMultiSession) Type() session.SessionType {
+func (m *MockMultiSession) Type() types.SessionType {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "Type")
-	ret0, _ := ret[0].(session.SessionType)
+	ret0, _ := ret[0].(types.SessionType)
 	return ret0
 }
 

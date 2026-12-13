@@ -84,7 +84,7 @@ aggregation.
 ### Redis sliding-window TTL
 
 When Redis session storage is enabled, every `Load` call issues a `GETEX` that
-resets the key's TTL atomically (see `pkg/transport/session/storage_redis.go`,
+resets the key's TTL atomically (see `pkg/transport/session/redisstore/storage.go`,
 `NewRedisStorage` and the `Load` function docstring). This means:
 
 - Active sessions are preserved indefinitely as long as they receive at least
@@ -303,6 +303,11 @@ whole catalogue:
 | Value | Raw little-endian float32 vector, 4 bytes per dimension |
 | TTL | Fixed 7 days from when a replica wrote the vector; reads do not extend it |
 
+`<keyPrefix>` is the effective session key prefix. For a VirtualMCPServer the
+operator scopes it as `<spec.sessionStorage.keyPrefix or
+thv:vmcp:session:>{virtualmcpserver:<namespace>:<name>}:`, so the replicas of
+one VirtualMCPServer share vectors and different VirtualMCPServers do not.
+
 A key is written only when a replica embeds its vector. A replica that already
 holds the vector never writes it again, so a vector in constant use still
 expires 7 days after it was written, and the next cold replica re-embeds it.
@@ -393,7 +398,7 @@ for session affinity design details.
 
 - `pkg/vmcp/server/sessionmanager/factory.go` — LRU cache and `FactoryConfig`
 - `pkg/vmcp/server/server.go` — `defaultSessionTTL`, `Config.SessionTTL`
-- `pkg/transport/session/storage_redis.go` — sliding-window TTL via `GETEX`
+- `pkg/transport/session/redisstore/storage.go` — sliding-window TTL via `GETEX`
 - `github.com/stacklok/toolhive-core/redis/config.go` — Redis client config and timeout defaults
 - `docs/arch/10-virtual-mcp-architecture.md` — overall vMCP architecture
 - `docs/arch/11-auth-server-storage.md` — Redis Sentinel for auth server sessions

@@ -8,20 +8,62 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/stacklok/toolhive/pkg/secrets/clients"
 )
 
-//go:generate mockgen -destination=mocks/mock_onepassword.go -package=mocks -source=1password.go OPSecretsService
+//go:generate mockgen -destination=mocks/mock_onepassword.go -package=mocks -source=1password.go OnePasswordService
 
 // Err1PasswordReadOnly indicates that the 1Password secrets manager is read-only.
 // Is it returned by operations which attempt to change values in 1Password.
 var Err1PasswordReadOnly = fmt.Errorf("1Password secrets manager is read-only, write operations are not supported")
 
+// OnePasswordService is the 1Password API subset OnePasswordManager uses.
+type OnePasswordService interface {
+	Resolve(ctx context.Context, secretReference string) (string, error)
+	ListVaults(ctx context.Context) ([]OnePasswordVault, error)
+	ListItems(ctx context.Context, vaultID string) ([]OnePasswordItem, error)
+	GetItemFields(ctx context.Context, vaultID, itemID string) ([]OnePasswordField, error)
+}
+
+// OnePasswordVault is a 1Password vault.
+type OnePasswordVault struct {
+	ID    string
+	Title string
+}
+
+// OnePasswordItem is a 1Password item.
+type OnePasswordItem struct {
+	ID      string
+	VaultID string
+	Title   string
+}
+
+// OnePasswordField is a 1Password item field.
+type OnePasswordField struct {
+	ID    string
+	Title string
+}
+
+// OnePasswordServiceFactory creates a OnePasswordService from a service account token.
+type OnePasswordServiceFactory func(ctx context.Context, token string) (OnePasswordService, error)
+
+var (
+	onePasswordFactoryMu sync.RWMutex
+	onePasswordFactory   OnePasswordServiceFactory
+)
+
+// RegisterOnePasswordServiceFactory sets the factory NewOnePasswordManager
+// uses. Importing pkg/secrets/clients registers the 1Password SDK.
+func RegisterOnePasswordServiceFactory(factory OnePasswordServiceFactory) {
+	onePasswordFactoryMu.Lock()
+	defer onePasswordFactoryMu.Unlock()
+	onePasswordFactory = factory
+}
+
 // OnePasswordManager manages secrets in 1Password.
 type OnePasswordManager struct {
-	client clients.OnePasswordClient
+	client OnePasswordService
 }
 
 var timeout = 5 * time.Second
@@ -73,12 +115,12 @@ func (o *OnePasswordManager) ListSecrets(ctx context.Context) ([]SecretDescripti
 
 		// For each item in the vault...
 		for _, item := range items {
-			details, err := o.client.GetItem(ctx, vault.ID, item.ID)
+			fields, err := o.client.GetItemFields(ctx, vault.ID, item.ID)
 			if err != nil {
 				return nil, fmt.Errorf("error retrieving item details from 1password API: %w", err)
 			}
 			// For each field in the item...
-			for _, field := range details.Fields {
+			for _, field := range fields {
 				// Create a path and human-readable name for each field.
 				description := SecretDescription{
 					Key:         fmt.Sprintf("op://%s/%s/%s", item.VaultID, item.ID, field.ID),
@@ -121,12 +163,22 @@ func NewOnePasswordManager() (Provider, error) {
 		return nil, fmt.Errorf("OP_SERVICE_ACCOUNT_TOKEN is not set")
 	}
 
+	onePasswordFactoryMu.RLock()
+	factory := onePasswordFactory
+	onePasswordFactoryMu.RUnlock()
+	if factory == nil {
+		return nil, fmt.Errorf("1Password support is not linked in: import github.com/stacklok/toolhive/pkg/secrets/clients")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	client, err := clients.NewOnePasswordClient(ctx, token)
+	client, err := factory(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("error creating 1Password client: %w", err)
+	}
+	if client == nil {
+		return nil, fmt.Errorf("error creating 1Password client: factory returned a nil client")
 	}
 
 	return &OnePasswordManager{

@@ -30,11 +30,22 @@ const testGatewayIP = "172.17.0.1"
 
 var testGatewayIPs = []netip.Addr{netip.MustParseAddr(testGatewayIP)}
 
+// testInternalSubnets stands in for the subnets of a workload's internal
+// network.
+var testInternalSubnets = []netip.Prefix{netip.MustParsePrefix("172.30.0.0/16")}
+
+// testBridgeSubnets stands in for the subnets of the runtime's bridge networks.
+var testBridgeSubnets = []netip.Prefix{netip.MustParsePrefix("172.17.0.0/16"), netip.MustParsePrefix("172.30.0.0/16")}
+
+// testIngressToken stands in for a deployment's ingress token.
+const testIngressToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 // Compile-time assertion: envoyProxy must satisfy networkProxy.
 var _ networkProxy = (*envoyProxy)(nil)
 
 // findRBACFilter walks the HTTP filters inside the first HCM in a listener's
-// first filter chain and returns the first RBAC filter with action == "ALLOW".
+// first filter chain and returns the first RBAC filter with action == "ALLOW",
+// other than the egress client filter (buildWorkloadClientRBAC).
 // It returns nil if no matching filter is found.
 func findRBACFilter(listener envoyListener) *envoyHTTPRBAC {
 	if len(listener.FilterChains) == 0 {
@@ -50,7 +61,10 @@ func findRBACFilter(listener envoyListener) *envoyHTTPRBAC {
 	}
 	for _, f := range hcm.HTTPFilters {
 		rbac, ok := f.TypedConfig.(*envoyHTTPRBAC)
-		if ok && rbac.Rules.Action == "ALLOW" {
+		if !ok || rbac.Rules.Action != "ALLOW" {
+			continue
+		}
+		if _, client := rbac.Rules.Policies[workloadPolicy]; !client {
 			return rbac
 		}
 	}
@@ -458,9 +472,10 @@ func TestBuildIngressListener_PortAndHostGating(t *testing.T) {
 			wantDomains:       []string{`"*"`},
 		},
 		{
-			// No inbound AllowHost → wildcard virtual host. This is safe because
-			// the ingress listener is bound to 127.0.0.1 on the host, so only the
-			// local proxy runner can reach it regardless of the vhost domain.
+			// No inbound AllowHost → wildcard virtual host. The 127.0.0.1 host
+			// binding keeps other machines out; every other client without the
+			// proxy runner's ingress token is refused by the token RBAC filter,
+			// not by the vhost domain.
 			name: "nil permissions defaults to wildcard virtual host",
 			spec: proxySpec{
 				WorkloadName:  "tool",
@@ -537,10 +552,16 @@ func TestBuildIngressCluster_UpstreamAddress(t *testing.T) {
 func TestBuildEgressCluster_DFPConfig(t *testing.T) {
 	t.Parallel()
 
-	spec := proxySpec{GatewayIPs: []netip.Addr{
-		netip.MustParseAddr("172.17.0.1"),
-		netip.MustParseAddr("2001:db8::1"),
-	}}
+	spec := proxySpec{
+		GatewayIPs: []netip.Addr{
+			netip.MustParseAddr("172.17.0.1"),
+			netip.MustParseAddr("2001:db8::1"),
+		},
+		// A profile that lists its hosts, so only the gateways are filtered.
+		Permissions: &permissions.NetworkPermissions{
+			Outbound: &permissions.OutboundNetworkPermissions{AllowHost: []string{"example.com"}},
+		},
+	}
 	cluster := buildEgressCluster(spec)
 
 	assert.Equal(t, dfpClusterName, cluster.Name)
@@ -557,6 +578,10 @@ func TestBuildEgressCluster_DFPConfig(t *testing.T) {
 	assert.Equal(t, []envoyCIDRRange{
 		{AddressPrefix: "172.17.0.1", PrefixLen: 32},
 		{AddressPrefix: "2001:db8::1", PrefixLen: 128},
+		// The IPv6 forms that embed the IPv4 gateway.
+		{AddressPrefix: "::ffff:172.17.0.1", PrefixLen: 128},
+		{AddressPrefix: "64:ff9b::ac11:1", PrefixLen: 128},
+		{AddressPrefix: "2002:ac11:1::", PrefixLen: 48},
 	}, dfp.DNSCacheConfig.ResolvedAddressFilter.Ranges)
 
 	filters := buildEgressHTTPFilters(spec)
@@ -573,6 +598,136 @@ func TestBuildEgressCluster_DFPConfig(t *testing.T) {
 	assert.Nil(t, allowDFP.DNSCacheConfig.ResolvedAddressFilter)
 }
 
+// TestBuildEgressHTTPFilters_RefusesOtherClientsFirst verifies that the first
+// egress filter admits only clients whose socket address is on the workload's
+// internal network, so no other container can use the proxy.
+func TestBuildEgressHTTPFilters_RefusesOtherClientsFirst(t *testing.T) {
+	t.Parallel()
+
+	filters := buildEgressHTTPFilters(proxySpec{GatewayIPs: testGatewayIPs, InternalSubnets: testInternalSubnets})
+	rbac, ok := filters[0].TypedConfig.(*envoyHTTPRBAC)
+	require.True(t, ok)
+	require.Equal(t, "ALLOW", rbac.Rules.Action)
+	require.Len(t, rbac.Rules.Policies, 1)
+	raw, err := json.Marshal(rbac.Rules.Policies[workloadPolicy])
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"permissions": [{"any": true}],
+		"principals": [{"direct_remote_ip": {"address_prefix": "172.30.0.0", "prefix_len": 16}}]
+	}`, string(raw))
+}
+
+// TestBuildDFPDNSCache_BlockedDestinations verifies which addresses the DNS
+// cache removes before Envoy can connect to them, for each kind of profile and
+// --allow-docker-gateway.
+func TestBuildDFPDNSCache_BlockedDestinations(t *testing.T) {
+	t.Parallel()
+
+	outbound := func(out permissions.OutboundNetworkPermissions) *permissions.NetworkPermissions {
+		return &permissions.NetworkPermissions{Outbound: &out}
+	}
+	allowAll := outbound(permissions.OutboundNetworkPermissions{InsecureAllowAll: true})
+	portsOnly := outbound(permissions.OutboundNetworkPermissions{AllowPort: []int{443}})
+	namedHosts := outbound(permissions.OutboundNetworkPermissions{AllowHost: []string{"db.lan", "127.0.0.2"}})
+	wildcard := outbound(permissions.OutboundNetworkPermissions{AllowHost: []string{".nip.io", "db.lan", "127.0.0.2"}})
+	// A bridge gateway, inside its bridge subnet.
+	gateway := netip.MustParseAddr("172.18.0.1")
+	bridgeSubnets := []netip.Prefix{netip.MustParsePrefix("172.18.0.0/16"), netip.MustParsePrefix("fd99::/64")}
+	// Loopback, link-local as a whole, the provider addresses outside it, and
+	// the IPv6 forms that embed an IPv4 one.
+	refused := []string{"169.254.169.254", "169.254.170.2", "169.254.170.23", "169.254.1.1",
+		"100.100.100.200", "168.63.129.16", "192.0.0.192", "fd00:ec2::254",
+		"127.0.0.1", "0.0.0.0", "::", "::1", "fe80::1",
+		"::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1", "::ffff:127.0.0.1"}
+	// Other containers, on the runtime's bridge networks.
+	containers := []string{"172.18.0.2", "fd99::2", "::ffff:172.18.0.2"}
+	// LAN, VPN and other private ranges stay reachable.
+	private := []string{"10.9.9.9", "100.64.0.1", "172.16.0.1", "172.19.0.2", "192.168.1.1", "fd12::1",
+		"::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:a00:1::1"}
+	public := []string{"93.184.216.34", "1.1.1.1", "168.63.129.17", "192.0.0.193", "198.18.0.1", "2606:4700::1111",
+		"::ffff:93.184.216.34"}
+	const literal = "127.0.0.2"
+
+	tests := []struct {
+		name           string
+		perm           *permissions.NetworkPermissions
+		allowGateway   bool
+		wantRefused    bool
+		wantContainers bool
+		wantLiteral    bool
+	}{
+		{name: "allow-all refuses loopback, link-local, metadata and containers", perm: allowAll,
+			wantRefused: true, wantContainers: true, wantLiteral: true},
+		{name: "port-only allowlist refuses the same", perm: portsOnly,
+			wantRefused: true, wantContainers: true, wantLiteral: true},
+		{name: "a nil profile is deny-all on Envoy", perm: nil},
+		{name: "an empty outbound section is deny-all", perm: outbound(permissions.OutboundNetworkPermissions{})},
+		{name: "named hosts are not affected", perm: namedHosts},
+		{name: "a wildcard entry refuses the same except IP-literal entries", perm: wildcard,
+			wantRefused: true, wantContainers: true},
+		{name: "allow-docker-gateway lifts the containers only", perm: allowAll, allowGateway: true,
+			wantRefused: true, wantLiteral: true},
+		{name: "allow-docker-gateway under a wildcard entry", perm: wildcard, allowGateway: true,
+			wantRefused: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cache := buildDFPDNSCache(proxySpec{
+				Permissions:        tt.perm,
+				AllowDockerGateway: tt.allowGateway,
+				GatewayIPs:         []netip.Addr{gateway},
+				BridgeSubnets:      bridgeSubnets,
+			})
+			blocked := func(addr string) bool {
+				if cache.ResolvedAddressFilter == nil {
+					return false
+				}
+				for _, r := range cache.ResolvedAddressFilter.Ranges {
+					if netip.PrefixFrom(netip.MustParseAddr(r.AddressPrefix), r.PrefixLen).Contains(netip.MustParseAddr(addr)) {
+						return true
+					}
+				}
+				return false
+			}
+
+			for _, addr := range refused {
+				assert.Equal(t, tt.wantRefused, blocked(addr), "refused address %s", addr)
+			}
+			for _, addr := range containers {
+				assert.Equal(t, tt.wantContainers, blocked(addr), "container address %s", addr)
+			}
+			for _, addr := range private {
+				assert.False(t, blocked(addr), "private address %s must stay reachable", addr)
+			}
+			for _, addr := range public {
+				assert.False(t, blocked(addr), "public address %s must stay reachable", addr)
+			}
+			assert.Equal(t, tt.wantLiteral, blocked(literal), "IP literal %s", literal)
+			assert.Equal(t, tt.wantLiteral, blocked("::ffff:"+literal), "IPv4-mapped IP literal %s", literal)
+			assert.Equal(t, !tt.allowGateway, blocked(gateway.String()),
+				"the gateway is refused unless --allow-docker-gateway")
+			assert.Equal(t, !tt.allowGateway, blocked("::ffff:"+gateway.String()),
+				"the IPv4-mapped gateway is refused unless --allow-docker-gateway")
+		})
+	}
+}
+
+func TestExcludeAddrs(t *testing.T) {
+	t.Parallel()
+
+	got := excludeAddrs(
+		[]netip.Prefix{netip.MustParsePrefix("10.0.0.0/30"), netip.MustParsePrefix("192.168.0.0/16")},
+		[]netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("::ffff:10.0.0.2")},
+	)
+	assert.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.3/32"),
+		netip.MustParsePrefix("10.0.0.0/32"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+	}, got)
+}
+
 // TestWriteEnvoyBootstrap_FileMode verifies that writeEnvoyBootstrap writes a
 // valid JSON bootstrap file at mode 0644.
 func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
@@ -586,7 +741,7 @@ func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, path, "returned path must be non-empty")
 
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeIngressConfig(path) })
 
 	// File must exist and be readable.
 	info, err := os.Stat(path)
@@ -595,7 +750,7 @@ func TestWriteEnvoyBootstrap_FileMode(t *testing.T) {
 	// Mode must be 0644: world-readable so the Envoy distroless container
 	// (UID 101) can read the bind-mounted file on Linux Docker Engine, where
 	// strict POSIX permissions prevent a different UID from reading 0600 files.
-	// The bootstrap contains no secrets, so world-readable is safe.
+	// The bootstrap holds the ingress token, so its directory is private.
 	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(),
 		"bootstrap file must be written at mode 0644")
 
@@ -622,7 +777,7 @@ func TestEnvoyAdmin_Absent(t *testing.T) {
 	path, err := writeEnvoyBootstrap(b)
 	require.NoError(t, err)
 	require.NotEmpty(t, path)
-	t.Cleanup(func() { _ = os.Remove(path) })
+	t.Cleanup(func() { removeIngressConfig(path) })
 
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -745,7 +900,7 @@ func TestEnvoyBootstrap_ValidatesAgainstRealEnvoy(t *testing.T) {
 			name: "allowlist + gateway deny + ingress",
 			spec: proxySpec{
 				WorkloadName: "demo", TransportType: "streamable-http", UpstreamPort: 8080,
-				GatewayIPs: gateways,
+				GatewayIPs: gateways, IngressToken: testIngressToken, InternalSubnets: testInternalSubnets,
 				Permissions: &permissions.NetworkPermissions{
 					Outbound: &permissions.OutboundNetworkPermissions{AllowHost: []string{"example.com", ".github.com"}},
 					Inbound:  &permissions.InboundNetworkPermissions{AllowHost: []string{"app.internal"}},
@@ -756,8 +911,9 @@ func TestEnvoyBootstrap_ValidatesAgainstRealEnvoy(t *testing.T) {
 			name: "allow-docker-gateway + insecure-allow-all + stdio (egress only)",
 			spec: proxySpec{
 				WorkloadName: "demo", TransportType: "stdio", AllowDockerGateway: true,
-				GatewayIPs:  gateways,
-				Permissions: &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true}},
+				GatewayIPs:      gateways,
+				InternalSubnets: testInternalSubnets,
+				Permissions:     &permissions.NetworkPermissions{Outbound: &permissions.OutboundNetworkPermissions{InsecureAllowAll: true}},
 			},
 		},
 	}
@@ -828,11 +984,13 @@ func TestEnvoyProxy_SetupOrchestration(t *testing.T) {
 			e := &envoyProxy{client: c}
 
 			spec := proxySpec{
-				WorkloadName:  "app",
-				TransportType: tt.transport,
-				UpstreamPort:  tt.upstreamPort,
-				GatewayIPs:    testGatewayIPs,
-				Endpoints:     map[string]*network.EndpointSettings{},
+				WorkloadName:    "app",
+				TransportType:   tt.transport,
+				UpstreamPort:    tt.upstreamPort,
+				GatewayIPs:      testGatewayIPs,
+				IngressToken:    testIngressToken,
+				InternalSubnets: testInternalSubnets,
+				Endpoints:       map[string]*network.EndpointSettings{},
 			}
 
 			// SetupEgress must NOT create the container — it only returns env vars.
@@ -888,11 +1046,13 @@ func TestEnvoyProxy_SetupIngress_ConcurrentSameUpstreamPort(t *testing.T) {
 				imageManager: &fakeImageManager{availableImages: map[string]struct{}{defaultEnvoyImage: {}}},
 			}}
 			spec := proxySpec{
-				WorkloadName:  fmt.Sprintf("app-%d", idx),
-				TransportType: "streamable-http",
-				UpstreamPort:  upstreamPort,
-				GatewayIPs:    testGatewayIPs,
-				Endpoints:     map[string]*network.EndpointSettings{},
+				WorkloadName:    fmt.Sprintf("app-%d", idx),
+				TransportType:   "streamable-http",
+				UpstreamPort:    upstreamPort,
+				GatewayIPs:      testGatewayIPs,
+				IngressToken:    testIngressToken,
+				InternalSubnets: testInternalSubnets,
+				Endpoints:       map[string]*network.EndpointSettings{},
 			}
 			port, err := e.SetupIngress(t.Context(), spec, egressResult{})
 			ports[idx] = port
@@ -973,6 +1133,28 @@ func TestListenerTimeoutsDisabledForStreaming(t *testing.T) {
 		}
 	}
 	assert.True(t, sawPlainHTTP, "egress must have a plain-HTTP route")
+}
+
+// TestBuildIngressListener_MarksItsRefusals verifies that the ingress marks
+// its own 403 (an RBAC refusal, a local reply) with runtime.IngressRefusedHeader
+// and strips the header from the MCP server's responses, so the proxy runner's
+// health check can tell the two apart.
+func TestBuildIngressListener_MarksItsRefusals(t *testing.T) {
+	t.Parallel()
+
+	listener := buildIngressListener(proxySpec{WorkloadName: "myserver", IngressToken: testIngressToken}, 18080)
+	hcm, ok := listener.FilterChains[0].Filters[0].TypedConfig.(*envoyHCM)
+	require.True(t, ok)
+	raw, err := json.Marshal(hcm.LocalReplyConfig)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"mappers": [{
+		"filter": {"status_code_filter": {"comparison": {"op": "EQ",
+			"value": {"default_value": 403, "runtime_key": "toolhive.ingress_refused_status"}}}},
+		"headers_to_add": [{"header": {"key": "x-toolhive-ingress-refused", "value": "true"},
+			"append_action": "OVERWRITE_IF_EXISTS_OR_ADD"}]
+	}]}`, string(raw))
+	require.Len(t, hcm.RouteConfig.VirtualHosts, 1)
+	assert.Equal(t, []string{"x-toolhive-ingress-refused"}, hcm.RouteConfig.VirtualHosts[0].ResponseHeadersToRemove)
 }
 
 // TestBuildAllowlistPolicies_AllowPort verifies that AllowPort entries are
@@ -1306,4 +1488,28 @@ func TestEnvoyGatewayAllowUsesSameAddressSetAsDeny(t *testing.T) {
 		assert.Truef(t, authorityMatched(deny, authority), "deny must match %q", authority)
 		assert.Truef(t, authorityMatched(allow, authority), "opt-in allow must match %q", authority)
 	}
+}
+
+// TestEnvoyIngressRequiresRunnerToken verifies that the ingress listener
+// refuses requests without the deployment's ingress token before routing
+// them, and strips the header before the MCP server.
+func TestEnvoyIngressRequiresRunnerToken(t *testing.T) {
+	t.Parallel()
+
+	spec := proxySpec{WorkloadName: "app", TransportType: "sse", UpstreamPort: 8080, IngressToken: testIngressToken}
+	hcm := buildIngressListener(spec, 18080).FilterChains[0].Filters[0].TypedConfig.(*envoyHCM)
+
+	require.Len(t, hcm.HTTPFilters, 2)
+	tokenFilter, ok := hcm.HTTPFilters[0].TypedConfig.(*envoyHTTPRBAC)
+	require.True(t, ok, "the token filter must run before the router")
+	require.Equal(t, "ALLOW", tokenFilter.Rules.Action)
+	require.Len(t, tokenFilter.Rules.Policies, 1)
+	policy, ok := tokenFilter.Rules.Policies[runnerPolicy]
+	require.True(t, ok)
+	assert.Equal(t, []envoyPrincipal{{Any: true}}, policy.Principals)
+	assert.Equal(t, []envoyPermission{{Header: &envoyHeaderMatcher{
+		Name:        "x-toolhive-ingress-token",
+		StringMatch: &envoyStringMatch{Exact: testIngressToken},
+	}}}, policy.Permissions)
+	assert.Equal(t, []string{"x-toolhive-ingress-token"}, hcm.RouteConfig.VirtualHosts[0].RequestHeadersToRemove)
 }

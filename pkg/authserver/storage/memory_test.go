@@ -20,12 +20,9 @@ package storage
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math/big"
 	"net/url"
 	"reflect"
 	"sync"
@@ -33,16 +30,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/ory/fosite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
-	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/registration"
 	authsession "github.com/stacklok/toolhive/pkg/authserver/server/session"
+	"github.com/stacklok/toolhive/pkg/authserver/storage/internal/logtest"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
 
@@ -272,61 +268,6 @@ func TestMemoryStorage_Client(t *testing.T) {
 	}
 }
 
-// storedPrivateKeyJWTClientCases are stored clients that GetClient must
-// recheck against the current private_key_jwt key limits. Shared by the
-// memory and Redis backends.
-func storedPrivateKeyJWTClientCases() []struct {
-	name    string
-	keys    []jose.JSONWebKey
-	wantErr bool
-} {
-	key := func(bits, e int) jose.JSONWebKey {
-		return jose.JSONWebKey{Key: &rsa.PublicKey{N: new(big.Int).Lsh(big.NewInt(1), uint(bits-1)), E: e}, Use: "sig"}
-	}
-	tooMany := make([]jose.JSONWebKey, 11)
-	for i := range tooMany {
-		tooMany[i] = key(2048, 65537)
-	}
-	return []struct {
-		name    string
-		keys    []jose.JSONWebKey
-		wantErr bool
-	}{
-		{"valid key loads", []jose.JSONWebKey{key(2048, 65537)}, false},
-		{"oversized modulus", []jose.JSONWebKey{key(8193, 65537)}, true},
-		{"oversized exponent", []jose.JSONWebKey{key(2048, 65539)}, true},
-		{"too many keys", tooMany, true},
-	}
-}
-
-func storedPrivateKeyJWTClient(id string, keys []jose.JSONWebKey) *fosite.DefaultOpenIDConnectClient {
-	return &fosite.DefaultOpenIDConnectClient{
-		DefaultClient:                     &fosite.DefaultClient{ID: id},
-		TokenEndpointAuthMethod:           oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
-		TokenEndpointAuthSigningAlgorithm: "RS256",
-		JSONWebKeys:                       fositejose.ToFositeKeySet(&jose.JSONWebKeySet{Keys: keys}),
-	}
-}
-
-func TestMemoryStorage_GetClientRechecksPrivateKeyJWTKeys(t *testing.T) {
-	t.Parallel()
-	for _, tt := range storedPrivateKeyJWTClientCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			withStorage(t, func(ctx context.Context, s *MemoryStorage) {
-				client := storedPrivateKeyJWTClient("stored-client", tt.keys)
-				require.NoError(t, s.RegisterClient(ctx, client))
-				got, err := s.GetClient(ctx, client.GetID())
-				if tt.wantErr {
-					require.ErrorIs(t, err, fosite.ErrInvalidClient)
-					return
-				}
-				require.NoError(t, err)
-				assert.Equal(t, client.GetID(), got.GetID())
-			})
-		})
-	}
-}
-
 func TestMemoryStorage_RegisterClient(t *testing.T) {
 	withStorage(t, func(ctx context.Context, s *MemoryStorage) {
 		client := &mockClient{id: "test-client"}
@@ -386,102 +327,6 @@ func TestMemoryStorage_RegisterClient_AlwaysCreateOnly(t *testing.T) {
 			assert.Equal(t, existing, retrieved)
 		})
 	}
-}
-
-// newConfiguredPrivateKeyJWTClient builds a pre-provisioned private_key_jwt
-// client holding a fresh public key.
-func newConfiguredPrivateKeyJWTClient(t *testing.T, id string) fosite.Client {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	require.NoError(t, err)
-	client, err := registration.NewStaticDelegateClient(registration.Config{
-		ID:                      id,
-		TokenEndpointAuthMethod: oauthproto.TokenEndpointAuthMethodPrivateKeyJWT,
-		JSONWebKeys: &jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
-			Key: &key.PublicKey, KeyID: "k", Use: "sig", Algorithm: string(jose.RS256),
-		}}},
-		Scopes:   []string{"openid"},
-		Audience: []string{"https://mcp.example"},
-	})
-	require.NoError(t, err)
-	return client
-}
-
-// requireKeyRotationOverwrites reconciles two private_key_jwt clients with the
-// same ID but different keys and checks the second replaces the first.
-func requireKeyRotationOverwrites(t *testing.T, s Storage) {
-	t.Helper()
-	ctx := t.Context()
-	first := newConfiguredPrivateKeyJWTClient(t, "broker")
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, first))
-	rotated := newConfiguredPrivateKeyJWTClient(t, "broker")
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, rotated))
-
-	got, err := s.GetClient(ctx, "broker")
-	require.NoError(t, err)
-	assert.False(t, registration.DCRIssued(got))
-	oidc, ok := got.(fosite.OpenIDConnectClient)
-	require.True(t, ok)
-	assert.Equal(t, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT, oidc.GetTokenEndpointAuthMethod())
-	assert.Equal(t, rotated.(fosite.OpenIDConnectClient).GetJSONWebKeys().Keys[0].Key, oidc.GetJSONWebKeys().Keys[0].Key)
-}
-
-// requireSecretClientShapes round-trips an unpinned and a client_secret_post
-// pinned delegate client, then reconciles the same ID from unpinned to pinned
-// and checks the stored row switches shape.
-func requireSecretClientShapes(t *testing.T, s Storage) {
-	t.Helper()
-	ctx := t.Context()
-	build := func(id, method string) fosite.Client {
-		client, err := registration.NewStaticDelegateClient(registration.Config{
-			ID:                      id,
-			Secret:                  "a-delegate-secret-of-sufficient-length",
-			TokenEndpointAuthMethod: method,
-			Scopes:                  []string{"openid"},
-			Audience:                []string{"https://mcp.example"},
-		})
-		require.NoError(t, err)
-		return client
-	}
-
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, build("unpinned", "")))
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, build("pinned", oauthproto.TokenEndpointAuthMethodClientSecretPost)))
-
-	unpinned, err := s.GetClient(ctx, "unpinned")
-	require.NoError(t, err)
-	assert.NotImplements(t, (*fosite.OpenIDConnectClient)(nil), unpinned)
-	assert.NotEmpty(t, unpinned.GetHashedSecret())
-	assert.False(t, registration.DCRIssued(unpinned))
-
-	pinned, err := s.GetClient(ctx, "pinned")
-	require.NoError(t, err)
-	assert.Implements(t, (*fosite.OpenIDConnectClient)(nil), pinned)
-	assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretPost,
-		pinned.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
-	assert.NotEmpty(t, pinned.GetHashedSecret())
-	assert.False(t, registration.DCRIssued(pinned))
-
-	require.NoError(t, s.ReconcileConfiguredClient(ctx, build("unpinned", oauthproto.TokenEndpointAuthMethodClientSecretPost)))
-	switched, err := s.GetClient(ctx, "unpinned")
-	require.NoError(t, err)
-	assert.Implements(t, (*fosite.OpenIDConnectClient)(nil), switched)
-	assert.Equal(t, oauthproto.TokenEndpointAuthMethodClientSecretPost,
-		switched.(fosite.OpenIDConnectClient).GetTokenEndpointAuthMethod())
-	assert.NotEmpty(t, switched.GetHashedSecret())
-}
-
-func TestMemoryStorage_ReconcileConfiguredSecretClientShapes(t *testing.T) {
-	t.Parallel()
-	s := NewMemoryStorage()
-	defer s.Close()
-	requireSecretClientShapes(t, s)
-}
-
-func TestMemoryStorage_ReconcileConfiguredPrivateKeyJWTClient(t *testing.T) {
-	t.Parallel()
-	s := NewMemoryStorage()
-	defer s.Close()
-	requireKeyRotationOverwrites(t, s)
 }
 
 // TestMemoryStorage_ReconcileConfiguredClient covers the create/idempotent/
@@ -1590,7 +1435,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
 
-		clock.Advance(recentRotationWindow - time.Millisecond)
+		clock.Advance(RecentRotationWindow - time.Millisecond)
 		_, err := s.GetRefreshTokenSession(ctx, "refresh-sig", nil)
 		requireNotFoundError(t, err)
 		assert.NotErrorIs(t, err, fosite.ErrInactiveToken)
@@ -1632,7 +1477,7 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
-		clock.Advance(recentRotationWindow)
+		clock.Advance(RecentRotationWindow)
 
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
@@ -1703,26 +1548,26 @@ func TestMemoryStorage_RotatedRefreshToken_Reuse(t *testing.T) {
 //
 //nolint:paralleltest // captures the process-global slog default
 func TestMemoryStorage_RotatedRefreshToken_ReuseWarnedOnce(t *testing.T) {
-	logs := captureSlog(t)
+	logs := logtest.Capture(t)
 	ctx := t.Context()
 	s, clock := newRotatedMemoryStorage(t)
-	clock.Advance(recentRotationWindow)
+	clock.Advance(RecentRotationWindow)
 
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
-	require.Len(t, logs.warnsFor(testClient().GetID()), 1, "the first delete reports the reuse")
-	assert.Equal(t, "request-123", logs.warnsFor(testClient().GetID())[0]["request_id"])
+	require.Len(t, logs.WarnsFor(testClient().GetID()), 1, "the first delete reports the reuse")
+	assert.Equal(t, "request-123", logs.WarnsFor(testClient().GetID())[0]["request_id"])
 
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
-	assert.Len(t, logs.warnsFor(testClient().GetID()), 1, "replays must not warn again")
+	assert.Len(t, logs.WarnsFor(testClient().GetID()), 1, "replays must not warn again")
 
 	// A second rotated token of the same grant is the same reuse.
 	request := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
 	require.NoError(t, s.CreateRefreshTokenSession(ctx, "refresh-sig-2", "", request))
 	require.NoError(t, s.RotateRefreshToken(ctx, "request-123", "refresh-sig-2"))
-	clock.Advance(recentRotationWindow)
+	clock.Advance(RecentRotationWindow)
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig-2"))
-	assert.Len(t, logs.warnsFor(testClient().GetID()), 1, "one warning per grant")
+	assert.Len(t, logs.WarnsFor(testClient().GetID()), 1, "one warning per grant")
 }
 
 func TestMemoryStorage_RevokedGrant(t *testing.T) {
@@ -1732,7 +1577,7 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
-		clock.Advance(recentRotationWindow)
+		clock.Advance(RecentRotationWindow)
 
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
@@ -1753,7 +1598,7 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
-		clock.Advance(recentRotationWindow)
+		clock.Advance(RecentRotationWindow)
 
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 		require.NoError(t, s.RevokeRefreshToken(ctx, "request-123"))
@@ -1779,7 +1624,7 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
-		clock.Advance(recentRotationWindow)
+		clock.Advance(RecentRotationWindow)
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
 		other := newMockRequesterWithExpiration("request-456", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
@@ -1794,21 +1639,21 @@ func TestMemoryStorage_RevokedGrant(t *testing.T) {
 		t.Parallel()
 		ctx := t.Context()
 		s, clock := newRotatedMemoryStorage(t)
-		clock.Advance(recentRotationWindow)
+		clock.Advance(RecentRotationWindow)
 		require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
 		s.mu.RLock()
 		expiresAt, ok := s.revokedGrants["request-123"]
 		s.mu.RUnlock()
 		require.True(t, ok)
-		assert.Equal(t, clock.Now().Add(revokedGrantTTL), expiresAt)
+		assert.Equal(t, clock.Now().Add(RevokedGrantTTL), expiresAt)
 
 		// The successor row expires an hour from now, well before the clock
 		// advance below. GetRefreshTokenSession does not check row expiry, so
 		// only the marker decides the outcome here.
 		successor := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
 		require.NoError(t, s.CreateRefreshTokenSession(ctx, "successor-sig", "", successor))
-		clock.Advance(revokedGrantTTL + time.Second)
+		clock.Advance(RevokedGrantTTL + time.Second)
 		_, err := s.GetRefreshTokenSession(ctx, "successor-sig", nil)
 		require.NoError(t, err, "an expired marker no longer refuses")
 
@@ -1830,7 +1675,7 @@ func TestMemoryStorage_RotatedRefreshToken_EmptyRequestID(t *testing.T) {
 	request := newMockRequester("", testClient())
 	require.NoError(t, s.CreateRefreshTokenSession(ctx, "empty-sig", "", request))
 	require.NoError(t, s.RotateRefreshToken(ctx, "", "empty-sig"))
-	clock.Advance(recentRotationWindow)
+	clock.Advance(RecentRotationWindow)
 
 	got, err := s.GetRefreshTokenSession(ctx, "empty-sig", nil)
 	require.Error(t, err)
@@ -3920,7 +3765,7 @@ func TestMemoryStorage_DCRCredentials_UpdateExpiredPresentRow(t *testing.T) {
 }
 
 // TestMemoryStorage_DCRCredentials_UpdateInvalidInputRejected pins that Update
-// runs the same validateDCRCredentialsForStore gate as Store. The full
+// runs the same ValidateDCRCredentialsForStore gate as Store. The full
 // per-field matrix is covered by
 // TestMemoryStorage_DCRCredentials_StoreInvalidInputRejected against the shared
 // function; this only confirms Update is wired to it.
@@ -4042,18 +3887,6 @@ func TestMemoryStorage_DCRCredentials_UpdateIfUnchanged(t *testing.T) {
 	})
 }
 
-// TestMemoryStorage_DCRCredentials_UpdateIfUnchangedPerField runs the shared
-// per-field comparison test against the memory backend.
-func TestMemoryStorage_DCRCredentials_UpdateIfUnchangedPerField(t *testing.T) {
-	t.Parallel()
-	runDCRCASPerFieldTest(t, func(t *testing.T) DCRCredentialStore {
-		t.Helper()
-		s := NewMemoryStorage()
-		t.Cleanup(func() { _ = s.Close() })
-		return s
-	})
-}
-
 // TestDCRCredentialsEqual_TimeFieldsCompareByInstant pins that
 // dcrCredentialsEqual compares every time.Time field of DCRCredentials by
 // instant, not with ==. It discovers the fields by reflection, so a time
@@ -4075,7 +3908,7 @@ func TestDCRCredentialsEqual_TimeFieldsCompareByInstant(t *testing.T) {
 			t.Parallel()
 			now := time.Now() // carries a monotonic reading
 			a := dcrCASFixture(dcrFixtureKey(), "original")
-			b := cloneDCRCredentials(a)
+			b := CloneDCRCredentials(a)
 			reflect.ValueOf(a).Elem().Field(i).Set(reflect.ValueOf(now))
 			reflect.ValueOf(b).Elem().Field(i).Set(reflect.ValueOf(now.Round(0).In(elsewhere)))
 
@@ -4089,7 +3922,7 @@ func TestDCRCredentialsEqual_TimeFieldsCompareByInstant(t *testing.T) {
 }
 
 // TestMemoryStorage_DCRCredentials_UpdateIfUnchangedInvalidInput pins the
-// input contract: creds runs the shared validateDCRCredentialsForStore gate,
+// input contract: creds runs the shared ValidateDCRCredentialsForStore gate,
 // expected must be non-nil, and expected must address the same key as creds.
 func TestMemoryStorage_DCRCredentials_UpdateIfUnchangedInvalidInput(t *testing.T) {
 	t.Parallel()
@@ -4474,27 +4307,6 @@ func TestScopesHash_DistinctForDistinctScopes(t *testing.T) {
 	assert.Equal(t, d, e)
 }
 
-func TestMemoryStorage_ExchangeGrantContract(t *testing.T) {
-	t.Parallel()
-	runExchangeGrantStorageContract(t, func(t *testing.T) (ExchangeGrantStorage, func(time.Duration)) {
-		t.Helper()
-		clock := &manualClock{now: contractEpoch}
-		s := NewMemoryStorage(withClientClock(clock.Now))
-		t.Cleanup(func() { _ = s.Close() })
-		return s, clock.Advance
-	})
-}
-
-func TestMemoryStorage_UserIdentityContract(t *testing.T) {
-	t.Parallel()
-	runUserIdentityStorageContract(t, func(t *testing.T) UserStorage {
-		t.Helper()
-		s := NewMemoryStorage()
-		t.Cleanup(func() { _ = s.Close() })
-		return s
-	})
-}
-
 func TestMemoryStorage_ExchangeGrantCleanup(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -4562,10 +4374,10 @@ func TestMemoryStorage_ExchangeGrantChildrenWriteNoMarker(t *testing.T) {
 //
 //nolint:paralleltest // captures the process-global slog default
 func TestMemoryStorage_RevokedGrant_RefusalWarns(t *testing.T) {
-	logs := captureSlog(t)
+	logs := logtest.Capture(t)
 	ctx := t.Context()
 	s, clock := newRotatedMemoryStorage(t)
-	clock.Advance(recentRotationWindow)
+	clock.Advance(RecentRotationWindow)
 	require.NoError(t, s.DeleteRefreshTokenSession(ctx, "refresh-sig"))
 
 	successor := newMockRequesterWithExpiration("request-123", testClient(), fosite.RefreshToken, clock.Now().Add(time.Hour))
@@ -4574,8 +4386,8 @@ func TestMemoryStorage_RevokedGrant_RefusalWarns(t *testing.T) {
 	require.ErrorIs(t, err, fosite.ErrInactiveToken)
 
 	const msg = "refresh token of a revoked grant refused"
-	require.Equal(t, 1, logs.logCount(slog.LevelWarn, msg))
-	attrs := logs.attrsFor(slog.LevelWarn, msg)[0]
+	require.Equal(t, 1, logs.LogCount(slog.LevelWarn, msg))
+	attrs := logs.AttrsFor(slog.LevelWarn, msg)[0]
 	assert.Equal(t, "request-123", attrs["request_id"])
 	assert.Equal(t, testClient().GetID(), attrs["client_id"])
 	assert.NotContains(t, attrs, "signature")

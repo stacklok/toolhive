@@ -19,6 +19,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
+	storageredis "github.com/stacklok/toolhive/pkg/authserver/storage/redisstore"
 )
 
 func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testing.T) {
@@ -40,13 +41,13 @@ func TestIntegration_EmbeddedAuthServer_SPIFFERedisRestartAndCollision(t *testin
 	require.NoError(t, err)
 	port, err := container.MappedPort(ctx, "6379/tcp")
 	require.NoError(t, err)
-	newStorage := func() *storage.RedisStorage {
-		return storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
+	newStorage := func() *storageredis.RedisStorage {
+		return storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
 			Addr: fmt.Sprintf("%s:%s", host, port.Port()),
 		}), "integration:spiffe:")
 	}
-	newStorageWithPrefix := func(prefix string) *storage.RedisStorage {
-		return storage.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
+	newStorageWithPrefix := func(prefix string) *storageredis.RedisStorage {
+		return storageredis.NewRedisStorageWithClient(redis.NewClient(&redis.Options{
 			Addr: fmt.Sprintf("%s:%s", host, port.Port()),
 		}), prefix)
 	}

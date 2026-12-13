@@ -27,6 +27,13 @@ type causeError struct{ err, cause error }
 func (e *causeError) Error() string   { return e.err.Error() }
 func (e *causeError) Unwrap() []error { return []error{e.err, e.cause} }
 
+// FileOptions returns the dialect scripts are compiled with. It leaves the
+// set builtin disabled, so a script can only reach a predeclared global
+// named set.
+func FileOptions() *syntax.FileOptions {
+	return &syntax.FileOptions{}
+}
+
 // ExecuteResult holds the raw Starlark result of a script execution.
 type ExecuteResult struct {
 	// Value is the Starlark value returned by the script's top-level return.
@@ -68,7 +75,7 @@ func ExecuteWithStats(
 	}
 
 	resultGlobals, err := starlark.ExecFileOptions(
-		&syntax.FileOptions{},
+		FileOptions(),
 		thread,
 		"script.star",
 		wrapped,

@@ -344,10 +344,18 @@ func (r *RFC7662Provider) IntrospectToken(ctx context.Context, token string) (jw
 	return parseIntrospectionClaims(strings.NewReader(string(body)))
 }
 
+// MaxTokenLength is the longest bearer token, in bytes, that TokenValidator
+// accepts. A JWT is decoded into maps before its signature is checked, so
+// the length is checked first. 32 KiB is several times the size of tokens
+// that carry large group or role claims, and more than most reverse proxies
+// forward in a single header.
+const MaxTokenLength = 32 * 1024
+
 // Common errors
 var (
 	ErrNoToken                 = errors.New("no token provided")
 	ErrInvalidToken            = errors.New("invalid token")
+	ErrTokenTooLong            = fmt.Errorf("%w: longer than %d bytes", ErrInvalidToken, MaxTokenLength)
 	ErrTokenExpired            = errors.New("token expired")
 	ErrInvalidIssuer           = errors.New("invalid issuer")
 	ErrInvalidAudience         = errors.New("invalid audience")
@@ -1381,6 +1389,13 @@ func (v *TokenValidator) ValidateToken(ctx context.Context, tokenString string) 
 func (v *TokenValidator) validateToken(ctx context.Context, tokenString string) (
 	claims jwt.MapClaims, keySource KeySource, err error,
 ) {
+	// Checked before anything parses the token or sends it to an
+	// introspection endpoint. admitExpiredToken runs only on a token that
+	// passed this check.
+	if len(tokenString) > MaxTokenLength {
+		return nil, KeySourceNone, ErrTokenTooLong
+	}
+
 	// Ensure OIDC discovery is complete (lazy discovery with retry).
 	// When a local key provider is configured (embedded auth server),
 	// discovery failure is non-fatal — signing keys can be resolved

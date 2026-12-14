@@ -126,7 +126,7 @@ func (r *InventoryReporter) report(ctx context.Context) {
 		slog.Debug("failed to collect skill and plugin inventory", "error", err)
 		return
 	}
-	if err := r.client.SendInventory(r.instanceID, inv.record(time.Now().UTC())); err != nil {
+	if err := r.client.SendInventory(ctx, r.instanceID, inv.record(time.Now().UTC())); err != nil {
 		slog.Debug("failed to send skill and plugin inventory", "error", err)
 	}
 }

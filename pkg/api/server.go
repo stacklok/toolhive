@@ -719,12 +719,10 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
-	// The reporter stops when Start returns, whichever way it returns.
-	if s.inventoryReporter != nil {
-		reportCtx, cancelReport := context.WithCancel(ctx)
-		defer cancelReport()
-		go s.inventoryReporter.Run(reportCtx)
-	}
+	// The reporter stops, and Start waits for it, before the stores it reads
+	// are closed, whichever way Start returns.
+	stopReporter := s.startInventoryReporter(ctx)
+	defer stopReporter()
 
 	// Start server in a goroutine
 	serverErr := make(chan error, 1)
@@ -738,13 +736,35 @@ func (s *Server) Start(ctx context.Context) error {
 	// Wait for context cancellation or server error
 	select {
 	case <-ctx.Done():
+		stopReporter()
 		return s.shutdown()
 	case err := <-serverErr:
 		if err != nil {
+			stopReporter()
 			s.cleanup()
 			return err
 		}
 		return nil
+	}
+}
+
+// startInventoryReporter runs the usage inventory reporter, if one is
+// configured, until ctx is cancelled or the returned function is called. The
+// returned function cancels the reporter and blocks until Run has returned, so
+// no snapshot is in flight afterwards. It is safe to call more than once.
+func (s *Server) startInventoryReporter(ctx context.Context) func() {
+	if s.inventoryReporter == nil {
+		return func() {}
+	}
+	reportCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.inventoryReporter.Run(reportCtx)
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 

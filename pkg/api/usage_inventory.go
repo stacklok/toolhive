@@ -151,11 +151,12 @@ func disabledInConfigFile(path string) bool {
 // release, so a read never overlaps a write.
 func readConfigLocked(path string) ([]byte, error) {
 	lockPath := path + ".lock"
-	fileLock := lockfile.NewTrackedLock(lockPath)
 	ctx, cancel := context.WithTimeout(context.Background(), configLockTimeout)
 	defer cancel()
 
-	locked, err := fileLock.TryLockContext(ctx, 100*time.Millisecond)
+	// AcquireTrackedLock registers the lock for cleanup only once it is held,
+	// so a timeout leaves nothing registered that another writer still holds.
+	fileLock, locked, err := lockfile.AcquireTrackedLock(ctx, lockPath, 100*time.Millisecond)
 	if err != nil {
 		return nil, fmt.Errorf("failed to acquire config lock: %w", err)
 	}

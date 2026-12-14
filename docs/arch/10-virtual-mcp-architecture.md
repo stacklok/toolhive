@@ -126,6 +126,13 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+An embedder can stop the query stage from listing some kinds for one backend by
+setting `vmcp.Backend.ListExclusions`. The backend client checks it before
+sending each list request (`pkg/vmcp/client`), and so do persistent session
+initialization (`pkg/vmcp/session/internal/backend`) and the health probe. An
+excluded kind is never requested and adds no routes. See
+[Per-backend list exclusions](vmcp-library.md#per-backend-list-exclusions).
+
 ### Backends the user has not connected
 
 On a delegated request, the query stage reads the user's credential for the

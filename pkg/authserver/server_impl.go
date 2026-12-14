@@ -29,6 +29,7 @@ import (
 	"github.com/spiffe/go-spiffe/v2/bundle/x509bundle"
 	"golang.org/x/time/rate"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	oauthserver "github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/server/clientcredentials"
@@ -500,7 +501,7 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 
 	handlerInstance, err := handlers.NewHandler(fositeProvider, authServerConfig, stor, upstreams,
 		buildHandlerOptions(refresherIface, cfg.UpstreamFilter, cfg.RegistrationRateLimit, cfg.ConsentExemptClientIDs,
-			cfg.ConnectEntryPoint, cfg.ConnectReturnURL)...)
+			cfg.ConnectEntryPoint, cfg.ConnectReturnURL, cfg.Auditor)...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
@@ -1351,8 +1352,8 @@ func buildDeviceFlowFactory(cfg Config, stor storage.Storage) (oauthserver.Facto
 // refresher is always wired, the filter is added only when configured so a nil
 // filter preserves walking every upstream, the register rate limit only when
 // configured so a nil one keeps the handler default, and consent-exempt IDs
-// only when the caller supplied a non-empty allowlist, and the connect return
-// URL only when set.
+// only when the caller supplied a non-empty allowlist, the connect return
+// URL only when set, and the auditor only when set.
 func buildHandlerOptions(
 	refresher storage.UpstreamTokenRefresher,
 	filter upstreamfilter.UpstreamFilter,
@@ -1360,6 +1361,7 @@ func buildHandlerOptions(
 	consentExemptClientIDs []string,
 	connectEntryPoint bool,
 	connectReturnURL string,
+	auditor *audit.AuthServerAuditor,
 ) []handlers.Option {
 	opts := []handlers.Option{handlers.WithUpstreamRefresher(refresher)}
 	if filter != nil {
@@ -1377,6 +1379,9 @@ func buildHandlerOptions(
 	}
 	if connectReturnURL != "" {
 		opts = append(opts, handlers.WithConnectReturnURL(connectReturnURL))
+	}
+	if auditor != nil {
+		opts = append(opts, handlers.WithAuditor(auditor))
 	}
 	return opts
 }

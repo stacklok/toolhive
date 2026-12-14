@@ -231,12 +231,12 @@ func (c *coreVMCP) connectAnswer(
 // pkg/vmcp/callbinding) to the backend its entry names, on the routing table
 // this call dispatches with. target is nil for a composite tool, which a
 // call-bound token may not run. The server's call-binding middleware checked
-// the route before admitting the call, on an earlier aggregation; a backend
-// that dropped out of the view in between could move the name to another
-// backend or to a composite it shadowed. Like the admission decision above,
-// the check is repeated here on the view the call is dispatched from, and
-// fails closed with ErrAuthorizationFailed, as it does for a list-call entry or
-// an unusable claim. A token without an entry passes.
+// the route before admitting the call, on an earlier aggregation; a change in
+// the view in between could move the name to another backend, or to a
+// composite of the same name whose steps became reachable. Like the admission
+// decision above, the check is repeated here on the view the call is
+// dispatched from, and fails closed with ErrAuthorizationFailed, as it does for
+// a list-call entry or an unusable claim. A token without an entry passes.
 func checkCallBinding(ctx context.Context, identity *auth.Identity, name string, target *vmcp.BackendTarget) error {
 	if identity == nil {
 		return nil

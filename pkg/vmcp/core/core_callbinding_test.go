@@ -37,48 +37,59 @@ func callBoundIdentity(server, tool string, details any) *auth.Identity {
 }
 
 // TestCallTool_CallBindingHoldsAtDispatch changes the route between the
-// lookup the call-binding middleware makes and the dispatch: the backend the
-// token names drops out of the view, so the name moves to another backend or
-// to the composite it shadowed. CallTool must refuse the call and reach no
-// backend.
+// lookup the call-binding middleware makes and the dispatch: the name moves to
+// another backend, or a composite of the same name, withheld at lookup because
+// a step was unreachable, is served at dispatch and takes the name over.
+// CallTool must refuse the call and reach no backend.
 func TestCallTool_CallBindingHoldsAtDispatch(t *testing.T) {
 	t.Parallel()
 
 	bound := &vmcp.BackendTarget{WorkloadID: "github", BaseURL: "http://github:8080"}
 	other := &vmcp.BackendTarget{WorkloadID: "other", BaseURL: "http://other:8080"}
-	atLookup := &aggregator.AggregatedCapabilities{
-		Tools: []vmcp.Tool{{Name: "read", BackendID: "github"}, {Name: "other.echo", BackendID: "other"}},
-		RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
-			"read": bound, "other.echo": other,
+	// A composite named like the bound tool. Its step runs on another backend.
+	readComposite := map[string]*composer.WorkflowDefinition{
+		"read": {Name: "read", Steps: []composer.WorkflowStep{
+			{ID: "s1", Type: composer.StepTypeTool, Tool: "other.echo"},
 		}},
 	}
 	tests := []struct {
 		name       string
+		defs       map[string]*composer.WorkflowDefinition
+		atLookup   *aggregator.AggregatedCapabilities
 		atDispatch *aggregator.AggregatedCapabilities
 	}{
-		{name: "name moves to another backend", atDispatch: &aggregator.AggregatedCapabilities{
-			Tools:        []vmcp.Tool{{Name: "read", BackendID: "other"}, {Name: "other.echo", BackendID: "other"}},
-			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": other, "other.echo": other}},
-		}},
-		{name: "name moves to the composite it shadowed", atDispatch: &aggregator.AggregatedCapabilities{
-			Tools:        []vmcp.Tool{{Name: "other.echo", BackendID: "other"}},
-			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"other.echo": other}},
-		}},
+		{
+			name: "name moves to another backend",
+			atLookup: &aggregator.AggregatedCapabilities{
+				Tools:        []vmcp.Tool{{Name: "read", BackendID: "github"}, {Name: "other.echo", BackendID: "other"}},
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": bound, "other.echo": other}},
+			},
+			atDispatch: &aggregator.AggregatedCapabilities{
+				Tools:        []vmcp.Tool{{Name: "read", BackendID: "other"}, {Name: "other.echo", BackendID: "other"}},
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": other, "other.echo": other}},
+			},
+		},
+		{
+			name: "a withheld composite is served and takes the name",
+			defs: readComposite,
+			atLookup: &aggregator.AggregatedCapabilities{
+				Tools:        []vmcp.Tool{{Name: "read", BackendID: "github"}},
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": bound}},
+			},
+			atDispatch: &aggregator.AggregatedCapabilities{
+				Tools:        []vmcp.Tool{{Name: "read", BackendID: "github"}, {Name: "other.echo", BackendID: "other"}},
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{"read": bound, "other.echo": other}},
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			cfg, m := baseConfig(t)
-			// A composite named like the bound tool, shadowed while the bound
-			// backend serves that name. Its step runs on another backend.
-			cfg.WorkflowDefs = map[string]*composer.WorkflowDefinition{
-				"read": {Name: "read", Steps: []composer.WorkflowStep{
-					{ID: "s1", Type: composer.StepTypeTool, Tool: "other.echo"},
-				}},
-			}
+			cfg.WorkflowDefs = tc.defs
 			m.reg.EXPECT().List(gomock.Any()).Return(nil).Times(2)
 			gomock.InOrder(
-				m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(atLookup, nil),
+				m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(tc.atLookup, nil),
 				m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(tc.atDispatch, nil),
 			)
 			m.client.EXPECT().

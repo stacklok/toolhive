@@ -2351,8 +2351,9 @@ deadline of its own; if that fails, the replica that ran the call remembers it a
 refuses its messages, while other replicas follow the record.
 
 **Dispatch.** The middleware resolves the route on one aggregation and the core
-dispatches on another, and a backend can drop out of the view in between, moving the
-tool name to another backend or to a composite it shadowed. So `core.CallTool` repeats
+dispatches on another, and the view can change in between, moving the tool name to
+another backend, or to a composite of the same name whose steps became reachable (a
+served composite hides the backend tool). So `core.CallTool` repeats
 the check on the view it dispatches from, as it repeats admission: for a call-bound
 token it refuses a composite tool and a backend other than the entry's `server`, with
 `ErrAuthorizationFailed`, before reaching any backend. It refuses every call from an

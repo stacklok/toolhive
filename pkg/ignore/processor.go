@@ -147,9 +147,7 @@ func (*Processor) loadIgnoreFile(filePath string) ([]string, error) {
 			continue
 		}
 
-		// filepath.Match checks the whole pattern's syntax even when the
-		// name does not match, so this rejects patterns Glob cannot use.
-		if _, err := filepath.Match(line, ""); err != nil {
+		if err := validatePattern(line); err != nil {
 			return nil, fmt.Errorf("%s line %d: invalid ignore pattern %q: %w", filePath, lineNo, line, err)
 		}
 
@@ -329,6 +327,48 @@ func leadsNowhere(path string) bool {
 	return errors.Is(err, fs.ErrNotExist) ||
 		errors.Is(err, syscall.ELOOP) ||
 		errors.Is(err, syscall.ENOTDIR)
+}
+
+// validatePattern returns filepath.ErrBadPattern when filepath.Glob cannot use
+// the pattern. filepath.Match(pattern, "") is not enough on its own: it stops
+// parsing at the first '*'-delimited chunk that does not match, so a later
+// malformed chunk such as the "[/" in "secrets-*[/" goes unreported. Each
+// chunk is therefore checked separately; Match always parses a single chunk to
+// the end.
+func validatePattern(pattern string) error {
+	for len(pattern) > 0 {
+		var chunk string
+		chunk, pattern = nextChunk(pattern)
+		if _, err := filepath.Match(chunk, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// nextChunk skips leading '*' characters, then splits off the text up to the
+// next '*' that is neither escaped nor inside a [...] character class. On
+// Windows the backslash is the path separator, not an escape.
+func nextChunk(pattern string) (chunk, rest string) {
+	pattern = strings.TrimLeft(pattern, "*")
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			if filepath.Separator != '\\' && i+1 < len(pattern) {
+				i++ // skip the escaped character
+			}
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '*':
+			if !inClass {
+				return pattern[:i], pattern[i:]
+			}
+		}
+	}
+	return pattern, ""
 }
 
 // escapeGlob escapes the glob metacharacters in a path so filepath.Glob

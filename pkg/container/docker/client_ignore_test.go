@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -128,6 +129,65 @@ func TestGetPermissionConfigFromProfile_FileMount(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, cfg.Mounts, 1)
 			assert.Equal(t, "/config.json", cfg.Mounts[0].Target)
+		})
+	}
+}
+
+// TestGetPermissionConfigFromProfile_RollsBackEarlierMounts checks that when a
+// later mount fails, the overlay artifacts already created for an earlier mount
+// are removed, so a failed run leaves nothing behind.
+//
+//nolint:paralleltest // t.Setenv and xdg.Reload mutate process-wide state
+func TestGetPermissionConfigFromProfile_RollsBackEarlierMounts(t *testing.T) {
+	t.Cleanup(xdg.Reload)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	xdg.Reload()
+	overlayRoot := filepath.Join(xdg.StateHome, "toolhive", "overlays")
+
+	// artifacts lists what the processors left below the overlay root.
+	artifacts := func(t *testing.T) []os.DirEntry {
+		t.Helper()
+		entries, err := os.ReadDir(overlayRoot)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		require.NoError(t, err)
+		return entries
+	}
+
+	// First mount: an ignored file, so it creates an overlay artifact.
+	first := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(first, ".env"), []byte("TOKEN=x"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(first, ".thvignore"), []byte(".env\n"), 0o600))
+	// Second mount: a malformed pattern, so it fails.
+	second := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(second, ".thvignore"), []byte("[\n"), 0o600))
+
+	firstMount := permissions.MountDeclaration(first + ":/first")
+	secondMount := permissions.MountDeclaration(second + ":/second")
+
+	c := &Client{}
+
+	// Control: the first mount alone does leave an artifact behind.
+	cfg, err := c.getPermissionConfigFromProfile(
+		&permissions.Profile{Read: []permissions.MountDeclaration{firstMount}}, "stdio", &ignore.Config{})
+	require.NoError(t, err)
+	require.Len(t, cfg.Mounts, 2)
+	require.Len(t, artifacts(t), 1, "a successful run keeps its overlay artifacts")
+	require.NoError(t, os.RemoveAll(overlayRoot))
+
+	for name, profile := range map[string]*permissions.Profile{
+		"both read-only": {Read: []permissions.MountDeclaration{firstMount, secondMount}},
+		"failure in a read-write mount": {
+			Read:  []permissions.MountDeclaration{firstMount},
+			Write: []permissions.MountDeclaration{secondMount},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, gotErr := c.getPermissionConfigFromProfile(profile, "stdio", &ignore.Config{})
+			require.ErrorContains(t, gotErr, `invalid ignore pattern "["`)
+			assert.Nil(t, got)
+			assert.Empty(t, artifacts(t), "the first mount's overlay artifacts must be removed")
 		})
 	}
 }

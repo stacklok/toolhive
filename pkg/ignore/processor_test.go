@@ -5,9 +5,11 @@ package ignore
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -738,6 +740,91 @@ func TestGetOverlayMountsSkipsLinksThatLeadNowhere(t *testing.T) {
 	require.Empty(t, mounts)
 }
 
+// TestLoadIgnoreFileAcceptsValidGlobs checks that the chunk-by-chunk pattern
+// check does not reject patterns that Glob can use, including a '*' inside a
+// character class.
+func TestLoadIgnoreFileAcceptsValidGlobs(t *testing.T) {
+	t.Parallel()
+
+	patterns := []string{"*", ".env*", "*.log", "**/secret", "[*]x", "foo*[!a]", "a*[a-z]*b", "dir/"}
+	path := filepath.Join(t.TempDir(), "thvignore")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(patterns, "\n")+"\n"), 0o600))
+
+	got, err := NewProcessor(&Config{}).loadIgnoreFile(path)
+	require.NoError(t, err)
+	require.Equal(t, patterns, got)
+}
+
+// skipUnlessUnprivilegedUnix skips tests that rely on file permissions being
+// enforced: Windows does not enforce mode bits and root ignores them.
+func skipUnlessUnprivilegedUnix(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for this user or platform")
+	}
+}
+
+// chmodWithRestore sets the mode of path and restores 0o750 on cleanup, before
+// the temporary directory is removed.
+func chmodWithRestore(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	require.NoError(t, os.Chmod(path, mode))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o750) })
+}
+
+// TestLoadLocalPermissionDenied checks the two permission boundaries: an
+// ignore file that exists but cannot be read fails the run, while a mount
+// directory that cannot be searched is skipped because the file may not exist.
+func TestLoadLocalPermissionDenied(t *testing.T) {
+	t.Parallel()
+	skipUnlessUnprivilegedUnix(t)
+
+	t.Run("unreadable ignore file fails", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		file := filepath.Join(dir, ignoreFileName)
+		require.NoError(t, os.WriteFile(file, []byte(".env\n"), 0o600))
+		chmodWithRestore(t, file, 0o000)
+
+		processor := NewProcessor(&Config{})
+		err := processor.LoadLocal(dir)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.Empty(t, processor.LocalPatterns)
+	})
+
+	t.Run("unsearchable mount directory is skipped", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "mount")
+		require.NoError(t, os.Mkdir(dir, 0o750))
+		chmodWithRestore(t, dir, 0o000)
+
+		processor := NewProcessor(&Config{})
+		require.NoError(t, processor.LoadLocal(dir))
+		require.Empty(t, processor.LocalPatterns)
+	})
+}
+
+// TestGetOverlayMountsUnsearchableMount checks that a mount the current user
+// cannot search is skipped with no overlays and no error, since the container
+// runtime may still be able to mount it.
+func TestGetOverlayMountsUnsearchableMount(t *testing.T) {
+	t.Parallel()
+	skipUnlessUnprivilegedUnix(t)
+
+	parent := t.TempDir()
+	mount := filepath.Join(parent, "mount")
+	require.NoError(t, os.Mkdir(mount, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mount, ".env"), []byte("SECRET=1\n"), 0o600))
+	chmodWithRestore(t, parent, 0o000)
+
+	processor := newTestProcessor(t, &Config{})
+	processor.LocalPatterns = []string{".env"}
+
+	got, err := processor.GetOverlayMounts(mount, "/app")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
 // TestLoadLocalSourceIsFile checks that a mount whose source is a single file
 // has no ignore file and is not an error.
 func TestLoadLocalSourceIsFile(t *testing.T) {
@@ -795,6 +882,12 @@ func TestLoadIgnoreFileRejectsMalformedPattern(t *testing.T) {
 	}{
 		{name: "unclosed bracket", content: ".env\n# comment\n[invalid\n", line: 3, pattern: "[invalid"},
 		{name: "directory pattern", content: "secrets-[/\n", line: 1, pattern: "secrets-[/"},
+		// filepath.Match(pattern, "") stops at the first chunk that does not
+		// match, so these only fail when every '*'-delimited chunk is checked.
+		{name: "bad chunk after star", content: "secrets-*[/\n", line: 1, pattern: "secrets-*[/"},
+		{name: "bad chunk after star and slash", content: ".env\na/*/b[\n", line: 2, pattern: "a/*/b["},
+		{name: "unclosed class after text and star", content: "foo*[invalid\n", line: 1, pattern: "foo*[invalid"},
+		{name: "bad chunk after two stars", content: "a*b*[c-]\n", line: 1, pattern: "a*b*[c-]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

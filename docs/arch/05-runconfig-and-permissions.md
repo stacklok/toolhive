@@ -607,7 +607,8 @@ the host through the egress proxy, which sits on the external network.
 
 For isolated bridge workloads, both Squid and Envoy block host access by default,
 including when outbound permissions allow all traffic. The shared protected set
-contains all daemon bridge gateway IPs and the names `host.docker.internal`,
+contains all daemon bridge gateway IPs, the addresses of the host's own network
+interfaces, and the names `host.docker.internal`,
 `gateway.docker.internal`, and `host.containers.internal`. It also contains
 every address mapped to those names in the running DNS sidecar's `/etc/hosts`;
 these addresses need not be bridge gateways and are not a fixed link-local IP or
@@ -616,6 +617,21 @@ address (such as `192.168.65.254`), which reaches host loopback services but is
 not the gateway of any bridge network. Squid checks destination IPs before
 outbound allows; Envoy applies both authority matching and resolved-address
 filtering.
+
+The host interface addresses come from the machine ToolHive runs on
+(`net.InterfaceAddrs`), so a workload cannot reach host services bound to
+`0.0.0.0` or to a LAN, Wi-Fi, VPN or public address of the host. Loopback,
+link-local and unspecified addresses are left out because the egress proxy
+refuses those ranges anyway, and multicast addresses because they are never a
+TCP destination. When the container runtime runs in a VM (Docker Desktop,
+Colima, Podman machine) or behind a remote `DOCKER_HOST`, or ToolHive itself
+runs in a container, these are not the runtime host's addresses. A discovery
+failure fails deployment.
+
+The host interface addresses are deny-only. With `--allow-docker-gateway` the
+protected set is allowed on any port ahead of the profile, so ToolHive leaves
+them out of it, and the profile decides about them as about any other
+address.
 
 Host discovery reads the running DNS sidecar's `/etc/hosts` through the runtime
 archive API before proxy or MCP setup. ToolHive uses `dockurr/dnsmasq:latest` in
@@ -648,8 +664,8 @@ subnets (see [Private and metadata destinations](#private-and-metadata-destinati
 This policy is a **deployment-time snapshot**, taken after DNS startup (including
 any startup network recreation), not continuous runtime discovery. Redeploy
 isolated workloads after changing runtime host mappings, rootless network
-configuration, or bridge networks. Restarting an existing container alone does
-not refresh policy. Docker retains its bridge-discovery path without the hosts
+configuration, bridge networks, or the host's interface addresses. Restarting
+an existing container alone does not refresh policy. Docker retains its bridge-discovery path without the hosts
 archive read; Kubernetes uses its separate network policy path.
 
 ##### Ingress token
@@ -819,7 +835,7 @@ destinations no workload has a reason to reach:
 | Loopback and "this network": `0.0.0.0/8`, `127.0.0.0/8`, `::`, `::1` | Always |
 | Link-local and cloud metadata: `169.254.0.0/16` (instance metadata at `169.254.169.254`, ECS task credentials, the EKS Pod Identity agent), `fe80::/10`, `100.100.100.200` (Alibaba), `168.63.129.16` (Azure WireServer), `192.0.0.192` (Oracle), `fd00:ec2::254` (AWS over IPv6) | Always |
 | The container runtime's own networks: the subnets of every bridge network (`toolhive-external`, the workloads' internal networks, the default bridge), read from the runtime together with the gateways when the workload is deployed | Unless `--allow-docker-gateway` (API field `allow_docker_gateway`) |
-| Docker gateways and host aliases | Unless `--allow-docker-gateway` (see [Host gateway protection](#host-gateway-protection-docker-and-podman)), for every profile |
+| Docker gateways, host aliases and the host's own interface addresses | Unless `--allow-docker-gateway` (see [Host gateway protection](#host-gateway-protection-docker-and-podman)), for every profile |
 
 Every IPv4 range is also refused in the IPv6 forms that embed it, which reach
 the IPv4 address through a translator or tunnel. On Envoy these are
@@ -840,15 +856,19 @@ The bridge subnets are read from every bridge network on the host, not only
 ToolHive's: networks created by Docker Compose, kind's `172.18.0.0/16` and its
 IPv6 subnet, and so on. A route that falls inside one of them, such as a VPN
 route to `172.18.5.0/24` on native Linux, is refused too; name the host in
-`allow_host`, or use `--allow-docker-gateway`, to reach it. On Podman,
+`allow_host`, or use `--allow-docker-gateway`, to reach it. The host's own
+interface addresses are reached only with `--allow-docker-gateway`: they are
+refused with the gateways, ahead of `allow_host`. On Podman,
 netavark does not isolate bridge networks from each other by default, so an
 allow-any-host workload may have reached containers on the `podman` network
 (`10.88.0.0/16`) by address; it no longer can. The Podman behaviour has not
 been verified.
 
 `0.0.0.0/8` covers the unspecified address, which reaches the proxy's own
-host. The host stays reachable on its LAN address, and so does anything that
-publishes a port on `0.0.0.0`: the LAN is not refused.
+host. The host's addresses on its other interfaces are refused with the
+gateways (see [Host gateway protection](#host-gateway-protection-docker-and-podman)),
+so anything the host publishes on `0.0.0.0` is not reachable through them
+either. The rest of the LAN is not refused.
 
 Everything else stays reachable, including `10.0.0.0/8`, the rest of
 `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` and `fc00::/7`: LAN hosts,

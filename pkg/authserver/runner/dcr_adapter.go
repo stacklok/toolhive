@@ -10,6 +10,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/dcr"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 // This file contains the embedded-authserver-specific adapter layer between
@@ -202,7 +203,8 @@ func applyResolutionToOIDCConfig(cfg upstream.OIDCConfig, res *dcr.Resolution) u
 }
 
 // applyResolutionToOAuth2Config returns a copy of cfg with the DCR-
-// resolved ClientSecret and TokenEndpointAuthMethod overlaid onto it. This
+// resolved ClientSecret and TokenEndpointAuthMethod overlaid onto it, and
+// with TokenEndpointServerSupplied set for a discovered token endpoint. This
 // is the companion to consumeResolution: where that function writes fields
 // representable in the file-or-env run-config model, this one writes the
 // inline-only fields directly on the runtime config.
@@ -214,6 +216,14 @@ func applyResolutionToOIDCConfig(cfg upstream.OIDCConfig, res *dcr.Resolution) u
 // TokenEndpointAuthMethod carries the method the upstream negotiated during
 // registration (RFC 7591); see upstream.authStyleFromMethod for why it matters.
 //
+// TokenEndpointServerSupplied records where cfg.TokenEndpoint came from. When
+// req left the token endpoint to discovery, consumeResolution copied it out of
+// the upstream's metadata, so the upstream chose it. Unless it shares an
+// authority with req's DiscoveryURL or RegistrationEndpoint (the test
+// dcr.verifyViaTokenEndpoint applies), the provider dials it under the
+// server-supplied policy. A nil req names no authority and is treated as
+// server-supplied.
+//
 // The split exists because buildPureOAuth2Config intentionally retains a
 // narrow file-or-env contract (no DCR awareness) and because OAuth2's
 // ClientSecret on the run-config is modelled as a reference rather than
@@ -223,13 +233,20 @@ func applyResolutionToOIDCConfig(cfg upstream.OIDCConfig, res *dcr.Resolution) u
 // fully-resolved DCR client. Forgetting the second call leaves both
 // ClientSecret and TokenEndpointAuthMethod empty, producing silent auth
 // failures at request time — a client that negotiated client_secret_basic
-// reverts to POST-body credentials and is rejected. The type system does
-// not enforce the pair, so the invariant lives here.
-func applyResolutionToOAuth2Config(cfg upstream.OAuth2Config, res *dcr.Resolution) upstream.OAuth2Config {
+// reverts to POST-body credentials and is rejected. It also leaves a
+// discovered token endpoint under the operator-configured dial policy. The
+// type system does not enforce the pair, so the invariant lives here.
+func applyResolutionToOAuth2Config(
+	cfg upstream.OAuth2Config, req *dcr.Request, res *dcr.Resolution,
+) upstream.OAuth2Config {
 	if res == nil {
 		return cfg
 	}
 	cfg.ClientSecret = res.ClientSecret
 	cfg.TokenEndpointAuthMethod = res.TokenEndpointAuthMethod
+	if req == nil || req.TokenEndpoint == "" {
+		cfg.TokenEndpointServerSupplied = req == nil ||
+			!networking.AuthorityMatchesAny(cfg.TokenEndpoint, req.DiscoveryURL, req.RegistrationEndpoint)
+	}
 	return cfg
 }

@@ -111,6 +111,9 @@ func (s *Server) authzCallGate() server.CallGate {
 			return nil
 		}
 
+		// Mark the refusal for the audit middleware, which wraps this gate, so
+		// it records the 403 as a policy refusal rather than a backend answer.
+		markAuthorizationDenial(ctx, err)
 		// HTTPStatus left zero ⇒ the shim writes HTTP 403 (see server.Denial).
 		return &server.Denial{Code: mcpparser.JSONRPCCodeDenied, Message: message}
 	}

@@ -24,8 +24,6 @@ func (s AddRegistryNotImplemented) Read(p []byte) (n int, err error) {
 	return s.Data.Read(p)
 }
 
-// DEPRECATED: Middleware configuration.
-// AuditConfig contains the audit logging configuration.
 // Ref: #/components/schemas/AuditConfig
 type AuditConfig struct {
 	// Component is the component name to use in audit events.
@@ -68,9 +66,9 @@ type AuditConfig struct {
 	MaxDataSize OptInt `json:"maxDataSize"`
 	// MaxDelegationDepth caps how many nested RFC 8693 "act" entries are
 	// recorded in an audit event's delegation chain. Deeper chains are
-	// truncated (marked with truncated=true). Defaults to 10 when unset.
+	// truncated (marked with truncated=true). Defaults to 16 when unset.
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default=10
+	// +kubebuilder:default=16
 	// +optional.
 	MaxDelegationDepth OptInt `json:"maxDelegationDepth"`
 }
@@ -175,7 +173,6 @@ func (s *AuditConfig) SetMaxDelegationDepth(val OptInt) {
 	s.MaxDelegationDepth = val
 }
 
-// AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services.
 // Ref: #/components/schemas/AuthAWSSTSConfig
 type AuthAWSSTSConfig struct {
 	// FallbackRoleArn is the IAM role ARN to assume when no role mapping matches.
@@ -344,8 +341,6 @@ func (s *AuthAWSSTSRoleMapping) SetRoleArn(val OptString) {
 	s.RoleArn = val
 }
 
-// DEPRECATED: Middleware configuration.
-// OIDCConfig contains OIDC configuration.
 // Ref: #/components/schemas/AuthTokenValidatorConfig
 type AuthTokenValidatorConfig struct {
 	// AllowPrivateIP allows JWKS/OIDC endpoints on private IP addresses.
@@ -524,9 +519,6 @@ func (s *AuthTokenValidatorConfig) SetScopes(val []string) {
 	s.Scopes = val
 }
 
-// UpstreamSwapConfig contains configuration for upstream token swap middleware.
-// When set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs
-// for upstream IdP tokens before forwarding requests to the MCP server.
 // Ref: #/components/schemas/AuthUpstreamSwapConfig
 type AuthUpstreamSwapConfig struct {
 	// CustomHeaderName is the header name when HeaderStrategy is "custom".
@@ -568,9 +560,6 @@ func (s *AuthUpstreamSwapConfig) SetProviderName(val OptString) {
 	s.ProviderName = val
 }
 
-// CIMD controls client_id metadata document support. When enabled, the
-// embedded authorization server accepts HTTPS URLs as client_id values
-// and resolves them via the CIMD protocol instead of requiring DCR.
 // Ref: #/components/schemas/AuthenticationCIMDRunConfig
 type AuthenticationCIMDRunConfig struct {
 	// CacheFallbackTTL is the fixed TTL applied to every cached CIMD document.
@@ -615,11 +604,6 @@ func (s *AuthenticationCIMDRunConfig) SetEnabled(val OptBool) {
 	s.Enabled = val
 }
 
-// DCRConfig enables RFC 7591 Dynamic Client Registration against the
-// upstream authorization server. When set, the client credentials are
-// obtained at runtime rather than being pre-provisioned via ClientID /
-// ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
-// Mutually exclusive with ClientID.
 // Ref: #/components/schemas/AuthenticationDCRUpstreamConfig
 type AuthenticationDCRUpstreamConfig struct {
 	// ClientName is the optional RFC 7591 "client_name" registration metadata
@@ -828,10 +812,6 @@ func (s *AuthenticationDCRUpstreamConfig) SetSoftwareStatement(val OptString) {
 	s.SoftwareStatement = val
 }
 
-// ExchangeRefreshTokens enables refresh-token issuance through token
-// exchange for this client. Presence of the block enables it; a nil block
-// refuses both grant kinds. Valid only with restricted, and requires
-// SubjectTokenAudiences and offline_access or offline in scopes_supported.
 // Ref: #/components/schemas/AuthenticationDelegateClientExchangeRefreshTokens
 type AuthenticationDelegateClientExchangeRefreshTokens struct {
 	// IDJAGMaxLifetime caps the lifetime of grants that can be exchanged for
@@ -864,10 +844,6 @@ func (s *AuthenticationDelegateClientExchangeRefreshTokens) SetRefreshTokenMaxLi
 	s.RefreshTokenMaxLifetime = val
 }
 
-// IDJAG lists the authorization servers this client may ask for an
-// Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
-// restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
-// token exchange enabled.
 // Ref: #/components/schemas/AuthenticationDelegateClientIDJAG
 type AuthenticationDelegateClientIDJAG struct {
 	// Targets are the authorization servers the client may ask for an ID-JAG
@@ -1008,8 +984,15 @@ type AuthenticationDelegateClientRunConfig struct {
 	// If omitted, it is derived from the keys: each key's alg, or ES256, ES384
 	// or ES512 from an EC key's curve. RSA keys without alg use RS256. Keys
 	// that disagree must set it.
-	TokenEndpointAuthSigningAlg OptString                                    `json:"token_endpoint_auth_signing_alg"`
-	TokenExchange               OptAuthenticationDelegateClientTokenExchange `json:"token_exchange"`
+	TokenEndpointAuthSigningAlg OptString `json:"token_endpoint_auth_signing_alg"`
+	// TokenExchange is the client's token-exchange policy. Its
+	// SelfIssuedSubjectTokens field selects which self-issued subject tokens
+	// the client may exchange and is required whenever the block is present.
+	// The block may be omitted only by a secret-authenticated client whose
+	// GrantTypes is omitted or empty; such a client keeps the legacy rule (any)
+	// and may exchange any self-issued token. A client that sets GrantTypes or
+	// uses private_key_jwt must declare the block.
+	TokenExchange OptAuthenticationDelegateClientTokenExchange `json:"token_exchange"`
 }
 
 // GetAccessTokenLifespan returns the value of AccessTokenLifespan.
@@ -1132,13 +1115,6 @@ func (s *AuthenticationDelegateClientRunConfig) SetTokenExchange(val OptAuthenti
 	s.TokenExchange = val
 }
 
-// TokenExchange is the client's token-exchange policy. Its
-// SelfIssuedSubjectTokens field selects which self-issued subject tokens
-// the client may exchange and is required whenever the block is present.
-// The block may be omitted only by a secret-authenticated client whose
-// GrantTypes is omitted or empty; such a client keeps the legacy rule (any)
-// and may exchange any self-issued token. A client that sets GrantTypes or
-// uses private_key_jwt must declare the block.
 // Ref: #/components/schemas/AuthenticationDelegateClientTokenExchange
 type AuthenticationDelegateClientTokenExchange struct {
 	// AllowedSourceClients are client_id values, as they appear in the subject
@@ -1151,9 +1127,17 @@ type AuthenticationDelegateClientTokenExchange struct {
 	// client's own tokens only. The exchange-grant path (exchange_refresh_tokens)
 	// accepts only the listed source clients, never the client's own tokens, so
 	// the list must be non-empty there.
-	AllowedSourceClients  []string                                             `json:"allowed_source_clients"`
+	AllowedSourceClients []string `json:"allowed_source_clients"`
+	// ExchangeRefreshTokens enables refresh-token issuance through token
+	// exchange for this client. Presence of the block enables it; a nil block
+	// refuses both grant kinds. Valid only with restricted, and requires
+	// SubjectTokenAudiences and offline_access or offline in scopes_supported.
 	ExchangeRefreshTokens OptAuthenticationDelegateClientExchangeRefreshTokens `json:"exchange_refresh_tokens"`
-	IDJag                 OptAuthenticationDelegateClientIDJAG                 `json:"id_jag"`
+	// IDJAG lists the authorization servers this client may ask for an
+	// Identity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with
+	// restricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with
+	// token exchange enabled.
+	IDJag OptAuthenticationDelegateClientIDJAG `json:"id_jag"`
 	// SelfIssuedSubjectTokens is any or restricted, and is required. With
 	// restricted, a self-issued subject token must carry the client's own
 	// client_id or one of AllowedSourceClients, and a may_act claim naming
@@ -1222,11 +1206,6 @@ func (s *AuthenticationDelegateClientTokenExchange) SetSubjectTokenAudiences(val
 	s.SubjectTokenAudiences = val
 }
 
-// IdentityFromToken extracts user identity (subject, name, email) directly from the
-// OAuth2 token-endpoint response body using gjson dot-notation paths. When set, the
-// embedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type
-// (cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative
-// trust-model and uniqueness documentation lives there.
 // Ref: #/components/schemas/AuthenticationIdentityFromTokenRunConfig
 type AuthenticationIdentityFromTokenRunConfig struct {
 	// EmailPath is the dot-notation path to the email address field.
@@ -1268,16 +1247,15 @@ func (s *AuthenticationIdentityFromTokenRunConfig) SetSubjectPath(val OptString)
 	s.SubjectPath = val
 }
 
-// InboundGrants declares canonical inbound grant configuration, including
-// SPIFFE client authentication, delegate clients, and issuer policy. A
-// non-nil value explicitly controls grant-family enablement.
 // Ref: #/components/schemas/AuthenticationInboundGrantsRunConfig
 type AuthenticationInboundGrantsRunConfig struct {
+	// JWTBearer configures RFC 7523 issuer policies.
 	JwtBearer OptAuthenticationJWTBearerInboundGrantRunConfig `json:"jwt_bearer"`
 	// SPIFFEClientAuth associates SPIFFE principal patterns with explicit OAuth
 	// client identities and permissions. See SPIFFEClientAuthRunConfig.
-	SpiffeClientAuth []AuthenticationSPIFFEClientAuthRunConfig           `json:"spiffe_client_auth"`
-	TokenExchange    OptAuthenticationTokenExchangeInboundGrantRunConfig `json:"token_exchange"`
+	SpiffeClientAuth []AuthenticationSPIFFEClientAuthRunConfig `json:"spiffe_client_auth"`
+	// TokenExchange configures RFC 8693 inbound clients and issuer policies.
+	TokenExchange OptAuthenticationTokenExchangeInboundGrantRunConfig `json:"token_exchange"`
 }
 
 // GetJwtBearer returns the value of JwtBearer.
@@ -1310,7 +1288,6 @@ func (s *AuthenticationInboundGrantsRunConfig) SetTokenExchange(val OptAuthentic
 	s.TokenExchange = val
 }
 
-// JWTBearer configures RFC 7523 issuer policies.
 // Ref: #/components/schemas/AuthenticationJWTBearerInboundGrantRunConfig
 type AuthenticationJWTBearerInboundGrantRunConfig struct {
 	IssuerPolicies []AuthenticationJWTBearerIssuerPolicyRunConfig `json:"issuer_policies"`
@@ -1337,7 +1314,9 @@ type AuthenticationJWTBearerIssuerPolicyRunConfig struct {
 	MaxAssertionAge        OptString                                                  `json:"max_assertion_age"`
 	SingleTenantIssuer     OptBool                                                    `json:"single_tenant_issuer"`
 	SubjectBindings        []AuthenticationServerTokenExchangeJWTBearerSubjectBinding `json:"subject_bindings"`
-	TenantClaim            OptAuthenticationServerTokenExchangeJWTBearerClaimMatch    `json:"tenant_claim"`
+	// TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
+	// of the same names for the canonical config path.
+	TenantClaim OptAuthenticationServerTokenExchangeJWTBearerClaimMatch `json:"tenant_claim"`
 }
 
 // GetAcceptedAssertionTypes returns the value of AcceptedAssertionTypes.
@@ -1410,8 +1389,6 @@ func (s *AuthenticationJWTBearerIssuerPolicyRunConfig) SetTenantClaim(val OptAut
 	s.TenantClaim = val
 }
 
-// OAuth2Config contains OAuth 2.0-specific configuration.
-// Required when Type is "oauth2", must be nil when Type is "oidc".
 // Ref: #/components/schemas/AuthenticationOAuth2UpstreamRunConfig
 type AuthenticationOAuth2UpstreamRunConfig struct {
 	// AdditionalAuthorizationParams are extra query parameters to include in
@@ -1445,14 +1422,45 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	ClientSecretEnvVar OptString `json:"client_secret_env_var"`
 	// ClientSecretFile is the path to a file containing the OAuth 2.0 client secret.
 	// Mutually exclusive with ClientSecretEnvVar. Optional for public clients using PKCE.
-	ClientSecretFile  OptString                                   `json:"client_secret_file"`
-	DcrConfig         OptAuthenticationDCRUpstreamConfig          `json:"dcr_config"`
+	ClientSecretFile OptString `json:"client_secret_file"`
+	// DCRConfig enables RFC 7591 Dynamic Client Registration against the
+	// upstream authorization server. When set, the client credentials are
+	// obtained at runtime rather than being pre-provisioned via ClientID /
+	// ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
+	// Mutually exclusive with ClientID.
+	DcrConfig OptAuthenticationDCRUpstreamConfig `json:"dcr_config"`
+	// IdentityFromToken extracts user identity (subject, name, email) directly from the
+	// OAuth2 token-endpoint response body using gjson dot-notation paths. When set, the
+	// embedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type
+	// (cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative
+	// trust-model and uniqueness documentation lives there.
 	IdentityFromToken OptAuthenticationIdentityFromTokenRunConfig `json:"identity_from_token"`
 	// InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo
-	// endpoint URLs for this upstream. Only for in-cluster development
-	// environments (e.g. an OAuth2 provider served over HTTP in a kind cluster)
-	// where TLS is not available. Never set this in production.
+	// endpoint URLs, and a plain-HTTP issuer, for this upstream. Only for
+	// in-cluster development environments (e.g. an OAuth2 provider served over
+	// HTTP in a kind cluster) where TLS is not available. Never set this in
+	// production.
 	InsecureAllowHTTP OptBool `json:"insecure_allow_http"`
+	// Issuer is the issuer identifier the upstream puts in the iss parameter
+	// of its authorization responses (RFC 9207). Optional. It must be exactly
+	// the value the upstream sends in iss, so no trailing slash unless the
+	// upstream sends one, and it must not have a query or fragment. There are
+	// two cases:
+	// - Set it only for an upstream that sends iss in every authorization
+	// response (GitHub, for one, does not): with two or more upstreams, a
+	// response without iss is then refused. With it, the upstream can
+	// share a callback route with other upstreams, because iss tells its
+	// responses apart (see RedirectURI).
+	// - An upstream that is a second client at the authorization server of
+	// an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for
+	// Google Drive) does not need it when both use the same token
+	// endpoint: its responses, which carry the OIDC upstream's issuer, are
+	// accepted because the code goes back to the server that issued it.
+	// With a different token endpoint, set it, or those responses are
+	// refused as the other upstream's.
+	// Upstreams with the same issuer are not told apart: a code is bound to
+	// the client it was issued to.
+	Issuer OptString `json:"issuer"`
 	// OmitScopeOnRefresh stops the `scope` parameter from being sent on
 	// refresh_token grant requests. Scopes are still sent on the authorization
 	// request. Useful for providers that reject `scope` on refresh, such as
@@ -1461,8 +1469,23 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
@@ -1480,9 +1503,17 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	// client_secret_post, then none). Set it for an upstream whose token endpoint does
 	// not accept the method ToolHive picks. A cached registration made with another
 	// method is replaced with a new one at the next start.
-	TokenEndpointAuthMethod OptString                                      `json:"token_endpoint_auth_method"`
-	TokenResponseMapping    OptAuthenticationTokenResponseMappingRunConfig `json:"token_response_mapping"`
-	Userinfo                OptAuthenticationUserInfoRunConfig             `json:"userinfo"`
+	TokenEndpointAuthMethod OptString `json:"token_endpoint_auth_method"`
+	// TokenResponseMapping configures custom field extraction from non-standard token responses.
+	// When set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using
+	// the configured dot-notation paths.
+	TokenResponseMapping OptAuthenticationTokenResponseMappingRunConfig `json:"token_response_mapping"`
+	// UserInfo contains configuration for fetching user information.
+	// Optional: when nil, the upstream OAuth2 provider derives a deterministic
+	// subject by SHA-256-hashing the access token (with a "tk-" prefix) instead
+	// of calling a userinfo endpoint. OIDC providers always derive Subject from
+	// the ID token and are unaffected.
+	Userinfo OptAuthenticationUserInfoRunConfig `json:"userinfo"`
 }
 
 // GetAdditionalAuthorizationParams returns the value of AdditionalAuthorizationParams.
@@ -1538,6 +1569,11 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) GetIdentityFromToken() OptAuthen
 // GetInsecureAllowHTTP returns the value of InsecureAllowHTTP.
 func (s *AuthenticationOAuth2UpstreamRunConfig) GetInsecureAllowHTTP() OptBool {
 	return s.InsecureAllowHTTP
+}
+
+// GetIssuer returns the value of Issuer.
+func (s *AuthenticationOAuth2UpstreamRunConfig) GetIssuer() OptString {
+	return s.Issuer
 }
 
 // GetOmitScopeOnRefresh returns the value of OmitScopeOnRefresh.
@@ -1630,6 +1666,11 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) SetInsecureAllowHTTP(val OptBool
 	s.InsecureAllowHTTP = val
 }
 
+// SetIssuer sets the value of Issuer.
+func (s *AuthenticationOAuth2UpstreamRunConfig) SetIssuer(val OptString) {
+	s.Issuer = val
+}
+
 // SetOmitScopeOnRefresh sets the value of OmitScopeOnRefresh.
 func (s *AuthenticationOAuth2UpstreamRunConfig) SetOmitScopeOnRefresh(val OptBool) {
 	s.OmitScopeOnRefresh = val
@@ -1693,8 +1734,6 @@ func (s *AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) init() Auth
 	return m
 }
 
-// OIDCConfig contains OIDC-specific configuration.
-// Required when Type is "oidc", must be nil when Type is "oauth2".
 // Ref: #/components/schemas/AuthenticationOIDCUpstreamRunConfig
 type AuthenticationOIDCUpstreamRunConfig struct {
 	// AdditionalAuthorizationParams are extra query parameters to include in
@@ -1720,8 +1759,13 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	ClientSecretEnvVar OptString `json:"client_secret_env_var"`
 	// ClientSecretFile is the path to a file containing the OAuth 2.0 client secret.
 	// Mutually exclusive with ClientSecretEnvVar. Optional for public clients using PKCE.
-	ClientSecretFile OptString                          `json:"client_secret_file"`
-	DcrConfig        OptAuthenticationDCRUpstreamConfig `json:"dcr_config"`
+	ClientSecretFile OptString `json:"client_secret_file"`
+	// DCRConfig enables RFC 7591 Dynamic Client Registration against the
+	// upstream authorization server. When set, the client credentials are
+	// obtained at runtime rather than being pre-provisioned via ClientID /
+	// ClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.
+	// Mutually exclusive with ClientID.
+	DcrConfig OptAuthenticationDCRUpstreamConfig `json:"dcr_config"`
 	// InsecureAllowHTTP permits a plain-HTTP issuer URL and HTTP discovery
 	// endpoints for this upstream. Only for in-cluster development environments
 	// (e.g. Dex served over HTTP in a kind cluster) where TLS is not available.
@@ -1738,8 +1782,23 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
 	// For a DCR upstream (dcr_config set) an empty value is resolved to
 	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
-	// specify it. Its hostname must match the browser-facing authorize URL
-	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// specify it. A path ending in `/oauth/callback/{segment}` points at that
+	// per-upstream callback route and any other path at `/oauth/callback`.
+	// With two or more upstreams, the route a response arrives on and its iss
+	// are how the callback tells which upstream answered. Give each upstream
+	// whose identity provider does not send iss (an OAuth 2.0 upstream without
+	// issuer, such as GitHub) its own route, `{base}/oauth/callback/{name}`:
+	// upstreams that share a route and send no iss cannot be told apart, and
+	// the server logs a warning at startup naming each such upstream and the
+	// URI to register. A later release will refuse those layouts and default
+	// every upstream after the first to its own route. Separate routes assume
+	// each identity provider accepts only the exact redirect URI registered
+	// with it: one that also accepts URIs that start with it, or paths below
+	// it (as GitHub does), can be made to answer on another upstream's route,
+	// which the callback can refuse only when that route's upstream promises
+	// iss. With two or more upstreams, validation rejects a per-upstream route
+	// followed by a slash, which is not served. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): the callback is
 	// bound to the browser that started the login by a host-only cookie, so a
 	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
@@ -1752,7 +1811,9 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	// SubjectClaim names the validated ID-token claim to use as the upstream
 	// subject. Defaults to "sub" when empty. Set for IdPs where "sub" isn't
 	// stable per user (e.g. Entra/Azure AD's "oid"). See upstream.OIDCConfig.
-	SubjectClaim     OptString                          `json:"subject_claim"`
+	SubjectClaim OptString `json:"subject_claim"`
+	// UserInfoOverride allows customizing UserInfo fetching behavior for OIDC providers.
+	// By default, the UserInfo endpoint is discovered automatically via OIDC discovery.
 	UserinfoOverride OptAuthenticationUserInfoRunConfig `json:"userinfo_override"`
 }
 
@@ -1934,15 +1995,6 @@ func (s *AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) init() Authen
 	return m
 }
 
-// RegistrationRateLimit bounds the unauthenticated /oauth/register
-// endpoint. If omitted, defaults to 1 registration per second with a
-// burst of 5. The limiter is per process, so the effective rate is the
-// configured rate multiplied by the replica count. The cap on how many
-// registered clients may exist at once is Storage.MaxDCRClients; unused
-// clients live 24 hours, so a caller at the full rate keeps up to
-// rate x replicas x 86400 of them alive, which at the defaults exceeds the
-// default cap within about 2.8 hours. The operator sets it from the
-// embedded auth server's registrationRateLimit.
 // Ref: #/components/schemas/AuthenticationRegistrationRateLimitRunConfig
 type AuthenticationRegistrationRateLimitRunConfig struct {
 	// Burst is the number of registrations admitted at once before the rate
@@ -1972,9 +2024,6 @@ func (s *AuthenticationRegistrationRateLimitRunConfig) SetRequestsPerSecond(val 
 	s.RequestsPerSecond = val
 }
 
-// EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
-// When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
-// This is the serializable RunConfig; secrets are referenced by file paths or env var names.
 // Ref: #/components/schemas/AuthenticationRunConfig
 type AuthenticationRunConfig struct {
 	// AllowConfidentialClientRegistration permits Dynamic Client Registration
@@ -2021,8 +2070,11 @@ type AuthenticationRunConfig struct {
 	// (the same set applyDefaults would substitute at startup) — so
 	// BaselineClientScopes containing standard OIDC scopes works without enumerating
 	// ScopesSupported explicitly.
-	BaselineClientScopes []string                       `json:"baseline_client_scopes"`
-	Cimd                 OptAuthenticationCIMDRunConfig `json:"cimd"`
+	BaselineClientScopes []string `json:"baseline_client_scopes"`
+	// CIMD controls client_id metadata document support. When enabled, the
+	// embedded authorization server accepts HTTPS URLs as client_id values
+	// and resolves them via the CIMD protocol instead of requiring DCR.
+	Cimd OptAuthenticationCIMDRunConfig `json:"cimd"`
 	// DelegateClients declares confidential OAuth clients to register at
 	// authorization-server startup, including clients intended for RFC 8693
 	// token exchange.
@@ -2085,8 +2137,11 @@ type AuthenticationRunConfig struct {
 	// First file is the current secret (must be at least 32 bytes), subsequent files
 	// are for rotation/verification of existing tokens.
 	// If empty, an ephemeral secret will be auto-generated (development only).
-	HmacSecretFiles []string                                `json:"hmac_secret_files"`
-	InboundGrants   OptAuthenticationInboundGrantsRunConfig `json:"inbound_grants"`
+	HmacSecretFiles []string `json:"hmac_secret_files"`
+	// InboundGrants declares canonical inbound grant configuration, including
+	// SPIFFE client authentication, delegate clients, and issuer policy. A
+	// non-nil value explicitly controls grant-family enablement.
+	InboundGrants OptAuthenticationInboundGrantsRunConfig `json:"inbound_grants"`
 	// InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential clients
 	// when Issuer is a plain-HTTP loopback URL. Without this flag, that
 	// combination is rejected: a loopback http:// issuer is normally fine for
@@ -2110,21 +2165,38 @@ type AuthenticationRunConfig struct {
 	// Issuer is the issuer identifier for this authorization server.
 	// This will be included in the "iss" claim of issued tokens.
 	// Must be a valid HTTPS URL (or HTTP for localhost) without query, fragment, or trailing slash.
-	Issuer                OptString                                       `json:"issuer"`
+	Issuer OptString `json:"issuer"`
+	// RegistrationRateLimit bounds the unauthenticated /oauth/register
+	// endpoint. If omitted, defaults to 1 registration per second with a
+	// burst of 5. The limiter is per process, so the effective rate is the
+	// configured rate multiplied by the replica count. The cap on how many
+	// registered clients may exist at once is Storage.MaxDCRClients; unused
+	// clients live 24 hours, so a caller at the full rate keeps up to
+	// rate x replicas x 86400 of them alive, which at the defaults exceeds the
+	// default cap within about 2.8 hours. The operator sets it from the
+	// embedded auth server's registrationRateLimit.
 	RegistrationRateLimit OptAuthenticationRegistrationRateLimitRunConfig `json:"registration_rate_limit"`
 	// SchemaVersion is the version of the RunConfig schema.
 	SchemaVersion OptString `json:"schema_version"`
 	// ScopesSupported lists the OAuth 2.0 scope values advertised in discovery documents.
 	// If empty, defaults to registration.DefaultScopes (["openid", "profile", "email",
 	// "offline_access"]).
-	ScopesSupported  []string                             `json:"scopes_supported"`
+	ScopesSupported []string `json:"scopes_supported"`
+	// SigningKeyConfig configures the signing key provider for JWT operations.
+	// If nil or empty, an ephemeral signing key will be auto-generated (development only).
 	SigningKeyConfig OptAuthenticationSigningKeyRunConfig `json:"signing_key_config"`
 	// SPIFFETrustDomains declares SPIFFE trust roots. Each declaration must be
 	// referenced by an InboundGrants.SPIFFEClientAuth entry.
 	SpiffeTrustDomains []AuthenticationSPIFFETrustDomainRunConfig `json:"spiffe_trust_domains"`
-	Storage            OptStorageRunConfig                        `json:"storage"`
-	TLSListener        OptAuthenticationTLSListenerRunConfig      `json:"tls_listener"`
-	TokenLifespans     OptAuthenticationTokenLifespanRunConfig    `json:"token_lifespans"`
+	// Storage configures the storage backend for the auth server.
+	// If nil, defaults to in-memory storage.
+	Storage OptStorageRunConfig `json:"storage"`
+	// TLSListener serves the auth server routes over TLS on port 8443, in
+	// addition to the MCP port. Required for spiffe_x509 client authentication.
+	TLSListener OptAuthenticationTLSListenerRunConfig `json:"tls_listener"`
+	// TokenLifespans configures the duration that various tokens are valid.
+	// If nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).
+	TokenLifespans OptAuthenticationTokenLifespanRunConfig `json:"token_lifespans"`
 	// TrustedIssuers lists external OIDC trust declarations.
 	// This legacy field is deprecated; RFC 8693 and JWT-bearer policies embedded in these entries
 	// remain supported for compatibility. New configurations should put policy
@@ -2134,7 +2206,16 @@ type AuthenticationRunConfig struct {
 	// signals, and operator-facing constraints (audience/scope bounding,
 	// subject namespace qualification, required client binding) that aren't
 	// visible from the config shape alone.
-	TrustedIssuers []TokenExchangeTrustedIssuer            `json:"trusted_issuers"`
+	TrustedIssuers []TokenExchangeTrustedIssuer `json:"trusted_issuers"`
+	// UpstreamFilter configures an optional group-based filter that narrows the
+	// multi-upstream authorization chain per-request based on the first
+	// upstream's resolved identity. When nil, every request walks the full
+	// upstream chain in configured order (preserving behavior from before the
+	// filter hook existed).
+	// The filter is applied exactly once per authorization, on the first leg's
+	// callback. The mandatory first upstream (Upstreams[0]) is never filtered
+	// out. See pkg/authserver/upstreamfilter for the configuration schema and
+	// pkg/authserver/server/handlers for the runtime contract.
 	UpstreamFilter OptUpstreamfilterGroupBasedFilterConfig `json:"upstream_filter"`
 	// Upstreams configures connections to upstream Identity Providers for
 	// interactive authorization. It may be empty only when token-only operation
@@ -2446,9 +2527,6 @@ func (s *AuthenticationSPIFFEBundleEndpointSourceRunConfig) SetURL(val OptString
 	s.URL = val
 }
 
-// BundleSource declares exactly one trust-bundle source and is validated for
-// shape here. Only the file source is loaded in this build; bundle_endpoint
-// and workload_api are rejected by Validate.
 // Ref: #/components/schemas/AuthenticationSPIFFEBundleSourceRunConfig
 type AuthenticationSPIFFEBundleSourceRunConfig struct {
 	Endpoint    OptAuthenticationSPIFFEBundleEndpointSourceRunConfig  `json:"endpoint"`
@@ -2626,6 +2704,9 @@ func (s *AuthenticationSPIFFEFileBundleSourceRunConfig) SetPath(val OptString) {
 
 // Ref: #/components/schemas/AuthenticationSPIFFETrustDomainRunConfig
 type AuthenticationSPIFFETrustDomainRunConfig struct {
+	// BundleSource declares exactly one trust-bundle source and is validated for
+	// shape here. Only the file source is loaded in this build; bundle_endpoint
+	// and workload_api are rejected by Validate.
 	BundleSource OptAuthenticationSPIFFEBundleSourceRunConfig `json:"bundle_source"`
 	// Methods explicitly enables the supported credential types for this trust
 	// domain. No authentication method is enabled when the list is empty.
@@ -2729,8 +2810,6 @@ func (s *AuthenticationServerTokenExchangeJWTBearerAssertionType) UnmarshalText(
 	}
 }
 
-// TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields
-// of the same names for the canonical config path.
 // Ref: #/components/schemas/AuthenticationServerTokenExchangeJWTBearerClaimMatch
 type AuthenticationServerTokenExchangeJWTBearerClaimMatch struct {
 	Name  OptString `json:"name"`
@@ -2761,7 +2840,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerClaimMatch) SetValue(val OptS
 type AuthenticationServerTokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -2772,6 +2855,11 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetAllowedRes
 // GetClaim returns the value of Claim.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -2789,13 +2877,16 @@ func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetClaim(val 
 	s.Claim = val
 }
 
+// SetScopes sets the value of Scopes.
+func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
+}
+
 // SetSubject sets the value of Subject.
 func (s *AuthenticationServerTokenExchangeJWTBearerSubjectBinding) SetSubject(val OptString) {
 	s.Subject = val
 }
 
-// SigningKeyConfig configures the signing key provider for JWT operations.
-// If nil or empty, an ephemeral signing key will be auto-generated (development only).
 // Ref: #/components/schemas/AuthenticationSigningKeyRunConfig
 type AuthenticationSigningKeyRunConfig struct {
 	// FallbackKeyFiles are filenames of additional keys for verification (relative to KeyDir).
@@ -2841,8 +2932,6 @@ func (s *AuthenticationSigningKeyRunConfig) SetSigningKeyFile(val OptString) {
 	s.SigningKeyFile = val
 }
 
-// TLSListener serves the auth server routes over TLS on port 8443, in
-// addition to the MCP port. Required for spiffe_x509 client authentication.
 // Ref: #/components/schemas/AuthenticationTLSListenerRunConfig
 type AuthenticationTLSListenerRunConfig struct {
 	CertFile OptString `json:"cert_file"`
@@ -2869,7 +2958,6 @@ func (s *AuthenticationTLSListenerRunConfig) SetKeyFile(val OptString) {
 	s.KeyFile = val
 }
 
-// TokenExchange configures RFC 8693 inbound clients and issuer policies.
 // Ref: #/components/schemas/AuthenticationTokenExchangeInboundGrantRunConfig
 type AuthenticationTokenExchangeInboundGrantRunConfig struct {
 	DelegateClients []AuthenticationDelegateClientRunConfig            `json:"delegate_clients"`
@@ -2984,8 +3072,6 @@ func (s *AuthenticationTokenExchangeIssuerPolicyRunConfig) SetIssuerRef(val OptS
 	s.IssuerRef = val
 }
 
-// TokenLifespans configures the duration that various tokens are valid.
-// If nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).
 // Ref: #/components/schemas/AuthenticationTokenLifespanRunConfig
 type AuthenticationTokenLifespanRunConfig struct {
 	// AccessTokenLifespan is the duration that access tokens are valid.
@@ -3029,18 +3115,25 @@ func (s *AuthenticationTokenLifespanRunConfig) SetRefreshTokenLifespan(val OptSt
 	s.RefreshTokenLifespan = val
 }
 
-// TokenResponseMapping configures custom field extraction from non-standard token responses.
-// When set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using
-// the configured dot-notation paths.
 // Ref: #/components/schemas/AuthenticationTokenResponseMappingRunConfig
 type AuthenticationTokenResponseMappingRunConfig struct {
 	// AccessTokenPath is the dot-notation path to the access token (required).
+	// Sign-in fails when the authorization code response has nothing at this path;
+	// a refresh response without it is read from its top-level access_token and
+	// refresh_token.
 	AccessTokenPath OptString `json:"access_token_path"`
-	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to "expires_in".
+	// ExpiresInPath is the dot-notation path to the expires_in value. Defaults to
+	// "expires_in" next to the access token. When nothing is at the path, the
+	// top-level expires_in is used.
 	ExpiresInPath OptString `json:"expires_in_path"`
-	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to "refresh_token".
+	// RefreshTokenPath is the dot-notation path to the refresh token. Defaults to
+	// "refresh_token" next to the access token. When the access token is found
+	// at its path, a refresh token missing at this path is left unset rather
+	// than taken from the top level of the response.
 	RefreshTokenPath OptString `json:"refresh_token_path"`
-	// ScopePath is the dot-notation path to the scope. Defaults to "scope".
+	// ScopePath is the dot-notation path to the scope. Defaults to "scope" next
+	// to the access token (for "authed_user.access_token", "authed_user.scope").
+	// When nothing is at the path, the top-level scope is used.
 	ScopePath OptString `json:"scope_path"`
 }
 
@@ -3095,9 +3188,13 @@ type AuthenticationUpstreamRunConfig struct {
 	// Name uniquely identifies this upstream.
 	// Used for routing decisions and session binding in multi-upstream scenarios.
 	// If empty when only one upstream is configured, defaults to "default".
-	Name         OptString                                `json:"name"`
+	Name OptString `json:"name"`
+	// OAuth2Config contains OAuth 2.0-specific configuration.
+	// Required when Type is "oauth2", must be nil when Type is "oidc".
 	OAuth2Config OptAuthenticationOAuth2UpstreamRunConfig `json:"oauth2_config"`
-	OidcConfig   OptAuthenticationOIDCUpstreamRunConfig   `json:"oidc_config"`
+	// OIDCConfig contains OIDC-specific configuration.
+	// Required when Type is "oidc", must be nil when Type is "oauth2".
+	OidcConfig OptAuthenticationOIDCUpstreamRunConfig `json:"oidc_config"`
 	// Required controls whether this upstream must be reachable at startup.
 	// Unset or true keeps the fail-fast behavior. False lets an "oidc" upstream
 	// other than the first start unavailable while its discovery is retried in
@@ -3168,8 +3265,6 @@ func (s *AuthenticationUpstreamRunConfig) SetType(val OptString) {
 	s.Type = val
 }
 
-// FieldMapping contains custom field mapping configuration for non-standard providers.
-// If nil, standard OIDC field names are used ("sub", "name", "email").
 // Ref: #/components/schemas/AuthenticationUserInfoFieldMappingRunConfig
 type AuthenticationUserInfoFieldMappingRunConfig struct {
 	// EmailFields is an ordered list of field names to try for the email address.
@@ -3216,18 +3311,15 @@ func (s *AuthenticationUserInfoFieldMappingRunConfig) SetSubjectFields(val []str
 	s.SubjectFields = val
 }
 
-// UserInfo contains configuration for fetching user information.
-// Optional: when nil, the upstream OAuth2 provider derives a deterministic
-// subject by SHA-256-hashing the access token (with a "tk-" prefix) instead
-// of calling a userinfo endpoint. OIDC providers always derive Subject from
-// the ID token and are unaffected.
 // Ref: #/components/schemas/AuthenticationUserInfoRunConfig
 type AuthenticationUserInfoRunConfig struct {
 	// AdditionalHeaders contains extra headers to include in the userinfo request.
 	// Useful for providers that require specific headers (e.g., GitHub's Accept header).
 	AdditionalHeaders OptAuthenticationUserInfoRunConfigAdditionalHeaders `json:"additional_headers"`
 	// EndpointURL is the URL of the userinfo endpoint.
-	EndpointURL  OptString                                      `json:"endpoint_url"`
+	EndpointURL OptString `json:"endpoint_url"`
+	// FieldMapping contains custom field mapping configuration for non-standard providers.
+	// If nil, standard OIDC field names are used ("sub", "name", "email").
 	FieldMapping OptAuthenticationUserInfoFieldMappingRunConfig `json:"field_mapping"`
 	// HTTPMethod is the HTTP method to use for the userinfo request.
 	// If not specified, defaults to GET.
@@ -3287,8 +3379,6 @@ func (s *AuthenticationUserInfoRunConfigAdditionalHeaders) init() Authentication
 	return m
 }
 
-// DEPRECATED: Middleware configuration.
-// AuthzConfig contains the authorization configuration.
 // Ref: #/components/schemas/AuthorizationConfig
 type AuthorizationConfig struct {
 	// Type is the type of authorization configuration (e.g., "cedarv1").
@@ -3515,7 +3605,6 @@ type CheckWorkloadsForUpgradesNotFoundApplicationJSON string
 
 func (*CheckWorkloadsForUpgradesNotFoundApplicationJSON) checkWorkloadsForUpgradesRes() {}
 
-// ClientType is the type of MCP client.
 // Ref: #/components/schemas/ClientClientApp
 type ClientClientApp string
 
@@ -3728,6 +3817,7 @@ func (s *ClientClientApp) UnmarshalText(data []byte) error {
 
 // Ref: #/components/schemas/ClientClientAppStatus
 type ClientClientAppStatus struct {
+	// ClientType is the type of MCP client.
 	ClientType OptClientClientApp `json:"client_type"`
 	// Installed indicates whether the client is installed on the system.
 	Installed OptBool `json:"installed"`
@@ -4191,8 +4281,9 @@ func (s *CoreWorkloadTransportType) UnmarshalText(data []byte) error {
 // Ref: #/components/schemas/CreateClientRequest
 type CreateClientRequest struct {
 	// Groups is the list of groups configured on the client.
-	Groups []string        `json:"groups"`
-	Name   ClientClientApp `json:"name"`
+	Groups []string `json:"groups"`
+	// Name is the type of the client to register.
+	Name ClientClientApp `json:"name"`
 }
 
 // GetGroups returns the value of Groups.
@@ -4218,8 +4309,9 @@ func (s *CreateClientRequest) SetName(val ClientClientApp) {
 // Ref: #/components/schemas/CreateClientResponse
 type CreateClientResponse struct {
 	// Groups is the list of groups configured on the client.
-	Groups []string           `json:"groups"`
-	Name   OptClientClientApp `json:"name"`
+	Groups []string `json:"groups"`
+	// Name is the type of the client that was registered.
+	Name OptClientClientApp `json:"name"`
 }
 
 // GetGroups returns the value of Groups.
@@ -4313,11 +4405,15 @@ func (*CreateGroupResponse) createGroupRes() {}
 // Request to create a new workload.
 // Ref: #/components/schemas/CreateRequest
 type CreateRequest struct {
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`
@@ -4326,7 +4422,9 @@ type CreateRequest struct {
 	// Environment variables to set in the container.
 	EnvVars OptCreateRequestEnvVars `json:"env_vars"`
 	// Group name this workload belongs to.
-	Group         OptString              `json:"group"`
+	Group OptString `json:"group"`
+	// HeaderForward configures headers to inject into requests to remote MCP servers.
+	// Use this to add custom headers like X-Tenant-ID or correlation IDs.
 	HeaderForward OptHeaderForwardConfig `json:"header_forward"`
 	Headers       []RegistryHeader       `json:"headers"`
 	// Host to bind to.
@@ -4343,9 +4441,11 @@ type CreateRequest struct {
 	// This also applies on update: a request that omits this field enables isolation, so
 	// clients that build update requests from scratch should send it explicitly to avoid
 	// unintentionally turning isolation on for a workload that had it off.
-	NetworkIsolation  OptBool               `json:"network_isolation"`
-	OAuthConfig       OptRemoteOAuthConfig  `json:"oauth_config"`
-	Oidc              OptOidcOptions        `json:"oidc"`
+	NetworkIsolation OptBool              `json:"network_isolation"`
+	OAuthConfig      OptRemoteOAuthConfig `json:"oauth_config"`
+	// OIDC configuration options.
+	Oidc OptOidcOptions `json:"oidc"`
+	// Permission profile to apply.
 	PermissionProfile OptPermissionsProfile `json:"permission_profile"`
 	// Proxy mode to use.
 	ProxyMode OptString `json:"proxy_mode"`
@@ -4358,7 +4458,14 @@ type CreateRequest struct {
 	// Only applicable to Docker/Podman deployments.
 	ReadOnlyRootfs OptBool `json:"read_only_rootfs"`
 	// Registry is the optional registry name to resolve the server from (e.g. "default").
-	Registry      OptString                 `json:"registry"`
+	Registry OptString `json:"registry"`
+	// RuntimeConfig is accepted on create/update when image is a protocol
+	// URI such as go://, npx://, or uvx://. GET responses may include
+	// runtime_config for existing workloads; on update it may be sent back
+	// unchanged even with a built/non-protocol image, as long as it exactly
+	// matches the persisted config and the image and URL are unchanged - it
+	// is then preserved rather than applied to a rebuild. Any other
+	// runtime_config on a non-protocol image is rejected.
 	RuntimeConfig OptTemplatesRuntimeConfig `json:"runtime_config"`
 	// Secret parameters to inject.
 	Secrets []SecretsSecretParameter `json:"secrets"`
@@ -5178,6 +5285,8 @@ func (*GetRegistryNotFoundApplicationJSON) getRegistryRes() {}
 // Response containing registry details.
 // Ref: #/components/schemas/GetRegistryResponse
 type GetRegistryResponse struct {
+	// AuthConfig contains the non-secret OAuth configuration when auth is configured.
+	// Nil when auth_status is "none".
 	AuthConfig OptRegistryOAuthPublicConfig `json:"auth_config"`
 	// AuthStatus is one of: "none", "configured", "authenticated".
 	// Intentionally omits omitempty — see registryInfo for rationale.
@@ -5188,13 +5297,15 @@ type GetRegistryResponse struct {
 	// Last updated timestamp.
 	LastUpdated OptString `json:"last_updated"`
 	// Name of the registry.
-	Name     OptString           `json:"name"`
+	Name OptString `json:"name"`
+	// Full registry data.
 	Registry OptRegistryRegistry `json:"registry"`
 	// Number of servers in the registry.
 	ServerCount OptInt `json:"server_count"`
 	// Source of the registry (URL, file path, or empty string for built-in).
-	Source OptString       `json:"source"`
-	Type   OptRegistryType `json:"type"`
+	Source OptString `json:"source"`
+	// Type of registry (file, url, or default).
+	Type OptRegistryType `json:"type"`
 	// Version of the registry schema.
 	Version OptString `json:"version"`
 }
@@ -5308,6 +5419,7 @@ func (*GetRegistryServerNotFoundApplicationJSON) getRegistryServerRes() {}
 // Response containing secrets provider details.
 // Ref: #/components/schemas/GetSecretsProviderResponse
 type GetSecretsProviderResponse struct {
+	// Capabilities of the secrets provider.
 	Capabilities OptProviderCapabilitiesResponse `json:"capabilities"`
 	// Name of the secrets provider.
 	Name OptString `json:"name"`
@@ -5351,9 +5463,11 @@ func (*GetSecretsProviderResponse) getDefaultSecretProviderRes() {}
 // Ref: #/components/schemas/GetServerResponse
 type GetServerResponse struct {
 	// Indicates if this is a remote server.
-	IsRemote     OptBool                         `json:"is_remote"`
+	IsRemote OptBool `json:"is_remote"`
+	// Remote server details (if it's a remote server).
 	RemoteServer OptRegistryRemoteServerMetadata `json:"remote_server"`
-	Server       OptRegistryImageMetadata        `json:"server"`
+	// Container server details (if it's a container server).
+	Server OptRegistryImageMetadata `json:"server"`
 }
 
 // GetIsRemote returns the value of IsRemote.
@@ -5645,8 +5759,7 @@ func (s *GroupsGroup) SetSkills(val []string) {
 
 func (*GroupsGroup) getGroupRes() {}
 
-// HeaderForward configures headers to inject into requests to remote MCP servers.
-// Use this to add custom headers like X-Tenant-ID or correlation IDs.
+// Configuration for injecting headers into requests to remote MCP servers.
 // Ref: #/components/schemas/HeaderForwardConfig
 type HeaderForwardConfig struct {
 	// AddHeadersFromSecret maps header names to secret names in ToolHive's secrets manager.
@@ -5705,7 +5818,6 @@ func (s *HeaderForwardConfigAddPlaintextHeaders) init() HeaderForwardConfigAddPl
 	return m
 }
 
-// IgnoreConfig contains configuration for ignore processing.
 // Ref: #/components/schemas/IgnoreConfig
 type IgnoreConfig struct {
 	// Whether to load global ignore patterns.
@@ -5785,8 +5897,9 @@ type InstallPluginRequest struct {
 	// must verify against, for artifacts signed with a cosign key pair rather
 	// than keylessly. Required the first time such an artifact is installed
 	// project-scoped, and pinned in the lock file from then on.
-	PublicKey OptString       `json:"public_key"`
-	Scope     OptPluginsScope `json:"scope"`
+	PublicKey OptString `json:"public_key"`
+	// Scope for the installation.
+	Scope OptPluginsScope `json:"scope"`
 	// Version to install (empty means latest).
 	Version OptString `json:"version"`
 }
@@ -5884,8 +5997,12 @@ func (s *InstallPluginRequest) SetVersion(val OptString) {
 // Response after successfully installing a plugin.
 // Ref: #/components/schemas/InstallPluginResponse
 type InstallPluginResponse struct {
-	Plugin     OptPluginsInstalledPlugin `json:"plugin"`
-	Provenance OptPluginsProvenanceInfo  `json:"provenance"`
+	// The installed plugin.
+	Plugin OptPluginsInstalledPlugin `json:"plugin"`
+	// The signer identity trust-on-first-use pinned for this install, when
+	// the artifact was verified. Omitted for unsigned or non-lock-managed
+	// installs.
+	Provenance OptPluginsProvenanceInfo `json:"provenance"`
 	// Whether the install was recorded as an explicit unsigned exception.
 	Unsigned OptBool `json:"unsigned"`
 }
@@ -5991,7 +6108,8 @@ type InstallSkillRequest struct {
 	// or ["all"] to target every skill-supporting client.
 	// Omitting this field installs to all available clients.
 	Clients []string `json:"clients"`
-	// Force allows overwriting unmanaged skill directories.
+	// Force allows overwriting unmanaged skill directories and replacing a
+	// skill installed from a different source.
 	Force OptBool `json:"force"`
 	// Group is the group name to add the skill to after installation.
 	Group OptString `json:"group"`
@@ -6003,8 +6121,9 @@ type InstallSkillRequest struct {
 	// must verify against, for artifacts signed with a cosign key pair rather
 	// than keylessly. Required the first time such an artifact is installed
 	// project-scoped, and pinned in the lock file from then on.
-	PublicKey OptString      `json:"public_key"`
-	Scope     OptSkillsScope `json:"scope"`
+	PublicKey OptString `json:"public_key"`
+	// Scope for the installation.
+	Scope OptSkillsScope `json:"scope"`
 	// Version to install (empty means latest).
 	Version OptString `json:"version"`
 }
@@ -6102,8 +6221,12 @@ func (s *InstallSkillRequest) SetVersion(val OptString) {
 // Response after successfully installing a skill.
 // Ref: #/components/schemas/InstallSkillResponse
 type InstallSkillResponse struct {
+	// The signer identity trust-on-first-use pinned for this install, when
+	// the artifact was verified. Omitted for unsigned or non-lock-managed
+	// installs.
 	Provenance OptSkillsProvenanceInfo `json:"provenance"`
-	Skill      OptSkillsInstalledSkill `json:"skill"`
+	// The installed skill.
+	Skill OptSkillsInstalledSkill `json:"skill"`
 	// Whether the install was recorded as an explicit unsigned exception.
 	Unsigned OptBool `json:"unsigned"`
 }
@@ -6174,8 +6297,10 @@ type InstallSkillUnauthorizedApplicationJSON string
 
 func (*InstallSkillUnauthorizedApplicationJSON) installSkillRes() {}
 
-// Instructions sets the instructions clients receive in the server's
-// initialize and server/discover results.
+type InstallSkillUnprocessableEntityApplicationJSON string
+
+func (*InstallSkillUnprocessableEntityApplicationJSON) installSkillRes() {}
+
 // Ref: #/components/schemas/InstructionsConfig
 type InstructionsConfig struct {
 	// Mode says how value combines with the instructions the server returns.
@@ -7091,8 +7216,9 @@ type ModelPackage struct {
 	// RuntimeArguments are passed to the package's runtime command (e.g., docker, npx).
 	RuntimeArguments []ModelArgument `json:"runtimeArguments"`
 	// RunTimeHint suggests the appropriate runtime for the package.
-	RuntimeHint OptString         `json:"runtimeHint"`
-	Transport   OptModelTransport `json:"transport"`
+	RuntimeHint OptString `json:"runtimeHint"`
+	// Transport is required and specifies the transport protocol configuration.
+	Transport OptModelTransport `json:"transport"`
 	// Version is the package version (required for npm, pypi, nuget; optional for mcpb; not used by oci
 	// where version is in the identifier).
 	Version OptString `json:"version"`
@@ -7246,7 +7372,6 @@ func (s *ModelRepository) SetURL(val OptURI) {
 	s.URL = val
 }
 
-// Transport is required and specifies the transport protocol configuration.
 // Ref: #/components/schemas/ModelTransport
 type ModelTransport struct {
 	Headers   []ModelKeyValueInput       `json:"headers"`
@@ -7306,7 +7431,7 @@ func (s *ModelTransportVariables) init() ModelTransportVariables {
 	return m
 }
 
-// OIDC configuration options.
+// OIDC configuration for workload authentication.
 // Ref: #/components/schemas/OidcOptions
 type OidcOptions struct {
 	// Expected audience.
@@ -14483,7 +14608,6 @@ func (o OptWorkloadsUpgradeUpgradeStatus) Or(d WorkloadsUpgradeUpgradeStatus) Wo
 	return d
 }
 
-// Metadata contains pagination information.
 // Ref: #/components/schemas/PaginationV01Metadata
 type PaginationV01Metadata struct {
 	// Limit is the maximum number of items per page.
@@ -14524,7 +14648,6 @@ func (s *PaginationV01Metadata) SetTotal(val OptInt) {
 	s.Total = val
 }
 
-// Inbound defines inbound network permissions.
 // Ref: #/components/schemas/PermissionsInboundNetworkPermissions
 type PermissionsInboundNetworkPermissions struct {
 	// AllowHost is a list of allowed hosts for inbound connections.
@@ -14541,13 +14664,14 @@ func (s *PermissionsInboundNetworkPermissions) SetAllowHost(val []string) {
 	s.AllowHost = val
 }
 
-// Network defines network permissions.
 // Ref: #/components/schemas/PermissionsNetworkPermissions
 type PermissionsNetworkPermissions struct {
+	// Inbound defines inbound network permissions.
 	Inbound OptPermissionsInboundNetworkPermissions `json:"inbound"`
 	// Mode specifies the network mode for the container (e.g., "host", "bridge", "none")
 	// When empty, the default container runtime network mode is used.
-	Mode     OptString                                `json:"mode"`
+	Mode OptString `json:"mode"`
+	// Outbound defines outbound network permissions.
 	Outbound OptPermissionsOutboundNetworkPermissions `json:"outbound"`
 }
 
@@ -14581,7 +14705,6 @@ func (s *PermissionsNetworkPermissions) SetOutbound(val OptPermissionsOutboundNe
 	s.Outbound = val
 }
 
-// Outbound defines outbound network permissions.
 // Ref: #/components/schemas/PermissionsOutboundNetworkPermissions
 type PermissionsOutboundNetworkPermissions struct {
 	// AllowHost is a list of allowed hosts.
@@ -14622,11 +14745,11 @@ func (s *PermissionsOutboundNetworkPermissions) SetInsecureAllowAll(val OptBool)
 	s.InsecureAllowAll = val
 }
 
-// Permission profile to apply.
 // Ref: #/components/schemas/PermissionsProfile
 type PermissionsProfile struct {
 	// Name is the name of the profile.
-	Name    OptString                        `json:"name"`
+	Name OptString `json:"name"`
+	// Network defines network permissions.
 	Network OptPermissionsNetworkPermissions `json:"network"`
 	// Privileged indicates whether the container should run in privileged mode
 	// When true, the container has access to all host devices and capabilities
@@ -14749,8 +14872,6 @@ func (s *PluginsBuildResult) SetReference(val OptString) {
 
 func (*PluginsBuildResult) buildPluginRes() {}
 
-// Components is the inventory of component types declared by the plugin
-// (e.g. {"commands": 3, "skills": 2}). Extracted from the OCI artifact.
 // Ref: #/components/schemas/PluginsComponentInventory
 type PluginsComponentInventory map[string]int
 
@@ -14873,7 +14994,6 @@ func (s *PluginsDependency) SetReference(val OptString) {
 	s.Reference = val
 }
 
-// Status is the current installation status.
 // Ref: #/components/schemas/PluginsInstallStatus
 type PluginsInstallStatus string
 
@@ -14923,11 +15043,12 @@ func (s *PluginsInstallStatus) UnmarshalText(data []byte) error {
 	}
 }
 
-// InstalledPlugin contains the full installation record.
 // Ref: #/components/schemas/PluginsInstalledPlugin
 type PluginsInstalledPlugin struct {
 	// Clients is the list of client identifiers the plugin is installed for.
-	Clients    []string                     `json:"clients"`
+	Clients []string `json:"clients"`
+	// Components is the inventory of component types declared by the plugin
+	// (e.g. {"commands": 3, "skills": 2}). Extracted from the OCI artifact.
 	Components OptPluginsComponentInventory `json:"components"`
 	// Dependencies is the list of external plugin dependencies.
 	Dependencies []PluginsDependency `json:"dependencies"`
@@ -14939,16 +15060,19 @@ type PluginsInstalledPlugin struct {
 	// toolhive.lock.yaml plugins: key. Only ever true for project-scoped
 	// installs. No omitempty: false is an observable state (unmanaged),
 	// not an absence.
-	Managed  OptBool                  `json:"managed"`
+	Managed OptBool `json:"managed"`
+	// Metadata contains the plugin's metadata.
 	Metadata OptPluginsPluginMetadata `json:"metadata"`
 	// ProjectRoot is the project root path for project-scoped plugins. Empty for user-scoped.
 	ProjectRoot OptString `json:"project_root"`
 	// Reference is the full OCI reference (e.g. ghcr.io/org/plugin:v1).
-	Reference OptString       `json:"reference"`
-	Scope     OptPluginsScope `json:"scope"`
+	Reference OptString `json:"reference"`
+	// Scope is the installation scope (user or project).
+	Scope OptPluginsScope `json:"scope"`
 	// Signature is the optional signing signature for the plugin artifact.
-	Signature OptString               `json:"signature"`
-	Status    OptPluginsInstallStatus `json:"status"`
+	Signature OptString `json:"signature"`
+	// Status is the current installation status.
+	Status OptPluginsInstallStatus `json:"status"`
 	// Tag is the OCI tag (e.g. v1.0.0).
 	Tag OptString `json:"tag"`
 }
@@ -15255,8 +15379,10 @@ func (s *PluginsPluginFileEntry) SetSize(val OptInt) {
 
 // Ref: #/components/schemas/PluginsPluginInfo
 type PluginsPluginInfo struct {
+	// InstalledPlugin contains the full installation record.
 	InstalledPlugin OptPluginsInstalledPlugin `json:"installed_plugin"`
-	Metadata        OptPluginsPluginMetadata  `json:"metadata"`
+	// Metadata contains the plugin's metadata.
+	Metadata OptPluginsPluginMetadata `json:"metadata"`
 	// ProjectScopeDegradedClients lists the client types for which a
 	// project-scoped install degraded (the adapter could only materialize at
 	// user scope — e.g. Codex always writes to the user-scoped config.toml).
@@ -15264,8 +15390,10 @@ type PluginsPluginInfo struct {
 	// time from the stored scope + each adapter's capability, mirroring the
 	// UnmaterializedComponents pattern (no persistence needed — the degradation
 	// is deterministic from scope + client type).
-	ProjectScopeDegradedClients []string                 `json:"project_scope_degraded_clients"`
-	Provenance                  OptPluginsProvenanceInfo `json:"provenance"`
+	ProjectScopeDegradedClients []string `json:"project_scope_degraded_clients"`
+	// Provenance is the signer identity the project's lock file records for
+	// this plugin, when project-scoped and lock-managed.
+	Provenance OptPluginsProvenanceInfo `json:"provenance"`
 	// TrustUnrecorded reports that the project's lock file has an entry for
 	// this plugin which records neither a signer identity nor an unsigned
 	// exception — an entry written before verification existed, or
@@ -15371,7 +15499,6 @@ func (s *PluginsPluginInfoUnmaterializedComponents) init() PluginsPluginInfoUnma
 	return m
 }
 
-// Metadata contains the plugin's metadata.
 // Ref: #/components/schemas/PluginsPluginMetadata
 type PluginsPluginMetadata struct {
 	// Author is the plugin author or maintainer.
@@ -15448,8 +15575,6 @@ func (s *PluginsPluginMetadata) SetVersion(val OptString) {
 	s.Version = val
 }
 
-// Provenance is the signer identity the project's lock file records
-// for this skill, when project-scoped and lock-managed.
 // Ref: #/components/schemas/PluginsProvenanceInfo
 type PluginsProvenanceInfo struct {
 	// CertIssuer is the OIDC issuer that authenticated the signer.
@@ -15559,7 +15684,6 @@ func (s *PluginsProvenanceInfo) SetSigstoreURL(val OptString) {
 	s.SigstoreURL = val
 }
 
-// Scope for the installation.
 // Ref: #/components/schemas/PluginsScope
 type PluginsScope string
 
@@ -15731,6 +15855,7 @@ func (*PluginsUpgradeResult) upgradePluginRes() {}
 // Paginated list of plugins from the registry.
 // Ref: #/components/schemas/PluginsV01Response
 type PluginsV01Response struct {
+	// Metadata contains pagination information.
 	Metadata OptPaginationV01Metadata `json:"metadata"`
 	// Plugins is the list of plugins on the current page.
 	Plugins []RegistryPlugin `json:"plugins"`
@@ -15813,7 +15938,7 @@ func (s *PluginsValidationResult) SetWarnings(val []string) {
 
 func (*PluginsValidationResult) validatePluginRes() {}
 
-// Capabilities of the secrets provider.
+// Capabilities of a secrets provider.
 // Ref: #/components/schemas/ProviderCapabilitiesResponse
 type ProviderCapabilitiesResponse struct {
 	// Whether the provider can cleanup all secrets.
@@ -16050,8 +16175,6 @@ func (s *PushSkillRequest) SetReference(val string) {
 	s.Reference = val
 }
 
-// PerUser token bucket configuration for this tool.
-// +optional.
 // Ref: #/components/schemas/RateLimitBucket
 type RateLimitBucket struct {
 	// MaxTokens is the maximum number of tokens (bucket capacity).
@@ -16060,7 +16183,15 @@ type RateLimitBucket struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=2147483647.
-	MaxTokens    OptInt      `json:"maxTokens"`
+	MaxTokens OptInt `json:"maxTokens"`
+	// RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
+	// The effective refill rate is maxTokens / refillPeriod tokens per second.
+	// Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod
+	// must be a positive duration".
 	RefillPeriod *V1Duration `json:"refillPeriod"`
 }
 
@@ -16084,8 +16215,6 @@ func (s *RateLimitBucket) SetRefillPeriod(val *V1Duration) {
 	s.RefillPeriod = val
 }
 
-// TLS enables TLS for session storage and rate limiting. An empty
-// configuration verifies the Redis server using system roots.
 // Ref: #/components/schemas/RedisconfigTLSConfig
 type RedisconfigTLSConfig struct {
 	// CACertFile is the path to a PEM-encoded CA bundle. When configured, this
@@ -16405,7 +16534,6 @@ func (s *RegistryHeader) SetSecret(val OptBool) {
 	s.Secret = val
 }
 
-// Container server details (if it's a container server).
 // Ref: #/components/schemas/RegistryImageMetadata
 type RegistryImageMetadata struct {
 	// Args are the default command-line arguments to pass to the MCP server container.
@@ -16421,7 +16549,8 @@ type RegistryImageMetadata struct {
 	// EnvVars defines environment variables that can be passed to the server.
 	EnvVars []RegistryEnvVar `json:"env_vars"`
 	// Image is the Docker image reference for the MCP server.
-	Image    OptString           `json:"image"`
+	Image OptString `json:"image"`
+	// Metadata contains additional information about the server such as popularity metrics.
 	Metadata OptRegistryMetadata `json:"metadata"`
 	// Name is the identifier for the MCP server, used when referencing the server in commands
 	// If not provided, it will be auto-generated from the registry key.
@@ -16429,9 +16558,11 @@ type RegistryImageMetadata struct {
 	// Overview is a longer Markdown-formatted description for web display.
 	// Unlike the Description field (limited to 500 chars), this supports
 	// full Markdown and is intended for rich rendering on catalog pages.
-	Overview    OptString             `json:"overview"`
+	Overview OptString `json:"overview"`
+	// Permissions defines the security profile and access permissions for the server.
 	Permissions OptPermissionsProfile `json:"permissions"`
-	Provenance  OptRegistryProvenance `json:"provenance"`
+	// Provenance contains verification and signing metadata.
+	Provenance OptRegistryProvenance `json:"provenance"`
 	// ProxyPort is the port for the HTTP proxy to listen on (host port)
 	// If not specified, a random available port will be assigned.
 	ProxyPort OptInt `json:"proxy_port"`
@@ -16684,6 +16815,8 @@ func (s *RegistryImageMetadataCustomMetadata) init() RegistryImageMetadataCustom
 // Basic information about a registry.
 // Ref: #/components/schemas/RegistryInfo
 type RegistryInfo struct {
+	// AuthConfig contains the non-secret OAuth configuration when auth is configured.
+	// Nil when auth_status is "none".
 	AuthConfig OptRegistryOAuthPublicConfig `json:"auth_config"`
 	// AuthStatus is one of: "none", "configured", "authenticated".
 	// Intentionally omits omitempty so clients always receive the field,
@@ -16700,8 +16833,9 @@ type RegistryInfo struct {
 	// Number of servers in the registry.
 	ServerCount OptInt `json:"server_count"`
 	// Source of the registry (URL, file path, or empty string for built-in).
-	Source OptString       `json:"source"`
-	Type   OptRegistryType `json:"type"`
+	Source OptString `json:"source"`
+	// Type of registry (file, url, or default).
+	Type OptRegistryType `json:"type"`
 	// Version of the registry schema.
 	Version OptString `json:"version"`
 }
@@ -16796,11 +16930,6 @@ func (s *RegistryInfo) SetVersion(val OptString) {
 	s.Version = val
 }
 
-// Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.
-// This field is optional and only populated when:
-// - The server is served from ToolHive Registry Server
-// - The server was auto-discovered from a Kubernetes deployment
-// - The Kubernetes resource has the required registry annotations.
 // Ref: #/components/schemas/RegistryKubernetesMetadata
 type RegistryKubernetesMetadata struct {
 	// Image is the container image used by the Kubernetes workload (applicable to MCPServer).
@@ -16894,9 +17023,13 @@ func (s *RegistryListResponse) SetRegistries(val []RegistryInfo) {
 	s.Registries = val
 }
 
-// Metadata contains additional information about the server such as popularity metrics.
 // Ref: #/components/schemas/RegistryMetadata
 type RegistryMetadata struct {
+	// Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.
+	// This field is optional and only populated when:
+	// - The server is served from ToolHive Registry Server
+	// - The server was auto-discovered from a Kubernetes deployment
+	// - The Kubernetes resource has the required registry annotations.
 	Kubernetes OptRegistryKubernetesMetadata `json:"kubernetes"`
 	// LastUpdated is the timestamp when the server was last updated, in RFC3339 format.
 	LastUpdated OptString `json:"last_updated"`
@@ -16934,8 +17067,6 @@ func (s *RegistryMetadata) SetStars(val OptInt) {
 	s.Stars = val
 }
 
-// OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server
-// Used with the thv proxy command's --remote-auth flags.
 // Ref: #/components/schemas/RegistryOAuthConfig
 type RegistryOAuthConfig struct {
 	// AuthorizeURL is the OAuth authorization endpoint URL
@@ -17068,8 +17199,6 @@ func (s *RegistryOAuthConfigOAuthParams) init() RegistryOAuthConfigOAuthParams {
 	return m
 }
 
-// AuthConfig contains the non-secret OAuth configuration when auth is configured.
-// Nil when auth_status is "none".
 // Ref: #/components/schemas/RegistryOAuthPublicConfig
 type RegistryOAuthPublicConfig struct {
 	Audience OptString `json:"audience"`
@@ -17138,8 +17267,11 @@ type RegistryPlugin struct {
 	// The format is reverse-DNS, e.g. "io.github.user".
 	Namespace OptString `json:"namespace"`
 	// Packages is the list of packages for the plugin.
-	Packages   []RegistrySkillPackage     `json:"packages"`
-	Provenance OptRegistryProvenance      `json:"provenance"`
+	Packages []RegistrySkillPackage `json:"packages"`
+	// Provenance contains the expected certificate identity and attestation
+	// constraints for the plugin artifact.
+	Provenance OptRegistryProvenance `json:"provenance"`
+	// Repository is the source repository of the plugin.
 	Repository OptRegistrySkillRepository `json:"repository"`
 	// Status is the status of the plugin.
 	// Can be one of "active", "deprecated", or "archived".
@@ -17310,18 +17442,6 @@ func (s *RegistryPluginMetadata) init() RegistryPluginMetadata {
 	return m
 }
 
-// Provenance is the expected signer identity for this skill, checked on
-// first install instead of trust-on-first-use. Absent means unconstrained
-// — most catalog entries won't have this for a while, and that must not
-// break installs; it's an opt-in tightening per entry, not a requirement.
-// Each field constrains independently, and an empty string leaves that
-// dimension unconstrained. Attestation is the exception: setting it at
-// all, even to an empty struct, requires the artifact to be attested, so
-// verification fails against a signature carrying no statement. Its own
-// PredicateType and Predicate then follow the usual rule and constrain
-// only when set. Predicate must be a JSON object; anything else can never
-// match, and Validate rejects it rather than letting it through as a
-// constraint that silently fails every artifact.
 // Ref: #/components/schemas/RegistryProvenance
 type RegistryProvenance struct {
 	Attestation       OptRegistryVerifiedAttestation `json:"attestation"`
@@ -17403,7 +17523,6 @@ func (s *RegistryProvenance) SetSigstoreURL(val OptString) {
 	s.SigstoreURL = val
 }
 
-// Full registry data.
 // Ref: #/components/schemas/RegistryRegistry
 type RegistryRegistry struct {
 	// Groups is a slice of group definitions containing related MCP servers.
@@ -17494,7 +17613,6 @@ func (s *RegistryRegistryServers) init() RegistryRegistryServers {
 	return m
 }
 
-// Remote server details (if it's a remote server).
 // Ref: #/components/schemas/RegistryRemoteServerMetadata
 type RegistryRemoteServerMetadata struct {
 	// CustomMetadata allows for additional user-defined metadata.
@@ -17506,11 +17624,14 @@ type RegistryRemoteServerMetadata struct {
 	EnvVars []RegistryEnvVar `json:"env_vars"`
 	// Headers defines HTTP headers that can be passed to the remote server for authentication
 	// These are used with the thv proxy command's authentication features.
-	Headers  []RegistryHeader    `json:"headers"`
+	Headers []RegistryHeader `json:"headers"`
+	// Metadata contains additional information about the server such as popularity metrics.
 	Metadata OptRegistryMetadata `json:"metadata"`
 	// Name is the identifier for the MCP server, used when referencing the server in commands
 	// If not provided, it will be auto-generated from the registry key.
-	Name        OptString              `json:"name"`
+	Name OptString `json:"name"`
+	// OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server
+	// Used with the thv proxy command's --remote-auth flags.
 	OAuthConfig OptRegistryOAuthConfig `json:"oauth_config"`
 	// Overview is a longer Markdown-formatted description for web display.
 	// Unlike the Description field (limited to 500 chars), this supports
@@ -17759,8 +17880,21 @@ type RegistrySkill struct {
 	// The format is reverse-DNS, e.g. "io.github.user".
 	Namespace OptString `json:"namespace"`
 	// Packages is the list of packages for the skill.
-	Packages   []RegistrySkillPackage     `json:"packages"`
-	Provenance OptRegistryProvenance      `json:"provenance"`
+	Packages []RegistrySkillPackage `json:"packages"`
+	// Provenance is the expected signer identity for this skill, checked on
+	// first install instead of trust-on-first-use. Absent means unconstrained
+	// — most catalog entries won't have this for a while, and that must not
+	// break installs; it's an opt-in tightening per entry, not a requirement.
+	// Each field constrains independently, and an empty string leaves that
+	// dimension unconstrained. Attestation is the exception: setting it at
+	// all, even to an empty struct, requires the artifact to be attested, so
+	// verification fails against a signature carrying no statement. Its own
+	// PredicateType and Predicate then follow the usual rule and constrain
+	// only when set. Predicate must be a JSON object; anything else can never
+	// match, and Validate rejects it rather than letting it through as a
+	// constraint that silently fails every artifact.
+	Provenance OptRegistryProvenance `json:"provenance"`
+	// Repository is the source repository of the skill.
 	Repository OptRegistrySkillRepository `json:"repository"`
 	// Status is the status of the skill.
 	// Can be one of "active", "deprecated", or "archived".
@@ -18104,7 +18238,6 @@ func (s *RegistrySkillPackage) SetURL(val OptString) {
 	s.URL = val
 }
 
-// Repository is the source repository of the skill.
 // Ref: #/components/schemas/RegistrySkillRepository
 type RegistrySkillRepository struct {
 	// Type is the type of the repository.
@@ -18133,7 +18266,6 @@ func (s *RegistrySkillRepository) SetURL(val OptString) {
 	s.URL = val
 }
 
-// Type of registry (file, url, or default).
 // Ref: #/components/schemas/RegistryType
 type RegistryType string
 
@@ -18216,7 +18348,6 @@ func (s *RegistryVerifiedAttestation) SetPredicateType(val OptString) {
 	s.PredicateType = val
 }
 
-// RemoteAuthConfig contains OAuth configuration for remote MCP servers.
 // Ref: #/components/schemas/RemoteConfig
 type RemoteConfig struct {
 	AuthorizeURL OptString `json:"authorize_url"`
@@ -18555,8 +18686,9 @@ func (s *RemoteConfigOAuthParams) init() RemoteConfigOAuthParams {
 // Ref: #/components/schemas/RemoteOAuthConfig
 type RemoteOAuthConfig struct {
 	// OAuth authorization endpoint URL (alternative to issuer for non-OIDC OAuth).
-	AuthorizeURL OptString                 `json:"authorize_url"`
-	BearerToken  OptSecretsSecretParameter `json:"bearer_token"`
+	AuthorizeURL OptString `json:"authorize_url"`
+	// Bearer token for authentication (alternative to OAuth).
+	BearerToken OptSecretsSecretParameter `json:"bearer_token"`
 	// Specific port for OAuth callback server.
 	CallbackPort OptInt `json:"callback_port"`
 	// OAuth client ID for authentication.
@@ -18743,7 +18875,6 @@ type RestartWorkloadsBadRequestApplicationJSON string
 
 func (*RestartWorkloadsBadRequestApplicationJSON) restartWorkloadsRes() {}
 
-// HeaderForward contains configuration for injecting headers into requests to remote servers.
 // Ref: #/components/schemas/RunnerHeaderForwardConfig
 type RunnerHeaderForwardConfig struct {
 	// AddHeadersFromSecret is a map of header names to secret names.
@@ -18822,13 +18953,19 @@ type RunnerRunConfig struct {
 	// second instance of that middleware to the chain; the seam does not validate
 	// against this.
 	AdditionalMiddlewareConfigs []MiddlewareConfig `json:"additional_middleware_configs"`
-	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
-	// blocked by default in the egress proxy even when InsecureAllowAll is set.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// AllowDockerGateway permits outbound connections to Docker or Podman gateway
+	// addresses (all daemon bridge gateways, host.docker.internal,
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
+	// It also lets a profile that allows any host, and hosts matched by a
+	// wildcard allow_host entry, reach other containers on the runtime's bridge
+	// networks; loopback, link-local and cloud metadata addresses stay refused.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// AllowedOrigins is the allowlist of values accepted on the HTTP Origin header,
 	// used for DNS-rebinding protection per MCP 2025-11-25 §"Security Warning".
@@ -18836,16 +18973,21 @@ type RunnerRunConfig struct {
 	// loopback-only allowlist is derived at middleware-wiring time.
 	// When empty and Host is non-loopback, the middleware is disabled — operators
 	// exposing the proxy publicly must configure an explicit allowlist.
-	AllowedOrigins []string       `json:"allowed_origins"`
-	AuditConfig    OptAuditConfig `json:"audit_config"`
+	AllowedOrigins []string `json:"allowed_origins"`
+	// DEPRECATED: Middleware configuration.
+	// AuditConfig contains the audit logging configuration.
+	AuditConfig OptAuditConfig `json:"audit_config"`
 	// DEPRECATED: Middleware configuration.
 	// AuditConfigPath is the path to the audit configuration file.
-	AuditConfigPath OptString              `json:"audit_config_path"`
-	AuthzConfig     OptAuthorizationConfig `json:"authz_config"`
+	AuditConfigPath OptString `json:"audit_config_path"`
+	// DEPRECATED: Middleware configuration.
+	// AuthzConfig contains the authorization configuration.
+	AuthzConfig OptAuthorizationConfig `json:"authz_config"`
 	// DEPRECATED: Middleware configuration.
 	// AuthzConfigPath is the path to the authorization configuration file.
-	AuthzConfigPath OptString           `json:"authz_config_path"`
-	AWSStsConfig    OptAuthAWSSTSConfig `json:"aws_sts_config"`
+	AuthzConfigPath OptString `json:"authz_config_path"`
+	// AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services.
+	AWSStsConfig OptAuthAWSSTSConfig `json:"aws_sts_config"`
 	// BaseName is the base name used for the container (without prefixes).
 	BaseName OptString `json:"base_name"`
 	// CmdArgs are the arguments to pass to the container.
@@ -18855,7 +18997,10 @@ type RunnerRunConfig struct {
 	// ContainerName is the name of the container.
 	ContainerName OptString `json:"container_name"`
 	// Debug indicates whether debug mode is enabled.
-	Debug                    OptBool                    `json:"debug"`
+	Debug OptBool `json:"debug"`
+	// EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
+	// When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
+	// This is the serializable RunConfig; secrets are referenced by file paths or env var names.
 	EmbeddedAuthServerConfig OptAuthenticationRunConfig `json:"embedded_auth_server_config"`
 	// EndpointPrefix is an explicit prefix to prepend to SSE endpoint URLs.
 	// This is used to handle path-based ingress routing scenarios.
@@ -18866,13 +19011,17 @@ type RunnerRunConfig struct {
 	// EnvVars are the parsed environment variables as key-value pairs.
 	EnvVars OptRunnerRunConfigEnvVars `json:"env_vars"`
 	// Group is the name of the group this workload belongs to, if any.
-	Group         OptString                    `json:"group"`
+	Group OptString `json:"group"`
+	// HeaderForward contains configuration for injecting headers into requests to remote servers.
 	HeaderForward OptRunnerHeaderForwardConfig `json:"header_forward"`
 	// Host is the host for the HTTP proxy.
-	Host         OptString       `json:"host"`
+	Host OptString `json:"host"`
+	// IgnoreConfig contains configuration for ignore processing.
 	IgnoreConfig OptIgnoreConfig `json:"ignore_config"`
 	// Image is the Docker image to run.
-	Image        OptString             `json:"image"`
+	Image OptString `json:"image"`
+	// Instructions sets the instructions clients receive in the server's
+	// initialize and server/discover results.
 	Instructions OptInstructionsConfig `json:"instructions"`
 	// IsolateNetwork indicates whether to isolate the network for the container.
 	IsolateNetwork OptBool `json:"isolate_network"`
@@ -18898,7 +19047,9 @@ type RunnerRunConfig struct {
 	// Mutating webhooks run before validating webhooks, per RFC THV-0017 ordering.
 	MutatingWebhooks []WebhookConfig `json:"mutating_webhooks"`
 	// Name is the name of the MCP server.
-	Name       OptString                   `json:"name"`
+	Name OptString `json:"name"`
+	// DEPRECATED: Middleware configuration.
+	// OIDCConfig contains OIDC configuration.
 	OidcConfig OptAuthTokenValidatorConfig `json:"oidc_config"`
 	// PermissionProfileNameOrPath is the name or path of the permission profile.
 	PermissionProfileNameOrPath OptString `json:"permission_profile_name_or_path"`
@@ -18916,7 +19067,9 @@ type RunnerRunConfig struct {
 	// String (not time.Duration) keeps the wire format unit-explicit.
 	ProxyReadTimeout OptString `json:"proxy_read_timeout"`
 	// Publish lists ports to publish to the host in format "hostPort:containerPort".
-	Publish         []string                  `json:"publish"`
+	Publish []string `json:"publish"`
+	// RateLimitConfig contains the CRD rate limiting configuration.
+	// When set, rate limiting middleware is added to the proxy middleware chain.
 	RateLimitConfig OptV1beta1RateLimitConfig `json:"rate_limit_config"`
 	// RateLimitNamespace is the Kubernetes namespace for Redis key derivation.
 	RateLimitNamespace OptString `json:"rate_limit_namespace"`
@@ -18933,12 +19086,18 @@ type RunnerRunConfig struct {
 	RegistryServerName OptString `json:"registry_server_name"`
 	// RegistryURL is the registry URL that served this server's metadata.
 	// Empty when the server was not discovered via registry lookup.
-	RegistryURL      OptString       `json:"registry_url"`
+	RegistryURL OptString `json:"registry_url"`
+	// RemoteAuthConfig contains OAuth configuration for remote MCP servers.
 	RemoteAuthConfig OptRemoteConfig `json:"remote_auth_config"`
 	// RemoteURL is the URL of the remote MCP server (if running remotely).
-	RemoteURL     OptString                 `json:"remote_url"`
+	RemoteURL OptString `json:"remote_url"`
+	// RuntimeConfig allows overriding the default runtime configuration
+	// for this specific workload (base images and packages).
 	RuntimeConfig OptTemplatesRuntimeConfig `json:"runtime_config"`
-	ScalingConfig OptRunnerScalingConfig    `json:"scaling_config"`
+	// ScalingConfig contains configuration for horizontal scaling of the proxy runner.
+	// Only applicable when running in Kubernetes with the ToolHive operator.
+	// When nil, no scaling configuration is applied (single-replica default behavior).
+	ScalingConfig OptRunnerScalingConfig `json:"scaling_config"`
 	// SchemaVersion is the version of the RunConfig schema.
 	SchemaVersion OptString `json:"schema_version"`
 	// Secrets are the secret parameters to pass to the container
@@ -18964,11 +19123,14 @@ type RunnerRunConfig struct {
 	// TargetHost is the host to forward traffic to (only applicable to SSE transport).
 	TargetHost OptString `json:"target_host"`
 	// TargetPort is the port for the container to expose (only applicable to SSE transport).
-	TargetPort      OptInt             `json:"target_port"`
+	TargetPort OptInt `json:"target_port"`
+	// DEPRECATED: Middleware configuration.
+	// TelemetryConfig contains the OpenTelemetry configuration.
 	TelemetryConfig OptTelemetryConfig `json:"telemetry_config"`
 	// DEPRECATED: No longer appears to be used.
 	// ThvCABundle is the path to the CA certificate bundle for ToolHive HTTP operations.
-	ThvCaBundle         OptString              `json:"thv_ca_bundle"`
+	ThvCaBundle OptString `json:"thv_ca_bundle"`
+	// TokenExchangeConfig contains token exchange configuration for external authentication.
 	TokenExchangeConfig OptTokenExchangeConfig `json:"token_exchange_config"`
 	// DEPRECATED: Middleware configuration.
 	// ToolsFilter is the list of tools to filter.
@@ -18979,7 +19141,10 @@ type RunnerRunConfig struct {
 	// Transport is the transport mode (stdio, sse, or streamable-http).
 	Transport OptRunnerRunConfigTransport `json:"transport"`
 	// TrustProxyHeaders indicates whether to trust X-Forwarded-* headers from reverse proxies.
-	TrustProxyHeaders  OptBool                   `json:"trust_proxy_headers"`
+	TrustProxyHeaders OptBool `json:"trust_proxy_headers"`
+	// UpstreamSwapConfig contains configuration for upstream token swap middleware.
+	// When set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs
+	// for upstream IdP tokens before forwarding requests to the MCP server.
 	UpstreamSwapConfig OptAuthUpstreamSwapConfig `json:"upstream_swap_config"`
 	// ValidatingWebhooks contains the configuration for validating webhook middleware.
 	ValidatingWebhooks []WebhookConfig `json:"validating_webhooks"`
@@ -19768,16 +19933,17 @@ func (s *RunnerRunConfigTransport) UnmarshalText(data []byte) error {
 	}
 }
 
-// ScalingConfig contains configuration for horizontal scaling of the proxy runner.
-// Only applicable when running in Kubernetes with the ToolHive operator.
-// When nil, no scaling configuration is applied (single-replica default behavior).
 // Ref: #/components/schemas/RunnerScalingConfig
 type RunnerScalingConfig struct {
 	// BackendReplicas is the desired StatefulSet replica count for the proxy runner backend.
 	// When nil, replicas are unmanaged (preserving HPA or manual kubectl control).
 	// When set (including 0), the value is an explicit replica count.
-	BackendReplicas OptInt                      `json:"backend_replicas"`
-	SessionRedis    OptRunnerSessionRedisConfig `json:"session_redis"`
+	BackendReplicas OptInt `json:"backend_replicas"`
+	// SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.
+	// Populated only when MCPServer.spec.sessionStorage.provider == "redis".
+	// The Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.
+	// +optional.
+	SessionRedis OptRunnerSessionRedisConfig `json:"session_redis"`
 }
 
 // GetBackendReplicas returns the value of BackendReplicas.
@@ -19800,19 +19966,23 @@ func (s *RunnerScalingConfig) SetSessionRedis(val OptRunnerSessionRedisConfig) {
 	s.SessionRedis = val
 }
 
-// SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.
-// Populated only when MCPServer.spec.sessionStorage.provider == "redis".
-// The Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.
-// +optional.
 // Ref: #/components/schemas/RunnerSessionRedisConfig
 type RunnerSessionRedisConfig struct {
 	// Address is the Redis server address (host:port).
 	Address OptString `json:"address"`
 	// DB is the Redis database number.
 	Db OptInt `json:"db"`
-	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
-	KeyPrefix OptString               `json:"key_prefix"`
-	TLS       OptRedisconfigTLSConfig `json:"tls"`
+	// KeyPrefix is the Redis key prefix of this workload's MCP session records,
+	// used as-is. Workloads that set the same prefix share sessions. When empty,
+	// the proxy runner uses "thv:proxy:session:{workload:<namespace>:<name>}:",
+	// where namespace is the pod's namespace in Kubernetes and empty elsewhere,
+	// and fails to start if the name is empty or contains ':', '{' or '}', or,
+	// in Kubernetes, the pod namespace cannot be read. The operator always sets
+	// a prefix scoped to the MCPServer or MCPRemoteProxy.
+	KeyPrefix OptString `json:"key_prefix"`
+	// TLS enables TLS for session storage and rate limiting. An empty
+	// configuration verifies the Redis server using system roots.
+	TLS OptRedisconfigTLSConfig `json:"tls"`
 }
 
 // GetAddress returns the value of Address.
@@ -19923,7 +20093,6 @@ func (s *SecretKeyResponse) SetKey(val OptString) {
 	s.Key = val
 }
 
-// Bearer token for authentication (alternative to OAuth).
 // Ref: #/components/schemas/SecretsSecretParameter
 type SecretsSecretParameter struct {
 	Name   OptString `json:"name"`
@@ -19953,6 +20122,7 @@ func (s *SecretsSecretParameter) SetTarget(val OptString) {
 // Paginated list of servers from the registry.
 // Ref: #/components/schemas/ServersV01Response
 type ServersV01Response struct {
+	// Metadata contains pagination information.
 	Metadata OptPaginationV01Metadata `json:"metadata"`
 	// Servers is the list of servers on the current page.
 	Servers []V0ServerJSON `json:"servers"`
@@ -20118,7 +20288,6 @@ func (s *SkillsDependency) SetReference(val OptString) {
 	s.Reference = val
 }
 
-// Reason is a typed failure reason when Status is UpgradeStatusFailed.
 // Ref: #/components/schemas/SkillsFailureReason
 type SkillsFailureReason string
 
@@ -20227,7 +20396,8 @@ type SkillsFinding struct {
 	// Message describes the problem.
 	Message OptString `json:"message"`
 	// Rule is the stable ID of the check that produced the finding.
-	Rule     OptString         `json:"rule"`
+	Rule OptString `json:"rule"`
+	// Severity is "error" or "warning".
 	Severity OptSkillsSeverity `json:"severity"`
 }
 
@@ -20281,7 +20451,6 @@ func (s *SkillsFinding) SetSeverity(val OptSkillsSeverity) {
 	s.Severity = val
 }
 
-// Status is the current installation status.
 // Ref: #/components/schemas/SkillsInstallStatus
 type SkillsInstallStatus string
 
@@ -20331,7 +20500,6 @@ func (s *SkillsInstallStatus) UnmarshalText(data []byte) error {
 	}
 }
 
-// InstalledSkill contains the full installation record.
 // Ref: #/components/schemas/SkillsInstalledSkill
 type SkillsInstalledSkill struct {
 	// Clients is the list of client identifiers the skill is installed for.
@@ -20346,14 +20514,17 @@ type SkillsInstalledSkill struct {
 	// Managed indicates this install is tracked in the project's
 	// toolhive.lock.yaml. Only ever true for project-scoped installs. No
 	// omitempty: false is an observable state (unmanaged), not an absence.
-	Managed  OptBool                `json:"managed"`
+	Managed OptBool `json:"managed"`
+	// Metadata contains the skill's metadata.
 	Metadata OptSkillsSkillMetadata `json:"metadata"`
 	// ProjectRoot is the project root path for project-scoped skills. Empty for user-scoped.
 	ProjectRoot OptString `json:"project_root"`
 	// Reference is the full OCI reference (e.g. ghcr.io/org/skill:v1).
-	Reference OptString              `json:"reference"`
-	Scope     OptSkillsScope         `json:"scope"`
-	Status    OptSkillsInstallStatus `json:"status"`
+	Reference OptString `json:"reference"`
+	// Scope is the installation scope (user or project).
+	Scope OptSkillsScope `json:"scope"`
+	// Status is the current installation status.
+	Status OptSkillsInstallStatus `json:"status"`
 	// Tag is the OCI tag (e.g. v1.0.0).
 	Tag OptString `json:"tag"`
 }
@@ -20532,8 +20703,6 @@ func (s *SkillsLocalBuild) SetVersion(val OptString) {
 	s.Version = val
 }
 
-// Provenance is the signer identity the project's lock file records
-// for this skill, when project-scoped and lock-managed.
 // Ref: #/components/schemas/SkillsProvenanceInfo
 type SkillsProvenanceInfo struct {
 	// CertIssuer is the OIDC issuer that authenticated the signer.
@@ -20643,7 +20812,6 @@ func (s *SkillsProvenanceInfo) SetSigstoreURL(val OptString) {
 	s.SigstoreURL = val
 }
 
-// Scope for the installation.
 // Ref: #/components/schemas/SkillsScope
 type SkillsScope string
 
@@ -20686,7 +20854,6 @@ func (s *SkillsScope) UnmarshalText(data []byte) error {
 	}
 }
 
-// Severity is "error" or "warning".
 // Ref: #/components/schemas/SkillsSeverity
 type SkillsSeverity string
 
@@ -20837,9 +21004,13 @@ func (s *SkillsSkillFileEntry) SetSize(val OptInt) {
 
 // Ref: #/components/schemas/SkillsSkillInfo
 type SkillsSkillInfo struct {
+	// InstalledSkill contains the full installation record.
 	InstalledSkill OptSkillsInstalledSkill `json:"installed_skill"`
-	Metadata       OptSkillsSkillMetadata  `json:"metadata"`
-	Provenance     OptSkillsProvenanceInfo `json:"provenance"`
+	// Metadata contains the skill's metadata.
+	Metadata OptSkillsSkillMetadata `json:"metadata"`
+	// Provenance is the signer identity the project's lock file records
+	// for this skill, when project-scoped and lock-managed.
+	Provenance OptSkillsProvenanceInfo `json:"provenance"`
 	// Unsigned reports that the lock file records an explicit unsigned
 	// exception for this skill.
 	Unsigned OptBool `json:"unsigned"`
@@ -20887,7 +21058,6 @@ func (s *SkillsSkillInfo) SetUnsigned(val OptBool) {
 
 func (*SkillsSkillInfo) getSkillRes() {}
 
-// Metadata contains the skill's metadata.
 // Ref: #/components/schemas/SkillsSkillMetadata
 type SkillsSkillMetadata struct {
 	// Author is the skill author or maintainer.
@@ -20957,7 +21127,8 @@ type SkillsSyncFailure struct {
 	// Error is a human-readable description of the failure.
 	Error OptString `json:"error"`
 	// Name is the skill name that failed.
-	Name   OptString              `json:"name"`
+	Name OptString `json:"name"`
+	// Reason is a typed failure reason for CI and automation.
 	Reason OptSkillsFailureReason `json:"reason"`
 }
 
@@ -21114,9 +21285,11 @@ type SkillsUpgradeOutcome struct {
 	// from the recorded one (empty when the candidate is unsigned).
 	NewSignerIdentity OptString `json:"new_signer_identity"`
 	// OldDigest is the digest pinned in the lock file before this operation.
-	OldDigest OptString              `json:"old_digest"`
-	Reason    OptSkillsFailureReason `json:"reason"`
-	Status    OptSkillsUpgradeStatus `json:"status"`
+	OldDigest OptString `json:"old_digest"`
+	// Reason is a typed failure reason when Status is UpgradeStatusFailed.
+	Reason OptSkillsFailureReason `json:"reason"`
+	// Status is the outcome of the upgrade attempt.
+	Status OptSkillsUpgradeStatus `json:"status"`
 	// TrustAnchorChanged reports that the operation selected a different
 	// verified provenance or unsigned trust state than the lock recorded.
 	TrustAnchorChanged OptBool `json:"trust_anchor_changed"`
@@ -21230,7 +21403,6 @@ func (s *SkillsUpgradeResult) SetOutcomes(val []SkillsUpgradeOutcome) {
 
 func (*SkillsUpgradeResult) upgradeSkillRes() {}
 
-// Status is the outcome of the upgrade attempt.
 // Ref: #/components/schemas/SkillsUpgradeStatus
 type SkillsUpgradeStatus string
 
@@ -21311,6 +21483,7 @@ func (s *SkillsUpgradeStatus) UnmarshalText(data []byte) error {
 // Paginated list of skills from the registry.
 // Ref: #/components/schemas/SkillsV01Response
 type SkillsV01Response struct {
+	// Metadata contains pagination information.
 	Metadata OptPaginationV01Metadata `json:"metadata"`
 	// Skills is the list of skills on the current page.
 	Skills []RegistrySkill `json:"skills"`
@@ -21413,11 +21586,6 @@ type StopWorkloadsBadRequestApplicationJSON string
 
 func (*StopWorkloadsBadRequestApplicationJSON) stopWorkloadsRes() {}
 
-// ACLUserConfig contains ACL user authentication configuration.
-// A nil value is a valid no-auth configuration: the store connects without
-// credentials. A populated block whose password resolves to empty is a
-// misconfiguration (mis-keyed or unsynced secret) and is rejected rather
-// than silently downgraded to an unauthenticated connection.
 // Ref: #/components/schemas/StorageACLUserRunConfig
 type StorageACLUserRunConfig struct {
 	// PasswordEnvVar is the environment variable containing the Redis password.
@@ -21446,9 +21614,13 @@ func (s *StorageACLUserRunConfig) SetUsernameEnvVar(val OptString) {
 	s.UsernameEnvVar = val
 }
 
-// RedisConfig is the Redis-specific configuration when Type is "redis".
 // Ref: #/components/schemas/StorageRedisRunConfig
 type StorageRedisRunConfig struct {
+	// ACLUserConfig contains ACL user authentication configuration.
+	// A nil value is a valid no-auth configuration: the store connects without
+	// credentials. A populated block whose password resolves to empty is a
+	// misconfiguration (mis-keyed or unsynced secret) and is rejected rather
+	// than silently downgraded to an unauthenticated connection.
 	ACLUserConfig OptStorageACLUserRunConfig `json:"acl_user_config"`
 	// Addr is the Redis server address (host:port). Required for standalone and cluster modes.
 	// Mutually exclusive with SentinelConfig.
@@ -21468,10 +21640,14 @@ type StorageRedisRunConfig struct {
 	// KeyPrefix for multi-tenancy, typically "thv:auth:{ns}:{name}:".
 	KeyPrefix OptString `json:"key_prefix"`
 	// ReadTimeout is the timeout for read operations (e.g., "3s").
-	ReadTimeout    OptString                   `json:"read_timeout"`
+	ReadTimeout OptString `json:"read_timeout"`
+	// SentinelConfig contains Sentinel-specific configuration.
+	// Mutually exclusive with Addr.
 	SentinelConfig OptStorageSentinelRunConfig `json:"sentinel_config"`
-	SentinelTLS    OptStorageRedisTLSRunConfig `json:"sentinel_tls"`
-	TLS            OptStorageRedisTLSRunConfig `json:"tls"`
+	// SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set.
+	SentinelTLS OptStorageRedisTLSRunConfig `json:"sentinel_tls"`
+	// TLS configures TLS for Redis/Valkey master or cluster node connections.
+	TLS OptStorageRedisTLSRunConfig `json:"tls"`
 	// WriteTimeout is the timeout for write operations (e.g., "3s").
 	WriteTimeout OptString `json:"write_timeout"`
 }
@@ -21586,7 +21762,6 @@ func (s *StorageRedisRunConfig) SetWriteTimeout(val OptString) {
 	s.WriteTimeout = val
 }
 
-// SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set.
 // Ref: #/components/schemas/StorageRedisTLSRunConfig
 type StorageRedisTLSRunConfig struct {
 	// CACertFile is the path to a PEM-encoded CA certificate file.
@@ -21615,8 +21790,6 @@ func (s *StorageRedisTLSRunConfig) SetInsecureSkipVerify(val OptBool) {
 	s.InsecureSkipVerify = val
 }
 
-// Storage configures the storage backend for the auth server.
-// If nil, defaults to in-memory storage.
 // Ref: #/components/schemas/StorageRunConfig
 type StorageRunConfig struct {
 	// MaxDCRClients caps the number of live clients created by
@@ -21631,8 +21804,9 @@ type StorageRunConfig struct {
 	// registrations then get 503 for up to 24 hours after the traffic stops.
 	// A client promoted by a token exchange holds its slot for 30 days. The
 	// operator sets it from the embedded auth server's storage.maxDCRClients.
-	MaxDcrClients OptInt                   `json:"max_dcr_clients"`
-	RedisConfig   OptStorageRedisRunConfig `json:"redis_config"`
+	MaxDcrClients OptInt `json:"max_dcr_clients"`
+	// RedisConfig is the Redis-specific configuration when Type is "redis".
+	RedisConfig OptStorageRedisRunConfig `json:"redis_config"`
 	// Type specifies the storage backend type. Defaults to "memory".
 	Type OptString `json:"type"`
 }
@@ -21667,8 +21841,6 @@ func (s *StorageRunConfig) SetType(val OptString) {
 	s.Type = val
 }
 
-// SentinelConfig contains Sentinel-specific configuration.
-// Mutually exclusive with Addr.
 // Ref: #/components/schemas/StorageSentinelRunConfig
 type StorageSentinelRunConfig struct {
 	// DB is the Redis database number (default: 0).
@@ -21926,8 +22098,6 @@ func (s *SyncSkillsRequest) SetPublicKey(val OptString) {
 	s.PublicKey = val
 }
 
-// DEPRECATED: Middleware configuration.
-// TelemetryConfig contains the OpenTelemetry configuration.
 // Ref: #/components/schemas/TelemetryConfig
 type TelemetryConfig struct {
 	// CACertPath is the file path to a CA certificate bundle for the OTLP endpoint.
@@ -22197,8 +22367,6 @@ func (s *TelemetryConfigHeaders) init() TelemetryConfigHeaders {
 	return m
 }
 
-// RuntimeConfig allows overriding the default runtime configuration
-// for this specific workload (base images and packages).
 // Ref: #/components/schemas/TemplatesRuntimeConfig
 type TemplatesRuntimeConfig struct {
 	// AdditionalPackages lists extra packages to install in the builder and
@@ -22287,7 +22455,6 @@ func (s *TemplatesRuntimeConfigRuntimeEnv) init() TemplatesRuntimeConfigRuntimeE
 	return m
 }
 
-// TokenExchangeConfig contains token exchange configuration for external authentication.
 // Ref: #/components/schemas/TokenExchangeConfig
 type TokenExchangeConfig struct {
 	// Audience is the target audience for the exchanged token.
@@ -22392,11 +22559,6 @@ func (s *TokenExchangeConfig) SetTokenURL(val OptString) {
 	s.TokenURL = val
 }
 
-// TenantClaim names this server's tenant at a shared agent platform. A WAG
-// must carry it as a JSON string exactly equal to Value (case-sensitive, no
-// trimming; arrays and non-strings never match) before any binding is
-// evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
-// that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
 // Ref: #/components/schemas/TokenExchangeJWTBearerClaimMatch
 type TokenExchangeJWTBearerClaimMatch struct {
 	Name  OptString `json:"name"`
@@ -22423,12 +22585,6 @@ func (s *TokenExchangeJWTBearerClaimMatch) SetValue(val OptString) {
 	s.Value = val
 }
 
-// JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
-// It accepts assertions from this issuer without client authentication and
-// limits their maximum age, subjects, and RFC 8707 resources. It is
-// independent from RFC 8693 delegation policy.
-// This legacy field is deprecated; configure RFC 7523 policy under
-// inbound_grants.jwt_bearer.issuer_policies.
 // Ref: #/components/schemas/TokenExchangeJWTBearerGrantPolicy
 type TokenExchangeJWTBearerGrantPolicy struct {
 	// AcceptedAssertionTypes selects which assertion form(s) this issuer's
@@ -22468,7 +22624,12 @@ type TokenExchangeJWTBearerGrantPolicy struct {
 	// tenant only, so no claim is required. It changes no redemption behaviour.
 	SingleTenantIssuer OptBool                                `json:"single_tenant_issuer"`
 	SubjectBindings    []TokenExchangeJWTBearerSubjectBinding `json:"subject_bindings"`
-	TenantClaim        OptTokenExchangeJWTBearerClaimMatch    `json:"tenant_claim"`
+	// TenantClaim names this server's tenant at a shared agent platform. A WAG
+	// must carry it as a JSON string exactly equal to Value (case-sensitive, no
+	// trimming; arrays and non-strings never match) before any binding is
+	// evaluated. Only for accepted_assertion_types of exactly [wag]. A policy
+	// that lists wag sets exactly one of TenantClaim and SingleTenantIssuer.
+	TenantClaim OptTokenExchangeJWTBearerClaimMatch `json:"tenant_claim"`
 }
 
 // GetAcceptedAssertionTypes returns the value of AcceptedAssertionTypes.
@@ -22583,7 +22744,11 @@ func (s *TokenExchangeJWTBearerGrantPolicyAcceptedAssertionTypesItem) UnmarshalT
 type TokenExchangeJWTBearerSubjectBinding struct {
 	AllowedResources []string                            `json:"allowed_resources"`
 	Claim            OptTokenExchangeJWTBearerClaimMatch `json:"claim"`
-	Subject          OptString                           `json:"subject"`
+	// Scopes are the scopes this binding may grant for each of its
+	// AllowedResources. Only a policy whose accepted_assertion_types is
+	// exactly [wag] may set it. Every value must be in scopes_supported.
+	Scopes  []string  `json:"scopes"`
+	Subject OptString `json:"subject"`
 }
 
 // GetAllowedResources returns the value of AllowedResources.
@@ -22594,6 +22759,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) GetAllowedResources() []string {
 // GetClaim returns the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) GetClaim() OptTokenExchangeJWTBearerClaimMatch {
 	return s.Claim
+}
+
+// GetScopes returns the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) GetScopes() []string {
+	return s.Scopes
 }
 
 // GetSubject returns the value of Subject.
@@ -22609,6 +22779,11 @@ func (s *TokenExchangeJWTBearerSubjectBinding) SetAllowedResources(val []string)
 // SetClaim sets the value of Claim.
 func (s *TokenExchangeJWTBearerSubjectBinding) SetClaim(val OptTokenExchangeJWTBearerClaimMatch) {
 	s.Claim = val
+}
+
+// SetScopes sets the value of Scopes.
+func (s *TokenExchangeJWTBearerSubjectBinding) SetScopes(val []string) {
+	s.Scopes = val
 }
 
 // SetSubject sets the value of Subject.
@@ -22693,7 +22868,13 @@ type TokenExchangeTrustedIssuer struct {
 	IssuerURL OptString `json:"issuer_url"`
 	// JWKSURL is the URL to fetch the issuer's JSON Web Key Set from.
 	// If empty, it is resolved via OIDC discovery at {IssuerURL}/.well-known/openid-configuration.
-	JwksURL        OptString                            `json:"jwks_url"`
+	JwksURL OptString `json:"jwks_url"`
+	// JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.
+	// It accepts assertions from this issuer without client authentication and
+	// limits their maximum age, subjects, and RFC 8707 resources. It is
+	// independent from RFC 8693 delegation policy.
+	// This legacy field is deprecated; configure RFC 7523 policy under
+	// inbound_grants.jwt_bearer.issuer_policies.
 	JwtBearerGrant OptTokenExchangeJWTBearerGrantPolicy `json:"jwt_bearer_grant"`
 	// Name optionally identifies this trust declaration for canonical issuer_ref references.
 	Name OptString `json:"name"`
@@ -22863,9 +23044,13 @@ type ToolRateLimitConfig struct {
 	// Name is the MCP tool name this limit applies to.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1.
-	Name    OptString          `json:"name"`
+	Name OptString `json:"name"`
+	// PerUser token bucket configuration for this tool.
+	// +optional.
 	PerUser OptRateLimitBucket `json:"perUser"`
-	Shared  OptRateLimitBucket `json:"shared"`
+	// Shared token bucket for this specific tool.
+	// +optional.
+	Shared OptRateLimitBucket `json:"shared"`
 }
 
 // GetName returns the value of Name.
@@ -22932,7 +23117,6 @@ type UpdateDefaultSecretNotFoundApplicationJSON string
 
 func (*UpdateDefaultSecretNotFoundApplicationJSON) updateDefaultSecretRes() {}
 
-// OAuth authentication configuration (optional).
 // Ref: #/components/schemas/UpdateRegistryAuthRequest
 type UpdateRegistryAuthRequest struct {
 	// OAuth audience (optional).
@@ -23011,8 +23195,9 @@ type UpdateRegistryRequest struct {
 	// Allow private IP addresses for registry URL or API URL.
 	AllowPrivateIP OptBool `json:"allow_private_ip"`
 	// MCP Registry API URL.
-	APIURL OptString                    `json:"api_url"`
-	Auth   OptUpdateRegistryAuthRequest `json:"auth"`
+	APIURL OptString `json:"api_url"`
+	// OAuth authentication configuration (optional).
+	Auth OptUpdateRegistryAuthRequest `json:"auth"`
 	// Local registry file path.
 	LocalPath OptString `json:"local_path"`
 	// Registry URL (for remote registries).
@@ -23091,11 +23276,15 @@ func (*UpdateRegistryResponse) updateRegistryRes() {}
 // Request to update an existing workload (name cannot be changed).
 // Ref: #/components/schemas/UpdateRequest
 type UpdateRequest struct {
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
+	// Also lets a profile that allows any host, and hosts matched by a wildcard
+	// allow_host entry, reach other containers on the runtime's bridge networks.
 	AllowDockerGateway OptBool `json:"allow_docker_gateway"`
 	// Authorization configuration.
 	AuthzConfig OptString `json:"authz_config"`
@@ -23104,7 +23293,9 @@ type UpdateRequest struct {
 	// Environment variables to set in the container.
 	EnvVars OptUpdateRequestEnvVars `json:"env_vars"`
 	// Group name this workload belongs to.
-	Group         OptString              `json:"group"`
+	Group OptString `json:"group"`
+	// HeaderForward configures headers to inject into requests to remote MCP servers.
+	// Use this to add custom headers like X-Tenant-ID or correlation IDs.
 	HeaderForward OptHeaderForwardConfig `json:"header_forward"`
 	Headers       []RegistryHeader       `json:"headers"`
 	// Host to bind to.
@@ -23119,9 +23310,11 @@ type UpdateRequest struct {
 	// This also applies on update: a request that omits this field enables isolation, so
 	// clients that build update requests from scratch should send it explicitly to avoid
 	// unintentionally turning isolation on for a workload that had it off.
-	NetworkIsolation  OptBool               `json:"network_isolation"`
-	OAuthConfig       OptRemoteOAuthConfig  `json:"oauth_config"`
-	Oidc              OptOidcOptions        `json:"oidc"`
+	NetworkIsolation OptBool              `json:"network_isolation"`
+	OAuthConfig      OptRemoteOAuthConfig `json:"oauth_config"`
+	// OIDC configuration options.
+	Oidc OptOidcOptions `json:"oidc"`
+	// Permission profile to apply.
 	PermissionProfile OptPermissionsProfile `json:"permission_profile"`
 	// Proxy mode to use.
 	ProxyMode OptString `json:"proxy_mode"`
@@ -23132,8 +23325,15 @@ type UpdateRequest struct {
 	ProxyReadTimeout OptString `json:"proxy_read_timeout"`
 	// Whether to mount the container's root filesystem as read-only.
 	// Only applicable to Docker/Podman deployments.
-	ReadOnlyRootfs OptBool                   `json:"read_only_rootfs"`
-	RuntimeConfig  OptTemplatesRuntimeConfig `json:"runtime_config"`
+	ReadOnlyRootfs OptBool `json:"read_only_rootfs"`
+	// RuntimeConfig is accepted on create/update when image is a protocol
+	// URI such as go://, npx://, or uvx://. GET responses may include
+	// runtime_config for existing workloads; on update it may be sent back
+	// unchanged even with a built/non-protocol image, as long as it exactly
+	// matches the persisted config and the image and URL are unchanged - it
+	// is then preserved rather than applied to a rebuild. Any other
+	// runtime_config on a non-protocol image is rejected.
+	RuntimeConfig OptTemplatesRuntimeConfig `json:"runtime_config"`
 	// Secret parameters to inject.
 	Secrets []SecretsSecretParameter `json:"secrets"`
 	// Port to expose from the container.
@@ -23526,6 +23726,8 @@ func (*UpgradeCheckBulkResponse) checkWorkloadsForUpgradesRes() {}
 // Result of checking a single workload for an available upgrade.
 // Ref: #/components/schemas/UpgradeCheckResponse
 type UpgradeCheckResponse struct {
+	// Result is the upgrade-check outcome for the workload. It carries only
+	// metadata (status, image references, drift) and never secret values.
 	Result OptWorkloadsUpgradeCheckResult `json:"result"`
 }
 
@@ -23850,15 +24052,6 @@ type UpgradeWorkloadUnprocessableEntityApplicationJSON string
 
 func (*UpgradeWorkloadUnprocessableEntityApplicationJSON) upgradeWorkloadRes() {}
 
-// UpstreamFilter configures an optional group-based filter that narrows the
-// multi-upstream authorization chain per-request based on the first
-// upstream's resolved identity. When nil, every request walks the full
-// upstream chain in configured order (preserving behavior from before the
-// filter hook existed).
-// The filter is applied exactly once per authorization, on the first leg's
-// callback. The mandatory first upstream (Upstreams[0]) is never filtered
-// out. See pkg/authserver/upstreamfilter for the configuration schema and
-// pkg/authserver/server/handlers for the runtime contract.
 // Ref: #/components/schemas/UpstreamfilterGroupBasedFilterConfig
 type UpstreamfilterGroupBasedFilterConfig struct {
 	// Claim is the exact, top-level JWT/OIDC claim name to read group
@@ -24094,23 +24287,20 @@ func (s *V0ServerMeta) SetPublisherProvided(val OptPublisherProvided) {
 	s.PublisherProvided = val
 }
 
-// RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.
-// The effective refill rate is maxTokens / refillPeriod tokens per second.
-// Format: Go duration string (e.g., "1m0s", "30s", "1h0m0s").
-// +kubebuilder:validation:Required
-// +kubebuilder:validation:Type=string
-// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
-// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s')",message="refillPeriod
-// must be a positive duration".
 // Ref: #/components/schemas/V1Duration
 type V1Duration struct{}
 
-// RateLimitConfig contains the CRD rate limiting configuration.
-// When set, rate limiting middleware is added to the proxy middleware chain.
 // Ref: #/components/schemas/V1beta1RateLimitConfig
 type V1beta1RateLimitConfig struct {
+	// PerUser is a token bucket applied independently to each authenticated user
+	// at the server level. Requires authentication to be enabled.
+	// Each unique userID creates Redis keys that expire after 2x refillPeriod.
+	// Memory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.
+	// +optional.
 	PerUser OptRateLimitBucket `json:"perUser"`
-	Shared  OptRateLimitBucket `json:"shared"`
+	// Shared is a token bucket shared across all users for the entire server.
+	// +optional.
+	Shared OptRateLimitBucket `json:"shared"`
 	// Tools defines per-tool rate limit overrides.
 	// Each entry applies additional rate limits to calls targeting a specific tool name.
 	// A request must pass both the server-level limit and the per-tool limit.
@@ -24217,13 +24407,15 @@ func (s *VersionResponse) SetVersion(val OptString) {
 
 // Ref: #/components/schemas/WebhookConfig
 type WebhookConfig struct {
+	// FailurePolicy determines behavior when the webhook call fails.
 	FailurePolicy OptWebhookFailurePolicy `json:"failure_policy"`
 	// HMACSecretRef is an optional reference to an HMAC secret for payload signing.
 	HmacSecretRef OptString `json:"hmac_secret_ref"`
 	// Name is a unique identifier for this webhook.
 	Name OptString `json:"name"`
 	// Timeout is the maximum time to wait for a webhook response.
-	Timeout   OptInt              `json:"timeout"`
+	Timeout OptInt `json:"timeout"`
+	// TLSConfig holds optional TLS configuration (CA bundles, client certs).
 	TLSConfig OptWebhookTLSConfig `json:"tls_config"`
 	// URL is the HTTPS endpoint to call.
 	URL OptString `json:"url"`
@@ -24289,7 +24481,6 @@ func (s *WebhookConfig) SetURL(val OptString) {
 	s.URL = val
 }
 
-// FailurePolicy determines behavior when the webhook call fails.
 // Ref: #/components/schemas/WebhookFailurePolicy
 type WebhookFailurePolicy string
 
@@ -24332,7 +24523,6 @@ func (s *WebhookFailurePolicy) UnmarshalText(data []byte) error {
 	}
 }
 
-// TLSConfig holds optional TLS configuration (CA bundles, client certs).
 // Ref: #/components/schemas/WebhookTLSConfig
 type WebhookTLSConfig struct {
 	// CABundlePath is the path to a CA certificate bundle for server verification.
@@ -24529,22 +24719,25 @@ func (s *WorkloadStatusResponseStatus) UnmarshalText(data []byte) error {
 	}
 }
 
-// Result is the upgrade-check outcome for the workload. It carries only
-// metadata (status, image references, drift) and never secret values.
 // Ref: #/components/schemas/WorkloadsUpgradeCheckResult
 type WorkloadsUpgradeCheckResult struct {
 	// CandidateImage is the image reference the registry currently reports.
-	CandidateImage OptString                      `json:"candidate_image"`
-	ConfigDrift    OptWorkloadsUpgradeConfigDrift `json:"config_drift"`
+	CandidateImage OptString `json:"candidate_image"`
+	// ConfigDrift describes posture differences (transport, permission profile)
+	// between the workload and the candidate registry entry.
+	ConfigDrift OptWorkloadsUpgradeConfigDrift `json:"config_drift"`
 	// CurrentImage is the image reference the workload is currently running.
-	CurrentImage OptString                      `json:"current_image"`
-	EnvVarDrift  OptWorkloadsUpgradeEnvVarDrift `json:"env_var_drift"`
+	CurrentImage OptString `json:"current_image"`
+	// EnvVarDrift describes environment variables the candidate registry entry
+	// declares that differ from the workload's current configuration.
+	EnvVarDrift OptWorkloadsUpgradeEnvVarDrift `json:"env_var_drift"`
 	// Reason provides additional context, primarily for StatusUnknown.
 	Reason OptString `json:"reason"`
 	// RegistryServer is the registry entry name the workload was sourced from.
 	// Empty when the workload is not registry-sourced.
-	RegistryServer OptString                        `json:"registry_server"`
-	Status         OptWorkloadsUpgradeUpgradeStatus `json:"status"`
+	RegistryServer OptString `json:"registry_server"`
+	// Status is the upgrade status for the workload.
+	Status OptWorkloadsUpgradeUpgradeStatus `json:"status"`
 	// WorkloadName is the name of the workload that was checked.
 	WorkloadName OptString `json:"workload_name"`
 }
@@ -24629,12 +24822,14 @@ func (s *WorkloadsUpgradeCheckResult) SetWorkloadName(val OptString) {
 	s.WorkloadName = val
 }
 
-// ConfigDrift describes posture differences (transport, permission profile)
-// between the workload and the candidate registry entry.
 // Ref: #/components/schemas/WorkloadsUpgradeConfigDrift
 type WorkloadsUpgradeConfigDrift struct {
+	// PermissionProfile is set when the candidate's permission profile differs
+	// from the workload's current profile.
 	PermissionProfile OptWorkloadsUpgradeStringChange `json:"permission_profile"`
-	Transport         OptWorkloadsUpgradeStringChange `json:"transport"`
+	// Transport is set when the candidate's transport differs from the
+	// workload's current transport.
+	Transport OptWorkloadsUpgradeStringChange `json:"transport"`
 }
 
 // GetPermissionProfile returns the value of PermissionProfile.
@@ -24657,8 +24852,6 @@ func (s *WorkloadsUpgradeConfigDrift) SetTransport(val OptWorkloadsUpgradeString
 	s.Transport = val
 }
 
-// EnvVarDrift describes environment variables the candidate registry entry
-// declares that differ from the workload's current configuration.
 // Ref: #/components/schemas/WorkloadsUpgradeEnvVarDrift
 type WorkloadsUpgradeEnvVarDrift struct {
 	// Added lists environment variables the candidate declares that the
@@ -24757,8 +24950,6 @@ func (s *WorkloadsUpgradeEnvVarInfo) SetSecret(val OptBool) {
 	s.Secret = val
 }
 
-// PermissionProfile is set when the candidate's permission profile differs
-// from the workload's current profile.
 // Ref: #/components/schemas/WorkloadsUpgradeStringChange
 type WorkloadsUpgradeStringChange struct {
 	From OptString `json:"from"`
@@ -24785,7 +24976,6 @@ func (s *WorkloadsUpgradeStringChange) SetTo(val OptString) {
 	s.To = val
 }
 
-// Status is the upgrade status for the workload.
 // Ref: #/components/schemas/WorkloadsUpgradeUpgradeStatus
 type WorkloadsUpgradeUpgradeStatus string
 

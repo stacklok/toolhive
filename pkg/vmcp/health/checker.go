@@ -94,7 +94,7 @@ func (h *healthChecker) CheckHealth(ctx context.Context, target *vmcp.BackendTar
 	// Use ListCapabilities as the health check - it performs:
 	// 1. Client creation with transport setup
 	// 2. MCP protocol initialization handshake
-	// 3. Capabilities query (tools, resources, prompts)
+	// 3. Capabilities query for each advertised kind the backend does not exclude
 	// This validates the full communication stack
 	_, err := h.client.ListCapabilities(checkCtx, target)
 	responseDuration := time.Since(startTime)

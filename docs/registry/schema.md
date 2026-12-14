@@ -113,7 +113,7 @@ These fields are specific to container-based MCP servers (keyed by OCI image ref
   - `network.outbound`: Outbound network access
     - `allow_host`: Array of allowed hostnames or domain patterns
     - `allow_port`: Array of allowed port numbers
-    - `insecure_allow_all`: Allow all outbound connections (use with caution)
+    - `insecure_allow_all`: Allow outbound connections to any host, including private networks (use with caution); with network isolation, loopback, link-local and cloud metadata addresses and the container runtime's own networks are refused
   - `read`: Array of host filesystem paths for read-only access
   - `write`: Array of host filesystem paths for write access
   - `privileged`: Whether to run in privileged mode

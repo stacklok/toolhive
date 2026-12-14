@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authserver/server/keys"
 	keysmocks "github.com/stacklok/toolhive/pkg/authserver/server/keys/mocks"
+	"github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/networking"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -300,6 +302,9 @@ func TestTokenValidatorMiddleware(t *testing.T) {
 			t.Errorf("Failed to get identity from context")
 			http.Error(w, "Failed to get identity from context", http.StatusInternalServerError)
 			return
+		}
+		if challenge, ok := BearerChallengeFromContext(r.Context()); !ok || challenge.Realm != "test-issuer" {
+			t.Errorf("Expected the validator's challenge in the context, got %+v (present %v)", challenge, ok)
 		}
 
 		// Write the claims as the response
@@ -2435,127 +2440,6 @@ func TestMiddleware_RFC6750JSONErrorResponse(t *testing.T) {
 	}
 }
 
-func TestLoadUpstreamTokens(t *testing.T) {
-	t.Parallel()
-
-	t.Run("loads credentials when tsid present", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{
-				"github":    {AccessToken: "gh-token", IDToken: "gh-id-token"},
-				"atlassian": {AccessToken: "atl-token"},
-			}, map[string]error(nil), nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, failed)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{
-			"github":    {AccessToken: "gh-token", IDToken: "gh-id-token"},
-			"atlassian": {AccessToken: "atl-token"},
-		}, creds)
-	})
-
-	t.Run("returns nil when no tsid claim", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		// No EXPECT — reader should not be called
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{"sub": "user123"}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns nil when tsid is empty string", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns nil when tsid is non-string type", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: 12345,
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns error when reader fails", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(nil, nil, errors.New("storage unavailable"))
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.Error(t, err)
-		require.Nil(t, creds)
-		require.Nil(t, failed)
-	})
-
-	t.Run("returns failed providers from reader", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{}, map[string]error{"github": upstreamtoken.ErrRefreshFailed}, nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{}, creds)
-		require.Equal(t, map[string]error{"github": upstreamtoken.ErrRefreshFailed}, failed)
-	})
-
-	t.Run("returns empty map from reader", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
-		reader.EXPECT().GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{}, map[string]error(nil), nil)
-
-		v := &TokenValidator{upstreamTokenReader: reader}
-		creds, failed, err := v.loadUpstreamTokens(context.Background(), jwt.MapClaims{
-			"sub":                        "user123",
-			claimnames.TokenSessionIDKey: "session-abc",
-		}, AdmissionRouteUnspecified)
-		require.NoError(t, err)
-		require.Equal(t, map[string]upstreamtoken.UpstreamCredential{}, creds)
-		require.Nil(t, failed)
-	})
-}
-
 func TestWithUpstreamTokenReader(t *testing.T) {
 	t.Parallel()
 
@@ -2762,8 +2646,8 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 
-		// loadUpstreamTokens forwards its context straight to the reader, so the
-		// context the reader receives IS the one loadUpstreamTokens ran with.
+		// LoadUpstreamTokens forwards its context to the reader, so the
+		// context the reader receives is the one the load ran with.
 		// Capture it to assert the middleware enriched the context with the identity
 		// BEFORE performing the load.
 		var loadCtxIdentity *Identity
@@ -2809,13 +2693,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 
 		require.Equal(t, http.StatusServiceUnavailable, rr.Code)
 		require.False(t, nextCalled)
+		require.False(t, marker.Denied, "a 503 is a service failure, not a refusal")
 	})
 
 	t.Run("returns 401 with WWW-Authenticate when provider refresh failed", func(t *testing.T) {
@@ -2831,7 +2716,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			nextCalled = true
 		}))
 
-		req := httptest.NewRequest("GET", "/", nil)
+		req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -2840,6 +2725,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 		require.False(t, nextCalled)
 		wwwAuth := rr.Header().Get("WWW-Authenticate")
 		require.Contains(t, wwwAuth, `error="invalid_token"`)
+		require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 	})
 
 	t.Run("returns 401 when one of multiple providers fails refresh", func(t *testing.T) {
@@ -2902,13 +2788,14 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 					nextCalled = true
 				}))
 
-				req := httptest.NewRequest("GET", "/", nil)
+				req, marker := withDenialMarker(httptest.NewRequest("GET", "/", nil))
 				req.Header.Set("Authorization", "Bearer "+signToken(claimsWithTsid))
 				rr := httptest.NewRecorder()
 				handler.ServeHTTP(rr, req)
 
 				require.Equal(t, http.StatusUnauthorized, rr.Code)
 				require.False(t, nextCalled, "next must not be called when the session holds no upstream access token")
+				require.Equal(t, mcp.AuthzDenialMarker{Denied: true, Reason: mcp.DenialReasonInvalidToken}, *marker)
 				wwwAuth := rr.Header().Get("WWW-Authenticate")
 				require.Contains(t, wwwAuth, `error="invalid_token"`)
 				require.Contains(t, wwwAuth,
@@ -2979,7 +2866,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 			name                 string
 			embeddedIssuer       string
 			claims               jwt.MapClaims
-			loadUpstreamTokens   bool
+			withReader           bool
 			noAudience           bool
 			wantInvalidToken     bool
 			wantSessionlessGrant bool
@@ -3026,21 +2913,21 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				wantRoute: AdmissionRouteUnspecified,
 			},
 			{
-				name:               "upstream credentials loaded",
-				embeddedIssuer:     "test-issuer",
-				loadUpstreamTokens: true,
+				name:           "upstream credentials loaded",
+				embeddedIssuer: "test-issuer",
+				withReader:     true,
 				claims: jwt.MapClaims{
 					claimnames.NoUpstreamSessionKey: true,
 				},
 				wantRoute: AdmissionRouteUnspecified,
 			},
 			{
-				name:               "tsid token without audience is served with no route and the reader called",
-				embeddedIssuer:     "test-issuer",
-				loadUpstreamTokens: true,
-				claims:             jwt.MapClaims{},
-				noAudience:         true,
-				wantRoute:          AdmissionRouteUnspecified,
+				name:           "tsid token without audience is served with no route and the reader called",
+				embeddedIssuer: "test-issuer",
+				withReader:     true,
+				claims:         jwt.MapClaims{},
+				noAudience:     true,
+				wantRoute:      AdmissionRouteUnspecified,
 			},
 			{
 				name:           "marked token with audience is delegated",
@@ -3084,7 +2971,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				claims["exp"] = time.Now().Add(time.Hour).Unix()
 
 				var opts []TokenValidatorOption
-				if tt.loadUpstreamTokens {
+				if tt.withReader {
 					ctrl := gomock.NewController(t)
 					reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 					claims[claimnames.TokenSessionIDKey] = "session-xyz"
@@ -3110,7 +2997,7 @@ func TestMiddleware_UpstreamTokenEnrichment(t *testing.T) {
 				require.Equal(t, tt.wantSessionlessGrant, captured.SessionlessGrant)
 				require.Equal(t, tt.wantRoute, captured.AdmissionRoute)
 				require.NotContains(t, captured.Claims, claimnames.DelegatedAccessKey)
-				if tt.loadUpstreamTokens {
+				if tt.withReader {
 					require.NotNil(t, captured.UpstreamTokens)
 				} else {
 					require.Nil(t, captured.UpstreamTokens)
@@ -4380,15 +4267,16 @@ func TestClassifyRoute(t *testing.T) {
 		validator  *TokenValidator
 		claims     jwt.MapClaims
 		want       AdmissionRoute
-		provenance *tokenProvenance // nil means provenanceSignedEmbeddedKey
+		wantReason string
+		keySource  *KeySource // nil means KeySourceEmbedded
 	}{
 		{name: "tsid only", validator: bound("aud"), claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteInteractive},
 		{name: "tsid without audience is unspecified", validator: bound(""),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
 		{name: "tsid with whitespace audience is unspecified", validator: bound("  "),
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
-		{name: "tsid and marker is unspecified", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1", marker: true}, want: AdmissionRouteUnspecified},
+		{name: "tsid and marker is refused", validator: bound("aud"),
+			claims: jwt.MapClaims{tsid: "s1", marker: true}, wantReason: "token_session_present"},
 		{name: "tsid with no_upstream_session is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: "s1", noSession: true}, want: AdmissionRouteUnspecified},
 		{name: "tsid with no_upstream_session false is interactive", validator: bound("aud"),
@@ -4399,6 +4287,11 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: ""}, want: AdmissionRouteUnspecified},
 		{name: "no tsid, no marker is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{}, want: AdmissionRouteUnspecified},
+		{name: "third-party claims cannot assign direct admission", validator: bound("aud"),
+			claims:    jwt.MapClaims{"iss": "https://idp.example", "direct": true, "admissionRoute": "direct"},
+			keySource: new(KeySourceOther), want: AdmissionRouteUnspecified},
+		{name: "even a trusted signed claim cannot assign direct admission", validator: bound("aud"),
+			claims: jwt.MapClaims{"direct": true, "admissionRoute": "direct"}, want: AdmissionRouteUnspecified},
 
 		{name: "marker only", validator: bound("aud"), claims: jwt.MapClaims{marker: true}, want: AdmissionRouteDelegated},
 		{name: "marker false counts by presence", validator: bound("aud"),
@@ -4409,19 +4302,19 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: "", marker: true}, want: AdmissionRouteDelegated},
 		{name: "non-string tsid and marker is delegated", validator: bound("aud"),
 			claims: jwt.MapClaims{tsid: 7, marker: true}, want: AdmissionRouteDelegated},
-		{name: "marker without audience is unspecified", validator: bound(""),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified},
-		{name: "marker with whitespace audience is unspecified", validator: bound("  "),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified},
+		{name: "marker without audience is refused", validator: bound(""),
+			claims: jwt.MapClaims{marker: true}, wantReason: "no_audience"},
+		{name: "marker with whitespace audience is refused", validator: bound("  "),
+			claims: jwt.MapClaims{marker: true}, wantReason: "no_audience"},
 
 		{name: "introspected claims with tsid", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, provenance: new(provenanceUnverified)},
+			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceNone)},
 		{name: "introspected claims with marker", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, provenance: new(provenanceUnverified)},
+			claims: jwt.MapClaims{marker: true}, wantReason: "not_verified_with_in_process_key", keySource: new(KeySourceNone)},
 		{name: "signed with another key set, tsid", validator: bound("aud"),
-			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, provenance: new(provenanceSignedOther)},
+			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified, keySource: new(KeySourceOther)},
 		{name: "signed with another key set, marker and audience", validator: bound("aud"),
-			claims: jwt.MapClaims{marker: true}, want: AdmissionRouteUnspecified, provenance: new(provenanceSignedOther)},
+			claims: jwt.MapClaims{marker: true}, wantReason: "not_verified_with_in_process_key", keySource: new(KeySourceOther)},
 		{name: "unbound: no embedded issuer", validator: &TokenValidator{issuer: issuer, audience: "aud"},
 			claims: jwt.MapClaims{tsid: "s1"}, want: AdmissionRouteUnspecified},
 		{name: "unbound: embedded issuer != issuer",
@@ -4438,14 +4331,99 @@ func TestClassifyRoute(t *testing.T) {
 
 			claims := maps.Clone(tt.claims)
 			claims["sub"] = "test-user"
-			identity, err := claimsToIdentity(claims, "token")
-			require.NoError(t, err)
+			claims["iss"] = issuer
+			claims["aud"] = []string{tt.validator.audience}
 
-			provenance := provenanceSignedEmbeddedKey
-			if tt.provenance != nil {
-				provenance = *tt.provenance
+			keySource := KeySourceEmbedded
+			if tt.keySource != nil {
+				keySource = *tt.keySource
 			}
-			require.Equal(t, tt.want, tt.validator.classifyRoute(identity, claims, provenance))
+			identity, err := tt.validator.admissionPolicy().Identity(
+				VerifiedToken{Raw: "token", Claims: claims, KeySource: keySource})
+			if tt.wantReason != "" {
+				var markerErr *UndelegatedMarkerError
+				require.ErrorAs(t, err, &markerErr)
+				require.Equal(t, tt.wantReason, markerErr.Reason)
+				require.Nil(t, identity)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.want, identity.AdmissionRoute)
 		})
+	}
+}
+
+func TestTokenValidator_MaxTokenLength(t *testing.T) {
+	t.Parallel()
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	const kid = "ec-key"
+	publicKeys := []*keys.PublicKeyData{{KeyID: kid, Algorithm: "ES256", PublicKey: &ecKey.PublicKey}}
+
+	ctrl := gomock.NewController(t)
+	mockEnv := envmocks.NewMockReader(ctrl)
+	mockEnv.EXPECT().Getenv(gomock.Any()).Return("").AnyTimes()
+	provider := keysmocks.NewMockPublicKeyProvider(ctrl)
+	provider.EXPECT().PublicKeys(gomock.Any()).Return(publicKeys, nil).AnyTimes()
+	validator, err := NewTokenValidator(context.Background(), TokenValidatorConfig{
+		Issuer:         "test-issuer",
+		JWKSURL:        "https://127.0.0.1:1/jwks",
+		ClientID:       "test-client",
+		AllowPrivateIP: true,
+	}, WithEnvReader(mockEnv), WithKeyProvider(provider))
+	require.NoError(t, err)
+
+	// signed returns a valid ES256 token whose claims carry a pad of n bytes.
+	signed := func(n int) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+			"iss": "test-issuer",
+			"sub": "test-user",
+			"exp": time.Now().Add(time.Hour).Unix(),
+			"pad": strings.Repeat("p", n),
+		})
+		token.Header["kid"] = kid
+		s, err := token.SignedString(ecKey)
+		require.NoError(t, err)
+		return s
+	}
+	// Find the longest pad that keeps the token within the limit. An ES256
+	// signature always has the same length, so the length depends only on
+	// the pad.
+	pad := sort.Search(MaxTokenLength, func(n int) bool { return len(signed(n)) > MaxTokenLength }) - 1
+	atLimit, overLimit := signed(pad), signed(pad+1)
+	require.LessOrEqual(t, len(atLimit), MaxTokenLength)
+	require.Greater(t, len(atLimit), MaxTokenLength-4)
+	require.Greater(t, len(overLimit), MaxTokenLength)
+
+	claims, err := validator.ValidateToken(context.Background(), atLimit)
+	require.NoError(t, err)
+	require.Equal(t, "test-user", claims["sub"])
+
+	claims, err = validator.ValidateToken(context.Background(), overLimit)
+	require.ErrorIs(t, err, ErrTokenTooLong)
+	require.ErrorIs(t, err, ErrInvalidToken)
+	require.Nil(t, claims)
+
+	handler := validator.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, tc := range []struct {
+		name       string
+		token      string
+		wantStatus int
+	}{
+		{name: "at the limit", token: atLimit, wantStatus: http.StatusOK},
+		{name: "over the limit", token: overLimit, wantStatus: http.StatusUnauthorized},
+		{name: "a megabyte", token: strings.Repeat("a", 1<<20), wantStatus: http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, tc.wantStatus, rec.Code, tc.name)
+		if tc.wantStatus == http.StatusUnauthorized {
+			require.Contains(t, rec.Header().Get("WWW-Authenticate"), "invalid_token", tc.name)
+		}
 	}
 }

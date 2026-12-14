@@ -102,7 +102,12 @@ var _ = Describe("Native rootless Podman host isolation", Serial, Label("podman-
 					"TOOLHIVE_NETWORK_PROXY="+backend, "TOOLHIVE_PODMAN_SOCKET="+os.Getenv("TOOLHIVE_PODMAN_SOCKET"))
 			}
 			for _, allow := range []bool{false, true} {
-				profile := internalGatewayDenyProfile
+				// The control container is on a Podman bridge, which an
+				// allow-all profile refuses, so the deny side names the control
+				// container and the gateway targets exactly; only the gateway
+				// policy refuses the targets.
+				profile := fmt.Sprintf(`{"name":"native-deny","network":{"outbound":{"allow_host":[%q,%q,%q,%q]}}}`,
+					controlName, "host.containers.internal", "host.docker.internal", gateway)
 				if allow {
 					profile = fmt.Sprintf(`{"name":"native-allow","network":{"outbound":{"allow_host":[%q],"allow_port":[%d]}}}`,
 						controlName, controlState.Port)

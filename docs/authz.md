@@ -55,9 +55,17 @@ MCP parsing validates every POST in an MCP middleware chain, on any path and
 regardless of Content-Type. Missing or non-JSON media types do not bypass
 request-level controls. Malformed, trailing, batched, ambiguous, or mixed
 JSON-RPC envelopes are rejected before dispatch (HTTP 400; body-size failures
-remain 413). Valid client responses do not populate `ParsedMCPRequest`; their
-handling remains transport-specific. Authorization middleware still refuses
-POSTs without a parsed request, including client responses.
+remain 413). So is a request whose `params` spell a member the parser reads in
+another form that some decoders accept, such as `Arguments` or `argu-ments` for
+`arguments`: the policy would otherwise see no arguments while the backend
+reads them (see the parsing middleware in [middleware.md](middleware.md)).
+Two member names in one object that differ only by Turkish dotted or dotless i
+(`kır` and `kir`) are refused like a case variant, because Java and .NET
+upper-casing merge them, so such a pair can no longer both be keys in tool
+arguments or in an elicitation schema.
+Valid client responses do not populate `ParsedMCPRequest`; their handling
+remains transport-specific. Authorization middleware still refuses POSTs
+without a parsed request, including client responses.
 
 ### What authorization decides on
 
@@ -89,13 +97,54 @@ and the user guide's
 an agent to a subset of its own user's objects needs narrower credentials from
 the backend itself, such as a token scoped to one repository.
 
+### Numbers authorization cannot read exactly
+
+Authorizers read every JSON number in a request's arguments as a 64-bit
+floating-point value: Cedar converts that value to a `decimal`, and the HTTP
+PDP authorizer (`httpv1`) re-encodes it in the PORC it sends. The MCP server,
+however, receives the request's original bytes. For a number that does not
+survive that reading, such as the integer 9007199254740993 (above 2^53, read as
+9007199254740992) or 0.10000000000000000001 (read as 0.1), a policy would
+decide on one value while a backend that parses numbers exactly executes
+another.
+
+When authorization is enabled, the authorization middleware therefore refuses
+a request that hands its arguments to the authorizer (`tools/call`, including
+the tool a `call_tool` meta-tool names, and `prompts/get`) when a number in its
+`params.arguments` is changed by that reading. This holds even when no policy
+reads that argument: a `tools/call` carrying a 64-bit ID such as a snowflake ID,
+or a nanosecond timestamp, as a JSON number is refused. Numbers elsewhere in
+`params`, such as a numeric `_meta.progressToken`, are not checked, and neither
+are requests that hand the authorizer no arguments: `resources/read`,
+`resources/subscribe`, `skills/get`, `completion/complete`, list operations,
+`find_tool`, and protocol messages such as `ping` and notifications. The
+refusal is HTTP 400 with JSON-RPC error `-32600` (`Invalid Request`) and the
+request's id, before any authorizer or the backend sees the request, and it is
+recorded by the audit middleware as a denial. ToolHive logs one warning,
+`rejected invalid MCP JSON-RPC message` with `reason=inexact_number` and the
+method; the number itself is not logged. It applies to Cedar and `httpv1`
+alike. A number whose shortest decimal form reads back unchanged, such as
+`0.1`, `1e2`, `1.0` or `9007199254740992`, is not affected. A number literal
+longer than 1 KiB is refused without being compared; no number that reads back
+unchanged needs that many characters. Without authorization, nothing is checked
+and such a request is forwarded unchanged.
+
+Virtual MCP does not refuse these requests: it decodes each request and
+re-encodes the arguments it sends to the backend, so its Cedar policies and the
+backend act on the same rounded value.
+
+Clients should send large integer IDs, and any value that needs more than about
+15 significant digits, as JSON strings.
+
 ### Virtual MCP parity
 
 Virtual MCP (`vmcp`) enforces the same Cedar policies through its core admission
 seam rather than HTTP middleware, but the client-facing behavior matches a
 single-server `thv run`: a denied `tools/call`, `resources/read`, or `prompts/get`
 is rejected with **HTTP 403** and a JSON-RPC error whose code is `403`, and the
-denied request is audited with outcome `denied`. The denial message is kind-only
+denied request is audited with outcome `denied` and
+`metadata.extra.denial_reason` `policy_denied`, as the single-server
+authorization middleware records its denials. The denial message is kind-only
 (for example, `call denied by authorization policy`) and never reveals the
 capability name or whether it exists, so it cannot be used to enumerate the
 server.
@@ -239,13 +288,135 @@ for the binding rules and upgrade requirements.
 See the [Virtual MCP architecture](arch/10-virtual-mcp-architecture.md#authorization-enforcement-core-admission-seam--pre-dispatch-gate)
 for details.
 
+### Incoming scope authorization for vMCP
+
+Configure `incomingAuth.scopeAuthorization` to require incoming-token scopes for
+individual direct tools. Omitting the field preserves existing authorization
+behavior. The feature requires OIDC incoming authentication with the client's
+bearer token in the `Authorization` header. Leave `oidc.tokenHeader` unset or set
+it to `Authorization` (case insensitive). Custom token headers used by an
+authenticating proxy are unsupported because the proxy owns sign-in in that mode.
+Configurations without scope authorization can still use custom token headers.
+Scope authorization cannot be combined with optimizer, embedding optimization,
+enabled code mode, composite tools, or composite tool references.
+
+Add the following to an existing standalone vMCP YAML configuration, then validate
+and serve it with `thv vmcp validate --config vmcp.yaml` and
+`thv vmcp serve --config vmcp.yaml` (or the corresponding `vmcp` commands):
+
+```yaml
+incomingAuth:
+  type: oidc
+  oidc:
+    issuer: https://auth.example.com
+    audience: vmcp-api
+    resource: https://gateway.example/mcp
+    scopes: [issues.read]
+  scopeAuthorization:
+    claimName: scope
+    tools:
+      github_create_issue: [issues.write]
+    scopeImplications:
+      issues.admin: [issues.read, issues.write]
+    responseMode: auto
+    toolResultClients:
+      - name: example-client
+        version: "1.2.3"
+```
+
+Use exact final advertised tool names, including any aggregation prefix or rename.
+Every scope listed for a tool is required. `claimName` defaults to `scope` and
+selects a validated incoming-token claim containing an OAuth scope string or an
+array of scope tokens. `scopeImplications` explicitly defines the issuer's scope
+hierarchy: in this example `issues.admin` satisfies `issues.write`. Implications
+are transitive, must be acyclic, and never follow naming prefixes automatically.
+Configure only implications guaranteed by your issuer.
+
+After an aggregation refresh, vMCP logs at most one grouped warning per server
+instance for configured tool names absent from the current view. Later missing
+views are logged at DEBUG, so different callers and cache refreshes cannot amplify
+WARN output. Check prefixes, renames, backend availability, and caller access:
+the view can be filtered by identity or health, so absence does not prove a typo.
+Known pending backends or failed tool listings suppress the diagnostic without
+consuming the warning. Cache hits stay quiet. The diagnostic does not change
+authorization or fail the deployment.
+
+`oidc.scopes` supplies the scopes advertised in protected-resource metadata and
+the initial HTTP 401 authentication challenge. Set it to baseline scopes such as
+`issues.read`; including write or admin scopes requests those permissions up front.
+The per-tool requirements in `scopeAuthorization.tools` are checked against the
+scopes actually granted on the token presented to the gateway.
+
+Configure the external issuer to support `issues.write` and `issues.admin` and
+grant them when requested and permitted. In this example, a client first signs in
+with `issues.read`. Calling `github_create_issue` then produces an insufficient-scope
+challenge requesting `issues.write`; the client can reauthorize and retry with a
+new token containing that scope. These incoming-token requirements do not change
+outgoing backend credentials or forward backend authentication challenges.
+
+Set `oidc.resource` explicitly to the exact external HTTP(S) gateway resource
+identifier used by clients, including the public path when a reverse proxy is
+involved. It must not contain credentials, query, fragment, or decoded `.` or `..`
+path segments. The configured identifier is not automatically normalized; valid
+root URLs, uppercase hosts, and explicit default ports are accepted. Choose a URL
+your clients can reach; an internal URL is valid when those clients can access
+it. URL validation cannot establish reachability or infer the external identifier.
+There is no audience fallback for this feature.
+Authentication metadata and both the HTTP 401 and scope-refusal challenges use
+this same resource, so clients can discover the gateway's authorization server.
+
+`responseMode` defaults to `http`, returning HTTP 403 for insufficient scope.
+`tool-result` always uses an HTTP 200 error tool result with authentication
+metadata. In `auto`, only exact, case-sensitive configured client name/version
+pairs receive tool-result challenges; missing, malformed, or unknown client
+information falls back to HTTP 403. This supports clients with different response
+requirements on one gateway URL. There are no built-in client profiles. The
+example pair is illustrative; configure releases whose sign-in, scope upgrade,
+and retry behavior you have tested. See the [response contracts below](#incoming-scope-challenges-for-vmcp-embedders)
+for wire formats, profile limits, and session behavior.
+
+For Kubernetes, place the policy at `spec.incomingAuth.scopeAuthorization` and
+explicitly set the gateway resource on `oidcConfigRef.resourceUrl`:
+
+```yaml
+apiVersion: toolhive.stacklok.dev/v1beta1
+kind: VirtualMCPServer
+metadata:
+  name: scoped-gateway
+spec:
+  groupRef:
+    name: my-services
+  incomingAuth:
+    type: oidc
+    oidcConfigRef:
+      name: corporate-idp
+      audience: vmcp-api
+      resourceUrl: https://gateway.example/mcp
+      scopes: [issues.read]
+    scopeAuthorization:
+      tools:
+        github_create_issue: [issues.write]
+      responseMode: http
+  outgoingAuth:
+    source: discovered
+```
+
+This example references an existing `MCPOIDCConfig` and `MCPGroup`. All policy and
+response fields are shared with standalone YAML. The operator resolves the OIDC
+reference, validates the assembled policy, and writes the runtime configuration
+consumed by vMCP. Scope authorization requires an explicit
+`oidcConfigRef.resourceUrl`; it does not use the operator's default service URL.
+The URL must be reachable by the intended clients. Setting
+`spec.config.incomingAuth.scopeAuthorization` is rejected:
+the authoritative operator field is `spec.incomingAuth.scopeAuthorization`.
+
 ### Incoming scope challenges for vMCP embedders
 
 Go applications embedding vMCP can require incoming-token scopes for individual
 direct tools through `server.Config.ScopeAuthorization` and configure refusal
-encoding through the separate `ScopeChallenge` field. Existing deployments leave
-these fields unset. Standalone YAML, CLI, and operator configuration do not expose
-this feature yet.
+encoding through the separate `ScopeChallenge` field. Standalone and operator
+configuration expose the same behavior through
+[`incomingAuth.scopeAuthorization`](#incoming-scope-authorization-for-vmcp).
 
 Rules use exact final advertised tool names. All configured scopes are required;
 unmapped tools retain their existing behavior. Scopes come from the current
@@ -274,13 +445,14 @@ cfg.ScopeChallenge = &server.ScopeChallengeConfig{
 The example client name and version are illustrative, not a verified product
 profile. Add only client versions whose authentication behavior you have tested.
 Matching is case sensitive. The table accepts at most 64 distinct name/version
-pairs, with each name and version containing 1–128 bytes and not being blank.
-`ResourceURL` must be the canonical public HTTP(S) gateway resource URL, without
-credentials, query, or fragment. Authentication middleware and a protected-resource
-metadata handler must also be configured. `server.New` wires the policy into the
-core; applications using `core.New` and `server.Serve` separately must supply the
-same policy to both. Composite workflows, optimizer, and code mode cannot be
-combined with this feature.
+pairs, with each name and version containing 1–128 Unicode characters (code points)
+and not being blank. Runtime client information uses the same bounds.
+`ResourceURL` has the same exact-identifier and URL-validation requirements as
+`oidc.resource` above. Authentication middleware and a protected-resource
+metadata handler must also be configured. `server.New` wires
+the policy into the core; applications using `core.New` and `server.Serve`
+separately must supply the same policy to both. Composite workflows, optimizer,
+and code mode cannot be combined with this feature.
 
 | `ResponseMode` | Insufficient-scope response |
 | --- | --- |
@@ -302,7 +474,7 @@ Client metadata is self-reported. The [MCP schema](https://raw.githubusercontent
 discourages changing behavior based on it; `auto` is an explicit compatibility
 exception that changes only refusal encoding. It cannot distinguish clients that
 provide no usable identifying information. Both refusal encodings audit as
-`denied`, and the gateway never retries a denied tool call automatically.
+`denied`, with no `denial_reason`, and the gateway never retries a denied tool call automatically.
 
 Mapped discovery tools consistently include OAuth `securitySchemes` metadata in
 every mode. The [OpenAI authentication contract](https://developers.openai.com/plugins/build/auth#triggering-authentication-ui)
@@ -1340,7 +1512,12 @@ Two grants mint a token that is not tied to any upstream IdP login, so no
 upstream credential can ever exist for it:
 
 - **RFC 8693 delegation** — the token carries an `act` claim naming the actor
-  that obtained it on the subject's behalf.
+  that obtained it on the subject's behalf. The one exception is a SPIFFE
+  client that exchanges its own `client_credentials` token: nobody acts for
+  anyone else, so the issued token has no `act` claim. It keeps the
+  `https://toolhive.dev/no_upstream_session: true` marker from that subject
+  token instead. ToolHive's authorization server stamps the marker on every
+  `client_credentials` token, a grant only SPIFFE clients can use.
 - **RFC 7523 JWT-bearer** — the subject is a machine identity asserted by a
   separate trust root. ToolHive's authorization server stamps
   `https://toolhive.dev/no_upstream_session: true` on these tokens, because the
@@ -1377,7 +1554,32 @@ permit(principal, action == Action::"call_tool", resource) when {
 };
 ```
 
-For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. A policy that means "this client" should match `principal.thv_client_id` instead, because every workload that shares the client ID has the same `client_id` claim, and `thv_client_id` reads it on every path (see [The calling client and its scopes](#the-calling-client-and-its-scopes)). See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
+For a SPIFFE client, `act.sub` is the workload's SPIFFE ID, including when the client exchanges a token without an `actor_token`. The exception is a SPIFFE client that exchanges its own `client_credentials` token (the subject token's `sub` is its own SPIFFE ID, it was issued to the same client ID, it has no `act`, and it carries the no-upstream-session marker). That exchange adds no `act` hop: the issued token has no `act`, its `sub` is the workload's SPIFFE ID, and it keeps the no-upstream-session marker. A policy keyed on `principal.claim_act.sub` therefore does not match a self-exchanged token.
+
+To name a workload in a policy that must match both kinds of token, bind the policy to the SPIFFE association first and then match the claim that names the party making the request:
+
+- **Scope to the SPIFFE association with `thv_client_id`.** `thv_claim_source == "request:no-upstream-session"` only means the token has no upstream login — ID-JAG and JWT-bearer redemptions receive the same label, and ID-JAG copies an externally asserted `act` claim. Pinning `thv_client_id` to a SPIFFE association's client ID excludes those grants, because a SPIFFE association can only use `client_credentials` and RFC 8693 token exchange and cannot share its `client_id` with another client. On its own, `thv_client_id` matches every workload of the association (see [The calling client and its scopes](#the-calling-client-and-its-scopes)).
+- **When the token has `act`**, match the outermost `act.sub`. Do not use `claim_sub` for this: on a delegated token `sub` names the subject, not the actor, so a rule on `claim_sub == A` also matches a token where another workload D acts for A.
+- **When the token has no `act`** (a `client_credentials` or self-exchanged token under that association), match `claim_sub`.
+- **Check `thv_scopes`** for the required scope rather than relying on `claim_scope` string matching.
+
+```plain
+permit(principal, action == Action::"call_tool", resource) when {
+  principal.thv_claim_source == "request:no-upstream-session" &&
+  principal has thv_client_id &&
+  principal.thv_client_id == "my-spiffe-agents" &&
+  principal has thv_scopes &&
+  principal.thv_scopes.contains("mcp:tools") &&
+  ((principal has claim_act &&
+    principal.claim_act.sub == "spiffe://example.org/ns/default/agent") ||
+   (!(principal has claim_act) &&
+    principal.claim_sub == "spiffe://example.org/ns/default/agent"))
+};
+```
+
+Apply the same two-branch match to workload-scoped `forbid` rules as well: a `forbid` keyed only on `principal.claim_act.sub` does not match a `client_credentials` or self-exchanged token from that workload.
+
+See [Workloads that share a client ID](arch/18-spiffe-association-declarations.md).
 
 Policies keyed on upstream attributes do not. A rule guarded on
 `principal has claim_department` simply stops matching, so the request is denied
@@ -1458,8 +1660,12 @@ JSON numbers become Cedar `decimal` values, so compare them with the decimal
 methods (`greaterThan`, `lessThanOrEqual`, and so on) and `decimal("...")`
 literals. The `<`, `<=`, `>` and `>=` operators do not accept decimals and raise
 an error on one. ToolHive reads every JSON number as a 64-bit floating-point
-value first, so a number with more than about 15 significant digits may be
-rounded, and the rules below apply to the rounded value.
+value first, and the rules below apply to that value. A request to a `thv run`
+proxy whose arguments hold a number that this reading would change, such as the
+integer 9007199254740993 (above 2^53, read as 9007199254740992) or
+0.10000000000000000001 (read as 0.1), is refused before any policy runs; see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly).
+Numbers such as `0.1`, `1e2` and `1.0` are not affected.
 
 A tool call made from a vMCP code-mode script (`execute_tool_script`) follows
 the same rules. Before the call is authorized, its arguments are encoded as
@@ -1468,17 +1674,56 @@ that decoded value. An integer the script passes, such as `amount=100`, is
 therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
 it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
 member names in one object that are equal ignoring letter case (`Path` and
-`path`), at any depth, is refused before authorization, as the HTTP path
+`path`, with `İ` and `ı` read as `i`), or a member name that contains
+`\u0000`, at any depth, is refused before authorization, as the HTTP path
 refuses such a request, and the script gets an error. A string that is not
 valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
 invalid byte with U+FFFD, so the policy and the backend both see the replaced
 value.
 
 Because a script's integers become JSON numbers, an integer above 2^53 reaches
-the policy and the backend rounded to the nearest 64-bit float, exactly as it
-does over HTTP. Pass large integer IDs from a script as strings. An integer
+the policy and the backend rounded to the nearest 64-bit float, so both act on
+the same rounded value. A `thv run` proxy instead forwards the original bytes
+to the backend, so it refuses such a request (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)).
+Pass large integer IDs from a script as strings. An integer
 beyond the 64-bit integer range is passed as a string, so a decimal method or
 `<` comparison on it is an evaluation error, and the request is denied.
+
+A call to a vMCP composite tool is authorized on the arguments its workflow
+runs with. Before the call is authorized, vMCP prepares the arguments against
+the composite tool's `parameters` schema:
+
+1. A string sent for a parameter whose `type` does not include `string` is
+   decoded as JSON, and the decoded value is used when it has one of the
+   declared types. For example, `"5"` becomes `5` for an `integer` parameter,
+   `"false"` becomes `false` for a `boolean` parameter, `"{\"a\":1}"` becomes
+   an object for an `object` parameter, and `"null"` becomes `null` for a
+   parameter whose `type` includes `null`. Clients built on language models
+   often send values this way. A parameter whose `type` includes `string` keeps
+   a string as sent, so a policy over it must handle the string form too.
+2. Every parameter declared with a `default` that the call omits, or sends as
+   `null` (including a `"null"` decoded in step 1), is set to that default. A
+   policy therefore sees `arg_<name>` with the default value, and
+   `context has arg_<name>` is true, as if the client had sent it.
+
+A policy sees every prepared number as a decimal, as it sees a number a client
+sends, including an integer default from a YAML configuration. Compare such
+arguments with `decimal(...)`.
+
+The policy decides on the prepared arguments, and the workflow runs with the
+same values. Then each argument the call sent must have the JSON type its
+parameter declares in `type` (one type name or a list of them). An `integer`
+parameter accepts a number with no fractional part, such as `5` or `5.0`. An
+argument that still has the wrong type, such as `0` for a `boolean`, `2.5` or
+`"2.5"` for an `integer`, or a number for a `string`, fails the call with an
+invalid-input error, and vMCP logs a warning that names the tool and the
+parameter. The type is checked after the policy allows the call, so a denied
+call gets the denial. A `null` the call sends is treated as an omitted
+argument and is not checked, whether or not a default replaces it. Only
+top-level arguments are prepared and checked, not the members of an object or
+the elements of an array, and a parameter with no `type` accepts any value
+unchanged. Defaults are not type-checked: they come from the configuration.
 
 A decimal holds at most four fractional digits and values up to about
 +/-922337203685477.5. A number within that range and with at most four
@@ -1514,8 +1759,10 @@ does not set `_present` (except one literally named `<name>_present`), so
 Use it only as a deny signal, never as a permit condition.
 
 A `forbid` guarded by `context has arg_x` is skipped for such a call, because
-`context has arg_x` is false. Do not use a `forbid` on an argument value as your
-only control. If a backend might coerce an array into a scalar (for example
+`context has arg_x` is false. It is also skipped when the call omits the
+argument, except for a composite tool parameter with a declared default, which
+a policy sees as sent (see above). Do not use a `forbid` on an argument value as
+your only control. If a backend might coerce an array into a scalar (for example
 `["rm"]` into `"rm"` or `[5000]` into 5000), add a rule that rejects non-scalar
 values:
 
@@ -1596,9 +1843,11 @@ response in a session, including each page, is merged into that session's record
   `sessionid`). On the SSE stream, the session is taken from the request, or else from
   the stream's `endpoint` event. The same session id presented by another caller is a
   different session.
-- A request that carries no session id, carries conflicting ones, or spells a session
-  query parameter in another letter case (such as `SessionId`) neither records nor uses
-  hints: every call it makes gets the MCP defaults described below. The proxy does
+- A request that carries no session id, carries conflicting ones, or has a query
+  parameter that another parser may read as a session parameter (another letter case
+  such as `SessionId` or `sessıonId`, other separators such as `session-id` or
+  `session.id`, bracket or dot forms such as `sessionId[]` or `sessionId.x`, or an empty
+  name) neither records nor uses hints: every call it makes gets the MCP defaults described below. The proxy does
   not fall back to scoping by user, because nothing ties a sessionless list to the
   backend state a later sessionless call runs against: the backend may annotate per
   request, and with authentication off every client is the same user.
@@ -1910,6 +2159,16 @@ Otherwise, those fields will not be present in the PORC, which may cause:
 Each PDP implementation handles missing context fields differently. Consult your
 PDP's documentation to understand how it treats missing fields in authorization
 decisions.
+
+**Numeric precision**: Numbers in `context.mcp.args` are 64-bit floating-point
+values re-encoded by ToolHive, not the client's original text. A request whose
+arguments hold a number that this would change, such as an integer above 2^53,
+is refused with `-32600` before the PDP is called (see
+[Numbers authorization cannot read exactly](#numbers-authorization-cannot-read-exactly)),
+so a PDP never decides on a rounded value the backend would read differently.
+The refusal applies whether or not `include_args` is set.
+Clients that need large integer IDs or high-precision decimals should send them
+as JSON strings, and PDP policies should compare them as strings.
 
 **Recommendation**: Start with both options disabled (the default) and only enable
 them when your policies explicitly require those fields. This minimizes the data

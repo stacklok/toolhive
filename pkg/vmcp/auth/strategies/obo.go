@@ -33,9 +33,10 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // token from the authenticated Identity the vMCP incoming-auth layer placed in
 // the request context, exchanges it through a cached Entra Exchanger for a
 // backend-scoped token, and sets Authorization: Bearer <backend token> on the
-// outgoing request. The subject is the inbound token the client presented
-// (Identity.Token, the default) or, when OBOConfig.SubjectTokenProviderName is
-// set, that upstream provider's token (Identity.UpstreamTokens[name]).
+// outgoing request. With no named subject provider on a supported route, or
+// with the direct identity's own provider, it uses Identity.Token as the exchange
+// subject. Other named providers use the credential reader on the delegated
+// route or Identity.UpstreamTokens on the other supported routes.
 //
 // It is the vMCP counterpart of the proxy middleware in pkg/auth/obo: both
 // derive the exchange target with exchange.Target, so identical config sends
@@ -47,8 +48,12 @@ const oboAuditComponent = "toolhive-obo-vmcp"
 // configuration, so the token cache survives across requests; per-user token
 // caching is handled inside that cache. Safe for concurrent use.
 type OBOStrategy struct {
-	envReader   env.Reader
-	auditLogger *slog.Logger
+	envReader env.Reader
+	creds     upstreamCredentials
+
+	// auditEnabled gates the strategy's audit event; auditLogger receives it.
+	auditEnabled bool
+	auditLogger  *slog.Logger
 
 	// logger receives the diagnostic log of exchange failures. nil means
 	// slog.Default(), read at log time; tests set it to capture the output.
@@ -76,33 +81,67 @@ type oboExchangerEntry struct {
 	exchanger exchange.Exchanger
 }
 
-// NewOBOStrategy returns a Strategy using the default Entra+cache Exchanger builder
-// and the default JSON audit logger. envReader resolves a client secret supplied
-// via ClientSecretEnv (the operator-managed config path); the discovered-auth
-// path supplies the resolved secret on the config directly.
-func NewOBOStrategy(envReader env.Reader) *OBOStrategy {
-	return newOBOStrategy(envReader, nil, nil)
+// OBOOption configures an OBOStrategy. Shared strategy options (such as
+// WithUserCredentialReader) also satisfy OBOOption.
+type OBOOption interface {
+	applyOBO(*OBOStrategy)
 }
 
-// newOBOStrategy is the test-friendly constructor. A nil auditLogger gets the
-// default JSON audit logger; a nil build gets defaultBuildOBOExchanger.
+type oboOptionFunc func(*OBOStrategy)
+
+func (f oboOptionFunc) applyOBO(s *OBOStrategy) { f(s) }
+
+func (o Option) applyOBO(s *OBOStrategy) {
+	if o != nil {
+		o(&s.creds)
+	}
+}
+
+// WithOBOAudit sets whether the strategy writes its audit event, and the logger
+// it writes it to. Without the option the strategy writes no audit event, the
+// same as a server that has audit disabled: pass enabled only for a server
+// whose audit is enabled. A nil logger keeps the default JSON audit logger,
+// which writes to stdout; an embedder passes its own so that the event reaches
+// the audit handler it already uses for the server's other audit events.
+func WithOBOAudit(logger *slog.Logger, enabled bool) OBOOption {
+	return oboOptionFunc(func(s *OBOStrategy) {
+		s.auditEnabled = enabled
+		if logger != nil {
+			s.auditLogger = logger
+		}
+	})
+}
+
+// NewOBOStrategy returns a Strategy using the default Entra+cache Exchanger builder.
+// envReader resolves a client secret supplied via ClientSecretEnv (the
+// operator-managed config path); the discovered-auth path supplies the resolved
+// secret on the config directly. Audit is off unless WithOBOAudit enables it.
+func NewOBOStrategy(envReader env.Reader, opts ...OBOOption) *OBOStrategy {
+	return newOBOStrategy(envReader, nil, opts...)
+}
+
+// newOBOStrategy is the test-friendly constructor. A nil build gets
+// defaultBuildOBOExchanger.
 func newOBOStrategy(
 	envReader env.Reader,
-	auditLogger *slog.Logger,
 	build func(cfg *authtypes.OBOConfig, clientSecret string) (exchange.Exchanger, error),
+	opts ...OBOOption,
 ) *OBOStrategy {
-	if auditLogger == nil {
-		auditLogger = audit.NewAuditLogger(nil)
-	}
 	if build == nil {
 		build = defaultBuildOBOExchanger
 	}
-	return &OBOStrategy{
+	s := &OBOStrategy{
 		envReader:      envReader,
-		auditLogger:    auditLogger,
+		auditLogger:    audit.NewAuditLogger(nil),
 		buildExchanger: build,
 		exchangers:     make(map[string]oboExchangerEntry),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt.applyOBO(s)
+		}
+	}
+	return s
 }
 
 // Name returns the strategy identifier ("obo"), matching the dispatch key the
@@ -137,9 +176,9 @@ func (s *OBOStrategy) Authenticate(
 		return fmt.Errorf("obo: no identity found in context")
 	}
 
-	userToken, err := oboSubjectToken(identity, cfg.SubjectTokenProviderName)
+	userToken, err := s.creds.subjectToken(ctx, identity, cfg.SubjectTokenProviderName)
 	if err != nil {
-		return err
+		return fmt.Errorf("obo: %w", err)
 	}
 
 	exchanger, err := s.getOrCreateExchanger(cfg, clientSecret)
@@ -150,7 +189,7 @@ func (s *OBOStrategy) Authenticate(
 	target := oboExchangeTarget(cfg)
 	backendToken, err := exchanger.Exchange(ctx, userToken, target)
 	if err != nil {
-		return s.mapExchangeError(ctx, identity, target, err)
+		return s.mapExchangeError(ctx, identity, target, cfg.TokenURL, err)
 	}
 
 	// Overwrite Authorization with the backend-scoped token so the raw subject
@@ -239,13 +278,13 @@ func (s *OBOStrategy) getOrCreateExchanger(cfg *authtypes.OBOConfig, clientSecre
 // otherwise. A cancelled context propagates as-is so it is not misreported as a
 // backend failure.
 func (s *OBOStrategy) mapExchangeError(
-	ctx context.Context, identity *auth.Identity, target string, err error,
+	ctx context.Context, identity *auth.Identity, target, tokenURL string, err error,
 ) error {
 	switch {
 	case errors.Is(err, entra.ErrInteractionRequired):
 		// The audit record is built from the original error so it keeps the
 		// ExchangeError's safe-to-log fields.
-		s.auditInteractionRequired(ctx, identity, target, err)
+		s.auditInteractionRequired(ctx, identity, target, tokenURL, err)
 		return fmt.Errorf("obo: token exchange denied: %w", entra.ErrInteractionRequired)
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return err
@@ -301,8 +340,8 @@ func (s *OBOStrategy) logExchangeFailure(ctx context.Context, level slog.Level, 
 }
 
 // auditInteractionRequired emits the audit record for a fail-fast
-// conditional-access or claims challenge (see obo.NewInteractionRequiredAuditEvent
-// for what it does and does not record).
+// conditional-access or claims challenge, when audit is enabled (see
+// obo.NewInteractionRequiredAuditEvent for what it does and does not record).
 //
 // Unlike the proxy middleware, which runs on the inbound server request and
 // records the client IP as a network source, this strategy runs on the
@@ -310,11 +349,14 @@ func (s *OBOStrategy) logExchangeFailure(ctx context.Context, level slog.Level, 
 // therefore recorded as local to this component; the denied principal is carried
 // by the subjects map.
 func (s *OBOStrategy) auditInteractionRequired(
-	ctx context.Context, identity *auth.Identity, target string, err error,
+	ctx context.Context, identity *auth.Identity, target, tokenURL string, err error,
 ) {
+	if !s.auditEnabled {
+		return
+	}
 	event := obo.NewInteractionRequiredAuditEvent(
 		audit.EventSource{Type: audit.SourceTypeLocal, Value: oboAuditComponent},
-		oboAuditComponent, identity, target, err)
+		oboAuditComponent, identity, target, err, obo.WithExpectedIssuer(entra.IssuerFromTokenURL(tokenURL)))
 	event.LogTo(ctx, s.auditLogger, audit.LevelAudit)
 }
 
@@ -367,24 +409,6 @@ func parseOBOConfig(strategy *authtypes.BackendAuthStrategy) (*authtypes.OBOConf
 // sends Entra the same scope and uses the same cache partition key.
 func oboExchangeTarget(cfg *authtypes.OBOConfig) string {
 	return exchange.Target(cfg.Audience, cfg.Scopes)
-}
-
-// oboSubjectToken resolves the OBO subject (assertion) token from the authenticated
-// Identity. With an empty providerName it uses the inbound token the client
-// presented (Identity.Token); with a providerName set it uses that upstream
-// provider's token (Identity.UpstreamTokens[name]).
-func oboSubjectToken(identity *auth.Identity, providerName string) (string, error) {
-	if providerName != "" {
-		token := identity.UpstreamTokens[providerName] // nil map read is safe
-		if token == "" {
-			return "", fmt.Errorf("obo: provider %q: %w", providerName, authtypes.ErrUpstreamTokenNotFound)
-		}
-		return token, nil
-	}
-	if identity.Token == "" {
-		return "", fmt.Errorf("obo: identity has no token")
-	}
-	return identity.Token, nil
 }
 
 // oboExchangerCacheKey identifies the per-backend Exchanger by the fields that

@@ -9,7 +9,6 @@ const docTemplate = `{
     "components": {
         "schemas": {
             "audit.Config": {
-                "description": "DEPRECATED: Middleware configuration.\nAuditConfig contains the audit logging configuration",
                 "properties": {
                     "component": {
                         "description": "Component is the component name to use in audit events.\n+optional",
@@ -56,14 +55,13 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "maxDelegationDepth": {
-                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 10 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=10\n+optional",
+                        "description": "MaxDelegationDepth caps how many nested RFC 8693 \"act\" entries are\nrecorded in an audit event's delegation chain. Deeper chains are\ntruncated (marked with truncated=true). Defaults to 16 when unset.\n+kubebuilder:validation:Minimum=1\n+kubebuilder:default=16\n+optional",
                         "type": "integer"
                     }
                 },
                 "type": "object"
             },
             "auth.TokenValidatorConfig": {
-                "description": "DEPRECATED: Middleware configuration.\nOIDCConfig contains OIDC configuration",
                 "properties": {
                     "allowPrivateIP": {
                         "description": "AllowPrivateIP allows JWKS/OIDC endpoints on private IP addresses",
@@ -128,7 +126,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.CIMDRunConfig": {
-                "description": "CIMD controls client_id metadata document support. When enabled, the\nembedded authorization server accepts HTTPS URLs as client_id values\nand resolves them via the CIMD protocol instead of requiring DCR.",
                 "properties": {
                     "cache_fallback_ttl": {
                         "description": "CacheFallbackTTL is the fixed TTL applied to every cached CIMD document.\nCache-Control header parsing is not yet implemented; all entries use this value.\nFormat: Go duration string (e.g. \"5m\", \"10m\", \"1h\").\nDefaults to 5 minutes when Enabled is true and this field is omitted.",
@@ -147,7 +144,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.DCRUpstreamConfig": {
-                "description": "DCRConfig enables RFC 7591 Dynamic Client Registration against the\nupstream authorization server. When set, the client credentials are\nobtained at runtime rather than being pre-provisioned via ClientID /\nClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.\nMutually exclusive with ClientID.",
                 "properties": {
                     "client_name": {
                         "description": "ClientName is the optional RFC 7591 \"client_name\" registration metadata\nsent when ToolHive registers with the upstream. When empty, ToolHive\nregisters as \"ToolHive MCP Client\". It is display-only metadata: the\nupstream shows it on its authorization screen, and it is never used as\na key. It is capped at 256 characters, matching the client_name bound\nthe authserver enforces on inbound registrations. Names with leading\nor trailing whitespace, or containing control or format characters,\nare rejected.\n\nChanging it does not rename an already-registered client: the cached\nregistration is keyed without the client name, so the new value applies\nonly the next time ToolHive registers a fresh client — for example\nafter rotating via RotationKey, or when the upstream rejects the cached\nregistration.",
@@ -193,7 +189,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.DelegateClientExchangeRefreshTokens": {
-                "description": "ExchangeRefreshTokens enables refresh-token issuance through token\nexchange for this client. Presence of the block enables it; a nil block\nrefuses both grant kinds. Valid only with restricted, and requires\nSubjectTokenAudiences and offline_access or offline in scopes_supported.",
                 "properties": {
                     "id_jag_max_lifetime": {
                         "description": "IDJAGMaxLifetime caps the lifetime of grants that can be exchanged for\nID-JAGs. Empty refuses those grants.",
@@ -207,7 +202,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.DelegateClientIDJAG": {
-                "description": "IDJAG lists the authorization servers this client may ask for an\nIdentity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with\nrestricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with\ntoken exchange enabled.",
                 "properties": {
                     "targets": {
                         "description": "Targets are the authorization servers the client may ask for an ID-JAG\nfor. At least one is required.",
@@ -308,13 +302,13 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "token_exchange": {
-                        "$ref": "#/components/schemas/authserver.DelegateClientTokenExchange"
+                        "$ref": "#/components/schemas/authserver.DelegateClientTokenExchange",
+                        "description": "TokenExchange is the client's token-exchange policy. Its\nSelfIssuedSubjectTokens field selects which self-issued subject tokens\nthe client may exchange and is required whenever the block is present.\nThe block may be omitted only by a secret-authenticated client whose\nGrantTypes is omitted or empty; such a client keeps the legacy rule (any)\nand may exchange any self-issued token. A client that sets GrantTypes or\nuses private_key_jwt must declare the block."
                     }
                 },
                 "type": "object"
             },
             "authserver.DelegateClientTokenExchange": {
-                "description": "TokenExchange is the client's token-exchange policy. Its\nSelfIssuedSubjectTokens field selects which self-issued subject tokens\nthe client may exchange and is required whenever the block is present.\nThe block may be omitted only by a secret-authenticated client whose\nGrantTypes is omitted or empty; such a client keeps the legacy rule (any)\nand may exchange any self-issued token. A client that sets GrantTypes or\nuses private_key_jwt must declare the block.",
                 "properties": {
                     "allowed_source_clients": {
                         "description": "AllowedSourceClients are client_id values, as they appear in the subject\ntoken's client_id claim, whose self-issued tokens this client may\nexchange in addition to its own. They must be user-facing clients that\nregister at runtime (DCR or CIMD), so startup cannot check that they\nexist. A configured delegate client cannot be listed: its tokens carry\nits own client_id, so listing it would trust everything it accepts.\nValid only with restricted. On plain token exchange, empty means the\nclient's own tokens only. The exchange-grant path (exchange_refresh_tokens)\naccepts only the listed source clients, never the client's own tokens, so\nthe list must be non-empty there.",
@@ -325,10 +319,12 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "exchange_refresh_tokens": {
-                        "$ref": "#/components/schemas/authserver.DelegateClientExchangeRefreshTokens"
+                        "$ref": "#/components/schemas/authserver.DelegateClientExchangeRefreshTokens",
+                        "description": "ExchangeRefreshTokens enables refresh-token issuance through token\nexchange for this client. Presence of the block enables it; a nil block\nrefuses both grant kinds. Valid only with restricted, and requires\nSubjectTokenAudiences and offline_access or offline in scopes_supported."
                     },
                     "id_jag": {
-                        "$ref": "#/components/schemas/authserver.DelegateClientIDJAG"
+                        "$ref": "#/components/schemas/authserver.DelegateClientIDJAG",
+                        "description": "IDJAG lists the authorization servers this client may ask for an\nIdentity Assertion JWT Authorization Grant (ID-JAG) for. Valid only with\nrestricted, with exchange_refresh_tokens.id_jag_max_lifetime set, and with\ntoken exchange enabled."
                     },
                     "self_issued_subject_tokens": {
                         "description": "SelfIssuedSubjectTokens is any or restricted, and is required. With\nrestricted, a self-issued subject token must carry the client's own\nclient_id or one of AllowedSourceClients, and a may_act claim naming\nthis client does not lift that restriction. With any, the client may\nexchange any self-issued token.",
@@ -349,7 +345,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.IdentityFromTokenRunConfig": {
-                "description": "IdentityFromToken extracts user identity (subject, name, email) directly from the\nOAuth2 token-endpoint response body using gjson dot-notation paths. When set, the\nembedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type\n(cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative\ntrust-model and uniqueness documentation lives there.",
                 "properties": {
                     "email_path": {
                         "description": "EmailPath is the dot-notation path to the email address field.",
@@ -367,10 +362,10 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.InboundGrantsRunConfig": {
-                "description": "InboundGrants declares canonical inbound grant configuration, including\nSPIFFE client authentication, delegate clients, and issuer policy. A\nnon-nil value explicitly controls grant-family enablement.",
                 "properties": {
                     "jwt_bearer": {
-                        "$ref": "#/components/schemas/authserver.JWTBearerInboundGrantRunConfig"
+                        "$ref": "#/components/schemas/authserver.JWTBearerInboundGrantRunConfig",
+                        "description": "JWTBearer configures RFC 7523 issuer policies."
                     },
                     "spiffe_client_auth": {
                         "description": "SPIFFEClientAuth associates SPIFFE principal patterns with explicit OAuth\nclient identities and permissions. See SPIFFEClientAuthRunConfig.",
@@ -381,13 +376,13 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "token_exchange": {
-                        "$ref": "#/components/schemas/authserver.TokenExchangeInboundGrantRunConfig"
+                        "$ref": "#/components/schemas/authserver.TokenExchangeInboundGrantRunConfig",
+                        "description": "TokenExchange configures RFC 8693 inbound clients and issuer policies."
                     }
                 },
                 "type": "object"
             },
             "authserver.JWTBearerInboundGrantRunConfig": {
-                "description": "JWTBearer configures RFC 7523 issuer policies.",
                 "properties": {
                     "issuer_policies": {
                         "items": {
@@ -433,13 +428,13 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "tenant_claim": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch",
+                        "description": "TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields\nof the same names for the canonical config path."
                     }
                 },
                 "type": "object"
             },
             "authserver.OAuth2UpstreamRunConfig": {
-                "description": "OAuth2Config contains OAuth 2.0-specific configuration.\nRequired when Type is \"oauth2\", must be nil when Type is \"oidc\".",
                 "properties": {
                     "additional_authorization_params": {
                         "additionalProperties": {
@@ -480,21 +475,27 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "dcr_config": {
-                        "$ref": "#/components/schemas/authserver.DCRUpstreamConfig"
+                        "$ref": "#/components/schemas/authserver.DCRUpstreamConfig",
+                        "description": "DCRConfig enables RFC 7591 Dynamic Client Registration against the\nupstream authorization server. When set, the client credentials are\nobtained at runtime rather than being pre-provisioned via ClientID /\nClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.\nMutually exclusive with ClientID."
                     },
                     "identity_from_token": {
-                        "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig"
+                        "$ref": "#/components/schemas/authserver.IdentityFromTokenRunConfig",
+                        "description": "IdentityFromToken extracts user identity (subject, name, email) directly from the\nOAuth2 token-endpoint response body using gjson dot-notation paths. When set, the\nembedded auth server skips the userinfo HTTP call entirely. Mirrors the CRD type\n(cmd/thv-operator/api/v1beta1.IdentityFromTokenConfig) — the authoritative\ntrust-model and uniqueness documentation lives there."
                     },
                     "insecure_allow_http": {
-                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs for this upstream. Only for in-cluster development\nenvironments (e.g. an OAuth2 provider served over HTTP in a kind cluster)\nwhere TLS is not available. Never set this in production.",
+                        "description": "InsecureAllowHTTP permits plain-HTTP authorization, token and userinfo\nendpoint URLs, and a plain-HTTP issuer, for this upstream. Only for\nin-cluster development environments (e.g. an OAuth2 provider served over\nHTTP in a kind cluster) where TLS is not available. Never set this in\nproduction.",
                         "type": "boolean"
+                    },
+                    "issuer": {
+                        "description": "Issuer is the issuer identifier the upstream puts in the iss parameter\nof its authorization responses (RFC 9207). Optional. It must be exactly\nthe value the upstream sends in iss, so no trailing slash unless the\nupstream sends one, and it must not have a query or fragment. There are\ntwo cases:\n  - Set it only for an upstream that sends iss in every authorization\n    response (GitHub, for one, does not): with two or more upstreams, a\n    response without iss is then refused. With it, the upstream can\n    share a callback route with other upstreams, because iss tells its\n    responses apart (see RedirectURI).\n  - An upstream that is a second client at the authorization server of\n    an OIDC upstream (Google sign-in plus an OAuth 2.0 upstream for\n    Google Drive) does not need it when both use the same token\n    endpoint: its responses, which carry the OIDC upstream's issuer, are\n    accepted because the code goes back to the server that issued it.\n    With a different token endpoint, set it, or those responses are\n    refused as the other upstream's.\n\nUpstreams with the same issuer are not told apart: a code is bound to\nthe client it was issued to.",
+                        "type": "string"
                     },
                     "omit_scope_on_refresh": {
                         "description": "OmitScopeOnRefresh stops the ` + "`" + `scope` + "`" + ` parameter from being sent on\nrefresh_token grant requests. Scopes are still sent on the authorization\nrequest. Useful for providers that reject ` + "`" + `scope` + "`" + ` on refresh, such as\nSalesforce. See upstream.CommonOAuthConfig.",
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -514,16 +515,17 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "token_response_mapping": {
-                        "$ref": "#/components/schemas/authserver.TokenResponseMappingRunConfig"
+                        "$ref": "#/components/schemas/authserver.TokenResponseMappingRunConfig",
+                        "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths."
                     },
                     "userinfo": {
-                        "$ref": "#/components/schemas/authserver.UserInfoRunConfig"
+                        "$ref": "#/components/schemas/authserver.UserInfoRunConfig",
+                        "description": "UserInfo contains configuration for fetching user information.\nOptional: when nil, the upstream OAuth2 provider derives a deterministic\nsubject by SHA-256-hashing the access token (with a \"tk-\" prefix) instead\nof calling a userinfo endpoint. OIDC providers always derive Subject from\nthe ID token and are unaffected."
                     }
                 },
                 "type": "object"
             },
             "authserver.OIDCUpstreamRunConfig": {
-                "description": "OIDCConfig contains OIDC-specific configuration.\nRequired when Type is \"oidc\", must be nil when Type is \"oauth2\".",
                 "properties": {
                     "additional_authorization_params": {
                         "additionalProperties": {
@@ -560,7 +562,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "dcr_config": {
-                        "$ref": "#/components/schemas/authserver.DCRUpstreamConfig"
+                        "$ref": "#/components/schemas/authserver.DCRUpstreamConfig",
+                        "description": "DCRConfig enables RFC 7591 Dynamic Client Registration against the\nupstream authorization server. When set, the client credentials are\nobtained at runtime rather than being pre-provisioned via ClientID /\nClientSecretFile / ClientSecretEnvVar, and ClientID must be left empty.\nMutually exclusive with ClientID."
                     },
                     "insecure_allow_http": {
                         "description": "InsecureAllowHTTP permits a plain-HTTP issuer URL and HTTP discovery\nendpoints for this upstream. Only for in-cluster development environments\n(e.g. Dex served over HTTP in a kind cluster) where TLS is not available.\nNever set this in production.",
@@ -575,7 +578,7 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "redirect_uri": {
-                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): /oauth/callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
+                        "description": "RedirectURI is the callback URL where the upstream IDP will redirect after authentication.\nFor a DCR upstream (dcr_config set) an empty value is resolved to\n` + "`" + `{issuer}/oauth/callback` + "`" + `; a pre-provisioned client (client_id set) must\nspecify it. A path ending in ` + "`" + `/oauth/callback/{segment}` + "`" + ` points at that\nper-upstream callback route and any other path at ` + "`" + `/oauth/callback` + "`" + `.\nWith two or more upstreams, the route a response arrives on and its iss\nare how the callback tells which upstream answered. Give each upstream\nwhose identity provider does not send iss (an OAuth 2.0 upstream without\nissuer, such as GitHub) its own route, ` + "`" + `{base}/oauth/callback/{name}` + "`" + `:\nupstreams that share a route and send no iss cannot be told apart, and\nthe server logs a warning at startup naming each such upstream and the\nURI to register. A later release will refuse those layouts and default\nevery upstream after the first to its own route. Separate routes assume\neach identity provider accepts only the exact redirect URI registered\nwith it: one that also accepts URIs that start with it, or paths below\nit (as GitHub does), can be made to answer on another upstream's route,\nwhich the callback can refuse only when that route's upstream promises\niss. With two or more upstreams, validation rejects a per-upstream route\nfollowed by a slash, which is not served. Its hostname must match the browser-facing authorize URL\n(issuer, or authorization_endpoint_base_url when set): the callback is\nbound to the browser that started the login by a host-only cookie, so a\ndifferent host rejects every browser login (Config.Validate warns).",
                         "type": "string"
                     },
                     "scopes": {
@@ -591,13 +594,13 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "userinfo_override": {
-                        "$ref": "#/components/schemas/authserver.UserInfoRunConfig"
+                        "$ref": "#/components/schemas/authserver.UserInfoRunConfig",
+                        "description": "UserInfoOverride allows customizing UserInfo fetching behavior for OIDC providers.\nBy default, the UserInfo endpoint is discovered automatically via OIDC discovery."
                     }
                 },
                 "type": "object"
             },
             "authserver.RegistrationRateLimitRunConfig": {
-                "description": "RegistrationRateLimit bounds the unauthenticated /oauth/register\nendpoint. If omitted, defaults to 1 registration per second with a\nburst of 5. The limiter is per process, so the effective rate is the\nconfigured rate multiplied by the replica count. The cap on how many\nregistered clients may exist at once is Storage.MaxDCRClients; unused\nclients live 24 hours, so a caller at the full rate keeps up to\nrate x replicas x 86400 of them alive, which at the defaults exceeds the\ndefault cap within about 2.8 hours. The operator sets it from the\nembedded auth server's registrationRateLimit.",
                 "properties": {
                     "burst": {
                         "description": "Burst is the number of registrations admitted at once before the rate\napplies. Must be positive.",
@@ -611,7 +614,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.RunConfig": {
-                "description": "EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.\nWhen set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.\nThis is the serializable RunConfig; secrets are referenced by file paths or env var names.",
                 "properties": {
                     "allow_confidential_client_registration": {
                         "description": "AllowConfidentialClientRegistration permits Dynamic Client Registration\nof confidential clients: when true, /oauth/register accepts\ntoken_endpoint_auth_method values client_secret_basic and\nclient_secret_post in addition to \"none\" (still the default on\nomission) and mints a client_secret returned exactly once. Confidential\nclients are restricted to https non-loopback redirect URIs, and\nregistrations expire and must re-register when never used within\nDefaultUnusedDCRClientTTL (24 hours) or idle for more than\nDefaultDCRClientTTL (30 days). This gates registration only: disabling\nit does not revoke or reject already-minted secrets at the token\nendpoint.\n\nSecurity: /oauth/register is unauthenticated, so this issues client\nsecrets to any caller. Combining it with InsecureAllowHTTP is rejected\nby Validate.",
@@ -642,7 +644,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "cimd": {
-                        "$ref": "#/components/schemas/authserver.CIMDRunConfig"
+                        "$ref": "#/components/schemas/authserver.CIMDRunConfig",
+                        "description": "CIMD controls client_id metadata document support. When enabled, the\nembedded authorization server accepts HTTPS URLs as client_id values\nand resolves them via the CIMD protocol instead of requiring DCR."
                     },
                     "delegate_clients": {
                         "description": "DelegateClients declares confidential OAuth clients to register at\nauthorization-server startup, including clients intended for RFC 8693\ntoken exchange.\n\nThis legacy field is deprecated; use InboundGrants.TokenExchange.DelegateClients.\n\nIndependent of AllowConfidentialClientRegistration: declaring a client\nhere does not require or enable self-service confidential DCR, and\nsetting that flag does not declare or enable any client here. They\ngovern different endpoints — this field is static configuration the\noperator controls directly, while the flag is admission policy for the\nunauthenticated /oauth/register endpoint.\n\nSee DelegateClientRunConfig for the per-client field reference.",
@@ -681,7 +684,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "inbound_grants": {
-                        "$ref": "#/components/schemas/authserver.InboundGrantsRunConfig"
+                        "$ref": "#/components/schemas/authserver.InboundGrantsRunConfig",
+                        "description": "InboundGrants declares canonical inbound grant configuration, including\nSPIFFE client authentication, delegate clients, and issuer policy. A\nnon-nil value explicitly controls grant-family enablement."
                     },
                     "insecure_allow_confidential_over_loopback_http": {
                         "description": "InsecureAllowConfidentialOverLoopbackHTTP opts in to confidential clients\nwhen Issuer is a plain-HTTP loopback URL. Without this flag, that\ncombination is rejected: a loopback http:// issuer is normally fine for\nlocal development (the traffic never leaves the machine), but client\nsecrets would otherwise travel over cleartext. Defaults to false. Has no\neffect when there are no confidential clients or Issuer is https.\n\nApplies identically to every delegate client (including private_key_jwt\ndelegates) and DCR-registered confidential clients. The Kubernetes CRD\nrequires the explicit opt-in for a delegate client with an HTTP issuer;\nthe shared transport validator enforces that its host is loopback — see\nEmbeddedAuthServerConfig's doc comment.\n\nDCR private_key_jwt registration has no equivalent flag or transport\nrestriction: unlike confidential registration, it never returns a\nclient_secret (or any other secret) in the DCR response, so there is\nnothing here for cleartext HTTP to expose.",
@@ -696,7 +700,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "registration_rate_limit": {
-                        "$ref": "#/components/schemas/authserver.RegistrationRateLimitRunConfig"
+                        "$ref": "#/components/schemas/authserver.RegistrationRateLimitRunConfig",
+                        "description": "RegistrationRateLimit bounds the unauthenticated /oauth/register\nendpoint. If omitted, defaults to 1 registration per second with a\nburst of 5. The limiter is per process, so the effective rate is the\nconfigured rate multiplied by the replica count. The cap on how many\nregistered clients may exist at once is Storage.MaxDCRClients; unused\nclients live 24 hours, so a caller at the full rate keeps up to\nrate x replicas x 86400 of them alive, which at the defaults exceeds the\ndefault cap within about 2.8 hours. The operator sets it from the\nembedded auth server's registrationRateLimit."
                     },
                     "schema_version": {
                         "description": "SchemaVersion is the version of the RunConfig schema.",
@@ -711,7 +716,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "signing_key_config": {
-                        "$ref": "#/components/schemas/authserver.SigningKeyRunConfig"
+                        "$ref": "#/components/schemas/authserver.SigningKeyRunConfig",
+                        "description": "SigningKeyConfig configures the signing key provider for JWT operations.\nIf nil or empty, an ephemeral signing key will be auto-generated (development only)."
                     },
                     "spiffe_trust_domains": {
                         "description": "SPIFFETrustDomains declares SPIFFE trust roots. Each declaration must be\nreferenced by an InboundGrants.SPIFFEClientAuth entry.",
@@ -722,13 +728,16 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "storage": {
-                        "$ref": "#/components/schemas/storage.RunConfig"
+                        "$ref": "#/components/schemas/storage.RunConfig",
+                        "description": "Storage configures the storage backend for the auth server.\nIf nil, defaults to in-memory storage."
                     },
                     "tls_listener": {
-                        "$ref": "#/components/schemas/authserver.TLSListenerRunConfig"
+                        "$ref": "#/components/schemas/authserver.TLSListenerRunConfig",
+                        "description": "TLSListener serves the auth server routes over TLS on port 8443, in\naddition to the MCP port. Required for spiffe_x509 client authentication."
                     },
                     "token_lifespans": {
-                        "$ref": "#/components/schemas/authserver.TokenLifespanRunConfig"
+                        "$ref": "#/components/schemas/authserver.TokenLifespanRunConfig",
+                        "description": "TokenLifespans configures the duration that various tokens are valid.\nIf nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m)."
                     },
                     "trusted_issuers": {
                         "description": "TrustedIssuers lists external OIDC trust declarations.\n\nThis legacy field is deprecated; RFC 8693 and JWT-bearer policies embedded in these entries\nremain supported for compatibility. New configurations should put policy\nunder InboundGrants and reference a named trusted issuer.\n\nSee tokenexchange.TrustedIssuer for the per-issuer field reference, and\ndocs/arch/17-token-exchange-delegation.md for the trust model, consent\nsignals, and operator-facing constraints (audience/scope bounding,\nsubject namespace qualification, required client binding) that aren't\nvisible from the config shape alone.",
@@ -739,7 +748,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "upstream_filter": {
-                        "$ref": "#/components/schemas/upstreamfilter.GroupBasedFilterConfig"
+                        "$ref": "#/components/schemas/upstreamfilter.GroupBasedFilterConfig",
+                        "description": "UpstreamFilter configures an optional group-based filter that narrows the\nmulti-upstream authorization chain per-request based on the first\nupstream's resolved identity. When nil, every request walks the full\nupstream chain in configured order (preserving behavior from before the\nfilter hook existed).\n\nThe filter is applied exactly once per authorization, on the first leg's\ncallback. The mandatory first upstream (Upstreams[0]) is never filtered\nout. See pkg/authserver/upstreamfilter for the configuration schema and\npkg/authserver/server/handlers for the runtime contract."
                     },
                     "upstreams": {
                         "description": "Upstreams configures connections to upstream Identity Providers for\ninteractive authorization. It may be empty only when token-only operation\nis enabled by DelegateClients (also under InboundGrants.TokenExchange),\nInboundGrants.SPIFFEClientAuth, or a TrustedIssuer with JWTBearerGrant\n(also under InboundGrants.JWTBearer).\nMultiple upstreams are supported for sequential authorization chains.",
@@ -765,7 +775,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.SPIFFEBundleSourceRunConfig": {
-                "description": "BundleSource declares exactly one trust-bundle source and is validated for\nshape here. Only the file source is loaded in this build; bundle_endpoint\nand workload_api are rejected by Validate.",
                 "properties": {
                     "endpoint": {
                         "$ref": "#/components/schemas/authserver.SPIFFEBundleEndpointSourceRunConfig"
@@ -849,7 +858,8 @@ const docTemplate = `{
             "authserver.SPIFFETrustDomainRunConfig": {
                 "properties": {
                     "bundle_source": {
-                        "$ref": "#/components/schemas/authserver.SPIFFEBundleSourceRunConfig"
+                        "$ref": "#/components/schemas/authserver.SPIFFEBundleSourceRunConfig",
+                        "description": "BundleSource declares exactly one trust-bundle source and is validated for\nshape here. Only the file source is loaded in this build; bundle_endpoint\nand workload_api are rejected by Validate."
                     },
                     "methods": {
                         "description": "Methods explicitly enables the supported credential types for this trust\ndomain. No authentication method is enabled when the list is empty.",
@@ -874,7 +884,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.SigningKeyRunConfig": {
-                "description": "SigningKeyConfig configures the signing key provider for JWT operations.\nIf nil or empty, an ephemeral signing key will be auto-generated (development only).",
                 "properties": {
                     "fallback_key_files": {
                         "description": "FallbackKeyFiles are filenames of additional keys for verification (relative to KeyDir).\nThese keys are included in the JWKS endpoint for token verification but are NOT\nused for signing new tokens. Useful for key rotation.",
@@ -896,7 +905,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.TLSListenerRunConfig": {
-                "description": "TLSListener serves the auth server routes over TLS on port 8443, in\naddition to the MCP port. Required for spiffe_x509 client authentication.",
                 "properties": {
                     "cert_file": {
                         "type": "string"
@@ -908,7 +916,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.TokenExchangeInboundGrantRunConfig": {
-                "description": "TokenExchange configures RFC 8693 inbound clients and issuer policies.",
                 "properties": {
                     "delegate_clients": {
                         "items": {
@@ -963,7 +970,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.TokenLifespanRunConfig": {
-                "description": "TokenLifespans configures the duration that various tokens are valid.\nIf nil, defaults are applied (access: 1h, refresh: 7d, authCode: 10m).",
                 "properties": {
                     "access_token_lifespan": {
                         "description": "AccessTokenLifespan is the duration that access tokens are valid.\nIf empty, defaults to 1 hour.",
@@ -981,22 +987,21 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.TokenResponseMappingRunConfig": {
-                "description": "TokenResponseMapping configures custom field extraction from non-standard token responses.\nWhen set, the token exchange bypasses golang.org/x/oauth2 and extracts fields using\nthe configured dot-notation paths.",
                 "properties": {
                     "access_token_path": {
-                        "description": "AccessTokenPath is the dot-notation path to the access token (required).",
+                        "description": "AccessTokenPath is the dot-notation path to the access token (required).\nSign-in fails when the authorization code response has nothing at this path;\na refresh response without it is read from its top-level access_token and\nrefresh_token.",
                         "type": "string"
                     },
                     "expires_in_path": {
-                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to \"expires_in\".",
+                        "description": "ExpiresInPath is the dot-notation path to the expires_in value. Defaults to\n\"expires_in\" next to the access token. When nothing is at the path, the\ntop-level expires_in is used.",
                         "type": "string"
                     },
                     "refresh_token_path": {
-                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to \"refresh_token\".",
+                        "description": "RefreshTokenPath is the dot-notation path to the refresh token. Defaults to\n\"refresh_token\" next to the access token. When the access token is found\nat its path, a refresh token missing at this path is left unset rather\nthan taken from the top level of the response.",
                         "type": "string"
                     },
                     "scope_path": {
-                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\".",
+                        "description": "ScopePath is the dot-notation path to the scope. Defaults to \"scope\" next\nto the access token (for \"authed_user.access_token\", \"authed_user.scope\").\nWhen nothing is at the path, the top-level scope is used.",
                         "type": "string"
                     }
                 },
@@ -1013,10 +1018,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "oauth2_config": {
-                        "$ref": "#/components/schemas/authserver.OAuth2UpstreamRunConfig"
+                        "$ref": "#/components/schemas/authserver.OAuth2UpstreamRunConfig",
+                        "description": "OAuth2Config contains OAuth 2.0-specific configuration.\nRequired when Type is \"oauth2\", must be nil when Type is \"oidc\"."
                     },
                     "oidc_config": {
-                        "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig"
+                        "$ref": "#/components/schemas/authserver.OIDCUpstreamRunConfig",
+                        "description": "OIDCConfig contains OIDC-specific configuration.\nRequired when Type is \"oidc\", must be nil when Type is \"oauth2\"."
                     },
                     "required": {
                         "description": "Required controls whether this upstream must be reachable at startup.\nUnset or true keeps the fail-fast behavior. False lets an \"oidc\" upstream\nother than the first start unavailable while its discovery is retried in\nthe background; see \"Optional Upstreams at Startup\" in\ndocs/arch/10-virtual-mcp-architecture.md.",
@@ -1030,7 +1037,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.UserInfoFieldMappingRunConfig": {
-                "description": "FieldMapping contains custom field mapping configuration for non-standard providers.\nIf nil, standard OIDC field names are used (\"sub\", \"name\", \"email\").",
                 "properties": {
                     "email_fields": {
                         "description": "EmailFields is an ordered list of field names to try for the email address.\nThe first non-empty value found will be used.\nDefault: [\"email\"]",
@@ -1060,7 +1066,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "authserver.UserInfoRunConfig": {
-                "description": "UserInfo contains configuration for fetching user information.\nOptional: when nil, the upstream OAuth2 provider derives a deterministic\nsubject by SHA-256-hashing the access token (with a \"tk-\" prefix) instead\nof calling a userinfo endpoint. OIDC providers always derive Subject from\nthe ID token and are unaffected.",
                 "properties": {
                     "additional_headers": {
                         "additionalProperties": {
@@ -1074,7 +1079,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "field_mapping": {
-                        "$ref": "#/components/schemas/authserver.UserInfoFieldMappingRunConfig"
+                        "$ref": "#/components/schemas/authserver.UserInfoFieldMappingRunConfig",
+                        "description": "FieldMapping contains custom field mapping configuration for non-standard providers.\nIf nil, standard OIDC field names are used (\"sub\", \"name\", \"email\")."
                     },
                     "http_method": {
                         "description": "HTTPMethod is the HTTP method to use for the userinfo request.\nIf not specified, defaults to GET.",
@@ -1171,7 +1177,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_auth_awssts.Config": {
-                "description": "AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services",
                 "properties": {
                     "fallback_role_arn": {
                         "description": "FallbackRoleArn is the IAM role ARN to assume when no role mapping matches.",
@@ -1234,7 +1239,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config": {
-                "description": "UpstreamSwapConfig contains configuration for upstream token swap middleware.\nWhen set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs\nfor upstream IdP tokens before forwarding requests to the MCP server.",
                 "properties": {
                     "custom_header_name": {
                         "description": "CustomHeaderName is the header name when HeaderStrategy is \"custom\".",
@@ -1265,7 +1269,6 @@ const docTemplate = `{
                 ]
             },
             "github_com_stacklok_toolhive_pkg_authserver_server_tokenexchange.JWTBearerClaimMatch": {
-                "description": "TenantClaim and SingleTenantIssuer mirror the JWTBearerGrantPolicy fields\nof the same names for the canonical config path.",
                 "properties": {
                     "name": {
                         "type": "string"
@@ -1288,6 +1291,14 @@ const docTemplate = `{
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
                     },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
+                    },
                     "subject": {
                         "type": "string"
                     }
@@ -1295,7 +1306,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_authz.Config": {
-                "description": "DEPRECATED: Middleware configuration.\nAuthzConfig contains the authorization configuration",
                 "properties": {
                     "type": {
                         "description": "Type is the type of authorization configuration (e.g., \"cedarv1\").",
@@ -1309,7 +1319,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_client.ClientApp": {
-                "description": "ClientType is the type of MCP client",
                 "enum": [
                     "roo-code",
                     "cline",
@@ -1371,7 +1380,8 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_client.ClientAppStatus": {
                 "properties": {
                     "client_type": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp",
+                        "description": "ClientType is the type of MCP client"
                     },
                     "installed": {
                         "description": "Installed indicates whether the client is installed on the system",
@@ -1449,7 +1459,6 @@ const docTemplate = `{
                 "additionalProperties": {
                     "type": "integer"
                 },
-                "description": "Components is the inventory of component types declared by the plugin\n(e.g. {\"commands\": 3, \"skills\": 2}). Extracted from the OCI artifact.",
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_plugins.ComponentType": {
@@ -1489,7 +1498,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_plugins.InstallStatus": {
-                "description": "Status is the current installation status.",
                 "enum": [
                     "installed",
                     "pending",
@@ -1503,7 +1511,6 @@ const docTemplate = `{
                 ]
             },
             "github_com_stacklok_toolhive_pkg_plugins.InstalledPlugin": {
-                "description": "InstalledPlugin contains the full installation record.",
                 "properties": {
                     "clients": {
                         "description": "Clients is the list of client identifiers the plugin is installed for.",
@@ -1514,7 +1521,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "components": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ComponentInventory"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ComponentInventory",
+                        "description": "Components is the inventory of component types declared by the plugin\n(e.g. {\"commands\": 3, \"skills\": 2}). Extracted from the OCI artifact."
                     },
                     "dependencies": {
                         "description": "Dependencies is the list of external plugin dependencies.",
@@ -1537,7 +1545,8 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.PluginMetadata"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.PluginMetadata",
+                        "description": "Metadata contains the plugin's metadata."
                     },
                     "project_root": {
                         "description": "ProjectRoot is the project root path for project-scoped plugins. Empty for user-scoped.",
@@ -1548,14 +1557,16 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "scope": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.Scope"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.Scope",
+                        "description": "Scope is the installation scope (user or project)."
                     },
                     "signature": {
                         "description": "Signature is the optional signing signature for the plugin artifact.",
                         "type": "string"
                     },
                     "status": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstallStatus"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstallStatus",
+                        "description": "Status is the current installation status."
                     },
                     "tag": {
                         "description": "Tag is the OCI tag (e.g. v1.0.0).",
@@ -1638,10 +1649,12 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_plugins.PluginInfo": {
                 "properties": {
                     "installed_plugin": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstalledPlugin"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstalledPlugin",
+                        "description": "InstalledPlugin contains the full installation record."
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.PluginMetadata"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.PluginMetadata",
+                        "description": "Metadata contains the plugin's metadata."
                     },
                     "project_scope_degraded_clients": {
                         "description": "ProjectScopeDegradedClients lists the client types for which a\nproject-scoped install degraded (the adapter could only materialize at\nuser scope — e.g. Codex always writes to the user-scoped config.toml).\nPopulated by Info; empty for user-scoped installs. Recomputed at read\ntime from the stored scope + each adapter's capability, mirroring the\nUnmaterializedComponents pattern (no persistence needed — the degradation\nis deterministic from scope + client type).",
@@ -1652,7 +1665,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ProvenanceInfo"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ProvenanceInfo",
+                        "description": "Provenance is the signer identity the project's lock file records for\nthis plugin, when project-scoped and lock-managed."
                     },
                     "trust_unrecorded": {
                         "description": "TrustUnrecorded reports that the project's lock file has an entry for\nthis plugin which records neither a signer identity nor an unsigned\nexception — an entry written before verification existed, or\nhand-edited. It exists to keep that state distinguishable from having no\nlock entry at all, which leaves Provenance and Unsigned equally empty:\nsync reports this one as drift and can repair it, so Info must not\nrender it as if nothing were pinning the plugin.",
@@ -1676,7 +1690,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_plugins.PluginMetadata": {
-                "description": "Metadata contains the plugin's metadata.",
                 "properties": {
                     "author": {
                         "description": "Author is the plugin author or maintainer.",
@@ -1710,7 +1723,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_plugins.ProvenanceInfo": {
-                "description": "Provenance is the signer identity the project's lock file records\nfor this skill, when project-scoped and lock-managed.",
                 "properties": {
                     "cert_issuer": {
                         "description": "CertIssuer is the OIDC issuer that authenticated the signer.",
@@ -1748,7 +1760,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_plugins.Scope": {
-                "description": "Scope for the installation",
                 "enum": [
                     "user",
                     "project"
@@ -1875,7 +1886,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig": {
-                "description": "AuthConfig contains the non-secret OAuth configuration when auth is configured.\nNil when auth_status is \"none\".",
                 "properties": {
                     "audience": {
                         "type": "string"
@@ -1897,7 +1907,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_runner.HeaderForwardConfig": {
-                "description": "HeaderForward contains configuration for injecting headers into requests to remote servers.",
                 "properties": {
                     "add_headers_from_secret": {
                         "additionalProperties": {
@@ -1927,7 +1936,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "allow_docker_gateway": {
-                        "description": "AllowDockerGateway permits outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when InsecureAllowAll is set.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.",
+                        "description": "AllowDockerGateway permits outbound connections to Docker or Podman gateway\naddresses (all daemon bridge gateways, host.docker.internal,\ngateway.docker.internal, and host.containers.internal), and stops refusing\nthe host's own interface addresses, which the permission profile then\ndecides about. These are blocked by default in the egress proxy even when\nInsecureAllowAll is set.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nGateway access is port-independent: it ignores the permission profile's\nallowed ports, so once enabled the gateway is reachable on any port.\nIt also lets a profile that allows any host, and hosts matched by a\nwildcard allow_host entry, reach other containers on the runtime's bridge\nnetworks; loopback, link-local and cloud metadata addresses stay refused.",
                         "type": "boolean"
                     },
                     "allowed_origins": {
@@ -1939,21 +1948,24 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "audit_config": {
-                        "$ref": "#/components/schemas/audit.Config"
+                        "$ref": "#/components/schemas/audit.Config",
+                        "description": "DEPRECATED: Middleware configuration.\nAuditConfig contains the audit logging configuration"
                     },
                     "audit_config_path": {
                         "description": "DEPRECATED: Middleware configuration.\nAuditConfigPath is the path to the audit configuration file",
                         "type": "string"
                     },
                     "authz_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authz.Config"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_authz.Config",
+                        "description": "DEPRECATED: Middleware configuration.\nAuthzConfig contains the authorization configuration"
                     },
                     "authz_config_path": {
                         "description": "DEPRECATED: Middleware configuration.\nAuthzConfigPath is the path to the authorization configuration file",
                         "type": "string"
                     },
                     "aws_sts_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.Config"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_awssts.Config",
+                        "description": "AWSStsConfig contains AWS STS token exchange configuration for accessing AWS services"
                     },
                     "base_name": {
                         "description": "BaseName is the base name used for the container (without prefixes)",
@@ -1983,7 +1995,8 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "embedded_auth_server_config": {
-                        "$ref": "#/components/schemas/authserver.RunConfig"
+                        "$ref": "#/components/schemas/authserver.RunConfig",
+                        "description": "EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.\nWhen set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.\nThis is the serializable RunConfig; secrets are referenced by file paths or env var names."
                     },
                     "endpoint_prefix": {
                         "description": "EndpointPrefix is an explicit prefix to prepend to SSE endpoint URLs.\nThis is used to handle path-based ingress routing scenarios.",
@@ -2005,21 +2018,24 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "header_forward": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.HeaderForwardConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.HeaderForwardConfig",
+                        "description": "HeaderForward contains configuration for injecting headers into requests to remote servers."
                     },
                     "host": {
                         "description": "Host is the host for the HTTP proxy",
                         "type": "string"
                     },
                     "ignore_config": {
-                        "$ref": "#/components/schemas/ignore.Config"
+                        "$ref": "#/components/schemas/ignore.Config",
+                        "description": "IgnoreConfig contains configuration for ignore processing"
                     },
                     "image": {
                         "description": "Image is the Docker image to run",
                         "type": "string"
                     },
                     "instructions": {
-                        "$ref": "#/components/schemas/instructions.Config"
+                        "$ref": "#/components/schemas/instructions.Config",
+                        "description": "Instructions sets the instructions clients receive in the server's\ninitialize and server/discover results."
                     },
                     "isolate_network": {
                         "description": "IsolateNetwork indicates whether to isolate the network for the container",
@@ -2062,7 +2078,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "oidc_config": {
-                        "$ref": "#/components/schemas/auth.TokenValidatorConfig"
+                        "$ref": "#/components/schemas/auth.TokenValidatorConfig",
+                        "description": "DEPRECATED: Middleware configuration.\nOIDCConfig contains OIDC configuration"
                     },
                     "permission_profile_name_or_path": {
                         "description": "PermissionProfileNameOrPath is the name or path of the permission profile",
@@ -2094,7 +2111,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "rate_limit_config": {
-                        "$ref": "#/components/schemas/v1beta1.RateLimitConfig"
+                        "$ref": "#/components/schemas/v1beta1.RateLimitConfig",
+                        "description": "RateLimitConfig contains the CRD rate limiting configuration.\nWhen set, rate limiting middleware is added to the proxy middleware chain."
                     },
                     "rate_limit_namespace": {
                         "description": "RateLimitNamespace is the Kubernetes namespace for Redis key derivation.",
@@ -2117,17 +2135,20 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "remote_auth_config": {
-                        "$ref": "#/components/schemas/remote.Config"
+                        "$ref": "#/components/schemas/remote.Config",
+                        "description": "RemoteAuthConfig contains OAuth configuration for remote MCP servers"
                     },
                     "remote_url": {
                         "description": "RemoteURL is the URL of the remote MCP server (if running remotely)",
                         "type": "string"
                     },
                     "runtime_config": {
-                        "$ref": "#/components/schemas/templates.RuntimeConfig"
+                        "$ref": "#/components/schemas/templates.RuntimeConfig",
+                        "description": "RuntimeConfig allows overriding the default runtime configuration\nfor this specific workload (base images and packages)"
                     },
                     "scaling_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.ScalingConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.ScalingConfig",
+                        "description": "ScalingConfig contains configuration for horizontal scaling of the proxy runner.\nOnly applicable when running in Kubernetes with the ToolHive operator.\nWhen nil, no scaling configuration is applied (single-replica default behavior)."
                     },
                     "schema_version": {
                         "description": "SchemaVersion is the version of the RunConfig schema",
@@ -2163,14 +2184,16 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "telemetry_config": {
-                        "$ref": "#/components/schemas/telemetry.Config"
+                        "$ref": "#/components/schemas/telemetry.Config",
+                        "description": "DEPRECATED: Middleware configuration.\nTelemetryConfig contains the OpenTelemetry configuration"
                     },
                     "thv_ca_bundle": {
                         "description": "DEPRECATED: No longer appears to be used.\nThvCABundle is the path to the CA certificate bundle for ToolHive HTTP operations",
                         "type": "string"
                     },
                     "token_exchange_config": {
-                        "$ref": "#/components/schemas/tokenexchange.Config"
+                        "$ref": "#/components/schemas/tokenexchange.Config",
+                        "description": "TokenExchangeConfig contains token exchange configuration for external authentication"
                     },
                     "tools_filter": {
                         "description": "DEPRECATED: Middleware configuration.\nToolsFilter is the list of tools to filter",
@@ -2202,7 +2225,8 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "upstream_swap_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_auth_upstreamswap.Config",
+                        "description": "UpstreamSwapConfig contains configuration for upstream token swap middleware.\nWhen set along with EmbeddedAuthServerConfig, this middleware exchanges ToolHive JWTs\nfor upstream IdP tokens before forwarding requests to the MCP server."
                     },
                     "validating_webhooks": {
                         "description": "ValidatingWebhooks contains the configuration for validating webhook middleware.",
@@ -2224,20 +2248,19 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_runner.ScalingConfig": {
-                "description": "ScalingConfig contains configuration for horizontal scaling of the proxy runner.\nOnly applicable when running in Kubernetes with the ToolHive operator.\nWhen nil, no scaling configuration is applied (single-replica default behavior).",
                 "properties": {
                     "backend_replicas": {
                         "description": "BackendReplicas is the desired StatefulSet replica count for the proxy runner backend.\nWhen nil, replicas are unmanaged (preserving HPA or manual kubectl control).\nWhen set (including 0), the value is an explicit replica count.",
                         "type": "integer"
                     },
                     "session_redis": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.SessionRedisConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_runner.SessionRedisConfig",
+                        "description": "SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.\nPopulated only when MCPServer.spec.sessionStorage.provider == \"redis\".\nThe Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.\n+optional"
                     }
                 },
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_runner.SessionRedisConfig": {
-                "description": "SessionRedis holds non-sensitive Redis connection parameters for distributed session storage.\nPopulated only when MCPServer.spec.sessionStorage.provider == \"redis\".\nThe Redis password is not included — it is injected as env var THV_SESSION_REDIS_PASSWORD.\n+optional",
                 "properties": {
                     "address": {
                         "description": "Address is the Redis server address (host:port).",
@@ -2248,11 +2271,12 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "key_prefix": {
-                        "description": "KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.",
+                        "description": "KeyPrefix is the Redis key prefix of this workload's MCP session records,\nused as-is. Workloads that set the same prefix share sessions. When empty,\nthe proxy runner uses \"thv:proxy:session:{workload:\u003cnamespace\u003e:\u003cname\u003e}:\",\nwhere namespace is the pod's namespace in Kubernetes and empty elsewhere,\nand fails to start if the name is empty or contains ':', '{' or '}', or,\nin Kubernetes, the pod namespace cannot be read. The operator always sets\na prefix scoped to the MCPServer or MCPRemoteProxy.",
                         "type": "string"
                     },
                     "tls": {
-                        "$ref": "#/components/schemas/redisconfig.TLSConfig"
+                        "$ref": "#/components/schemas/redisconfig.TLSConfig",
+                        "description": "TLS enables TLS for session storage and rate limiting. An empty\nconfiguration verifies the Redis server using system roots."
                     }
                 },
                 "type": "object"
@@ -2300,7 +2324,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.FailureReason": {
-                "description": "Reason is a typed failure reason when Status is UpgradeStatusFailed.",
                 "enum": [
                     "registry-unreachable",
                     "digest-missing",
@@ -2346,13 +2369,13 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "severity": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Severity"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Severity",
+                        "description": "Severity is \"error\" or \"warning\"."
                     }
                 },
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.InstallStatus": {
-                "description": "Status is the current installation status.",
                 "enum": [
                     "installed",
                     "pending",
@@ -2366,7 +2389,6 @@ const docTemplate = `{
                 ]
             },
             "github_com_stacklok_toolhive_pkg_skills.InstalledSkill": {
-                "description": "InstalledSkill contains the full installation record.",
                 "properties": {
                     "clients": {
                         "description": "Clients is the list of client identifiers the skill is installed for.\nTODO: Refactor client.ClientApp to a shared package so it can be used here instead of []string.",
@@ -2397,7 +2419,8 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.SkillMetadata"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.SkillMetadata",
+                        "description": "Metadata contains the skill's metadata."
                     },
                     "project_root": {
                         "description": "ProjectRoot is the project root path for project-scoped skills. Empty for user-scoped.",
@@ -2408,10 +2431,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "scope": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Scope"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Scope",
+                        "description": "Scope is the installation scope (user or project)."
                     },
                     "status": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstallStatus"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstallStatus",
+                        "description": "Status is the current installation status."
                     },
                     "tag": {
                         "description": "Tag is the OCI tag (e.g. v1.0.0).",
@@ -2446,7 +2471,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.ProvenanceInfo": {
-                "description": "Provenance is the signer identity the project's lock file records\nfor this skill, when project-scoped and lock-managed.",
                 "properties": {
                     "cert_issuer": {
                         "description": "CertIssuer is the OIDC issuer that authenticated the signer.",
@@ -2484,7 +2508,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.Scope": {
-                "description": "Scope for the installation",
                 "enum": [
                     "user",
                     "project"
@@ -2496,7 +2519,6 @@ const docTemplate = `{
                 ]
             },
             "github_com_stacklok_toolhive_pkg_skills.Severity": {
-                "description": "Severity is \"error\" or \"warning\".",
                 "enum": [
                     "error",
                     "warning"
@@ -2556,13 +2578,16 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_skills.SkillInfo": {
                 "properties": {
                     "installed_skill": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstalledSkill"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstalledSkill",
+                        "description": "InstalledSkill contains the full installation record."
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.SkillMetadata"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.SkillMetadata",
+                        "description": "Metadata contains the skill's metadata."
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.ProvenanceInfo"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.ProvenanceInfo",
+                        "description": "Provenance is the signer identity the project's lock file records\nfor this skill, when project-scoped and lock-managed."
                     },
                     "unsigned": {
                         "description": "Unsigned reports that the lock file records an explicit unsigned\nexception for this skill.",
@@ -2572,7 +2597,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.SkillMetadata": {
-                "description": "Metadata contains the skill's metadata.",
                 "properties": {
                     "author": {
                         "description": "Author is the skill author or maintainer.",
@@ -2612,7 +2636,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "reason": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.FailureReason"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.FailureReason",
+                        "description": "Reason is a typed failure reason for CI and automation."
                     }
                 },
                 "type": "object"
@@ -2713,10 +2738,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "reason": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.FailureReason"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.FailureReason",
+                        "description": "Reason is a typed failure reason when Status is UpgradeStatusFailed."
                     },
                     "status": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.UpgradeStatus"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.UpgradeStatus",
+                        "description": "Status is the outcome of the upgrade attempt."
                     },
                     "trust_anchor_changed": {
                         "description": "TrustAnchorChanged reports that the operation selected a different\nverified provenance or unsigned trust state than the lock recorded.",
@@ -2739,7 +2766,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_skills.UpgradeStatus": {
-                "description": "Status is the outcome of the upgrade attempt.",
                 "enum": [
                     "upgraded",
                     "up-to-date",
@@ -2796,7 +2822,8 @@ const docTemplate = `{
             "github_com_stacklok_toolhive_pkg_webhook.Config": {
                 "properties": {
                     "failure_policy": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_webhook.FailurePolicy"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_webhook.FailurePolicy",
+                        "description": "FailurePolicy determines behavior when the webhook call fails."
                     },
                     "hmac_secret_ref": {
                         "description": "HMACSecretRef is an optional reference to an HMAC secret for payload signing.",
@@ -2811,7 +2838,8 @@ const docTemplate = `{
                         "type": "integer"
                     },
                     "tls_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_webhook.TLSConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_webhook.TLSConfig",
+                        "description": "TLSConfig holds optional TLS configuration (CA bundles, client certs)."
                     },
                     "url": {
                         "description": "URL is the HTTPS endpoint to call.",
@@ -2821,7 +2849,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_webhook.FailurePolicy": {
-                "description": "FailurePolicy determines behavior when the webhook call fails.",
                 "enum": [
                     "fail",
                     "ignore"
@@ -2833,7 +2860,6 @@ const docTemplate = `{
                 ]
             },
             "github_com_stacklok_toolhive_pkg_webhook.TLSConfig": {
-                "description": "TLSConfig holds optional TLS configuration (CA bundles, client certs).",
                 "properties": {
                     "ca_bundle_path": {
                         "description": "CABundlePath is the path to a CA certificate bundle for server verification.",
@@ -2855,21 +2881,22 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_workloads_upgrade.CheckResult": {
-                "description": "Result is the upgrade-check outcome for the workload. It carries only\nmetadata (status, image references, drift) and never secret values.",
                 "properties": {
                     "candidate_image": {
                         "description": "CandidateImage is the image reference the registry currently reports.",
                         "type": "string"
                     },
                     "config_drift": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.ConfigDrift"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.ConfigDrift",
+                        "description": "ConfigDrift describes posture differences (transport, permission profile)\nbetween the workload and the candidate registry entry."
                     },
                     "current_image": {
                         "description": "CurrentImage is the image reference the workload is currently running.",
                         "type": "string"
                     },
                     "env_var_drift": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.EnvVarDrift"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.EnvVarDrift",
+                        "description": "EnvVarDrift describes environment variables the candidate registry entry\ndeclares that differ from the workload's current configuration."
                     },
                     "reason": {
                         "description": "Reason provides additional context, primarily for StatusUnknown.",
@@ -2880,7 +2907,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "status": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.UpgradeStatus"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.UpgradeStatus",
+                        "description": "Status is the upgrade status for the workload."
                     },
                     "workload_name": {
                         "description": "WorkloadName is the name of the workload that was checked.",
@@ -2890,19 +2918,19 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_workloads_upgrade.ConfigDrift": {
-                "description": "ConfigDrift describes posture differences (transport, permission profile)\nbetween the workload and the candidate registry entry.",
                 "properties": {
                     "permission_profile": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.StringChange"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.StringChange",
+                        "description": "PermissionProfile is set when the candidate's permission profile differs\nfrom the workload's current profile."
                     },
                     "transport": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.StringChange"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.StringChange",
+                        "description": "Transport is set when the candidate's transport differs from the\nworkload's current transport."
                     }
                 },
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_workloads_upgrade.EnvVarDrift": {
-                "description": "EnvVarDrift describes environment variables the candidate registry entry\ndeclares that differ from the workload's current configuration.",
                 "properties": {
                     "added": {
                         "description": "Added lists environment variables the candidate declares that the\nworkload does not currently supply (via plain env vars or secrets).",
@@ -2949,7 +2977,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_workloads_upgrade.StringChange": {
-                "description": "PermissionProfile is set when the candidate's permission profile differs\nfrom the workload's current profile.",
                 "properties": {
                     "from": {
                         "type": "string"
@@ -2961,7 +2988,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "github_com_stacklok_toolhive_pkg_workloads_upgrade.UpgradeStatus": {
-                "description": "Status is the upgrade status for the workload.",
                 "enum": [
                     "up-to-date",
                     "upgrade-available",
@@ -2979,7 +3005,6 @@ const docTemplate = `{
                 ]
             },
             "ignore.Config": {
-                "description": "IgnoreConfig contains configuration for ignore processing",
                 "properties": {
                     "loadGlobal": {
                         "description": "Whether to load global ignore patterns",
@@ -2993,7 +3018,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "instructions.Config": {
-                "description": "Instructions sets the instructions clients receive in the server's\ninitialize and server/discover results.",
                 "properties": {
                     "mode": {
                         "description": "Mode says how value combines with the instructions the server returns.\nreplace returns value alone. append returns the server's instructions,\na blank line, and value. prepend returns value, a blank line, and the\nserver's instructions. When the server returns no instructions, every\nmode returns value alone.\n+kubebuilder:validation:Enum=replace;append;prepend\n+kubebuilder:default=append\n+optional",
@@ -3062,7 +3086,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "type": {
-                        "$ref": "#/components/schemas/model.ArgumentType"
+                        "$ref": "#/components/schemas/model.ArgumentType",
+                        "example": "positional"
                     },
                     "value": {
                         "type": "string"
@@ -3085,7 +3110,6 @@ const docTemplate = `{
                     "positional",
                     "named"
                 ],
-                "example": "positional",
                 "type": "string",
                 "x-enum-varnames": [
                     "ArgumentTypePositional",
@@ -3264,7 +3288,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "transport": {
-                        "$ref": "#/components/schemas/model.Transport"
+                        "$ref": "#/components/schemas/model.Transport",
+                        "description": "Transport is required and specifies the transport protocol configuration"
                     },
                     "version": {
                         "description": "Version is the package version (required for npm, pypi, nuget; optional for mcpb; not used by oci where version is in the identifier)",
@@ -3299,7 +3324,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "model.Transport": {
-                "description": "Transport is required and specifies the transport protocol configuration",
                 "properties": {
                     "headers": {
                         "items": {
@@ -3326,7 +3350,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "permissions.InboundNetworkPermissions": {
-                "description": "Inbound defines inbound network permissions",
                 "properties": {
                     "allow_host": {
                         "description": "AllowHost is a list of allowed hosts for inbound connections",
@@ -3340,23 +3363,23 @@ const docTemplate = `{
                 "type": "object"
             },
             "permissions.NetworkPermissions": {
-                "description": "Network defines network permissions",
                 "properties": {
                     "inbound": {
-                        "$ref": "#/components/schemas/permissions.InboundNetworkPermissions"
+                        "$ref": "#/components/schemas/permissions.InboundNetworkPermissions",
+                        "description": "Inbound defines inbound network permissions"
                     },
                     "mode": {
                         "description": "Mode specifies the network mode for the container (e.g., \"host\", \"bridge\", \"none\")\nWhen empty, the default container runtime network mode is used",
                         "type": "string"
                     },
                     "outbound": {
-                        "$ref": "#/components/schemas/permissions.OutboundNetworkPermissions"
+                        "$ref": "#/components/schemas/permissions.OutboundNetworkPermissions",
+                        "description": "Outbound defines outbound network permissions"
                     }
                 },
                 "type": "object"
             },
             "permissions.OutboundNetworkPermissions": {
-                "description": "Outbound defines outbound network permissions",
                 "properties": {
                     "allow_host": {
                         "description": "AllowHost is a list of allowed hosts",
@@ -3382,14 +3405,14 @@ const docTemplate = `{
                 "type": "object"
             },
             "permissions.Profile": {
-                "description": "Permission profile to apply",
                 "properties": {
                     "name": {
                         "description": "Name is the name of the profile",
                         "type": "string"
                     },
                     "network": {
-                        "$ref": "#/components/schemas/permissions.NetworkPermissions"
+                        "$ref": "#/components/schemas/permissions.NetworkPermissions",
+                        "description": "Network defines network permissions"
                     },
                     "privileged": {
                         "description": "Privileged indicates whether the container should run in privileged mode\nWhen true, the container has access to all host devices and capabilities\nUse with extreme caution as this removes most security isolation",
@@ -3415,7 +3438,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "pkg_api_v1.RegistryType": {
-                "description": "Type of registry (file, url, or default)",
                 "enum": [
                     "file",
                     "url",
@@ -3431,7 +3453,6 @@ const docTemplate = `{
                 ]
             },
             "pkg_api_v1.UpdateRegistryAuthRequest": {
-                "description": "OAuth authentication configuration (optional)",
                 "properties": {
                     "audience": {
                         "description": "OAuth audience (optional)",
@@ -3468,7 +3489,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "auth": {
-                        "$ref": "#/components/schemas/pkg_api_v1.UpdateRegistryAuthRequest"
+                        "$ref": "#/components/schemas/pkg_api_v1.UpdateRegistryAuthRequest",
+                        "description": "OAuth authentication configuration (optional)"
                     },
                     "local_path": {
                         "description": "Local registry file path",
@@ -3602,7 +3624,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "name": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp",
+                        "description": "Name is the type of the client to register."
                     }
                 },
                 "type": "object"
@@ -3618,7 +3641,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "name": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_client.ClientApp",
+                        "description": "Name is the type of the client that was registered."
                     }
                 },
                 "type": "object"
@@ -3645,7 +3669,7 @@ const docTemplate = `{
                 "description": "Request to create a new workload",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker or Podman gateway addresses\n(all daemon bridge gateways, host.docker.internal, gateway.docker.internal,\nand host.containers.internal), and to stop refusing the host's own interface\naddresses, which the permission profile then decides about. These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -3672,7 +3696,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "header_forward": {
-                        "$ref": "#/components/schemas/pkg_api_v1.headerForwardConfig"
+                        "$ref": "#/components/schemas/pkg_api_v1.headerForwardConfig",
+                        "description": "HeaderForward configures headers to inject into requests to remote MCP servers.\nUse this to add custom headers like X-Tenant-ID or correlation IDs."
                     },
                     "headers": {
                         "items": {
@@ -3705,10 +3730,12 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/pkg_api_v1.remoteOAuthConfig"
                     },
                     "oidc": {
-                        "$ref": "#/components/schemas/pkg_api_v1.oidcOptions"
+                        "$ref": "#/components/schemas/pkg_api_v1.oidcOptions",
+                        "description": "OIDC configuration options"
                     },
                     "permission_profile": {
-                        "$ref": "#/components/schemas/permissions.Profile"
+                        "$ref": "#/components/schemas/permissions.Profile",
+                        "description": "Permission profile to apply"
                     },
                     "proxy_mode": {
                         "description": "Proxy mode to use",
@@ -3732,7 +3759,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "runtime_config": {
-                        "$ref": "#/components/schemas/templates.RuntimeConfig"
+                        "$ref": "#/components/schemas/templates.RuntimeConfig",
+                        "description": "RuntimeConfig is accepted on create/update when image is a protocol\nURI such as go://, npx://, or uvx://. GET responses may include\nruntime_config for existing workloads; on update it may be sent back\nunchanged even with a built/non-protocol image, as long as it exactly\nmatches the persisted config and the image and URL are unchanged - it\nis then preserved rather than applied to a rebuild. Any other\nruntime_config on a non-protocol image is rejected."
                     },
                     "secrets": {
                         "description": "Secret parameters to inject",
@@ -3834,7 +3862,8 @@ const docTemplate = `{
                 "description": "Response containing registry details",
                 "properties": {
                     "auth_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig",
+                        "description": "AuthConfig contains the non-secret OAuth configuration when auth is configured.\nNil when auth_status is \"none\"."
                     },
                     "auth_status": {
                         "description": "AuthStatus is one of: \"none\", \"configured\", \"authenticated\".\nIntentionally omits omitempty — see registryInfo for rationale.",
@@ -3853,7 +3882,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "registry": {
-                        "$ref": "#/components/schemas/registry.Registry"
+                        "$ref": "#/components/schemas/registry.Registry",
+                        "description": "Full registry data"
                     },
                     "server_count": {
                         "description": "Number of servers in the registry",
@@ -3864,7 +3894,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "type": {
-                        "$ref": "#/components/schemas/pkg_api_v1.RegistryType"
+                        "$ref": "#/components/schemas/pkg_api_v1.RegistryType",
+                        "description": "Type of registry (file, url, or default)"
                     },
                     "version": {
                         "description": "Version of the registry schema",
@@ -3877,7 +3908,8 @@ const docTemplate = `{
                 "description": "Response containing secrets provider details",
                 "properties": {
                     "capabilities": {
-                        "$ref": "#/components/schemas/pkg_api_v1.providerCapabilitiesResponse"
+                        "$ref": "#/components/schemas/pkg_api_v1.providerCapabilitiesResponse",
+                        "description": "Capabilities of the secrets provider"
                     },
                     "name": {
                         "description": "Name of the secrets provider",
@@ -3898,10 +3930,12 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "remote_server": {
-                        "$ref": "#/components/schemas/registry.RemoteServerMetadata"
+                        "$ref": "#/components/schemas/registry.RemoteServerMetadata",
+                        "description": "Remote server details (if it's a remote server)"
                     },
                     "server": {
-                        "$ref": "#/components/schemas/registry.ImageMetadata"
+                        "$ref": "#/components/schemas/registry.ImageMetadata",
+                        "description": "Container server details (if it's a container server)"
                     }
                 },
                 "type": "object"
@@ -3920,7 +3954,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "pkg_api_v1.headerForwardConfig": {
-                "description": "HeaderForward configures headers to inject into requests to remote MCP servers.\nUse this to add custom headers like X-Tenant-ID or correlation IDs.",
+                "description": "Configuration for injecting headers into requests to remote MCP servers",
                 "properties": {
                     "add_headers_from_secret": {
                         "additionalProperties": {
@@ -3975,7 +4009,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "scope": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.Scope"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.Scope",
+                        "description": "Scope for the installation"
                     },
                     "version": {
                         "description": "Version to install (empty means latest)",
@@ -3988,10 +4023,12 @@ const docTemplate = `{
                 "description": "Response after successfully installing a plugin",
                 "properties": {
                     "plugin": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstalledPlugin"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.InstalledPlugin",
+                        "description": "The installed plugin"
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ProvenanceInfo"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_plugins.ProvenanceInfo",
+                        "description": "The signer identity trust-on-first-use pinned for this install, when\nthe artifact was verified. Omitted for unsigned or non-lock-managed\ninstalls."
                     },
                     "unsigned": {
                         "description": "Whether the install was recorded as an explicit unsigned exception.",
@@ -4016,7 +4053,7 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "force": {
-                        "description": "Force allows overwriting unmanaged skill directories",
+                        "description": "Force allows overwriting unmanaged skill directories and replacing a\nskill installed from a different source",
                         "type": "boolean"
                     },
                     "group": {
@@ -4036,7 +4073,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "scope": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Scope"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.Scope",
+                        "description": "Scope for the installation"
                     },
                     "version": {
                         "description": "Version to install (empty means latest)",
@@ -4049,10 +4087,12 @@ const docTemplate = `{
                 "description": "Response after successfully installing a skill",
                 "properties": {
                     "provenance": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.ProvenanceInfo"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.ProvenanceInfo",
+                        "description": "The signer identity trust-on-first-use pinned for this install, when\nthe artifact was verified. Omitted for unsigned or non-lock-managed\ninstalls."
                     },
                     "skill": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstalledSkill"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_skills.InstalledSkill",
+                        "description": "The installed skill"
                     },
                     "unsigned": {
                         "description": "Whether the install was recorded as an explicit unsigned exception.",
@@ -4098,7 +4138,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "pkg_api_v1.oidcOptions": {
-                "description": "OIDC configuration options",
+                "description": "OIDC configuration for workload authentication",
                 "properties": {
                     "audience": {
                         "description": "Expected audience",
@@ -4136,7 +4176,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "pkg_api_v1.paginationV01Metadata": {
-                "description": "Metadata contains pagination information",
                 "properties": {
                     "limit": {
                         "description": "Limit is the maximum number of items per page",
@@ -4185,7 +4224,8 @@ const docTemplate = `{
                 "description": "Paginated list of plugins from the registry",
                 "properties": {
                     "metadata": {
-                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata"
+                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata",
+                        "description": "Metadata contains pagination information"
                     },
                     "plugins": {
                         "description": "Plugins is the list of plugins on the current page",
@@ -4199,7 +4239,7 @@ const docTemplate = `{
                 "type": "object"
             },
             "pkg_api_v1.providerCapabilitiesResponse": {
-                "description": "Capabilities of the secrets provider",
+                "description": "Capabilities of a secrets provider",
                 "properties": {
                     "can_cleanup": {
                         "description": "Whether the provider can cleanup all secrets",
@@ -4289,7 +4329,8 @@ const docTemplate = `{
                 "description": "Basic information about a registry",
                 "properties": {
                     "auth_config": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_registry.OAuthPublicConfig",
+                        "description": "AuthConfig contains the non-secret OAuth configuration when auth is configured.\nNil when auth_status is \"none\"."
                     },
                     "auth_status": {
                         "description": "AuthStatus is one of: \"none\", \"configured\", \"authenticated\".\nIntentionally omits omitempty so clients always receive the field,\neven when the value is \"none\" (the zero-value equivalent).",
@@ -4316,7 +4357,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "type": {
-                        "$ref": "#/components/schemas/pkg_api_v1.RegistryType"
+                        "$ref": "#/components/schemas/pkg_api_v1.RegistryType",
+                        "description": "Type of registry (file, url, or default)"
                     },
                     "version": {
                         "description": "Version of the registry schema",
@@ -4347,7 +4389,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "bearer_token": {
-                        "$ref": "#/components/schemas/secrets.SecretParameter"
+                        "$ref": "#/components/schemas/secrets.SecretParameter",
+                        "description": "Bearer token for authentication (alternative to OAuth)"
                     },
                     "callback_port": {
                         "description": "Specific port for OAuth callback server",
@@ -4416,7 +4459,8 @@ const docTemplate = `{
                 "description": "Paginated list of servers from the registry",
                 "properties": {
                     "metadata": {
-                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata"
+                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata",
+                        "description": "Metadata contains pagination information"
                     },
                     "servers": {
                         "description": "Servers is the list of servers on the current page",
@@ -4475,7 +4519,8 @@ const docTemplate = `{
                 "description": "Paginated list of skills from the registry",
                 "properties": {
                     "metadata": {
-                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata"
+                        "$ref": "#/components/schemas/pkg_api_v1.paginationV01Metadata",
+                        "description": "Metadata contains pagination information"
                     },
                     "skills": {
                         "description": "Skills is the list of skills on the current page",
@@ -4582,7 +4627,7 @@ const docTemplate = `{
                 "description": "Request to update an existing workload (name cannot be changed)",
                 "properties": {
                     "allow_docker_gateway": {
-                        "description": "Whether to permit outbound connections to Docker gateway addresses\n(all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.",
+                        "description": "Whether to permit outbound connections to Docker or Podman gateway addresses\n(all daemon bridge gateways, host.docker.internal, gateway.docker.internal,\nand host.containers.internal), and to stop refusing the host's own interface\naddresses, which the permission profile then decides about. These are\nblocked by default in the egress proxy even when network isolation is on.\nOnly applicable to Docker and Podman deployments with network isolation enabled.\nGateways are snapshotted at deployment; redeploy to include bridges created later.\nAlso lets a profile that allows any host, and hosts matched by a wildcard\nallow_host entry, reach other containers on the runtime's bridge networks.",
                         "type": "boolean"
                     },
                     "authz_config": {
@@ -4609,7 +4654,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "header_forward": {
-                        "$ref": "#/components/schemas/pkg_api_v1.headerForwardConfig"
+                        "$ref": "#/components/schemas/pkg_api_v1.headerForwardConfig",
+                        "description": "HeaderForward configures headers to inject into requests to remote MCP servers.\nUse this to add custom headers like X-Tenant-ID or correlation IDs."
                     },
                     "headers": {
                         "items": {
@@ -4638,10 +4684,12 @@ const docTemplate = `{
                         "$ref": "#/components/schemas/pkg_api_v1.remoteOAuthConfig"
                     },
                     "oidc": {
-                        "$ref": "#/components/schemas/pkg_api_v1.oidcOptions"
+                        "$ref": "#/components/schemas/pkg_api_v1.oidcOptions",
+                        "description": "OIDC configuration options"
                     },
                     "permission_profile": {
-                        "$ref": "#/components/schemas/permissions.Profile"
+                        "$ref": "#/components/schemas/permissions.Profile",
+                        "description": "Permission profile to apply"
                     },
                     "proxy_mode": {
                         "description": "Proxy mode to use",
@@ -4661,7 +4709,8 @@ const docTemplate = `{
                         "type": "boolean"
                     },
                     "runtime_config": {
-                        "$ref": "#/components/schemas/templates.RuntimeConfig"
+                        "$ref": "#/components/schemas/templates.RuntimeConfig",
+                        "description": "RuntimeConfig is accepted on create/update when image is a protocol\nURI such as go://, npx://, or uvx://. GET responses may include\nruntime_config for existing workloads; on update it may be sent back\nunchanged even with a built/non-protocol image, as long as it exactly\nmatches the persisted config and the image and URL are unchanged - it\nis then preserved rather than applied to a rebuild. Any other\nruntime_config on a non-protocol image is rejected."
                     },
                     "secrets": {
                         "description": "Secret parameters to inject",
@@ -4755,7 +4804,8 @@ const docTemplate = `{
                 "description": "Result of checking a single workload for an available upgrade",
                 "properties": {
                     "result": {
-                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.CheckResult"
+                        "$ref": "#/components/schemas/github_com_stacklok_toolhive_pkg_workloads_upgrade.CheckResult",
+                        "description": "Result is the upgrade-check outcome for the workload. It carries only\nmetadata (status, image references, drift) and never secret values."
                     }
                 },
                 "type": "object"
@@ -4939,7 +4989,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "redisconfig.TLSConfig": {
-                "description": "TLS enables TLS for session storage and rate limiting. An empty\nconfiguration verifies the Redis server using system roots.",
                 "properties": {
                     "caCertFile": {
                         "description": "CACertFile is the path to a PEM-encoded CA bundle. When configured, this\nbundle replaces the system roots used to verify the Redis server.\n+optional",
@@ -5038,7 +5087,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.ImageMetadata": {
-                "description": "Container server details (if it's a container server)",
                 "properties": {
                     "args": {
                         "description": "Args are the default command-line arguments to pass to the MCP server container.\nThese arguments will be used only if no command-line arguments are provided by the user.\nIf the user provides arguments, they will override these defaults.",
@@ -5078,7 +5126,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/registry.Metadata"
+                        "$ref": "#/components/schemas/registry.Metadata",
+                        "description": "Metadata contains additional information about the server such as popularity metrics"
                     },
                     "name": {
                         "description": "Name is the identifier for the MCP server, used when referencing the server in commands\nIf not provided, it will be auto-generated from the registry key",
@@ -5089,10 +5138,12 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "permissions": {
-                        "$ref": "#/components/schemas/permissions.Profile"
+                        "$ref": "#/components/schemas/permissions.Profile",
+                        "description": "Permissions defines the security profile and access permissions for the server"
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/registry.Provenance"
+                        "$ref": "#/components/schemas/registry.Provenance",
+                        "description": "Provenance contains verification and signing metadata"
                     },
                     "proxy_port": {
                         "description": "ProxyPort is the port for the HTTP proxy to listen on (host port)\nIf not specified, a random available port will be assigned",
@@ -5146,7 +5197,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.KubernetesMetadata": {
-                "description": "Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.\nThis field is optional and only populated when:\n- The server is served from ToolHive Registry Server\n- The server was auto-discovered from a Kubernetes deployment\n- The Kubernetes resource has the required registry annotations",
                 "properties": {
                     "image": {
                         "description": "Image is the container image used by the Kubernetes workload (applicable to MCPServer)",
@@ -5176,10 +5226,10 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.Metadata": {
-                "description": "Metadata contains additional information about the server such as popularity metrics",
                 "properties": {
                     "kubernetes": {
-                        "$ref": "#/components/schemas/registry.KubernetesMetadata"
+                        "$ref": "#/components/schemas/registry.KubernetesMetadata",
+                        "description": "Kubernetes contains Kubernetes-specific metadata when the MCP server is deployed in a cluster.\nThis field is optional and only populated when:\n- The server is served from ToolHive Registry Server\n- The server was auto-discovered from a Kubernetes deployment\n- The Kubernetes resource has the required registry annotations"
                     },
                     "last_updated": {
                         "description": "LastUpdated is the timestamp when the server was last updated, in RFC3339 format",
@@ -5193,7 +5243,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.OAuthConfig": {
-                "description": "OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server\nUsed with the thv proxy command's --remote-auth flags",
                 "properties": {
                     "authorize_url": {
                         "description": "AuthorizeURL is the OAuth authorization endpoint URL\nUsed for non-OIDC OAuth flows when issuer is not provided",
@@ -5286,10 +5335,12 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/registry.Provenance"
+                        "$ref": "#/components/schemas/registry.Provenance",
+                        "description": "Provenance contains the expected certificate identity and attestation\nconstraints for the plugin artifact."
                     },
                     "repository": {
-                        "$ref": "#/components/schemas/registry.SkillRepository"
+                        "$ref": "#/components/schemas/registry.SkillRepository",
+                        "description": "Repository is the source repository of the plugin."
                     },
                     "status": {
                         "description": "Status is the status of the plugin.\nCan be one of \"active\", \"deprecated\", or \"archived\".",
@@ -5307,7 +5358,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.Provenance": {
-                "description": "Provenance is the expected signer identity for this skill, checked on\nfirst install instead of trust-on-first-use. Absent means unconstrained\n— most catalog entries won't have this for a while, and that must not\nbreak installs; it's an opt-in tightening per entry, not a requirement.\n\nEach field constrains independently, and an empty string leaves that\ndimension unconstrained. Attestation is the exception: setting it at\nall, even to an empty struct, requires the artifact to be attested, so\nverification fails against a signature carrying no statement. Its own\nPredicateType and Predicate then follow the usual rule and constrain\nonly when set. Predicate must be a JSON object; anything else can never\nmatch, and Validate rejects it rather than letting it through as a\nconstraint that silently fails every artifact.",
                 "properties": {
                     "attestation": {
                         "$ref": "#/components/schemas/registry.VerifiedAttestation"
@@ -5334,7 +5384,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.Registry": {
-                "description": "Full registry data",
                 "properties": {
                     "groups": {
                         "description": "Groups is a slice of group definitions containing related MCP servers",
@@ -5370,7 +5419,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.RemoteServerMetadata": {
-                "description": "Remote server details (if it's a remote server)",
                 "properties": {
                     "custom_metadata": {
                         "additionalProperties": {},
@@ -5398,14 +5446,16 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "metadata": {
-                        "$ref": "#/components/schemas/registry.Metadata"
+                        "$ref": "#/components/schemas/registry.Metadata",
+                        "description": "Metadata contains additional information about the server such as popularity metrics"
                     },
                     "name": {
                         "description": "Name is the identifier for the MCP server, used when referencing the server in commands\nIf not provided, it will be auto-generated from the registry key",
                         "type": "string"
                     },
                     "oauth_config": {
-                        "$ref": "#/components/schemas/registry.OAuthConfig"
+                        "$ref": "#/components/schemas/registry.OAuthConfig",
+                        "description": "OAuthConfig provides OAuth/OIDC configuration for authentication to the remote server\nUsed with the thv proxy command's --remote-auth flags"
                     },
                     "overview": {
                         "description": "Overview is a longer Markdown-formatted description for web display.\nUnlike the Description field (limited to 500 chars), this supports\nfull Markdown and is intended for rich rendering on catalog pages.",
@@ -5519,10 +5569,12 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "provenance": {
-                        "$ref": "#/components/schemas/registry.Provenance"
+                        "$ref": "#/components/schemas/registry.Provenance",
+                        "description": "Provenance is the expected signer identity for this skill, checked on\nfirst install instead of trust-on-first-use. Absent means unconstrained\n— most catalog entries won't have this for a while, and that must not\nbreak installs; it's an opt-in tightening per entry, not a requirement.\n\nEach field constrains independently, and an empty string leaves that\ndimension unconstrained. Attestation is the exception: setting it at\nall, even to an empty struct, requires the artifact to be attested, so\nverification fails against a signature carrying no statement. Its own\nPredicateType and Predicate then follow the usual rule and constrain\nonly when set. Predicate must be a JSON object; anything else can never\nmatch, and Validate rejects it rather than letting it through as a\nconstraint that silently fails every artifact."
                     },
                     "repository": {
-                        "$ref": "#/components/schemas/registry.SkillRepository"
+                        "$ref": "#/components/schemas/registry.SkillRepository",
+                        "description": "Repository is the source repository of the skill."
                     },
                     "status": {
                         "description": "Status is the status of the skill.\nCan be one of \"active\", \"deprecated\", or \"archived\".",
@@ -5598,7 +5650,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "registry.SkillRepository": {
-                "description": "Repository is the source repository of the skill.",
                 "properties": {
                     "type": {
                         "description": "Type is the type of the repository.",
@@ -5621,7 +5672,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "remote.Config": {
-                "description": "RemoteAuthConfig contains OAuth configuration for remote MCP servers",
                 "properties": {
                     "authorize_url": {
                         "type": "string"
@@ -5726,7 +5776,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "secrets.SecretParameter": {
-                "description": "Bearer token for authentication (alternative to OAuth)",
                 "properties": {
                     "name": {
                         "type": "string"
@@ -5738,7 +5787,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "storage.ACLUserRunConfig": {
-                "description": "ACLUserConfig contains ACL user authentication configuration.\nA nil value is a valid no-auth configuration: the store connects without\ncredentials. A populated block whose password resolves to empty is a\nmisconfiguration (mis-keyed or unsynced secret) and is rejected rather\nthan silently downgraded to an unauthenticated connection.",
                 "properties": {
                     "password_env_var": {
                         "description": "PasswordEnvVar is the environment variable containing the Redis password.",
@@ -5752,10 +5800,10 @@ const docTemplate = `{
                 "type": "object"
             },
             "storage.RedisRunConfig": {
-                "description": "RedisConfig is the Redis-specific configuration when Type is \"redis\".",
                 "properties": {
                     "acl_user_config": {
-                        "$ref": "#/components/schemas/storage.ACLUserRunConfig"
+                        "$ref": "#/components/schemas/storage.ACLUserRunConfig",
+                        "description": "ACLUserConfig contains ACL user authentication configuration.\nA nil value is a valid no-auth configuration: the store connects without\ncredentials. A populated block whose password resolves to empty is a\nmisconfiguration (mis-keyed or unsynced secret) and is rejected rather\nthan silently downgraded to an unauthenticated connection."
                     },
                     "addr": {
                         "description": "Addr is the Redis server address (host:port). Required for standalone and cluster modes.\nMutually exclusive with SentinelConfig.",
@@ -5782,13 +5830,16 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "sentinel_config": {
-                        "$ref": "#/components/schemas/storage.SentinelRunConfig"
+                        "$ref": "#/components/schemas/storage.SentinelRunConfig",
+                        "description": "SentinelConfig contains Sentinel-specific configuration.\nMutually exclusive with Addr."
                     },
                     "sentinel_tls": {
-                        "$ref": "#/components/schemas/storage.RedisTLSRunConfig"
+                        "$ref": "#/components/schemas/storage.RedisTLSRunConfig",
+                        "description": "SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set."
                     },
                     "tls": {
-                        "$ref": "#/components/schemas/storage.RedisTLSRunConfig"
+                        "$ref": "#/components/schemas/storage.RedisTLSRunConfig",
+                        "description": "TLS configures TLS for Redis/Valkey master or cluster node connections."
                     },
                     "write_timeout": {
                         "description": "WriteTimeout is the timeout for write operations (e.g., \"3s\").",
@@ -5798,7 +5849,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "storage.RedisTLSRunConfig": {
-                "description": "SentinelTLS configures TLS for Sentinel connections. Only applies when SentinelConfig is set.",
                 "properties": {
                     "ca_cert_file": {
                         "description": "CACertFile is the path to a PEM-encoded CA certificate file.",
@@ -5812,14 +5862,14 @@ const docTemplate = `{
                 "type": "object"
             },
             "storage.RunConfig": {
-                "description": "Storage configures the storage backend for the auth server.\nIf nil, defaults to in-memory storage.",
                 "properties": {
                     "max_dcr_clients": {
                         "description": "MaxDCRClients caps the number of live clients created by\n/oauth/register. At the cap, registration fails with HTTP 503 until a\nclient expires; no existing client is evicted. If omitted, defaults to\n10000; 0 means unlimited, and a negative value is rejected. On Redis the\ncount is shared by every replica.\n\nSizing: a client never used for a token exchange lives 24 hours, so a\ncaller registering at the full rate keeps up to rate x replicas x 86400\nunused clients alive. At the default rate of 1/s that is about 86400 per\nreplica: one replica fills the default cap in about 2.8 hours, and new\nregistrations then get 503 for up to 24 hours after the traffic stops.\nA client promoted by a token exchange holds its slot for 30 days. The\noperator sets it from the embedded auth server's storage.maxDCRClients.",
                         "type": "integer"
                     },
                     "redis_config": {
-                        "$ref": "#/components/schemas/storage.RedisRunConfig"
+                        "$ref": "#/components/schemas/storage.RedisRunConfig",
+                        "description": "RedisConfig is the Redis-specific configuration when Type is \"redis\"."
                     },
                     "type": {
                         "description": "Type specifies the storage backend type. Defaults to \"memory\".",
@@ -5829,7 +5879,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "storage.SentinelRunConfig": {
-                "description": "SentinelConfig contains Sentinel-specific configuration.\nMutually exclusive with Addr.",
                 "properties": {
                     "db": {
                         "description": "DB is the Redis database number (default: 0).",
@@ -5851,7 +5900,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "telemetry.Config": {
-                "description": "DEPRECATED: Middleware configuration.\nTelemetryConfig contains the OpenTelemetry configuration",
                 "properties": {
                     "caCertPath": {
                         "description": "CACertPath is the file path to a CA certificate bundle for the OTLP endpoint.\nWhen set, the OTLP exporters use this CA to verify the collector's TLS certificate\ninstead of relying solely on the system CA pool.\n+optional",
@@ -5927,7 +5975,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "templates.RuntimeConfig": {
-                "description": "RuntimeConfig allows overriding the default runtime configuration\nfor this specific workload (base images and packages)",
                 "properties": {
                     "additional_packages": {
                         "description": "AdditionalPackages lists extra packages to install in the builder and\nruntime stages.\nExamples for Alpine: [\"git\", \"make\", \"gcc\"]\nExamples for Debian: [\"git\", \"build-essential\"]",
@@ -5960,7 +6007,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "tokenexchange.Config": {
-                "description": "TokenExchangeConfig contains token exchange configuration for external authentication",
                 "properties": {
                     "audience": {
                         "description": "Audience is the target audience for the exchanged token",
@@ -6002,7 +6048,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "tokenexchange.JWTBearerClaimMatch": {
-                "description": "TenantClaim names this server's tenant at a shared agent platform. A WAG\nmust carry it as a JSON string exactly equal to Value (case-sensitive, no\ntrimming; arrays and non-strings never match) before any binding is\nevaluated. Only for accepted_assertion_types of exactly [wag]. A policy\nthat lists wag sets exactly one of TenantClaim and SingleTenantIssuer.",
                 "properties": {
                     "name": {
                         "type": "string"
@@ -6014,7 +6059,6 @@ const docTemplate = `{
                 "type": "object"
             },
             "tokenexchange.JWTBearerGrantPolicy": {
-                "description": "JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.\nIt accepts assertions from this issuer without client authentication and\nlimits their maximum age, subjects, and RFC 8707 resources. It is\nindependent from RFC 8693 delegation policy.\n\nThis legacy field is deprecated; configure RFC 7523 policy under\ninbound_grants.jwt_bearer.issuer_policies.",
                 "properties": {
                     "accepted_assertion_types": {
                         "description": "AcceptedAssertionTypes selects which assertion form(s) this issuer's\njwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag\n(the behavior before this field existed). Set {id_jag} to restrict an IdP\nissuer to Cross-App-Access grants so its other signed JWTs cannot be\nredeemed on the credential-free plain path; set {jwt_bearer} to refuse\nID-JAG. Listing id_jag explicitly requires this AS's issuer to be\naccepted: AcceptedAudiences, when set, must include it, and when empty\nthe issuer must not also be an allowed audience. wag is opt-in only and\nnever part of the default; listing it triggers the same issuer-audience\nrule, and listing it together with jwt_bearer requires an empty\nAcceptedAudiences. SubjectBindings are shared by all forms; claim bindings require\naccepted_assertion_types of exactly [wag]. A policy that lists wag must set\nexactly one of TenantClaim and SingleTenantIssuer. See\ndocs/arch/17-token-exchange-delegation.md.",
@@ -6052,7 +6096,8 @@ const docTemplate = `{
                         "uniqueItems": false
                     },
                     "tenant_claim": {
-                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch",
+                        "description": "TenantClaim names this server's tenant at a shared agent platform. A WAG\nmust carry it as a JSON string exactly equal to Value (case-sensitive, no\ntrimming; arrays and non-strings never match) before any binding is\nevaluated. Only for accepted_assertion_types of exactly [wag]. A policy\nthat lists wag sets exactly one of TenantClaim and SingleTenantIssuer."
                     }
                 },
                 "type": "object"
@@ -6068,6 +6113,14 @@ const docTemplate = `{
                     },
                     "claim": {
                         "$ref": "#/components/schemas/tokenexchange.JWTBearerClaimMatch"
+                    },
+                    "scopes": {
+                        "description": "Scopes are the scopes this binding may grant for each of its\nAllowedResources. Only a policy whose accepted_assertion_types is\nexactly [wag] may set it. Every value must be in scopes_supported.",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "uniqueItems": false
                     },
                     "subject": {
                         "type": "string"
@@ -6130,7 +6183,8 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "jwt_bearer_grant": {
-                        "$ref": "#/components/schemas/tokenexchange.JWTBearerGrantPolicy"
+                        "$ref": "#/components/schemas/tokenexchange.JWTBearerGrantPolicy",
+                        "description": "JWTBearerGrant optionally enables the plain RFC 7523 JWT-bearer grant.\nIt accepts assertions from this issuer without client authentication and\nlimits their maximum age, subjects, and RFC 8707 resources. It is\nindependent from RFC 8693 delegation policy.\n\nThis legacy field is deprecated; configure RFC 7523 policy under\ninbound_grants.jwt_bearer.issuer_policies."
                     },
                     "name": {
                         "description": "Name optionally identifies this trust declaration for canonical issuer_ref references.",
@@ -6153,14 +6207,14 @@ const docTemplate = `{
                 "type": "object"
             },
             "types.RateLimitBucket": {
-                "description": "PerUser token bucket configuration for this tool.\n+optional",
                 "properties": {
                     "maxTokens": {
                         "description": "MaxTokens is the maximum number of tokens (bucket capacity).\nThis is also the burst size: the maximum number of requests that can be served\ninstantaneously before the bucket is depleted.\n+kubebuilder:validation:Required\n+kubebuilder:validation:Minimum=1\n+kubebuilder:validation:Maximum=2147483647",
                         "type": "integer"
                     },
                     "refillPeriod": {
-                        "$ref": "#/components/schemas/v1.Duration"
+                        "$ref": "#/components/schemas/v1.Duration",
+                        "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required\n+kubebuilder:validation:Type=string\n+kubebuilder:validation:Pattern=` + "`" + `^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$` + "`" + `\n+kubebuilder:validation:XValidation:rule=\"duration(self) \u003e duration('0s')\",message=\"refillPeriod must be a positive duration\""
                     }
                 },
                 "type": "object"
@@ -6172,16 +6226,17 @@ const docTemplate = `{
                         "type": "string"
                     },
                     "perUser": {
-                        "$ref": "#/components/schemas/types.RateLimitBucket"
+                        "$ref": "#/components/schemas/types.RateLimitBucket",
+                        "description": "PerUser token bucket configuration for this tool.\n+optional"
                     },
                     "shared": {
-                        "$ref": "#/components/schemas/types.RateLimitBucket"
+                        "$ref": "#/components/schemas/types.RateLimitBucket",
+                        "description": "Shared token bucket for this specific tool.\n+optional"
                     }
                 },
                 "type": "object"
             },
             "upstreamfilter.GroupBasedFilterConfig": {
-                "description": "UpstreamFilter configures an optional group-based filter that narrows the\nmulti-upstream authorization chain per-request based on the first\nupstream's resolved identity. When nil, every request walks the full\nupstream chain in configured order (preserving behavior from before the\nfilter hook existed).\n\nThe filter is applied exactly once per authorization, on the first leg's\ncallback. The mandatory first upstream (Upstreams[0]) is never filtered\nout. See pkg/authserver/upstreamfilter for the configuration schema and\npkg/authserver/server/handlers for the runtime contract.",
                 "properties": {
                     "claim": {
                         "description": "Claim is the exact, top-level JWT/OIDC claim name to read group\nmembership from. Defaults to \"groups\" when empty. The claim value MUST be\na JSON array of strings; other shapes (missing, non-array, mixed types)\nfail the authorization. Nested claims (e.g. Keycloak's realm_access.roles)\nmust be flattened by the identity provider — nested paths are not\nsupported in this implementation.\n\nThe value is read from upstream.Identity.Claims as the first upstream\nresolves it: an OIDC upstream fills that map from the validated ID\ntoken, a pure OAuth2 upstream from the userinfo response. The\nidentityFromToken and synthesized-identity paths leave it empty, and\ngroups carried only in an access token never reach it. A missing claim\nfails the authorization — DefaultUpstreams covers a valid-but-empty\nclaim and unmatched groups, not an absent one.",
@@ -6305,17 +6360,17 @@ const docTemplate = `{
                 "type": "object"
             },
             "v1.Duration": {
-                "description": "RefillPeriod is the duration to fully refill the bucket from zero to maxTokens.\nThe effective refill rate is maxTokens / refillPeriod tokens per second.\nFormat: Go duration string (e.g., \"1m0s\", \"30s\", \"1h0m0s\").\n+kubebuilder:validation:Required\n+kubebuilder:validation:Type=string\n+kubebuilder:validation:Pattern=` + "`" + `^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$` + "`" + `\n+kubebuilder:validation:XValidation:rule=\"duration(self) \u003e duration('0s')\",message=\"refillPeriod must be a positive duration\"",
                 "type": "object"
             },
             "v1beta1.RateLimitConfig": {
-                "description": "RateLimitConfig contains the CRD rate limiting configuration.\nWhen set, rate limiting middleware is added to the proxy middleware chain.",
                 "properties": {
                     "perUser": {
-                        "$ref": "#/components/schemas/types.RateLimitBucket"
+                        "$ref": "#/components/schemas/types.RateLimitBucket",
+                        "description": "PerUser is a token bucket applied independently to each authenticated user\nat the server level. Requires authentication to be enabled.\nEach unique userID creates Redis keys that expire after 2x refillPeriod.\nMemory formula: unique_users_per_TTL_window * (1 + num_tools_with_per_user_limits) keys.\n+optional"
                     },
                     "shared": {
-                        "$ref": "#/components/schemas/types.RateLimitBucket"
+                        "$ref": "#/components/schemas/types.RateLimitBucket",
+                        "description": "Shared is a token bucket shared across all users for the entire server.\n+optional"
                     },
                     "tools": {
                         "description": "Tools defines per-tool rate limit overrides.\nEach entry applies additional rate limits to calls targeting a specific tool name.\nA request must pass both the server-level limit and the per-tool limit.\n+listType=map\n+listMapKey=name\n+optional",
@@ -6390,16 +6445,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.createClientRequest",
-                                        "summary": "client",
-                                        "description": "Client to register"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.createClientRequest",
+                                "summary": "client",
+                                "description": "Client to register"
                             }
                         }
                     },
@@ -6441,16 +6489,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.bulkClientRequest",
-                                        "summary": "clients",
-                                        "description": "Clients to register"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.bulkClientRequest",
+                                "summary": "clients",
+                                "description": "Clients to register"
                             }
                         }
                     },
@@ -6495,16 +6536,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.bulkClientRequest",
-                                        "summary": "clients",
-                                        "description": "Clients to unregister"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.bulkClientRequest",
+                                "summary": "clients",
+                                "description": "Clients to unregister"
                             }
                         }
                     },
@@ -6678,16 +6712,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.createGroupRequest",
-                                        "summary": "group",
-                                        "description": "Group creation request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.createGroupRequest",
+                                "summary": "group",
+                                "description": "Group creation request"
                             }
                         }
                     },
@@ -6926,16 +6953,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.installPluginRequest",
-                                        "summary": "request",
-                                        "description": "Install request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.installPluginRequest",
+                                "summary": "request",
+                                "description": "Install request"
                             }
                         }
                     },
@@ -7065,16 +7085,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.buildPluginRequest",
-                                        "summary": "request",
-                                        "description": "Build request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.buildPluginRequest",
+                                "summary": "request",
+                                "description": "Build request"
                             }
                         }
                     },
@@ -7351,16 +7364,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.pushPluginRequest",
-                                        "summary": "request",
-                                        "description": "Push request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.pushPluginRequest",
+                                "summary": "request",
+                                "description": "Push request"
                             }
                         }
                     },
@@ -7432,16 +7438,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.syncPluginsRequest",
-                                        "summary": "request",
-                                        "description": "Sync request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.syncPluginsRequest",
+                                "summary": "request",
+                                "description": "Sync request"
                             }
                         }
                     },
@@ -7513,16 +7512,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.upgradePluginsRequest",
-                                        "summary": "request",
-                                        "description": "Upgrade request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.upgradePluginsRequest",
+                                "summary": "request",
+                                "description": "Upgrade request"
                             }
                         }
                     },
@@ -7604,16 +7596,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.validatePluginRequest",
-                                        "summary": "request",
-                                        "description": "Validate request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.validatePluginRequest",
+                                "summary": "request",
+                                "description": "Validate request"
                             }
                         }
                     },
@@ -8056,16 +8041,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.UpdateRegistryRequest",
-                                        "summary": "body",
-                                        "description": "Registry configuration"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.UpdateRegistryRequest",
+                                "summary": "body",
+                                "description": "Registry configuration"
                             }
                         }
                     },
@@ -8305,16 +8283,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.setupSecretsRequest",
-                                        "summary": "request",
-                                        "description": "Setup secrets provider request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.setupSecretsRequest",
+                                "summary": "request",
+                                "description": "Setup secrets provider request"
                             }
                         }
                     },
@@ -8456,16 +8427,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.createSecretRequest",
-                                        "summary": "request",
-                                        "description": "Create secret request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.createSecretRequest",
+                                "summary": "request",
+                                "description": "Create secret request"
                             }
                         }
                     },
@@ -8618,16 +8582,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.updateSecretRequest",
-                                        "summary": "request",
-                                        "description": "Update secret request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.updateSecretRequest",
+                                "summary": "request",
+                                "description": "Update secret request"
                             }
                         }
                     },
@@ -8766,16 +8723,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.installSkillRequest",
-                                        "summary": "request",
-                                        "description": "Install request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.installSkillRequest",
+                                "summary": "request",
+                                "description": "Install request"
                             }
                         }
                     },
@@ -8839,7 +8789,17 @@ const docTemplate = `{
                                 }
                             }
                         },
-                        "description": "Conflict"
+                        "description": "Conflict (unmanaged directory, or skill installed from a different source)"
+                    },
+                    "422": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "string"
+                                }
+                            }
+                        },
+                        "description": "Unprocessable Entity (invalid skill name or content)"
                     },
                     "429": {
                         "content": {
@@ -8895,16 +8855,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.buildSkillRequest",
-                                        "summary": "request",
-                                        "description": "Build request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.buildSkillRequest",
+                                "summary": "request",
+                                "description": "Build request"
                             }
                         }
                     },
@@ -9181,16 +9134,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.pushSkillRequest",
-                                        "summary": "request",
-                                        "description": "Push request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.pushSkillRequest",
+                                "summary": "request",
+                                "description": "Push request"
                             }
                         }
                     },
@@ -9262,16 +9208,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.syncSkillsRequest",
-                                        "summary": "request",
-                                        "description": "Sync request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.syncSkillsRequest",
+                                "summary": "request",
+                                "description": "Sync request"
                             }
                         }
                     },
@@ -9343,16 +9282,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.upgradeSkillsRequest",
-                                        "summary": "request",
-                                        "description": "Upgrade request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.upgradeSkillsRequest",
+                                "summary": "request",
+                                "description": "Upgrade request"
                             }
                         }
                     },
@@ -9434,16 +9366,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.validateSkillRequest",
-                                        "summary": "request",
-                                        "description": "Validate request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.validateSkillRequest",
+                                "summary": "request",
+                                "description": "Validate request"
                             }
                         }
                     },
@@ -9725,16 +9650,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.createRequest",
-                                        "summary": "request",
-                                        "description": "Create workload request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.createRequest",
+                                "summary": "request",
+                                "description": "Create workload request"
                             }
                         }
                     },
@@ -9786,16 +9704,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
-                                        "summary": "request",
-                                        "description": "Bulk delete request (names or group)"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
+                                "summary": "request",
+                                "description": "Bulk delete request (names or group)"
                             }
                         }
                     },
@@ -9837,16 +9748,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
-                                        "summary": "request",
-                                        "description": "Bulk restart request (names or group)"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
+                                "summary": "request",
+                                "description": "Bulk restart request (names or group)"
                             }
                         }
                     },
@@ -9888,16 +9792,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
-                                        "summary": "request",
-                                        "description": "Bulk stop request (names or group)"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.bulkOperationRequest",
+                                "summary": "request",
+                                "description": "Bulk stop request (names or group)"
                             }
                         }
                     },
@@ -10101,16 +9998,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.updateRequest",
-                                        "summary": "request",
-                                        "description": "Update workload request"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.updateRequest",
+                                "summary": "request",
+                                "description": "Update workload request"
                             }
                         }
                     },
@@ -10465,16 +10355,9 @@ const docTemplate = `{
                     "content": {
                         "application/json": {
                             "schema": {
-                                "oneOf": [
-                                    {
-                                        "type": "object"
-                                    },
-                                    {
-                                        "$ref": "#/components/schemas/pkg_api_v1.upgradeRequest",
-                                        "summary": "request",
-                                        "description": "Upgrade options"
-                                    }
-                                ]
+                                "$ref": "#/components/schemas/pkg_api_v1.upgradeRequest",
+                                "summary": "request",
+                                "description": "Upgrade options"
                             }
                         }
                     },

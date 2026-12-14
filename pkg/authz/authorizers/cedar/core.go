@@ -304,8 +304,8 @@ type ConfigOptions struct {
 	// it is ToolHive-issued or another bearer token.
 	// When set, a non-nil identity.UpstreamTokens map must contain a non-empty
 	// token for this provider; otherwise authorization fails closed. The sole
-	// exception is a nil map with identity.SessionlessGrant set by TokenValidator
-	// after validation for the configured embedded authorization server; then
+	// exception is a nil map with identity.SessionlessGrant set by AdmissionPolicy.Identity
+	// for a token verified for the configured embedded authorization server; then
 	// request-token claims are used.
 	//
 	// Any claim that access token omits falls back to the SAME provider's id_token,
@@ -724,8 +724,8 @@ func (a *Authorizer) evaluate(
 // meaning two different identities.)
 //
 // The sole exception is a session-less grant proven by
-// Identity.SessionlessGrant. TokenValidator sets that internal runtime fact only
-// after validating a token for the configured embedded authorization-server
+// Identity.SessionlessGrant. AdmissionPolicy.Identity sets that internal runtime fact
+// only for a token verified for the configured embedded authorization-server
 // issuer. Any non-nil map without a non-empty token for the configured provider,
 // including an empty map or a map for another provider, remains an error so request
 // claims never substitute for a missing provider's credentials.
@@ -754,7 +754,7 @@ func (a *Authorizer) evaluate(
 // `iss`/`aud`/`exp`/`iat`/`jti`, and — when the subject-identifier audience
 // opt-in applies (applySubjectIdentifier in pkg/authserver/server/handlers) —
 // `sub_id` and `https://toolhive.dev/upstream_subject`. (`tsid` never reached
-// Cedar: claimsToIdentity strips it. `authorization_details` appears only on
+// Cedar: AdmissionPolicy.Identity strips it. `authorization_details` appears only on
 // token-exchange and ID-JAG grants, which carry no token session and so never take
 // this path.) That matches the JWT branch, which never had those either: neither
 // upstream token carries this auth server's client_id, and any `client_id` an
@@ -913,7 +913,7 @@ func (a *Authorizer) resolveClaims(identity *auth.Identity) (jwt.MapClaims, stri
 
 	// Embedded auth server path: the upstream IDP token is the primary claim source.
 	if identity.UpstreamTokens == nil && identity.SessionlessGrant {
-		// TokenValidator proved this token was minted without an upstream login,
+		// SessionlessGrant proves this token was minted without an upstream login,
 		// so no upstream credential can exist for it. Evaluate its own claims.
 		a.noSessionLog.Do(func() {
 			slog.Info("token minted without an upstream session; using request-token claims for Cedar evaluation",

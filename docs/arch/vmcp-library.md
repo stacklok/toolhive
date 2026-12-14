@@ -158,28 +158,41 @@ call from it is refused. See
 
 ### Delegated upstream credentials
 
-If you build your own outgoing auth registry with
-`vmcpauth.NewDefaultOutgoingAuthRegistry()`, construct and register the
-`upstream_inject` strategy with an `upstreamtoken.UserCredentialReader`:
+Build an outgoing auth registry with `vmcpauth.NewDefaultOutgoingAuthRegistry()`
+and pass an `upstreamtoken.UserCredentialReader` to the strategies you register:
 
 ```go
 registry := vmcpauth.NewDefaultOutgoingAuthRegistry()
-strategy := strategies.NewUpstreamInjectStrategy(strategies.WithUserCredentialReader(reader))
-if err := registry.RegisterStrategy(authtypes.StrategyTypeUpstreamInject, strategy); err != nil {
-	return fmt.Errorf("register upstream_inject strategy: %w", err)
+withReader := strategies.WithUserCredentialReader(reader)
+for _, strategy := range []vmcpauth.Strategy{
+	strategies.NewUpstreamInjectStrategy(withReader),
+	strategies.NewTokenExchangeStrategy(envReader, withReader),
+	strategies.NewAwsStsStrategy(withReader),
+	strategies.NewOBOStrategy(envReader, withReader),
+	strategies.NewXAAStrategy(envReader, withReader),
+} {
+	if err := registry.RegisterStrategy(strategy.Name(), strategy); err != nil {
+		return fmt.Errorf("register %s strategy: %w", strategy.Name(), err)
+	}
 }
 ```
 
-`factory.NewOutgoingAuthRegistry`, and therefore the stock `thv vmcp serve`,
-does not pass a reader yet, so delegated requests to `upstream_inject` backends
-fail closed there. You cannot patch the factory's registry afterwards, because
-`RegisterStrategy` rejects a name that is already registered. Build the registry
-with `NewDefaultOutgoingAuthRegistry` instead.
+On `AdmissionRouteDelegated`, `upstream_inject` reads the provider's access
+token, as do `token_exchange`, `aws_sts`, and `obo` when a subject provider is
+named. When no subject provider is named, those three exchange strategies use
+`Identity.Token` and do not need a reader. `xaa` reads the provider's ID token
+and checks its expiry locally with zero clock skew before exchanging it.
 
-On `AdmissionRouteDelegated`, a nil reader fails closed with `upstream
-credential unavailable`; the strategy does not fall back to credentials on
-`Identity.UpstreamTokens`. Interactive and unspecified routes still use
-`Identity.UpstreamTokens`.
+`factory.NewOutgoingAuthRegistry`, and therefore the stock `thv vmcp serve`,
+does not pass a reader yet. All five strategies fail closed there when a
+delegated request requires a provider credential. `RegisterStrategy` rejects
+names that are already registered, so build a new registry rather than trying
+to replace strategies in the factory's registry.
+
+When a reader is required but missing, the strategy fails with `upstream
+credential unavailable` rather than falling back to the identity's token maps.
+Interactive and unspecified routes still use `Identity.UpstreamTokens` for
+provider access tokens and `Identity.UpstreamIDTokens` for provider ID tokens.
 
 The reader must read user-keyed storage, because the strategy looks credentials
 up by platform user ID. ToolHive's in-process reader over storage that is not
@@ -190,6 +203,18 @@ unless the reader implements `upstreamtoken.UserKeyedReader`. When using
 ToolHive's in-process reader over user-keyed storage, follow the [incoming validator startup requirements](11-auth-server-storage.md#validator-rule-for-embedded-issuer-tokens).
 See [delegated credential failures](../error-handling.md#vmcp-delegated-credential-failures)
 for how missing or unavailable credentials affect discovery and tool calls.
+
+### Direct admission
+
+To use direct admission, call `Identity.AdmitDirect(provider)` after verifying
+a third-party access token and before publishing the identity to the request
+context. Check the returned error: `AdmitDirect` leaves the identity unchanged
+on error, so stop without publishing it if admission fails. Keep the direct
+provider out of both `UpstreamTokens` and `UpstreamIDTokens`. Do not call
+`AdmissionPolicy.LoadUpstreamTokens` for a direct identity (with a reader it
+returns an error) or set Cedar's `primaryUpstreamProvider` to the direct
+provider.
+See [Direct admission for embedders](17-token-exchange-delegation.md#direct-admission-for-embedders).
 
 ### Sign-in tools for pending backends
 
@@ -240,6 +265,62 @@ after a connect, see
 that pass the four existing arguments compile unchanged. Code that assigns the
 function to a variable or field of a non-variadic function type no longer
 compiles; wrap it in a closure.
+
+### Per-backend list exclusions
+
+vMCP lists every kind a backend advertises: tools, prompts, resources, and
+resource templates. (Persistent 2025-11-25 session initialization lists only
+tools, prompts and resources, so `ResourceTemplates` has no effect there.) To
+stop vMCP from listing some of them for one backend, set `ListExclusions` on
+the `vmcp.Backend` you register:
+
+```go
+backend := vmcp.Backend{
+	ID:      "inventory",
+	BaseURL: "https://inventory.example.com/mcp",
+	// ...
+	ListExclusions: vmcp.ListExclusions{
+		Prompts:           true,
+		Resources:         true,
+		ResourceTemplates: true,
+	},
+}
+```
+
+This is useful when a backend serves some lists under different credentials
+than others, for example when its tool list is open but its other lists need
+authentication.
+
+- The zero value excludes nothing, so a backend that does not set the field
+  keeps listing everything it advertises.
+- vMCP never sends the list request for an excluded kind. This holds on the
+  2025-11-25 and 2026-07-28 listing paths, on refresh, when a persistent
+  2025-11-25 session initializes, and in health probes. Filtering the results
+  afterwards would still send the request.
+- An excluded kind adds no items and no routes for that backend. Exclusions
+  do not change the requests vMCP sends to other backends; conflict
+  resolution still applies to what is left.
+- `Resources` and `ResourceTemplates` are separate. Either can be excluded
+  while the other is still listed.
+- Protocol negotiation, outbound credentials, and authorization do not change.
+- There is no config field or CRD setting for it. Set it only in Go.
+- A persistent 2025-11-25 session lists the backend once, when the session
+  opens. After you change a backend's exclusions, reconnect sessions that are
+  already open to drop entries listed before the change.
+- A persistent 2025-11-25 session ignores `list_changed` notifications for
+  excluded kinds, so they do not trigger a resync. A
+  `notifications/resources/list_changed` covers both resources and resource
+  templates, so it is ignored only when both are excluded.
+- Aggregated capabilities are cached (30 seconds by default), so new requests
+  can see the old view until the cache entry expires or
+  `InvalidateCapabilityCache` is called.
+- Health probes pick up a change only when the backend list is refreshed
+  through `UpdateBackends`.
+- A backend that is waiting for the user to connect still shows its sign-in
+  tool when `Tools` is excluded.
+
+For where the exclusion applies, see
+[Aggregation Pipeline](10-virtual-mcp-architecture.md#aggregation-pipeline).
 
 ## `pkg/vmcp/` Stability Table
 

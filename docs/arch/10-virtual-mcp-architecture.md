@@ -126,6 +126,13 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+An embedder can stop the query stage from listing some kinds for one backend by
+setting `vmcp.Backend.ListExclusions`. The backend client checks it before
+sending each list request (`pkg/vmcp/client`), and so do persistent session
+initialization (`pkg/vmcp/session/internal/backend`) and the health probe. An
+excluded kind is never requested and adds no routes. See
+[Per-backend list exclusions](vmcp-library.md#per-backend-list-exclusions).
+
 ### Backends the user has not connected
 
 On a delegated request, the query stage reads the user's credential for the
@@ -328,6 +335,28 @@ losers are dropped. If any conflicting backend is unlisted, **all** candidates
 in that collision are dropped from both advertising and routing, with no prefix
 fallback, and the collision is logged at `ERROR`.
 
+A configured composite tool owns its name, whatever the strategy: a backend tool
+with the same advertised name (compared after conflict resolution and tool
+overrides) is never served under it. The rule is fixed by configuration. It does
+not depend on the caller, on admission, or on backend health. The core leaves the
+backend tool out of `tools/list`, the per-backend list answer and the backend
+visibility check. A call to the name runs the composite when it is served. While
+it is withheld (a step is unreachable, or its annotations contradict the
+guardrail), the call is refused as unavailable (`vmcp.ErrBackendUnavailable`; on
+the session path the SDK answers the unlisted name as not found) and never runs
+the backend tool. The backend tool stays in the routing table, so a composite step
+can still call it. Each hidden tool is logged at `WARN` once per process per tool
+name and backend.
+
+The trade-off is accepted: a caller whose policy allows the backend tool but
+refuses the composite (composites carry no backend, so backend-scoped permits
+refuse them) gets neither tool under that name. The operator chose the name by
+configuring the composite, and the `WARN` names the backend tool it hides. To keep
+both tools, rename one: give the backend tool a tool override in the aggregation
+config, or rename the composite. Before this change, any such collision made the
+core omit every composite tool. A sign-in tool keeps its reserved name; a
+composite with that name is withheld instead.
+
 The three strategies above cover **tools**. Resources, resource templates, and
 prompts are resolved separately (`aggregator/capability_conflicts.go`), with
 policies that deliberately differ by what the identity *is*:
@@ -461,6 +490,10 @@ Steps can be of three types:
   - If the workflow timeout expires or the request is cancelled while the step waits, the workflow is still reported as a timeout or failure.
 - **forEach**: Iterate over a collection from a previous step, executing an inner tool step per item with bounded parallelism
 
+**Step tool references** (`router.ResolveToolRef`, shared by step routing, composite accessibility filtering and annotation derivation). A step's `tool` is checked for the `{workloadID}.{toolName}` form first: each part before a dot is looked up among the known workloads, and the longest match is the named workload. Every dot is tried, because CLI workload names may contain dots. The known workloads are `RoutingTable.WorkloadIDs` plus the workload of every routing target; the core fills `WorkloadIDs` with every registry backend, healthy or not, and every configured group member the registry holds as reserved (`ReservingRegistry.Reserve`, read through the optional `ReservedIDLister`, so a registry without it has no reserved members: a Kubernetes member whose pod has no URL yet or whose conversion failed, or a CLI group member that discovery left out at startup). A reserved member has no routing entries, so it is never routed to. The step resolves only to the named workload's tools: an exact routing key owned by it (for example `github.create_issue` under `prefixFormat: "{workload}."`), or else the one tool of that workload whose backend name is `toolName`. With workloads `my` and `my.server`, `my.server.charge` always means `my.server`'s `charge`, whatever `my.server`'s health, and is refused while `my.server` has no routing entries. A routing key owned by any other backend is never used, even when the named workload is unhealthy or reserved, and a reference that matches two tools is refused. So under `priority` or `manual`, where a backend tool keeps its own name, a tool literally named `stripe.charge` on backend `notes` never receives a step written for backend `stripe`. The core logs such a passed-over key at `WARN` once per composite, step and key owner, since the composite may drop out of `tools/list` over it. A reference with no known workload must be an exact routing key, such as the prefixed `github_create_issue` or a literally dotted `files.read` on backend `fs` when there is no workload `files`.
+
+A direct `tools/call` does not use this resolution: it routes the advertised name by its exact routing key, so a call to `stripe.charge` reaches the backend whose tool was advertised (and authorized) under that name. Such tools stay advertised and directly callable.
+
 **Tool annotations**: Composite tools advertise MCP tool annotations computed at advertise time via a derive-then-merge ordering. First, a safety floor is derived from the annotations of the step tools (including `forEach` inner steps): `readOnlyHint` is the AND across steps, `destructiveHint` and `openWorldHint` are the OR across steps (unknown steps taint conservatively), and `idempotentHint` is never derived. Then any explicit `annotations` declared on the composite tool definition are merged over the floor, with explicitly set fields winning. An explicit hint may be more conservative than the floor, but if it would make the tool look safer than its steps allow (e.g. `readOnlyHint: true` when a step is not read-only), the composite tool is dropped from `tools/list` with a warning rather than advertised misleadingly.
 
 **Implementation**: `pkg/vmcp/composer/` (execution), `pkg/vmcp/internal/compositetools/` (advertised tool conversion and annotation derivation)
@@ -473,6 +506,38 @@ and returns one aggregated result. The codemode decorator wraps the core; every 
 a script makes goes back through the inner core's `CallTool`, so it is authorized by its
 real name (see the code mode carve-out under
 [Authorization Enforcement](#authorization-enforcement-core-admission-seam--pre-dispatch-gate)).
+
+**Tool functions.** Each tool is a script global named after its sanitized name: every
+character outside `[a-zA-Z0-9_]` becomes `_` and a leading digit gets a `_` prefix
+(`create-issue` is called as `create_issue(...)`). Tool names come from backends, so a
+global is bound only when it belongs to one tool and replaces nothing
+(`builtins.Build` in `pkg/script/internal/builtins`):
+
+- A name that would shadow a Starlark builtin or constant (`len`, `print`, `str`,
+  `True`, `None`, everything in `starlark.Universe`) or the engine's own `call_tool` and
+  `parallel` is not bound; the builtin keeps working. `set` is the exception: scripts
+  are compiled with Starlark's `set` builtin disabled, so a script cannot use it and a
+  tool named `set` is bound as usual.
+- An identifier that two tools sanitize to (`create-issue` and `create_issue`) is bound
+  to neither tool. Calling it fails with `ambiguous: create_issue matches 2 tools; use
+  call_tool("create-issue") or call_tool("create_issue")` rather than reaching
+  whichever tool sorts first. Neither sort order, nor "the name equal to the
+  identifier", nor priority picks a winner, and no tool is dropped from `tools/list` or
+  routing over it: the ambiguity exists only inside a script, and direct calls and
+  `call_tool` use exact names.
+
+Every tool stays callable by its exact name through `call_tool("create-issue", ...)`.
+The `execute_tool_script` description marks each tool without a function of its own as
+`[call_tool only: call_tool("<name>", ...)]`, and only then says in its header that marked
+tools are the exception, so the model is not told to call `type(...)` and silently get
+the builtin. A script that called a tool named like a builtin as a bare
+function (a tool named `list`, `type`, `str` or `fail`) now gets the builtin, and calls
+the tool with `call_tool("list", ...)`. The code mode decorator logs each such identifier
+in vMCP's own log (not the sandbox child's, whose output is dropped on success): at
+`WARN` the first time it is seen, with the reason (`builtin` or `collision`), the tool
+count and the first three names, and at `DEBUG` on every later script run. A tool named
+after a Starlark keyword (`for`, `lambda`) is bound but cannot be named by a script,
+which parses the keyword first; it too is called through `call_tool`.
 
 **Resource limits.** A script is bounded by a step budget (`stepLimit`, shared by the
 callables it runs under `parallel()`), a one-minute deadline, a per-call timeout
@@ -556,14 +621,20 @@ same call sent over HTTP would be: every number is a float64, which Cedar reads 
 decimal (a script integer would otherwise be a Long, which never equals the
 `decimal("...")` a policy compares a JSON number with). Like the HTTP parser, and with
 the same checker (`pkg/mcp.HasAmbiguousJSONMembers`), the decorator refuses two member
-names in one object, at any depth, that are equal ignoring letter case, which Cedar and a
-case-insensitive backend could each read differently. It refuses a value with no JSON
+names in one object, at any depth, that a lenient decoder may read as one name (equal
+ignoring letter case, with `İ` and `ı` read as `i`), and any member name that contains
+`\u0000`, which Cedar and a lenient backend could each read differently. Names in one
+object that differ only by `_` or `-` reach the backend as written. It refuses a value with no JSON
 form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
 from the `data` argument alike, since all of them reach the decorator through the same
 binding. A refused call fails in the script with an error, and the tool is not called.
-Because every number becomes a float64, an integer above 2^53 reaches the backend rounded
-to the nearest float64, as it would over HTTP, so scripts should pass large integer IDs as
-strings. An integer beyond the int64 range is still passed as a string.
+Because every number becomes a float64, an integer above 2^53 reaches the policy and the
+backend rounded to the same float64, as it does for a `tools/call` sent to vMCP, which
+re-encodes arguments for the backend. (A `thv run` proxy forwards the original bytes
+instead, so with authorization enabled it refuses such a number in tool or prompt
+arguments; see
+[Numbers authorization cannot read exactly](../authz.md#numbers-authorization-cannot-read-exactly).)
+Scripts should pass large integer IDs as strings. An integer beyond the int64 range is still passed as a string.
 
 **Implementation**: `pkg/vmcp/codemode/` (decorator, argument normalization, outcomes, telemetry), `pkg/script/`
 (engine and `Sandbox`), `pkg/script/internal/sandbox/` (child process, protocol, limits)
@@ -1073,7 +1144,7 @@ Beyond tools, vMCP aggregates and serves the full complement of MCP capabilities
 |------------|---------|-------|
 | Tools (`tools/list`, `tools/call`) | Yes | Aggregated, conflict-resolved, admission-filtered; a backend's asynchronous `notifications/tools/list_changed` is propagated to already-registered sessions — see below |
 | Resources (`resources/list`, `resources/read`) | Yes | Admission-filtered per identity; a backend's asynchronous `notifications/resources/list_changed` propagates ADDITIONS (not removals) to already-registered sessions — see below |
-| Resource templates (`resources/templates/list`) | Yes | Templated reads route through the same `ReadResource` path; an expanded URI longer than 2048 bytes is not template-matched and returns not found, while exact concrete-resource and exact template-string matches work at any length; covered by the same `notifications/resources/list_changed` propagation as resources (MCP 2025-11-25 has no separate wire method for template changes) |
+| Resource templates (`resources/templates/list`) | Yes | Templated reads route through the same `ReadResource` path; vMCP keeps at most 1,000 templates from each backend and ignores the rest with a `WARN` naming the backend; an expanded URI longer than 2048 bytes is not template-matched and returns not found, while exact concrete-resource and exact template-string matches work at any length; covered by the same `notifications/resources/list_changed` propagation as resources (MCP 2025-11-25 has no separate wire method for template changes) |
 | Prompts (`prompts/list`, `prompts/get`) | Yes | Served per-session; a backend's asynchronous `notifications/prompts/list_changed` propagates ADDITIONS (not removals) to already-registered sessions — see below |
 | Completions (`completion/complete`) | Yes | A `ref/prompt` routes via the prompts table; a `ref/resource` carries the URI-template string per the spec and routes via the resource-templates table (exact template-string key, with exact-resource and template-expansion fallbacks). A URI over 2048 bytes that does not exactly match a concrete resource or template string returns an empty result, indistinguishable from no candidates; exact matches still route at any length. Admission denial returns an error, including for a `ref/resource` that is empty or contains a space or control character |
 | Resource subscriptions (`resources/subscribe`, `resources/unsubscribe`) | Ack-level only | Legacy edge. vMCP accepts and records the subscription (after session-binding and resource-admission checks) but does **not** yet forward backend `notifications/resources/updated`. A URI over 2048 bytes that does not exactly match a concrete resource or template string is rejected with not found; exact matches still pass — see the limitation below |
@@ -1537,6 +1608,16 @@ While a backend `tools/call` (or other request) is in flight, the backend may is
 
 **Implementation**: `pkg/vmcp/forwarding.go`, `pkg/vmcp/client/forwarding.go`, `pkg/vmcp/server/serve_handlers.go`
 
+**Elicitation schema subset**: every elicitation vMCP sends to a client, whether forwarded from a backend or issued by a composite tool's elicitation step, must pass `vmcp.ValidateElicitationSchema` first. The `requestedSchema` must be the flat object the MCP specification allows. The root may only carry `type: object`, `properties`, `required`, `title`, `description`, `$schema`, `$comment` and a boolean `additionalProperties`. Each property must be a primitive schema:
+
+- a `string`, with optional `format`, `pattern`, `minLength` and `maxLength`
+- a `number` or `integer`, with optional `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` and `multipleOf`
+- a `boolean`
+- a single-select enum: a `string` with `enum` (and optional `enumNames`), or with `oneOf` options of `{const, title}`
+- a multi-select enum: an `array` with `minItems`/`maxItems` whose `items` is a string `enum` or `anyOf` options of `{const, title}`
+
+Properties may also carry `title`, `description`, `default`, `examples`, `deprecated` and `$comment`. None of these keywords holds a schema or a reference. Any other keyword is refused, including `$ref`, `$defs`, `allOf`/`anyOf`/`oneOf` outside the enum forms above, nested objects, and non-string arrays. The schema may be at most 100 KiB, and its `pattern` values at most 1 KiB combined, because the go-sdk compiles each pattern when it checks an answer and a counted repetition such as `{999}` compiles to a large program. The go-sdk validates an accepted answer against the schema with google/jsonschema-go, which recurses without bound on a schema that refers to itself and overflows the stack, a fatal error that would kill vMCP. A backend whose request breaks these rules gets a JSON-RPC InvalidParams (-32602) error for its `elicitation/create`, as the go-sdk returns for a schema it rejects, and vMCP logs a WARN naming the backend and the cause. A composite elicitation step that breaks them fails the step, and the composite tool configuration is rejected when it is loaded: the subset check runs before the general JSON Schema check, so such a schema never reaches the JSON Schema library. Only elicitation steps are held to the subset; other step types ignore a `schema` field.
+
 **Known limitation (Modern clients)**: everything in this section describes a
 **Legacy (2025-11-25) client session**. For Modern (2026-07-28) clients there
 is no session and no server-initiated request channel, so none of this
@@ -1618,8 +1699,9 @@ an embedded auth server, an omitted `subjectTokenProviderName` defaults to
 the auth server's upstream (`authtypes.DefaultSubjectProviderName`), and is
 rejected with `ErrAmbiguousSubjectProvider` when there is more than one
 upstream. Health-check probes carry no user and skip the exchange. A conditional-access
-or claims challenge fails the backend request and writes an
-`obo_token_exchange` audit event. The error returned to the MCP client names
+or claims challenge fails the backend request and, when audit is enabled,
+writes an `obo_token_exchange` audit event (see `docs/middleware.md`). The
+error returned to the MCP client names
 at most the failure class (denied, invalid grant, or transient); a rejected
 client credential reads as a plain "token exchange failed", since it is the
 operator's problem. Entra's error code and description go to the vMCP log
@@ -1632,16 +1714,69 @@ converter reads the client secret from the referenced Secret.
 
 Exchanged tokens are cached to avoid repeated exchange calls.
 
+**SSE backends are pinned to their own origin.** A legacy `sse` backend names,
+in its first `endpoint` event, the URL that vMCP POSTs client messages to.
+vMCP sends those POSTs only when that URL has the same scheme, host and port as
+the backend's configured URL (case-insensitive, default ports filled in). Any
+other request is refused before outgoing auth, identity or forwarded headers
+are added (`pkg/vmcp/internal/originpin`). Hosts are compared as written, not
+resolved, so a backend configured as `http://127.0.0.1:8080/sse` that
+advertises `http://localhost:8080/messages` is refused. Such a backend fails
+initialization and is left out of sessions, and vMCP logs a `WARN` naming the
+backend and the refused host. To fix it, set the backend URL to the host the
+server advertises. ToolHive's own proxies advertise the host vMCP connected
+to, so backends behind them are unaffected. Streamable-HTTP backends are
+unchanged: every request goes to the configured URL, and redirects follow
+`networking.SameHostRedirectPolicy()`.
+
+`config.OutgoingAuthConfig.ApplyToBackend` picks each backend's strategy, and
+startup discovery and the Kubernetes backend watcher both call it. With
+`source: inline` it uses `backends.<name>`, then `default`. With
+`source: discovered` an explicit `backends.<name>` strategy wins over the auth
+the backend's workload references, so an administrator can narrow the
+credential a backend receives. The workload's auth applies otherwise, then
+`default`. The operator writes a CRD entry of `type: discovered` as the marker
+strategy `discovered` (`authtypes.StrategyTypeDiscovered`), which keeps the
+workload's auth and resolves to `unauthenticated` when the workload references
+none. The marker is accepted only per backend in discovered mode and is never
+dispatched as a strategy.
+
 **Implementation**: `pkg/vmcp/auth/`, `pkg/auth/obo/`
 
 #### Delegated upstream authentication
 
 On `AdmissionRouteDelegated`, `upstream_inject` reads the configured provider's
 access token for the resolved user through a `UserCredentialReader` supplied by
-the embedder. If the reader is absent or the lookup fails, the backend request
-fails closed without falling back to session-loaded credentials. Interactive
-and unspecified routes are unchanged. See [delegated strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp)
+the embedder. `token_exchange`, `aws_sts`, and `obo` do the same when a subject
+provider is named; `xaa` reads the configured provider's ID token instead. If
+the reader is absent or the lookup fails, the backend request fails closed
+without falling back to session-loaded credentials. Interactive and unspecified
+routes are unchanged. See [delegated strategy behavior](17-token-exchange-delegation.md#delegated-upstream-credentials-in-vmcp)
 and [embedder wiring](vmcp-library.md#delegated-upstream-credentials).
+Embedders that verify third-party access tokens themselves can use
+[direct admission](17-token-exchange-delegation.md#direct-admission-for-embedders)
+instead.
+
+### Upstream Callback Routes
+
+With multiple upstream providers, each provider returns the browser to the
+callback route its redirect URI points at on the embedded authorization server:
+`/oauth/callback` by default (`{resourceUrl}/oauth/callback`), or
+`/oauth/callback/{name}` when `redirectUri` names that route. The callback
+completes a leg only when the response arrives on the route of the provider the
+leg was sent to, and refuses a response whose RFC 9207 `iss` names another
+provider, unless both providers redeem codes at the same token endpoint. It
+requires `iss` from a provider that advertises it or has
+`oauth2Config.issuer` set. Providers that share a route and do not promise
+`iss` cannot be told apart, so the auth server logs a WARN at startup naming
+each such provider and the redirect URI to register instead. Give those
+providers (an OAuth 2.0 provider without `issuer`, such as GitHub) a route of
+their own. A later release will refuse such layouts and default every provider
+after the first to its own route. A per-provider route followed by a slash (with
+two or more providers), or an OAuth 2.0 `issuer` that is not a valid URL or has a query or fragment, is a terminal
+`AuthServerConfigInvalid` condition naming the provider, with Ready=False; the
+existing Deployment keeps running on the previous config. See
+[Callback routes](11-auth-server-storage.md#callback-routes).
 
 ### Per-User Upstream Filtering
 
@@ -2005,7 +2140,11 @@ policies are configured:
   loopback Host guard and a call-binding refusal (see
   [Call-bound access tokens](#call-bound-access-tokens)) come before it.
 - It sits **inside the audit middleware**, so a denied call is audited with outcome
-  `denied` (403 → `OutcomeDenied`) with no audit-layer changes.
+  `denied` (403 → `OutcomeDenied`). The gate also marks the request's
+  `mcp.AuthzDenialMarker` with reason `policy_denied`, as the Modern dispatcher's gate
+  does, so the event carries `metadata.extra.denial_reason: policy_denied` and an
+  auditor with an actor resolver records the denial as a refusal rather than a backend
+  answer.
 - An authorizer error fails **closed** (treated as a denial); a non-authorization
   (infrastructure) error admits, so the call path surfaces it through existing mapping —
   the gate never converts a plumbing fault into a 403.
@@ -2077,8 +2216,10 @@ another path that goes through the authenticated MCP chain is refused; `/health`
   `null` arguments hash as `{}`; arguments that are not I-JSON are refused). Params
   that cannot be read the one way dispatch reads them are refused (`invalid_params`):
   params that is not one object, a non-string `name`, or a member that a
-  case-insensitive decoder would read as `name`, `arguments` or `_meta` without being
-  spelled exactly so. A tool whose route has no single backend is refused
+  lenient decoder would read as `name`, `arguments` or `_meta` without being spelled
+  exactly so (another letter case, `_` or `-`, a `\u0000` suffix, `İ`/`ı`). The MCP
+  parser already refuses such a member at admission, with 400, JSON-RPC error `-32600`
+  and the request id, so the binding's 403 is a second line. A tool whose route has no single backend is refused
   (`tool_not_bindable`): composite tools, code mode's `execute_tool_script`, and every
   tool on an optimizer-enabled instance, whose sessions expose only `find_tool` and
   `call_tool`. The decision follows the route, not a list of names.
@@ -2258,7 +2399,7 @@ refuses its messages, while other replicas follow the record.
 
 **Dispatch.** The middleware resolves the route on one aggregation and the core
 dispatches on another, and a backend can drop out of the view in between, moving the
-tool name to another backend or to a composite it shadowed. So `core.CallTool` repeats
+tool name to another backend. So `core.CallTool` repeats
 the check on the view it dispatches from, as it repeats admission: for a call-bound
 token it refuses a composite tool and a backend other than the entry's `server`, with
 `ErrAuthorizationFailed`, before reaching any backend. It refuses every call from an
@@ -2302,17 +2443,63 @@ the policy and rejects composite workflows when it is configured. Missing scopes
 produce `vmcp.InsufficientScopeError` with the complete operation requirement;
 malformed claims and Cedar refusals remain ordinary authorization failures.
 
-This core capability is opt-in for library embedders. `server.New` projects
+This core capability is opt-in. `server.New` projects
 `server.Config.ScopeAuthorization` into the core and transport; embedders using
-`core.New` and `server.Serve` separately supply the same policy to both. Existing
-CLI and operator deployments do not enable it yet. The core never forwards
-backend authentication headers or determines which authorization server grants
-new scopes.
+`core.New` and `server.Serve` separately supply the same policy to both. Standalone
+YAML and operator deployments enable it through optional
+`incomingAuth.scopeAuthorization`; omitting it preserves existing behavior. The
+core never forwards backend authentication headers or determines which
+authorization server grants new scopes.
+
+The unified configuration embeds the core policy and adds `responseMode` and
+`toolResultClients`. Its own `Validate` method checks the complete policy and
+response settings; `config.ValidateScopeAuthorization` additionally checks OIDC
+authentication, the canonical gateway resource URL, and unsupported execution
+paths. Configuration and transport use the same resource URL parser. The CLI
+resolves optimizer/embedding flags into the effective configuration before
+validation, then `scopeServerConfig` copies the validated policy and response
+settings into `server.Config`. Side effects such as starting TEI occur later.
+Independent core and transport constructors retain validation and ownership
+copies for embedders. Scope challenges use the same explicit
+`incomingAuth.oidc.resource` as incoming authentication and protected-resource
+metadata; there is no audience fallback. This feature requires a direct bearer
+token in `Authorization`; `oidc.tokenHeader` must be unset or `Authorization`
+(case insensitive).
+Custom proxy token headers are unsupported because the proxy owns sign-in;
+configurations without scope authorization retain that mode.
+
+The resource must be the exact externally used identifier, including the public
+path behind a reverse proxy. The shared parser rejects decoded `.` and `..` path
+segments without rewriting the configured identifier. Root URLs, uppercase hosts,
+and explicit default ports remain accepted; syntax validation cannot infer the
+external deployment identity or establish client reachability.
+
+The operator exposes the policy at `spec.incomingAuth.scopeAuthorization`. Its
+converter deep-copies the policy and resolves an explicitly configured
+`oidcConfigRef.resourceUrl` into the runtime OIDC resource. Scope authorization
+cannot use the operator's default service URL. Explicit internal URLs are allowed
+when intended clients can access them; syntax validation cannot establish
+reachability. Admission rejects unsupported combinations and the ignored
+`spec.config.incomingAuth.scopeAuthorization` location. Reconciliation validates
+the resolved configuration before creating the ConfigMap; an invalid policy or
+resource sets `AuthConfigured=False` and returns a terminal specification error.
+The existing configuration checksum rolls out policy changes through the normal
+deployment path. Optimizer, embedding optimization, enabled code mode, and
+composite tools/references are unsupported while scope authorization is enabled.
+
+After a successful aggregation refresh, the observer emits at most one grouped
+warning per server instance for configured scope keys absent from the current
+aggregated view. Later missing views are logged at DEBUG, bounding WARN volume
+across caller-specific cache keys and invalidations. The observer runs inside the
+aggregation cache, so cache hits stay quiet. Identity or health filtering can
+explain absent tools; known pending backends or failed tool listings suppress the
+diagnostic without consuming the warning. It does not alter authorization or
+mark the operator resource as failed.
 
 ### Scope challenge rendering
 
 The transport owns `ScopeChallengeConfig`, independently of the core scope policy.
-It validates the canonical public resource URL, authentication/metadata handlers,
+It validates the canonical resource URL, authentication/metadata handlers,
 response mode, and configured client profiles before allocating transport
 resources. Core refusal remains authoritative: changing response encoding never
 changes Cedar precedence, the current-request scope decision, or whether a tool
@@ -2323,8 +2510,10 @@ where HTTP headers can still be written. Modern calls use the same renderer afte
 protocol and argument validation. The standard response is HTTP 403 with the full
 scope requirement and gateway protected-resource metadata. The forced
 `tool-result` mode returns HTTP 200 with an error result and authentication
-metadata. It sets the existing denial marker so that the audit outcome remains
-`denied`.
+metadata. Both encodings set the existing denial marker, with no reason, before
+the rendering is chosen, so the audit outcome is `denied` with no
+`denial_reason`, and an auditor with an actor resolver records the request as a
+refusal.
 
 Opt-in `auto` selects tool-result encoding for exact configured client name/version
 profiles and HTTP 403 for everything else. Legacy initialization captures bounded
@@ -2332,6 +2521,8 @@ client information through the existing factory decorator before the manager
 persists or caches the session. Restoration preserves
 those keys, and lookup after ownership neither refreshes the TTL nor restores
 backend connections. Modern requests use their per-request client information.
+Both configured profiles and runtime hints limit each name and version to 128
+Unicode code points; the profile table allows at most 64 distinct pairs.
 There is no user/token-keyed profile cache or separate global client map.
 
 Client information is a self-reported formatting hint, never authorization
@@ -2340,9 +2531,10 @@ schema's advice against behavior changes based on client information. Discovery
 always annotates mapped tools with their actual OAuth scope requirements, keeping
 the descriptors independent of response mode. No backend authentication headers
 are translated, and no denied operation is retried automatically. See
+[configuration examples](../authz.md#incoming-scope-authorization-for-vmcp) and
 [the embedding contract](../authz.md#incoming-scope-challenges-for-vmcp-embedders)
-for response modes and client verification requirements. YAML, CLI, and operator
-activation remain outside this transport API.
+for response modes and client verification requirements. Runtime configuration
+adapters activate the same transport API.
 
 ## Health Monitoring
 

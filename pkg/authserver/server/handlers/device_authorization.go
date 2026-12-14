@@ -90,6 +90,15 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 		return
 	}
 
+	// Refuse before authenticating the client when the bucket is already
+	// empty, without spending a token. Authentication records a
+	// private_key_jwt assertion's jti, so refusing only after it would make
+	// the client's retry of the same assertion fail with invalid_client.
+	if h.deviceAuthorizationLimiter != nil && h.deviceAuthorizationLimiter.Tokens() < 1 {
+		writeDeviceAuthorizationRateLimited(w)
+		return
+	}
+
 	authenticator, ok := h.provider.(clientAuthenticator)
 	if !ok {
 		// Should never happen: every provider this codebase constructs is
@@ -120,6 +129,15 @@ func (h *Handler) DeviceAuthorizationHandler(w http.ResponseWriter, req *http.Re
 	scopes, _, dcrErr := registration.ValidateScopes(requestedScopes, h.config.ScopesSupported)
 	if dcrErr != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_scope", dcrErr.ErrorDescription)
+		return
+	}
+
+	// Spend a token only now, when the request is about to store a device
+	// request: a request that failed validation stores nothing and must not
+	// drain the per-process bucket for legitimate clients. Nil when device
+	// flow is disabled or in tests that construct Handler directly.
+	if h.deviceAuthorizationLimiter != nil && !h.deviceAuthorizationLimiter.Allow() {
+		writeDeviceAuthorizationRateLimited(w)
 		return
 	}
 
@@ -255,4 +273,11 @@ func writeOAuthError(w http.ResponseWriter, statusCode int, errorCode, descripti
 	if err := json.NewEncoder(w).Encode(body); err != nil {
 		slog.Debug("failed to encode OAuth error response", "error", err)
 	}
+}
+
+// writeDeviceAuthorizationRateLimited answers a device authorization request
+// refused by deviceAuthorizationLimiter.
+func writeDeviceAuthorizationRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
 }

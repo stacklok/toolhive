@@ -354,6 +354,55 @@ func TestValidateSkillDir_LinkedMarkdown(t *testing.T) {
 	}
 }
 
+func TestValidateSkillDir_ThroughEscapingSymlink(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+
+	// A symlinked directory inside the skill points outside it. Paths through
+	// it are not stat'ed or read: a linked markdown file outside is never
+	// scanned, and a script outside is never checked for direct execution.
+	tests := []struct {
+		name string
+		body string
+		want []refHit
+	}{
+		{
+			name: "link to markdown",
+			body: "[a](docs/a.md)\n",
+			want: []refHit{{RuleRefUnresolved, SkillMDFile, 5}},
+		},
+		{
+			name: "direct exec of script",
+			body: "```bash\n./docs/run.sh\n```\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			outside := t.TempDir()
+			writeTree(t, outside, map[string]string{
+				"a.md":   "[gone](gone.md)\n",
+				"run.sh": "#!/bin/sh\n",
+			})
+			dir := makeSkillDir(t, "sk", refFrontmatter+tt.body)
+			require.NoError(t, os.Symlink(outside, filepath.Join(dir, "docs")))
+
+			result, err := ValidateSkillDir(dir)
+			require.NoError(t, err)
+			var hits []refHit
+			for _, f := range result.Findings {
+				switch f.Rule {
+				case RuleRefUnresolved, RuleRefEscapesRoot, RuleScriptDirectExec:
+					hits = append(hits, refHit{f.Rule, f.File, f.Line})
+				}
+			}
+			assert.Equal(t, tt.want, hits)
+		})
+	}
+}
+
 func TestValidateSkillDir_ReferenceLimits(t *testing.T) {
 	t.Parallel()
 
@@ -667,6 +716,20 @@ func TestRefTarget(t *testing.T) {
 	}
 }
 
+func TestCheckReferences_RootUnopenable(t *testing.T) {
+	t.Parallel()
+
+	// When the containment root cannot be opened, the checks are skipped with
+	// one warning that names the cause, instead of a ref-unresolved warning
+	// for every link.
+	dir := filepath.Join(t.TempDir(), "missing")
+	findings := newRefChecker(dir, dir, true, nil).checkReferences([]byte("[a](a.md)\n[b](b.md)\n"), 5)
+	require.Len(t, findings, 1)
+	assert.Equal(t, RuleRefFindingsTruncated, findings[0].Rule)
+	assert.Equal(t, SeverityWarning, findings[0].Severity)
+	assert.Contains(t, findings[0].Message, "cannot open the skill directory")
+}
+
 func TestScriptInterpreter(t *testing.T) {
 	t.Parallel()
 
@@ -704,10 +767,13 @@ func TestScriptInterpreter(t *testing.T) {
 			ok     bool
 		}{"locked.sh", "bash", true})
 	}
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
 			t.Parallel()
-			interp, ok := scriptInterpreter(filepath.Join(dir, tt.file))
+			interp, ok := scriptInterpreter(root, tt.file)
 			assert.Equal(t, tt.ok, ok)
 			assert.Equal(t, tt.interp, interp)
 		})

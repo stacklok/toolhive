@@ -394,3 +394,33 @@ func TestRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, original, roundTripped)
 }
+
+func TestStarlarkResultToGo_EncodedSize(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		wantErr error
+	}{
+		// 2 MiB of NULs is 7 bytes each after both encodings: 14 MiB.
+		{name: "NULs that outgrow the message", input: strings.Repeat("\x00", 2<<20), wantErr: ErrResultTooLarge},
+		// 4 bytes per quote after both encodings: 8 MiB plus the value's 2.
+		{name: "quotes that outgrow the message", input: strings.Repeat(`"`, MaxBytes/4), wantErr: ErrResultTooLarge},
+		{name: "plain string at the limit", input: strings.Repeat("x", MaxBytes-2)},
+		{name: "plain string past the limit", input: strings.Repeat("x", MaxBytes-1), wantErr: ErrValueTooLarge},
+		{name: "escapes that fit", input: strings.Repeat("\x00", MaxBytes/7-1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := StarlarkResultToGo(starlark.String(tt.input))
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.input, got)
+		})
+	}
+}

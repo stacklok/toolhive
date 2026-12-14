@@ -78,7 +78,7 @@ func (backend) SharedEmbeddings(storage *vmcpconfig.SessionStorageConfig) (optim
 func sessionRedisConfig(storage *vmcpconfig.SessionStorageConfig) (redisconn.Config, string, error) {
 	keyPrefix := storage.KeyPrefix
 	if keyPrefix == "" {
-		keyPrefix = "thv:vmcp:session:"
+		keyPrefix = vmcpconfig.DefaultSessionKeyPrefix
 	}
 	password, passwordSet := os.LookupEnv(vmcpconfig.RedisPasswordEnvVar)
 	// A set-but-empty password is a misconfiguration (the operator injected the

@@ -1946,3 +1946,55 @@ func TestHeaderForwardParity_StaticVsDynamic(t *testing.T) {
 	assert.JSONEq(t, wantStaticManifestJSON, string(dynamicJSON),
 		"dynamic-mode HeaderForward must marshal to the same shape as the static-mode operator manifest")
 }
+
+// TestListWorkloadsInGroup_CrossKindNameConflict verifies that objects of
+// different kinds sharing a name in one group yield a single workload — the
+// first in the order MCPServer, MCPRemoteProxy, MCPServerEntry — and that
+// ListGroupWorkloads reports the skipped ones. A same-named object in another
+// group is not a conflict.
+func TestListWorkloadsInGroup_CrossKindNameConflict(t *testing.T) {
+	t.Parallel()
+
+	server := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: testNamespace},
+		Spec: mcpv1beta1.MCPServerSpec{
+			Image:    "test-image:latest",
+			GroupRef: &mcpv1beta1.MCPGroupRef{Name: "group-a"},
+		},
+	}
+	proxy := v1beta1test.NewMCPRemoteProxy("shared", testNamespace,
+		v1beta1test.WithRemoteProxyGroupRef("group-a"),
+	)
+	entry := &mcpv1beta1.MCPServerEntry{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: testNamespace},
+		Spec:       mcpv1beta1.MCPServerEntrySpec{GroupRef: &mcpv1beta1.MCPGroupRef{Name: "group-a"}},
+	}
+	otherGroupEntry := &mcpv1beta1.MCPServerEntry{
+		ObjectMeta: metav1.ObjectMeta{Name: "solo", Namespace: testNamespace},
+		Spec:       mcpv1beta1.MCPServerEntrySpec{GroupRef: &mcpv1beta1.MCPGroupRef{Name: "group-a"}},
+	}
+	otherGroupServer := &mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "solo", Namespace: testNamespace},
+		Spec: mcpv1beta1.MCPServerSpec{
+			Image:    "test-image:latest",
+			GroupRef: &mcpv1beta1.MCPGroupRef{Name: "group-b"},
+		},
+	}
+
+	k8sClient := setupTestClient(t, server, proxy, entry, otherGroupEntry, otherGroupServer)
+
+	kept, conflicts, err := ListGroupWorkloads(context.Background(), k8sClient, testNamespace, "group-a")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []TypedWorkload{
+		{Name: "shared", Type: WorkloadTypeMCPServer},
+		{Name: "solo", Type: WorkloadTypeMCPServerEntry},
+	}, kept)
+	assert.Equal(t, []NameConflict{
+		{Name: "shared", Kept: WorkloadTypeMCPServer, Skipped: WorkloadTypeMCPRemoteProxy},
+		{Name: "shared", Kept: WorkloadTypeMCPServer, Skipped: WorkloadTypeMCPServerEntry},
+	}, conflicts)
+
+	listed, err := NewK8SDiscovererWithClient(k8sClient, testNamespace).ListWorkloadsInGroup(context.Background(), "group-a")
+	require.NoError(t, err)
+	assert.Equal(t, kept, listed)
+}

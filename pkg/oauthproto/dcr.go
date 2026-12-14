@@ -95,7 +95,9 @@ type DynamicClientRegistrationRequest struct {
 // MaxInlineJWKSSize is the largest inline "jwks" member, in bytes, that a
 // registration request may carry. It fits ten 8192-bit RSA public keys, the
 // most a private_key_jwt registration accepts, with room for kid, use and alg,
-// or a few keys that each carry an x5c certificate chain.
+// or a few keys that each carry an x5c certificate chain. The size counts any
+// x5c chain, but the auth server does not keep the chain: a registered client
+// stores only each key, kid, alg and use.
 const MaxInlineJWKSSize = 32 * 1024
 
 // ErrInlineJWKSTooLarge is returned when a registration request's inline

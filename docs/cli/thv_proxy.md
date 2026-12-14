@@ -43,6 +43,12 @@ OAuth client secrets can be provided via (in order of precedence):
 2. --remote-auth-client-secret-file flag (secure file-based approach)
 3. TOOLHIVE_REMOTE_OAUTH_CLIENT_SECRET environment variable
 
+A client secret is only sent to a token endpoint the operator chose. With
+auto-detection the authorization server comes from the remote server, so the
+proxy refuses to start the OAuth flow with a client secret unless
+--remote-auth-token-url is set. Use --remote-auth with --remote-auth-issuer
+(or both endpoint URLs) instead.
+
 #### Dynamic client registration
 
 When no client credentials are provided, the proxy automatically registers an OAuth client
@@ -115,8 +121,8 @@ thv proxy [flags] SERVER_NAME
       --remote-auth-bearer-token-file string        Path to file containing bearer token (alternative to --remote-auth-bearer-token)
       --remote-auth-callback-port int               Port for OAuth callback server during remote authentication (default 8666)
       --remote-auth-client-id string                OAuth client ID for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591))
-      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
-      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE)
+      --remote-auth-client-secret string            OAuth client secret for remote server authentication (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
+      --remote-auth-client-secret-file string       Path to file containing OAuth client secret (alternative to --remote-auth-client-secret) (optional if the authorization server supports dynamic client registration (RFC 7591) or if using PKCE); requires --remote-auth-issuer or --remote-auth-token-url
       --remote-auth-issuer string                   OAuth/OIDC issuer URL for remote server authentication (e.g., https://accounts.google.com)
       --remote-auth-resource string                 OAuth 2.0 resource indicator (RFC 8707)
       --remote-auth-scope-param-name string         Override the query parameter name for scopes in the authorization URL (e.g., 'user_scope' for Slack OAuth)

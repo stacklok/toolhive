@@ -259,13 +259,13 @@ func TestReportStatus_OptionalUpstreamUnavailable(t *testing.T) {
 				OAuth2Config: &authserver.OAuth2UpstreamRunConfig{
 					AuthorizationEndpoint: "https://upstream.example/authorize",
 					TokenEndpoint:         "https://upstream.example/token",
-					ClientID:              "login-client", RedirectURI: issuer + "/oauth/callback",
+					ClientID:              "login-client", RedirectURI: issuer + "/oauth/callback/primary",
 				},
 			},
 			{
 				Name: "secondary", Type: authserver.UpstreamProviderTypeOIDC, Required: &optional,
 				OIDCConfig: &authserver.OIDCUpstreamRunConfig{
-					IssuerURL: unreachable, ClientID: "secondary-client", RedirectURI: issuer + "/oauth/callback",
+					IssuerURL: unreachable, ClientID: "secondary-client", RedirectURI: issuer + "/oauth/callback/secondary",
 				},
 			},
 		},

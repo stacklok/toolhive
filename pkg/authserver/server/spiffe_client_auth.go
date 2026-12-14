@@ -34,6 +34,9 @@ const maxSPIFFEJWTAssertionRemainingValidity = 6 * time.Minute
 // maxClientCertificateChainLength bounds the work go-spiffe and Go's chain
 // builder do on a client-supplied chain, whose intermediates are used before
 // any signature is trusted. A leaf plus three intermediates covers nested SPIRE.
+// The auth server TLS listener refuses longer chains during the handshake with
+// the same value (maxClientCertificates in pkg/authserver/runner); change the
+// two together.
 const maxClientCertificateChainLength = 4
 
 var (

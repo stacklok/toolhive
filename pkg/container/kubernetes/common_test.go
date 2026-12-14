@@ -4,9 +4,14 @@
 package kubernetes
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/rest"
 )
 
@@ -82,4 +87,30 @@ func TestDefaultPlatformDetector_DetectPlatform(t *testing.T) {
 		// When OPERATOR_OPENSHIFT=true, we expect OpenShift platform
 		assert.Equal(t, PlatformOpenShift, platform1)
 	}
+}
+
+func TestDefaultPlatformDetector_RetriesTransientDiscoveryErrors(t *testing.T) {
+	t.Parallel()
+	if _, ok := os.LookupEnv("OPERATOR_OPENSHIFT"); ok {
+		t.Skip("OPERATOR_OPENSHIFT bypasses discovery")
+	}
+
+	const failures = 2
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) <= failures {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"kind":"APIResourceList","groupVersion":"route.openshift.io/v1",` +
+			`"resources":[{"name":"routes","namespaced":true,"kind":"Route","verbs":["get"]}]}`))
+	}))
+	t.Cleanup(server.Close)
+
+	platform, err := NewDefaultPlatformDetector().DetectPlatform(&rest.Config{Host: server.URL})
+
+	require.NoError(t, err)
+	assert.Equal(t, PlatformOpenShift, platform)
+	assert.Equal(t, int32(failures+1), calls.Load())
 }

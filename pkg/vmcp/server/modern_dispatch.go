@@ -303,6 +303,7 @@ func (s *Server) dispatchModernToolCall(
 	ctx, refusal := withCapabilityRefusalRecorder(ctx)
 	result, err := s.core.CallTool(ctx, identity, parsed.ResourceID, parsed.Arguments, parsed.Meta)
 	if err != nil {
+		markAuthorizationDenial(ctx, err)
 		// An unadvertised tool name is caller input, not a server fault, so it must
 		// not launder into writeModernCallFailure's generic -32603. core.CallTool
 		// holds tools/call to the advertised view (core_calls.go), so this is the
@@ -365,6 +366,7 @@ func (s *Server) dispatchModernResourceRead(
 	ctx, refusal := withCapabilityRefusalRecorder(ctx)
 	result, err := s.core.ReadResource(ctx, identity, parsed.ResourceID)
 	if err != nil {
+		markAuthorizationDenial(ctx, err)
 		writeModernCallFailure(w, parsed, refusal, vmcp.DenyMessageResourceRead, err)
 		return
 	}
@@ -398,6 +400,7 @@ func (s *Server) dispatchModernPromptGet(
 	ctx, refusal := withCapabilityRefusalRecorder(ctx)
 	result, err := s.core.GetPrompt(ctx, identity, parsed.ResourceID, parsed.Arguments)
 	if err != nil {
+		markAuthorizationDenial(ctx, err)
 		writeModernCallFailure(w, parsed, refusal, vmcp.DenyMessagePromptGet, err)
 		return
 	}
@@ -467,6 +470,7 @@ func (s *Server) dispatchModernComplete(
 
 	result, err := s.core.Complete(ctx, identity, ref, params.Argument.Name, params.Argument.Value, contextArgs)
 	if err != nil {
+		markAuthorizationDenial(ctx, err)
 		writeModernDispatchError(w, parsed.ID, completionDenyMessage(ref.Type), err)
 		return
 	}
@@ -522,11 +526,28 @@ func gateDenied(ctx context.Context, method string, checkErr error) bool {
 		return false
 	}
 	if errors.Is(checkErr, vmcp.ErrAuthorizationFailed) {
+		// The caller answers 403; mark it as the policy refusal it is, as the
+		// Legacy call gate does.
+		markAuthorizationDenial(ctx, checkErr)
 		return true
 	}
 	slog.WarnContext(ctx, "vmcp authz gate: non-authorization error, admitting request",
 		"method", method, "error", checkErr)
 	return false
+}
+
+// markAuthorizationDenial marks the request's audit denial marker with
+// mcpparser.DenialReasonPolicyDenied when err is an authorization denial,
+// which writeModernDispatchError and writeModernDenied answer with 403, so the
+// audit middleware records the refusal as made here rather than by a backend.
+// It does nothing for any other error, nor for an insufficient-scope refusal,
+// which writeScopeChallenge marks itself, without a reason, wherever it is
+// found.
+func markAuthorizationDenial(ctx context.Context, err error) {
+	var scope *vmcp.InsufficientScopeError
+	if errors.Is(err, vmcp.ErrAuthorizationFailed) && !errors.As(err, &scope) {
+		mcpparser.MarkDenied(ctx, mcpparser.DenialReasonPolicyDenied)
+	}
 }
 
 // writeModernListError logs a List*/Discover failure server-side with the

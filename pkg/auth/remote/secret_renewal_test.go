@@ -171,7 +171,7 @@ func TestRenewClientSecret_MissingConfig(t *testing.T) {
 				CachedRegTokenRef:  "some-ref",
 			},
 		}
-		err := h.renewClientSecret(context.Background(), "")
+		err := h.renewClientSecret(context.Background(), "", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "registration_client_uri missing")
 	})
@@ -185,7 +185,7 @@ func TestRenewClientSecret_MissingConfig(t *testing.T) {
 				CachedRegTokenRef:  "",
 			},
 		}
-		err := h.renewClientSecret(context.Background(), "")
+		err := h.renewClientSecret(context.Background(), "", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "registration_access_token missing")
 	})
@@ -200,7 +200,7 @@ func TestRenewClientSecret_MissingConfig(t *testing.T) {
 			},
 			secretProvider: nil, // no provider
 		}
-		err := h.renewClientSecret(context.Background(), "")
+		err := h.renewClientSecret(context.Background(), "", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "secret provider not configured")
 	})
@@ -268,7 +268,7 @@ func TestRenewClientSecret_Success(t *testing.T) {
 		},
 	}
 
-	err := h.renewClientSecret(context.Background(), server.URL)
+	err := h.renewClientSecret(context.Background(), server.URL, true)
 	require.NoError(t, err)
 
 	assert.Equal(t, "test-client-id", persistedClientID)
@@ -302,7 +302,7 @@ func TestRenewClientSecret_ServerError(t *testing.T) {
 		},
 	}
 
-	err := h.renewClientSecret(context.Background(), server.URL)
+	err := h.renewClientSecret(context.Background(), server.URL, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "401")
 }
@@ -333,7 +333,7 @@ func TestRenewClientSecret_NoPersister(t *testing.T) {
 		clientCredentialsPersister: nil, // no persister
 	}
 
-	err := h.renewClientSecret(context.Background(), server.URL)
+	err := h.renewClientSecret(context.Background(), server.URL, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "client credentials persister not configured")
 }
@@ -371,7 +371,7 @@ func TestRenewClientSecret_ZeroExpiryInResponse(t *testing.T) {
 		},
 	}
 
-	err := h.renewClientSecret(context.Background(), server.URL)
+	err := h.renewClientSecret(context.Background(), server.URL, true)
 	require.NoError(t, err)
 	assert.True(t, capturedExpiry.IsZero(), "zero client_secret_expires_at must produce zero time.Time")
 }
@@ -394,7 +394,7 @@ func TestRenewClientSecret_MalformedJSON(t *testing.T) {
 		secretProvider: newTestSecretProvider(t, map[string]string{"rat-ref": "rat-token"}),
 	}
 
-	err := h.renewClientSecret(context.Background(), svc.URL)
+	err := h.renewClientSecret(context.Background(), svc.URL, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to decode client update response")
 }
@@ -438,7 +438,7 @@ func TestRenewClientSecret_MissingFields(t *testing.T) {
 				secretProvider: newTestSecretProvider(t, map[string]string{"rat-ref": "rat-token"}),
 			}
 
-			err := h.renewClientSecret(context.Background(), svc.URL)
+			err := h.renewClientSecret(context.Background(), svc.URL, true)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
@@ -488,7 +488,7 @@ func TestHandler_Restore_RenewSuccess(t *testing.T) {
 
 	// Calling tryRestoreFromCachedTokens renews the expiring secret before restoring
 	// the refresh-token session.
-	_, err = h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil)
+	_, err = h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil, true)
 	require.NoError(t, err)
 
 	// But renewal DID happen
@@ -532,7 +532,7 @@ func TestHandler_Restore_RenewFail_Soft(t *testing.T) {
 	// Renewal fails, but since it's only "expiring soon", each restore should
 	// continue past renewal and fail only when the token endpoint rejects refresh.
 	for attempt := int32(1); attempt <= 2; attempt++ {
-		_, err := h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil)
+		_, err := h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil, true)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cached tokens are invalid or expired")
 		assert.Equal(t, attempt, renewalPUTs.Load())
@@ -568,7 +568,7 @@ func TestHandler_Restore_RenewFail_Hard(t *testing.T) {
 	}
 
 	// Renewal fails and it's fully expired -> fatal error
-	_, err = h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil)
+	_, err = h.tryRestoreFromCachedTokens(context.Background(), svc.URL, nil, nil, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "client secret expired at")
 	assert.Contains(t, err.Error(), "and renewal failed")
@@ -647,10 +647,7 @@ func TestNewRenewalHTTPClient(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	localhostClient := newRenewalHTTPClient(
-		context.Background(),
-		server.URL,
-	)
+	localhostClient := newRenewalHTTPClient(true)
 	assert.Equal(t, baseClient.Timeout, localhostClient.Timeout)
 	assert.Same(t, baseTransport, localhostClient.Transport)
 	require.NotNil(t, localhostClient.CheckRedirect)
@@ -672,10 +669,7 @@ func TestNewRenewalHTTPClient(t *testing.T) {
 		networking.ErrRedirectRefused,
 	)
 
-	publicClient := newRenewalHTTPClient(
-		context.Background(),
-		"https://issuer.example",
-	)
+	publicClient := newRenewalHTTPClient(false)
 	assert.Equal(t, baseClient.Timeout, publicClient.Timeout)
 	protectedTransport, ok := publicClient.Transport.(*http.Transport)
 	require.True(t, ok)
@@ -689,4 +683,146 @@ func TestNewRenewalHTTPClient(t *testing.T) {
 	_, err = publicClient.Get(server.URL)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), networking.ErrPrivateIpAddress)
+}
+
+// TestRenewalMayReachPrivate pins that only operator configuration — the
+// remote target's classification and an operator-configured issuer — can lift
+// the renewal guard. The issuer from discovered metadata is not an input.
+func TestRenewalMayReachPrivate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		configuredIssuer string
+		targetPrivate    bool
+		want             bool
+	}{
+		{name: "internal remote target", targetPrivate: true, want: true},
+		{name: "public target without configured issuer"},
+		{name: "public target, configured loopback issuer", configuredIssuer: "http://127.0.0.1:5556/dex", want: true},
+		{name: "public target, configured public issuer", configuredIssuer: "https://93.184.216.34"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := &Handler{config: &Config{Issuer: tt.configuredIssuer}}
+			assert.Equal(t, tt.want, h.renewalMayReachPrivate(t.Context(), tt.targetPrivate))
+		})
+	}
+}
+
+// TestHandler_Restore_DiscoveredLoopbackIssuerKeepsRenewalGuarded is the
+// regression test for the renewal SSRF guard bypass: a discovered issuer on a
+// loopback address used to switch the private-IP guard off for the RFC 7592
+// request. With a public remote target and no operator-configured issuer, the
+// renewal must stay guarded and never reach the loopback management endpoint.
+func TestHandler_Restore_DiscoveredLoopbackIssuerKeepsRenewalGuarded(t *testing.T) {
+	t.Parallel()
+
+	var renewalPUTs atomic.Int32
+	svc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			renewalPUTs.Add(1)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(svc.Close)
+
+	// svc.URL stands in for an issuer such as https://127.0.0.1 named by the
+	// remote server's metadata.
+	discoveredIssuer := svc.URL
+	cachedRefreshToken, err := encodeCachedRefreshToken("some-refresh-token", discoveredIssuer, svc.URL)
+	require.NoError(t, err)
+	h := &Handler{
+		config: &Config{
+			CachedClientID:        "test-client",
+			CachedSecretExpiry:    time.Now().Add(time.Hour),
+			CachedRegClientURI:    svc.URL + "/register/test-client",
+			CachedRegTokenRef:     "rat-ref",
+			CachedRefreshTokenRef: "refresh-token-ref",
+			TokenURL:              svc.URL,
+		},
+		secretProvider: newTestSecretProvider(t, map[string]string{
+			"rat-ref":           "rat-token",
+			"refresh-token-ref": cachedRefreshToken,
+		}),
+	}
+
+	_, err = h.tryRestoreFromCachedTokens(context.Background(), discoveredIssuer, nil, nil, false)
+	require.Error(t, err)
+	assert.Zero(t, renewalPUTs.Load(), "renewal must not reach a loopback endpoint for a public target")
+}
+
+// TestRenewClientSecret_RegistrationURIBoundToIssuer is the regression test for
+// the registration access token leak: the token is only sent to a
+// registration_client_uri on the issuer's host, or the operator-configured
+// issuer's host.
+func TestRenewClientSecret_RegistrationURIBoundToIssuer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		issuer           func(serverURL string) string
+		configuredIssuer func(serverURL string) string
+		wantErr          bool
+	}{
+		{
+			name:   "registration URI on the issuer's host",
+			issuer: func(serverURL string) string { return serverURL },
+		},
+		{
+			name:    "registration URI on another host than the issuer",
+			issuer:  func(string) string { return "https://other-as.example.com" },
+			wantErr: true,
+		},
+		{
+			name:             "registration URI on the operator-configured issuer's host",
+			issuer:           func(string) string { return "https://other-as.example.com" },
+			configuredIssuer: func(serverURL string) string { return serverURL },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"client_id":     "test-client-id",
+					"client_secret": "new-secret",
+				})
+			}))
+			t.Cleanup(server.Close)
+
+			config := &Config{
+				CachedClientID:     "test-client-id",
+				CachedRegClientURI: server.URL + "/register/test-client-id",
+				CachedRegTokenRef:  "reg-token-ref",
+			}
+			if tt.configuredIssuer != nil {
+				config.Issuer = tt.configuredIssuer(server.URL)
+			}
+			h := &Handler{
+				config: config,
+				secretProvider: newTestSecretProvider(t, map[string]string{
+					"reg-token-ref": "reg-access-token",
+				}),
+				clientCredentialsPersister: func(string, string, time.Time, string, string, string, int) error { return nil },
+			}
+
+			err := h.renewClientSecret(context.Background(), tt.issuer(server.URL), true)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "not on the authorization server's host")
+				assert.NotContains(t, err.Error(), "reg-access-token")
+				assert.Zero(t, requests.Load(), "the registration access token must not be sent")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, int32(1), requests.Load())
+		})
+	}
 }

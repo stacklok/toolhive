@@ -5,12 +5,14 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +49,26 @@ func TestScopeResponseProfileSelection(t *testing.T) {
 			t.Parallel()
 			cfg := &ScopeChallengeConfig{ResponseMode: tc.mode, ToolResultClients: []ScopeClientProfile{known}}
 			require.Equal(t, tc.tool, cfg.toolResult(scopeClientInfo(tc.info)))
+		})
+	}
+}
+
+func TestScopeResponseUnicodeProfileSelection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, version string
+		match         bool
+	}{
+		{name: strings.Repeat("界", 50), version: "1", match: true},
+		{name: strings.Repeat("界", 128), version: strings.Repeat("é", 128), match: true},
+		{name: strings.Repeat("界", 129), version: "1"},
+		{name: "client", version: strings.Repeat("é", 129)},
+	} {
+		t.Run(fmt.Sprintf("name=%d version=%d", utf8.RuneCountInString(tc.name), utf8.RuneCountInString(tc.version)), func(t *testing.T) {
+			t.Parallel()
+			profile := ScopeClientProfile{Name: tc.name, Version: tc.version}
+			cfg := &ScopeChallengeConfig{ResponseMode: "auto", ToolResultClients: []ScopeClientProfile{profile}}
+			require.Equal(t, tc.match, cfg.toolResult(scopeClientInfo(map[string]interface{}{"name": tc.name, "version": tc.version})))
 		})
 	}
 }

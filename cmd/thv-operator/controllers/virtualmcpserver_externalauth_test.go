@@ -2335,6 +2335,52 @@ func TestBuildOutgoingAuthEnvVars_WorkloadRefsAcrossSourceModes(t *testing.T) {
 			},
 		},
 		{
+			// The override wins in discovered mode too, so the vMCP runs the
+			// override's strategy and only its secret is mounted.
+			name:   "discovered override replaces the workload secret",
+			source: "discovered",
+			backends: map[string]mcpv1beta1.BackendAuthConfig{
+				"my-backend": {
+					Type:                  mcpv1beta1.BackendAuthTypeExternalAuthConfigRef,
+					ExternalAuthConfigRef: &mcpv1beta1.ExternalAuthConfigRef{Name: "override-auth"},
+				},
+			},
+			entries: []*mcpv1beta1.MCPServerEntry{
+				mcpServerEntryWithAuthRef("my-backend", "my-backend-auth"),
+			},
+			authConfigs: []*mcpv1beta1.MCPExternalAuthConfig{
+				headerInjectionAuthConfig("my-backend-auth", "my-backend-secret"),
+				headerInjectionAuthConfig("override-auth", "override-secret"),
+			},
+			workloads: []workloads.TypedWorkload{
+				{Name: "my-backend", Type: workloads.WorkloadTypeMCPServerEntry},
+			},
+			expectEnvVars: map[string]string{
+				"TOOLHIVE_HEADER_INJECTION_VALUE_OVERRIDE_AUTH": "override-secret/token",
+			},
+		},
+		{
+			// A "discovered" entry defers to the workload's auth, so it is not an
+			// override and the workload's secret stays mounted.
+			name:   "discovered entry keeps the workload secret",
+			source: "inline",
+			backends: map[string]mcpv1beta1.BackendAuthConfig{
+				"my-backend": {Type: mcpv1beta1.BackendAuthTypeDiscovered},
+			},
+			entries: []*mcpv1beta1.MCPServerEntry{
+				mcpServerEntryWithAuthRef("my-backend", "my-backend-auth"),
+			},
+			authConfigs: []*mcpv1beta1.MCPExternalAuthConfig{
+				headerInjectionAuthConfig("my-backend-auth", "my-backend-secret"),
+			},
+			workloads: []workloads.TypedWorkload{
+				{Name: "my-backend", Type: workloads.WorkloadTypeMCPServerEntry},
+			},
+			expectEnvVars: map[string]string{
+				"TOOLHIVE_HEADER_INJECTION_VALUE_MY_BACKEND_AUTH": "my-backend-secret/token",
+			},
+		},
+		{
 			// The skip is per workload, not per config: backend-b still needs
 			// shared-auth even though backend-a is overridden.
 			name:   "shared config still mounted for a non-overridden workload",
@@ -2465,4 +2511,84 @@ func TestBuildOutgoingAuthConfig_InlineModeKeepsWorkloadRefWithoutOverride(t *te
 	require.Contains(t, config.Backends, "my-backend",
 		"inline mode must keep the workload-referenced strategy for a backend with no inline override")
 	assert.Equal(t, "header_injection", config.Backends["my-backend"].Type)
+}
+
+// TestBuildOutgoingAuthConfig_DiscoveredEntryDefersToWorkload pins the meaning of
+// a spec.outgoingAuth.backends entry of type "discovered": use the workload's own
+// auth. It must not suppress the workload's strategy, must not leave an
+// unrunnable "discovered" strategy in the config, and must not turn a workload
+// whose reference failed to resolve into an unauthenticated backend.
+func TestBuildOutgoingAuthConfig_DiscoveredEntryDefersToWorkload(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		entry     *mcpv1beta1.MCPServerEntry
+		wantType  string
+		wantEnv   string
+		wantEntry bool
+	}{
+		{
+			name:      "workload with auth keeps its strategy",
+			entry:     mcpServerEntryWithAuthRef("my-backend", "my-backend-auth"),
+			wantType:  authtypes.StrategyTypeHeaderInjection,
+			wantEnv:   ctrlutil.GenerateUniqueHeaderInjectionEnvVarName("my-backend-auth"),
+			wantEntry: true,
+		},
+		{
+			name:      "workload without auth is unauthenticated",
+			entry:     mcpServerEntryWithAuthRef("my-backend", ""),
+			wantType:  authtypes.StrategyTypeUnauthenticated,
+			wantEntry: true,
+		},
+		{
+			name:      "workload with an unresolvable reference gets no entry",
+			entry:     mcpServerEntryWithAuthRef("my-backend", "missing-auth"),
+			wantEntry: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			scheme := testutil.NewScheme(t)
+			vmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+				v1beta1test.WithVMCPGroupRef("test-group"),
+				v1beta1test.WithVMCPOutgoingAuth(&mcpv1beta1.OutgoingAuthConfig{
+					Source: "inline",
+					Backends: map[string]mcpv1beta1.BackendAuthConfig{
+						"my-backend": {Type: mcpv1beta1.BackendAuthTypeDiscovered},
+					},
+				}),
+			)
+
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(vmcp, tt.entry, headerInjectionAuthConfig("my-backend-auth", "my-backend-secret")).
+				Build()
+
+			r := &VirtualMCPServerReconciler{
+				Client:           fakeClient,
+				Scheme:           scheme,
+				PlatformDetector: ctrlutil.NewSharedPlatformDetector(),
+			}
+
+			config, _, _ := r.buildOutgoingAuthConfig(context.Background(), vmcp, []workloads.TypedWorkload{
+				{Name: "my-backend", Type: workloads.WorkloadTypeMCPServerEntry},
+			})
+			require.NotNil(t, config)
+
+			strategy, ok := config.Backends["my-backend"]
+			require.Equal(t, tt.wantEntry, ok)
+			if !tt.wantEntry {
+				return
+			}
+			assert.Equal(t, tt.wantType, strategy.Type)
+			if tt.wantEnv != "" {
+				require.NotNil(t, strategy.HeaderInjection)
+				assert.Equal(t, tt.wantEnv, strategy.HeaderInjection.HeaderValueEnv)
+			}
+		})
+	}
 }

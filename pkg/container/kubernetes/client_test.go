@@ -1903,3 +1903,28 @@ func NewClientWithConfigAndPlatformDetector(
 		platformDetector: platformDetector,
 	}
 }
+
+// TestAttachPodName pins that the runner attaches to the StatefulSet's first
+// pod, the only one its Role may attach to, whatever order the pods are listed
+// in, and falls back to the first pod listed when that pod is missing.
+func TestAttachPodName(t *testing.T) {
+	t.Parallel()
+
+	pod := func(name string) corev1.Pod { return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}} }
+	tests := []struct {
+		name string
+		pods []corev1.Pod
+		want string
+	}{
+		{name: "single pod", pods: []corev1.Pod{pod("notes-0")}, want: "notes-0"},
+		{name: "first pod listed last", pods: []corev1.Pod{pod("notes-2"), pod("notes-1"), pod("notes-0")}, want: "notes-0"},
+		{name: "first pod missing", pods: []corev1.Pod{pod("notes-1"), pod("notes-2")}, want: "notes-1"},
+		{name: "other workload's first pod ignored", pods: []corev1.Pod{pod("notes-x"), pod("notesy-0")}, want: "notes-x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, attachPodName(tt.pods, "notes"))
+		})
+	}
+}

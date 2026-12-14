@@ -5,6 +5,7 @@ package rbac
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -13,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/stacklok/toolhive/cmd/thv-operator/pkg/kubernetes/ownership"
 )
 
 const (
@@ -53,6 +56,8 @@ func (c *Client) UpsertServiceAccountWithOwnerReference(
 // upsertServiceAccount creates or updates a Kubernetes ServiceAccount.
 // If owner is provided, sets a controller reference to establish ownership.
 // This ensures the service account is garbage collected when the owner is deleted.
+// An existing service account that owner does not control is neither updated nor
+// adopted; the function returns an *ownership.NotControlledError instead.
 // Returns the operation result (Created, Updated, or Unchanged) and any error.
 //
 // IMPORTANT: This function preserves existing Secrets and ImagePullSecrets fields
@@ -92,6 +97,12 @@ func (c *Client) upsertServiceAccount(
 	existing.Namespace = serviceAccount.Namespace
 
 	result, err := controllerutil.CreateOrUpdate(ctx, c.client, existing, func() error {
+		if owner != nil && existing.ResourceVersion != "" {
+			if err := ownership.RequireControlledBy(existing, owner); err != nil {
+				return err
+			}
+		}
+
 		// Set the desired state
 		existing.Labels = desiredLabels
 		existing.Annotations = desiredAnnotations
@@ -146,6 +157,8 @@ func (c *Client) UpsertRoleWithOwnerReference(
 // upsertRole creates or updates a Kubernetes Role.
 // If owner is provided, sets a controller reference to establish ownership.
 // This ensures the role is garbage collected when the owner is deleted.
+// An existing role that owner does not control is neither updated nor adopted;
+// the function returns an *ownership.NotControlledError instead.
 // Returns the operation result (Created, Updated, or Unchanged) and any error.
 func (c *Client) upsertRole(
 	ctx context.Context,
@@ -168,6 +181,12 @@ func (c *Client) upsertRole(
 	existing.Namespace = role.Namespace
 
 	result, err := controllerutil.CreateOrUpdate(ctx, c.client, existing, func() error {
+		if owner != nil && existing.ResourceVersion != "" {
+			if err := ownership.RequireControlledBy(existing, owner); err != nil {
+				return err
+			}
+		}
+
 		// Set the desired state
 		existing.Labels = desiredLabels
 		existing.Annotations = desiredAnnotations
@@ -206,9 +225,15 @@ func (c *Client) UpsertRoleBindingWithOwnerReference(
 // upsertRoleBinding creates or updates a Kubernetes RoleBinding.
 // If owner is provided, sets a controller reference to establish ownership.
 // This ensures the role binding is garbage collected when the owner is deleted.
+// An existing role binding that owner does not control is neither updated nor
+// adopted; the function returns an *ownership.NotControlledError instead.
 // Returns the operation result (Created, Updated, or Unchanged) and any error.
 //
 // IMPORTANT: RoleRef is immutable after creation. It can only be set when creating a new RoleBinding.
+// An existing role binding that owner controls but whose RoleRef differs from the
+// wanted one (say, after an operator upgrade renamed the role) is deleted and
+// recreated with the wanted RoleRef. Without an owner, such a binding is refused:
+// nothing establishes that it is this caller's to replace.
 func (c *Client) upsertRoleBinding(
 	ctx context.Context,
 	roleBinding *rbacv1.RoleBinding,
@@ -231,15 +256,28 @@ func (c *Client) upsertRoleBinding(
 	existing.Namespace = roleBinding.Namespace
 
 	result, err := controllerutil.CreateOrUpdate(ctx, c.client, existing, func() error {
+		if owner != nil && existing.ResourceVersion != "" {
+			if err := ownership.RequireControlledBy(existing, owner); err != nil {
+				return err
+			}
+		}
+
 		// Set the desired state
 		existing.Labels = desiredLabels
 		existing.Annotations = desiredAnnotations
-		existing.Subjects = desiredSubjects
-
 		// RoleRef is immutable after creation - only set it when creating a new RoleBinding
-		if existing.CreationTimestamp.IsZero() {
+		if existing.ResourceVersion == "" {
 			existing.RoleRef = desiredRoleRef
+		} else if existing.RoleRef != desiredRoleRef {
+			if owner != nil {
+				// The ownership check above passed, so the binding is ours to replace.
+				return errStaleRoleRef
+			}
+			return fmt.Errorf("role binding %s/%s refers to %s %q, want %s %q; delete it so it can be recreated",
+				existing.Namespace, existing.Name, existing.RoleRef.Kind, existing.RoleRef.Name,
+				desiredRoleRef.Kind, desiredRoleRef.Name)
 		}
+		existing.Subjects = desiredSubjects
 
 		// Set owner reference if provided
 		if owner != nil {
@@ -251,12 +289,58 @@ func (c *Client) upsertRoleBinding(
 		return nil
 	})
 
+	if errors.Is(err, errStaleRoleRef) {
+		return c.replaceRoleBinding(ctx, existing, roleBinding, owner)
+	}
 	if err != nil {
 		return controllerutil.OperationResultNone, fmt.Errorf("failed to upsert role binding %s in namespace %s: %w",
 			roleBinding.Name, roleBinding.Namespace, err)
 	}
 
 	return result, nil
+}
+
+// errStaleRoleRef tells upsertRoleBinding that the existing role binding is
+// controlled by the owner but refers to a different role.
+var errStaleRoleRef = errors.New("role binding refers to a different role")
+
+// replaceRoleBinding deletes stale, a role binding owner controls whose RoleRef
+// differs from desired's, and creates desired in its place. The delete is
+// conditioned on stale's UID and resourceVersion, so a binding changed or
+// replaced since it was read is left alone and the error is returned for a
+// retry. The result is Updated.
+func (c *Client) replaceRoleBinding(
+	ctx context.Context,
+	stale *rbacv1.RoleBinding,
+	desired *rbacv1.RoleBinding,
+	owner client.Object,
+) (OperationResult, error) {
+	uid, resourceVersion := stale.UID, stale.ResourceVersion
+	err := c.client.Delete(ctx, stale, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion})
+	if err != nil {
+		return controllerutil.OperationResultNone, fmt.Errorf(
+			"failed to delete role binding %s in namespace %s to change its role: %w",
+			desired.Name, desired.Namespace, err)
+	}
+
+	recreated := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        desired.Name,
+			Namespace:   desired.Namespace,
+			Labels:      desired.Labels,
+			Annotations: desired.Annotations,
+		},
+		RoleRef:  desired.RoleRef,
+		Subjects: desired.Subjects,
+	}
+	if err := controllerutil.SetControllerReference(owner, recreated, c.scheme); err != nil {
+		return controllerutil.OperationResultNone, fmt.Errorf("failed to set controller reference: %w", err)
+	}
+	if err := c.client.Create(ctx, recreated); err != nil {
+		return controllerutil.OperationResultNone, fmt.Errorf(
+			"failed to recreate role binding %s in namespace %s: %w", desired.Name, desired.Namespace, err)
+	}
+	return controllerutil.OperationResultUpdated, nil
 }
 
 // EnsureRBACResourcesParams contains the parameters for EnsureRBACResources.

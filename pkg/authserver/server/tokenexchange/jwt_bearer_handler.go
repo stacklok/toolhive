@@ -173,11 +173,9 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		return err
 	}
 	isWAG := form == JWTBearerAssertionTypeWAG
-	if err := checkBindings(claims, policy, resource, isWAG); err != nil {
-		if isWAG {
-			return wagBindingRefusal(err)
-		}
-		return plainBindingRefusal(err)
+	granted, err := bindAndGrantScopes(requester, claims, policy, resource, isWAG)
+	if err != nil {
+		return err
 	}
 	// A WAG always has a jti (requireJTI), so it shares the plain purpose.
 	purpose := jwtBearerReplayPurpose
@@ -195,11 +193,12 @@ func (h *JWTBearerHandler) HandleTokenEndpointRequest(ctx context.Context, reque
 		replayPurpose:     purpose,
 		replayKey:         assertionReplayKey(segments, claims.JWTID),
 		syntheticClientID: clientID,
+		scopes:            granted,
 	}); err != nil {
 		return err
 	}
 	if isWAG {
-		logWAGBindings(ctx, claims, policy, resource, clientID)
+		logWAGBindings(ctx, claims, policy, resource, clientID, granted)
 	}
 	return nil
 }
@@ -302,26 +301,100 @@ func evaluateBindings(
 }
 
 // checkBindings allows resource when any binding that matches the assertion
-// lists it. Matching bindings combine (union); order does not matter. Claim
-// bindings are evaluated only when allowClaim is true (the WAG branch). It
-// returns errSubjectUnbound when no binding matches and errResourceUnbound when
-// some binding matches but none lists resource; each handler maps them to its
-// own response.
-func checkBindings(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool) error {
+// lists it. Matching bindings combine (union); binding order does not change
+// the allow or deny decision. Claim bindings are evaluated only when
+// allowClaim is true (the WAG branch). It also returns the union, in binding
+// order without duplicates, of the Scopes of the matching bindings that list
+// resource. It returns errSubjectUnbound when no binding matches and
+// errResourceUnbound when some binding matches but none lists resource; each
+// handler maps them to its own response.
+func checkBindings(
+	claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, allowClaim bool,
+) ([]string, error) {
 	admitting, matched := evaluateBindings(claims, policy, resource, allowClaim)
 	switch {
 	case len(admitting) > 0:
-		return nil
+		var ceiling []string
+		for _, i := range admitting {
+			for _, scope := range policy.SubjectBindings[i].Scopes {
+				if !slices.Contains(ceiling, scope) {
+					ceiling = append(ceiling, scope)
+				}
+			}
+		}
+		return ceiling, nil
 	case matched:
-		return errResourceUnbound
+		return nil, errResourceUnbound
 	}
-	return errSubjectUnbound
+	return nil, errSubjectUnbound
 }
 
 // checkSubjectBinding is checkBindings without claim bindings, for plain and
-// ID-JAG assertions.
+// ID-JAG assertions. Those grants carry no binding scopes, so it discards them.
 func checkSubjectBinding(claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string) error {
-	return checkBindings(claims, policy, resource, false)
+	_, err := checkBindings(claims, policy, resource, false)
+	return err
+}
+
+// assertedScopes reads the WAG's scope claim from the raw verified claims.
+// present is false when the claim is absent. A present claim that is not a
+// JSON string (array, number, null, object) is refused: dropping it would
+// read as "no platform limit". scp is never read for a WAG.
+func assertedScopes(claims *ValidatedClaims) (scopes []string, present bool, err error) {
+	raw, present := claims.Claims["scope"]
+	if !present {
+		return nil, false, nil
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return nil, true, invalidAssertion("The WAG assertion scope claim must be a string.")
+	}
+	return strings.Fields(str), true, nil
+}
+
+// wagGrantedScopes applies the WAG scope rule: the ceiling, narrowed to the
+// asserted scopes when the claim is present; no requested scope grants the
+// whole narrowed ceiling; a requested scope outside it is refused with
+// invalid_scope, the rule of the SPIFFE client_credentials grant. A non-empty
+// ceiling that the claim narrows to nothing is refused too when no scope is
+// requested, because an empty grant would be written as "scope":"", which the
+// RFC 6749 scope grammar does not allow.
+func wagGrantedScopes(requested, ceiling, asserted []string, assertedPresent bool) ([]string, error) {
+	permitted := ceiling
+	if assertedPresent {
+		permitted = make([]string, 0, len(ceiling))
+		for _, scope := range ceiling {
+			if slices.Contains(asserted, scope) {
+				permitted = append(permitted, scope)
+			}
+		}
+	}
+	if len(requested) == 0 {
+		if len(ceiling) > 0 && len(permitted) == 0 {
+			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHint(
+				"The WAG scope claim leaves no scope to grant."))
+		}
+		return permitted, nil
+	}
+	granted := make([]string, 0, len(requested))
+	for _, scope := range requested {
+		if !slices.Contains(permitted, scope) {
+			return nil, errorsx.WithStack(fosite.ErrInvalidScope.WithHintf(
+				"The requested scope '%s' is not permitted for this grant.", scope))
+		}
+		if !slices.Contains(granted, scope) {
+			granted = append(granted, scope)
+		}
+	}
+	return granted, nil
+}
+
+// bindingRefusal maps a checkBindings error for the WAG or the plain grant.
+func bindingRefusal(isWAG bool, err error) error {
+	if isWAG {
+		return wagBindingRefusal(err)
+	}
+	return plainBindingRefusal(err)
 }
 
 // plainBindingRefusal maps a checkSubjectBinding error for the plain RFC 7523
@@ -338,15 +411,48 @@ func plainBindingRefusal(err error) error {
 	return err
 }
 
+// bindAndGrantScopes checks the bindings for resource and, for a WAG, returns
+// the scopes to grant. A WAG's scope claim is read first, so a malformed one
+// is refused before the bindings are evaluated. Plain assertions grant no
+// scopes.
+func bindAndGrantScopes(
+	requester fosite.AccessRequester, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource string, isWAG bool,
+) ([]string, error) {
+	var asserted []string
+	var assertedPresent bool
+	if isWAG {
+		// fosite reads only the first scope value, so a repeated parameter
+		// would silently drop the rest and could widen the grant.
+		if len(requester.GetRequestForm()["scope"]) > 1 {
+			return nil, errorsx.WithStack(fosite.ErrInvalidRequest.WithHint(
+				"The scope parameter must not be repeated."))
+		}
+		var err error
+		if asserted, assertedPresent, err = assertedScopes(claims); err != nil {
+			return nil, err
+		}
+	}
+	ceiling, err := checkBindings(claims, policy, resource, isWAG)
+	if err != nil {
+		return nil, bindingRefusal(isWAG, err)
+	}
+	if !isWAG {
+		return nil, nil
+	}
+	return wagGrantedScopes(requester.GetRequestedScopes(), ceiling, asserted, assertedPresent)
+}
+
 // logWAGBindings records at Debug which bindings admitted a redeemed WAG, so
 // an operator can trace a token back to the configuration that allowed it.
 // Bindings are named from configuration only: a claim binding by its index
 // and label, a subject binding by its index alone, because its subject is the
 // assertion's sub, which is never logged. No claim value is taken from the
-// assertion. It runs after the token is minted, so a refused or replayed WAG
+// assertion. The granted scopes come from server configuration, so they are
+// safe to log. It runs after the token is minted, so a refused or replayed WAG
 // is never logged as admitted.
 func logWAGBindings(
 	ctx context.Context, claims *ValidatedClaims, policy *JWTBearerGrantPolicy, resource, clientID string,
+	granted []string,
 ) {
 	if !slog.Default().Enabled(ctx, slog.LevelDebug) {
 		return
@@ -361,7 +467,7 @@ func logWAGBindings(
 		matched = append(matched, name)
 	}
 	slog.DebugContext(ctx, "WAG redeemed",
-		"client_id", clientID, "issuer", claims.Issuer, "resource", resource, "bindings", matched)
+		"client_id", clientID, "issuer", claims.Issuer, "resource", resource, "bindings", matched, "scopes", granted)
 }
 
 // wagBindingRefusal maps a checkBindings error for a WAG. The assertion is
@@ -454,7 +560,7 @@ func validateJWTBearerAssertionForm(form url.Values) (string, error) {
 // "application/" prefix) is a WAG. Every other value is refused, including
 // every spelling of the ID-JAG type.
 func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
-	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
+	parsed, err := parseSignedJWT(assertion)
 	if err != nil {
 		return "", invalidAssertion("The assertion is not a valid signed JWT.")
 	}
@@ -500,7 +606,7 @@ func classifyAssertionType(assertion string) (JWTBearerAssertionType, error) {
 // access token. Revisit the ID-JAG exactness if an issuer is found to emit a
 // variant spelling.
 func assertionType(assertion string) string {
-	parsed, err := jwt.ParseSigned(assertion, allowedSignatureAlgorithms)
+	parsed, err := parseSignedJWT(assertion)
 	if err != nil || len(parsed.Headers) != 1 {
 		return ""
 	}

@@ -55,9 +55,12 @@ func TestTerminalTokenRefusedInTokenExchange(t *testing.T) {
 
 	tj := newTestJWKS(t)
 
+	// An actor token must name the caller, so its sub is the client ID.
+	actorClaims := validClaims()
+	actorClaims.Subject = testAgentClientID
 	actorForm := func(extra map[string]any) map[string]string {
 		return map[string]string{
-			"actor_token":      tj.signToken(t, validClaims(), extra),
+			"actor_token":      tj.signToken(t, actorClaims, extra),
 			"actor_token_type": oauthproto.TokenTypeJWT,
 		}
 	}

@@ -228,9 +228,9 @@ attack surface entirely.
 ### Bootstrap lifecycle
 
 1. ToolHive generates a protobuf-JSON bootstrap file at mode `0644` in a new
-   `0700` directory under `os.TempDir()`. The file holds the deployment's
-   ingress token, so other local users must not read it; see
-   [Ingress token](05-runconfig-and-permissions.md#ingress-token).
+   `0700` directory under `$XDG_STATE_HOME/toolhive/proxy-configs`. The file
+   holds the deployment's ingress token, so other local users must not read
+   it; see [Ingress token](05-runconfig-and-permissions.md#ingress-token).
 2. The file is bind-mounted read-only into the Envoy container at
    `/etc/envoy/envoy.json`.
 3. Envoy reads it once at startup.
@@ -238,8 +238,7 @@ attack surface entirely.
 The bootstrap file is **not** removed when the workload is torn down — there is
 no cleanup hook for it today. The only removal path is a best-effort cleanup if
 setup fails. As a result, a bootstrap file and its private directory persist in
-the OS temp directory until the OS reclaims it. This is a known limitation (see
-below).
+the state directory. This is a known limitation (see below).
 
 ## Selection
 
@@ -303,9 +302,9 @@ come later once the backend is stable.
   check would not keep other workloads out, since a client chooses the header;
   the ingress token does that.
 - **Bootstrap file not cleaned up.** The generated bootstrap file (in a `0700`
-  directory in the OS temp directory) is not removed on workload teardown; it is
-  only removed when setup fails. Files accumulate until the OS reclaims the temp
-  directory. Each holds the token of an ingress that no longer runs.
+  directory below `$XDG_STATE_HOME/toolhive/proxy-configs`) is not removed on
+  workload teardown; it is only removed when setup fails. Files accumulate in
+  the state directory. Each holds the token of an ingress that no longer runs.
 - **Deny-all on empty profile (deliberate divergence).** A nil or empty
   permission profile produces an empty ALLOW policy map, which under Envoy's
   default-deny RBAC means deny-all. Squid, by contrast, defaults to allow-all

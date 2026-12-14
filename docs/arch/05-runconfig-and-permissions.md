@@ -735,17 +735,20 @@ The ingress also keeps the token from leaking back out:
 
 The token lives only in the proxy runner's memory and in the ingress proxy's
 configuration file (Squid config or Envoy bootstrap). ToolHive writes that file
-into a new directory under the OS temp directory on every deployment
-(`toolhive-ingress-*`, mode `0700`) and bind-mounts the file into the
-container. The file itself is `0644` so that the proxy user in the container can
-read it through the mount, but other local users cannot reach it through the
-private directory. Processes running as the same user, and workloads whose
-permission profile mounts that directory or one of its parents, can still read
-the token and so reach the ingress without the proxy runner. The new path on
-every deployment makes ToolHive recreate the proxy rather than reuse one with an
-old token. As with the configuration files before, a file is removed only when
-its proxy fails to start; a leftover file holds the token of an ingress that no
-longer runs.
+into a new directory below `$XDG_STATE_HOME/toolhive/proxy-configs` on every
+deployment (`proxy-*`, mode `0700`) and bind-mounts the file into the
+container. The egress Squid config and its error page are written the same
+way. ToolHive refuses to use the directory unless it and its parent are owned
+by the current user and not writable by others, and passes the runtime a path
+with no symlinks in it. The file itself is `0644` so that the proxy user in the
+container can read it through the mount, but other local users cannot reach it
+through the private directory. Processes running as the same user, and
+workloads whose permission profile mounts the state directory or one of its
+parents, can still read the token and so reach the ingress without the proxy
+runner. The new path on every deployment makes ToolHive recreate the proxy
+rather than reuse one with an old token. A file is removed only when its proxy
+fails to start; a leftover file holds the token of an ingress that no longer
+runs, and stays in the state directory until removed by hand.
 
 The token is not stored in the run configuration, labels or any state store,
 and it is never logged. No restart path needs it back: every start of the proxy

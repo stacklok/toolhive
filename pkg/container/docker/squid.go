@@ -78,7 +78,7 @@ func createIngressSquidContainer(
 	portBindings map[string][]runtime.PortBinding,
 	ingressToken string,
 ) (string, error) {
-	squidConfPath, err := writeIngressConfig("squid.conf",
+	squidConfPath, err := writeProxyFile("squid.conf",
 		ingressSquidConf(containerName, upstreamHost, upstreamPort, squidPort, ingressToken))
 	if err != nil {
 		return "", err
@@ -95,7 +95,7 @@ func createIngressSquidContainer(
 		squidConfPath,
 	)
 	if err != nil {
-		removeIngressConfig(squidConfPath)
+		removeProxyFile(squidConfPath)
 	}
 	return id, err
 }
@@ -118,13 +118,13 @@ func createEgressSquidContainer(
 	squidConfPath, err := createTempEgressSquidConf(
 		perm, containerName, allowDockerGateway, gatewayIPs, workloadSubnets, blocked)
 	if err != nil {
-		return "", fmt.Errorf("failed to create temporary squid.conf: %w", err)
+		return "", fmt.Errorf("failed to create squid.conf: %w", err)
 	}
 	var extraMounts []runtime.Mount
 	if len(blocked) > 0 {
-		pagePath, err := writeTempSquidFile("squid-page-*.html", squidBlockedPage)
+		pagePath, err := writeProxyFile("squid-page.html", squidBlockedPage)
 		if err != nil {
-			return "", fmt.Errorf("failed to create temporary squid error page: %w", err)
+			return "", fmt.Errorf("failed to create squid error page: %w", err)
 		}
 		extraMounts = append(extraMounts, runtime.Mount{Source: pagePath, Target: squidBlockedPagePath, ReadOnly: true})
 	}
@@ -485,33 +485,7 @@ func createTempEgressSquidConf(
 
 	sb.WriteString("http_access deny all\n")
 
-	return writeTempSquidFile("squid-*.conf", sb.String())
-}
-
-// writeTempSquidFile writes contents to a new temporary file that the squid
-// user in the container can read, and returns its path.
-func writeTempSquidFile(pattern, contents string) (string, error) {
-	tmpFile, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err := tmpFile.Close(); err != nil {
-			// Non-fatal: temp file cleanup failure
-			slog.Warn("failed to close temp file", "error", err)
-		}
-	}()
-
-	if _, err := tmpFile.WriteString(contents); err != nil {
-		return "", fmt.Errorf("failed to write to temporary file: %w", err)
-	}
-
-	// Set file permissions to be readable by all users (including squid user in container)
-	if err := tmpFile.Chmod(0644); err != nil {
-		return "", fmt.Errorf("failed to set file permissions: %w", err)
-	}
-
-	return tmpFile.Name(), nil
+	return writeProxyFile("squid.conf", sb.String())
 }
 
 func writeCommonConfig(sb *strings.Builder, hostnameBase string, direction proxyDirection) {

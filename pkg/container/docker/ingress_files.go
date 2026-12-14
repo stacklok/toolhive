@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/adrg/xdg"
+
+	"github.com/stacklok/toolhive/pkg/fileutils"
 )
 
 // newIngressToken returns a random per-deployment ingress token: 256 bits from
@@ -32,19 +36,27 @@ func validateIngressToken(token string) error {
 	return nil
 }
 
-// writeIngressConfig writes content, a proxy configuration that holds the
-// deployment's ingress token, to a file called name in a new private
-// directory under the OS temp directory, and returns the file's path.
+// proxyFileRoot is the directory below which writeProxyFile creates a new
+// directory for every file it writes.
+var proxyFileRoot = filepath.Join(xdg.StateHome, "toolhive", "proxy-configs")
+
+// writeProxyFile writes content, a file that a proxy container bind-mounts,
+// to a file called name in a new private directory below the user's state
+// directory, and returns the file's path.
 //
-// The directory is 0700, so other local users cannot read the token. The file
-// is 0644 so that the proxy user in the container can read it: a bind-mounted
-// file is opened through the mount, not through its host parent directory. A
-// new path on every deployment makes createContainer recreate the proxy rather
-// than reuse one that still holds the previous token.
-func writeIngressConfig(name, content string) (_ string, retErr error) {
-	dir, err := os.MkdirTemp("", "toolhive-ingress-")
+// The directory is 0700 and lives outside the shared temp directory, so that
+// neither other local users nor a workload that mounts the temp directory can
+// read or replace the file; ingress configurations hold the deployment's
+// ingress token, and the container runtime reads the file again whenever it
+// restarts the proxy (see fileutils.MkdirPrivateTemp). The file is 0644 so
+// that the proxy user in the container can read it: a bind-mounted file is
+// opened through the mount, not through its host parent directory. A new path
+// on every deployment makes createContainer recreate the proxy rather than
+// reuse one that still holds the previous token.
+func writeProxyFile(name, content string) (_ string, retErr error) {
+	dir, err := fileutils.MkdirPrivateTemp(proxyFileRoot, "proxy-")
 	if err != nil {
-		return "", fmt.Errorf("failed to create ingress config directory: %w", err)
+		return "", fmt.Errorf("failed to create proxy config directory: %w", err)
 	}
 	defer func() {
 		if retErr != nil {
@@ -53,17 +65,17 @@ func writeIngressConfig(name, content string) (_ string, retErr error) {
 	}()
 	path := filepath.Join(dir, name)
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		return "", fmt.Errorf("failed to write ingress config: %w", err)
+		return "", fmt.Errorf("failed to write proxy config: %w", err)
 	}
 	// Chmod, because WriteFile's mode is subject to the umask.
 	if err := os.Chmod(path, 0o644); err != nil { //nolint:gosec // G302: the parent directory is 0700
-		return "", fmt.Errorf("failed to set ingress config permissions: %w", err)
+		return "", fmt.Errorf("failed to set proxy config permissions: %w", err)
 	}
 	return path, nil
 }
 
-// removeIngressConfig removes a file written by writeIngressConfig, and its
+// removeProxyFile removes a file written by writeProxyFile, and its
 // directory, after the proxy that would have used it failed to start.
-func removeIngressConfig(path string) {
+func removeProxyFile(path string) {
 	_ = os.RemoveAll(filepath.Dir(path))
 }

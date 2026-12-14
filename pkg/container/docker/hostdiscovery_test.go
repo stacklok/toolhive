@@ -213,7 +213,7 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses, testInternalSubnets,
 				spec.blockedDestinations(squidNilProfileAllowsAll))
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, os.Remove(file)) })
+			t.Cleanup(func() { removeProxyFile(file) })
 			data, err := os.ReadFile(file)
 			require.NoError(t, err)
 			text := string(data)

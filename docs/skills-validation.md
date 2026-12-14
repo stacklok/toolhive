@@ -141,8 +141,10 @@ untagged fences, indented code blocks and inline code spans (outside link text)
 only for commands that start with `./`, since those often just list or name
 files. A leading `$ ` prompt is removed; in `console` blocks only lines starting
 with a `$ ` or `# ` prompt are commands. `command -v` and `command -V` only
-look a command up and are not reported. The check is skipped for skills
-bundled in a plugin, which are installed with executable bits.
+look a command up and are not reported. A file reached through a symlinked
+directory that leads outside the skill directory is not read and not reported.
+The check is skipped for skills bundled in a plugin, which are installed with
+executable bits.
 
 **Skipped references.** URLs and other schemes, `#anchors`, `<placeholders>`,
 `${VAR}` and `$VAR`, `{{ templates }}`, glob characters (`* ? [ ] { }`),

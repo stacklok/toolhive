@@ -354,28 +354,53 @@ func TestValidateSkillDir_LinkedMarkdown(t *testing.T) {
 	}
 }
 
-func TestValidateSkillDir_LinkThroughEscapingSymlink(t *testing.T) {
+func TestValidateSkillDir_ThroughEscapingSymlink(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks needs extra privileges on Windows")
 	}
 
-	// A symlinked directory inside the skill points outside it. A link through
-	// it is not followed, so the markdown file outside is never scanned.
-	outside := t.TempDir()
-	writeTree(t, outside, map[string]string{"a.md": "[gone](gone.md)\n"})
-	dir := makeSkillDir(t, "sk", refFrontmatter+"[a](docs/a.md)\n")
-	require.NoError(t, os.Symlink(outside, filepath.Join(dir, "docs")))
-
-	result, err := ValidateSkillDir(dir)
-	require.NoError(t, err)
-	var hits []refHit
-	for _, f := range result.Findings {
-		if f.Rule == RuleRefUnresolved || f.Rule == RuleRefEscapesRoot {
-			hits = append(hits, refHit{f.Rule, f.File, f.Line})
-		}
+	// A symlinked directory inside the skill points outside it. Paths through
+	// it are not stat'ed or read: a linked markdown file outside is never
+	// scanned, and a script outside is never checked for direct execution.
+	tests := []struct {
+		name string
+		body string
+		want []refHit
+	}{
+		{
+			name: "link to markdown",
+			body: "[a](docs/a.md)\n",
+			want: []refHit{{RuleRefUnresolved, SkillMDFile, 5}},
+		},
+		{
+			name: "direct exec of script",
+			body: "```bash\n./docs/run.sh\n```\n",
+		},
 	}
-	assert.Equal(t, []refHit{{RuleRefUnresolved, SkillMDFile, 5}}, hits)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			outside := t.TempDir()
+			writeTree(t, outside, map[string]string{
+				"a.md":   "[gone](gone.md)\n",
+				"run.sh": "#!/bin/sh\n",
+			})
+			dir := makeSkillDir(t, "sk", refFrontmatter+tt.body)
+			require.NoError(t, os.Symlink(outside, filepath.Join(dir, "docs")))
+
+			result, err := ValidateSkillDir(dir)
+			require.NoError(t, err)
+			var hits []refHit
+			for _, f := range result.Findings {
+				switch f.Rule {
+				case RuleRefUnresolved, RuleRefEscapesRoot, RuleScriptDirectExec:
+					hits = append(hits, refHit{f.Rule, f.File, f.Line})
+				}
+			}
+			assert.Equal(t, tt.want, hits)
+		})
+	}
 }
 
 func TestValidateSkillDir_ReferenceLimits(t *testing.T) {
@@ -728,14 +753,21 @@ func TestScriptInterpreter(t *testing.T) {
 			ok     bool
 		}{"locked.sh", "bash", true})
 	}
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
 			t.Parallel()
-			interp, ok := scriptInterpreter(filepath.Join(dir, tt.file))
+			interp, ok := scriptInterpreter(root, tt.file)
 			assert.Equal(t, tt.ok, ok)
 			assert.Equal(t, tt.interp, interp)
 		})
 	}
+
+	// Without a root (it could not be opened), nothing is a script.
+	_, ok := scriptInterpreter(nil, "a.py")
+	assert.False(t, ok)
 }
 
 func TestRefPositionFallbacks(t *testing.T) {

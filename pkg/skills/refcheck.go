@@ -68,7 +68,8 @@ type refChecker struct {
 	// are installed in subdirectories of skillDir of the same name.
 	embedded map[string]bool
 	md       parser.Parser
-	// rootFS confines the stat and read of link targets to root, so that a
+	// rootFS confines the stat and read of skill files (link targets, scanned
+	// markdown, scripts checked for direct execution) to root, so that a
 	// symlinked directory inside the tree cannot lead them outside it.
 	rootFS *os.Root
 
@@ -341,10 +342,11 @@ func (c *refChecker) checkExecWord(file, rel, cmd string, line int) {
 	}
 	for _, base := range c.bases(file) {
 		p := filepath.Join(base, filepath.FromSlash(target))
-		if !within(c.root, p) {
+		name, err := c.rootRel(p)
+		if err != nil {
 			continue
 		}
-		if interp, ok := scriptInterpreter(p); ok {
+		if interp, ok := scriptInterpreter(c.rootFS, name); ok {
 			hint := "run it through its interpreter"
 			if interp != "" {
 				hint = fmt.Sprintf("run it through an interpreter (for example %q)",
@@ -374,7 +376,7 @@ func (c *refChecker) embeddedDependency(p string) (string, bool) {
 	}
 	// dep is one of the embedded dependency names, each a valid skill name
 	// (no separators or dots), so the path is a direct child of skillDir.
-	if _, err := os.Lstat(filepath.Join(c.skillDir, dep)); err == nil {
+	if _, err := c.lstat(filepath.Join(c.skillDir, dep)); err == nil {
 		return "", false
 	}
 	return dep, true
@@ -475,25 +477,29 @@ func refTarget(raw string, isLink bool) (string, bool) {
 	return s, true
 }
 
-// scriptInterpreter reports whether p is a regular file that looks
-// executable: it starts with "#!", has a script extension, or has no
-// extension. It also returns the interpreter to suggest, or "" if unknown.
-func scriptInterpreter(p string) (string, bool) {
-	info, err := os.Lstat(p)
+// scriptInterpreter reports whether name, resolved inside root, is a regular
+// file that looks executable: it starts with "#!", has a script extension, or
+// has no extension. It also returns the interpreter to suggest, or "" if
+// unknown. A path that leaves root, also through a symlink, is not a script.
+func scriptInterpreter(root *os.Root, name string) (string, bool) {
+	if root == nil {
+		return "", false
+	}
+	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() {
 		return "", false
 	}
-	if interp, ok := shebangInterpreter(p); ok {
+	if interp, ok := shebangInterpreter(root, name); ok {
 		return interp, true
 	}
-	interp, ok := scriptExtensions[strings.ToLower(filepath.Ext(p))]
+	interp, ok := scriptExtensions[strings.ToLower(filepath.Ext(name))]
 	return interp, ok
 }
 
-// shebangInterpreter returns the program named by p's "#!" line, skipping
-// env and its flags, and whether p has one.
-func shebangInterpreter(p string) (string, bool) {
-	f, err := os.Open(p) //#nosec G304 -- p is inside the containment root
+// shebangInterpreter returns the program named by the "#!" line of name,
+// resolved inside root, skipping env and its flags, and whether it has one.
+func shebangInterpreter(root *os.Root, name string) (string, bool) {
+	f, err := root.Open(name)
 	if err != nil {
 		return "", false
 	}

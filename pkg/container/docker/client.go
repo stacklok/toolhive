@@ -792,7 +792,7 @@ func (*Client) addReadOnlyMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -821,8 +821,11 @@ func (*Client) addReadOnlyMounts(
 		})
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // addReadWriteMounts adds read-write mounts to the permission config
@@ -830,7 +833,7 @@ func (*Client) addReadWriteMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
-) {
+) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
 		if err != nil {
@@ -873,15 +876,23 @@ func (*Client) addReadWriteMounts(
 		}
 
 		// Process ignore patterns and add tmpfs overlays
-		addIgnoreOverlays(config, absPath, target, ignoreConfig)
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts
-func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config) {
+// addIgnoreOverlays processes ignore patterns for a mount and adds overlay mounts.
+// It returns an error when an ignore file exists but cannot be read, or when a
+// path it names cannot be hidden, so the container is not started with that
+// path visible. A missing ignore file is not an error.
+func addIgnoreOverlays(
+	config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config,
+) error {
 	// Skip if no ignore configuration is provided
 	if ignoreConfig == nil {
-		return
+		return nil
 	}
 
 	// Create ignore processor with configuration
@@ -890,20 +901,24 @@ func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPat
 	// Load global ignore patterns if enabled
 	if ignoreConfig.LoadGlobal {
 		if err := ignoreProcessor.LoadGlobal(); err != nil {
-			slog.Debug("failed to load global ignore patterns", "error", err)
-			// Continue without global patterns
+			return fmt.Errorf("failed to load global ignore patterns: %w", err)
 		}
 	}
 
 	// Load local ignore patterns from the source directory
 	if err := ignoreProcessor.LoadLocal(sourceDir); err != nil {
-		//nolint:gosec // G706: source directory from mount config
-		slog.Debug("failed to load local ignore patterns", "dir", sourceDir, "error", err)
-		// Continue without local patterns
+		return fmt.Errorf("failed to load ignore patterns for mount %s: %w", sourceDir, err)
 	}
 
 	// Get overlay mounts (all using bind mounts now)
-	overlayMounts := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	overlayMounts, err := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
+	if err != nil {
+		// Remove any overlay files and directories created before the failure.
+		if cleanupErr := ignoreProcessor.Cleanup(); cleanupErr != nil {
+			slog.Debug("failed to clean up ignore overlay artifacts", "error", cleanupErr)
+		}
+		return fmt.Errorf("failed to set up .thvignore overlays for mount %s: %w", sourceDir, err)
+	}
 
 	// Add overlay mounts to the configuration
 	for _, overlayMount := range overlayMounts {
@@ -919,6 +934,7 @@ func addIgnoreOverlays(config *runtime.PermissionConfig, sourceDir, containerPat
 			"host_path", overlayMount.HostPath,
 			"container_path", overlayMount.ContainerPath)
 	}
+	return nil
 }
 
 // convertRelativePathToAbsolute converts a relative path to an absolute path
@@ -969,8 +985,12 @@ func (c *Client) getPermissionConfigFromProfile(
 	}
 
 	// Add mounts
-	c.addReadOnlyMounts(config, profile.Read, ignoreConfig)
-	c.addReadWriteMounts(config, profile.Write, ignoreConfig)
+	if err := c.addReadOnlyMounts(config, profile.Read, ignoreConfig); err != nil {
+		return nil, err
+	}
+	if err := c.addReadWriteMounts(config, profile.Write, ignoreConfig); err != nil {
+		return nil, err
+	}
 
 	// Validate transport type
 	switch transportType {

@@ -236,7 +236,9 @@ func TestGetMatchingPaths(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			result := len(processor.getMatchingPaths(tmpDir, tc.pattern)) > 0
+			paths, err := processor.getMatchingPaths(tmpDir, tc.pattern)
+			require.NoError(t, err)
+			result := len(paths) > 0
 			if result != tc.expected {
 				t.Errorf("Expected pattern '%s' to match: %v, but got: %v", tc.pattern, tc.expected, result)
 			}
@@ -269,7 +271,8 @@ func TestGetOverlayMounts(t *testing.T) {
 	processor.GlobalPatterns = []string{"node_modules/", ".DS_Store"}
 	processor.LocalPatterns = []string{".ssh/", ".env"}
 
-	overlayMounts := processor.GetOverlayMounts(tmpDir, "/app")
+	overlayMounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+	require.NoError(t, err)
 
 	// Should get overlays for patterns that match existing files/dirs
 	if len(overlayMounts) != 2 {
@@ -384,8 +387,10 @@ func TestGetOverlayMountsConfinedToMount(t *testing.T) {
 			t.Cleanup(func() { _ = processor.Cleanup() })
 			processor.LocalPatterns = []string{tc.pattern}
 
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.NoError(t, err)
 			var got []string
-			for _, m := range processor.GetOverlayMounts(ws, "/app") {
+			for _, m := range mounts {
 				got = append(got, m.ContainerPath)
 			}
 			require.Equal(t, tc.expected, got)
@@ -437,7 +442,9 @@ func TestGetOverlayMountsMissingMount(t *testing.T) {
 	t.Parallel()
 	processor := NewProcessor(&Config{})
 	processor.LocalPatterns = []string{"file"}
-	require.Empty(t, processor.GetOverlayMounts(filepath.Join(t.TempDir(), "missing"), "/app"))
+	mounts, err := processor.GetOverlayMounts(filepath.Join(t.TempDir(), "missing"), "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
 }
 
 func TestRelWithin(t *testing.T) {
@@ -493,7 +500,8 @@ func TestProcessorCleanup(t *testing.T) {
 	processor.LocalPatterns = []string{".ssh/", ".env"}
 
 	// Generate overlay mounts (which creates artifacts)
-	overlayMounts := processor.GetOverlayMounts(tmpDir, "/app")
+	overlayMounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+	require.NoError(t, err)
 
 	// Collect artifact paths for verification
 	var artifactPaths []string
@@ -544,7 +552,10 @@ func TestGetOverlayMountsConcurrentCleanup(t *testing.T) {
 				processor := NewProcessor(&Config{LoadGlobal: false})
 				processor.LocalPatterns = []string{".ssh/"}
 
-				mounts := processor.GetOverlayMounts(tmpDir, "/app")
+				mounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+				if err != nil {
+					t.Errorf("GetOverlayMounts failed: %v", err)
+				}
 				if len(mounts) != 1 {
 					t.Errorf("Expected 1 overlay mount, but got %d", len(mounts))
 				}
@@ -574,7 +585,8 @@ func TestGetMatchingPathsWildcardDirectoryPattern(t *testing.T) {
 
 	processor := NewProcessor(&Config{LoadGlobal: false})
 
-	got := processor.getMatchingPaths(tmpDir, "secrets-*/")
+	got, err := processor.getMatchingPaths(tmpDir, "secrets-*/")
+	require.NoError(t, err)
 	want := []string{
 		filepath.Join(tmpDir, "secrets-prod"),
 		filepath.Join(tmpDir, "secrets-dev"),
@@ -595,4 +607,76 @@ func TestGetMatchingPathsWildcardDirectoryPattern(t *testing.T) {
 			t.Errorf("getMatchingPaths(%q) missing %q; got %v", "secrets-*/", w, got)
 		}
 	}
+}
+
+// TestGetOverlayMountsFailsWhenPathCannotBeHidden verifies that a path an
+// ignore pattern matches is never left visible silently: when its overlay
+// cannot be set up, GetOverlayMounts returns an error instead of dropping it.
+func TestGetOverlayMountsFailsWhenPathCannotBeHidden(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, "secrets"), 0o750))
+
+	// A regular file where the artifact directory should be, so the empty
+	// directory that replaces "secrets/" cannot be created.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+
+	processor := NewProcessor(&Config{})
+	processor.artifactDir = filepath.Join(blocker, "overlays")
+	processor.LocalPatterns = []string{"secrets/"}
+
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.Error(t, err)
+	require.ErrorContains(t, err, `"secrets/"`)
+	require.Nil(t, mounts)
+}
+
+// TestGetOverlayMountsFailsWhenFileOverlayCannotBeCreated covers the file case:
+// the shared empty file is created in the temp directory, which is made
+// unusable here. It does not run in parallel because it changes TMPDIR.
+func TestGetOverlayMountsFailsWhenFileOverlayCannotBeCreated(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("TOKEN=x"), 0o600))
+
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+	processor := NewProcessor(&Config{})
+	processor.LocalPatterns = []string{".env"}
+
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.Error(t, err)
+	require.ErrorContains(t, err, `".env"`)
+	require.Nil(t, mounts)
+}
+
+func TestGetOverlayMountsRejectsMalformedPattern(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "keep"), nil, 0o600))
+
+	for _, pattern := range []string{"[", "secrets-[/"} {
+		t.Run(pattern, func(t *testing.T) {
+			t.Parallel()
+			processor := NewProcessor(&Config{})
+			t.Cleanup(func() { _ = processor.Cleanup() })
+			processor.LocalPatterns = []string{"keep", pattern}
+
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.ErrorIs(t, err, filepath.ErrBadPattern)
+			require.ErrorContains(t, err, pattern)
+			require.Nil(t, mounts)
+		})
+	}
+}
+
+func TestGetOverlayMountsWithoutPatterns(t *testing.T) {
+	t.Parallel()
+
+	processor := NewProcessor(&Config{})
+	mounts, err := processor.GetOverlayMounts(t.TempDir(), "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
 }

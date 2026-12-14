@@ -328,6 +328,28 @@ losers are dropped. If any conflicting backend is unlisted, **all** candidates
 in that collision are dropped from both advertising and routing, with no prefix
 fallback, and the collision is logged at `ERROR`.
 
+A configured composite tool owns its name, whatever the strategy: a backend tool
+with the same advertised name (compared after conflict resolution and tool
+overrides) is never served under it. The rule is fixed by configuration. It does
+not depend on the caller, on admission, or on backend health. The core leaves the
+backend tool out of `tools/list`, the per-backend list answer and the backend
+visibility check. A call to the name runs the composite when it is served. While
+it is withheld (a step is unreachable, or its annotations contradict the
+guardrail), the call is refused as unavailable (`vmcp.ErrBackendUnavailable`; on
+the session path the SDK answers the unlisted name as not found) and never runs
+the backend tool. The backend tool stays in the routing table, so a composite step
+can still call it. Each hidden tool is logged at `WARN` once per process per tool
+name and backend.
+
+The trade-off is accepted: a caller whose policy allows the backend tool but
+refuses the composite (composites carry no backend, so backend-scoped permits
+refuse them) gets neither tool under that name. The operator chose the name by
+configuring the composite, and the `WARN` names the backend tool it hides. To keep
+both tools, rename one: give the backend tool a tool override in the aggregation
+config, or rename the composite. Before this change, any such collision made the
+core omit every composite tool. A sign-in tool keeps its reserved name; a
+composite with that name is withheld instead.
+
 The three strategies above cover **tools**. Resources, resource templates, and
 prompts are resolved separately (`aggregator/capability_conflicts.go`), with
 policies that deliberately differ by what the identity *is*:
@@ -2339,7 +2361,7 @@ refuses its messages, while other replicas follow the record.
 
 **Dispatch.** The middleware resolves the route on one aggregation and the core
 dispatches on another, and a backend can drop out of the view in between, moving the
-tool name to another backend or to a composite it shadowed. So `core.CallTool` repeats
+tool name to another backend. So `core.CallTool` repeats
 the check on the view it dispatches from, as it repeats admission: for a call-bound
 token it refuses a composite tool and a backend other than the entry's `server`, with
 `ErrAuthorizationFailed`, before reaching any backend. It refuses every call from an

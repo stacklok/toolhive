@@ -76,12 +76,12 @@ func (c *coreVMCP) CallTool(
 	// Resolve the advertised view ONCE and thread it through the three consumers
 	// below (admission, the not-found guard, the composite branch). Each of
 	// accessibleComposites and advertisedTools re-runs FilterWorkflowDefsForSession,
-	// ValidateNoToolConflicts and ConvertWorkflowDefsToTools, so computing them per
+	// FilterWorkflowDefsByAnnotations and ConvertWorkflowDefsToTools, so computing them per
 	// consumer meant three passes and two concatenated-slice allocations per call.
 	// Sharing one result also removes any chance of the admission lookup and the
 	// guard below disagreeing about what is advertised.
 	composites := c.accessibleComposites(agg)
-	advertised := advertisedToolsWith(agg, composites)
+	advertised := c.advertisedToolsWith(agg, composites)
 	tool := findAdvertisedTool(advertised, name)
 
 	if err := c.authorizeToolCall(ctx, identity, name, argsCopy,
@@ -114,10 +114,10 @@ func (c *coreVMCP) CallTool(
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
-	// current view — accessible AND not shadowed by a conflicting backend tool. This
-	// uses the same gate as ListTools (accessibleComposites), so advertised equals
-	// executed. A name that collides with a backend tool is NOT in the set and falls
-	// through to backend routing, matching the legacy decorator.
+	// current view. This uses the same gate as ListTools (accessibleComposites), so
+	// advertised equals executed. A backend tool named like a configured composite
+	// is never advertised (unshadowedTools), so that name runs the composite or,
+	// while the composite is withheld, is answered as unavailable above.
 	if def, ok := composites[name]; ok {
 		if err := checkCallBinding(ctx, identity, name, nil); err != nil {
 			return nil, err
@@ -233,10 +233,10 @@ func (c *coreVMCP) connectAnswer(
 // call-bound token may not run. The server's call-binding middleware checked
 // the route before admitting the call, on an earlier aggregation; a backend
 // that dropped out of the view in between could move the name to another
-// backend or to a composite it shadowed. Like the admission decision above,
-// the check is repeated here on the view the call is dispatched from, and
-// fails closed with ErrAuthorizationFailed, as it does for a list-call entry or
-// an unusable claim. A token without an entry passes.
+// backend. Like the admission decision above, the check is repeated here on the
+// view the call is dispatched from, and fails closed with
+// ErrAuthorizationFailed, as it does for a list-call entry or an unusable
+// claim. A token without an entry passes.
 func checkCallBinding(ctx context.Context, identity *auth.Identity, name string, target *vmcp.BackendTarget) error {
 	if identity == nil {
 		return nil

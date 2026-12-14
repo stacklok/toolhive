@@ -1707,6 +1707,21 @@ converter reads the client secret from the referenced Secret.
 
 Exchanged tokens are cached to avoid repeated exchange calls.
 
+**SSE backends are pinned to their own origin.** A legacy `sse` backend names,
+in its first `endpoint` event, the URL that vMCP POSTs client messages to.
+vMCP sends those POSTs only when that URL has the same scheme, host and port as
+the backend's configured URL (case-insensitive, default ports filled in). Any
+other request is refused before outgoing auth, identity or forwarded headers
+are added (`pkg/vmcp/internal/originpin`). Hosts are compared as written, not
+resolved, so a backend configured as `http://127.0.0.1:8080/sse` that
+advertises `http://localhost:8080/messages` is refused. Such a backend fails
+initialization and is left out of sessions, and vMCP logs a `WARN` naming the
+backend and the refused host. To fix it, set the backend URL to the host the
+server advertises. ToolHive's own proxies advertise the host vMCP connected
+to, so backends behind them are unaffected. Streamable-HTTP backends are
+unchanged: every request goes to the configured URL, and redirects follow
+`networking.SameHostRedirectPolicy()`.
+
 `config.OutgoingAuthConfig.ApplyToBackend` picks each backend's strategy, and
 startup discovery and the Kubernetes backend watcher both call it. With
 `source: inline` it uses `backends.<name>`, then `default`. With

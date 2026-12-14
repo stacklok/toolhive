@@ -1548,8 +1548,16 @@ func newCapabilityListFromMCP(
 	// and match cost grows with the template's size, and every later request
 	// that reaches template matching pays it. Dropping the one offending
 	// template is the narrower failure than letting a backend exhaust vMCP's
-	// memory, which would take every other backend down with it.
-	for _, template := range templates {
+	// memory, which would take every other backend down with it. The number of
+	// templates kept per backend is capped as well, since every template is
+	// tried in turn on a lookup that misses the concrete resources.
+	for i, template := range templates {
+		if len(capabilities.ResourceTemplates) == maxResourceTemplatesPerBackend {
+			slog.Warn("backend advertises more resource templates than the limit, ignoring the rest",
+				"backend", backendID, "limit", maxResourceTemplatesPerBackend,
+				"received", len(templates), "ignored", len(templates)-i)
+			break
+		}
 		if err := validateResourceTemplate(template.URITemplate); err != nil {
 			slog.Warn("rejecting backend resource template that exceeds the size bounds",
 				"backend", backendID, "name", template.Name, "error", err)

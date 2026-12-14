@@ -386,6 +386,7 @@ for session affinity design details.
 | Resource URI template-match cap | 2048 bytes | vmcp/types.go:MaxResourceURILength | No |
 | Backend response header size | 1 MiB | `vmcp/backend_limits.go:MaxBackendResponseHeaderBytes` | No |
 | Backend `Mcp-Session-Id` length (a response with a longer one fails, so the backend's session and per-request calls fail) | 4 KiB | `vmcp/backend_limits.go:MaxBackendSessionIDLength` | No |
+| Resource templates kept per backend | 1,000 | `vmcp/client/resource_template_validator.go:maxResourceTemplatesPerBackend` | No |
 | vMCP session TTL | 30 minutes | `vmcp/server/server.go:defaultSessionTTL` | Via `server.Config.SessionTTL` (not CRD-exposed) |
 | MCPServer proxy session TTL | 2 hours | `transport/session/proxy_session.go:DefaultSessionTTL` | No |
 | Redis dial timeout | 5 s | `toolhive-core/redis/config.go:DefaultDialTimeout` | Via `tcredis.Config.DialTimeout` |

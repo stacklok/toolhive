@@ -29,6 +29,12 @@ const (
 	// no prefix modifiers. Real templates have a handful of variables; with
 	// maxResourceURILength this keeps one Match to tens of MiB.
 	maxTemplateVariables = 8
+
+	// maxResourceTemplatesPerBackend bounds how many resource templates vMCP
+	// keeps from one backend. Each template is matched in turn when a URI
+	// misses the concrete resources, so the list length multiplies the cost of
+	// every such lookup. Real servers advertise a handful of templates.
+	maxResourceTemplatesPerBackend = 1000
 )
 
 var (

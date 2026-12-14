@@ -405,6 +405,25 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
+			// fosite trims and drops empty parts of the grant_type value, so a
+			// padded value is served as refresh_token and must be audited.
+			name: "padded grant type",
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, url.Values{
+					"grant_type": {" refresh_token\t "}, "client_id": {"unknown-client"}, "refresh_token": {"x"},
+				})
+			},
+			wantType:   audit.EventTypeAuthServerTokenRefresh,
+			wantReason: "invalid_client",
+			wantStatus: http.StatusUnauthorized,
+			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
+				return map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      "unknown-client",
+				}
+			},
+		},
+		{
 			name: "unknown client named only by HTTP Basic credentials",
 			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
 				return postToken(h, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}},
@@ -772,5 +791,25 @@ func TestTokenHandler_Audit_Source(t *testing.T) {
 			}
 			assert.Equal(t, auditTestRequestID, eventExtra(t, event)[coreaudit.MetadataExtraKeyRequestID])
 		})
+	}
+}
+
+func TestSingleGrantType(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		value string
+		want  string
+	}{
+		{"refresh_token", "refresh_token"},
+		{"refresh_token ", "refresh_token"},
+		{"  authorization_code", "authorization_code"},
+		{"\trefresh_token\t", "refresh_token"},
+		{"authorization_code refresh_token", ""},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, singleGrantType(tt.value), "value %q", tt.value)
 	}
 }

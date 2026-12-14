@@ -51,9 +51,12 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 	if h.auditor == nil {
 		return tokenAudit{}
 	}
-	// fosite reads the grant type from the same form value. A value naming
+	// fosite reads the grant type from the same form value, split on spaces
+	// with each part trimmed and empty parts dropped, so a padded value such
+	// as "refresh_token " is served as refresh_token. Parse it the same way,
+	// or a padded request would be served without an event. A value naming
 	// several grants is refused as unsupported, so it is not audited here.
-	grantType := req.PostForm.Get("grant_type")
+	grantType := singleGrantType(req.PostForm.Get("grant_type"))
 	eventType := func() string {
 		switch grantType {
 		case oauthproto.GrantTypeAuthorizationCode:
@@ -74,6 +77,23 @@ func (h *Handler) newTokenAudit(req *http.Request) tokenAudit {
 		grantType: grantType,
 		issuer:    h.config.GetAccessTokenIssuer(),
 	}
+}
+
+// singleGrantType returns the grant type that value names, parsed as fosite
+// parses the grant_type form value: split on spaces, each part trimmed, empty
+// parts dropped. It returns "" unless exactly one grant type remains, which
+// is also what fosite's ExactOne requires before it serves a grant.
+func singleGrantType(value string) string {
+	var grants []string
+	for _, part := range strings.Split(value, " ") {
+		if part = strings.TrimSpace(part); part != "" {
+			grants = append(grants, part)
+		}
+	}
+	if len(grants) != 1 {
+		return ""
+	}
+	return grants[0]
 }
 
 // stampTokenID sets a fresh UUID as the jti of the access token request will

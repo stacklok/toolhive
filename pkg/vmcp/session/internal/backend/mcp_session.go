@@ -769,22 +769,8 @@ func createMCPClient(
 		//
 		// http.Client.Timeout is also omitted: it caps the full round-trip
 		// including body reads, which would kill the stream after the timeout.
-		// CheckRedirect: keep in sync with pkg/vmcp/client.newBackendHTTPClient (see
-		// the streamable case above). No Timeout: long-lived SSE stream.
-		//
-		// The backend's "endpoint" event names the URL client messages are POSTed
-		// to, and each POST is a new request that CheckRedirect does not see, so
-		// the transport is pinned to the origin of target.BaseURL (keep in sync
-		// with pkg/vmcp/client.newSSEClient).
-		pinned, pinErr := originpin.NewRoundTripper(base, target.BaseURL, target.WorkloadID)
-		if pinErr != nil {
-			return nil, fmt.Errorf("failed to create %s client: %w", target.TransportType, pinErr)
-		}
-		httpClient := &http.Client{Transport: pinned, CheckRedirect: networking.SameHostRedirectPolicy()}
-		c, err = mcpclient.NewSSEMCPClient(
-			target.BaseURL,
-			mcptransport.WithHTTPClient(httpClient),
-		)
+		// See newSSEMCPClient for redirect and origin handling.
+		c, err = newSSEMCPClient(base, target)
 	default:
 		return nil, fmt.Errorf("%w: %s (supported: streamable-http, sse)",
 			vmcp.ErrUnsupportedTransport, target.TransportType)
@@ -1009,4 +995,21 @@ func queryBackendPrompts(ctx context.Context, c *mcpclient.Client, target *vmcp.
 // (pkg/vmcp/client).
 func mergeForwardedHeaders(base *vmcp.HeaderForwardConfig, forwarded map[string]string) (*vmcp.HeaderForwardConfig, error) {
 	return headerforward.MergeForwardedHeaders(base, forwarded)
+}
+
+// newSSEMCPClient builds the MCP client for an SSE backend session. Its HTTP
+// client has no Timeout because the SSE stream is long-lived. CheckRedirect:
+// keep in sync with pkg/vmcp/client.newBackendHTTPClient.
+//
+// The backend's "endpoint" event names the URL client messages are POSTed to,
+// and each POST is a new request that CheckRedirect does not see, so the
+// transport is pinned to the origin of target.BaseURL (keep in sync with
+// pkg/vmcp/client.newSSEClient).
+func newSSEMCPClient(base http.RoundTripper, target *vmcp.BackendTarget) (*mcpclient.Client, error) {
+	pinned, err := originpin.NewRoundTripper(base, target.BaseURL, target.WorkloadID)
+	if err != nil {
+		return nil, err
+	}
+	httpClient := &http.Client{Transport: pinned, CheckRedirect: networking.SameHostRedirectPolicy()}
+	return mcpclient.NewSSEMCPClient(target.BaseURL, mcptransport.WithHTTPClient(httpClient))
 }

@@ -26,24 +26,28 @@ func TestNewIngressTokenIsRandomHex(t *testing.T) {
 	assert.NotEqual(t, first, second)
 }
 
-// TestWriteIngressConfigIsPrivate verifies that a config holding an ingress
-// token goes to a new 0700 directory on every call, as a file the proxy user
-// can read, and that removeIngressConfig removes the directory.
-func TestWriteIngressConfigIsPrivate(t *testing.T) {
+// TestWriteProxyFileIsPrivate verifies that a config holding an ingress
+// token goes to a new 0700 directory below proxyFileRoot on every call, as a
+// file the proxy user can read, and that removeProxyFile removes the
+// directory.
+func TestWriteProxyFileIsPrivate(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permissions")
 	}
 
-	first, err := writeIngressConfig("squid.conf", "token")
+	first, err := writeProxyFile("squid.conf", "token")
 	require.NoError(t, err)
-	t.Cleanup(func() { removeIngressConfig(first) })
-	second, err := writeIngressConfig("squid.conf", "token")
+	t.Cleanup(func() { removeProxyFile(first) })
+	second, err := writeProxyFile("squid.conf", "token")
 	require.NoError(t, err)
-	t.Cleanup(func() { removeIngressConfig(second) })
+	t.Cleanup(func() { removeProxyFile(second) })
 
 	assert.NotEqual(t, filepath.Dir(first), filepath.Dir(second),
 		"a new path on every deployment makes the proxy container be recreated")
+	root, err := filepath.EvalSymlinks(proxyFileRoot)
+	require.NoError(t, err)
+	assert.Equal(t, root, filepath.Dir(filepath.Dir(first)))
 	info, err := os.Stat(filepath.Dir(first))
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
@@ -54,7 +58,7 @@ func TestWriteIngressConfigIsPrivate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "token", string(content))
 
-	removeIngressConfig(first)
+	removeProxyFile(first)
 	assert.NoDirExists(t, filepath.Dir(first))
 }
 

@@ -9,8 +9,18 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/adrg/xdg"
 	"github.com/stretchr/testify/require"
 )
+
+// newTestProcessor returns a processor that keeps its overlay artifacts below
+// a temporary directory instead of the user's state directory.
+func newTestProcessor(t *testing.T, config *Config) *Processor {
+	t.Helper()
+	processor := NewProcessor(config)
+	processor.artifactRoot = filepath.Join(t.TempDir(), "toolhive", "overlays")
+	return processor
+}
 
 func TestNewProcessor(t *testing.T) {
 	t.Parallel()
@@ -28,6 +38,8 @@ func TestNewProcessor(t *testing.T) {
 	if len(processor.LocalPatterns) != 0 {
 		t.Error("LocalPatterns should be empty initially")
 	}
+	require.Equal(t, filepath.Join(xdg.StateHome, "toolhive", "overlays"), processor.artifactRoot,
+		"overlay artifacts must live in the user's state directory, not the shared temp directory")
 }
 
 func TestLoadIgnoreFile(t *testing.T) {
@@ -264,7 +276,7 @@ func TestGetOverlayMounts(t *testing.T) {
 		t.Fatalf("Failed to create .env file: %v", err)
 	}
 
-	processor := NewProcessor(&Config{
+	processor := newTestProcessor(t, &Config{
 		LoadGlobal:    true,
 		PrintOverlays: false,
 	})
@@ -383,7 +395,7 @@ func TestGetOverlayMountsConfinedToMount(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			processor := NewProcessor(&Config{})
+			processor := newTestProcessor(t, &Config{})
 			t.Cleanup(func() { _ = processor.Cleanup() })
 			processor.LocalPatterns = []string{tc.pattern}
 
@@ -493,7 +505,7 @@ func TestProcessorCleanup(t *testing.T) {
 		t.Fatalf("Failed to create .env file: %v", err)
 	}
 
-	processor := NewProcessor(&Config{
+	processor := newTestProcessor(t, &Config{
 		LoadGlobal:    true,
 		PrintOverlays: false,
 	})
@@ -549,7 +561,7 @@ func TestGetOverlayMountsConcurrentCleanup(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range iterations {
-				processor := NewProcessor(&Config{LoadGlobal: false})
+				processor := newTestProcessor(t, &Config{LoadGlobal: false})
 				processor.LocalPatterns = []string{".ssh/"}
 
 				mounts, err := processor.GetOverlayMounts(tmpDir, "/app")
@@ -615,40 +627,36 @@ func TestGetMatchingPathsWildcardDirectoryPattern(t *testing.T) {
 func TestGetOverlayMountsFailsWhenPathCannotBeHidden(t *testing.T) {
 	t.Parallel()
 
-	ws := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(ws, "secrets"), 0o750))
+	for _, tc := range []struct {
+		name    string
+		pattern string
+	}{
+		{name: "directory", pattern: "secrets/"},
+		{name: "file", pattern: ".env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	// A regular file where the artifact directory should be, so the empty
-	// directory that replaces "secrets/" cannot be created.
-	blocker := filepath.Join(t.TempDir(), "not-a-dir")
-	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+			ws := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(ws, "secrets"), 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("TOKEN=x"), 0o600))
 
-	processor := NewProcessor(&Config{})
-	processor.artifactDir = filepath.Join(blocker, "overlays")
-	processor.LocalPatterns = []string{"secrets/"}
+			// A regular file where the artifact root should be, so the
+			// placeholder directory cannot be created.
+			root := filepath.Join(t.TempDir(), "overlays")
+			require.NoError(t, os.WriteFile(root, nil, 0o600))
 
-	mounts, err := processor.GetOverlayMounts(ws, "/app")
-	require.Error(t, err)
-	require.ErrorContains(t, err, `"secrets/"`)
-	require.Nil(t, mounts)
-}
+			processor := NewProcessor(&Config{})
+			processor.artifactRoot = root
+			t.Cleanup(func() { _ = processor.Cleanup() })
+			processor.LocalPatterns = []string{tc.pattern}
 
-// TestGetOverlayMountsFailsWhenFileOverlayCannotBeCreated covers the file case:
-// the shared empty file is created in the temp directory, which is made
-// unusable here. It does not run in parallel because it changes TMPDIR.
-func TestGetOverlayMountsFailsWhenFileOverlayCannotBeCreated(t *testing.T) {
-	ws := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("TOKEN=x"), 0o600))
-
-	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
-
-	processor := NewProcessor(&Config{})
-	processor.LocalPatterns = []string{".env"}
-
-	mounts, err := processor.GetOverlayMounts(ws, "/app")
-	require.Error(t, err)
-	require.ErrorContains(t, err, `".env"`)
-	require.Nil(t, mounts)
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.pattern)
+			require.Nil(t, mounts)
+		})
+	}
 }
 
 func TestGetOverlayMountsRejectsMalformedPattern(t *testing.T) {
@@ -660,7 +668,7 @@ func TestGetOverlayMountsRejectsMalformedPattern(t *testing.T) {
 	for _, pattern := range []string{"[", "secrets-[/"} {
 		t.Run(pattern, func(t *testing.T) {
 			t.Parallel()
-			processor := NewProcessor(&Config{})
+			processor := newTestProcessor(t, &Config{})
 			t.Cleanup(func() { _ = processor.Cleanup() })
 			processor.LocalPatterns = []string{"keep", pattern}
 
@@ -675,8 +683,34 @@ func TestGetOverlayMountsRejectsMalformedPattern(t *testing.T) {
 func TestGetOverlayMountsWithoutPatterns(t *testing.T) {
 	t.Parallel()
 
-	processor := NewProcessor(&Config{})
+	processor := newTestProcessor(t, &Config{})
 	mounts, err := processor.GetOverlayMounts(t.TempDir(), "/app")
 	require.NoError(t, err)
 	require.Empty(t, mounts)
+}
+
+// TestOverlayArtifactsArePrivate checks that the placeholders for one
+// processor are created together in one new directory below the artifact
+// root, which fileutils.MkdirPrivateTemp keeps private.
+func TestOverlayArtifactsArePrivate(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(ws, "secrets"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("KEY=value"), 0o600))
+
+	processor := newTestProcessor(t, &Config{})
+	t.Cleanup(func() { _ = processor.Cleanup() })
+	processor.LocalPatterns = []string{"secrets/", ".env"}
+
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.NoError(t, err)
+	require.Len(t, mounts, 2)
+
+	resolvedRoot, err := filepath.EvalSymlinks(processor.artifactRoot)
+	require.NoError(t, err)
+	require.Equal(t, resolvedRoot, filepath.Dir(processor.artifactDir))
+	for _, m := range mounts {
+		require.Equal(t, processor.artifactDir, filepath.Dir(m.HostPath), "placeholder %s", m.ContainerPath)
+	}
 }

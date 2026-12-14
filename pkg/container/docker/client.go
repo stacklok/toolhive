@@ -128,6 +128,7 @@ type deployOps interface {
 	) error
 	getContainerNetworkIP(ctx context.Context, containerName, networkName string) (string, error)
 	discoverBridgeGateways(ctx context.Context) ([]netip.Addr, []netip.Prefix, error)
+	hostInterfaceAddrs() ([]netip.Addr, error)
 	networkSubnets(ctx context.Context, name string) ([]netip.Prefix, error)
 	// cleanupFailedIsolation best-effort removes the given sidecars and the
 	// internal network of a workload whose setup failed.
@@ -332,7 +333,8 @@ func (c *Client) DeployWorkload(
 		additionalDNS = dnsContainerIP
 
 		// Snapshot after DNS startup, which may recreate a missing network.
-		// Bridges or host mappings changed later require a workload redeploy.
+		// Bridges, host mappings or host addresses changed later require a
+		// workload redeploy.
 		gatewayIPs, bridgeSubnets, err := c.ops.discoverBridgeGateways(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover Docker bridge gateways: %w", err)
@@ -341,9 +343,24 @@ func (c *Client) DeployWorkload(
 		if err != nil {
 			return 0, fmt.Errorf("failed to discover runtime host addresses: %w", err)
 		}
-		gatewayIPs = append(slices.Clone(gatewayIPs), aliases...)
+		gatewayIPs = slices.Concat(gatewayIPs, aliases)
+		allowDockerGateway := options != nil && options.AllowDockerGateway
+		// The host's own interface addresses are refused with the gateways,
+		// but never allowed with them: with --allow-docker-gateway the gateway
+		// set is allowed on any port ahead of the profile, so they are left
+		// out and the profile decides about them.
+		if !allowDockerGateway {
+			hostAddrs, err := c.ops.hostInterfaceAddrs()
+			if err != nil {
+				return 0, fmt.Errorf("failed to discover host interface addresses: %w", err)
+			}
+			gatewayIPs = append(gatewayIPs, hostAddrs...)
+		}
 		slices.SortFunc(gatewayIPs, netip.Addr.Compare)
 		gatewayIPs = slices.Compact(gatewayIPs)
+		//nolint:gosec // G706: workload name from config
+		slog.Debug("egress proxy host addresses",
+			"workload", name, "addresses", gatewayIPs, "allow_docker_gateway", allowDockerGateway)
 
 		// The running DNS sidecar pins the internal network.
 		internalSubnets, err := c.ops.networkSubnets(ctx, networkName)
@@ -354,7 +371,7 @@ func (c *Client) DeployWorkload(
 		pspec = proxySpec{
 			WorkloadName:       name,
 			Permissions:        permissionProfile.Network,
-			AllowDockerGateway: options != nil && options.AllowDockerGateway,
+			AllowDockerGateway: allowDockerGateway,
 			GatewayIPs:         gatewayIPs,
 			BridgeSubnets:      bridgeSubnets,
 			InternalSubnets:    internalSubnets,

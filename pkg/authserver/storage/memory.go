@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -1807,15 +1808,18 @@ func (s *MemoryStorage) StorePendingAuthorization(_ context.Context, state strin
 		return ErrExpired
 	}
 
-	// Make a defensive copy to prevent aliasing issues
+	// Make a defensive copy to prevent aliasing issues. The values taken from
+	// the authorization request are copied byte for byte: they can be
+	// substrings of the whole request line, which would otherwise stay in
+	// memory for as long as the record does.
 	pendingCopy := &PendingAuthorization{
-		ClientID:                pending.ClientID,
-		RedirectURI:             pending.RedirectURI,
-		State:                   pending.State,
-		PKCEChallenge:           pending.PKCEChallenge,
-		PKCEMethod:              pending.PKCEMethod,
-		Scopes:                  slices.Clone(pending.Scopes),
-		Resource:                pending.Resource,
+		ClientID:                strings.Clone(pending.ClientID),
+		RedirectURI:             strings.Clone(pending.RedirectURI),
+		State:                   strings.Clone(pending.State),
+		PKCEChallenge:           strings.Clone(pending.PKCEChallenge),
+		PKCEMethod:              strings.Clone(pending.PKCEMethod),
+		Scopes:                  cloneStrings(pending.Scopes),
+		Resource:                strings.Clone(pending.Resource),
 		ConsentStage:            pending.ConsentStage,
 		RememberConsent:         pending.RememberConsent,
 		FirstProviderSubject:    pending.FirstProviderSubject,

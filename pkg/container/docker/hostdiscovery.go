@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -67,6 +68,53 @@ func (c *Client) discoverHostAliases(ctx context.Context, dnsContainerID string)
 	}
 	defer func() { retErr = errors.Join(retErr, archive.Content.Close()) }()
 	return parseHostAliasArchive(archive.Content, requiredHostAlias(c.runtimeType))
+}
+
+// hostInterfaceAddrs returns the addresses of this host's own network
+// interfaces, which the egress proxy refuses like the bridge gateways unless
+// --allow-docker-gateway: a workload whose profile allows any host could
+// otherwise reach host services bound to 0.0.0.0 or to a LAN or VPN address.
+// It is a snapshot taken at deployment, and it sees the interfaces of the
+// machine ToolHive runs on: when the container runtime runs in a VM (Docker
+// Desktop, Colima, Podman machine) or behind a remote DOCKER_HOST, or ToolHive
+// itself runs in a container, those are not the runtime host's addresses.
+func (*Client) hostInterfaceAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("list host interface addresses: %w", err)
+	}
+	return protectedInterfaceAddrs(addrs), nil
+}
+
+// protectedInterfaceAddrs converts interface addresses to the form the proxy
+// policy uses. Loopback, unspecified and link-local addresses are left out
+// because the egress proxy refuses those ranges anyway (see
+// refusedDestinations); multicast addresses because they are never a TCP
+// destination.
+func protectedInterfaceAddrs(addrs []net.Addr) []netip.Addr {
+	var result []netip.Addr
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		default:
+			continue
+		}
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() ||
+			addr.IsMulticast() || addr.IsLinkLocalMulticast() {
+			continue
+		}
+		result = append(result, addr)
+	}
+	return result
 }
 
 // Bound the entire archive as well as the member, so extended headers, padding,

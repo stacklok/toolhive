@@ -1362,6 +1362,34 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 		})
 	})
 
+	t.Run("a jti an older pod recorded under the legacy key is known", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			// Pods from before the client-scoped key wrote "1" under jwt:{jti}.
+			require.NoError(t, mr.Set(redisKey(s.keyPrefix, storage.KeyTypeJWT, "old-pod-jti"), "1"))
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "test-client", "old-pod-jti"), oauth2.ErrJTIKnown)
+		})
+	})
+
+	t.Run("an accepted jti is mirrored under the legacy key for older pods", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, "mirror-jti")
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "mirror-jti"))
+			assert.True(t, mr.Exists(legacyKey))
+
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "test-client", "mirror-jti", time.Now().Add(time.Minute)))
+			assert.Greater(t, mr.TTL(legacyKey), 30*time.Second, "the legacy marker follows the deadline")
+		})
+	})
+
+	t.Run("the same jti from another client is not refused", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-a", "shared-jti"))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "client-a", "shared-jti", time.Now().Add(time.Minute)))
+			assert.NoError(t, s.ClientAssertionJWTValid(ctx, "client-b", "shared-jti"))
+			assert.ErrorIs(t, s.ClientAssertionJWTValid(ctx, "client-a", "shared-jti"), oauth2.ErrJTIKnown)
+		})
+	})
+
 	t.Run("deadline in the past is invalid_client and leaves the reservation", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			require.NoError(t, s.ClientAssertionJWTValid(ctx, "test-client", "past-jti"))

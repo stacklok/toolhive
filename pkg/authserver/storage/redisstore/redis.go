@@ -1029,7 +1029,56 @@ func (s *RedisStorage) ClientAssertionJWTValid(ctx context.Context, clientID, jt
 		server.RecordClientAssertionStoreFailure(ctx, err)
 		return err
 	}
+
+	// Rolling-upgrade compatibility: pods from before the client-scoped key
+	// record the unscoped legacy key with the value "1". Refuse a jti such a
+	// pod already consumed, and mirror our own marker there (value
+	// legacyClientAssertionScopedMarker, which does not trip this check for other
+	// clients) so older pods refuse a replay of an assertion we accepted.
+	if err := s.reserveLegacyClientAssertionKey(ctx, jti); err != nil {
+		if errors.Is(err, oauth2.ErrJTIKnown) {
+			return err
+		}
+		err = fmt.Errorf("failed to reserve legacy JWT marker: %w", err)
+		server.RecordClientAssertionStoreFailure(ctx, err)
+		return err
+	}
 	return nil
+}
+
+// legacyClientAssertionScopedMarker is the value client-scoped pods store under
+// the legacy unscoped `jwt:{jti}` key. Pods from before the client-scoped key
+// store "1" there, which is the only value that counts as a replay for them.
+const legacyClientAssertionScopedMarker = "client-scoped"
+
+// reserveLegacyClientAssertionKey returns oauth2.ErrJTIKnown when a pod from
+// before the client-scoped key already recorded jti under the unscoped legacy
+// key. Otherwise it records a reservation there so such pods see our use. A
+// marker another client-scoped pod left is kept as is, so unrelated clients
+// that happen to pick the same jti are not refused. Remove this once no
+// pre-client-scoped pod can run against the same Redis.
+func (s *RedisStorage) reserveLegacyClientAssertionKey(ctx context.Context, jti string) error {
+	legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, jti)
+	_, err := s.client.SetArgs(ctx, legacyKey, legacyClientAssertionScopedMarker,
+		redis.SetArgs{TTL: storage.AssertionReservationTTL, Mode: "NX"}).Result()
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, redis.Nil) {
+		return err
+	}
+	// The key already exists: decide whose it is.
+	val, err := s.client.Get(ctx, legacyKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil // expired between the two calls; the scoped key still guards us
+	}
+	if err != nil {
+		return err
+	}
+	if val == legacyClientAssertionScopedMarker {
+		return nil
+	}
+	return oauth2.ErrJTIKnown
 }
 
 // SetClientAssertionJWT extends jti's replay marker to deadline, which becomes
@@ -1056,6 +1105,18 @@ func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, clientID, jti 
 		err = fmt.Errorf("failed to record client assertion JWT: %w", err)
 		server.RecordClientAssertionStoreFailure(ctx, err)
 		return err
+	}
+
+	// Extend the legacy marker for pods from before the client-scoped key, but
+	// only while it is still ours: a "1" there belongs to such a pod and is left
+	// alone. Skipped if the reservation already lapsed.
+	legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, jti)
+	if val, err := s.client.Get(ctx, legacyKey).Result(); err == nil && val == legacyClientAssertionScopedMarker {
+		if err := s.client.Set(ctx, legacyKey, legacyClientAssertionScopedMarker, deadline.Sub(now)).Err(); err != nil {
+			err = fmt.Errorf("failed to record legacy client assertion JWT marker: %w", err)
+			server.RecordClientAssertionStoreFailure(ctx, err)
+			return err
+		}
 	}
 	return nil
 }

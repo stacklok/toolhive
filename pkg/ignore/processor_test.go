@@ -6,6 +6,7 @@ package ignore
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -712,5 +713,69 @@ func TestOverlayArtifactsArePrivate(t *testing.T) {
 	require.Equal(t, resolvedRoot, filepath.Dir(processor.artifactDir))
 	for _, m := range mounts {
 		require.Equal(t, processor.artifactDir, filepath.Dir(m.HostPath), "placeholder %s", m.ContainerPath)
+	}
+}
+
+// TestGetOverlayMountsSkipsLinksThatLeadNowhere covers links that no overlay
+// can hide because nothing on the host sits behind them. Like dangling links,
+// they must not fail the run.
+func TestGetOverlayMountsSkipsLinksThatLeadNowhere(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "notes.txt"), nil, 0o600))
+	require.NoError(t, os.Symlink("b.log", filepath.Join(ws, "a.log")))
+	require.NoError(t, os.Symlink("a.log", filepath.Join(ws, "b.log")))
+	require.NoError(t, os.Symlink("notes.txt/x", filepath.Join(ws, "c.log")))
+
+	processor := newTestProcessor(t, &Config{})
+	t.Cleanup(func() { _ = processor.Cleanup() })
+	processor.LocalPatterns = []string{"*.log"}
+
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
+}
+
+// TestLoadLocalSourceIsFile checks that a mount whose source is a single file
+// has no ignore file and is not an error.
+func TestLoadLocalSourceIsFile(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+
+	processor := NewProcessor(&Config{})
+	require.NoError(t, processor.LoadLocal(file))
+	require.Empty(t, processor.LocalPatterns)
+}
+
+// TestGetMatchingPathsGlobMetacharactersInMountPath checks that glob
+// metacharacters in the mount path are matched literally, so such a path
+// neither fails as a malformed pattern nor hides a match.
+func TestGetMatchingPathsGlobMetacharactersInMountPath(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("glob metacharacters are not valid in Windows file names")
+	}
+
+	for _, name := range []string{"proj[1", "proj [old]", "what?", "star*"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.Mkdir(dir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "app.log"), nil, 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "cache-1"), 0o750))
+
+			processor := NewProcessor(&Config{})
+
+			got, err := processor.getMatchingPaths(dir, "*.log")
+			require.NoError(t, err)
+			require.Equal(t, []string{filepath.Join(dir, "app.log")}, got)
+
+			got, err = processor.getMatchingPaths(dir, "cache-*/")
+			require.NoError(t, err)
+			require.Equal(t, []string{filepath.Join(dir, "cache-1")}, got)
+		})
 	}
 }

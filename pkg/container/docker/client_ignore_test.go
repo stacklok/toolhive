@@ -96,3 +96,22 @@ func TestGetPermissionConfigFromProfile_IgnoreOverlays(t *testing.T) {
 		}
 	}
 }
+
+// TestGetPermissionConfigFromProfile_FileMount checks that a mount whose
+// source is a single file, which cannot hold an ignore file, still deploys.
+func TestGetPermissionConfigFromProfile_FileMount(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+
+	profile := &permissions.Profile{
+		Read: []permissions.MountDeclaration{permissions.MountDeclaration(file + ":/config.json")},
+	}
+
+	c := &Client{}
+	cfg, err := c.getPermissionConfigFromProfile(profile, "stdio", &ignore.Config{})
+	require.NoError(t, err)
+	require.Len(t, cfg.Mounts, 1)
+	assert.Equal(t, "/config.json", cfg.Mounts[0].Target)
+}

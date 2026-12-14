@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/adrg/xdg"
 
@@ -95,9 +96,22 @@ func (p *Processor) LoadLocal(sourceDir string) error {
 	localIgnoreFile := filepath.Join(sourceDir, ignoreFileName)
 	patterns, err := p.loadIgnoreFile(localIgnoreFile)
 	if err != nil {
-		if os.IsNotExist(err) {
+		// ENOTDIR: the mount source is a single file, so it has no ignore file.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			slog.Debug("Local ignore file not found", "path", localIgnoreFile)
 			return nil // Not a fatal error
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			// Fail only when the ignore file is known to exist but cannot be
+			// read. When the source directory cannot be searched, whether the
+			// file exists is unknown: the container runtime (often root) can
+			// still mount the directory, and failing here would break runs
+			// that never had an ignore file.
+			if _, statErr := os.Lstat(localIgnoreFile); statErr != nil {
+				slog.Warn("Cannot look for an ignore file in the mounted directory, skipping it",
+					"path", localIgnoreFile, "error", err)
+				return nil
+			}
 		}
 		return fmt.Errorf("failed to load local ignore file: %w", err)
 	}
@@ -171,6 +185,13 @@ func (p *Processor) GetOverlayMounts(bindMount, containerPath string) ([]Overlay
 		slog.Debug("Mount root does not exist, no ignore overlays needed", "bindMount", bindMount)
 		return nil, nil
 	}
+	if errors.Is(err, fs.ErrPermission) {
+		// The mount cannot be searched by this user, so no pattern can be
+		// matched; the container runtime may still be able to mount it.
+		slog.Warn("Cannot search the mounted directory, skipping ignore patterns",
+			"bindMount", bindMount, "error", err)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve mount %s for ignore patterns: %w", bindMount, err)
 	}
@@ -233,10 +254,11 @@ func (p *Processor) createOverlayMount(
 			"pattern", pattern, "matchPath", matchPath)
 		return nil, nil
 	}
-	if errors.Is(err, fs.ErrNotExist) {
-		// A dangling symlink, or a path removed since it was matched: there is
-		// nothing on the host to hide.
-		slog.Debug("Ignore pattern match no longer exists", "pattern", pattern, "matchPath", matchPath)
+	if err != nil && (errors.Is(err, fs.ErrNotExist) || leadsNowhere(matchPath)) {
+		// A dangling symlink, a symlink loop, a link through a regular file, or
+		// a path removed since it was matched: there is nothing on the host to
+		// hide.
+		slog.Debug("Ignore pattern match leads nowhere", "pattern", pattern, "matchPath", matchPath, "error", err)
 		return nil, nil
 	}
 	if err != nil {
@@ -286,6 +308,26 @@ func (p *Processor) createOverlayMount(
 		HostPath:      hostPath,
 		Type:          "bind",
 	}, nil
+}
+
+// leadsNowhere reports whether path cannot be followed to anything on the
+// host: it does not exist, is a symlink loop, or goes through a regular file.
+// Any other failure, such as a permission error, leaves the path unverified.
+func leadsNowhere(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.ENOTDIR)
+}
+
+// escapeGlob escapes the glob metacharacters in a path so filepath.Glob
+// matches it literally. On Windows the backslash is the path separator and
+// cannot be an escape, so the path is returned unchanged.
+func escapeGlob(path string) string {
+	if filepath.Separator == '\\' {
+		return path
+	}
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(path)
 }
 
 // errOutsideMount reports an ignore pattern match that resolves outside the
@@ -443,7 +485,7 @@ func (*Processor) getMatchingPaths(dir, pattern string) ([]string, error) {
 		// only directories, since a trailing slash marks a directory-only
 		// pattern. This lets wildcard directory patterns such as "secrets-*/"
 		// or "*.egg-info/" match their directories.
-		matches, err := filepath.Glob(filepath.Join(dir, dirPattern))
+		matches, err := filepath.Glob(filepath.Join(escapeGlob(dir), dirPattern))
 		if err != nil {
 			return nil, err
 		}
@@ -463,5 +505,5 @@ func (*Processor) getMatchingPaths(dir, pattern string) ([]string, error) {
 	}
 
 	// Handle glob patterns
-	return filepath.Glob(filepath.Join(dir, pattern))
+	return filepath.Glob(filepath.Join(escapeGlob(dir), pattern))
 }

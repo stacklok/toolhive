@@ -809,6 +809,7 @@ func (*Client) addReadOnlyMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
+	processors *[]*ignore.Processor,
 ) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
@@ -838,7 +839,7 @@ func (*Client) addReadOnlyMounts(
 		})
 
 		// Process ignore patterns and add tmpfs overlays
-		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig); err != nil {
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
 			return err
 		}
 	}
@@ -850,6 +851,7 @@ func (*Client) addReadWriteMounts(
 	config *runtime.PermissionConfig,
 	mounts []permissions.MountDeclaration,
 	ignoreConfig *ignore.Config,
+	processors *[]*ignore.Processor,
 ) error {
 	for _, mountDecl := range mounts {
 		source, target, err := mountDecl.Parse()
@@ -893,7 +895,7 @@ func (*Client) addReadWriteMounts(
 		}
 
 		// Process ignore patterns and add tmpfs overlays
-		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig); err != nil {
+		if err := addIgnoreOverlays(config, absPath, target, ignoreConfig, processors); err != nil {
 			return err
 		}
 	}
@@ -906,6 +908,7 @@ func (*Client) addReadWriteMounts(
 // path visible. A missing ignore file is not an error.
 func addIgnoreOverlays(
 	config *runtime.PermissionConfig, sourceDir, containerPath string, ignoreConfig *ignore.Config,
+	processors *[]*ignore.Processor,
 ) error {
 	// Skip if no ignore configuration is provided
 	if ignoreConfig == nil {
@@ -914,6 +917,9 @@ func addIgnoreOverlays(
 
 	// Create ignore processor with configuration
 	ignoreProcessor := ignore.NewProcessor(ignoreConfig)
+	// Record the processor so the caller can remove its artifacts if a later
+	// step of building the permission config fails.
+	*processors = append(*processors, ignoreProcessor)
 
 	// Load global ignore patterns if enabled
 	if ignoreConfig.LoadGlobal {
@@ -930,10 +936,6 @@ func addIgnoreOverlays(
 	// Get overlay mounts (all using bind mounts now)
 	overlayMounts, err := ignoreProcessor.GetOverlayMounts(sourceDir, containerPath)
 	if err != nil {
-		// Remove any overlay files and directories created before the failure.
-		if cleanupErr := ignoreProcessor.Cleanup(); cleanupErr != nil {
-			slog.Debug("failed to clean up ignore overlay artifacts", "error", cleanupErr)
-		}
 		return fmt.Errorf("failed to set up .thvignore overlays for mount %s: %w", sourceDir, err)
 	}
 
@@ -984,7 +986,21 @@ func (c *Client) getPermissionConfigFromProfile(
 	profile *permissions.Profile,
 	transportType string,
 	ignoreConfig *ignore.Config,
-) (*runtime.PermissionConfig, error) {
+) (_ *runtime.PermissionConfig, err error) {
+	// Overlay artifacts are created per mount. When building the config fails
+	// after some exist, remove them all so a failed run leaves nothing behind.
+	var processors []*ignore.Processor
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, processor := range processors {
+			if cleanupErr := processor.Cleanup(); cleanupErr != nil {
+				slog.Warn("failed to clean up ignore overlay artifacts", "error", cleanupErr)
+			}
+		}
+	}()
+
 	// Get network mode from permission profile
 	networkMode := ""
 	if profile.Network != nil && profile.Network.Mode != "" {
@@ -1002,10 +1018,10 @@ func (c *Client) getPermissionConfigFromProfile(
 	}
 
 	// Add mounts
-	if err := c.addReadOnlyMounts(config, profile.Read, ignoreConfig); err != nil {
+	if err := c.addReadOnlyMounts(config, profile.Read, ignoreConfig, &processors); err != nil {
 		return nil, err
 	}
-	if err := c.addReadWriteMounts(config, profile.Write, ignoreConfig); err != nil {
+	if err := c.addReadWriteMounts(config, profile.Write, ignoreConfig, &processors); err != nil {
 		return nil, err
 	}
 

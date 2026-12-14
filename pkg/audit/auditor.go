@@ -271,7 +271,7 @@ func (a *Auditor) Middleware(next http.Handler) http.Handler {
 		// Read the source now: inner middleware can rewrite the request
 		// headers (header forwarding sets configured ones), and the event must
 		// record what the request arrived with.
-		source := a.extractSource(r)
+		source := networkSource(r)
 
 		// Handle MCP stream opens (SSE endpoint, streamable GET) specially:
 		// these connections are long-lived, so instead of waiting for the
@@ -557,10 +557,12 @@ func (*Auditor) detectApplicationError(rw *responseWriter) *mcp.ParsedMCPRespons
 	return mcp.ParseMCPResponse(rw.errorDetectionBody.Bytes())
 }
 
-// extractSource extracts source information from the HTTP request.
-func (a *Auditor) extractSource(r *http.Request) EventSource {
-	// Get the client IP address
-	clientIP := a.getClientIP(r)
+// networkSource returns the network source of an event about the HTTP
+// request r: the connection address as source.value, and the client's own
+// claims (user agent, X-Request-ID, X-Forwarded-For) in source.extra. The
+// Auditor and the AuthServerAuditor both record sources through it.
+func networkSource(r *http.Request) EventSource {
+	clientIP := clientIP(r)
 
 	source := EventSource{
 		Type:  SourceTypeNetwork,
@@ -610,7 +612,7 @@ func forwardedForClaim(h http.Header) string {
 	return tail
 }
 
-// getClientIP returns the address of the connection the request arrived on,
+// clientIP returns the address of the connection the request arrived on,
 // from RemoteAddr. Behind a proxy that is the proxy's address.
 //
 // X-Forwarded-For and X-Real-IP are never used here: a client can set both, so
@@ -618,7 +620,7 @@ func forwardedForClaim(h http.Header) string {
 // recorded as the client's claim in source.extra.forwarded_for instead. To
 // find the original client behind a proxy that sets X-Request-ID, join the
 // event's source.extra.request_id to the proxy's access log.
-func (*Auditor) getClientIP(r *http.Request) string {
+func clientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
@@ -878,7 +880,7 @@ func stampTraceContext(ctx context.Context, event *AuditEvent) {
 // audit.ContextWithRequestID, as metadata.extra.request_id. It adds nothing
 // when ctx carries none. The id is never taken from the request: the program
 // that embeds the auditor generates it. A client-sent X-Request-ID goes to
-// source.extra.request_id instead (see extractSource).
+// source.extra.request_id instead (see networkSource).
 func stampRequestID(ctx context.Context, event *AuditEvent) {
 	requestID, ok := coreaudit.RequestIDFromContext(ctx)
 	if !ok {

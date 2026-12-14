@@ -513,12 +513,20 @@ func TestDNSRebindingProtection(t *testing.T) {
 			get(router, "localhost:8080", map[string]string{"Sec-Fetch-Site": "none"}))
 	})
 
-	t.Run("non-loopback bind accepts IP literals and the bind name only", func(t *testing.T) {
+	t.Run("non-loopback bind accepts loopback literals and the bind name only", func(t *testing.T) {
 		t.Parallel()
 		router := build(t, "0.0.0.0:8080", false)
-		assert.Equal(t, http.StatusOK, get(router, "192.168.1.10:8080", nil))
-		assert.Equal(t, http.StatusOK, get(router, "[fd00::1]:8080", nil))
+		assert.Equal(t, http.StatusOK, get(router, "127.0.0.1:8080", nil))
+		assert.Equal(t, http.StatusOK, get(router, "[::1]:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "192.168.1.10:8080", nil))
+		assert.Equal(t, http.StatusForbidden, get(router, "[fd00::1]:8080", nil))
 		assert.Equal(t, http.StatusForbidden, get(router, "thv.internal:8080", nil))
+
+		// A LAN address is admitted when it is the bind address or listed.
+		lan := build(t, "192.168.1.10:8080", false)
+		assert.Equal(t, http.StatusOK, get(lan, "192.168.1.10:8080", nil))
+		listed := build(t, "0.0.0.0:8080", false, "http://192.168.1.10:8080")
+		assert.Equal(t, http.StatusOK, get(listed, "192.168.1.10:8080", nil))
 
 		named := build(t, "thv.lan:8080", false)
 		assert.Equal(t, http.StatusOK, get(named, "thv.lan:8080", nil))

@@ -213,7 +213,7 @@ func (d *CIMDStorageDecorator) GetClient(ctx context.Context, id string) (oauth2
 // A restart is the usual trigger for the persisted-row fallback and the
 // operator may have changed AllowedAudiences or ScopesSupported before
 // restarting; the row would carry the old values. The audience must equal
-// allowedAudiences (order-insensitive, which is all buildFositeClient puts
+// allowedAudiences (order-insensitive, which is all buildOAuth2Client puts
 // there) and, when scopesSupported is configured, every row scope must be in
 // scopesSupported or baselineClientScopes. It never mutates the row.
 func (d *CIMDStorageDecorator) persistedRowMatchesConfig(id string, client oauth2.Client) bool {
@@ -568,7 +568,7 @@ func (d *CIMDStorageDecorator) fetchFailed(ctx context.Context, id string, err e
 //     rejected, in which case the document must declare scope explicitly.
 //
 // When d.scopesSupported is not configured: no AS-level validation; declared
-// scopes are used directly, or nil to let buildFositeClient apply
+// scopes are used directly, or nil to let buildOAuth2Client apply
 // DefaultScopes. In both cases d.baselineClientScopes is unioned in after
 // validation, matching the DCR handler's behaviour.
 func (d *CIMDStorageDecorator) resolveScopes(
@@ -621,7 +621,7 @@ func (d *CIMDStorageDecorator) resolveScopes(
 // the only method this server ever selects when negotiating a fallback for a
 // declared-but-unsupported value. Documents whose declared method is neither
 // this value nor negotiable to it via negotiateTokenEndpointAuthMethod are
-// rejected by fetch() before buildFositeClient is called.
+// rejected by fetch() before buildOAuth2Client is called.
 const defaultCIMDTokenEndpointAuthMethod = "none"
 
 // negotiateTokenEndpointAuthMethod resolves the effective token endpoint auth
@@ -652,8 +652,8 @@ func negotiateTokenEndpointAuthMethod(doc *cimd.ClientMetadataDocument) (string,
 	return "", false
 }
 
-// fositeClientParams carries the inputs buildFositeClient turns into a
-// fosite.Client. Every field is computed by fetch() beforehand, so the
+// oauth2ClientParams carries the inputs buildOAuth2Client turns into an
+// oauth2.Client. Every field is computed by fetch() beforehand, so the
 // builder applies no validation, filtering, or negotiation of its own. A
 // struct keeps the four []string values from being swapped silently at the
 // call site, for the same reason CIMDDecoratorConfig is one.
@@ -686,7 +686,7 @@ type oauth2ClientParams struct {
 	allowedAudiences []string
 }
 
-// buildFositeClient converts a ClientMetadataDocument into a fosite.Client.
+// buildOAuth2Client converts a ClientMetadataDocument into an oauth2.Client.
 // RFC 8252 §7.3 loopback dynamic-port matching for a "http://localhost" redirect
 // URI is provided generically by registration.RegisteredLoopbackRedirectURI
 // (keyed on IsPublic() + GetRedirectURIs()), so no wrapper type is needed here.

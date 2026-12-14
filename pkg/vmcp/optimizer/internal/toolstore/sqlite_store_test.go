@@ -174,8 +174,8 @@ func TestSQLiteToolStore_UpsertTools(t *testing.T) {
 }
 
 // TestSQLiteToolStore_UpsertTools_KeepsFTSIndexInStep verifies repeated
-// upserts of the same tools leave exactly one FTS5 entry per tool, and that a
-// term dropped from a description no longer matches.
+// upserts of the same tools leave exactly one FTS5 entry per tool, and that
+// the index itself holds no entry for a term dropped from a description.
 func TestSQLiteToolStore_UpsertTools_KeepsFTSIndexInStep(t *testing.T) {
 	t.Parallel()
 	store := newTestStore(t, nil, nil)
@@ -197,14 +197,14 @@ func TestSQLiteToolStore_UpsertTools_KeepsFTSIndexInStep(t *testing.T) {
 		"SELECT COUNT(*) FROM llm_capabilities_fts_docsize").Scan(&indexed))
 	require.Equal(t, 2, indexed, "each tool must have exactly one FTS5 entry after repeated upserts")
 
-	_, err := store.db.ExecContext(ctx,
-		"INSERT INTO llm_capabilities_fts(llm_capabilities_fts) VALUES('integrity-check')")
-	require.NoError(t, err, "the FTS5 index must match the content table")
-
+	// Count index hits directly. Search joins hits back to the table on rowid,
+	// which hides an entry left behind for a row that no longer exists, so it
+	// cannot see a stale entry; a MATCH on the FTS5 table alone can.
 	for _, stale := range descriptions[:len(descriptions)-1] {
-		results, err := store.Search(ctx, types.SearchQuery{Description: stale}, allowed)
-		require.NoError(t, err)
-		require.Empty(t, results, "a term from a replaced description must not match: %s", stale)
+		var hits int
+		require.NoError(t, store.db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM llm_capabilities_fts WHERE llm_capabilities_fts MATCH ?", stale).Scan(&hits))
+		require.Zero(t, hits, "the index must hold no entry for a replaced term: %s", stale)
 	}
 
 	results, err := store.Search(ctx, types.SearchQuery{Description: "echo"}, allowed)

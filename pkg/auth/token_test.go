@@ -303,6 +303,9 @@ func TestTokenValidatorMiddleware(t *testing.T) {
 			http.Error(w, "Failed to get identity from context", http.StatusInternalServerError)
 			return
 		}
+		if challenge, ok := BearerChallengeFromContext(r.Context()); !ok || challenge.Realm != "test-issuer" {
+			t.Errorf("Expected the validator's challenge in the context, got %+v (present %v)", challenge, ok)
+		}
 
 		// Write the claims as the response
 		w.Header().Set("Content-Type", "application/json")

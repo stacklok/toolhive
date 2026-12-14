@@ -196,6 +196,8 @@ Cloudflare Access service-token JWTs (for non-interactive clients) have an empty
 
 Outgoing token exchange, OBO and AWS STS strategies use the incoming token as their subject token, so with `tokenHeader` set they send the proxy's JWT to the configured token service.
 
+**Backend challenges**: when the proxy validates client tokens (OIDC is configured with the `Authorization` header, so it serves `/.well-known/oauth-protected-resource`), the transparent proxy removes the `WWW-Authenticate` header, and a `WWW-Authenticate` trailer, from the final response of every backend request, for both the SSE and streamable HTTP transports. This filter does not touch the response body. On a backend 401 the proxy sets its own challenge in place of the backend's: the same realm, `resource_metadata` and scope the token validator sends when it refuses a token, with `error="invalid_token"`, so the client signs in to the proxy again. Other statuses, 403 included, go out without a challenge. Step-up with `insufficient_scope` does not work through a proxy with OIDC: a backend's request for more scopes does not reach the client. Without OIDC (local-user identity), the backend's challenge is passed through as before.
+
 **Context Data Added**:
 - JWT claims with `claim_` prefix (e.g., `claim_sub`, `claim_name`)
 

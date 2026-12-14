@@ -202,3 +202,22 @@ func filterInternalClaims(claims jwt.MapClaims) jwt.MapClaims {
 	}
 	return filtered
 }
+
+// bearerChallengeContextKey is the key under which the token validator that
+// admitted a request stores its challenge.
+type bearerChallengeContextKey struct{}
+
+// WithBearerChallenge returns ctx carrying c, the challenge of the token
+// validator that admitted the request. A component that answers the request
+// later, such as a proxy relaying a backend's 401, can then send the same
+// challenge the validator sends when it refuses a token.
+func WithBearerChallenge(ctx context.Context, c BearerChallenge) context.Context {
+	return context.WithValue(ctx, bearerChallengeContextKey{}, c)
+}
+
+// BearerChallengeFromContext returns the challenge stored by
+// WithBearerChallenge, and false when no token validator admitted the request.
+func BearerChallengeFromContext(ctx context.Context) (BearerChallenge, bool) {
+	c, ok := ctx.Value(bearerChallengeContextKey{}).(BearerChallenge)
+	return c, ok
+}

@@ -1531,9 +1531,13 @@ func (v *TokenValidator) admitExpiredToken(r *http.Request, tokenString string) 
 // WWW-Authenticate header from the validator's issuer, resource URL and scopes.
 // See BearerChallenge.Header and BearerChallenge.ForTokenHeader.
 func (v *TokenValidator) buildWWWAuthenticate(errorCode string, errDescription string) string {
+	return v.challenge().Header(errorCode, errDescription)
+}
+
+// challenge returns the parameters of the validator's own challenges.
+func (v *TokenValidator) challenge() BearerChallenge {
 	return BearerChallenge{Realm: v.issuer, ResourceURL: v.resourceURL, Scopes: v.scopes}.
-		ForTokenHeader(v.tokenHeader).
-		Header(errorCode, errDescription)
+		ForTokenHeader(v.tokenHeader)
 }
 
 // BearerChallenge holds the parameters a protected resource puts on its Bearer
@@ -1820,8 +1824,9 @@ func (v *TokenValidator) Middleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Add the fully-populated Identity to the request context and serve.
-		ctx := WithIdentity(r.Context(), identity)
+		// Add the fully-populated Identity and the validator's challenge to the
+		// request context and serve.
+		ctx := WithBearerChallenge(WithIdentity(r.Context(), identity), v.challenge())
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

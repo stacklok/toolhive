@@ -230,6 +230,31 @@ func TestIntegration_AuditMiddleware_NonDelegatedTokenOmitsDelegationChain(t *te
 		"a non-delegated token must not produce a delegation member")
 }
 
+// TestIntegration_TokenAudit_UserIDMatchesMCPAudit pins the join between the
+// auth server's audit trail and the MCP audit trail: the user_id on the event
+// for the token the server issued is the user_id the MCP audit middleware
+// records for a call made with that token.
+func TestIntegration_TokenAudit_UserIDMatchesMCPAudit(t *testing.T) {
+	t.Parallel()
+
+	ts, logFile := startAuditedServer(t)
+	accessToken, _ := loginTokens(t, ts)
+
+	issued := eventsOfType(readAuditLog(t, logFile), audit.EventTypeAuthServerTokenIssue)
+	require.Len(t, issued, 1)
+	tokenSubjects, ok := issued[0]["subjects"].(map[string]any)
+	require.True(t, ok)
+
+	mcpEvent := auditEventForToken(t, ts.PrivateKey, accessToken,
+		"the issued token must validate through the auth middleware")
+	mcpSubjects, ok := mcpEvent["subjects"].(map[string]any)
+	require.True(t, ok)
+
+	require.NotEmpty(t, tokenSubjects["user_id"])
+	assert.Equal(t, tokenSubjects["user_id"], mcpSubjects["user_id"],
+		"the token event and the MCP event name the same user")
+}
+
 // mintTwoHopDelegatedToken produces a token whose second hop is genuine
 // production output of a real RFC 8693 token-exchange call — firstAgentClientID
 // "delegates" to secondAgentClientID — while the first hop is a hand-signed

@@ -160,6 +160,13 @@ type baseTestSetupConfig struct {
 	getProviderIdentityErr     error            // if non-nil, GetProviderIdentity returns this error
 	getClientErrAfter          int              // number of GetClient calls that succeed before getClientErr kicks in
 	userKeyedUpstreamMocks     bool             // wire GetUpstreamTokens and CompareAndSwapUpstreamTokens
+	createAccessTokenErr       error            // if non-nil, CreateAccessTokenSession always returns this error
+}
+
+// withCreateAccessTokenSessionError makes every CreateAccessTokenSession call,
+// which fosite makes inside NewAccessResponse, fail with err.
+func withCreateAccessTokenSessionError(err error) baseTestSetupOption {
+	return func(c *baseTestSetupConfig) { c.createAccessTokenErr = err }
 }
 
 // withUserKeyedUpstreamMocks wires the single-row upstream token read and
@@ -410,7 +417,7 @@ func baseTestSetup(t *testing.T, opts ...baseTestSetupOption) (fosite.OAuth2Prov
 		}).AnyTimes()
 
 	// Setup mock expectations for access token storage (needed by fosite for token generation)
-	stor.EXPECT().CreateAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	stor.EXPECT().CreateAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(setupCfg.createAccessTokenErr).AnyTimes()
 	stor.EXPECT().GetAccessTokenSession(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, fosite.ErrNotFound).AnyTimes()
 	stor.EXPECT().DeleteAccessTokenSession(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	stor.EXPECT().RevokeAccessToken(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()

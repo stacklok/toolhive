@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/stacklok/toolhive/pkg/audit"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	"github.com/stacklok/toolhive/pkg/authserver/authorizationdetails"
 	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
@@ -170,6 +171,16 @@ type testServerOptions struct {
 	userKeyedUpstreamStorage bool
 	// connectEntryPoint sets Config.ConnectEntryPoint.
 	connectEntryPoint bool
+	// auditor sets Config.Auditor.
+	auditor *audit.AuthServerAuditor
+}
+
+// withAuditor sets Config.Auditor, so the server writes its audit events
+// through auditor.
+func withAuditor(auditor *audit.AuthServerAuditor) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.auditor = auditor
+	}
 }
 
 // testServerOption is a functional option for test server setup.
@@ -531,6 +542,7 @@ func setupTestServer(t *testing.T, opts ...testServerOption) *testServer {
 		DisableUpstreamRefreshGuard:         options.disableUpstreamRefreshGuard,
 		AuthorizationEndpointBaseURL:        options.authorizationEndpointBaseURL,
 		UserKeyedUpstreamStorage:            options.userKeyedUpstreamStorage,
+		Auditor:                             options.auditor,
 		// The test server's issuer is a plain-HTTP loopback URL (genuinely
 		// local: an in-process httptest server), so opt in to the same
 		// combination withAllowConfidentialClientRegistration would otherwise

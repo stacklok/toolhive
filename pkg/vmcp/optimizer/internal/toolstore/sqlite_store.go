@@ -269,8 +269,17 @@ func (s sqliteToolStore) commitTools(
 		}
 	}()
 
+	// An upsert, not INSERT OR REPLACE: REPLACE deletes the old row without
+	// firing the delete trigger (SQLite skips delete triggers for REPLACE unless
+	// recursive_triggers is on), so its FTS5 entry would stay behind on every
+	// update. An update fires llm_capabilities_after_update, which keeps the
+	// FTS5 index in step with the table.
 	stmt, err := tx.PrepareContext(ctx,
-		"INSERT OR REPLACE INTO llm_capabilities (name, description, embedding, content_hash) VALUES (?, ?, ?, ?)")
+		`INSERT INTO llm_capabilities (name, description, embedding, content_hash) VALUES (?, ?, ?, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			description = excluded.description,
+			embedding = excluded.embedding,
+			content_hash = excluded.content_hash`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare statement: %w", err)
 	}

@@ -40,9 +40,11 @@ type jsonAmbiguityScanner struct {
 }
 
 // HasAmbiguousJSONMembers reports whether a syntactically valid JSON value has
-// duplicate or case-fold-equivalent member names in any object. JSON permits
-// case-distinct names, but ToolHive rejects them deliberately because downstream
-// decoders may merge them and act on a value different from the one authorized.
+// duplicate or case-fold-equivalent member names in any object, or a member
+// name that contains U+0000. JSON permits case-distinct names, but ToolHive
+// rejects them deliberately because downstream decoders may merge them and act
+// on a value different from the one authorized. A decoder that ends a name at
+// its first U+0000 reads "name\u0000" as "name" in the same way.
 // Syntax errors and trailing values are left to the request parser. It is
 // exported so tool arguments that do not arrive as a JSON-RPC message (vMCP code
 // mode builds them from a script) are held to the rule the parser applies.
@@ -90,6 +92,54 @@ func ArgumentsHaveInexactNumber(params json.RawMessage) bool {
 	}
 	return hasInexactJSONNumbers(members["arguments"])
 }
+
+// MemberNameAliases reports whether member is spelled differently from name but
+// a lenient decoder may still read it as name. That holds when the two are
+// equal once member is cut at its first U+0000, '_' and '-' are removed from
+// both, and both are folded with foldJSONMemberName. Go's encoding/json, for
+// one, binds "Arguments" or "argumentſ" to a field tagged "arguments", and
+// encoding/json/v2 also ignores '_' and '-' when it matches names that way.
+// A check that reads only the exact spelling of name must refuse such a
+// member, or the decoder downstream acts on a value the check never read.
+func MemberNameAliases(member, name string) bool {
+	return member != name && memberNameKey(member) == memberNameKey(name)
+}
+
+// memberNameKey is the form MemberNameAliases compares: name cut at its first
+// U+0000, without '_' and '-', folded with foldJSONMemberName.
+func memberNameKey(name string) string {
+	if i := strings.IndexByte(name, 0); i >= 0 {
+		name = name[:i]
+	}
+	return foldJSONMemberName(memberDelimiters.Replace(name))
+}
+
+// memberNames maps the memberNameKey of each of a set of member names to the
+// name, so that a member can be checked against all of them with one fold.
+type memberNames map[string]string
+
+func newMemberNames(names ...string) memberNames {
+	set := make(memberNames, len(names))
+	for _, name := range names {
+		set[memberNameKey(name)] = name
+	}
+	return set
+}
+
+// aliasedIn reports whether fields has a member that aliases one of the names
+// (see MemberNameAliases).
+func (n memberNames) aliasedIn(fields map[string]any) bool {
+	for key := range fields {
+		if name, ok := n[memberNameKey(key)]; ok && key != name {
+			return true
+		}
+	}
+	return false
+}
+
+// memberDelimiters are the characters a case-insensitive decoder may ignore
+// when it matches a member name to a field.
+var memberDelimiters = strings.NewReplacer("_", "", "-", "")
 
 func (s *jsonAmbiguityScanner) isAmbiguous() bool {
 	return s.rootComplete && len(s.containers) == 0 && s.ambiguous
@@ -139,7 +189,7 @@ func (s *jsonAmbiguityScanner) consumeObjectKey(current *jsonContainer, token js
 		return false
 	}
 	folded := foldJSONMemberName(key)
-	if _, exists := current.seen[folded]; exists {
+	if _, exists := current.seen[folded]; exists || strings.ContainsRune(key, 0) {
 		s.ambiguous = true
 	} else {
 		current.seen[folded] = struct{}{}
@@ -180,11 +230,17 @@ func newJSONContainer(delim json.Delim) jsonContainer {
 }
 
 // foldJSONMemberName returns one stable representative for each Unicode simple
-// case-folding equivalence class, matching strings.EqualFold semantics.
+// case-folding equivalence class, matching strings.EqualFold semantics, except
+// that U+0130 (İ) and U+0131 (ı) fold with 'i' and 'I'. Simple folding keeps
+// them apart, but decoders that compare names through strings.ToLower or
+// strings.ToUpper read "tenantİd" or "tenantıd" as "tenantid".
 func foldJSONMemberName(name string) string {
 	var folded strings.Builder
 	folded.Grow(len(name))
 	for _, r := range name {
+		if r == '\u0130' || r == '\u0131' {
+			r = 'i'
+		}
 		canonical := r
 		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
 			if next < canonical {

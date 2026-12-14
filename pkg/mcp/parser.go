@@ -446,6 +446,42 @@ var methodHandlers = map[string]methodHandler{
 	"notifications/elicitation/complete": handleElicitationCompleteNotificationMethod,
 }
 
+// paramsMembersRead lists every params member that the handlers in
+// methodHandlers and extractResourceAndArguments read, and that the derived
+// checks in pkg/authz (completionChecks, subscriptionsListenChecks) read;
+// paramsNestedMembersRead the members they read inside an object member, and
+// paramsHintMembersRead the members they read inside each
+// params.modelPreferences.hints element. Admission refuses params that spell
+// one of them in a form that a lenient decoder may still match (see
+// paramsMemberAlias). Keep the lists in step with those readers;
+// TestParamsMembersReadCoverHandlers checks the handlers in this file.
+var paramsMembersRead = []string{
+	"_meta", "arguments", "clientInfo", "cursor", "elicitationId", "level", "message", "method",
+	"modelPreferences", "name", "notifications", "progressToken", "ref", "requestId", "systemPrompt",
+	"taskId", "uri",
+}
+
+var paramsNestedMembersRead = map[string][]string{
+	"clientInfo":       {"name"},
+	"modelPreferences": {"hints", "name"},
+	"ref":              {"name", "type", "uri"},
+}
+
+var paramsHintMembersRead = []string{"name"}
+
+// The lists above keyed for paramsMemberAlias.
+var (
+	paramsMemberNames       = newMemberNames(paramsMembersRead...)
+	paramsNestedMemberNames = func() map[string]memberNames {
+		names := make(map[string]memberNames, len(paramsNestedMembersRead))
+		for member, nested := range paramsNestedMembersRead {
+			names[member] = newMemberNames(nested...)
+		}
+		return names
+	}()
+	paramsHintMemberNames = newMemberNames(paramsHintMembersRead...)
+)
+
 // staticResourceIDs maps methods to their static resource IDs
 var staticResourceIDs = map[string]string{
 	"ping":                                 "ping",

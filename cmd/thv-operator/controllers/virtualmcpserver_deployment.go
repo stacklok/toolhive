@@ -753,8 +753,8 @@ func buildHeaderForwardManifestForEntry(entry *mcpv1beta1.MCPServerEntry) (strin
 //
 // This mirrors discoverExternalAuthConfigs, which embeds those workload-referenced
 // strategies into the vMCP config in BOTH source modes — including the skip for
-// backends that carry an inline override, whose strategy (and therefore whose
-// secret env var) wins instead. A backend is skipped per workload rather than per
+// backends that carry a spec.outgoingAuth.backends override, whose strategy (and
+// therefore whose secret env var) wins instead. A backend is skipped per workload rather than per
 // config, so a config shared with a non-overridden workload is still mounted.
 func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigSecrets(
 	ctx context.Context,
@@ -792,14 +792,14 @@ func (r *VirtualMCPServerReconciler) discoverExternalAuthConfigSecrets(
 			continue
 		}
 
-		// Skip backends overridden inline — discoverExternalAuthConfigs leaves the
-		// workload-referenced strategy out of the config for those, so its secret
-		// would be mounted for a strategy that never runs. Checked before seenConfigs
-		// so a config another, non-overridden workload references is still mounted.
-		if vmcp.Spec.OutgoingAuth != nil && vmcp.Spec.OutgoingAuth.Backends != nil {
-			if _, overridden := vmcp.Spec.OutgoingAuth.Backends[workloadInfo.Name]; overridden {
-				continue
-			}
+		// Skip backends overridden by a spec.outgoingAuth.backends entry. The
+		// override wins in both source modes, so the workload-referenced strategy
+		// never runs and its secret must not reach the pod. A "discovered" entry is
+		// not an override and keeps the workload's secret. Checked before
+		// seenConfigs so a config another, non-overridden workload references is
+		// still mounted.
+		if hasBackendAuthOverride(vmcp, workloadInfo.Name) {
+			continue
 		}
 
 		// Skip if we've already processed this ExternalAuthConfig

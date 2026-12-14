@@ -725,7 +725,7 @@ func NewOAuth2Provider(config *OAuth2Config, opts ...OAuth2ProviderOption) (*Bas
 		return nil, errors.New("config is required")
 	}
 
-	slog.Info("creating OAuth2 provider",
+	slog.Debug("creating OAuth2 provider",
 		"authorization_endpoint", config.AuthorizationEndpoint,
 		"token_endpoint", config.TokenEndpoint,
 	)
@@ -739,7 +739,7 @@ func NewOAuth2Provider(config *OAuth2Config, opts ...OAuth2ProviderOption) (*Bas
 		return nil, err
 	}
 
-	slog.Info("oauth2 provider created successfully",
+	slog.Debug("oauth2 provider created successfully",
 		"authorization_endpoint", config.AuthorizationEndpoint,
 		"token_endpoint", config.TokenEndpoint,
 	)

@@ -81,6 +81,8 @@ spec:
 - `array`
 - `object`
 
+**How arguments are handled**: Before a call is authorized, vMCP prepares its arguments. First, a string sent for a parameter whose `type` does not include `string` is decoded as JSON when that gives a value of the declared type, so `"5"` works for an `integer` parameter and `"true"` for a `boolean`. Then a parameter with a `default` that the client omits or sends as `null` is set to the default. Authorization policies see the prepared values, with every number as a decimal (including integer defaults), and the workflow runs with them. An argument that still has the wrong type, such as `"2.5"` for an `integer` or a number for a `string`, fails the call with an invalid-input error. See [Authorization](../authz.md) for how policies see composite tool arguments.
+
 ### Steps
 
 Define workflow steps that execute tools:

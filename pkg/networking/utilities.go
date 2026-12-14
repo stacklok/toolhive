@@ -445,6 +445,11 @@ func IsNumericHost(host string) bool {
 // It accepts the hostname "localhost" (case-insensitive), any 127.x.x.x
 // address, and the IPv6 loopback ::1. Both plain-host and host:port forms are
 // accepted. Hostnames other than "localhost" are NOT resolved.
+//
+// IPv4-mapped IPv6 literals such as ::ffff:127.0.0.1 are not accepted, nor are
+// literals with an IPv6 zone. Go's net.IP reports the mapped form as loopback,
+// but a browser treats it as a host of its own, and no client needs it to reach
+// a loopback listener.
 func IsLoopbackHost(host string) bool {
 	h, _, err := net.SplitHostPort(host)
 	if err != nil {
@@ -458,8 +463,8 @@ func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(h, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Zone() == "" && !addr.Is4In6() && addr.IsLoopback()
 }
 
 // Network isolation log messages. Network isolation is only functional in bridge

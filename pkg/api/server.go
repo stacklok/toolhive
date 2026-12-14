@@ -65,6 +65,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/storage/sqlite"
 	"github.com/stacklok/toolhive/pkg/transport/middleware/origin"
 	"github.com/stacklok/toolhive/pkg/updates"
+	"github.com/stacklok/toolhive/pkg/usagemetrics"
 	"github.com/stacklok/toolhive/pkg/workloads"
 )
 
@@ -95,6 +96,7 @@ type ServerBuilder struct {
 	oidcConfig           *auth.TokenValidatorConfig
 	allowedOrigins       []string
 	otelEnabled          bool
+	usageInventory       bool
 	middlewares          []func(http.Handler) http.Handler
 	customRoutes         map[string]http.Handler
 	containerRuntime     runtime.Runtime
@@ -176,6 +178,18 @@ func (b *ServerBuilder) WithAllowedOrigins(origins []string) *ServerBuilder {
 // (via telemetry.NewProvider) before the server starts.
 func (b *ServerBuilder) WithOtelEnabled(enabled bool) *ServerBuilder {
 	b.otelEnabled = enabled
+	return b
+}
+
+// WithUsageInventory enables the anonymous skill and plugin usage report. When
+// enabled, the server periodically sends how many skills and plugins are
+// installed, in total and per AI client, to the Stacklok usage metrics
+// endpoint. Names, references and paths are never sent. The report honours the
+// same opt-outs as other usage metrics (CI detection, TOOLHIVE_USAGE_METRICS_ENABLED
+// and `thv config usage-metrics disable`). Disabled by default so embedders
+// opt in explicitly; `thv serve` enables it.
+func (b *ServerBuilder) WithUsageInventory(enabled bool) *ServerBuilder {
+	b.usageInventory = enabled
 	return b
 }
 
@@ -630,6 +644,8 @@ type Server struct {
 	keySigningCapability string
 	skillStoreCloser     io.Closer
 	pluginStoreCloser    io.Closer
+	// inventoryReporter is nil unless the builder enabled WithUsageInventory.
+	inventoryReporter *usagemetrics.InventoryReporter
 }
 
 // NewServer creates a new Server instance from a pre-configured builder
@@ -637,6 +653,17 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 	handler, err := builder.Build(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build server handler: %w", err)
+	}
+
+	var inventoryReporter *usagemetrics.InventoryReporter
+	if builder.usageInventory {
+		inventoryReporter, err = usagemetrics.NewInventoryReporter(
+			inventorySnapshot(builder.skillManager, builder.pluginManager),
+			usageMetricsEnabled,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create usage inventory reporter: %w", err)
+		}
 	}
 
 	listener, addrType, err := createListener(builder.address, builder.isUnixSocket)
@@ -670,6 +697,7 @@ func NewServer(ctx context.Context, builder *ServerBuilder) (*Server, error) {
 		keySigningCapability: builder.keySigningCapability,
 		skillStoreCloser:     builder.skillStoreCloser,
 		pluginStoreCloser:    builder.pluginStoreCloser,
+		inventoryReporter:    inventoryReporter,
 	}, nil
 }
 
@@ -691,6 +719,11 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 
+	// The reporter stops, and Start waits for it, before the stores it reads
+	// are closed, whichever way Start returns.
+	stopReporter := s.startInventoryReporter(ctx)
+	defer stopReporter()
+
 	// Start server in a goroutine
 	serverErr := make(chan error, 1)
 	go func() {
@@ -703,13 +736,35 @@ func (s *Server) Start(ctx context.Context) error {
 	// Wait for context cancellation or server error
 	select {
 	case <-ctx.Done():
+		stopReporter()
 		return s.shutdown()
 	case err := <-serverErr:
 		if err != nil {
+			stopReporter()
 			s.cleanup()
 			return err
 		}
 		return nil
+	}
+}
+
+// startInventoryReporter runs the usage inventory reporter, if one is
+// configured, until ctx is cancelled or the returned function is called. The
+// returned function cancels the reporter and blocks until Run has returned, so
+// no snapshot is in flight afterwards. It is safe to call more than once.
+func (s *Server) startInventoryReporter(ctx context.Context) func() {
+	if s.inventoryReporter == nil {
+		return func() {}
+	}
+	reportCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.inventoryReporter.Run(reportCtx)
+	}()
+	return func() {
+		cancel()
+		<-done
 	}
 }
 

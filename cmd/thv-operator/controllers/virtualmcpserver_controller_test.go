@@ -5533,3 +5533,70 @@ func TestVirtualMCPServer_RunAuthValidations_StatusWriteFailurePropagates(t *tes
 	require.Error(t, err, "a failed status write must surface so the caller requeues, not be swallowed")
 	assert.False(t, ok)
 }
+
+// TestSetBackendNameConflictCondition verifies that group members skipped for a
+// cross-kind name conflict are reported on an advisory condition, and that the
+// condition is cleared once every name is unique.
+func TestSetBackendNameConflictCondition(t *testing.T) {
+	t.Parallel()
+
+	staleCondition := metav1.Condition{
+		Type:   mcpv1beta1.ConditionTypeVirtualMCPServerBackendNameConflict,
+		Status: metav1.ConditionTrue,
+		Reason: mcpv1beta1.ConditionReasonVirtualMCPServerBackendNameConflict,
+	}
+
+	tests := []struct {
+		name         string
+		existing     []metav1.Condition
+		conflicts    []workloads.NameConflict
+		wantPresent  bool
+		wantMessages []string
+	}{
+		{
+			name: "conflicts are reported",
+			conflicts: []workloads.NameConflict{
+				{Name: "shared", Kept: workloads.WorkloadTypeMCPServer, Skipped: workloads.WorkloadTypeMCPRemoteProxy},
+				{Name: "shared", Kept: workloads.WorkloadTypeMCPServer, Skipped: workloads.WorkloadTypeMCPServerEntry},
+			},
+			wantPresent: true,
+			wantMessages: []string{
+				`MCPRemoteProxy "shared" (name used by MCPServer)`,
+				`MCPServerEntry "shared" (name used by MCPServer)`,
+			},
+		},
+		{
+			name:        "condition is cleared when names are unique",
+			existing:    []metav1.Condition{staleCondition},
+			wantPresent: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			vmcp := &mcpv1beta1.VirtualMCPServer{
+				ObjectMeta: metav1.ObjectMeta{Name: "vmcp", Namespace: "default"},
+				Status:     mcpv1beta1.VirtualMCPServerStatus{Conditions: tt.existing},
+			}
+			statusManager := virtualmcpserverstatus.NewStatusManager(vmcp)
+
+			setBackendNameConflictCondition(statusManager, tt.conflicts)
+
+			status := vmcp.Status.DeepCopy()
+			statusManager.UpdateStatus(context.Background(), status)
+			cond := meta.FindStatusCondition(status.Conditions, mcpv1beta1.ConditionTypeVirtualMCPServerBackendNameConflict)
+			if !tt.wantPresent {
+				assert.Nil(t, cond)
+				return
+			}
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionTrue, cond.Status)
+			assert.Equal(t, mcpv1beta1.ConditionReasonVirtualMCPServerBackendNameConflict, cond.Reason)
+			for _, want := range tt.wantMessages {
+				assert.Contains(t, cond.Message, want)
+			}
+		})
+	}
+}

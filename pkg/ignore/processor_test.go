@@ -4,8 +4,12 @@
 package ignore
 
 import (
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -248,7 +252,9 @@ func TestGetMatchingPaths(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			result := len(processor.getMatchingPaths(tmpDir, tc.pattern)) > 0
+			paths, err := processor.getMatchingPaths(tmpDir, tc.pattern)
+			require.NoError(t, err)
+			result := len(paths) > 0
 			if result != tc.expected {
 				t.Errorf("Expected pattern '%s' to match: %v, but got: %v", tc.pattern, tc.expected, result)
 			}
@@ -281,7 +287,8 @@ func TestGetOverlayMounts(t *testing.T) {
 	processor.GlobalPatterns = []string{"node_modules/", ".DS_Store"}
 	processor.LocalPatterns = []string{".ssh/", ".env"}
 
-	overlayMounts := processor.GetOverlayMounts(tmpDir, "/app")
+	overlayMounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+	require.NoError(t, err)
 
 	// Should get overlays for patterns that match existing files/dirs
 	if len(overlayMounts) != 2 {
@@ -396,8 +403,10 @@ func TestGetOverlayMountsConfinedToMount(t *testing.T) {
 			t.Cleanup(func() { _ = processor.Cleanup() })
 			processor.LocalPatterns = []string{tc.pattern}
 
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.NoError(t, err)
 			var got []string
-			for _, m := range processor.GetOverlayMounts(ws, "/app") {
+			for _, m := range mounts {
 				got = append(got, m.ContainerPath)
 			}
 			require.Equal(t, tc.expected, got)
@@ -449,7 +458,9 @@ func TestGetOverlayMountsMissingMount(t *testing.T) {
 	t.Parallel()
 	processor := NewProcessor(&Config{})
 	processor.LocalPatterns = []string{"file"}
-	require.Empty(t, processor.GetOverlayMounts(filepath.Join(t.TempDir(), "missing"), "/app"))
+	mounts, err := processor.GetOverlayMounts(filepath.Join(t.TempDir(), "missing"), "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
 }
 
 func TestRelWithin(t *testing.T) {
@@ -505,7 +516,8 @@ func TestProcessorCleanup(t *testing.T) {
 	processor.LocalPatterns = []string{".ssh/", ".env"}
 
 	// Generate overlay mounts (which creates artifacts)
-	overlayMounts := processor.GetOverlayMounts(tmpDir, "/app")
+	overlayMounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+	require.NoError(t, err)
 
 	// Collect artifact paths for verification
 	var artifactPaths []string
@@ -556,7 +568,10 @@ func TestGetOverlayMountsConcurrentCleanup(t *testing.T) {
 				processor := newTestProcessor(t, &Config{LoadGlobal: false})
 				processor.LocalPatterns = []string{".ssh/"}
 
-				mounts := processor.GetOverlayMounts(tmpDir, "/app")
+				mounts, err := processor.GetOverlayMounts(tmpDir, "/app")
+				if err != nil {
+					t.Errorf("GetOverlayMounts failed: %v", err)
+				}
 				if len(mounts) != 1 {
 					t.Errorf("Expected 1 overlay mount, but got %d", len(mounts))
 				}
@@ -586,7 +601,8 @@ func TestGetMatchingPathsWildcardDirectoryPattern(t *testing.T) {
 
 	processor := NewProcessor(&Config{LoadGlobal: false})
 
-	got := processor.getMatchingPaths(tmpDir, "secrets-*/")
+	got, err := processor.getMatchingPaths(tmpDir, "secrets-*/")
+	require.NoError(t, err)
 	want := []string{
 		filepath.Join(tmpDir, "secrets-prod"),
 		filepath.Join(tmpDir, "secrets-dev"),
@@ -609,6 +625,74 @@ func TestGetMatchingPathsWildcardDirectoryPattern(t *testing.T) {
 	}
 }
 
+// TestGetOverlayMountsFailsWhenPathCannotBeHidden verifies that a path an
+// ignore pattern matches is never left visible silently: when its overlay
+// cannot be set up, GetOverlayMounts returns an error instead of dropping it.
+func TestGetOverlayMountsFailsWhenPathCannotBeHidden(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		pattern string
+	}{
+		{name: "directory", pattern: "secrets/"},
+		{name: "file", pattern: ".env"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(ws, "secrets"), 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("TOKEN=x"), 0o600))
+
+			// A regular file where the artifact root should be, so the
+			// placeholder directory cannot be created.
+			root := filepath.Join(t.TempDir(), "overlays")
+			require.NoError(t, os.WriteFile(root, nil, 0o600))
+
+			processor := NewProcessor(&Config{})
+			processor.artifactRoot = root
+			t.Cleanup(func() { _ = processor.Cleanup() })
+			processor.LocalPatterns = []string{tc.pattern}
+
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.pattern)
+			require.Nil(t, mounts)
+		})
+	}
+}
+
+func TestGetOverlayMountsRejectsMalformedPattern(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "keep"), nil, 0o600))
+
+	for _, pattern := range []string{"[", "secrets-[/"} {
+		t.Run(pattern, func(t *testing.T) {
+			t.Parallel()
+			processor := newTestProcessor(t, &Config{})
+			t.Cleanup(func() { _ = processor.Cleanup() })
+			processor.LocalPatterns = []string{"keep", pattern}
+
+			mounts, err := processor.GetOverlayMounts(ws, "/app")
+			require.ErrorIs(t, err, filepath.ErrBadPattern)
+			require.ErrorContains(t, err, pattern)
+			require.Nil(t, mounts)
+		})
+	}
+}
+
+func TestGetOverlayMountsWithoutPatterns(t *testing.T) {
+	t.Parallel()
+
+	processor := newTestProcessor(t, &Config{})
+	mounts, err := processor.GetOverlayMounts(t.TempDir(), "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
+}
+
 // TestOverlayArtifactsArePrivate checks that the placeholders for one
 // processor are created together in one new directory below the artifact
 // root, which fileutils.MkdirPrivateTemp keeps private.
@@ -623,7 +707,8 @@ func TestOverlayArtifactsArePrivate(t *testing.T) {
 	t.Cleanup(func() { _ = processor.Cleanup() })
 	processor.LocalPatterns = []string{"secrets/", ".env"}
 
-	mounts := processor.GetOverlayMounts(ws, "/app")
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.NoError(t, err)
 	require.Len(t, mounts, 2)
 
 	resolvedRoot, err := filepath.EvalSymlinks(processor.artifactRoot)
@@ -634,20 +719,185 @@ func TestOverlayArtifactsArePrivate(t *testing.T) {
 	}
 }
 
-// TestGetOverlayMountsSkipsUnusableArtifactRoot checks that no overlay is
-// returned when the placeholder directory cannot be created.
-func TestGetOverlayMountsSkipsUnusableArtifactRoot(t *testing.T) {
+// TestGetOverlayMountsSkipsLinksThatLeadNowhere covers links that no overlay
+// can hide because nothing on the host sits behind them. Like dangling links,
+// they must not fail the run.
+func TestGetOverlayMountsSkipsLinksThatLeadNowhere(t *testing.T) {
 	t.Parallel()
 
 	ws := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(ws, ".env"), []byte("KEY=value"), 0o600))
-	root := filepath.Join(t.TempDir(), "overlays")
-	require.NoError(t, os.WriteFile(root, nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "notes.txt"), nil, 0o600))
+	require.NoError(t, os.Symlink("b.log", filepath.Join(ws, "a.log")))
+	require.NoError(t, os.Symlink("a.log", filepath.Join(ws, "b.log")))
+	require.NoError(t, os.Symlink("notes.txt/x", filepath.Join(ws, "c.log")))
 
-	processor := NewProcessor(&Config{})
-	processor.artifactRoot = root
+	processor := newTestProcessor(t, &Config{})
 	t.Cleanup(func() { _ = processor.Cleanup() })
+	processor.LocalPatterns = []string{"*.log"}
+
+	mounts, err := processor.GetOverlayMounts(ws, "/app")
+	require.NoError(t, err)
+	require.Empty(t, mounts)
+}
+
+// TestLoadIgnoreFileAcceptsValidGlobs checks that the chunk-by-chunk pattern
+// check does not reject patterns that Glob can use, including a '*' inside a
+// character class.
+func TestLoadIgnoreFileAcceptsValidGlobs(t *testing.T) {
+	t.Parallel()
+
+	patterns := []string{"*", ".env*", "*.log", "**/secret", "[*]x", "foo*[!a]", "a*[a-z]*b", "dir/"}
+	path := filepath.Join(t.TempDir(), "thvignore")
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(patterns, "\n")+"\n"), 0o600))
+
+	got, err := NewProcessor(&Config{}).loadIgnoreFile(path)
+	require.NoError(t, err)
+	require.Equal(t, patterns, got)
+}
+
+// skipUnlessUnprivilegedUnix skips tests that rely on file permissions being
+// enforced: Windows does not enforce mode bits and root ignores them.
+func skipUnlessUnprivilegedUnix(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for this user or platform")
+	}
+}
+
+// chmodWithRestore sets the mode of path and restores 0o750 on cleanup, before
+// the temporary directory is removed.
+func chmodWithRestore(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	require.NoError(t, os.Chmod(path, mode))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o750) })
+}
+
+// TestLoadLocalPermissionDenied checks the two permission boundaries: an
+// ignore file that exists but cannot be read fails the run, while a mount
+// directory that cannot be searched is skipped because the file may not exist.
+func TestLoadLocalPermissionDenied(t *testing.T) {
+	t.Parallel()
+	skipUnlessUnprivilegedUnix(t)
+
+	t.Run("unreadable ignore file fails", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		file := filepath.Join(dir, ignoreFileName)
+		require.NoError(t, os.WriteFile(file, []byte(".env\n"), 0o600))
+		chmodWithRestore(t, file, 0o000)
+
+		processor := NewProcessor(&Config{})
+		err := processor.LoadLocal(dir)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.Empty(t, processor.LocalPatterns)
+	})
+
+	t.Run("unsearchable mount directory is skipped", func(t *testing.T) {
+		t.Parallel()
+		dir := filepath.Join(t.TempDir(), "mount")
+		require.NoError(t, os.Mkdir(dir, 0o750))
+		chmodWithRestore(t, dir, 0o000)
+
+		processor := NewProcessor(&Config{})
+		require.NoError(t, processor.LoadLocal(dir))
+		require.Empty(t, processor.LocalPatterns)
+	})
+}
+
+// TestGetOverlayMountsUnsearchableMount checks that a mount the current user
+// cannot search is skipped with no overlays and no error, since the container
+// runtime may still be able to mount it.
+func TestGetOverlayMountsUnsearchableMount(t *testing.T) {
+	t.Parallel()
+	skipUnlessUnprivilegedUnix(t)
+
+	parent := t.TempDir()
+	mount := filepath.Join(parent, "mount")
+	require.NoError(t, os.Mkdir(mount, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(mount, ".env"), []byte("SECRET=1\n"), 0o600))
+	chmodWithRestore(t, parent, 0o000)
+
+	processor := newTestProcessor(t, &Config{})
 	processor.LocalPatterns = []string{".env"}
 
-	require.Empty(t, processor.GetOverlayMounts(ws, "/app"))
+	got, err := processor.GetOverlayMounts(mount, "/app")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+// TestLoadLocalSourceIsFile checks that a mount whose source is a single file
+// has no ignore file and is not an error.
+func TestLoadLocalSourceIsFile(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "config.json")
+	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+
+	processor := NewProcessor(&Config{})
+	require.NoError(t, processor.LoadLocal(file))
+	require.Empty(t, processor.LocalPatterns)
+}
+
+// TestGetMatchingPathsGlobMetacharactersInMountPath checks that glob
+// metacharacters in the mount path are matched literally, so such a path
+// neither fails as a malformed pattern nor hides a match.
+func TestGetMatchingPathsGlobMetacharactersInMountPath(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("glob metacharacters are not valid in Windows file names")
+	}
+
+	for _, name := range []string{"proj[1", "proj [old]", "what?", "star*"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.Mkdir(dir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "app.log"), nil, 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(dir, "cache-1"), 0o750))
+
+			processor := NewProcessor(&Config{})
+
+			got, err := processor.getMatchingPaths(dir, "*.log")
+			require.NoError(t, err)
+			require.Equal(t, []string{filepath.Join(dir, "app.log")}, got)
+
+			got, err = processor.getMatchingPaths(dir, "cache-*/")
+			require.NoError(t, err)
+			require.Equal(t, []string{filepath.Join(dir, "cache-1")}, got)
+		})
+	}
+}
+
+// TestLoadIgnoreFileRejectsMalformedPattern checks that a malformed pattern is
+// reported when the file is loaded, naming the file and line, so a bad global
+// ignore file is not blamed on the mount being processed.
+func TestLoadIgnoreFileRejectsMalformedPattern(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		line    int
+		pattern string
+	}{
+		{name: "unclosed bracket", content: ".env\n# comment\n[invalid\n", line: 3, pattern: "[invalid"},
+		{name: "directory pattern", content: "secrets-[/\n", line: 1, pattern: "secrets-[/"},
+		// filepath.Match(pattern, "") stops at the first chunk that does not
+		// match, so these only fail when every '*'-delimited chunk is checked.
+		{name: "bad chunk after star", content: "secrets-*[/\n", line: 1, pattern: "secrets-*[/"},
+		{name: "bad chunk after star and slash", content: ".env\na/*/b[\n", line: 2, pattern: "a/*/b["},
+		{name: "unclosed class after text and star", content: "foo*[invalid\n", line: 1, pattern: "foo*[invalid"},
+		{name: "bad chunk after two stars", content: "a*b*[c-]\n", line: 1, pattern: "a*b*[c-]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "thvignore")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			patterns, err := NewProcessor(&Config{}).loadIgnoreFile(path)
+			require.ErrorIs(t, err, filepath.ErrBadPattern)
+			require.ErrorContains(t, err, fmt.Sprintf("%s line %d: invalid ignore pattern %q", path, tc.line, tc.pattern))
+			require.Nil(t, patterns)
+		})
+	}
 }

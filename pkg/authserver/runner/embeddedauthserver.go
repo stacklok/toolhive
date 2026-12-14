@@ -730,9 +730,8 @@ func (e *EmbeddedAuthServer) Issuer() string {
 //   - /oauth/connect (only with WithConnectEntryPoint and user-keyed upstream storage; otherwise 404)
 //   - /.well-known/jwks.json, /.well-known/oauth-authorization-server, /.well-known/openid-configuration
 //
-// The underlying authserver.Server rejects bodies with a declared Content-Length
-// over 64 KiB early with HTTP 413. Bodies with unknown or understated lengths are
-// limited to 64 KiB when downstream handlers read them.
+// Panic recovery, the request ID and the request body limit are those of the
+// underlying authserver.Server; see its Handler method.
 func (e *EmbeddedAuthServer) Handler() http.Handler {
 	return e.server.Handler()
 }

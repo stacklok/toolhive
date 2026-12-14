@@ -45,6 +45,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 	"github.com/stacklok/toolhive/pkg/bodylimit/httplimit"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/recovery"
 )
 
 // server is the internal implementation of the Server interface.
@@ -504,8 +505,16 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 		return nil, fmt.Errorf("failed to create handler: %w", err)
 	}
 
-	// Cap every endpoint for direct embedders as well as runner-hosted servers.
-	router := handlerInstance.Routes(httplimit.Middleware(handlers.MaxDCRBodySize))
+	// Every endpoint, for direct embedders as well as runner-hosted servers,
+	// gets a request ID on its context, panic recovery and a capped body. The
+	// request ID is first so recovery runs with it on the context (it can only
+	// panic if crypto/rand fails); recovery wraps everything else, as the hosts
+	// mount this handler outside their own middleware chains.
+	router := handlerInstance.Routes(
+		requestIDMiddleware,
+		recovery.Middleware,
+		httplimit.Middleware(handlers.MaxDCRBodySize),
+	)
 
 	slog.Debug("oauth authorization server initialized",
 		"issuer", cfg.Issuer,

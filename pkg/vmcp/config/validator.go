@@ -59,6 +59,9 @@ func (v *DefaultValidator) Validate(cfg *Config) error {
 	if err := v.validateIncomingAuth(cfg.IncomingAuth); err != nil {
 		errors = append(errors, err.Error())
 	}
+	if err := ValidateScopeAuthorization(cfg); err != nil {
+		errors = append(errors, err.Error())
+	}
 
 	// The proxy token header rules also read passthroughHeaders, so they take
 	// the whole config.
@@ -253,6 +256,16 @@ func (v *DefaultValidator) validateOutgoingAuth(auth *OutgoingAuthConfig) error 
 
 	// Validate per-backend strategies
 	for backendName, strategy := range auth.Backends {
+		// The discovered marker defers to the backend workload's own auth, which
+		// only exists when backends are discovered from Kubernetes. It is accepted
+		// per backend in that mode and nowhere else (never as the default).
+		if strategy != nil && strategy.Type == authtypes.StrategyTypeDiscovered {
+			if auth.Source != "discovered" {
+				return fmt.Errorf("outgoingAuth.backends.%s: type %q requires outgoingAuth.source \"discovered\"",
+					backendName, authtypes.StrategyTypeDiscovered)
+			}
+			continue
+		}
 		if err := v.validateBackendAuthStrategy(backendName, strategy); err != nil {
 			return fmt.Errorf("outgoingAuth.backends.%s: %w", backendName, err)
 		}

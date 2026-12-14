@@ -611,6 +611,36 @@ func TestSessionRouter_RouteResource_TemplateDeterminism(t *testing.T) {
 	}
 }
 
+// TestSessionRouter_RouteResource_CancelledContext verifies template matching
+// stops once the request context is done and reports the context's error
+// instead of a match or a not-found.
+func TestSessionRouter_RouteResource_CancelledContext(t *testing.T) {
+	t.Parallel()
+
+	rt := &vmcp.RoutingTable{
+		Resources: map[string]*vmcp.BackendTarget{
+			"file:///exact": {WorkloadID: "exact-backend"},
+		},
+		ResourceTemplates: map[string]*vmcp.BackendTarget{
+			"file:///logs/{date}.txt": {WorkloadID: "logs-backend"},
+		},
+	}
+	r := router.NewSessionRouter(rt)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	// Exact matches need no template matching and still resolve.
+	target, err := r.RouteResource(ctx, "file:///exact")
+	require.NoError(t, err)
+	assert.Equal(t, "exact-backend", target.WorkloadID)
+
+	// A URI that would match a template is not matched on a cancelled context.
+	target, err = r.RouteResource(ctx, "file:///logs/2025-01-01.txt")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, target)
+}
+
 func TestSessionRouter_RoutePrompt(t *testing.T) {
 	t.Parallel()
 

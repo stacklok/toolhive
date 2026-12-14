@@ -939,6 +939,18 @@ func TestBackendChanged(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "list exclusions added",
+			old:      vmcp.Backend{BaseURL: "http://svc:8080", TransportType: "sse"},
+			new:      vmcp.Backend{BaseURL: "http://svc:8080", TransportType: "sse", ListExclusions: vmcp.ListExclusions{Prompts: true}},
+			expected: true,
+		},
+		{
+			name:     "list exclusions equal",
+			old:      vmcp.Backend{BaseURL: "http://svc:8080", TransportType: "sse", ListExclusions: vmcp.ListExclusions{Prompts: true}},
+			new:      vmcp.Backend{BaseURL: "http://svc:8080", TransportType: "sse", ListExclusions: vmcp.ListExclusions{Prompts: true}},
+			expected: false,
+		},
+		{
 			name: "auth config equal",
 			old: vmcp.Backend{BaseURL: "http://svc:8080", TransportType: "sse",
 				AuthConfig: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeUpstreamInject}},
@@ -1073,6 +1085,58 @@ func TestMonitor_UpdateBackends_AuthConfigChange(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return monitor.IsBackendHealthy("backend-1")
 	}, 500*time.Millisecond, 10*time.Millisecond, "backend-1 should classify healthy once its auth config reaches the check loop")
+}
+
+// TestMonitor_ProbeTargetCarriesBackendConfig verifies the health probe targets
+// the backend with the same per-backend configuration list and call traffic
+// uses, including ListExclusions, so a probe never requests a list kind the
+// backend excludes. The probe's own health status starts as unknown.
+func TestMonitor_ProbeTargetCarriesBackendConfig(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	t.Cleanup(ctrl.Finish)
+
+	backend := vmcp.Backend{
+		ID:             "backend-1",
+		Name:           "Backend 1",
+		BaseURL:        "http://svc:8080",
+		TransportType:  "streamable-http",
+		HealthStatus:   vmcp.BackendHealthy,
+		HeaderForward:  &vmcp.HeaderForwardConfig{AddPlaintextHeaders: map[string]string{"X-Tenant": "a"}},
+		ListExclusions: vmcp.ListExclusions{Prompts: true, Resources: true, ResourceTemplates: true},
+	}
+
+	probed := make(chan *vmcp.BackendTarget, 1)
+	mockClient := mocks.NewMockBackendClient(ctrl)
+	mockClient.EXPECT().
+		ListCapabilities(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+			select {
+			case probed <- target:
+			default:
+			}
+			return &vmcp.CapabilityList{}, nil
+		}).
+		AnyTimes()
+
+	monitor, err := NewMonitor(mockClient, []vmcp.Backend{backend}, MonitorConfig{
+		CheckInterval:      time.Hour,
+		UnhealthyThreshold: 1,
+		Timeout:            time.Second,
+	})
+	require.NoError(t, err)
+	require.NoError(t, monitor.Start(context.Background()))
+	t.Cleanup(func() { _ = monitor.Stop() })
+
+	select {
+	case target := <-probed:
+		assert.Equal(t, backend.ListExclusions, target.ListExclusions)
+		assert.Equal(t, backend.HeaderForward, target.HeaderForward)
+		assert.Equal(t, vmcp.BackendUnknown, target.HealthStatus)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the initial health probe")
+	}
 }
 
 func TestMonitor_CircuitBreakerDisabled(t *testing.T) {

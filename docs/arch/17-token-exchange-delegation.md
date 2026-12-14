@@ -3471,8 +3471,9 @@ JWT-bearer assertion (see "Keeping AS-2 ID-JAG-only").
 
 ### Logging
 
-There is no audit record yet, so the Debug line below is the only record of a
-mint. A refusal logs "Exchange grant refused" at Warn with the reason and
+The auth server's audit events cover only the `authorization_code` and
+`refresh_token` grants so far; the exchange grant writes no audit record yet,
+so the Debug line below is the only record of a mint. A refusal logs "Exchange grant refused" at Warn with the reason and
 without `sub_id`. The Warn line's `error` field, when present, is the validator's
 own text with the literal actor token replaced by `[redacted]`, or ToolHive's own
 description of a timeout, a cancellation, a slot wait, a bad result or a panic

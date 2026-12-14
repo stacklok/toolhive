@@ -637,6 +637,31 @@ request fails with 403 and the decision is audited.
 - `sse_connection` - SSE connection events (for SSE transport)
 - `http_request` - General HTTP request events (fallback)
 - `obo_token_exchange` - On-Behalf-Of token exchange denials (written by the OBO middleware and strategy, not by the audit middleware)
+- `auth_server.token.issue` - The embedded auth server redeemed, refused, or failed to redeem an authorization code (written by the auth server, not by the audit middleware; see [Embedded auth server events](#embedded-auth-server-events))
+- `auth_server.token.refresh` - The embedded auth server handled a `refresh_token` grant, with the same outcomes
+
+#### Embedded auth server events
+
+When audit is enabled for a server that runs ToolHive's embedded authorization server (`thv run` and the proxy runner with an `embedded_auth_server_config`, which includes operator-managed `MCPServer`s, and `thv vmcp serve` with an auth server config), the auth server writes its own events to the same audit log as the MCP events, under the same `eventTypes` and `excludeEventTypes` filter. Without audit enabled it writes none.
+
+Today only the token endpoint writes events, and only for two grants:
+
+| Type | Grant | Outcomes |
+|------|-------|----------|
+| `auth_server.token.issue` | `authorization_code` | `success` (a token was issued), `denied` (the request was refused), `error` (the server failed) |
+| `auth_server.token.refresh` | `refresh_token` | the same |
+
+Other grants (`device_code`, `client_credentials`, token exchange, JWT bearer) and other endpoints write no event yet.
+
+- **Component**: `toolhive-authserver`, unless the audit config sets `component`, which then names these events too. `thv vmcp serve --enable-audit` sets `vmcp-server`.
+- **Actor**: `subjects` holds `principal_kind`, and for a user `user_id`, `issuer` and `client_id`. `user_id` is the `sub` of the tokens the server issues, which is also the `user_id` the audit middleware records for MCP calls made with those tokens, so the two join on it. `issuer` is the auth server's issuer.
+- **Anonymous refusals**: a request refused before the server tied it to a session (a bad code or PKCE verifier, an unknown or unauthenticated client, a replayed or rejected refresh token) has `principal_kind` `anonymous`. Its `subjects.client_id` is the client id the request *claims* (its `client_id` form value or Basic user name), never a verified one.
+- **Target**: a `success` event targets `{"type": "access_token", "id": <the token's jti>}`, with `grant_type`, `scope`, `audience`, `tsid` (the upstream session id), and `upstream_issuer` when the session records a verified upstream login. A `denied` or `error` event targets `{"type": "token_endpoint"}`.
+- **Reason**: `denied` and `error` events carry the OAuth error code (`invalid_grant`, `invalid_client`, `invalid_request`, `unauthorized_client`, `invalid_scope`, `invalid_target`, `server_error`, ...) or `cimd_rate_limited` in `metadata.extra.reason`.
+- **Source**: `success` events, and `error` events for a known user, record the connection address (`RemoteAddr`); `X-Forwarded-For` is kept only as the client's claim in `source.extra.forwarded_for`. Refusals record the server's local source.
+- **Request id**: `metadata.extra.request_id` is the id the auth server mints for each request.
+- **Bounded refusals**: refusals and anonymous events go through a refusal limiter. Every anonymous event in the process shares one budget of 100 lines a minute; past it they are counted in one `audit.anonymous_refusal.overflow` summary. Repeated refusals of one user for one reason are written once a minute and then summarized.
+- Events never contain a token, an authorization code, a PKCE verifier, or a client secret.
 
 #### Configuration
 
@@ -676,6 +701,7 @@ thv run --transport sse --name my-server --audit-config audit.json my-image:late
 **Important Notes**:
 - `excludeEventTypes` takes precedence over `eventTypes`
 - Requests rejected before the MCP parser runs (e.g. authentication failures) are typed `http_request`, not `mcp_*`. An `eventTypes` allowlist containing only `mcp_*` types will drop those rejection events — include `http_request` to keep them.
+- The `auth_server.*` events of the embedded auth server follow the same filter, and `Validate` accepts their types in both lists. An `eventTypes` allowlist that omits them drops them.
 - The `obo_token_exchange` events of the On-Behalf-Of exchange follow the same filter. An `eventTypes` allowlist that omits `obo_token_exchange` drops them; list it in `eventTypes` to keep them, or in `excludeEventTypes` to drop them.
 - When `includeRequestData` or `includeResponseData` is enabled, **`maxDataSize` must be set** (non-zero) for data capture to work
 - The limit applies separately to each logged body. A body exactly at the limit is captured. If it exceeds the limit, audit omits the entire body and records the reason in `metadata.extra`. For example, an oversized request with a small response produces these event fields:

@@ -174,15 +174,18 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 		if err := validateAuthServerListenerPorts(cfg.Port, vmcpCfg.Telemetry, authServerRC); err != nil {
 			return err
 		}
-		embeddedAuthServer, err = authserverrunner.NewEmbeddedAuthServer(
-			ctx, authServerRC, authserverrunner.WithListenerHost(authServerListenerHost(cfg.Host)),
-		)
+		var authServerAuditor *audit.AuthServerAuditor
+		embeddedAuthServer, authServerAuditor, err = newEmbeddedAuthServer(
+			ctx, authServerRC, authServerListenerHost(cfg.Host), vmcpCfg.Audit)
 		if err != nil {
-			return fmt.Errorf("failed to create embedded auth server: %w", err)
+			return err
 		}
 		defer func() {
 			if closeErr := embeddedAuthServer.Close(); closeErr != nil {
 				slog.Error(fmt.Sprintf("failed to close embedded auth server: %v", closeErr))
+			}
+			if closeErr := authServerAuditor.Close(); closeErr != nil {
+				slog.Error(fmt.Sprintf("failed to close embedded auth server auditor: %v", closeErr))
 			}
 		}()
 		if err := embeddedAuthServer.Start(); err != nil {
@@ -750,6 +753,35 @@ func vmcpNamespace() string {
 // vmcpserver.WithDefaults so the two cannot drift apart.
 func authServerListenerHost(host string) string {
 	return vmcpserver.WithDefaults(&vmcpserver.Config{Host: host}).Host
+}
+
+// newEmbeddedAuthServer builds the embedded authorization server from rc,
+// with its TLS listener on listenerHost. When auditConfig is set, the server
+// writes its audit events through an auth server auditor built from it, so
+// they reach the same log as the vMCP's MCP events; the auditor is returned
+// so the caller can close it after the server. It is nil when audit is off.
+func newEmbeddedAuthServer(
+	ctx context.Context, rc *authserverconfig.RunConfig, listenerHost string, auditConfig *audit.Config,
+) (*authserverrunner.EmbeddedAuthServer, *audit.AuthServerAuditor, error) {
+	var auditor *audit.AuthServerAuditor
+	if auditConfig != nil {
+		var err error
+		auditor, err = audit.NewAuthServerAuditor(auditConfig)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to create embedded auth server auditor: %w", err)
+		}
+	}
+	server, err := authserverrunner.NewEmbeddedAuthServer(ctx, rc,
+		authserverrunner.WithListenerHost(listenerHost),
+		authserverrunner.WithAuditor(auditor),
+	)
+	if err != nil {
+		if closeErr := auditor.Close(); closeErr != nil {
+			slog.Warn("failed to close embedded auth server auditor", "error", closeErr)
+		}
+		return nil, nil, fmt.Errorf("failed to create embedded auth server: %w", err)
+	}
+	return server, auditor, nil
 }
 
 // validateAuthServerListenerPorts rejects a vMCP or diagnostics port that

@@ -125,6 +125,11 @@ type Runner struct {
 	// Only initialized when Config.EmbeddedAuthServerConfig is set.
 	embeddedAuthServer *authserverrunner.EmbeddedAuthServer
 
+	// authServerAuditor writes the embedded auth server's audit events. It is
+	// built from Config.AuditConfig, so it is nil when audit is off or there
+	// is no embedded auth server, and it is closed after the server.
+	authServerAuditor *audit.AuthServerAuditor
+
 	// upstreamTokenReader provides read-only access to upstream tokens for
 	// identity enrichment in auth middleware. Set when the embedded auth
 	// server is initialized in Run().
@@ -407,18 +412,10 @@ func (r *Runner) Run(ctx context.Context) error {
 			)
 		}
 
-		var err error
-		r.embeddedAuthServer, err = authserverrunner.NewEmbeddedAuthServer(
-			ctx, r.Config.EmbeddedAuthServerConfig, authserverrunner.WithListenerHost(r.bindHost()),
-		)
-		if err != nil {
-			return fmt.Errorf("failed to create embedded auth server: %w", err)
+		if err := r.newEmbeddedAuthServer(ctx); err != nil {
+			return err
 		}
-		defer func() {
-			if err := r.embeddedAuthServer.Close(); err != nil {
-				slog.Warn("failed to close embedded auth server", "error", err)
-			}
-		}()
+		defer r.closeEmbeddedAuthServer()
 		slog.Debug("embedded authorization server initialized")
 
 		// Create the upstream token service eagerly now that the auth server exists.
@@ -1179,13 +1176,19 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 	// For simplicity, return the last error we encounter during cleanup.
 	lastErr := r.closeMiddlewares()
 
-	// Close embedded auth server
+	// Close embedded auth server, then its auditor
 	if r.embeddedAuthServer != nil {
 		if err := r.embeddedAuthServer.Close(); err != nil {
 			slog.Warn("Failed to close embedded auth server", "error", err)
 			if lastErr == nil {
 				lastErr = err
 			}
+		}
+	}
+	if err := r.authServerAuditor.Close(); err != nil {
+		slog.Warn("Failed to close embedded auth server auditor", "error", err)
+		if lastErr == nil {
+			lastErr = err
 		}
 	}
 

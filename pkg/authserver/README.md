@@ -167,6 +167,42 @@ For YAML/JSON-driven deployments that resolve secrets from files or environment
 variables, use `runner.NewEmbeddedAuthServer` (or
 `runner.NewEmbeddedAuthServerWithStorage`) with an `authserver.RunConfig`.
 
+### Audit events
+
+Set `Config.Auditor` (or pass `runner.WithAuditor` to the embedded server) to
+an `audit.AuthServerAuditor` and the token endpoint writes an
+`auth_server.token.issue` event for each `authorization_code` request and an
+`auth_server.token.refresh` event for each `refresh_token` request: outcome
+`success` when it issues a token, `denied` when it refuses the request, and
+`error` when it fails. A nil `Auditor`, the default, writes no events. Other
+grants and endpoints write none yet.
+
+```go
+auditor, err := audit.NewAuthServerAuditor(&audit.Config{LogFile: "/var/log/audit.log"})
+if err != nil {
+	return nil, err
+}
+// Close it after the server: the server does not own it.
+srv, err := authserver.New(ctx, authserver.Config{ /* ... */ Auditor: auditor }, stor)
+```
+
+`NewAuthServerAuditor` takes an `audit.Config` for its event filter, its
+component name (`toolhive-authserver` when empty) and its log destination, and
+two options:
+
+- `audit.WithLogger` sends the events through your own `*slog.Logger`, such as
+  one built with toolhive-core's `audit.HandlerMiddleware`, instead of stdout
+  or `LogFile`. A config that also sets `LogFile` is rejected.
+- `audit.WithRefusalLimiter` writes refusals and anonymous events through your
+  own toolhive-core `audit.RefusalLimiter`, which you close. Without it the
+  auditor builds a limiter on its own logger and closes it on `Close`. Every
+  anonymous event shares the limiter's one budget per minute, so keep one
+  auditor per process, across rebuilds of the server.
+
+Events carry identifiers only, never a token, code, verifier or secret. See
+"Embedded auth server events" in [docs/middleware.md](../../docs/middleware.md)
+for the event shape.
+
 ## Architecture and components
 
 ### Server entry points and HTTP handlers

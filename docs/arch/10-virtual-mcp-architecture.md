@@ -336,7 +336,9 @@ from `tools/list` only while the composite of the same name is served, so the
 name reaches the composite and a composite step can still call the backend tool,
 including one hidden by `excludeAllTools` or a filter. A composite that is
 withheld (an unreachable step or an annotation contradiction) leaves the backend
-tool listed. The drop of the backend tool is logged at `DEBUG`. Before this, a
+tool listed, and so does one the caller's authorization policy does not let them
+see: for that caller the name stays the backend tool in `tools/list`, in the
+per-backend list-call answer and on a call. The drop of the backend tool is logged at `DEBUG`. Before this, a
 backend tool with a composite's name made the core omit every composite tool.
 The core keeps that check for an aggregator built without reserved names.
 

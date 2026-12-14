@@ -568,3 +568,57 @@ func TestLookupBackendCapabilities_ReservedCompositeName(t *testing.T) {
 		})
 	}
 }
+
+// backendScopedAuthorizer allows a tool only when the admission seam names a
+// backend for it, like a Cedar permit scoped to one backend: a composite carries
+// no backend, so it is refused.
+type backendScopedAuthorizer struct{}
+
+func (backendScopedAuthorizer) AuthorizeWithJWTClaims(
+	ctx context.Context, _ authorizers.MCPFeature, _ authorizers.MCPOperation, _ string, _ map[string]interface{},
+) (bool, error) {
+	metadata, ok := authorizers.ResourceMetadataFromContext(ctx)
+	return ok && metadata.BackendID != "", nil
+}
+
+// TestReservedCompositeName_DeniedCompositeKeepsBackendTool proves a composite
+// the identity may not see hides nothing from them: tools/list, the pre-flight
+// check and the call all keep to the backend tool of the same name.
+func TestReservedCompositeName_DeniedCompositeKeepsBackendTool(t *testing.T) {
+	t.Parallel()
+	backends := []vmcp.Backend{{ID: "b1", HealthStatus: vmcp.BackendHealthy}}
+	c, m, _ := newBackendCapabilitiesCore(t, backends)
+	c.admission = newCedarAdmission(backendScopedAuthorizer{})
+	c.workflowDefs = map[string]*composer.WorkflowDefinition{
+		"shared": {Name: "shared", Steps: []composer.WorkflowStep{
+			{ID: "s1", Type: composer.StepTypeTool, Tool: "keep"},
+		}},
+	}
+	target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
+	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
+		&aggregator.AggregatedCapabilities{
+			Tools:             []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
+			ReservedToolNames: map[string]struct{}{"shared": {}},
+			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+				"keep": target, "shared": target,
+			}},
+		}, nil).AnyTimes()
+	m.client.EXPECT().
+		CallTool(gomock.Any(), gomock.Any(), "shared", gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&vmcp.ToolCallResult{}, nil)
+
+	tools, err := c.ListTools(context.Background(), cedarIdentity())
+	require.NoError(t, err)
+	got := make([]string, 0, len(tools))
+	for i := range tools {
+		got = append(got, tools[i].Name+"@"+tools[i].BackendID)
+	}
+	slices.Sort(got)
+	assert.Equal(t, []string{"keep@b1", "shared@b1"}, got,
+		"the composite is refused for this identity, so the backend tool is still listed")
+
+	require.NoError(t, c.CheckToolCall(context.Background(), cedarIdentity(), "shared", nil))
+	result, err := c.CallTool(context.Background(), cedarIdentity(), "shared", nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "b1", result.BackendID, "the call goes to the backend tool, not the composite")
+}

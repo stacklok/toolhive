@@ -324,7 +324,11 @@ func (c *coreVMCP) ListTools(ctx context.Context, identity *auth.Identity) ([]vm
 	if err != nil {
 		return nil, err
 	}
-	return c.admission.FilterTools(ctx, identity, c.advertisedTools(agg))
+	advertised, err := c.advertisedTools(ctx, identity, agg)
+	if err != nil {
+		return nil, err
+	}
+	return c.admission.FilterTools(ctx, identity, advertised)
 }
 
 // ListResources health-filters the registry, aggregates resources on demand, and
@@ -417,7 +421,11 @@ func (c *coreVMCP) Discover(ctx context.Context, identity *auth.Identity) (Disco
 		return DiscoverCapabilities{}, err
 	}
 
-	tools, err := c.admission.FilterTools(ctx, identity, c.advertisedTools(agg))
+	advertised, err := c.advertisedTools(ctx, identity, agg)
+	if err != nil {
+		return DiscoverCapabilities{}, err
+	}
+	tools, err := c.admission.FilterTools(ctx, identity, advertised)
 	if err != nil {
 		return DiscoverCapabilities{}, err
 	}
@@ -777,7 +785,11 @@ func (c *coreVMCP) admittedOn(
 func (c *coreVMCP) admitted(
 	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, keep func(string) bool,
 ) (*AdmittedBackendCapabilities, error) {
-	tools, err := c.admission.FilterTools(ctx, identity, ofBackend(c.unshadowedTools(agg), keep,
+	unshadowed, err := c.unshadowedTools(ctx, identity, agg)
+	if err != nil {
+		return nil, err
+	}
+	tools, err := c.admission.FilterTools(ctx, identity, ofBackend(unshadowed, keep,
 		func(t vmcp.Tool) string { return t.BackendID }))
 	if err == nil {
 		err = ctx.Err()
@@ -949,7 +961,11 @@ func (c *coreVMCP) authorizedBackends(
 		return nil, err
 	}
 
-	tools, err := c.admission.FilterTools(ctx, identity, c.unshadowedTools(agg))
+	unshadowed, err := c.unshadowedTools(ctx, identity, agg)
+	if err != nil {
+		return nil, err
+	}
+	tools, err := c.admission.FilterTools(ctx, identity, unshadowed)
 	if err != nil {
 		return nil, err
 	}
@@ -983,50 +999,92 @@ func (c *coreVMCP) authorizedBackends(
 }
 
 // advertisedTools returns the aggregated backend tools followed by the composite
-// tools reachable in agg's routing table.
+// tools reachable in agg's routing table, as identity sees the names they share.
 //
 // Composite tools must be added here rather than by a Serve decorator: decorators
 // may only SUBTRACT reachability ([VMCP] contract), so the core is the only layer
 // that can advertise them.
-func (c *coreVMCP) advertisedTools(agg *aggregator.AggregatedCapabilities) []vmcp.Tool {
-	return advertisedToolsWith(agg, c.accessibleComposites(agg))
+func (c *coreVMCP) advertisedTools(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities,
+) ([]vmcp.Tool, error) {
+	defs := c.accessibleComposites(agg)
+	shadowing, err := c.shadowingComposites(ctx, identity, agg, defs)
+	if err != nil {
+		return nil, err
+	}
+	return advertisedToolsWith(agg, defs, shadowing), nil
 }
 
-// advertisedToolsWith is advertisedTools against an ALREADY-RESOLVED composite set.
+// advertisedToolsWith is advertisedTools against an ALREADY-RESOLVED composite set
+// and the names that set shadows for the identity (shadowingComposites).
 // CallTool needs the same composites map for its own dispatch, and resolving it is
 // not free (FilterWorkflowDefsForSession + ValidateNoToolConflicts +
 // ConvertWorkflowDefsToTools), so it resolves once and passes the result here
 // rather than having this recompute it.
 func advertisedToolsWith(
-	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition,
+	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition, shadowing map[string]struct{},
 ) []vmcp.Tool {
 	if len(defs) == 0 {
 		return agg.Tools
 	}
 
 	composite := compositetools.ConvertWorkflowDefsToTools(defs, stepAnnotationResolver(agg))
-	backend := withoutShadowedTools(agg, defs)
+	backend := withoutShadowedTools(agg, shadowing)
 	out := make([]vmcp.Tool, 0, len(backend)+len(composite))
 	out = append(out, backend...)
 	out = append(out, composite...)
 	return out
 }
 
-// withoutShadowedTools returns agg's backend tools without those hidden by a
-// served composite of the same name (shadowedByComposite). It returns agg.Tools
-// itself when none is. tools/list, the per-backend list-call answer and the
-// backend visibility check all read the backend tools through it, so a name
-// tools/list hides is never offered to a list-call token for its backend, where
-// a call would run the composite instead.
-func withoutShadowedTools(
-	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition,
-) []vmcp.Tool {
+// shadowingComposites returns the names of the served composites in defs that
+// hide the backend tool of the same name from identity: the name is reserved in
+// agg (aggregator.WithReservedToolNames) and admission lets identity see the
+// composite. A composite the identity may not see hides nothing, so its backend
+// tool stays listed and callable for that identity, as it is for one the
+// reachability and annotation checks withhold. The backend tool stays in the
+// routing table either way, so a composite step can still reach it. It returns
+// nil without running admission when no served composite has a reserved name.
+func (c *coreVMCP) shadowingComposites(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities,
+	defs map[string]*composer.WorkflowDefinition,
+) (map[string]struct{}, error) {
 	if len(agg.ReservedToolNames) == 0 || len(defs) == 0 {
+		return nil, nil
+	}
+	reserved := make(map[string]*composer.WorkflowDefinition)
+	for name, def := range defs {
+		if _, ok := agg.ReservedToolNames[name]; ok {
+			reserved[name] = def
+		}
+	}
+	if len(reserved) == 0 {
+		return nil, nil
+	}
+	visible, err := c.admission.FilterTools(ctx, identity,
+		compositetools.ConvertWorkflowDefsToTools(reserved, stepAnnotationResolver(agg)))
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]struct{}, len(visible))
+	for i := range visible {
+		out[visible[i].Name] = struct{}{}
+	}
+	return out, nil
+}
+
+// withoutShadowedTools returns agg's backend tools without those whose name is
+// in shadowing (shadowingComposites). It returns agg.Tools itself when shadowing
+// is empty. tools/list, the per-backend list-call answer and the backend
+// visibility check all read the backend tools through it, so a name tools/list
+// hides is never offered to a list-call token for its backend, where a call
+// would run the composite instead.
+func withoutShadowedTools(agg *aggregator.AggregatedCapabilities, shadowing map[string]struct{}) []vmcp.Tool {
+	if len(shadowing) == 0 {
 		return agg.Tools
 	}
 	out := make([]vmcp.Tool, 0, len(agg.Tools))
 	for i := range agg.Tools {
-		if shadowedByComposite(agg, defs, agg.Tools[i].Name) {
+		if _, shadowed := shadowing[agg.Tools[i].Name]; shadowed {
 			slog.Debug("omitting backend tool whose name is reserved for a composite tool",
 				"tool", agg.Tools[i].Name, "backend", agg.Tools[i].BackendID)
 			continue
@@ -1036,28 +1094,19 @@ func withoutShadowedTools(
 	return out
 }
 
-// unshadowedTools is withoutShadowedTools against the composites the core serves
-// for agg. It resolves them only when a name is reserved.
-func (c *coreVMCP) unshadowedTools(agg *aggregator.AggregatedCapabilities) []vmcp.Tool {
+// unshadowedTools is withoutShadowedTools for the composites the core serves to
+// identity for agg. It resolves them only when a name is reserved.
+func (c *coreVMCP) unshadowedTools(
+	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities,
+) ([]vmcp.Tool, error) {
 	if len(agg.ReservedToolNames) == 0 {
-		return agg.Tools
+		return agg.Tools, nil
 	}
-	return withoutShadowedTools(agg, c.accessibleComposites(agg))
-}
-
-// shadowedByComposite reports whether the backend tool called name is hidden by
-// a served composite of the same name: the name is reserved in agg
-// (aggregator.WithReservedToolNames) and defs, the served composites, has it.
-// The backend tool stays in the routing table, so a composite step can still
-// reach it.
-func shadowedByComposite(
-	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition, name string,
-) bool {
-	if _, reserved := agg.ReservedToolNames[name]; !reserved {
-		return false
+	shadowing, err := c.shadowingComposites(ctx, identity, agg, c.accessibleComposites(agg))
+	if err != nil {
+		return nil, err
 	}
-	_, served := defs[name]
-	return served
+	return withoutShadowedTools(agg, shadowing), nil
 }
 
 // accessibleComposites returns the composite-tool definitions the core advertises
@@ -1067,8 +1116,9 @@ func shadowedByComposite(
 // collision ALL composites are dropped so the backend tool wins. A backend tool
 // whose name is reserved (agg.ReservedToolNames, set by vmcp serve for the
 // composite names) is not a collision: a served composite shadows it in the
-// advertised list (see advertisedToolsWith), and a composite that is withheld
-// leaves the backend tool listed. The collision check stays for an aggregator
+// advertised list for an identity that may see the composite (see
+// shadowingComposites), and a composite that is withheld leaves the backend tool
+// listed. The collision check stays for an aggregator
 // built without reserved names.
 // On an annotation contradiction the offending composite is dropped (with a warning)
 // so CallTool and ListTools share the same set.

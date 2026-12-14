@@ -330,11 +330,13 @@ fallback, and the collision is logged at `ERROR`.
 
 Composite tool names are reserved under every strategy. `vmcp serve` passes the
 configured composite names to the aggregator (`aggregator.WithReservedToolNames`),
-which drops any backend tool whose name after conflict resolution and overrides
-equals one of them, from both advertising and routing, and logs the drop at
-`DEBUG`. The name always reaches the composite tool. A composite step can still
-call that backend tool only if the tool is renamed (for example with an
-override) or the `prefix` strategy gives it a different name. Before this, a
+which reports them on the view (`AggregatedCapabilities.ReservedToolNames`) and
+keeps listing and routing every backend tool. The core then hides a backend tool
+from `tools/list` only while the composite of the same name is served, so the
+name reaches the composite and a composite step can still call the backend tool,
+including one hidden by `excludeAllTools` or a filter. A composite that is
+withheld (an unreachable step or an annotation contradiction) leaves the backend
+tool listed. The drop of the backend tool is logged at `DEBUG`. Before this, a
 backend tool with a composite's name made the core omit every composite tool.
 The core keeps that check for an aggregator built without reserved names.
 

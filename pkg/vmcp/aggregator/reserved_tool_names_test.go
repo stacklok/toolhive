@@ -13,9 +13,10 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
-// TestWithReservedToolNames verifies a backend tool resolved to a reserved name
-// is neither listed nor routed, under every conflict strategy, while the
-// backend's other tools are unaffected.
+// TestWithReservedToolNames verifies a backend tool with a reserved name is
+// still listed and routed, under every conflict strategy, so a composite step
+// can reach it and the core can decide whether a composite shadows it. The
+// aggregator reports the reserved names on the view.
 func TestWithReservedToolNames(t *testing.T) {
 	t.Parallel()
 
@@ -39,27 +40,27 @@ func TestWithReservedToolNames(t *testing.T) {
 			cfg:      prefixCfg(""),
 			be:       signInBackends{tools: map[string][]string{"github": {"deploy", "search"}}},
 			reserved: []string{"github_deploy"},
-			want:     []string{"github_search"},
+			want:     []string{"github_deploy", "github_search"},
 		},
 		{
-			name: "priority strategy drops the winner of a conflict",
+			name: "priority strategy",
 			cfg:  priorityCfg,
 			be: signInBackends{tools: map[string][]string{
 				"github": {"deploy", "search"},
 				"other":  {"deploy", "list"},
 			}},
 			reserved: []string{"deploy"},
-			want:     []string{"list", "search"},
+			want:     []string{"deploy", "list", "search"},
 		},
 		{
 			name:     "manual strategy",
 			cfg:      manualCfg,
 			be:       signInBackends{tools: map[string][]string{"github": {"deploy", "search"}}},
 			reserved: []string{"deploy"},
-			want:     []string{"search"},
+			want:     []string{"deploy", "search"},
 		},
 		{
-			name:     "no reserved names leaves every tool",
+			name:     "no reserved names",
 			cfg:      manualCfg,
 			be:       signInBackends{tools: map[string][]string{"github": {"deploy", "search"}}},
 			reserved: nil,
@@ -74,8 +75,12 @@ func TestWithReservedToolNames(t *testing.T) {
 			names := toolNames(got)
 			slices.Sort(names)
 			assert.Equal(t, tt.want, names)
+			for _, name := range tt.want {
+				assert.Contains(t, got.RoutingTable.Tools, name)
+			}
+			assert.Len(t, got.ReservedToolNames, len(tt.reserved))
 			for _, name := range tt.reserved {
-				assert.NotContains(t, got.RoutingTable.Tools, name)
+				assert.Contains(t, got.ReservedToolNames, name)
 			}
 		})
 	}

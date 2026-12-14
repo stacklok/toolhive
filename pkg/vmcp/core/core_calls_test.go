@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -480,6 +481,83 @@ func TestCompositeNameConflict_AdvertisedEqualsExecuted(t *testing.T) {
 	got, err := c.CallTool(context.Background(), nil, "shared", nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, want, got, "conflicting name must resolve to the backend tool, not the composite")
+}
+
+// TestReservedCompositeName covers a backend tool named like a composite when
+// the aggregator reserves the composite names (vmcp serve does). A served
+// composite shadows the backend tool, whose routing entry stays for composite
+// steps; a composite that is withheld leaves the backend tool listed. Either
+// way other composites are unaffected.
+func TestReservedCompositeName(t *testing.T) {
+	t.Parallel()
+
+	stepOn := func(tool string) []composer.WorkflowStep {
+		return []composer.WorkflowStep{{ID: "s1", Type: composer.StepTypeTool, Tool: tool}}
+	}
+	reserved := map[string]struct{}{"shared": {}}
+
+	tests := []struct {
+		name      string
+		defs      map[string]*composer.WorkflowDefinition
+		advertise []vmcp.Tool
+		wantTools []string
+	}{
+		{
+			name: "served composite shadows the backend tool and others stay",
+			defs: map[string]*composer.WorkflowDefinition{
+				"shared": {Name: "shared", Steps: stepOn("be1.echo")},
+				"other":  {Name: "other", Steps: stepOn("be1.echo")},
+			},
+			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}, {Name: "be1.echo", BackendID: "be1"}},
+			wantTools: []string{"be1.echo", "other", "shared"},
+		},
+		{
+			name: "composite wrapping a hidden backend tool of the same name is served",
+			defs: map[string]*composer.WorkflowDefinition{
+				"shared": {Name: "shared", Steps: stepOn("shared")},
+			},
+			advertise: nil,
+			wantTools: []string{"shared"},
+		},
+		{
+			name: "withheld composite leaves the backend tool listed",
+			defs: map[string]*composer.WorkflowDefinition{
+				"shared": {Name: "shared", Steps: stepOn("missing.tool")},
+			},
+			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}},
+			wantTools: []string{"shared"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, m := baseConfig(t)
+			cfg.WorkflowDefs = tt.defs
+
+			beTarget := &vmcp.BackendTarget{WorkloadID: "be1", BaseURL: "http://be1:8080"}
+			expectAggregation(m, &aggregator.AggregatedCapabilities{
+				Tools:             tt.advertise,
+				ReservedToolNames: reserved,
+				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
+					"shared":   beTarget,
+					"be1.echo": beTarget,
+				}},
+			})
+
+			c, err := New(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+
+			tools, err := c.ListTools(context.Background(), nil)
+			require.NoError(t, err)
+			names := make([]string, 0, len(tools))
+			for i := range tools {
+				names = append(names, tools[i].Name)
+			}
+			slices.Sort(names)
+			assert.Equal(t, tt.wantTools, names)
+		})
+	}
 }
 
 // TestCompositeAnnotationContradiction_AdvertisedEqualsExecuted is the parity

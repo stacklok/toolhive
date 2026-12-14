@@ -1004,19 +1004,43 @@ func advertisedToolsWith(
 
 	composite := compositetools.ConvertWorkflowDefsToTools(defs, stepAnnotationResolver(agg))
 	out := make([]vmcp.Tool, 0, len(agg.Tools)+len(composite))
-	out = append(out, agg.Tools...)
+	for i := range agg.Tools {
+		if shadowedByComposite(agg, defs, agg.Tools[i].Name) {
+			slog.Debug("omitting backend tool whose name is reserved for a composite tool",
+				"tool", agg.Tools[i].Name, "backend", agg.Tools[i].BackendID)
+			continue
+		}
+		out = append(out, agg.Tools[i])
+	}
 	out = append(out, composite...)
 	return out
+}
+
+// shadowedByComposite reports whether the backend tool called name is hidden by
+// a served composite of the same name: the name is reserved in agg
+// (aggregator.WithReservedToolNames) and defs, the served composites, has it.
+// The backend tool stays in the routing table, so a composite step can still
+// reach it.
+func shadowedByComposite(
+	agg *aggregator.AggregatedCapabilities, defs map[string]*composer.WorkflowDefinition, name string,
+) bool {
+	if _, reserved := agg.ReservedToolNames[name]; !reserved {
+		return false
+	}
+	_, served := defs[name]
+	return served
 }
 
 // accessibleComposites returns the composite-tool definitions the core advertises
 // (and therefore executes) for agg's view: those whose every tool step is reachable
 // in the routing table, whose names do not collide with a backend tool, AND whose
 // explicit annotations do not contradict the derived safety floor. On a name
-// collision ALL composites are dropped so the backend tool wins. vmcp serve
-// reserves composite names in the aggregator (aggregator.WithReservedToolNames),
-// so there a backend tool never collides; the check remains for an aggregator
-// built without them.
+// collision ALL composites are dropped so the backend tool wins. A backend tool
+// whose name is reserved (agg.ReservedToolNames, set by vmcp serve for the
+// composite names) is not a collision: a served composite shadows it in the
+// advertised list (see advertisedToolsWith), and a composite that is withheld
+// leaves the backend tool listed. The collision check stays for an aggregator
+// built without reserved names.
 // On an annotation contradiction the offending composite is dropped (with a warning)
 // so CallTool and ListTools share the same set.
 //
@@ -1039,7 +1063,7 @@ func (c *coreVMCP) accessibleComposites(
 	// Name-only conflict check — must not run annotation conversion, which can
 	// drop composites carrying optimistic hints and hide a colliding name.
 	if err := compositetools.ValidateNoToolConflicts(
-		agg.Tools, compositetools.CompositeToolNames(defs)); err != nil {
+		withoutReservedTools(agg), compositetools.CompositeToolNames(defs)); err != nil {
 		slog.Warn("composite tool name conflict detected; omitting composite tools", "error", err)
 		return nil
 	}
@@ -1075,6 +1099,22 @@ func (c *coreVMCP) warnPassedOverKeys(rt *vmcp.RoutingTable) {
 				"composite", name, "step_tool", step.Tool, "named_workload", named, "key_owner", owner)
 		}
 	}
+}
+
+// withoutReservedTools returns agg's backend tools without those whose name is
+// reserved for a composite tool, so the conflict check ignores them. It returns
+// agg.Tools itself when no name is reserved.
+func withoutReservedTools(agg *aggregator.AggregatedCapabilities) []vmcp.Tool {
+	if len(agg.ReservedToolNames) == 0 {
+		return agg.Tools
+	}
+	out := make([]vmcp.Tool, 0, len(agg.Tools))
+	for i := range agg.Tools {
+		if _, reserved := agg.ReservedToolNames[agg.Tools[i].Name]; !reserved {
+			out = append(out, agg.Tools[i])
+		}
+	}
+	return out
 }
 
 // withoutReservedNames returns defs without the composites named like a sign-in

@@ -46,7 +46,7 @@ type defaultAggregator struct {
 	// when none is configured.
 	strategy vmcp.ConflictResolutionStrategy
 	// reservedToolNames are tool names vMCP serves itself (WithReservedToolNames).
-	// A backend tool resolved to one of them is dropped.
+	// They are only read after construction, so views share the map.
 	reservedToolNames map[string]struct{}
 }
 
@@ -91,10 +91,12 @@ func WithSignInTools(name func(backendID string) string) Option {
 }
 
 // WithReservedToolNames reserves tool names that vMCP serves itself, such as
-// the names of composite tools. A backend tool whose advertised name, after
-// conflict resolution and overrides, is one of names is not listed or routed,
-// under every conflict strategy, so the name always reaches vMCP's own tool.
-// It is the same treatment a sign-in tool name gets (see WithSignInTools).
+// the names of composite tools. The aggregator still lists and routes a backend
+// tool with a reserved name, because a hidden or withheld tool must stay
+// reachable as a composite step. It reports the names in
+// AggregatedCapabilities.ReservedToolNames so the core can let a served
+// composite shadow the backend tool of the same name, under every conflict
+// strategy, and keep the backend tool listed when no such composite is served.
 //
 // Calling it more than once adds to the reserved set.
 func WithReservedToolNames(names ...string) Option {
@@ -422,8 +424,6 @@ func (a *defaultAggregator) resolveConflicts(
 		}
 	}
 
-	a.dropReservedTools(ctx, resolvedTools)
-
 	// Build resolved capabilities
 	resolved := &ResolvedCapabilities{
 		Tools: resolvedTools,
@@ -580,6 +580,7 @@ func (a *defaultAggregator) MergeCapabilities(
 	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
 		SignInNames:       resolved.SignInNames,
+		ReservedToolNames: a.reservedToolNames,
 		Pending:           resolved.Pending,
 		Tools:             tools,
 		Resources:         resources,
@@ -706,23 +707,6 @@ func (a *defaultAggregator) addSignInTools(
 		}
 	}
 	return names
-}
-
-// dropReservedTools removes every backend tool whose resolved name is reserved
-// by WithReservedToolNames. It runs after the conflict resolver, so a reserved
-// name is kept free whichever strategy produced it. Like a tool dropped for a
-// sign-in name, it is logged at DEBUG because views are rebuilt often.
-func (a *defaultAggregator) dropReservedTools(ctx context.Context, tools map[string]*ResolvedTool) {
-	if len(a.reservedToolNames) == 0 {
-		return
-	}
-	for key, tool := range tools {
-		if _, reserved := a.reservedToolNames[tool.ResolvedName]; reserved {
-			slog.DebugContext(ctx, "dropping backend tool whose name is reserved for a vMCP tool",
-				"tool", tool.ResolvedName, "backend", tool.BackendID)
-			delete(tools, key)
-		}
-	}
 }
 
 // validSignInName reports whether name is 1-128 characters of letters, digits,

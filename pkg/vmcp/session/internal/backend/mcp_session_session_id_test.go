@@ -16,7 +16,7 @@ import (
 )
 
 // TestHTTPConnector_BackendSessionIDLength verifies the connector keeps a
-// backend-assigned Mcp-Session-Id up to maxBackendSessionIDLength and fails to
+// backend-assigned Mcp-Session-Id up to vmcp.MaxBackendSessionIDLength and fails to
 // connect a backend that assigns a longer one.
 func TestHTTPConnector_BackendSessionIDLength(t *testing.T) {
 	t.Parallel()
@@ -27,8 +27,8 @@ func TestHTTPConnector_BackendSessionIDLength(t *testing.T) {
 		wantErr   bool
 	}{
 		{name: "typical session ID", sessionID: "3f1c9a52-6b7e-4d0a-9c1e-2a8b5f7d4e10"},
-		{name: "exactly at the limit", sessionID: strings.Repeat("a", maxBackendSessionIDLength)},
-		{name: "one byte over the limit", sessionID: strings.Repeat("a", maxBackendSessionIDLength+1), wantErr: true},
+		{name: "exactly at the limit", sessionID: strings.Repeat("a", vmcp.MaxBackendSessionIDLength)},
+		{name: "one byte over the limit", sessionID: strings.Repeat("a", vmcp.MaxBackendSessionIDLength+1), wantErr: true},
 	}
 
 	for _, tt := range tests {

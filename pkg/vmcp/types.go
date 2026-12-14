@@ -721,12 +721,6 @@ type CompletionResult struct {
 // practical URL limit and far beyond any resource URI a backend advertises.
 const MaxResourceURILength = 2048
 
-// MaxBackendResponseHeaderBytes caps the response headers vMCP reads from a
-// backend, set as MaxResponseHeaderBytes on every backend HTTP transport. The
-// net/http default is 10 MiB; 1 MiB matches the net/http server's default
-// request header limit and is far beyond what an MCP server sends.
-const MaxBackendResponseHeaderBytes = 1 << 20
-
 // RoutingTable contains the mappings from capability names to backend targets.
 // This is the output of the aggregation phase and input to the router.
 // Placed in vmcp root package to avoid circular dependencies between

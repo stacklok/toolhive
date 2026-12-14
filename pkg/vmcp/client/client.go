@@ -536,10 +536,15 @@ func (h *httpBackendClient) newStreamableHTTPClient(
 	baseTransport http.RoundTripper, forwarding bool, fwd *boundForwarders,
 ) (*client.Client, error) {
 	// For streamable-HTTP each MCP call is a single bounded HTTP request/response
-	// pair, so a per-response body size limit is safe.
+	// pair, so a per-response body size limit is safe. The same wrapper rejects
+	// an Mcp-Session-Id over vmcp.MaxBackendSessionIDLength before the transport
+	// records it, as the session connector does.
 	sizeLimitedTransport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		resp, err := baseTransport.RoundTrip(req)
 		if err != nil {
+			return nil, err
+		}
+		if err := vmcp.CheckBackendSessionID(target.WorkloadID, resp); err != nil {
 			return nil, err
 		}
 		resp.Body = struct {

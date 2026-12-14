@@ -42,16 +42,6 @@ const (
 	// backend operations. Streamable-HTTP also applies it at the http.Client and
 	// SDK layers; SSE keeps its connection unbounded but bounds operation contexts.
 	defaultBackendRequestTimeout = 30 * time.Second
-
-	// maxBackendSessionIDLength caps the Mcp-Session-Id a streamable-HTTP
-	// backend may assign. The ID is kept for the life of the session, sent back
-	// on every request, and persisted with the session's metadata, so an
-	// unbounded one would be carried everywhere. Real IDs are UUIDs or similar
-	// tokens well under 100 bytes.
-	maxBackendSessionIDLength = 4096
-
-	// mcpSessionIDHeader is the streamable-HTTP session header.
-	mcpSessionIDHeader = "Mcp-Session-Id"
 )
 
 // sharedBackendTransport is the base transport for backends without a
@@ -83,7 +73,8 @@ type mcpClientParams struct {
 	sink ListChangedSink
 	// dialControl is the hook resolved for this backend's workload ID (see
 	// WithDialControlResolver). When non-nil it installs a net.Dialer.Control hook
-	// on the backend transport; nil uses http.DefaultTransport.
+	// on the backend transport; nil uses the shared backend transport
+	// (see backendBaseTransport).
 	dialControl func(network, address string, c syscall.RawConn) error
 	// requestTimeout bounds each backend operation and the transport dial.
 	requestTimeout time.Duration
@@ -109,7 +100,7 @@ func WithRequestTimeoutResolver(resolver func(workloadID string) time.Duration) 
 // embedder can apply a per-backend dial policy to the connections opened at
 // session init (the MCP handshake and capability listing). The resolver receives
 // a backend workload ID and returns the net.Dialer.Control hook to install for
-// that backend, or nil to leave it on http.DefaultTransport.
+// that backend, or nil to leave it on the shared backend transport.
 //
 // The returned hook fires after DNS resolution and before the TCP handshake,
 // receiving the resolved peer IP in address — which is why it defeats
@@ -122,7 +113,7 @@ func WithRequestTimeoutResolver(resolver func(workloadID string) time.Duration) 
 // though: this one is a per-backend resolver, whereas client.WithDialControl is
 // not (yet) per-backend — it installs one hook for every backend. A nil resolver
 // (the default), or a resolver that returns nil for a given workload, leaves that
-// backend's dial path byte-for-byte identical to before this hook existed.
+// backend on the shared backend transport, with no hook.
 //
 // The resolver is called once per backend from the per-backend init goroutines,
 // so it must be safe for concurrent use. The hook it returns matches
@@ -165,7 +156,7 @@ func WithDialControlResolver(
 // returned as an error, so the backend is excluded from the session like any
 // other init failure rather than crashing the per-backend init goroutine (and
 // with it the process). A nil resolver, or one that returns nil for this
-// workload, yields a nil hook — the transport stays on http.DefaultTransport.
+// workload, yields a nil hook — the transport stays on the shared backend transport.
 func resolveDialControl(
 	resolver func(workloadID string) func(network, address string, c syscall.RawConn) error,
 	workloadID string,
@@ -549,7 +540,7 @@ func NewHTTPConnector(registry vmcpauth.OutgoingAuthRegistry, opts ...HTTPConnec
 
 		// Resolve the dial-control hook for this backend. A nil resolver, or a
 		// resolver that returns nil for this workload, leaves dialControl nil so
-		// the transport stays on http.DefaultTransport (see WithDialControlResolver).
+		// the transport stays on the shared backend transport (see WithDialControlResolver).
 		// A panicking resolver is isolated to this backend rather than crashing the
 		// per-backend init goroutine (and the process).
 		dialControl, err := resolveDialControl(connectorConfig.dialControlResolver, target.WorkloadID)
@@ -646,9 +637,11 @@ func createMCPClient(
 
 	// Build shared transport chain (innermost first → outermost):
 	//   backendBaseTransport → authRoundTripper → identityRoundTripper → User-Agent → headerForwardRoundTripper
-	// The innermost stage is http.DefaultTransport unless a dial-control hook was
-	// resolved for this backend (see WithDialControlResolver), in which case it is
-	// a cloned transport carrying that hook on its dialer.
+	// The innermost stage is the shared backend transport, one clone of
+	// http.DefaultTransport for every session (see backendBaseTransport),
+	// unless a dial-control hook was resolved for this backend (see
+	// WithDialControlResolver), in which case it is a cloned transport carrying
+	// that hook on its dialer.
 	// On an outbound request, the outermost stage runs first: header-forward
 	// injects its headers onto a request that does not yet carry auth/identity
 	// headers, then inner stages run and call Set() unconditionally so any
@@ -704,18 +697,16 @@ func createMCPClient(
 		// requestTimeout: defense-in-depth.
 		//
 		// The same wrapper rejects a response carrying an Mcp-Session-Id over
-		// maxBackendSessionIDLength, before the transport records it as the
-		// session ID, so the backend fails to connect instead.
+		// vmcp.MaxBackendSessionIDLength (vmcp.CheckBackendSessionID), before
+		// the transport records it as the session ID, so the backend fails to
+		// connect instead.
 		sizeLimited := httpRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			resp, err := base.RoundTrip(req)
 			if err != nil {
 				return nil, err
 			}
-			if n := len(resp.Header.Get(mcpSessionIDHeader)); n > maxBackendSessionIDLength {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBackendSessionIDLength))
-				_ = resp.Body.Close()
-				return nil, fmt.Errorf("backend %s sent an %s of %d bytes, limit is %d",
-					target.WorkloadID, mcpSessionIDHeader, n, maxBackendSessionIDLength)
+			if err := vmcp.CheckBackendSessionID(target.WorkloadID, resp); err != nil {
+				return nil, err
 			}
 			resp.Body = struct {
 				io.Reader

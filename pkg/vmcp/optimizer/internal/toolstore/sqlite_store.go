@@ -153,8 +153,24 @@ func WithEmbeddingCache(cache EmbeddingCache) Option {
 func NewSQLiteToolStore(
 	embeddingClient types.EmbeddingClient, cfg *types.OptimizerConfig, opts ...Option,
 ) (types.ToolStore, error) {
-	return newSQLiteToolStore("file:memdb?mode=memory&cache=shared", embeddingClient, cfg, opts...)
+	return newSQLiteToolStore(sharedMemoryDSN, embeddingClient, cfg, opts...)
 }
+
+// sharedMemoryDSN opens the shared in-memory database and keeps SQLite's
+// temporary tables and sorter runs in memory as well (temp_store=MEMORY).
+//
+// By default SQLite may spill them to temporary files, and it looks for a
+// writable directory among SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp, /tmp and
+// the working directory. The operator runs the vMCP container with a read-only
+// root filesystem and no writable volume at /tmp, so once an FTS5 query needs
+// such a spill, find_tool fails with "disk I/O error (6410)"
+// (SQLITE_IOERR_GETTEMPPATH). The store holds no persistent data, so keeping
+// its temporaries in memory costs nothing that matters here (#7181).
+//
+// The setting travels in the DSN because it is per connection: a PRAGMA run
+// once after opening would only reach the connection that ran it, not the
+// other connections database/sql opens later.
+const sharedMemoryDSN = "file:memdb?mode=memory&cache=shared&_pragma=temp_store(MEMORY)"
 
 // newSQLiteToolStore creates a tool store backed by a database described
 // in the connectionString. It is useful for tests, where we want multiple

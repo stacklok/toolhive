@@ -924,7 +924,8 @@ func addIgnoreOverlays(
 	// Load global ignore patterns if enabled
 	if ignoreConfig.LoadGlobal {
 		if err := ignoreProcessor.LoadGlobal(); err != nil {
-			return fmt.Errorf("failed to load global ignore patterns: %w", err)
+			return fmt.Errorf("failed to load global ignore patterns "+
+				"(fix the file, or disable global patterns with thv run --ignore-globally=false): %w", err)
 		}
 	}
 

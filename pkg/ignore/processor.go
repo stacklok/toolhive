@@ -121,7 +121,9 @@ func (p *Processor) LoadLocal(sourceDir string) error {
 	return nil
 }
 
-// loadIgnoreFile loads patterns from a .gitignore-style file
+// loadIgnoreFile loads patterns from a .gitignore-style file. A malformed
+// pattern is an error that names the file and line, so it points at the file
+// to fix rather than at the mount being processed.
 func (*Processor) loadIgnoreFile(filePath string) ([]string, error) {
 	// #nosec G304 - This is intentional as we're reading user-specified ignore files
 	file, err := os.Open(filePath)
@@ -137,12 +139,18 @@ func (*Processor) loadIgnoreFile(filePath string) ([]string, error) {
 	var patterns []string
 	scanner := bufio.NewScanner(file)
 
-	for scanner.Scan() {
+	for lineNo := 1; scanner.Scan(); lineNo++ {
 		line := strings.TrimSpace(scanner.Text())
 
 		// Skip empty lines and comments
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+
+		// filepath.Match checks the whole pattern's syntax even when the
+		// name does not match, so this rejects patterns Glob cannot use.
+		if _, err := filepath.Match(line, ""); err != nil {
+			return nil, fmt.Errorf("%s line %d: invalid ignore pattern %q: %w", filePath, lineNo, line, err)
 		}
 
 		patterns = append(patterns, line)
@@ -172,6 +180,9 @@ type OverlayMount struct {
 // must not start the container. Patterns that reach outside the mount, or
 // match the mount itself, are still skipped with a warning, and a mount or
 // match that does not exist has nothing to hide.
+//
+// Matching runs as the current user. A path below a subdirectory that user
+// cannot read or search is not found, so it gets no overlay and no error.
 func (p *Processor) GetOverlayMounts(bindMount, containerPath string) ([]OverlayMount, error) {
 	// Combine global and local patterns
 	allPatterns := append(slices.Clone(p.GlobalPatterns), p.LocalPatterns...)

@@ -4,6 +4,7 @@
 package ignore
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -776,6 +777,34 @@ func TestGetMatchingPathsGlobMetacharactersInMountPath(t *testing.T) {
 			got, err = processor.getMatchingPaths(dir, "cache-*/")
 			require.NoError(t, err)
 			require.Equal(t, []string{filepath.Join(dir, "cache-1")}, got)
+		})
+	}
+}
+
+// TestLoadIgnoreFileRejectsMalformedPattern checks that a malformed pattern is
+// reported when the file is loaded, naming the file and line, so a bad global
+// ignore file is not blamed on the mount being processed.
+func TestLoadIgnoreFileRejectsMalformedPattern(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		line    int
+		pattern string
+	}{
+		{name: "unclosed bracket", content: ".env\n# comment\n[invalid\n", line: 3, pattern: "[invalid"},
+		{name: "directory pattern", content: "secrets-[/\n", line: 1, pattern: "secrets-[/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "thvignore")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0o600))
+
+			patterns, err := NewProcessor(&Config{}).loadIgnoreFile(path)
+			require.ErrorIs(t, err, filepath.ErrBadPattern)
+			require.ErrorContains(t, err, fmt.Sprintf("%s line %d: invalid ignore pattern %q", path, tc.line, tc.pattern))
+			require.Nil(t, patterns)
 		})
 	}
 }

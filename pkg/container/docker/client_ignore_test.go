@@ -54,7 +54,7 @@ func TestGetPermissionConfigFromProfile_IgnoreOverlays(t *testing.T) {
 				t.Helper()
 				require.NoError(t, os.WriteFile(filepath.Join(dir, ".thvignore"), []byte("[\n"), 0o600))
 			},
-			wantErr: "failed to set up .thvignore overlays",
+			wantErr: `.thvignore line 1: invalid ignore pattern "["`,
 		},
 	}
 
@@ -86,6 +86,13 @@ func TestGetPermissionConfigFromProfile_IgnoreOverlays(t *testing.T) {
 				assert.Equal(t, "/app", cfg.Mounts[0].Target)
 
 				overlays := cfg.Mounts[1:]
+				t.Cleanup(func() {
+					// Overlay artifacts live in a per-processor directory under
+					// the real state directory; remove it.
+					for _, m := range overlays {
+						_ = os.RemoveAll(filepath.Dir(m.Source))
+					}
+				})
 				if _, statErr := os.Stat(filepath.Join(dir, ".thvignore")); statErr == nil {
 					require.Len(t, overlays, 1)
 					assert.Equal(t, "/app/.env", overlays[0].Target)
@@ -102,16 +109,25 @@ func TestGetPermissionConfigFromProfile_IgnoreOverlays(t *testing.T) {
 func TestGetPermissionConfigFromProfile_FileMount(t *testing.T) {
 	t.Parallel()
 
-	file := filepath.Join(t.TempDir(), "config.json")
-	require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
+	for _, readOnly := range []bool{true, false} {
+		t.Run(map[bool]string{true: "read-only", false: "read-write"}[readOnly], func(t *testing.T) {
+			t.Parallel()
+			file := filepath.Join(t.TempDir(), "config.json")
+			require.NoError(t, os.WriteFile(file, []byte("{}"), 0o600))
 
-	profile := &permissions.Profile{
-		Read: []permissions.MountDeclaration{permissions.MountDeclaration(file + ":/config.json")},
+			mount := []permissions.MountDeclaration{permissions.MountDeclaration(file + ":/config.json")}
+			profile := &permissions.Profile{}
+			if readOnly {
+				profile.Read = mount
+			} else {
+				profile.Write = mount
+			}
+
+			c := &Client{}
+			cfg, err := c.getPermissionConfigFromProfile(profile, "stdio", &ignore.Config{})
+			require.NoError(t, err)
+			require.Len(t, cfg.Mounts, 1)
+			assert.Equal(t, "/config.json", cfg.Mounts[0].Target)
+		})
 	}
-
-	c := &Client{}
-	cfg, err := c.getPermissionConfigFromProfile(profile, "stdio", &ignore.Config{})
-	require.NoError(t, err)
-	require.Len(t, cfg.Mounts, 1)
-	assert.Equal(t, "/config.json", cfg.Mounts[0].Target)
 }

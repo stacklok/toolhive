@@ -202,6 +202,27 @@ thv run uvx://mcp-server \
 
 **Implementation**: `pkg/runner/config.go`
 
+**Hiding paths with `.thvignore`** (Docker-compatible runtimes: Docker, Podman, Colima): when a mounted
+directory contains a `.thvignore` file, or a global ignore file exists at
+`$XDG_CONFIG_HOME/toolhive/thvignore` and `--ignore-globally` is on (the
+default), each path a pattern matches is covered in the container by an empty
+file or directory bind-mounted over it. Patterns use `filepath.Match` syntax;
+a trailing `/` matches directories only. Patterns that reach outside the
+mount, or match the mount itself, are skipped with a warning. A mount of a
+single file has no ignore file and is mounted as is.
+
+The workload is not started when a listed path cannot be hidden: when an
+ignore file exists but cannot be read, holds a malformed pattern (the error
+names the file and line), or when the empty file or directory for an overlay
+cannot be created. Matching runs as the current user, so a path below a
+subdirectory that user cannot read is not found and is not hidden. In the
+default detached mode `thv run` itself returns before the workload starts;
+the error appears as the `error` status in `thv list` and in `thv logs
+<name> --proxy`. A malformed global pattern affects every run with a mount; fix the
+file or pass `--ignore-globally=false`.
+
+**Implementation**: `pkg/ignore/processor.go`, `pkg/container/docker/client.go`
+
 #### Secrets
 
 **Format**: `"<secret-name>,target=<ENV_VAR>"`

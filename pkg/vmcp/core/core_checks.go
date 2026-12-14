@@ -38,8 +38,12 @@ func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, n
 		// it through existing mapping, rather than converting infra faults into 403s.
 		return err
 	}
+	// Prepare a composite tool's arguments as CallTool does, so the two decide
+	// on the same arguments.
+	composites := c.accessibleComposites(agg)
+	_, args = compositeCallArgs(composites, name, args)
 	return c.authorizeToolCall(ctx, identity, name, args,
-		toolForAuthorization(identity, agg, findAdvertisedTool(c.advertisedTools(agg), name), name))
+		toolForAuthorization(identity, agg, findAdvertisedTool(advertisedToolsWith(agg, composites), name), name))
 }
 
 // CheckResourceRead runs the ReadResource admission decision without reading the

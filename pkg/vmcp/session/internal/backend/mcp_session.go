@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,7 +42,27 @@ const (
 	// backend operations. Streamable-HTTP also applies it at the http.Client and
 	// SDK layers; SSE keeps its connection unbounded but bounds operation contexts.
 	defaultBackendRequestTimeout = 30 * time.Second
+
+	// maxBackendSessionIDLength caps the Mcp-Session-Id a streamable-HTTP
+	// backend may assign. The ID is kept for the life of the session, sent back
+	// on every request, and persisted with the session's metadata, so an
+	// unbounded one would be carried everywhere. Real IDs are UUIDs or similar
+	// tokens well under 100 bytes.
+	maxBackendSessionIDLength = 4096
+
+	// mcpSessionIDHeader is the streamable-HTTP session header.
+	mcpSessionIDHeader = "Mcp-Session-Id"
 )
+
+// sharedBackendTransport is the base transport for backends without a
+// dial-control hook: one pool shared by every such session, as
+// http.DefaultTransport was, with response headers capped at
+// vmcp.MaxBackendResponseHeaderBytes.
+var sharedBackendTransport = sync.OnceValue(func() *http.Transport {
+	t := networking.CloneDefaultTransportWithDialControl(nil)
+	t.MaxResponseHeaderBytes = vmcp.MaxBackendResponseHeaderBytes
+	return t
+})
 
 // HTTPConnectorOption configures the persistent HTTP backend connector.
 type HTTPConnectorOption func(*httpConnectorConfig)
@@ -245,18 +266,21 @@ type httpRoundTripperFunc func(*http.Request) (*http.Response, error)
 func (f httpRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // backendBaseTransport returns the innermost RoundTripper for backend
-// connections. With a nil dialControl it returns http.DefaultTransport
-// unchanged, so the no-hook path is byte-for-byte identical to before
-// any dial-control hook existed. With a non-nil hook it delegates to
+// connections. With a nil dialControl it returns sharedBackendTransport, a
+// single clone of http.DefaultTransport shared by every session without a
+// hook. With a non-nil hook it delegates to
 // networking.CloneDefaultTransportWithDialControl — the single backend
 // transport construction point shared with pkg/vmcp/client — which clones
 // DefaultTransport and installs a net.Dialer whose Control hook fires on the
-// resolved peer IP before the TCP handshake.
-func backendBaseTransport(dialControl func(network, address string, c syscall.RawConn) error) http.RoundTripper {
+// resolved peer IP before the TCP handshake. Either way, response headers are
+// capped at vmcp.MaxBackendResponseHeaderBytes.
+func backendBaseTransport(dialControl func(network, address string, c syscall.RawConn) error) *http.Transport {
 	if dialControl == nil {
-		return http.DefaultTransport
+		return sharedBackendTransport()
 	}
-	return networking.CloneDefaultTransportWithDialControl(dialControl)
+	t := networking.CloneDefaultTransportWithDialControl(dialControl)
+	t.MaxResponseHeaderBytes = vmcp.MaxBackendResponseHeaderBytes
+	return t
 }
 
 // authRoundTripper adds pre-resolved authentication to outgoing backend requests.
@@ -633,7 +657,7 @@ func createMCPClient(
 	// rejected at resolve time by resolveHeaderForward, so user-supplied
 	// HeaderForward cannot inject them in the first place.
 	// The per-transport sections below may add a size-limiting wrapper on top.
-	base := backendBaseTransport(dialControl)
+	var base http.RoundTripper = backendBaseTransport(dialControl)
 	base = &authRoundTripper{
 		base:         base,
 		authStrategy: strategy,
@@ -678,10 +702,20 @@ func createMCPClient(
 		// context.WithTimeout so the mcpcompat transport surfaces a descriptive
 		// error before the stdlib deadline fires. Both are set to
 		// requestTimeout: defense-in-depth.
+		//
+		// The same wrapper rejects a response carrying an Mcp-Session-Id over
+		// maxBackendSessionIDLength, before the transport records it as the
+		// session ID, so the backend fails to connect instead.
 		sizeLimited := httpRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
 			resp, err := base.RoundTrip(req)
 			if err != nil {
 				return nil, err
+			}
+			if n := len(resp.Header.Get(mcpSessionIDHeader)); n > maxBackendSessionIDLength {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBackendSessionIDLength))
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("backend %s sent an %s of %d bytes, limit is %d",
+					target.WorkloadID, mcpSessionIDHeader, n, maxBackendSessionIDLength)
 			}
 			resp.Body = struct {
 				io.Reader

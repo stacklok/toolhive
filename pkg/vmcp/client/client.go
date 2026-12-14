@@ -288,6 +288,7 @@ func (h *httpBackendClient) requestContext(
 
 // newBackendTransport creates a *http.Transport with the same defaults as http.DefaultTransport,
 // optionally carrying a per-connection dial Control hook, then layers CA-bundle handling on top.
+// Response headers are capped at vmcp.MaxBackendResponseHeaderBytes.
 //
 // The base transport (clone-or-reconstruct plus the optional dial-control dialer) is built by
 // networking.CloneDefaultTransportWithDialControl, the single construction point shared with the
@@ -307,6 +308,7 @@ func newBackendTransport(
 	dialControl func(network, address string, c syscall.RawConn) error,
 ) (*http.Transport, error) {
 	t := networking.CloneDefaultTransportWithDialControl(dialControl)
+	t.MaxResponseHeaderBytes = vmcp.MaxBackendResponseHeaderBytes
 
 	// Resolve CA certificate PEM data: caBundleData takes precedence over caBundlePath
 	var caPEM []byte

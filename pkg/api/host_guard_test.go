@@ -44,6 +44,10 @@ func TestHostGuard(t *testing.T) {
 		{name: "bind address", bindHost: "192.168.1.10", host: "192.168.1.10:8080", want: http.StatusOK},
 		{name: "bind address, other LAN IP", bindHost: "192.168.1.10", host: "192.168.1.11:8080", want: http.StatusForbidden},
 		{name: "IPv6 bind address in another spelling", bindHost: "fd00::1", host: "[FD00:0::1]:8080", want: http.StatusOK},
+		{name: "zoned IPv6 bind address", bindHost: "fe80::1%eth0", host: "[fe80::1]:8080", want: http.StatusOK},
+		{name: "zoned IPv6 bind address, zoned Host", bindHost: "fe80::1%eth0", host: "[fe80::1%25eth0]:8080", want: http.StatusForbidden},
+		{name: "IPv4-mapped bind address", bindHost: "::ffff:192.168.1.10", host: "192.168.1.10:8080", want: http.StatusOK},
+		{name: "IPv4-mapped bind address, mapped Host", bindHost: "192.168.1.10", host: "[::ffff:192.168.1.10]:8080", want: http.StatusForbidden},
 		{name: "bind name", bindHost: "thv.lan", host: "THV.lan:8080", want: http.StatusOK},
 		{
 			name: "allowed origin IP", bindHost: "0.0.0.0", allowedOrigins: []string{"http://192.168.1.10:8080"},

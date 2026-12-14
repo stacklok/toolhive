@@ -45,11 +45,11 @@ import (
 func hostGuard(bindHost string, allowedOrigins []string) func(http.Handler) http.Handler {
 	allowed := map[string]struct{}{"localhost": {}}
 	if bindHost != "" {
-		allowed[normalizeHostname(bindHost)] = struct{}{}
+		allowed[normalizeConfiguredHost(bindHost)] = struct{}{}
 	}
 	for _, o := range allowedOrigins {
 		if u, err := url.Parse(o); err == nil && u.Hostname() != "" {
-			allowed[normalizeHostname(u.Hostname())] = struct{}{}
+			allowed[normalizeConfiguredHost(u.Hostname())] = struct{}{}
 		}
 	}
 
@@ -97,6 +97,21 @@ func normalizeHostname(name string) string {
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if addr, err := netip.ParseAddr(name); err == nil {
 		return addr.String()
+	}
+	return name
+}
+
+// normalizeConfiguredHost normalizes a host the operator configured (--host or
+// an --allowed-origins entry). It is normalizeHostname plus two rewrites for IP
+// literals: an IPv6 zone is dropped and an IPv4-mapped IPv6 address is unmapped.
+// A client never sends the zone of the address it connects to in Host, so
+// "--host [fe80::1%eth0]" must admit "Host: [fe80::1]". The request side keeps
+// zones and mapped forms as they are, so a Host that carries either still does
+// not match.
+func normalizeConfiguredHost(name string) string {
+	name = normalizeHostname(name)
+	if addr, err := netip.ParseAddr(name); err == nil {
+		return addr.WithZone("").Unmap().String()
 	}
 	return name
 }

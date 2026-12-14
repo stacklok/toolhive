@@ -215,17 +215,33 @@ type ListChangedSink func(ctx context.Context, backendWorkloadID string, kind Ch
 // notifications/resources/list_changed (kind=KindResources, also covering
 // resource templates), and notifications/prompts/list_changed
 // (kind=KindPrompts) to sink, and log-only handles notifications/message;
-// every other notification method is ignored — this handler is not the
+// a list_changed for a kind the backend excludes (exclusions) is dropped, since
+// vMCP never lists it. A resources notification is dropped only when both
+// Resources and ResourceTemplates are excluded, because one notification
+// covers both. Every other notification method is ignored — this handler is not the
 // mid-call server->client relay (that is pkg/vmcp/client's per-call
 // notification forwarder), it only feeds the session-registration resync path.
-func newListChangedNotificationHandler(workloadID string, sink ListChangedSink) func(mcp.JSONRPCNotification) {
+func newListChangedNotificationHandler(
+	workloadID string, exclusions vmcp.ListExclusions, sink ListChangedSink,
+) func(mcp.JSONRPCNotification) {
 	return func(n mcp.JSONRPCNotification) {
 		switch n.Method {
 		case vmcp.MethodToolsListChangedNotification:
+			if exclusions.Tools {
+				return // vMCP never lists tools for this backend; a resync would be wasted work
+			}
 			sink(context.Background(), workloadID, KindTools)
 		case vmcp.MethodResourcesListChangedNotification:
+			// One notification covers resources and resource templates, so drop it
+			// only when both are excluded.
+			if exclusions.Resources && exclusions.ResourceTemplates {
+				return
+			}
 			sink(context.Background(), workloadID, KindResources)
 		case vmcp.MethodPromptsListChangedNotification:
+			if exclusions.Prompts {
+				return
+			}
 			sink(context.Background(), workloadID, KindPrompts)
 		case vmcp.MethodLogNotification:
 			// Out-of-call backend log messages are not relayed to the downstream
@@ -749,7 +765,7 @@ func createMCPClient(
 	// registers no handler at all — this function's behavior for that caller is
 	// unchanged.
 	if sink != nil {
-		c.OnNotification(newListChangedNotificationHandler(target.WorkloadID, sink))
+		c.OnNotification(newListChangedNotificationHandler(target.WorkloadID, target.ListExclusions, sink))
 	}
 
 	// Start the transport with context.Background() so that the transport's

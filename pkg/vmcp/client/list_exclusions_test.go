@@ -245,6 +245,51 @@ func TestListCapabilities_ListExclusions(t *testing.T) {
 	}
 }
 
+// TestAggregateCapabilities_ToolsExclusionAddsNoToolRoutes verifies that
+// excluding only Tools stops tools/list and leaves no tool routes for that
+// backend, while the backend's other kinds are still listed and routed.
+func TestAggregateCapabilities_ToolsExclusionAddsNoToolRoutes(t *testing.T) {
+	t.Parallel()
+
+	excludedURL, excludedCounter := startAllKindsLegacyBackend(t, "a_")
+	plainURL, plainCounter := startAllKindsLegacyBackend(t, "b_")
+
+	backends := []vmcp.Backend{
+		{
+			ID: "tools-excluded", Name: "tools-excluded", BaseURL: excludedURL, TransportType: "streamable-http",
+			HealthStatus:   vmcp.BackendHealthy,
+			ListExclusions: vmcp.ListExclusions{Tools: true},
+		},
+		{
+			ID: "plain", Name: "plain", BaseURL: plainURL, TransportType: "streamable-http",
+			HealthStatus: vmcp.BackendHealthy,
+		},
+	}
+
+	agg := aggregator.NewDefaultAggregator(newProbeClient(t), aggregator.NewPrefixConflictResolver(""), nil, nil)
+	result, err := agg.AggregateCapabilities(context.Background(), backends)
+	require.NoError(t, err)
+
+	assert.Zero(t, excludedCounter.count("tools/list"), "excluded backend must never receive tools/list")
+	assert.Equal(t, 1, plainCounter.count("tools/list"), "plain backend still receives tools/list")
+	for _, method := range []string{"prompts/list", "resources/list", "resources/templates/list"} {
+		assert.Equal(t, 1, excludedCounter.count(method), "tools-excluded backend still receives %s", method)
+	}
+
+	backendIDs := func(targets map[string]*vmcp.BackendTarget) []string {
+		ids := make([]string, 0, len(targets))
+		for _, target := range targets {
+			ids = append(ids, target.WorkloadID)
+		}
+		return ids
+	}
+	rt := result.RoutingTable
+	assert.NotContains(t, backendIDs(rt.Tools), "tools-excluded", "excluded Tools adds no tool routes")
+	assert.ElementsMatch(t, []string{"plain"}, backendIDs(rt.Tools), "only the plain backend routes tools")
+	assert.Contains(t, backendIDs(rt.Prompts), "tools-excluded", "prompts are still routed")
+	assert.Contains(t, backendIDs(rt.Resources), "tools-excluded", "resources are still routed")
+}
+
 // TestAggregateCapabilities_ListExclusionsArePerBackend verifies through real
 // backends that exclusions on one backend leave every other backend's listing
 // untouched, and that an excluded kind contributes neither descriptors nor

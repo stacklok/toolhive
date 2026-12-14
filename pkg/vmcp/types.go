@@ -403,7 +403,14 @@ type Backend struct {
 //
 // A persistent Legacy session lists capabilities once, when it opens. After an
 // exclusion changes, clients must reconnect already-open sessions to drop list
-// entries discovered before the change.
+// entries discovered before the change. Aggregated capabilities are cached
+// (30 seconds by default), so new requests can see the old view until the
+// cache entry expires or InvalidateCapabilityCache is called. Health probes
+// pick up a change only when the backend list is refreshed through
+// UpdateBackends.
+//
+// A backend that is waiting for the user to connect still shows its sign-in
+// tool when Tools is excluded.
 type ListExclusions struct {
 	// Tools stops vMCP from sending tools/list to the backend.
 	Tools bool

@@ -71,7 +71,7 @@ func TestNewListChangedNotificationHandler_DispatchesByMethod(t *testing.T) {
 				fired <- firedCall{workloadID: workloadID, kind: kind}
 			}
 
-			handler := newListChangedNotificationHandler("backend-1", sink)
+			handler := newListChangedNotificationHandler("backend-1", vmcp.ListExclusions{}, sink)
 			handler(mcpmcp.JSONRPCNotification{
 				JSONRPC:      "2.0",
 				Notification: mcpmcp.Notification{Method: tc.method},
@@ -92,6 +92,58 @@ func TestNewListChangedNotificationHandler_DispatchesByMethod(t *testing.T) {
 				assert.Equal(t, tc.wantKind, got.kind)
 			case <-time.After(5 * time.Second):
 				t.Fatalf("sink never fired for method %q", tc.method)
+			}
+		})
+	}
+}
+
+// TestNewListChangedNotificationHandler_DropsExcludedKinds verifies that a
+// list_changed notification for a kind the backend excludes never reaches the
+// sink, and that resources notifications are dropped only when both Resources
+// and ResourceTemplates are excluded.
+func TestNewListChangedNotificationHandler_DropsExcludedKinds(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		method     string
+		exclusions vmcp.ListExclusions
+		wantFired  bool
+	}{
+		{"excluded tools dropped", vmcp.MethodToolsListChangedNotification, vmcp.ListExclusions{Tools: true}, false},
+		{"excluded prompts dropped", vmcp.MethodPromptsListChangedNotification, vmcp.ListExclusions{Prompts: true}, false},
+		{"resources dropped when both excluded", vmcp.MethodResourcesListChangedNotification,
+			vmcp.ListExclusions{Resources: true, ResourceTemplates: true}, false},
+		{"resources kept when only resources excluded", vmcp.MethodResourcesListChangedNotification,
+			vmcp.ListExclusions{Resources: true}, true},
+		{"resources kept when only templates excluded", vmcp.MethodResourcesListChangedNotification,
+			vmcp.ListExclusions{ResourceTemplates: true}, true},
+		{"tools kept when only prompts excluded", vmcp.MethodToolsListChangedNotification,
+			vmcp.ListExclusions{Prompts: true}, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			fired := make(chan ChangeKind, 1)
+			sink := func(_ context.Context, _ string, kind ChangeKind) { fired <- kind }
+
+			handler := newListChangedNotificationHandler("backend-1", tc.exclusions, sink)
+			handler(mcpmcp.JSONRPCNotification{
+				JSONRPC:      "2.0",
+				Notification: mcpmcp.Notification{Method: tc.method},
+			})
+
+			select {
+			case kind := <-fired:
+				if !tc.wantFired {
+					t.Fatalf("sink must not fire for %q with exclusions %+v, fired with kind %q", tc.method, tc.exclusions, kind)
+				}
+			case <-time.After(50 * time.Millisecond):
+				if tc.wantFired {
+					t.Fatalf("sink never fired for %q with exclusions %+v", tc.method, tc.exclusions)
+				}
 			}
 		})
 	}

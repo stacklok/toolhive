@@ -525,6 +525,12 @@ func (m *Monitor) performHealthCheck(ctx context.Context, backend *vmcp.Backend)
 
 	// Perform health check
 	status, err := m.checker.CheckHealth(healthCheckCtx, target)
+	if ctx.Err() != nil {
+		// The check loop was stopped or restarted (for example after a backend
+		// config change) while the probe ran. A cancelled probe is not evidence
+		// about the backend, so record no result for the old loop.
+		return
+	}
 
 	// Record result in status tracker. When the result flips the backend's
 	// advertisability, notify OnChange listeners (debounced) so live sessions

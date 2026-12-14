@@ -1304,8 +1304,10 @@ func (h *httpBackendClient) probeRevision(
 
 // modernEnumerate builds a backend's CapabilityList by enumerating each
 // capability the discover flags advertise, via the Modern (2026-07-28) shim.
-// Each list is gated on the matching discover flag (mirroring the Legacy
-// initialize-path gating) and follows nextCursor across pages (#5851).
+// Each kind is listed when the discover flags advertise it and
+// target.ListExclusions does not exclude it (see listedKinds), mirroring the
+// Legacy initialize-path gating. Each list follows nextCursor across pages
+// (#5851).
 //
 // caps may be nil: a Modern backend that rejected our discover with a -3202x
 // protocol error (errModernProtocolError) is still classified Modern but yields
@@ -1673,7 +1675,6 @@ func (h *httpBackendClient) legacyListCapabilities(
 		"prompts", serverCaps.Prompts != nil)
 
 	// Query each kind the server advertises and the backend does not exclude.
-	// Check for nil BEFORE passing to functions to avoid interface{} nil pointer issues
 	want := listedKinds(serverCaps, target)
 	toolsResp, err := queryTools(ctx, c, want.tools, target.WorkloadID)
 	if err != nil {

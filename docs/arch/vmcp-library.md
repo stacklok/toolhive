@@ -269,8 +269,10 @@ compiles; wrap it in a closure.
 ### Per-backend list exclusions
 
 vMCP lists every kind a backend advertises: tools, prompts, resources, and
-resource templates. To stop vMCP from listing some of them for one backend, set
-`ListExclusions` on the `vmcp.Backend` you register:
+resource templates. (Persistent 2025-11-25 session initialization lists only
+tools, prompts and resources, so `ResourceTemplates` has no effect there.) To
+stop vMCP from listing some of them for one backend, set `ListExclusions` on
+the `vmcp.Backend` you register:
 
 ```go
 backend := vmcp.Backend{
@@ -295,8 +297,9 @@ authentication.
   2025-11-25 and 2026-07-28 listing paths, on refresh, when a persistent
   2025-11-25 session initializes, and in health probes. Filtering the results
   afterwards would still send the request.
-- An excluded kind adds no items and no routes for that backend. Other
-  backends are unaffected.
+- An excluded kind adds no items and no routes for that backend. Exclusions
+  do not change the requests vMCP sends to other backends; conflict
+  resolution still applies to what is left.
 - `Resources` and `ResourceTemplates` are separate. Either can be excluded
   while the other is still listed.
 - Protocol negotiation, outbound credentials, and authorization do not change.
@@ -304,6 +307,13 @@ authentication.
 - A persistent 2025-11-25 session lists the backend once, when the session
   opens. After you change a backend's exclusions, reconnect sessions that are
   already open to drop entries listed before the change.
+- Aggregated capabilities are cached (30 seconds by default), so new requests
+  can see the old view until the cache entry expires or
+  `InvalidateCapabilityCache` is called.
+- Health probes pick up a change only when the backend list is refreshed
+  through `UpdateBackends`.
+- A backend that is waiting for the user to connect still shows its sign-in
+  tool when `Tools` is excluded.
 
 For where the exclusion applies, see
 [Aggregation Pipeline](10-virtual-mcp-architecture.md#aggregation-pipeline).

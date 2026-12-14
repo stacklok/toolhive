@@ -11,10 +11,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/stacklok/toolhive/pkg/config"
+	configmocks "github.com/stacklok/toolhive/pkg/config/mocks"
 	"github.com/stacklok/toolhive/pkg/plugins"
 	pluginsmocks "github.com/stacklok/toolhive/pkg/plugins/mocks"
 	"github.com/stacklok/toolhive/pkg/skills"
@@ -92,6 +95,9 @@ func TestDisabledInConfigFile(t *testing.T) {
 		{name: "opted out", content: ptr("disable_usage_metrics: true\n"), want: true},
 		{name: "not opted out", content: ptr("registry_url: \"\"\n"), want: false},
 		{name: "unparsable file counts as opted out", content: ptr("disable_usage_metrics: [\n"), want: true},
+		// A save truncates before writing, so an empty file may be one mid-write.
+		{name: "empty file counts as opted out", content: ptr(""), want: true},
+		{name: "blank file counts as opted out", content: ptr("\n  \n"), want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -111,8 +117,65 @@ func TestDisabledInConfigFile(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, *tt.content, string(data))
+			// The lock file is removed once the read is done.
+			assert.NoFileExists(t, path+".lock")
 		})
 	}
+}
+
+func TestDisabledInConfigFileWaitsForWriterLock(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("registry_url: \"\"\n"), 0o600))
+
+	// Hold the lock config.UpdateConfigAtPath takes while writing.
+	writer := flock.New(path + ".lock")
+	locked, err := writer.TryLock()
+	require.NoError(t, err)
+	require.True(t, locked)
+	t.Cleanup(func() { _ = writer.Unlock() })
+
+	assert.True(t, disabledInConfigFile(path),
+		"a config that is being written cannot rule out an opt-out")
+
+	require.NoError(t, writer.Unlock())
+	assert.False(t, disabledInConfigFile(path))
+}
+
+func TestConfigDisablesUsageMetrics(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  *config.Config
+		want bool
+	}{
+		{name: "provider opts out", cfg: &config.Config{DisableUsageMetrics: true}, want: true},
+		{name: "provider does not opt out", cfg: &config.Config{}, want: false},
+		{name: "provider without config counts as opted out", cfg: nil, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			provider := configmocks.NewMockProvider(gomock.NewController(t))
+			provider.EXPECT().GetConfig().Return(tt.cfg)
+
+			// The file is not consulted when a custom provider is registered.
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("disable_usage_metrics: false\n"), 0o600))
+
+			assert.Equal(t, tt.want, configDisablesUsageMetrics(provider, path))
+		})
+	}
+
+	t.Run("default provider reads the file", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("disable_usage_metrics: true\n"), 0o600))
+
+		assert.True(t, configDisablesUsageMetrics(config.NewDefaultProvider(), path))
+	})
 }
 
 func ptr(s string) *string { return &s }

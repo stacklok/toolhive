@@ -614,8 +614,10 @@ same call sent over HTTP would be: every number is a float64, which Cedar reads 
 decimal (a script integer would otherwise be a Long, which never equals the
 `decimal("...")` a policy compares a JSON number with). Like the HTTP parser, and with
 the same checker (`pkg/mcp.HasAmbiguousJSONMembers`), the decorator refuses two member
-names in one object, at any depth, that are equal ignoring letter case, which Cedar and a
-case-insensitive backend could each read differently. It refuses a value with no JSON
+names in one object, at any depth, that a lenient decoder may read as one name (equal
+ignoring letter case, with `İ` and `ı` read as `i`), and any member name that contains
+`\u0000`, which Cedar and a lenient backend could each read differently. Names in one
+object that differ only by `_` or `-` reach the backend as written. It refuses a value with no JSON
 form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
 from the `data` argument alike, since all of them reach the decorator through the same
 binding. A refused call fails in the script with an error, and the tool is not called.
@@ -2192,8 +2194,10 @@ another path that goes through the authenticated MCP chain is refused; `/health`
   `null` arguments hash as `{}`; arguments that are not I-JSON are refused). Params
   that cannot be read the one way dispatch reads them are refused (`invalid_params`):
   params that is not one object, a non-string `name`, or a member that a
-  case-insensitive decoder would read as `name`, `arguments` or `_meta` without being
-  spelled exactly so. A tool whose route has no single backend is refused
+  lenient decoder would read as `name`, `arguments` or `_meta` without being spelled
+  exactly so (another letter case, `_` or `-`, a `\u0000` suffix, `İ`/`ı`). The MCP
+  parser already refuses such a member at admission, with 400, JSON-RPC error `-32600`
+  and the request id, so the binding's 403 is a second line. A tool whose route has no single backend is refused
   (`tool_not_bindable`): composite tools, code mode's `execute_tool_script`, and every
   tool on an optimizer-enabled instance, whose sessions expose only `find_tool` and
   `call_tool`. The decision follows the route, not a list of names.

@@ -29,6 +29,11 @@ func TestHasAmbiguousJSONMembers(t *testing.T) {
 		{name: "BOM-prefixed collision", body: "\xEF\xBB\xBF" + `{"name":"allowed","Name":"denied"}`, ambiguous: true},
 		{name: "overflow before collision", body: `{"padding":1e1000,"name":"allowed","Name":"denied"}`, ambiguous: true},
 		{name: "overflow after collision", body: `{"name":"allowed","Name":"denied","padding":1e1000}`, ambiguous: true},
+		{name: "NUL in a root member name", body: `{"a\u0000":1}`, ambiguous: true},
+		{name: "NUL in a nested member name", body: `{"x":{"b\u0000":1}}`, ambiguous: true},
+		{name: "dotted capital I in an array object", body: `[{"tenantId":1,"tenantİd":2}]`, ambiguous: true},
+		{name: "dotted capital I in sibling objects", body: `{"a":{"id":1},"b":{"İd":2}}`},
+		{name: "NUL in a string value", body: `{"a":"x\u0000y"}`},
 		{name: "ordinary request", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather","arguments":{"city":"Paris"}}}`},
 		{name: "empty containers", body: `{"object":{},"array":[]}`},
 		{name: "nested containers", body: `{"items":[{"first":1},{"second":{"third":3}}]}`},
@@ -119,7 +124,7 @@ func TestArgumentsHaveInexactNumberLongLiteralIsCheap(t *testing.T) {
 	assert.Less(t, elapsed, time.Second, "a long literal must be decided without an exact comparison")
 }
 
-func TestFoldJSONMemberNameMatchesEqualFold(t *testing.T) {
+func TestFoldJSONMemberNameMatchesEqualFoldAndDottedI(t *testing.T) {
 	t.Parallel()
 
 	for _, pair := range [][2]string{
@@ -132,6 +137,40 @@ func TestFoldJSONMemberNameMatchesEqualFold(t *testing.T) {
 		isEqualFold := strings.EqualFold(pair[0], pair[1])
 		assert.True(t, isEqualFold, "test pair must be EqualFold-equivalent")
 		assert.Equal(t, foldJSONMemberName(pair[0]), foldJSONMemberName(pair[1]))
+	}
+	for _, name := range []string{"İd", "ıd", "ID"} {
+		assert.Equal(t, foldJSONMemberName("id"), foldJSONMemberName(name), name)
+	}
+}
+
+func TestMemberNameAliases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		member, name string
+		aliases      bool
+	}{
+		{member: "arguments", name: "arguments"},
+		{member: "Arguments", name: "arguments", aliases: true},
+		{member: "ARGUMENTS", name: "arguments", aliases: true},
+		{member: "argumentſ", name: "arguments", aliases: true},
+		{member: "argu-ments", name: "arguments", aliases: true},
+		{member: "arguments\x00", name: "arguments", aliases: true},
+		{member: "arguments\x00tail", name: "arguments", aliases: true},
+		{member: "meta", name: "_meta", aliases: true},
+		{member: "_Meta", name: "_meta", aliases: true},
+		{member: "uRİ", name: "uri", aliases: true},
+		{member: "taskıd", name: "taskId", aliases: true},
+		{member: "argument", name: "arguments"},
+		{member: "args", name: "arguments"},
+		{member: "x\x00arguments", name: "arguments"},
+		{member: "names", name: "name"},
+	}
+	for _, tt := range tests {
+		t.Run(strconv.Quote(tt.member)+"/"+tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.aliases, MemberNameAliases(tt.member, tt.name))
+		})
 	}
 }
 

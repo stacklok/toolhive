@@ -55,9 +55,17 @@ MCP parsing validates every POST in an MCP middleware chain, on any path and
 regardless of Content-Type. Missing or non-JSON media types do not bypass
 request-level controls. Malformed, trailing, batched, ambiguous, or mixed
 JSON-RPC envelopes are rejected before dispatch (HTTP 400; body-size failures
-remain 413). Valid client responses do not populate `ParsedMCPRequest`; their
-handling remains transport-specific. Authorization middleware still refuses
-POSTs without a parsed request, including client responses.
+remain 413). So is a request whose `params` spell a member the parser reads in
+another form that some decoders accept, such as `Arguments` or `argu-ments` for
+`arguments`: the policy would otherwise see no arguments while the backend
+reads them (see the parsing middleware in [middleware.md](middleware.md)).
+Two member names in one object that differ only by Turkish dotted or dotless i
+(`kır` and `kir`) are refused like a case variant, because Java and .NET
+upper-casing merge them, so such a pair can no longer both be keys in tool
+arguments or in an elicitation schema.
+Valid client responses do not populate `ParsedMCPRequest`; their handling
+remains transport-specific. Authorization middleware still refuses POSTs
+without a parsed request, including client responses.
 
 ### What authorization decides on
 
@@ -1543,7 +1551,8 @@ that decoded value. An integer the script passes, such as `amount=100`, is
 therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
 it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
 member names in one object that are equal ignoring letter case (`Path` and
-`path`), at any depth, is refused before authorization, as the HTTP path
+`path`, with `İ` and `ı` read as `i`), or a member name that contains
+`\u0000`, at any depth, is refused before authorization, as the HTTP path
 refuses such a request, and the script gets an error. A string that is not
 valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
 invalid byte with U+FFFD, so the policy and the backend both see the replaced

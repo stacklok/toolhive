@@ -421,6 +421,24 @@ func TestTokenHandler_Audit_Refusals(t *testing.T) {
 			},
 		},
 		{
+			// fosite refuses a Basic user name it cannot decode, and the
+			// event names the raw user name.
+			name: "HTTP Basic user name that does not decode",
+			run: func(_ *testing.T, h *Handler, _ *testStorageState) *httptest.ResponseRecorder {
+				return postToken(h, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"x"}},
+					withBasicAuth("bad%zzclient"))
+			},
+			wantType:   audit.EventTypeAuthServerTokenRefresh,
+			wantReason: "invalid_request",
+			wantStatus: http.StatusBadRequest,
+			wantSubjects: func(*testing.T, *testStorageState) map[string]any {
+				return map[string]any{
+					coreaudit.SubjectKeyPrincipalKind: string(coreaudit.PrincipalKindAnonymous),
+					coreaudit.SubjectKeyClientID:      "bad%zzclient",
+				}
+			},
+		},
+		{
 			// fosite authenticates the Basic client and ignores the form's
 			// client_id, so the event names the Basic client too.
 			name: "HTTP Basic credentials and a form client_id",

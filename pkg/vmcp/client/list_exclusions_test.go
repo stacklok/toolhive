@@ -197,6 +197,12 @@ func TestListCapabilities_ListExclusions(t *testing.T) {
 			name:       "all but tools",
 			exclusions: vmcp.ListExclusions{Prompts: true, Resources: true, ResourceTemplates: true},
 		},
+		{
+			// Only the handshake (initialize or server/discover) remains; listing
+			// must still succeed with an empty capability list.
+			name:       "all",
+			exclusions: vmcp.ListExclusions{Tools: true, Prompts: true, Resources: true, ResourceTemplates: true},
+		},
 	}
 
 	for _, be := range backends {
@@ -245,102 +251,104 @@ func TestListCapabilities_ListExclusions(t *testing.T) {
 	}
 }
 
-// TestAggregateCapabilities_ToolsExclusionAddsNoToolRoutes verifies that
-// excluding only Tools stops tools/list and leaves no tool routes for that
-// backend, while the backend's other kinds are still listed and routed.
-func TestAggregateCapabilities_ToolsExclusionAddsNoToolRoutes(t *testing.T) {
-	t.Parallel()
-
-	excludedURL, excludedCounter := startAllKindsLegacyBackend(t, "a_")
-	plainURL, plainCounter := startAllKindsLegacyBackend(t, "b_")
-
-	backends := []vmcp.Backend{
-		{
-			ID: "tools-excluded", Name: "tools-excluded", BaseURL: excludedURL, TransportType: "streamable-http",
-			HealthStatus:   vmcp.BackendHealthy,
-			ListExclusions: vmcp.ListExclusions{Tools: true},
-		},
-		{
-			ID: "plain", Name: "plain", BaseURL: plainURL, TransportType: "streamable-http",
-			HealthStatus: vmcp.BackendHealthy,
-		},
-	}
-
-	agg := aggregator.NewDefaultAggregator(newProbeClient(t), aggregator.NewPrefixConflictResolver(""), nil, nil)
-	result, err := agg.AggregateCapabilities(context.Background(), backends)
-	require.NoError(t, err)
-
-	assert.Zero(t, excludedCounter.count("tools/list"), "excluded backend must never receive tools/list")
-	assert.Equal(t, 1, plainCounter.count("tools/list"), "plain backend still receives tools/list")
-	for _, method := range []string{"prompts/list", "resources/list", "resources/templates/list"} {
-		assert.Equal(t, 1, excludedCounter.count(method), "tools-excluded backend still receives %s", method)
-	}
-
-	backendIDs := func(targets map[string]*vmcp.BackendTarget) []string {
-		ids := make([]string, 0, len(targets))
-		for _, target := range targets {
-			ids = append(ids, target.WorkloadID)
-		}
-		return ids
-	}
-	rt := result.RoutingTable
-	assert.NotContains(t, backendIDs(rt.Tools), "tools-excluded", "excluded Tools adds no tool routes")
-	assert.ElementsMatch(t, []string{"plain"}, backendIDs(rt.Tools), "only the plain backend routes tools")
-	assert.Contains(t, backendIDs(rt.Prompts), "tools-excluded", "prompts are still routed")
-	assert.Contains(t, backendIDs(rt.Resources), "tools-excluded", "resources are still routed")
-}
-
-// TestAggregateCapabilities_ListExclusionsArePerBackend verifies through real
-// backends that exclusions on one backend leave every other backend's listing
-// untouched, and that an excluded kind contributes neither descriptors nor
-// routes to the aggregated view.
+// TestAggregateCapabilities_ListExclusionsArePerBackend aggregates two real
+// backends, one with exclusions and one without. For each kind, it verifies
+// that the excluding backend never receives the excluded list request and adds
+// neither descriptors nor routes for that kind, while the other backend is
+// listed and routed in full.
 func TestAggregateCapabilities_ListExclusionsArePerBackend(t *testing.T) {
 	t.Parallel()
 
-	excludingURL, excludingCounter := startAllKindsLegacyBackend(t, "a_")
-	plainURL, plainCounter := startAllKindsLegacyBackend(t, "b_")
-
-	backends := []vmcp.Backend{
+	tests := []struct {
+		name       string
+		exclusions vmcp.ListExclusions
+	}{
+		{name: "tools", exclusions: vmcp.ListExclusions{Tools: true}},
+		{name: "prompts", exclusions: vmcp.ListExclusions{Prompts: true}},
+		{name: "resources", exclusions: vmcp.ListExclusions{Resources: true}},
+		{name: "resource templates", exclusions: vmcp.ListExclusions{ResourceTemplates: true}},
 		{
-			ID: "excluding", Name: "excluding", BaseURL: excludingURL, TransportType: "streamable-http",
-			HealthStatus:   vmcp.BackendHealthy,
-			ListExclusions: vmcp.ListExclusions{Prompts: true, Resources: true, ResourceTemplates: true},
-		},
-		{
-			ID: "plain", Name: "plain", BaseURL: plainURL, TransportType: "streamable-http",
-			HealthStatus: vmcp.BackendHealthy,
+			name:       "all but tools",
+			exclusions: vmcp.ListExclusions{Prompts: true, Resources: true, ResourceTemplates: true},
 		},
 	}
 
-	agg := aggregator.NewDefaultAggregator(newProbeClient(t), aggregator.NewPrefixConflictResolver(""), nil, nil)
-	result, err := agg.AggregateCapabilities(context.Background(), backends)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	for _, method := range []string{"prompts/list", "resources/list", "resources/templates/list"} {
-		assert.Zero(t, excludingCounter.count(method), "excluding backend must never receive %s", method)
-		assert.Equal(t, 1, plainCounter.count(method), "plain backend must still receive %s", method)
+			excludingURL, excludingCounter := startAllKindsLegacyBackend(t, "a_")
+			plainURL, plainCounter := startAllKindsLegacyBackend(t, "b_")
+
+			backends := []vmcp.Backend{
+				{
+					ID: "excluding", Name: "excluding", BaseURL: excludingURL, TransportType: "streamable-http",
+					HealthStatus: vmcp.BackendHealthy, ListExclusions: tt.exclusions,
+				},
+				{
+					ID: "plain", Name: "plain", BaseURL: plainURL, TransportType: "streamable-http",
+					HealthStatus: vmcp.BackendHealthy,
+				},
+			}
+
+			agg := aggregator.NewDefaultAggregator(newProbeClient(t), aggregator.NewPrefixConflictResolver(""), nil, nil)
+			result, err := agg.AggregateCapabilities(context.Background(), backends)
+			require.NoError(t, err)
+
+			excluded := excludedMethods(tt.exclusions)
+			for _, method := range listMethods {
+				assert.Equal(t, 1, plainCounter.count(method), "plain backend must receive %s", method)
+				if excluded[method] {
+					assert.Zero(t, excludingCounter.count(method), "excluding backend must never receive %s", method)
+				} else {
+					assert.Equal(t, 1, excludingCounter.count(method), "excluding backend must still receive %s", method)
+				}
+			}
+
+			wantIDs := func(isExcluded bool) []string {
+				if isExcluded {
+					return []string{"plain"}
+				}
+				return []string{"excluding", "plain"}
+			}
+			rt := result.RoutingTable
+			kinds := []struct {
+				name        string
+				excluded    bool
+				routes      []string
+				descriptors []string
+			}{
+				{"tools", tt.exclusions.Tools, routeBackendIDs(rt.Tools),
+					backendIDsOf(result.Tools, func(c vmcp.Tool) string { return c.BackendID })},
+				{"prompts", tt.exclusions.Prompts, routeBackendIDs(rt.Prompts),
+					backendIDsOf(result.Prompts, func(c vmcp.Prompt) string { return c.BackendID })},
+				{"resources", tt.exclusions.Resources, routeBackendIDs(rt.Resources),
+					backendIDsOf(result.Resources, func(c vmcp.Resource) string { return c.BackendID })},
+				{"resource templates", tt.exclusions.ResourceTemplates, routeBackendIDs(rt.ResourceTemplates),
+					backendIDsOf(result.ResourceTemplates, func(c vmcp.ResourceTemplate) string { return c.BackendID })},
+			}
+			for _, k := range kinds {
+				assert.ElementsMatch(t, wantIDs(k.excluded), k.routes, "%s routes", k.name)
+				assert.ElementsMatch(t, wantIDs(k.excluded), k.descriptors, "%s descriptors", k.name)
+			}
+		})
 	}
-	assert.Equal(t, 1, excludingCounter.count("tools/list"), "excluding backend still lists tools")
-	assert.Equal(t, 1, plainCounter.count("tools/list"), "plain backend lists tools")
+}
 
-	backendIDs := func(targets map[string]*vmcp.BackendTarget) []string {
-		ids := make([]string, 0, len(targets))
-		for _, target := range targets {
-			ids = append(ids, target.WorkloadID)
-		}
-		return ids
+// routeBackendIDs returns the backend ID of every route in a routing-table map.
+func routeBackendIDs(targets map[string]*vmcp.BackendTarget) []string {
+	ids := make([]string, 0, len(targets))
+	for _, target := range targets {
+		ids = append(ids, target.WorkloadID)
 	}
-	rt := result.RoutingTable
-	assert.ElementsMatch(t, []string{"excluding", "plain"}, backendIDs(rt.Tools), "both backends route tools")
-	assert.ElementsMatch(t, []string{"plain"}, backendIDs(rt.Prompts), "only the plain backend routes prompts")
-	assert.ElementsMatch(t, []string{"plain"}, backendIDs(rt.Resources), "only the plain backend routes resources")
-	assert.ElementsMatch(t, []string{"plain"}, backendIDs(rt.ResourceTemplates),
-		"only the plain backend routes resource templates")
+	return ids
+}
 
-	require.Len(t, result.Prompts, 1)
-	assert.Equal(t, "plain", result.Prompts[0].BackendID)
-	require.Len(t, result.Resources, 1)
-	assert.Equal(t, "plain", result.Resources[0].BackendID)
-	require.Len(t, result.ResourceTemplates, 1)
-	assert.Equal(t, "plain", result.ResourceTemplates[0].BackendID)
+// backendIDsOf returns the backend ID of every aggregated descriptor.
+func backendIDsOf[T any](items []T, backendID func(T) string) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, backendID(item))
+	}
+	return ids
 }

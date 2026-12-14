@@ -135,12 +135,14 @@ func TestNewListChangedNotificationHandler_DropsExcludedKinds(t *testing.T) {
 				Notification: mcpmcp.Notification{Method: tc.method},
 			})
 
+			// The handler invokes sink synchronously, so any dispatch has already
+			// happened by the time it returns.
 			select {
 			case kind := <-fired:
 				if !tc.wantFired {
 					t.Fatalf("sink must not fire for %q with exclusions %+v, fired with kind %q", tc.method, tc.exclusions, kind)
 				}
-			case <-time.After(50 * time.Millisecond):
+			default:
 				if tc.wantFired {
 					t.Fatalf("sink never fired for %q with exclusions %+v", tc.method, tc.exclusions)
 				}

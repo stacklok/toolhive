@@ -600,7 +600,9 @@ func NewHTTPConnector(registry vmcpauth.OutgoingAuthRegistry, opts ...HTTPConnec
 // c.Start, per the mcpcompat client's registration contract) that invokes sink
 // on notifications/tools/list_changed, notifications/resources/list_changed
 // (which also covers resource templates), and notifications/prompts/list_changed,
-// and log-only handles notifications/message. For the streamable-HTTP transport,
+// dropping those for kinds target.ListExclusions excludes (see
+// newListChangedNotificationHandler), and log-only handles
+// notifications/message. For the streamable-HTTP transport,
 // a non-nil sink also enables mcptransport.WithContinuousListening() — required
 // for the backend's asynchronous (outside any in-flight call) notifications to
 // reach this client at all — since some backends hang when a standalone GET
@@ -760,8 +762,9 @@ func createMCPClient(
 	// client in pkg/vmcp/client, and matches the mcpcompat client's own
 	// registration contract): the handler dispatches
 	// notifications/tools/list_changed, notifications/resources/list_changed,
-	// and notifications/prompts/list_changed to sink and logs
-	// notifications/message. Strictly gated on sink != nil so a nil-sink caller
+	// and notifications/prompts/list_changed to sink, except for kinds
+	// target.ListExclusions excludes (see newListChangedNotificationHandler),
+	// and logs notifications/message. Strictly gated on sink != nil so a nil-sink caller
 	// registers no handler at all — this function's behavior for that caller is
 	// unchanged.
 	if sink != nil {

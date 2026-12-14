@@ -307,6 +307,10 @@ authentication.
 - A persistent 2025-11-25 session lists the backend once, when the session
   opens. After you change a backend's exclusions, reconnect sessions that are
   already open to drop entries listed before the change.
+- A persistent 2025-11-25 session ignores `list_changed` notifications for
+  excluded kinds, so they do not trigger a resync. A
+  `notifications/resources/list_changed` covers both resources and resource
+  templates, so it is ignored only when both are excluded.
 - Aggregated capabilities are cached (30 seconds by default), so new requests
   can see the old view until the cache entry expires or
   `InvalidateCapabilityCache` is called.

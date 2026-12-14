@@ -55,9 +55,17 @@ MCP parsing validates every POST in an MCP middleware chain, on any path and
 regardless of Content-Type. Missing or non-JSON media types do not bypass
 request-level controls. Malformed, trailing, batched, ambiguous, or mixed
 JSON-RPC envelopes are rejected before dispatch (HTTP 400; body-size failures
-remain 413). Valid client responses do not populate `ParsedMCPRequest`; their
-handling remains transport-specific. Authorization middleware still refuses
-POSTs without a parsed request, including client responses.
+remain 413). So is a request whose `params` spell a member the parser reads in
+another form that some decoders accept, such as `Arguments` or `argu-ments` for
+`arguments`: the policy would otherwise see no arguments while the backend
+reads them (see the parsing middleware in [middleware.md](middleware.md)).
+Two member names in one object that differ only by Turkish dotted or dotless i
+(`kır` and `kir`) are refused like a case variant, because Java and .NET
+upper-casing merge them, so such a pair can no longer both be keys in tool
+arguments or in an elicitation schema.
+Valid client responses do not populate `ParsedMCPRequest`; their handling
+remains transport-specific. Authorization middleware still refuses POSTs
+without a parsed request, including client responses.
 
 ### What authorization decides on
 
@@ -1543,7 +1551,8 @@ that decoded value. An integer the script passes, such as `amount=100`, is
 therefore a decimal, and `context.arg_amount == decimal("100.0")` matches it as
 it matches `"amount": 100` sent over HTTP. A call whose arguments hold two
 member names in one object that are equal ignoring letter case (`Path` and
-`path`), at any depth, is refused before authorization, as the HTTP path
+`path`, with `İ` and `ı` read as `i`), or a member name that contains
+`\u0000`, at any depth, is refused before authorization, as the HTTP path
 refuses such a request, and the script gets an error. A string that is not
 valid UTF-8 is not refused, unlike over HTTP: JSON encoding replaces each
 invalid byte with U+FFFD, so the policy and the backend both see the replaced
@@ -1557,6 +1566,41 @@ to the backend, so it refuses such a request (see
 Pass large integer IDs from a script as strings. An integer
 beyond the 64-bit integer range is passed as a string, so a decimal method or
 `<` comparison on it is an evaluation error, and the request is denied.
+
+A call to a vMCP composite tool is authorized on the arguments its workflow
+runs with. Before the call is authorized, vMCP prepares the arguments against
+the composite tool's `parameters` schema:
+
+1. A string sent for a parameter whose `type` does not include `string` is
+   decoded as JSON, and the decoded value is used when it has one of the
+   declared types. For example, `"5"` becomes `5` for an `integer` parameter,
+   `"false"` becomes `false` for a `boolean` parameter, `"{\"a\":1}"` becomes
+   an object for an `object` parameter, and `"null"` becomes `null` for a
+   parameter whose `type` includes `null`. Clients built on language models
+   often send values this way. A parameter whose `type` includes `string` keeps
+   a string as sent, so a policy over it must handle the string form too.
+2. Every parameter declared with a `default` that the call omits, or sends as
+   `null` (including a `"null"` decoded in step 1), is set to that default. A
+   policy therefore sees `arg_<name>` with the default value, and
+   `context has arg_<name>` is true, as if the client had sent it.
+
+A policy sees every prepared number as a decimal, as it sees a number a client
+sends, including an integer default from a YAML configuration. Compare such
+arguments with `decimal(...)`.
+
+The policy decides on the prepared arguments, and the workflow runs with the
+same values. Then each argument the call sent must have the JSON type its
+parameter declares in `type` (one type name or a list of them). An `integer`
+parameter accepts a number with no fractional part, such as `5` or `5.0`. An
+argument that still has the wrong type, such as `0` for a `boolean`, `2.5` or
+`"2.5"` for an `integer`, or a number for a `string`, fails the call with an
+invalid-input error, and vMCP logs a warning that names the tool and the
+parameter. The type is checked after the policy allows the call, so a denied
+call gets the denial. A `null` the call sends is treated as an omitted
+argument and is not checked, whether or not a default replaces it. Only
+top-level arguments are prepared and checked, not the members of an object or
+the elements of an array, and a parameter with no `type` accepts any value
+unchanged. Defaults are not type-checked: they come from the configuration.
 
 A decimal holds at most four fractional digits and values up to about
 +/-922337203685477.5. A number within that range and with at most four
@@ -1592,8 +1636,10 @@ does not set `_present` (except one literally named `<name>_present`), so
 Use it only as a deny signal, never as a permit condition.
 
 A `forbid` guarded by `context has arg_x` is skipped for such a call, because
-`context has arg_x` is false. Do not use a `forbid` on an argument value as your
-only control. If a backend might coerce an array into a scalar (for example
+`context has arg_x` is false. It is also skipped when the call omits the
+argument, except for a composite tool parameter with a declared default, which
+a policy sees as sent (see above). Do not use a `forbid` on an argument value as
+your only control. If a backend might coerce an array into a scalar (for example
 `["rm"]` into `"rm"` or `[5000]` into 5000), add a rule that rejects non-scalar
 values:
 

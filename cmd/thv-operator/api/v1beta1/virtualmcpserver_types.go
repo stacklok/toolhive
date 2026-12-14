@@ -264,8 +264,10 @@ type OutgoingAuthConfig struct {
 	// +optional
 	Default *BackendAuthConfig `json:"default,omitempty"`
 
-	// Backends defines per-backend authentication overrides
-	// Works in all modes (discovered, inline)
+	// Backends defines per-backend authentication overrides, keyed by backend name.
+	// Works in all modes (discovered, inline). An externalAuthConfigRef entry wins
+	// over the auth the backend's workload references; a discovered entry keeps the
+	// workload's own auth.
 	// +optional
 	Backends map[string]BackendAuthConfig `json:"backends,omitempty"`
 }
@@ -532,6 +534,13 @@ const (
 	// ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration reports
 	// whether inline auth uses released legacy inbound grant fields.
 	ConditionTypeVirtualMCPServerDeprecatedInboundGrantConfiguration = "DeprecatedInboundGrantConfiguration"
+
+	// ConditionTypeVirtualMCPServerBackendNameConflict is an advisory condition set
+	// to True when objects of different kinds in the group share a name. Backend
+	// IDs are the bare object name, so only the first in the order MCPServer,
+	// MCPRemoteProxy, MCPServerEntry becomes a backend; the message names the
+	// skipped objects. The condition is removed once every name is unique.
+	ConditionTypeVirtualMCPServerBackendNameConflict = "BackendNameConflict"
 )
 
 // Condition reasons for VirtualMCPServer
@@ -598,6 +607,11 @@ const (
 
 	// ConditionReasonAuthServerConfigInvalid indicates the AuthServerConfig is invalid
 	ConditionReasonAuthServerConfigInvalid = "AuthServerConfigInvalid"
+
+	// ConditionReasonVirtualMCPServerBackendNameConflict indicates that a group
+	// member was skipped because an object of a higher-precedence kind in the
+	// group has the same name.
+	ConditionReasonVirtualMCPServerBackendNameConflict = "NameConflict"
 
 	// ConditionReasonVirtualMCPServerLegacyInboundGrantFields indicates that
 	// inline auth uses released legacy inbound grant fields.

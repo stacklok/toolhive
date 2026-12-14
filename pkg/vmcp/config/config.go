@@ -462,20 +462,28 @@ type OutgoingAuthConfig struct {
 	// Default is the default auth strategy for backends without explicit config.
 	Default *authtypes.BackendAuthStrategy `json:"default,omitempty" yaml:"default,omitempty"`
 
-	// Backends contains per-backend auth configuration.
+	// Backends contains per-backend auth configuration. An entry overrides the
+	// auth a backend's workload references in every source mode. With source
+	// "discovered", an entry of type "discovered" instead keeps the workload's own
+	// auth, and the backend is unauthenticated when the workload references none.
 	Backends map[string]*authtypes.BackendAuthStrategy `json:"backends,omitempty" yaml:"backends,omitempty"`
 }
 
 // ResolveForBackend returns the auth strategy for a given backend ID.
 // It checks for backend-specific config first, then falls back to default.
 // Returns nil if no authentication is configured.
+//
+// A backend entry of type authtypes.StrategyTypeDiscovered is a marker, not a
+// strategy, so it is never returned: ApplyToBackend resolves it against the
+// backend's discovered auth instead.
 func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.BackendAuthStrategy {
 	if c == nil {
 		return nil
 	}
 
 	// Check for backend-specific configuration
-	if strategy, exists := c.Backends[backendID]; exists && strategy != nil {
+	if strategy, exists := c.Backends[backendID]; exists && strategy != nil &&
+		strategy.Type != authtypes.StrategyTypeDiscovered {
 		return strategy
 	}
 
@@ -494,9 +502,16 @@ func (c *OutgoingAuthConfig) ResolveForBackend(backendID string) *authtypes.Back
 // backend watcher's reconciler (pkg/vmcp/k8s), so both paths resolve auth identically.
 //
 // Auth resolution logic:
-//   - "discovered" mode: keep discovered auth if the backend has any, otherwise fall
-//     back to config-based auth via ResolveForBackend (backend-specific entry, then
-//     Default, then no auth)
+//   - "discovered" mode, in order:
+//     1. an explicit Backends[backendName] entry wins over any discovered auth, so
+//     an administrator can narrow or replace the credential a workload references;
+//     the discovered AuthConfigRef is cleared because it no longer describes the
+//     auth in use
+//     2. otherwise the backend keeps the auth discovered from its workload, if any;
+//     a Backends entry of type "discovered" asks for exactly this
+//     3. a "discovered" entry on a workload that references no auth leaves the
+//     backend unauthenticated rather than inheriting Default
+//     4. otherwise Default applies, then no auth
 //   - "inline" mode (or ""): always use config-based auth, ignore discovered auth
 //   - unknown mode: default to config-based auth for safety
 //
@@ -506,33 +521,53 @@ func (c *OutgoingAuthConfig) ApplyToBackend(backend *vmcp.Backend, backendName s
 		return
 	}
 
-	// Determine if we should use discovered auth or config-based auth
-	var useDiscoveredAuth bool
 	switch c.Source {
 	case "discovered":
-		// In discovered mode, use auth discovered from MCPServer (if any exists)
-		// If no auth is discovered, fall back to config-based auth via ResolveForBackend
-		// which will use backend-specific config, then Default, then no auth
-		useDiscoveredAuth = backend.AuthConfig != nil
+		c.applyDiscoveredToBackend(backend, backendName)
 	case "inline", "":
 		// For inline mode or empty source, always use config-based auth
 		// Ignore any discovered auth from backends
-		useDiscoveredAuth = false
+		c.applyConfiguredToBackend(backend, backendName)
 	default:
 		// Unknown source mode - default to config-based auth for safety
 		slog.Warn("unknown auth source mode, defaulting to config-based auth", "source", c.Source)
-		useDiscoveredAuth = false
+		c.applyConfiguredToBackend(backend, backendName)
 	}
+}
 
-	if useDiscoveredAuth {
-		// Keep the auth discovered from MCPServer (already populated in backend)
-		slog.Debug("backend using discovered auth strategy", "backend", backendName, "strategy", backend.AuthConfig.Type)
-	} else {
-		// Use auth from config (inline mode)
-		if authConfig := c.ResolveForBackend(backendName); authConfig != nil {
-			backend.AuthConfig = authConfig
-			slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
-		}
+// applyDiscoveredToBackend implements the "discovered" branch of ApplyToBackend.
+func (c *OutgoingAuthConfig) applyDiscoveredToBackend(backend *vmcp.Backend, backendName string) {
+	entry, hasEntry := c.Backends[backendName]
+	hasEntry = hasEntry && entry != nil
+	defersToWorkload := hasEntry && entry.Type == authtypes.StrategyTypeDiscovered
+
+	switch {
+	case hasEntry && !defersToWorkload:
+		backend.AuthConfig = entry
+		backend.AuthConfigRef = ""
+		slog.Debug("backend using per-backend auth strategy from config",
+			"backend", backendName, "strategy", entry.Type)
+	case backend.AuthConfig != nil:
+		slog.Debug("backend using discovered auth strategy",
+			"backend", backendName, "strategy", backend.AuthConfig.Type)
+	case defersToWorkload:
+		backend.AuthConfig = &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeUnauthenticated}
+		slog.Debug("backend defers to workload auth but its workload references none",
+			"backend", backendName)
+	default:
+		c.applyConfiguredToBackend(backend, backendName)
+	}
+}
+
+// applyConfiguredToBackend sets the backend's auth from config (the backend
+// entry, then Default). It leaves the backend untouched when neither is set.
+// Replacing the auth also clears AuthConfigRef, which names the workload's
+// MCPExternalAuthConfig and would otherwise misreport the auth in use.
+func (c *OutgoingAuthConfig) applyConfiguredToBackend(backend *vmcp.Backend, backendName string) {
+	if authConfig := c.ResolveForBackend(backendName); authConfig != nil {
+		backend.AuthConfig = authConfig
+		backend.AuthConfigRef = ""
+		slog.Debug("backend configured with auth strategy from config", "backend", backendName, "strategy", authConfig.Type)
 	}
 }
 

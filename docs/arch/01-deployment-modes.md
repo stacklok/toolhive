@@ -236,14 +236,27 @@ rejects with HTTP 403:
   page on `attacker.example` that rebinds its name to the API's address is
   same-origin with the API, so its GETs carry no Origin header, but its Host
   header is still `attacker.example`. Accepted host names are `localhost`, any
-  IP literal, the `--host` value, and the host of each `--allowed-origins`
-  entry, compared case-insensitively with the port and one trailing dot
-  ignored. A request with no Host header at all (an HTTP/1.0 health check)
-  passes, since browsers always send one. A client that reaches the API through another DNS name (a compose or
-  Kubernetes service name with `--host 0.0.0.0`, or `host.docker.internal` from
-  a container on Docker Desktop) is rejected with a WARN log; if the API is
-  really served under that name, add it with
-  `--allowed-origins=http://<name>:<port>`.
+  loopback IP literal (`127.0.0.0/8` or `::1`, not the IPv4-mapped form
+  `::ffff:127.0.0.1`), the `--host` value, and the host of each
+  `--allowed-origins` entry, compared case-insensitively with the port and one
+  trailing dot ignored; IP literals are compared in canonical form. A request
+  with no Host header at all (an HTTP/1.0 health check) passes, since browsers
+  always send one. A client that reaches the API through another DNS name or a
+  non-loopback IP address (a compose or Kubernetes service name or a LAN
+  address with `--host 0.0.0.0`, or `host.docker.internal` from a container on
+  Docker Desktop) is rejected with a WARN log; if the API is really served
+  under that name or address, bind to it with `--host <address>` or add it
+  with `--allowed-origins=http://<name-or-address>:<port>`. On a
+  `--host 0.0.0.0` (or `::`) bind, only the exact spelling of `--host` is
+  admitted, so `Host: [::]:PORT` is rejected there.
+
+  The check also covers `/health`. A health checker that sends the target's IP
+  address as Host gets 403 when that address is not loopback, not the `--host`
+  value and not listed: a Kubernetes `httpGet` probe sends the pod IP, cloud
+  load-balancer target checks and Docker peers send the container or instance
+  IP. Since these addresses change, send a fixed Host instead: set the probe's
+  `httpHeaders` to `Host: localhost`, use a `tcpSocket` probe, or use an
+  HTTP/1.0 check that sends no Host.
 - **An Origin header not on the allowlist.** A loopback bind derives
   `http://localhost:PORT`, `http://127.0.0.1:PORT` and `http://[::1]:PORT`.
   `--allowed-origins` (repeatable) replaces that list, so on a loopback bind

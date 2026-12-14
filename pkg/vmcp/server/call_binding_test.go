@@ -517,12 +517,6 @@ func TestCallBinding_Mismatches(t *testing.T) {
 			body: toolCallBody(9, cbTool, `{"a":9007199254740993}`), reason: callbinding.ReasonInvalidArguments},
 		{name: "non-object arguments", entry: callEntry(cbServer, cbTool, argsHash(t, args)),
 			body: toolCallBody(9, cbTool, `[1]`), reason: callbinding.ReasonInvalidArguments},
-		{name: "arguments smuggled under a case variant", entry: callEntry(cbServer, cbTool, argsHash(t, `{}`)),
-			body:   `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"github_read","Arguments":{"a":1}}}`,
-			reason: callbinding.ReasonInvalidParams},
-		{name: "arguments smuggled under a long s", entry: callEntry(cbServer, cbTool, argsHash(t, `{}`)),
-			body:   `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"github_read","argumentſ":{"a":1}}}`,
-			reason: callbinding.ReasonInvalidParams},
 		{name: "unknown tool", entry: callEntry(cbServer, "nope", argsHash(t, args)),
 			body: toolCallBody(9, "nope", args), reason: callbinding.ReasonToolNotFound},
 		{name: "composite tool", entry: callEntry(cbServer, cbComposite, argsHash(t, args)),
@@ -539,6 +533,28 @@ func TestCallBinding_Mismatches(t *testing.T) {
 			// malformed entry is checked on the call too.
 			session := s.session(t, s.tokens.add("session", claimsFor("other-client", "session", nil)))
 			requireRefused(t, s.send(t, http.MethodPost, token, session, tc.body, nil), tc.reason, 9)
+			assert.Zero(t, s.fc.callToolCalls.Load())
+		})
+	}
+}
+
+// TestCallBinding_ArgumentsUnderAnotherSpelling checks that params naming the
+// arguments in a spelling a case-insensitive decoder still binds never reach
+// the call binding: request admission refuses them first, with the request id.
+// paramMembers refuses them too (TestCallBindingToolCallParams).
+func TestCallBinding_ArgumentsUnderAnotherSpelling(t *testing.T) {
+	t.Parallel()
+	for _, member := range []string{"Arguments", "argumentſ", "argu-ments"} {
+		t.Run(member, func(t *testing.T) {
+			t.Parallel()
+			s := newCallBindingTestServer(t, cbServerOptions{})
+			token := s.tokens.add("bound", claimsFor("other-client", "jti-1",
+				[]any{callEntry(cbServer, cbTool, argsHash(t, `{}`))}))
+			session := s.session(t, s.tokens.add("session", claimsFor("other-client", "session", nil)))
+			body := `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"github_read","` + member + `":{"a":1}}}`
+			resp := s.send(t, http.MethodPost, token, session, body, nil)
+			require.Equal(t, http.StatusBadRequest, resp.status, "body: %s", resp.body)
+			assert.JSONEq(t, `{"jsonrpc":"2.0","id":9,"error":{"code":-32600,"message":"Invalid Request"}}`, resp.body)
 			assert.Zero(t, s.fc.callToolCalls.Load())
 		})
 	}

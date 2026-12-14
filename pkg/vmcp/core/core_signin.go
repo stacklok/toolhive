@@ -92,7 +92,11 @@ func toolForAuthorization(
 
 // answerUnadvertised is CallTool's answer to name, which agg does not
 // advertise: noSignInPendingResult for the sign-in name of a backend that is no
-// longer pending, else vmcp.ErrNotFound.
+// longer pending, vmcp.ErrBackendUnavailable for a configured composite that is
+// withheld in this view (an unreachable step or an annotation contradiction),
+// else vmcp.ErrNotFound. A withheld composite's name never runs the backend
+// tool of the same name. A composite named like a sign-in tool never owns that
+// name (withoutReservedNames), so that name stays not found.
 func (c *coreVMCP) answerUnadvertised(
 	ctx context.Context, identity *auth.Identity, agg *aggregator.AggregatedCapabilities, name string,
 	args map[string]any,
@@ -102,6 +106,10 @@ func (c *coreVMCP) answerUnadvertised(
 	case err != nil:
 		return nil, err
 	case backendID == "":
+		_, configured := c.workflowDefs[name]
+		if configured && !slices.Contains(slices.Collect(maps.Values(agg.SignInNames)), name) {
+			return nil, fmt.Errorf("%w: composite tool %q cannot run now", vmcp.ErrBackendUnavailable, name)
+		}
 		return nil, fmt.Errorf("%w: tool %q", vmcp.ErrNotFound, name)
 	}
 	if err := requireNoSignInArgs(name, args); err != nil {

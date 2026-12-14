@@ -198,10 +198,13 @@ type RunConfig struct {
 	// IsolateNetwork indicates whether to isolate the network for the container
 	IsolateNetwork bool `json:"isolate_network,omitempty" yaml:"isolate_network,omitempty"`
 
-	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
-	// blocked by default in the egress proxy even when InsecureAllowAll is set.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// AllowDockerGateway permits outbound connections to Docker or Podman gateway
+	// addresses (all daemon bridge gateways, host.docker.internal,
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.

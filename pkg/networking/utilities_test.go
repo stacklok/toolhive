@@ -993,3 +993,47 @@ func TestIsNumericHost(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLoopbackHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{host: "localhost", want: true},
+		{host: "LocalHost:8080", want: true},
+		{host: "127.0.0.1", want: true},
+		{host: "127.0.0.1:8080", want: true},
+		{host: "127.255.0.9:1", want: true},
+		{host: "::1", want: true},
+		{host: "[::1]", want: true},
+		{host: "[::1]:8080", want: true},
+		{host: "[0:0::1]:8080", want: true},
+
+		// IPv4-mapped IPv6 forms of 127.0.0.1 are not loopback hosts.
+		{host: "::ffff:127.0.0.1", want: false},
+		{host: "[::ffff:127.0.0.1]:8080", want: false},
+		{host: "[::ffff:7f00:1]", want: false},
+		// Zoned literals are not accepted either.
+		{host: "[::1%25lo0]:8080", want: false},
+		{host: "::1%lo0", want: false},
+
+		{host: "", want: false},
+		{host: "0.0.0.0:8080", want: false},
+		{host: "[::]:8080", want: false},
+		{host: "192.168.1.10:8080", want: false},
+		{host: "[fd00::1]:8080", want: false},
+		{host: "localhost.example.com", want: false},
+		{host: "127.0.0.1.example.com", want: false},
+		{host: "127.1", want: false},
+		{host: "0x7f000001", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.host, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, IsLoopbackHost(tc.host))
+		})
+	}
+}

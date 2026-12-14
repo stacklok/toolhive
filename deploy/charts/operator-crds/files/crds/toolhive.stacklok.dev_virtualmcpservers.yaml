@@ -4916,7 +4916,11 @@ spec:
                           required:
                           - type
                           type: object
-                        description: Backends contains per-backend auth configuration.
+                        description: |-
+                          Backends contains per-backend auth configuration. An entry overrides the
+                          auth a backend's workload references in every source mode. With source
+                          "discovered", an entry of type "discovered" instead keeps the workload's own
+                          auth, and the backend is unauthenticated when the workload references none.
                         type: object
                       default:
                         description: Default is the default auth strategy for backends
@@ -5952,8 +5956,10 @@ spec:
                       - type
                       type: object
                     description: |-
-                      Backends defines per-backend authentication overrides
-                      Works in all modes (discovered, inline)
+                      Backends defines per-backend authentication overrides, keyed by backend name.
+                      Works in all modes (discovered, inline). An externalAuthConfigRef entry wins
+                      over the auth the backend's workload references; a discovered entry keeps the
+                      workload's own auth.
                     type: object
                   default:
                     description: Default defines default behavior for backends without
@@ -6295,8 +6301,10 @@ spec:
                     This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.DiscoveredBackends).
                   properties:
                     authConfigRef:
-                      description: AuthConfigRef is the name of the discovered MCPExternalAuthConfig
-                        (if any)
+                      description: |-
+                        AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+                        workload references, when that is the auth in use. It is empty when
+                        outgoingAuth config (a backends entry or the default) supplies the auth.
                       type: string
                     authType:
                       description: AuthType is the type of authentication configured
@@ -6458,8 +6466,10 @@ spec:
                         This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.DiscoveredBackends).
                       properties:
                         authConfigRef:
-                          description: AuthConfigRef is the name of the discovered
-                            MCPExternalAuthConfig (if any)
+                          description: |-
+                            AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+                            workload references, when that is the auth in use. It is empty when
+                            outgoingAuth config (a backends entry or the default) supplies the auth.
                           type: string
                         authType:
                           description: AuthType is the type of authentication configured
@@ -11437,7 +11447,11 @@ spec:
                           required:
                           - type
                           type: object
-                        description: Backends contains per-backend auth configuration.
+                        description: |-
+                          Backends contains per-backend auth configuration. An entry overrides the
+                          auth a backend's workload references in every source mode. With source
+                          "discovered", an entry of type "discovered" instead keeps the workload's own
+                          auth, and the backend is unauthenticated when the workload references none.
                         type: object
                       default:
                         description: Default is the default auth strategy for backends
@@ -12473,8 +12487,10 @@ spec:
                       - type
                       type: object
                     description: |-
-                      Backends defines per-backend authentication overrides
-                      Works in all modes (discovered, inline)
+                      Backends defines per-backend authentication overrides, keyed by backend name.
+                      Works in all modes (discovered, inline). An externalAuthConfigRef entry wins
+                      over the auth the backend's workload references; a discovered entry keeps the
+                      workload's own auth.
                     type: object
                   default:
                     description: Default defines default behavior for backends without
@@ -12816,8 +12832,10 @@ spec:
                     This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.DiscoveredBackends).
                   properties:
                     authConfigRef:
-                      description: AuthConfigRef is the name of the discovered MCPExternalAuthConfig
-                        (if any)
+                      description: |-
+                        AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+                        workload references, when that is the auth in use. It is empty when
+                        outgoingAuth config (a backends entry or the default) supplies the auth.
                       type: string
                     authType:
                       description: AuthType is the type of authentication configured
@@ -12979,8 +12997,10 @@ spec:
                         This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.DiscoveredBackends).
                       properties:
                         authConfigRef:
-                          description: AuthConfigRef is the name of the discovered
-                            MCPExternalAuthConfig (if any)
+                          description: |-
+                            AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+                            workload references, when that is the auth in use. It is empty when
+                            outgoingAuth config (a backends entry or the default) supplies the auth.
                           type: string
                         authType:
                           description: AuthType is the type of authentication configured

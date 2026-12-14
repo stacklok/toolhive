@@ -296,15 +296,14 @@ func WithRevisionLookup(lookup func(workloadID string) (mcpparser.Revision, bool
 // session init (MakeSessionWithID and RestoreSession). Mirrors WithRevisionLookup
 // / WithRequestTimeoutResolver: the resolver receives a backend workload ID and
 // returns the net.Dialer.Control hook to install for that backend, or nil to
-// leave it on http.DefaultTransport.
+// leave it on the shared backend transport.
 //
 // The returned hook fires after DNS resolution and before the TCP handshake,
 // receiving the resolved peer IP — so it can enforce a per-backend dial policy
 // (e.g. refuse dials into private ranges to blunt SSRF / DNS-rebinding) on
 // backend endpoints that may be operator- or attacker-influenceable. A nil
 // resolver (the default), or a resolver that returns nil for a given workload,
-// leaves that backend's transport on http.DefaultTransport — byte-for-byte
-// unchanged from the no-hook path.
+// leaves that backend on the shared backend transport, with no hook.
 //
 // It is the session-factory counterpart to pkg/vmcp/client.WithDialControl,
 // which guards the aggregation and tool-call paths; without this option those

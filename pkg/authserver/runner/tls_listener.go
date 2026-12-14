@@ -25,6 +25,22 @@ const (
 	listenerReadTimeout       = 30 * time.Second
 	listenerWriteTimeout      = 30 * time.Second
 	listenerIdleTimeout       = 60 * time.Second
+
+	// maxClientCertificates is the longest client chain the listener keeps:
+	// the leaf plus three intermediates. It matches
+	// maxClientCertificateChainLength in pkg/authserver/server, which the
+	// SPIFFE X.509 client-authentication strategy applies to each request;
+	// change the two together.
+	maxClientCertificates = 4
+	// maxClientCertificateBytes bounds the DER size of the whole client chain.
+	// SVID chains are a few KiB.
+	maxClientCertificateBytes = 32 * 1024
+	// maxClientCertURIs is the most URI SANs any certificate in a client
+	// chain may carry. crypto/tls parses the SANs of every certificate the
+	// client sends, and URI SANs cost the most memory per byte of DER. An
+	// X509-SVID carries exactly one, and a SPIRE CA certificate at most one
+	// (the trust domain ID).
+	maxClientCertURIs = 1
 )
 
 type tlsKeyPairCache struct {
@@ -92,8 +108,26 @@ func newTLSListenerWithCache(
 			}
 			// Installed only when client certificates are requested, so a
 			// listener that never asks for one does not log a misleading
-			// "no certificate". The closure binds the remote address, which
+			// "no certificate". The closures bind the remote address, which
 			// the connection state does not carry.
+			//
+			// A chain outside the limits fails the handshake, so the
+			// connection does not keep it. The check runs in
+			// VerifyPeerCertificate because crypto/tls calls it as soon as
+			// it has parsed the chain, on every TLS version. On TLS 1.2,
+			// VerifyConnection runs only after the client's next handshake
+			// message arrives, so a client that sent its chain and nothing
+			// more would keep it until the handshake timeout. A resumed
+			// session skips VerifyPeerCertificate; its chain was checked
+			// when the session was first established.
+			clone.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if err := checkClientCertificateLimits(rawCerts); err != nil {
+					slog.Warn("auth server TLS listener refused client certificate chain",
+						"remote_addr", remoteAddr, "error", err)
+					return err
+				}
+				return nil
+			}
 			clone.VerifyConnection = func(state tls.ConnectionState) error {
 				logClientCertificate(state, remoteAddr, hintCAs)
 				return nil
@@ -155,6 +189,38 @@ func (l *tlsListener) shutdown(ctx context.Context) error {
 		}
 	}
 	return err
+}
+
+// checkClientCertificateLimits refuses a client chain with more than
+// maxClientCertificates certificates, more than maxClientCertificateBytes of
+// DER in total, or a certificate with more than maxClientCertURIs URI SANs.
+// No realistic X509-SVID chain is refused.
+//
+// It takes the DER certificates because VerifyPeerCertificate is not given
+// the parsed ones when the listener does not verify the chain. The count and
+// size are checked first, so at most maxClientCertificateBytes are parsed
+// again for the URI SAN check.
+func checkClientCertificateLimits(rawCerts [][]byte) error {
+	if len(rawCerts) > maxClientCertificates {
+		return fmt.Errorf("client certificate chain has %d certificates, more than %d", len(rawCerts), maxClientCertificates)
+	}
+	total := 0
+	for _, raw := range rawCerts {
+		total += len(raw)
+	}
+	if total > maxClientCertificateBytes {
+		return fmt.Errorf("client certificate chain is %d bytes, more than %d", total, maxClientCertificateBytes)
+	}
+	for _, raw := range rawCerts {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return fmt.Errorf("parse client certificate: %w", err)
+		}
+		if len(cert.URIs) > maxClientCertURIs {
+			return fmt.Errorf("client certificate has %d URI SANs, more than %d", len(cert.URIs), maxClientCertURIs)
+		}
+	}
+	return nil
 }
 
 // logClientCertificate records, at debug level, which client certificate (if

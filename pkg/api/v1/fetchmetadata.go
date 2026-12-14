@@ -18,19 +18,33 @@ import (
 //
 // GET needs its own check: a cross-site <img> or link navigation carries no
 // Origin header, so the API's Origin middleware lets it through, and
-// enforceJSONContentType only covers requests that carry a body. Sec-Fetch-Site
-// is set by the browser on every request, including those, and a page cannot
-// forge or remove it.
+// enforceJSONContentType only covers requests that carry a body. Browsers add
+// Sec-Fetch-Site, including on those requests, but only when the request URL is
+// potentially trustworthy: HTTPS, "localhost", or a loopback IP literal
+// (127.0.0.0/8, ::1). A page cannot forge or remove the header. A plain-HTTP
+// request to any other host, such as a LAN address, 0.0.0.0 or the IPv4-mapped
+// [::ffff:127.0.0.1], carries no Sec-Fetch-Site at all and falls into the
+// "no header" case below.
 //
 // Allowed: no header (every non-browser client: the CLI, ToolHive Studio's
-// main process, curl, SDKs), "same-origin" (a page served by this API, such as
-// the Swagger UI) and "none" (a URL the user typed or bookmarked). Refused with
-// 403: "cross-site", "same-site" (a site ignores the port, so a page on another
-// localhost port is same-site) and any unknown value.
+// main process, curl, SDKs), "same-origin" and "none" (a URL the user typed or
+// bookmarked). Refused with 403: "cross-site", "same-site" (a site ignores the
+// port, so a page on another localhost port is same-site) and any unknown value.
 //
-// What this does NOT solve: browsers that predate fetch metadata (Safari
-// before 16.4, Firefox before 90) send neither the header nor Origin on these
-// requests, and are not refused here.
+// This check depends on the API's Host check (hostGuard in pkg/api), which runs
+// first. By default it admits only "localhost" and loopback IP literals that
+// are not IPv4-mapped, which are exactly the plain-HTTP names a browser sends
+// Sec-Fetch-Site to. It also means "same-origin", which only says the page's
+// scheme, host and port match the request URL, refers to a page this API
+// served, such as the Swagger UI.
+//
+// What this does NOT solve:
+//   - Browsers that predate fetch metadata (Safari before 16.4, Firefox before
+//     90) send neither the header nor Origin on these requests, and are not
+//     refused here.
+//   - A plain-HTTP name the operator admits with --host or --allowed-origins
+//     (a LAN address, 0.0.0.0, a DNS name) gets no Sec-Fetch-Site, so a
+//     cross-site GET to the API under that name is not refused here.
 func rejectCrossSiteFetch(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		site := r.Header.Get("Sec-Fetch-Site")

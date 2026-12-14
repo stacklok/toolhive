@@ -1185,8 +1185,52 @@ func (r *backendRecovery) replay(req *http.Request, origBody []byte, backendSID,
 // modifyResponse modifies HTTP responses based on transport-specific requirements.
 // Delegates to the appropriate ResponseProcessor based on transport type.
 func (p *TransparentProxy) modifyResponse(resp *http.Response) error {
+	dropBackendChallenge(resp, p.authInfoHandler != nil)
 	return p.responseProcessor.ProcessResponse(resp)
 }
+
+// dropBackendChallenge removes the backend's WWW-Authenticate header from the
+// final response, and its trailer, when the proxy authenticates clients itself.
+// The proxy then is the protected resource the client signs in to: it issues
+// its own challenge and serves its own protected resource metadata. A backend
+// challenge would name another resource or authorization server, and a client
+// that follows it would sign in there with the proxy's identity provider.
+//
+// proxyAuthenticatesClients is authInfoHandler != nil, which holds for OIDC
+// validation with the Authorization header. OIDC with tokenHeader leaves
+// authInfoHandler nil, and CreateMiddleware allows tokenHeader only for vMCP,
+// so it never reaches this proxy; if that changes, this check must change too.
+//
+// A backend 401 must still carry a challenge (RFC 9110 §15.5.2), and MCP
+// clients read the resource metadata URL from it, so on a 401 the proxy sets
+// the challenge of the token validator that admitted the request, as the
+// validator does when it refuses an unusable upstream token. Other statuses,
+// 403 included, go out without a challenge. Without client authentication the
+// backend's challenge is the only one and is passed through.
+func dropBackendChallenge(resp *http.Response, proxyAuthenticatesClients bool) {
+	if !proxyAuthenticatesClients || resp == nil {
+		return
+	}
+	resp.Header.Del("WWW-Authenticate")
+	resp.Trailer.Del("WWW-Authenticate")
+	if resp.StatusCode != http.StatusUnauthorized {
+		return
+	}
+	if resp.Request == nil {
+		return
+	}
+	challenge, ok := auth.BearerChallengeFromContext(resp.Request.Context())
+	if !ok {
+		slog.Debug("backend answered 401 and no token validator challenge is on the request; sending none",
+			"status", resp.StatusCode)
+		return
+	}
+	resp.Header.Set("WWW-Authenticate", challenge.Header(auth.OAuthErrInvalidToken, backendRefusalDescription))
+}
+
+// backendRefusalDescription is the error_description of the challenge the proxy sets
+// on a backend 401.
+const backendRefusalDescription = "the MCP server refused the request"
 
 // setXForwardedHeaders populates the standard X-Forwarded-* headers on the
 // outbound request. For remote upstreams X-Forwarded-Host is removed: a

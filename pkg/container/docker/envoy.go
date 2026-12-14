@@ -1115,7 +1115,7 @@ func buildIngressCluster(spec proxySpec) envoyCluster {
 }
 
 // writeEnvoyBootstrap marshals b to JSON and writes it with
-// writeIngressConfig, since it holds the deployment's ingress token. The file
+// writeProxyFile, since it holds the deployment's ingress token. The file
 // must outlive this call, because the Envoy container bind-mounts it
 // read-only; the caller removes it if setup fails afterward.
 func writeEnvoyBootstrap(b envoyBootstrap) (string, error) {
@@ -1123,7 +1123,7 @@ func writeEnvoyBootstrap(b envoyBootstrap) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal envoy bootstrap: %w", err)
 	}
-	return writeIngressConfig("envoy.json", string(data))
+	return writeProxyFile("envoy.json", string(data))
 }
 
 // ── envoyProxy ────────────────────────────────────────────────────────────────
@@ -1200,7 +1200,7 @@ func (e *envoyProxy) SetupIngress(ctx context.Context, spec proxySpec, _ egressR
 	success := false
 	defer func() {
 		if !success {
-			removeIngressConfig(configPath)
+			removeProxyFile(configPath)
 		}
 	}()
 

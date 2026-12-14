@@ -727,7 +727,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `source` _string_ | Source defines how to discover backend auth: "inline", "discovered"<br />- inline: Explicit configuration in OutgoingAuth<br />- discovered: Auto-discover from backend MCPServer, MCPRemoteProxy, and<br />  MCPServerEntry externalAuthConfigRef fields (Kubernetes only) |  |  |
 | `default` _[auth.types.BackendAuthStrategy](#authtypesbackendauthstrategy)_ | Default is the default auth strategy for backends without explicit config. |  |  |
-| `backends` _object (keys:string, values:[auth.types.BackendAuthStrategy](#authtypesbackendauthstrategy))_ | Backends contains per-backend auth configuration. |  |  |
+| `backends` _object (keys:string, values:[auth.types.BackendAuthStrategy](#authtypesbackendauthstrategy))_ | Backends contains per-backend auth configuration. An entry overrides the<br />auth a backend's workload references in every source mode. With source<br />"discovered", an entry of type "discovered" instead keeps the workload's own<br />auth, and the backend is unauthenticated when the workload references none. |  |  |
 
 
 #### vmcp.config.OutputConfig
@@ -4101,7 +4101,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `source` _string_ | Source defines how backend authentication configurations are determined<br />- discovered: Automatically discover from backend MCPServer, MCPRemoteProxy,<br />  and MCPServerEntry externalAuthConfigRef fields<br />- inline: Explicit per-backend configuration in VirtualMCPServer | discovered | Enum: [discovered inline] <br />Optional: \{\} <br /> |
 | `default` _[api.v1beta1.BackendAuthConfig](#apiv1beta1backendauthconfig)_ | Default defines default behavior for backends without explicit auth config |  | Optional: \{\} <br /> |
-| `backends` _object (keys:string, values:[api.v1beta1.BackendAuthConfig](#apiv1beta1backendauthconfig))_ | Backends defines per-backend authentication overrides<br />Works in all modes (discovered, inline) |  | Optional: \{\} <br /> |
+| `backends` _object (keys:string, values:[api.v1beta1.BackendAuthConfig](#apiv1beta1backendauthconfig))_ | Backends defines per-backend authentication overrides, keyed by backend name.<br />Works in all modes (discovered, inline). An externalAuthConfigRef entry wins<br />over the auth the backend's workload references; a discovered entry keeps the<br />workload's own auth. |  | Optional: \{\} <br /> |
 
 
 #### api.v1beta1.PermissionProfileRef
@@ -5495,7 +5495,7 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `name` _string_ | Name is the name of the backend MCPServer |  |  |
 | `url` _string_ | URL is the URL of the backend MCPServer |  | Optional: \{\} <br /> |
 | `status` _string_ | Status is the current status of the backend (ready, degraded, unavailable, unauthenticated, unknown).<br />Use BackendHealthStatus.ToCRDStatus() to populate this field. |  | Optional: \{\} <br /> |
-| `authConfigRef` _string_ | AuthConfigRef is the name of the discovered MCPExternalAuthConfig (if any) |  | Optional: \{\} <br /> |
+| `authConfigRef` _string_ | AuthConfigRef is the name of the MCPExternalAuthConfig the backend's<br />workload references, when that is the auth in use. It is empty when<br />outgoingAuth config (a backends entry or the default) supplies the auth. |  | Optional: \{\} <br /> |
 | `authType` _string_ | AuthType is the type of authentication configured |  | Optional: \{\} <br /> |
 | `lastHealthCheck` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | LastHealthCheck is the timestamp of the last health check |  | Optional: \{\} <br /> |
 | `message` _string_ | Message provides additional information about the backend status |  | Optional: \{\} <br /> |
@@ -5503,6 +5503,8 @@ This type is shared with the Kubernetes operator CRD (VirtualMCPServer.Status.Di
 | `circuitLastChanged` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#time-v1-meta)_ | CircuitLastChanged is the timestamp when the circuit breaker state last changed.<br />Empty when circuit breaker is disabled or has never changed state. |  | Optional: \{\} <br /> |
 | `consecutiveFailures` _integer_ | ConsecutiveFailures is the current count of consecutive health check failures.<br />Resets to 0 when the backend becomes healthy again. |  | Optional: \{\} <br /> |
 | `mcpRevision` _string_ | MCPRevision is the backend's negotiated MCP protocol revision<br />("2026-07-28" or "2025-11-25"). Empty when the backend has not been probed. |  | Optional: \{\} <br /> |
+
+
 
 
 

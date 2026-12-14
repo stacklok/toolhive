@@ -250,31 +250,33 @@ func TestHandler_AcceptsClientResponsePost(t *testing.T) {
 		callDone <- callOutcome{result: result, err: err}
 	}()
 
-	var responsePost responsePostObservation
-	select {
-	case responsePost = <-observed:
-	case outcome := <-callDone:
-		t.Fatalf(
-			"tool call finished before client response POST: result=%v error=%v",
-			outcome.result,
-			outcome.err,
-		)
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for client response POST: %v", ctx.Err())
+	// The server completes the tool call as soon as it receives the response POST,
+	// which can be before the 202 reaches the client's RoundTripper, so the two
+	// events arrive in either order. Collect both.
+	var (
+		responsePost responsePostObservation
+		outcome      callOutcome
+		gotPost      bool
+		gotOutcome   bool
+	)
+	for !gotPost || !gotOutcome {
+		select {
+		case responsePost = <-observed:
+			gotPost = true
+			require.NoError(t, responsePost.readErr)
+			if responsePost.statusCode != http.StatusAccepted {
+				cancel()
+			}
+			assert.Equal(t, http.StatusAccepted, responsePost.statusCode)
+			assert.Empty(t, responsePost.body)
+		case outcome = <-callDone:
+			gotOutcome = true
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for client response POST (seen=%t) and tool call (done=%t): %v",
+				gotPost, gotOutcome, ctx.Err())
+		}
 	}
-	require.NoError(t, responsePost.readErr)
-	if responsePost.statusCode != http.StatusAccepted {
-		cancel()
-	}
-	assert.Equal(t, http.StatusAccepted, responsePost.statusCode)
-	assert.Empty(t, responsePost.body)
 
-	var outcome callOutcome
-	select {
-	case outcome = <-callDone:
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for tool call after client response POST: %v", ctx.Err())
-	}
 	require.NoError(t, outcome.err)
 	require.NotNil(t, outcome.result)
 	require.False(t, outcome.result.IsError)

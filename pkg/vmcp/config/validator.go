@@ -253,6 +253,16 @@ func (v *DefaultValidator) validateOutgoingAuth(auth *OutgoingAuthConfig) error 
 
 	// Validate per-backend strategies
 	for backendName, strategy := range auth.Backends {
+		// The discovered marker defers to the backend workload's own auth, which
+		// only exists when backends are discovered from Kubernetes. It is accepted
+		// per backend in that mode and nowhere else (never as the default).
+		if strategy != nil && strategy.Type == authtypes.StrategyTypeDiscovered {
+			if auth.Source != "discovered" {
+				return fmt.Errorf("outgoingAuth.backends.%s: type %q requires outgoingAuth.source \"discovered\"",
+					backendName, authtypes.StrategyTypeDiscovered)
+			}
+			continue
+		}
 		if err := v.validateBackendAuthStrategy(backendName, strategy); err != nil {
 			return fmt.Errorf("outgoingAuth.backends.%s: %w", backendName, err)
 		}

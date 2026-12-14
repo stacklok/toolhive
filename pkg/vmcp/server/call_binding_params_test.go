@@ -36,6 +36,7 @@ func TestCallBindingToolCallParams(t *testing.T) {
 		{name: "meta without underscore", params: `{"name":"t","meta":{}}`, ambiguous: true},
 		{name: "capitalized meta", params: `{"name":"t","_Meta":{}}`, ambiguous: true},
 		{name: "arguments with a dash", params: `{"name":"t","argu-ments":{}}`, ambiguous: true},
+		{name: "NUL-suffixed arguments", params: `{"name":"t","arguments\u0000":{"a":1}}`, ambiguous: true},
 		{name: "non-string name", params: `{"name":1}`, ambiguous: true},
 		{name: "duplicate member", params: `{"name":"t","name":"u"}`, ambiguous: true},
 		{name: "array params", params: `["t"]`, ambiguous: true},

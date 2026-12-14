@@ -126,6 +126,13 @@ graph LR
 3. **Resolve** - Handle naming conflicts using configured strategy
 4. **Merge** - Create unified routing table mapping names to backends
 
+An embedder can stop the query stage from listing some kinds for one backend by
+setting `vmcp.Backend.ListExclusions`. The backend client checks it before
+sending each list request (`pkg/vmcp/client`), and so do persistent session
+initialization (`pkg/vmcp/session/internal/backend`) and the health probe. An
+excluded kind is never requested and adds no routes. See
+[Per-backend list exclusions](vmcp-library.md#per-backend-list-exclusions).
+
 ### Backends the user has not connected
 
 On a delegated request, the query stage reads the user's credential for the
@@ -327,6 +334,28 @@ backend in a tool-name collision is listed, the first in priority order wins and
 losers are dropped. If any conflicting backend is unlisted, **all** candidates
 in that collision are dropped from both advertising and routing, with no prefix
 fallback, and the collision is logged at `ERROR`.
+
+A configured composite tool owns its name, whatever the strategy: a backend tool
+with the same advertised name (compared after conflict resolution and tool
+overrides) is never served under it. The rule is fixed by configuration. It does
+not depend on the caller, on admission, or on backend health. The core leaves the
+backend tool out of `tools/list`, the per-backend list answer and the backend
+visibility check. A call to the name runs the composite when it is served. While
+it is withheld (a step is unreachable, or its annotations contradict the
+guardrail), the call is refused as unavailable (`vmcp.ErrBackendUnavailable`; on
+the session path the SDK answers the unlisted name as not found) and never runs
+the backend tool. The backend tool stays in the routing table, so a composite step
+can still call it. Each hidden tool is logged at `WARN` once per process per tool
+name and backend.
+
+The trade-off is accepted: a caller whose policy allows the backend tool but
+refuses the composite (composites carry no backend, so backend-scoped permits
+refuse them) gets neither tool under that name. The operator chose the name by
+configuring the composite, and the `WARN` names the backend tool it hides. To keep
+both tools, rename one: give the backend tool a tool override in the aggregation
+config, or rename the composite. Before this change, any such collision made the
+core omit every composite tool. A sign-in tool keeps its reserved name; a
+composite with that name is withheld instead.
 
 The three strategies above cover **tools**. Resources, resource templates, and
 prompts are resolved separately (`aggregator/capability_conflicts.go`), with
@@ -592,8 +621,10 @@ same call sent over HTTP would be: every number is a float64, which Cedar reads 
 decimal (a script integer would otherwise be a Long, which never equals the
 `decimal("...")` a policy compares a JSON number with). Like the HTTP parser, and with
 the same checker (`pkg/mcp.HasAmbiguousJSONMembers`), the decorator refuses two member
-names in one object, at any depth, that are equal ignoring letter case, which Cedar and a
-case-insensitive backend could each read differently. It refuses a value with no JSON
+names in one object, at any depth, that a lenient decoder may read as one name (equal
+ignoring letter case, with `İ` and `ı` read as `i`), and any member name that contains
+`\u0000`, which Cedar and a lenient backend could each read differently. Names in one
+object that differ only by `_` or `-` reach the backend as written. It refuses a value with no JSON
 form (NaN, infinities) too. This covers direct tool functions, `call_tool`, and values
 from the `data` argument alike, since all of them reach the decorator through the same
 binding. A refused call fails in the script with an error, and the tool is not called.
@@ -1113,7 +1144,7 @@ Beyond tools, vMCP aggregates and serves the full complement of MCP capabilities
 |------------|---------|-------|
 | Tools (`tools/list`, `tools/call`) | Yes | Aggregated, conflict-resolved, admission-filtered; a backend's asynchronous `notifications/tools/list_changed` is propagated to already-registered sessions — see below |
 | Resources (`resources/list`, `resources/read`) | Yes | Admission-filtered per identity; a backend's asynchronous `notifications/resources/list_changed` propagates ADDITIONS (not removals) to already-registered sessions — see below |
-| Resource templates (`resources/templates/list`) | Yes | Templated reads route through the same `ReadResource` path; an expanded URI longer than 2048 bytes is not template-matched and returns not found, while exact concrete-resource and exact template-string matches work at any length; covered by the same `notifications/resources/list_changed` propagation as resources (MCP 2025-11-25 has no separate wire method for template changes) |
+| Resource templates (`resources/templates/list`) | Yes | Templated reads route through the same `ReadResource` path; vMCP keeps at most 1,000 templates from each backend and ignores the rest with a `WARN` naming the backend; an expanded URI longer than 2048 bytes is not template-matched and returns not found, while exact concrete-resource and exact template-string matches work at any length; covered by the same `notifications/resources/list_changed` propagation as resources (MCP 2025-11-25 has no separate wire method for template changes) |
 | Prompts (`prompts/list`, `prompts/get`) | Yes | Served per-session; a backend's asynchronous `notifications/prompts/list_changed` propagates ADDITIONS (not removals) to already-registered sessions — see below |
 | Completions (`completion/complete`) | Yes | A `ref/prompt` routes via the prompts table; a `ref/resource` carries the URI-template string per the spec and routes via the resource-templates table (exact template-string key, with exact-resource and template-expansion fallbacks). A URI over 2048 bytes that does not exactly match a concrete resource or template string returns an empty result, indistinguishable from no candidates; exact matches still route at any length. Admission denial returns an error, including for a `ref/resource` that is empty or contains a space or control character |
 | Resource subscriptions (`resources/subscribe`, `resources/unsubscribe`) | Ack-level only | Legacy edge. vMCP accepts and records the subscription (after session-binding and resource-admission checks) but does **not** yet forward backend `notifications/resources/updated`. A URI over 2048 bytes that does not exactly match a concrete resource or template string is rejected with not found; exact matches still pass — see the limitation below |
@@ -1683,6 +1714,18 @@ converter reads the client secret from the referenced Secret.
 
 Exchanged tokens are cached to avoid repeated exchange calls.
 
+`config.OutgoingAuthConfig.ApplyToBackend` picks each backend's strategy, and
+startup discovery and the Kubernetes backend watcher both call it. With
+`source: inline` it uses `backends.<name>`, then `default`. With
+`source: discovered` an explicit `backends.<name>` strategy wins over the auth
+the backend's workload references, so an administrator can narrow the
+credential a backend receives. The workload's auth applies otherwise, then
+`default`. The operator writes a CRD entry of `type: discovered` as the marker
+strategy `discovered` (`authtypes.StrategyTypeDiscovered`), which keeps the
+workload's auth and resolves to `unauthenticated` when the workload references
+none. The marker is accepted only per backend in discovered mode and is never
+dispatched as a strategy.
+
 **Implementation**: `pkg/vmcp/auth/`, `pkg/auth/obo/`
 
 #### Delegated upstream authentication
@@ -2158,8 +2201,10 @@ another path that goes through the authenticated MCP chain is refused; `/health`
   `null` arguments hash as `{}`; arguments that are not I-JSON are refused). Params
   that cannot be read the one way dispatch reads them are refused (`invalid_params`):
   params that is not one object, a non-string `name`, or a member that a
-  case-insensitive decoder would read as `name`, `arguments` or `_meta` without being
-  spelled exactly so. A tool whose route has no single backend is refused
+  lenient decoder would read as `name`, `arguments` or `_meta` without being spelled
+  exactly so (another letter case, `_` or `-`, a `\u0000` suffix, `İ`/`ı`). The MCP
+  parser already refuses such a member at admission, with 400, JSON-RPC error `-32600`
+  and the request id, so the binding's 403 is a second line. A tool whose route has no single backend is refused
   (`tool_not_bindable`): composite tools, code mode's `execute_tool_script`, and every
   tool on an optimizer-enabled instance, whose sessions expose only `find_tool` and
   `call_tool`. The decision follows the route, not a list of names.
@@ -2339,7 +2384,7 @@ refuses its messages, while other replicas follow the record.
 
 **Dispatch.** The middleware resolves the route on one aggregation and the core
 dispatches on another, and a backend can drop out of the view in between, moving the
-tool name to another backend or to a composite it shadowed. So `core.CallTool` repeats
+tool name to another backend. So `core.CallTool` repeats
 the check on the view it dispatches from, as it repeats admission: for a call-bound
 token it refuses a composite tool and a backend other than the entry's `server`, with
 `ErrAuthorizationFailed`, before reaching any backend. It refuses every call from an

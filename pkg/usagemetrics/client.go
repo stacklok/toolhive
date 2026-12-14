@@ -5,6 +5,7 @@ package usagemetrics
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -63,6 +64,19 @@ func NewClient(endpoint string) *Client {
 
 // SendMetrics sends the metrics record to the API
 func (c *Client) SendMetrics(instanceID string, record MetricRecord) error {
+	return c.send(context.Background(), instanceID, record)
+}
+
+// SendInventory sends an inventory record to the client's endpoint, following
+// the same anonymous ID rules as tool call reports. Build the client with the
+// inventory endpoint; inventory records do not belong in tool count data.
+// Cancelling ctx aborts a request that is in flight.
+func (c *Client) SendInventory(ctx context.Context, instanceID string, record InventoryRecord) error {
+	return c.send(ctx, instanceID, record)
+}
+
+// send posts one JSON payload to the metrics endpoint.
+func (c *Client) send(ctx context.Context, instanceID string, payload any) error {
 	// For operator-deployed proxies without filesystem access, anonymous_id will be empty,
 	// but we still send metrics with a default value.
 	anonymousID := c.currentAnonymousID()
@@ -76,12 +90,12 @@ func (c *Client) SendMetrics(instanceID string, record MetricRecord) error {
 		}
 	}
 
-	data, err := json.Marshal(record)
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal metrics record: %w", err)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, c.endpoint, bytes.NewBuffer(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewBuffer(data))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}

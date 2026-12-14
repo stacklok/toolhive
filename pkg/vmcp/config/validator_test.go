@@ -593,6 +593,36 @@ func TestValidator_ValidateOutgoingAuth(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "discovered marker accepted per backend in discovered mode",
+			auth: &OutgoingAuthConfig{
+				Source: "discovered",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "discovered marker rejected in inline mode",
+			auth: &OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]*authtypes.BackendAuthStrategy{
+					"github": {Type: authtypes.StrategyTypeDiscovered},
+				},
+			},
+			wantErr: true,
+			errMsg:  `requires outgoingAuth.source "discovered"`,
+		},
+		{
+			name: "discovered marker rejected as default",
+			auth: &OutgoingAuthConfig{
+				Source:  "discovered",
+				Default: &authtypes.BackendAuthStrategy{Type: authtypes.StrategyTypeDiscovered},
+			},
+			wantErr: true,
+			errMsg:  "outgoingAuth.default: type must be one of",
+		},
 	}
 
 	for _, tt := range tests {

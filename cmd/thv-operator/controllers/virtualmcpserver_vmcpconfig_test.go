@@ -42,6 +42,7 @@ import (
 	thvjson "github.com/stacklok/toolhive/pkg/json"
 	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/vmcp"
+	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	vmcpconfig "github.com/stacklok/toolhive/pkg/vmcp/config"
 	"github.com/stacklok/toolhive/pkg/vmcp/workloads"
 )
@@ -111,6 +112,7 @@ func TestConvertOutgoingAuth(t *testing.T) {
 		expectedSource string
 		hasDefault     bool
 		backendCount   int
+		backendTypes   map[string]string
 	}{
 		{
 			name: "discovered mode",
@@ -146,6 +148,25 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			expectedSource: "discovered",
 			hasDefault:     false,
 			backendCount:   1,
+			// A per-backend "discovered" entry defers to the workload's auth: it
+			// travels as a marker, never as an unauthenticated override.
+			backendTypes: map[string]string{"backend-1": authtypes.StrategyTypeDiscovered},
+		},
+		{
+			name: "per-backend discovered entry in inline mode",
+			outgoingAuth: &mcpv1beta1.OutgoingAuthConfig{
+				Source: "inline",
+				Backends: map[string]mcpv1beta1.BackendAuthConfig{
+					"backend-1": {
+						Type: mcpv1beta1.BackendAuthTypeDiscovered,
+					},
+				},
+			},
+			// The reconciler embeds the workload's strategy in inline mode, so the
+			// converter drops the entry instead of emitting a marker.
+			expectedSource: "inline",
+			hasDefault:     false,
+			backendCount:   0,
 		},
 	}
 
@@ -171,6 +192,10 @@ func TestConvertOutgoingAuth(t *testing.T) {
 			}
 
 			assert.Len(t, config.OutgoingAuth.Backends, tt.backendCount)
+			for name, wantType := range tt.backendTypes {
+				require.Contains(t, config.OutgoingAuth.Backends, name)
+				assert.Equal(t, wantType, config.OutgoingAuth.Backends[name].Type)
+			}
 		})
 	}
 }
@@ -1663,9 +1688,12 @@ func TestConfigMapContent_StaticMode_InlineOverrides(t *testing.T) {
 	assert.Equal(t, "inline", config.OutgoingAuth.Source, "source should be inline")
 	require.NotEmpty(t, config.OutgoingAuth.Backends, "backends should be present in static mode")
 
-	// Verify the inline backend from spec is present
-	_, exists := config.OutgoingAuth.Backends["test-backend"]
-	assert.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	// Verify the inline backend from spec is present. Its "discovered" entry
+	// defers to the workload, which references no auth, so it resolves to
+	// unauthenticated rather than an unrunnable "discovered" strategy.
+	strategy, exists := config.OutgoingAuth.Backends["test-backend"]
+	require.True(t, exists, "inline backend from spec should be present in ConfigMap")
+	assert.Equal(t, authtypes.StrategyTypeUnauthenticated, strategy.Type)
 
 	t.Log("Static mode ConfigMap preserves inline backend overrides from spec")
 }

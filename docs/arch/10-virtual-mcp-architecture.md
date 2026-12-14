@@ -1705,6 +1705,18 @@ converter reads the client secret from the referenced Secret.
 
 Exchanged tokens are cached to avoid repeated exchange calls.
 
+`config.OutgoingAuthConfig.ApplyToBackend` picks each backend's strategy, and
+startup discovery and the Kubernetes backend watcher both call it. With
+`source: inline` it uses `backends.<name>`, then `default`. With
+`source: discovered` an explicit `backends.<name>` strategy wins over the auth
+the backend's workload references, so an administrator can narrow the
+credential a backend receives. The workload's auth applies otherwise, then
+`default`. The operator writes a CRD entry of `type: discovered` as the marker
+strategy `discovered` (`authtypes.StrategyTypeDiscovered`), which keeps the
+workload's auth and resolves to `unauthenticated` when the workload references
+none. The marker is accepted only per backend in discovered mode and is never
+dispatched as a strategy.
+
 **Implementation**: `pkg/vmcp/auth/`, `pkg/auth/obo/`
 
 #### Delegated upstream authentication

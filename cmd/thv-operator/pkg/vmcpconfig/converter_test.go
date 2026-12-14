@@ -2587,3 +2587,37 @@ func TestConvertExternalAuthConfigToStrategy_OBOUsesPerConfigSecretEnv(t *testin
 	assert.NotEqual(t, first.OBO.ClientSecretEnv, second.OBO.ClientSecretEnv)
 	assert.Empty(t, first.OBO.ClientSecret)
 }
+
+// TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv verifies the
+// converter names the same per-config env vars for an xaa override that the
+// Deployment mounts, so a discovered-mode per-backend override can read its
+// client secrets at runtime.
+func TestConvertExternalAuthConfigToStrategy_XAAUsesMountedSecretEnv(t *testing.T) {
+	t.Parallel()
+
+	xaa := &mcpv1beta1.MCPExternalAuthConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "xaa-auth", Namespace: "default"},
+		Spec: mcpv1beta1.MCPExternalAuthConfigSpec{
+			Type: mcpv1beta1.ExternalAuthTypeXAA,
+			XAA: &mcpv1beta1.XAASpec{
+				IDPTokenURL:           "https://idp.example.com/token",
+				IDPClientID:           "idp-client",
+				IDPClientSecretRef:    &mcpv1beta1.SecretKeyRef{Name: "idp-secret", Key: "client-secret"},
+				TargetTokenURL:        "https://target.example.com/token",
+				TargetClientID:        "target-client",
+				TargetClientSecretRef: &mcpv1beta1.SecretKeyRef{Name: "target-secret", Key: "client-secret"},
+				TargetAudience:        "https://target.example.com",
+			},
+		},
+	}
+
+	converter := newTestConverter(t, newNoOpMockResolver(t))
+	strategy, err := converter.convertExternalAuthConfigToStrategy(t.Context(), xaa)
+	require.NoError(t, err)
+
+	require.NotNil(t, strategy.XAA)
+	assert.Equal(t, controllerutil.GenerateUniqueXAAIDPSecretEnvVarName("xaa-auth"), strategy.XAA.IDPClientSecretEnv)
+	assert.Equal(t, controllerutil.GenerateUniqueXAATargetSecretEnvVarName("xaa-auth"), strategy.XAA.TargetClientSecretEnv)
+	assert.Empty(t, strategy.XAA.IDPClientSecret)
+	assert.Empty(t, strategy.XAA.TargetClientSecret)
+}

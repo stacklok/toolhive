@@ -82,64 +82,40 @@ func NewK8SDiscovererWithClient(k8sClient client.Client, namespace string) Disco
 	}
 }
 
-// ListWorkloadsInGroup returns all workloads that belong to the specified group.
-// This includes both MCPServers and MCPRemoteProxies.
+// ListWorkloadsInGroup returns all workloads that belong to the specified group:
+// its MCPServers, MCPRemoteProxies and MCPServerEntries. Objects of different
+// kinds that share a name would share a backend ID, so only the first in the
+// order MCPServer, MCPRemoteProxy, MCPServerEntry is returned (see
+// ListGroupWorkloads).
 func (d *k8sDiscoverer) ListWorkloadsInGroup(ctx context.Context, groupName string) ([]TypedWorkload, error) {
-	var groupWorkloads []TypedWorkload
-
-	// List MCPServers in the group
-	mcpServerList := &mcpv1beta1.MCPServerList{}
-	listOpts := []client.ListOption{
-		client.InNamespace(d.namespace),
+	kept, conflicts, err := ListGroupWorkloads(ctx, d.k8sClient, d.namespace, groupName)
+	if err != nil {
+		return nil, err
 	}
-
-	if err := d.k8sClient.List(ctx, mcpServerList, listOpts...); err != nil {
-		return nil, fmt.Errorf("failed to list MCPServers: %w", err)
+	for _, conflict := range conflicts {
+		slog.Debug("skipping workload whose name is already used by another kind in the group",
+			"group", groupName, "name", conflict.Name, "skipped_kind", conflict.Skipped, "kept_kind", conflict.Kept)
 	}
+	return kept, nil
+}
 
-	for i := range mcpServerList.Items {
-		mcpServer := &mcpServerList.Items[i]
-		if mcpServer.Spec.GroupRef.GetName() == groupName {
-			groupWorkloads = append(groupWorkloads, TypedWorkload{
-				Name: mcpServer.Name,
-				Type: WorkloadTypeMCPServer,
-			})
-		}
+// ListGroupWorkloads lists the MCPServers, MCPRemoteProxies and MCPServerEntries
+// in a group and resolves name conflicts with ResolveNameConflicts. It returns
+// the workloads that become backends and, separately, the ones skipped because
+// a higher-precedence kind in the group uses the same name, so a caller such as
+// the operator can report them.
+func ListGroupWorkloads(
+	ctx context.Context,
+	k8sClient client.Client,
+	namespace string,
+	groupName string,
+) ([]TypedWorkload, []NameConflict, error) {
+	members, err := listGroupMembers(ctx, k8sClient, namespace, groupName)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	// List MCPRemoteProxies in the group
-	mcpRemoteProxyList := &mcpv1beta1.MCPRemoteProxyList{}
-	if err := d.k8sClient.List(ctx, mcpRemoteProxyList, listOpts...); err != nil {
-		return nil, fmt.Errorf("failed to list MCPRemoteProxies: %w", err)
-	}
-
-	for i := range mcpRemoteProxyList.Items {
-		mcpRemoteProxy := &mcpRemoteProxyList.Items[i]
-		if mcpRemoteProxy.Spec.GroupRef.GetName() == groupName {
-			groupWorkloads = append(groupWorkloads, TypedWorkload{
-				Name: mcpRemoteProxy.Name,
-				Type: WorkloadTypeMCPRemoteProxy,
-			})
-		}
-	}
-
-	// List MCPServerEntries in the group
-	mcpServerEntryList := &mcpv1beta1.MCPServerEntryList{}
-	if err := d.k8sClient.List(ctx, mcpServerEntryList, listOpts...); err != nil {
-		return nil, fmt.Errorf("failed to list MCPServerEntries: %w", err)
-	}
-
-	for i := range mcpServerEntryList.Items {
-		mcpServerEntry := &mcpServerEntryList.Items[i]
-		if mcpServerEntry.Spec.GroupRef.GetName() == groupName {
-			groupWorkloads = append(groupWorkloads, TypedWorkload{
-				Name: mcpServerEntry.Name,
-				Type: WorkloadTypeMCPServerEntry,
-			})
-		}
-	}
-
-	return groupWorkloads, nil
+	kept, conflicts := ResolveNameConflicts(members)
+	return kept, conflicts, nil
 }
 
 // GetWorkloadAsVMCPBackend retrieves workload details and converts it to a vmcp.Backend.
@@ -714,4 +690,64 @@ func isStandardK8sAnnotation(key string) bool {
 		}
 	}
 	return false
+}
+
+// listGroupMembers returns every MCPServer, MCPRemoteProxy and MCPServerEntry
+// in the group, in that kind order, without resolving name conflicts.
+func listGroupMembers(ctx context.Context, k8sClient client.Client, namespace, groupName string) ([]TypedWorkload, error) {
+	var groupWorkloads []TypedWorkload
+
+	// List MCPServers in the group
+	mcpServerList := &mcpv1beta1.MCPServerList{}
+	listOpts := []client.ListOption{
+		client.InNamespace(namespace),
+	}
+
+	if err := k8sClient.List(ctx, mcpServerList, listOpts...); err != nil {
+		return nil, fmt.Errorf("failed to list MCPServers: %w", err)
+	}
+
+	for i := range mcpServerList.Items {
+		mcpServer := &mcpServerList.Items[i]
+		if mcpServer.Spec.GroupRef.GetName() == groupName {
+			groupWorkloads = append(groupWorkloads, TypedWorkload{
+				Name: mcpServer.Name,
+				Type: WorkloadTypeMCPServer,
+			})
+		}
+	}
+
+	// List MCPRemoteProxies in the group
+	mcpRemoteProxyList := &mcpv1beta1.MCPRemoteProxyList{}
+	if err := k8sClient.List(ctx, mcpRemoteProxyList, listOpts...); err != nil {
+		return nil, fmt.Errorf("failed to list MCPRemoteProxies: %w", err)
+	}
+
+	for i := range mcpRemoteProxyList.Items {
+		mcpRemoteProxy := &mcpRemoteProxyList.Items[i]
+		if mcpRemoteProxy.Spec.GroupRef.GetName() == groupName {
+			groupWorkloads = append(groupWorkloads, TypedWorkload{
+				Name: mcpRemoteProxy.Name,
+				Type: WorkloadTypeMCPRemoteProxy,
+			})
+		}
+	}
+
+	// List MCPServerEntries in the group
+	mcpServerEntryList := &mcpv1beta1.MCPServerEntryList{}
+	if err := k8sClient.List(ctx, mcpServerEntryList, listOpts...); err != nil {
+		return nil, fmt.Errorf("failed to list MCPServerEntries: %w", err)
+	}
+
+	for i := range mcpServerEntryList.Items {
+		mcpServerEntry := &mcpServerEntryList.Items[i]
+		if mcpServerEntry.Spec.GroupRef.GetName() == groupName {
+			groupWorkloads = append(groupWorkloads, TypedWorkload{
+				Name: mcpServerEntry.Name,
+				Type: WorkloadTypeMCPServerEntry,
+			})
+		}
+	}
+
+	return groupWorkloads, nil
 }

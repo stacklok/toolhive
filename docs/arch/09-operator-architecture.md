@@ -484,6 +484,15 @@ are deferred until a successful retry.
 
 **Controller**: `cmd/thv-operator/controllers/virtualmcpserver_controller.go`
 
+Backend IDs are the bare object name, so an MCPServer, MCPRemoteProxy and
+MCPServerEntry with the same name in one group would claim the same backend and
+its per-backend configuration. `workloads.ResolveNameConflicts` keeps the first in
+that kind order and skips the rest. The operator (`workloads.ListGroupWorkloads`),
+vMCP startup discovery (`ListWorkloadsInGroup`) and the backend watcher
+(`BackendReconciler.fetchBackendResource`) all apply it, so they agree on which
+object is the backend. The operator reports skipped objects on the advisory
+`BackendNameConflict` condition (reason `NameConflict`).
+
 In static mode (`outgoingAuth.source: inline`), the operator embeds backend configuration
 in a ConfigMap and uses its checksum on the Deployment pod template to trigger rollouts.
 Generated static backends omit transient `workload_status` metadata, so a backend's

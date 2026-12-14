@@ -263,7 +263,9 @@ type DiscoveredBackend struct {
 	// +optional
 	Status string `json:"status,omitempty"`
 
-	// AuthConfigRef is the name of the discovered MCPExternalAuthConfig (if any)
+	// AuthConfigRef is the name of the MCPExternalAuthConfig the backend's
+	// workload references, when that is the auth in use. It is empty when
+	// outgoingAuth config (a backends entry or the default) supplies the auth.
 	// +optional
 	AuthConfigRef string `json:"authConfigRef,omitempty"`
 
@@ -366,7 +368,8 @@ type Backend struct {
 
 	// AuthConfigRef is the name of the MCPExternalAuthConfig resource (if any).
 	// This field is populated during backend discovery and is useful for
-	// debugging and status reporting.
+	// debugging and status reporting. OutgoingAuthConfig.ApplyToBackend clears
+	// it when config-based auth replaces the workload's auth.
 	// +optional
 	AuthConfigRef string
 

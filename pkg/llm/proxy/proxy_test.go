@@ -176,7 +176,10 @@ func TestHandler_RejectsDNSRebindingHost(t *testing.T) {
 	t.Parallel()
 	p := newProxyOnFreePort(t, "https://gateway.example.com", &stubTokenSource{token: "tok"})
 
-	for _, host := range []string{"evil.com", "evil.com:80", "192.168.1.1", "192.168.1.1:8080"} {
+	for _, host := range []string{
+		"evil.com", "evil.com:80", "192.168.1.1", "192.168.1.1:8080",
+		"[::ffff:127.0.0.1]:14000", "[::ffff:7f00:1]",
+	} {
 		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 		req.Host = host
 		w := httptest.NewRecorder()

@@ -7,8 +7,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+
+	"github.com/stacklok/toolhive/pkg/networking"
 )
 
 // hostGuard rejects requests whose Host header names a host the API is not
@@ -20,11 +23,17 @@ import (
 // Accepted host names (case-insensitive, port and one trailing dot ignored, so
 // "localhost." matches "localhost"):
 //   - "localhost";
-//   - any IP literal: a browser only sends an IP Host when the page itself was
-//     loaded from that IP and port, which is this server;
+//   - a loopback IP literal (127.0.0.0/8 or ::1, as networking.IsLoopbackHost
+//     defines it), which names this machine;
 //   - bindHost, the --host value;
 //   - the host of each --allowed-origins entry, which is how an operator admits
-//     another DNS name (a reverse proxy, a compose or Kubernetes service name).
+//     another name or address (a reverse proxy, a compose or Kubernetes service
+//     name, or a LAN address the API is reached on).
+//
+// Any other IP literal is treated like any other name: it must be the --host
+// value or come from --allowed-origins. Whether an address reaches this server
+// depends on the network the browser is on, so the literal alone does not show
+// that the page was served by this API.
 //
 // A request without a Host header passes. Browsers always send one, so a
 // rebinding page cannot produce it; HTTP/1.0 health checkers (HAProxy's
@@ -47,7 +56,7 @@ func hostGuard(bindHost string, allowedOrigins []string) func(http.Handler) http
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			name := hostnameFromHostHeader(r.Host)
-			if r.Host == "" || net.ParseIP(name) != nil {
+			if r.Host == "" || networking.IsLoopbackHost(name) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -81,8 +90,13 @@ func hostnameFromHostHeader(hostHeader string) string {
 }
 
 // normalizeHostname lowercases a host name and drops IPv6 brackets and one
-// trailing dot, the fully qualified form of the same name.
+// trailing dot, the fully qualified form of the same name. IP literals are
+// rewritten in their canonical form, so "[fd00:0::1]" matches --host fd00::1.
 func normalizeHostname(name string) string {
 	name = strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")
-	return strings.ToLower(strings.TrimSuffix(name, "."))
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	if addr, err := netip.ParseAddr(name); err == nil {
+		return addr.String()
+	}
+	return name
 }

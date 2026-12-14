@@ -1107,19 +1107,35 @@ func (s *RedisStorage) SetClientAssertionJWT(ctx context.Context, clientID, jti 
 		return err
 	}
 
-	// Extend the legacy marker for pods from before the client-scoped key, but
-	// only while it is still ours: a "1" there belongs to such a pod and is left
-	// alone. Skipped if the reservation already lapsed.
+	// Extend the legacy marker for pods from before the client-scoped key. A
+	// Redis error is returned, not skipped: with the marker left at its short
+	// reservation TTL, such a pod could accept a replay of this assertion.
 	legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, jti)
-	if val, err := s.client.Get(ctx, legacyKey).Result(); err == nil && val == legacyClientAssertionScopedMarker {
-		if err := s.client.Set(ctx, legacyKey, legacyClientAssertionScopedMarker, deadline.Sub(now)).Err(); err != nil {
-			err = fmt.Errorf("failed to record legacy client assertion JWT marker: %w", err)
-			server.RecordClientAssertionStoreFailure(ctx, err)
-			return err
-		}
+	if err := extendLegacyClientAssertionKeyScript.Run(ctx, s.client, []string{legacyKey},
+		legacyClientAssertionScopedMarker, deadline.Sub(now).Milliseconds(),
+	).Err(); err != nil {
+		err = fmt.Errorf("failed to record legacy client assertion JWT marker: %w", err)
+		server.RecordClientAssertionStoreFailure(ctx, err)
+		return err
 	}
 	return nil
 }
+
+// extendLegacyClientAssertionKeyScript lengthens the legacy unscoped marker's
+// TTL to ARGV[2] ms, atomically and only while its value is still ARGV[1], so a
+// "1" an older pod wrote is left alone. It never shortens the TTL: another
+// client may share the jti with a later deadline, and cutting that marker short
+// would let an older pod accept a replay of its assertion. A marker with no
+// TTL is left as is. KEYS[1] is the legacy key.
+var extendLegacyClientAssertionKeyScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+	local ttl = redis.call('PTTL', KEYS[1])
+	if ttl >= 0 and ttl < tonumber(ARGV[2]) then
+		redis.call('PEXPIRE', KEYS[1], ARGV[2])
+	end
+end
+return 0
+`)
 
 // ConsumeAssertionJWT atomically records an assertion JWT as consumed until its
 // expiry. Reusing an unexpired (purpose, issuer, jti) tuple returns

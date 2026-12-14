@@ -1381,6 +1381,17 @@ func TestRedisStorage_ClientAssertionJWT(t *testing.T) {
 		})
 	})
 
+	t.Run("a shorter deadline never shortens the legacy marker", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			legacyKey := redisKey(s.keyPrefix, storage.KeyTypeJWT, "shared-legacy-jti")
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-a", "shared-legacy-jti"))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "client-a", "shared-legacy-jti", time.Now().Add(5*time.Minute)))
+			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-b", "shared-legacy-jti"))
+			require.NoError(t, s.SetClientAssertionJWT(ctx, "client-b", "shared-legacy-jti", time.Now().Add(time.Minute)))
+			assert.Greater(t, mr.TTL(legacyKey), 4*time.Minute, "the longer marker must survive")
+		})
+	})
+
 	t.Run("the same jti from another client is not refused", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			require.NoError(t, s.ClientAssertionJWTValid(ctx, "client-a", "shared-jti"))

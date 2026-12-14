@@ -173,6 +173,45 @@ func TestSQLiteToolStore_UpsertTools(t *testing.T) {
 	}
 }
 
+// TestSQLiteToolStore_UpsertTools_KeepsFTSIndexInStep verifies repeated
+// upserts of the same tools leave exactly one FTS5 entry per tool, and that a
+// term dropped from a description no longer matches.
+func TestSQLiteToolStore_UpsertTools_KeepsFTSIndexInStep(t *testing.T) {
+	t.Parallel()
+	store := newTestStore(t, nil, nil)
+	ctx := context.Background()
+	allowed := []string{"read_file", "write_file"}
+
+	descriptions := []string{"alpha", "bravo", "charlie", "delta", "echo"}
+	for _, word := range descriptions {
+		require.NoError(t, store.UpsertTools(ctx, makeTools(
+			mcp.NewTool("read_file", mcp.WithDescription("Read a file "+word)),
+			mcp.NewTool("write_file", mcp.WithDescription("Write a file "+word)),
+		)))
+	}
+
+	// The docsize shadow table holds one row per indexed document, so it
+	// counts what the FTS5 index holds rather than the content table.
+	var indexed int
+	require.NoError(t, store.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM llm_capabilities_fts_docsize").Scan(&indexed))
+	require.Equal(t, 2, indexed, "each tool must have exactly one FTS5 entry after repeated upserts")
+
+	_, err := store.db.ExecContext(ctx,
+		"INSERT INTO llm_capabilities_fts(llm_capabilities_fts) VALUES('integrity-check')")
+	require.NoError(t, err, "the FTS5 index must match the content table")
+
+	for _, stale := range descriptions[:len(descriptions)-1] {
+		results, err := store.Search(ctx, types.SearchQuery{Description: stale}, allowed)
+		require.NoError(t, err)
+		require.Empty(t, results, "a term from a replaced description must not match: %s", stale)
+	}
+
+	results, err := store.Search(ctx, types.SearchQuery{Description: "echo"}, allowed)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+}
+
 func TestSQLiteToolStore_UpsertTools_WithEmbeddings(t *testing.T) {
 	t.Parallel()
 	client := newFakeEmbeddingClient(384)

@@ -1780,6 +1780,19 @@ func cloneConnectTarget(c *ConnectTarget) *ConnectTarget {
 	if c == nil {
 		return nil
 	}
-	cp := *c
-	return &cp
+	// Provider comes from the request query; copy its bytes so the record does
+	// not keep the request line alive.
+	return &ConnectTarget{Provider: strings.Clone(c.Provider)}
+}
+
+// cloneStrings copies values and the bytes of each string in it.
+func cloneStrings(values []string) []string {
+	if values == nil {
+		return nil
+	}
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = strings.Clone(v)
+	}
+	return out
 }

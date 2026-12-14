@@ -383,3 +383,57 @@ func TestLoadUpstreamTokens_DoesNotPublishToAuditHolder(t *testing.T) {
 	require.ErrorIs(t, err, ErrUpstreamStorageUnavailable)
 	require.Same(t, original, holder.Identity)
 }
+
+func TestLoadUpstreamTokens_RejectsDirectIdentity(t *testing.T) {
+	t.Parallel()
+
+	const tsid = "session-abc"
+	bound := AdmissionPolicy{EmbeddedIssuer: admissionIssuer, Audience: admissionAudience}
+	token := VerifiedToken{Claims: map[string]any{"sub": "alice", claimnames.TokenSessionIDKey: tsid}}
+
+	tests := []struct {
+		name  string
+		build func(t *testing.T) *Identity
+	}{
+		{
+			name: "admitted direct identity",
+			build: func(t *testing.T) *Identity {
+				t.Helper()
+				id := &Identity{
+					PrincipalInfo: PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+					Token:         "direct-access-token",
+				}
+				require.NoError(t, id.AdmitDirect("entra"))
+				return id
+			},
+		},
+		{
+			name: "hand-set direct route",
+			build: func(t *testing.T) *Identity {
+				t.Helper()
+				return &Identity{
+					PrincipalInfo:  PrincipalInfo{Subject: "alice", PlatformUserID: "alice"},
+					Token:          "direct-access-token",
+					AdmissionRoute: AdmissionRouteDirect,
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			identity := tt.build(t)
+			// Mock expects zero calls: LoadUpstreamTokens must refuse before calling the reader.
+			reader := upstreamtokenmocks.NewMockTokenReader(gomock.NewController(t))
+
+			err := bound.LoadUpstreamTokens(context.Background(), reader, token, identity)
+
+			require.ErrorContains(t, err, "direct identity")
+			require.NotErrorIs(t, err, ErrUpstreamStorageUnavailable)
+			require.Nil(t, identity.UpstreamTokens)
+			require.Nil(t, identity.UpstreamIDTokens)
+		})
+	}
+}

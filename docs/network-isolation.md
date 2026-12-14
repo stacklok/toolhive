@@ -72,21 +72,33 @@ destinations no workload has a reason to reach:
   networks and kind's `172.18.0.0/16`), read from the runtime when the
   workload is deployed. These hold other workloads' containers. A VPN or LAN
   route inside one of these subnets is refused too; name the host in
-  `allow_host`, or use `--allow-docker-gateway`, to reach it. On Podman,
+  `allow_host`, or use `--allow-docker-gateway`, to reach it. The host's own
+  addresses (below) are different: only `--allow-docker-gateway` reaches them,
+  naming them in `allow_host` does not. On Podman,
   netavark does not isolate bridge networks from each other by default, so a
   workload that reached containers on the `podman` network (`10.88.0.0/16`) by
   address can no longer; this has not been verified on Podman.
 
 IPv4 ranges are also refused in their IPv6 forms (NAT64 `64:ff9b::/96`, 6to4
 `2002::/16`, and IPv4-mapped or IPv4-compatible addresses). `0.0.0.0/8` is the
-unspecified address, not the host as a whole: the host stays reachable on its
-LAN address, as does anything that publishes a port on `0.0.0.0`.
+unspecified address, not the host as a whole. The host's own addresses on its
+other interfaces (LAN, Wi-Fi, VPN, public) are refused with the Docker
+gateways, under every profile, unless `--allow-docker-gateway`; so is anything
+that publishes a port on `0.0.0.0` and is reached through them. ToolHive reads
+these addresses from the machine it runs on when the workload is deployed.
+When the container runtime runs in a VM (Docker Desktop, Colima, Podman
+machine), the VM's own addresses are not among them; with a remote
+`DOCKER_HOST` they are the client's addresses, not the daemon host's; and when
+`thv` itself runs in a container they are the container's. Addresses the host
+gains later are covered only after the workload is deployed again.
 
 `--allow-docker-gateway` (API field `allow_docker_gateway`) lifts the refusal of
-the runtime's networks along with the gateways; loopback, link-local and
-metadata stay refused, also for a name that resolves to a gateway and to one of
-them. A gateway inside a refused range, such as Podman's `169.254.1.2`, stays
-reachable. On Envoy, a profile with a wildcard entry also applies
+the runtime's networks along with the gateways and the host's own addresses;
+loopback, link-local and metadata stay refused, also for a name that resolves
+to a gateway and to one of them. The gateways are then allowed on any port,
+but the host's own addresses are not: the profile decides about them like any
+other address. A gateway inside a refused range, such as Podman's
+`169.254.1.2`, stays reachable. On Envoy, a profile with a wildcard entry also applies
 the list to the exact host names it lists; IP literals are exempt.
 
 A host named exactly in `allow_host`, in a profile without `insecure_allow_all`

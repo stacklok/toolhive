@@ -13,7 +13,9 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
@@ -49,6 +51,10 @@ type fakeDeployOps struct {
 
 	gatewayIPs  []netip.Addr
 	errGateways error
+
+	// hostAddrs is returned by hostInterfaceAddrs; errHostAddrs fails it.
+	hostAddrs    []netip.Addr
+	errHostAddrs error
 
 	mcpCalled        bool
 	mcpName          string
@@ -118,6 +124,10 @@ func (f *fakeDeployOps) discoverBridgeGateways(_ context.Context) ([]netip.Addr,
 		return []netip.Addr{netip.MustParseAddr("172.17.0.1")}, testBridgeSubnets, nil
 	}
 	return f.gatewayIPs, testBridgeSubnets, nil
+}
+
+func (f *fakeDeployOps) hostInterfaceAddrs() ([]netip.Addr, error) {
+	return f.hostAddrs, f.errHostAddrs
 }
 
 func (f *fakeDeployOps) networkSubnets(_ context.Context, name string) ([]netip.Prefix, error) {
@@ -778,6 +788,121 @@ func TestDeployWorkload_GatewayDiscoveryFailsClosed(t *testing.T) {
 	)
 	require.ErrorContains(t, err, "failed to discover Docker bridge gateways")
 	assert.True(t, fops.dnsCalled)
+	assert.False(t, fproxy.setupCalled)
+	assert.False(t, fops.mcpCalled)
+}
+
+// The host's own interface addresses join the gateways and host aliases in
+// the refused set, merged and deduplicated. With --allow-docker-gateway the
+// backends allow that set on any port, so the host addresses are left out and
+// the profile decides about them.
+func TestDeployWorkload_HostInterfaceAddrsProtected(t *testing.T) {
+	t.Parallel()
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			t.Parallel()
+			gateway := netip.MustParseAddr("172.17.0.1")
+			lan := netip.MustParseAddr("192.168.1.20")
+			global := netip.MustParseAddr("2001:db8::20")
+			fops := &fakeDeployOps{
+				dnsIP:      "172.18.0.10",
+				gatewayIPs: []netip.Addr{gateway},
+				// The bridge gateway is also a host interface address.
+				hostAddrs: []netip.Addr{lan, gateway, global},
+			}
+			fproxy := &fakeNetworkProxy{}
+			c := newClientWithOpsAndProxy(fops, fproxy)
+			opts := runtime.NewDeployWorkloadOptions()
+			opts.AllowDockerGateway = allow
+
+			_, err := c.DeployWorkload(t.Context(), "image", "app", nil, nil, map[string]string{},
+				&permissions.Profile{}, "stdio", opts, true)
+			require.NoError(t, err)
+			want := []netip.Addr{gateway, lan, testDockerHostAlias, global}
+			if allow {
+				want = []netip.Addr{gateway, testDockerHostAlias}
+			}
+			require.Equal(t, want, fproxy.capturedSpec.GatewayIPs)
+			require.Equal(t, allow, fproxy.capturedSpec.AllowDockerGateway)
+		})
+	}
+}
+
+// With --allow-docker-gateway and a restrictive profile, both backends keep
+// refusing a host interface address that is not a gateway, on any port, while
+// the gateway itself is allowed on any port.
+func TestHostInterfaceAddrsNotAllowedWithGatewayOptIn(t *testing.T) {
+	t.Parallel()
+	gateway := netip.MustParseAddr("172.17.0.1")
+	lan := netip.MustParseAddr("192.168.1.20")
+	fops := &fakeDeployOps{
+		dnsIP:      "172.18.0.10",
+		gatewayIPs: []netip.Addr{gateway},
+		hostAddrs:  []netip.Addr{lan},
+	}
+	fproxy := &fakeNetworkProxy{}
+	c := newClientWithOpsAndProxy(fops, fproxy)
+	opts := runtime.NewDeployWorkloadOptions()
+	opts.AllowDockerGateway = true
+	profile := &permissions.Profile{Network: &permissions.NetworkPermissions{
+		Outbound: &permissions.OutboundNetworkPermissions{AllowHost: []string{"api.example.com"}, AllowPort: []int{443}},
+	}}
+	_, err := c.DeployWorkload(t.Context(), "image", "app", nil, nil, map[string]string{},
+		profile, "stdio", opts, true)
+	require.NoError(t, err)
+	spec := fproxy.capturedSpec
+	require.True(t, spec.AllowDockerGateway)
+
+	t.Run("envoy", func(t *testing.T) {
+		t.Parallel()
+		listener := buildEgressListener(spec)
+		for _, authority := range []string{"192.168.1.20", "192.168.1.20:443", "192.168.1.20:11434", "[::ffff:192.168.1.20]:5432"} {
+			assert.False(t, listenerAllowsAuthority(listener, authority), "%s stays refused", authority)
+		}
+		for _, authority := range []string{"172.17.0.1", "172.17.0.1:11434", "api.example.com:443"} {
+			assert.True(t, listenerAllowsAuthority(listener, authority), "%s is allowed", authority)
+		}
+	})
+
+	t.Run("squid", func(t *testing.T) {
+		t.Parallel()
+		path, err := createTempEgressSquidConf(spec.Permissions, "server", true, spec.GatewayIPs,
+			testInternalSubnets, spec.blockedDestinations(squidNilProfileAllowsAll))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(path) })
+		contents, err := os.ReadFile(path)
+		require.NoError(t, err)
+		config := string(contents)
+
+		// The gateway acl, allowed on any port, holds the gateway and not the
+		// host address; the profile names neither, and the config ends in a
+		// deny of everything else.
+		var gatewayEntries []string
+		for _, line := range strings.Split(config, "\n") {
+			if rest, ok := strings.CutPrefix(line, "acl docker_gateway_ip dst "); ok {
+				gatewayEntries = append(gatewayEntries, strings.Fields(rest)...)
+			}
+		}
+		assert.Contains(t, gatewayEntries, gateway.String())
+		assert.NotContains(t, gatewayEntries, lan.String())
+		assert.Contains(t, config, "http_access allow docker_gateway_ip\n")
+		assert.NotContains(t, config, lan.String())
+		assert.True(t, strings.HasSuffix(config, "http_access deny all\n"))
+	})
+}
+
+func TestDeployWorkload_HostInterfaceDiscoveryFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	fops := &fakeDeployOps{errHostAddrs: errors.New("unavailable")}
+	fproxy := &fakeNetworkProxy{}
+	client := newClientWithOpsAndProxy(fops, fproxy)
+
+	_, err := client.DeployWorkload(
+		t.Context(), "image", "app", nil, nil, map[string]string{},
+		&permissions.Profile{}, "stdio", runtime.NewDeployWorkloadOptions(), true,
+	)
+	require.ErrorContains(t, err, "failed to discover host interface addresses")
 	assert.False(t, fproxy.setupCalled)
 	assert.False(t, fops.mcpCalled)
 }

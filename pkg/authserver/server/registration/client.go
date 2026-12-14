@@ -413,11 +413,20 @@ func New(cfg Config) (oauth2.Client, error) {
 	return &confidentialClient{DefaultJARClient: jarClient, clientName: cfg.ClientName}, nil
 }
 
+// cloneJSONWebKeySet copies the members of each key that client
+// authentication uses: the key itself, kid, alg and use. Certificate chains
+// and thumbprints (x5c, x5t, x5t#S256, x5u) are dropped, because keys are
+// never checked against them and parsed certificates take far more memory
+// than the JSON they came from.
 func cloneJSONWebKeySet(jwks *jose.JSONWebKeySet) *jose.JSONWebKeySet {
 	if jwks == nil {
 		return nil
 	}
-	return &jose.JSONWebKeySet{Keys: append([]jose.JSONWebKey(nil), jwks.Keys...)}
+	keys := make([]jose.JSONWebKey, 0, len(jwks.Keys))
+	for _, k := range jwks.Keys {
+		keys = append(keys, jose.JSONWebKey{Key: k.Key, KeyID: k.KeyID, Algorithm: k.Algorithm, Use: k.Use})
+	}
+	return &jose.JSONWebKeySet{Keys: keys}
 }
 
 // NewConfidentialPlain creates a DCR-issued confidential client as a plain

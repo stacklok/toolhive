@@ -160,6 +160,88 @@ func TestNew(t *testing.T) {
 	}
 }
 
+func TestNew_ServerWideInsecureAllowHTTP(t *testing.T) {
+	t.Parallel()
+
+	t.Run("oauth2 default factory inherits server-wide InsecureAllowHTTP", func(t *testing.T) {
+		t.Parallel()
+
+		stor := storage.NewMemoryStorage()
+		t.Cleanup(func() { _ = stor.Close() })
+
+		oauth2Cfg := &upstream.OAuth2Config{
+			CommonOAuthConfig: upstream.CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/oauth/callback",
+			},
+			AuthorizationEndpoint: "http://idp.default.svc.cluster.local/auth",
+			TokenEndpoint:         "http://idp.default.svc.cluster.local/token",
+		}
+		cfg := Config{
+			Issuer:            "http://localhost:8080",
+			KeyProvider:       keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+			HMACSecrets:       &servercrypto.HMACSecrets{Current: validHMACSecret()},
+			Upstreams:         []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOAuth2, OAuth2Config: oauth2Cfg}},
+			AllowedAudiences:  []string{"http://mcp.default.svc.cluster.local"},
+			InsecureAllowHTTP: true,
+		}
+
+		srv, err := New(context.Background(), cfg, stor)
+		if err != nil {
+			t.Fatalf("New() unexpected error = %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		if cfg.Upstreams[0].OAuth2Config.InsecureAllowHTTP {
+			t.Error("New() mutated caller's OAuth2Config.InsecureAllowHTTP to true")
+		}
+	})
+
+	t.Run("oidc factory receives server-wide InsecureAllowHTTP without mutating caller", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		stor := storage.NewMemoryStorage()
+		t.Cleanup(func() { _ = stor.Close() })
+
+		oidcCfg := &upstream.OIDCConfig{
+			CommonOAuthConfig: upstream.CommonOAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: "http://localhost:8080/oauth/callback",
+			},
+			Issuer: "http://idp.default.svc.cluster.local",
+		}
+		var seenInsecure bool
+		cfg := Config{
+			Issuer:            "http://localhost:8080",
+			KeyProvider:       keys.NewGeneratingProvider(keys.DefaultAlgorithm),
+			HMACSecrets:       &servercrypto.HMACSecrets{Current: validHMACSecret()},
+			Upstreams:         []UpstreamConfig{{Name: "default", Type: UpstreamProviderTypeOIDC, OIDCConfig: oidcCfg}},
+			AllowedAudiences:  []string{"http://mcp.default.svc.cluster.local"},
+			InsecureAllowHTTP: true,
+			UpstreamFactory: func(_ context.Context, up *UpstreamConfig) (upstream.OAuth2Provider, error) {
+				seenInsecure = up.OIDCConfig != nil && up.OIDCConfig.InsecureAllowHTTP
+				return upstreammocks.NewMockOAuth2Provider(ctrl), nil
+			},
+		}
+
+		srv, err := New(context.Background(), cfg, stor)
+		if err != nil {
+			t.Fatalf("New() unexpected error = %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+
+		if !seenInsecure {
+			t.Error("factory did not receive OIDCConfig.InsecureAllowHTTP = true")
+		}
+		if cfg.Upstreams[0].OIDCConfig.InsecureAllowHTTP {
+			t.Error("New() mutated caller's OIDCConfig.InsecureAllowHTTP to true")
+		}
+	})
+}
+
 // TestNewServer_Success tests the success path with mocked dependencies.
 func TestNewServer_Success(t *testing.T) {
 	t.Parallel()

@@ -14,21 +14,21 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/adrg/xdg"
+
+	"github.com/stacklok/toolhive/pkg/fileutils"
 )
 
 // Processor handles loading and processing ignore patterns
 type Processor struct {
-	GlobalPatterns     []string
-	LocalPatterns      []string
-	Config             *Config
-	sharedEmptyFile    string     // Cached path to a single shared empty file
-	overlayArtifacts   []string   // Paths to created overlay artifacts (files and directories)
-	overlayArtifactsMu sync.Mutex // Mutex to protect overlayArtifacts
-	workloadID         string     // Unique identifier for this workload
-	artifactDir        string     // Directory to store overlay artifacts
+	GlobalPatterns  []string
+	LocalPatterns   []string
+	Config          *Config
+	sharedEmptyFile string     // Cached path to a single shared empty file
+	artifactsMu     sync.Mutex // Guards sharedEmptyFile and artifactDir
+	artifactRoot    string     // Directory under which artifactDir is created
+	artifactDir     string     // This processor's private artifact directory, created on first use
 }
 
 // Config holds configuration for ignore processing
@@ -39,9 +39,9 @@ type Config struct {
 
 const ignoreFileName = ".thvignore"
 
-// processorSeq distinguishes processors within one process so each owns a
-// separate artifact directory and Cleanup never removes another's storage.
-var processorSeq atomic.Uint64
+// artifactDirPrefix names each processor's artifact directory, so a leftover
+// one can be traced back to the process that created it.
+var artifactDirPrefix = fmt.Sprintf("thvignore-%d-", os.Getpid())
 
 // NewProcessor creates a new Processor instance with the given configuration
 func NewProcessor(config *Config) *Processor {
@@ -52,30 +52,12 @@ func NewProcessor(config *Config) *Processor {
 		}
 	}
 
-	// Generate a unique workload ID for this processor instance
-	workloadID := fmt.Sprintf("thvignore-%d-%d", os.Getpid(), processorSeq.Add(1))
-
-	// Create artifact directory for this workload
-	artifactDir := getArtifactDir(workloadID)
-
 	return &Processor{
-		GlobalPatterns:   make([]string, 0),
-		LocalPatterns:    make([]string, 0),
-		Config:           config,
-		overlayArtifacts: make([]string, 0),
-		workloadID:       workloadID,
-		artifactDir:      artifactDir,
+		GlobalPatterns: make([]string, 0),
+		LocalPatterns:  make([]string, 0),
+		Config:         config,
+		artifactRoot:   filepath.Join(xdg.StateHome, "toolhive", "overlays"),
 	}
-}
-
-// getArtifactDir returns the directory path for storing overlay artifacts
-func getArtifactDir(workloadID string) string {
-	// Use XDG runtime directory if available, otherwise fall back to temp
-	runtimeDir := os.Getenv("XDG_RUNTIME_DIR")
-	if runtimeDir == "" {
-		runtimeDir = os.TempDir()
-	}
-	return filepath.Join(runtimeDir, "toolhive", "overlays", workloadID)
 }
 
 // LoadGlobal loads global ignore patterns from ~/.config/toolhive/thvignore
@@ -252,7 +234,8 @@ func (p *Processor) createOverlayMount(
 		// For directories, create an empty directory and bind mount it
 		emptyDirPath, err := p.createEmptyDirectory()
 		if err != nil {
-			slog.Debug("Failed to create empty directory for pattern", "pattern", pattern, "error", err)
+			slog.Warn("Failed to create placeholder for ignored directory, leaving it visible",
+				"pattern", pattern, "error", err)
 			return nil
 		}
 
@@ -268,7 +251,8 @@ func (p *Processor) createOverlayMount(
 	// For files, create empty file and bind mount it
 	emptyFilePath, err := p.createEmptyFile()
 	if err != nil {
-		slog.Debug("Failed to create empty file for pattern", "pattern", pattern, "error", err)
+		slog.Warn("Failed to create placeholder for ignored file, leaving it visible",
+			"pattern", pattern, "error", err)
 		return nil
 	}
 
@@ -326,18 +310,26 @@ func (p *Processor) printOverlays(overlayMounts []OverlayMount, bindMount, conta
 
 // createEmptyFile returns a path to a shared empty file for bind mounting
 func (p *Processor) createEmptyFile() (string, error) {
+	p.artifactsMu.Lock()
+	defer p.artifactsMu.Unlock()
+
 	// Return cached shared empty file if it exists
 	if p.sharedEmptyFile != "" {
 		// Verify the file still exists
-		if _, err := os.Stat(p.sharedEmptyFile); err == nil {
+		if _, err := os.Lstat(p.sharedEmptyFile); err == nil {
 			return p.sharedEmptyFile, nil
 		}
 		// File was deleted, clear the cache
 		p.sharedEmptyFile = ""
 	}
 
+	artifactDir, err := p.ensureArtifactDir()
+	if err != nil {
+		return "", err
+	}
+
 	// Create a new shared empty file
-	tmpFile, err := os.CreateTemp("", "thvignore-shared-empty-*")
+	tmpFile, err := os.CreateTemp(artifactDir, "file-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create shared empty file: %w", err)
 	}
@@ -354,65 +346,62 @@ func (p *Processor) createEmptyFile() (string, error) {
 
 // createEmptyDirectory creates an empty directory for bind mounting
 func (p *Processor) createEmptyDirectory() (string, error) {
-	p.overlayArtifactsMu.Lock()
-	defer p.overlayArtifactsMu.Unlock()
+	p.artifactsMu.Lock()
+	defer p.artifactsMu.Unlock()
 
-	// Ensure artifact directory exists
-	if err := os.MkdirAll(p.artifactDir, 0750); err != nil {
-		return "", fmt.Errorf("failed to create artifact directory: %w", err)
+	artifactDir, err := p.ensureArtifactDir()
+	if err != nil {
+		return "", err
 	}
 
 	// Create a unique empty directory
-	emptyDir, err := os.MkdirTemp(p.artifactDir, "dir-*")
+	emptyDir, err := os.MkdirTemp(artifactDir, "dir-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create empty directory: %w", err)
 	}
 
-	// Track this artifact for cleanup
-	p.overlayArtifacts = append(p.overlayArtifacts, emptyDir)
 	slog.Debug("Created empty directory for bind mounting", "path", emptyDir)
-
 	return emptyDir, nil
 }
 
 // Cleanup removes all overlay artifacts (shared empty file and directories)
 func (p *Processor) Cleanup() error {
-	p.overlayArtifactsMu.Lock()
-	defer p.overlayArtifactsMu.Unlock()
+	p.artifactsMu.Lock()
+	defer p.artifactsMu.Unlock()
 
-	var lastErr error
-
-	// Remove shared empty file
-	if p.sharedEmptyFile != "" {
-		if err := os.Remove(p.sharedEmptyFile); err != nil && !os.IsNotExist(err) {
-			slog.Debug("Failed to remove shared empty file", "path", p.sharedEmptyFile, "error", err)
-			lastErr = fmt.Errorf("failed to remove shared empty file: %w", err)
-		} else {
-			slog.Debug("Cleaned up shared empty file", "path", p.sharedEmptyFile)
-		}
-		p.sharedEmptyFile = ""
+	p.sharedEmptyFile = ""
+	if p.artifactDir == "" {
+		return nil
 	}
 
-	// Remove all overlay artifacts (empty directories)
-	for _, artifact := range p.overlayArtifacts {
-		if err := os.RemoveAll(artifact); err != nil && !os.IsNotExist(err) {
-			slog.Debug("Failed to remove overlay artifact", "path", artifact, "error", err)
-			lastErr = fmt.Errorf("failed to remove overlay artifact: %w", err)
-		} else {
-			slog.Debug("Cleaned up overlay artifact", "path", artifact)
-		}
+	artifactDir := p.artifactDir
+	p.artifactDir = ""
+	if err := os.RemoveAll(artifactDir); err != nil {
+		return fmt.Errorf("failed to remove overlay artifacts: %w", err)
 	}
-	p.overlayArtifacts = nil
+	slog.Debug("Cleaned up overlay artifacts", "path", artifactDir)
+	return nil
+}
 
-	// Remove the artifact directory if it's empty
+// ensureArtifactDir returns this processor's artifact directory, creating it
+// on first use. The caller must hold artifactsMu.
+//
+// The container runtime resolves symlinks in a bind mount source each time the
+// container starts, including restarts it does on its own, so the placeholders
+// live in a directory that only the current user can modify, below the user's
+// state directory rather than the shared temp directory (see
+// fileutils.MkdirPrivateTemp).
+func (p *Processor) ensureArtifactDir() (string, error) {
 	if p.artifactDir != "" {
-		if err := os.Remove(p.artifactDir); err != nil && !os.IsNotExist(err) {
-			// It's okay if the directory is not empty or doesn't exist
-			slog.Debug("Could not remove artifact directory", "path", p.artifactDir, "error", err)
-		}
+		return p.artifactDir, nil
 	}
 
-	return lastErr
+	dir, err := fileutils.MkdirPrivateTemp(p.artifactRoot, artifactDirPrefix)
+	if err != nil {
+		return "", fmt.Errorf("failed to create overlay artifact directory: %w", err)
+	}
+	p.artifactDir = dir
+	return dir, nil
 }
 
 // getMatchingPaths returns all paths that match the given pattern in the directory

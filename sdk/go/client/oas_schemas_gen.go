@@ -4398,10 +4398,12 @@ func (*CreateGroupResponse) createGroupRes() {}
 // Request to create a new workload.
 // Ref: #/components/schemas/CreateRequest
 type CreateRequest struct {
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Also lets a profile that allows any host, and hosts matched by a wildcard
 	// allow_host entry, reach other containers on the runtime's bridge networks.
@@ -18808,10 +18810,13 @@ type RunnerRunConfig struct {
 	// second instance of that middleware to the chain; the seam does not validate
 	// against this.
 	AdditionalMiddlewareConfigs []MiddlewareConfig `json:"additional_middleware_configs"`
-	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
-	// blocked by default in the egress proxy even when InsecureAllowAll is set.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// AllowDockerGateway permits outbound connections to Docker or Podman gateway
+	// addresses (all daemon bridge gateways, host.docker.internal,
+	// gateway.docker.internal, and host.containers.internal), and stops refusing
+	// the host's own interface addresses, which the permission profile then
+	// decides about. These are blocked by default in the egress proxy even when
+	// InsecureAllowAll is set.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
@@ -23089,10 +23094,12 @@ func (*UpdateRegistryResponse) updateRegistryRes() {}
 // Request to update an existing workload (name cannot be changed).
 // Ref: #/components/schemas/UpdateRequest
 type UpdateRequest struct {
-	// Whether to permit outbound connections to Docker gateway addresses
-	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
+	// Whether to permit outbound connections to Docker or Podman gateway addresses
+	// (all daemon bridge gateways, host.docker.internal, gateway.docker.internal,
+	// and host.containers.internal), and to stop refusing the host's own interface
+	// addresses, which the permission profile then decides about. These are
 	// blocked by default in the egress proxy even when network isolation is on.
-	// Only applicable to Docker deployments with network isolation enabled.
+	// Only applicable to Docker and Podman deployments with network isolation enabled.
 	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Also lets a profile that allows any host, and hosts matched by a wildcard
 	// allow_host entry, reach other containers on the runtime's bridge networks.

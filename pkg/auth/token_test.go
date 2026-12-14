@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -301,6 +302,9 @@ func TestTokenValidatorMiddleware(t *testing.T) {
 			t.Errorf("Failed to get identity from context")
 			http.Error(w, "Failed to get identity from context", http.StatusInternalServerError)
 			return
+		}
+		if challenge, ok := BearerChallengeFromContext(r.Context()); !ok || challenge.Realm != "test-issuer" {
+			t.Errorf("Expected the validator's challenge in the context, got %+v (present %v)", challenge, ok)
 		}
 
 		// Write the claims as the response
@@ -4283,6 +4287,11 @@ func TestClassifyRoute(t *testing.T) {
 			claims: jwt.MapClaims{tsid: ""}, want: AdmissionRouteUnspecified},
 		{name: "no tsid, no marker is unspecified", validator: bound("aud"),
 			claims: jwt.MapClaims{}, want: AdmissionRouteUnspecified},
+		{name: "third-party claims cannot assign direct admission", validator: bound("aud"),
+			claims:    jwt.MapClaims{"iss": "https://idp.example", "direct": true, "admissionRoute": "direct"},
+			keySource: new(KeySourceOther), want: AdmissionRouteUnspecified},
+		{name: "even a trusted signed claim cannot assign direct admission", validator: bound("aud"),
+			claims: jwt.MapClaims{"direct": true, "admissionRoute": "direct"}, want: AdmissionRouteUnspecified},
 
 		{name: "marker only", validator: bound("aud"), claims: jwt.MapClaims{marker: true}, want: AdmissionRouteDelegated},
 		{name: "marker false counts by presence", validator: bound("aud"),
@@ -4341,5 +4350,80 @@ func TestClassifyRoute(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.want, identity.AdmissionRoute)
 		})
+	}
+}
+
+func TestTokenValidator_MaxTokenLength(t *testing.T) {
+	t.Parallel()
+
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	const kid = "ec-key"
+	publicKeys := []*keys.PublicKeyData{{KeyID: kid, Algorithm: "ES256", PublicKey: &ecKey.PublicKey}}
+
+	ctrl := gomock.NewController(t)
+	mockEnv := envmocks.NewMockReader(ctrl)
+	mockEnv.EXPECT().Getenv(gomock.Any()).Return("").AnyTimes()
+	provider := keysmocks.NewMockPublicKeyProvider(ctrl)
+	provider.EXPECT().PublicKeys(gomock.Any()).Return(publicKeys, nil).AnyTimes()
+	validator, err := NewTokenValidator(context.Background(), TokenValidatorConfig{
+		Issuer:         "test-issuer",
+		JWKSURL:        "https://127.0.0.1:1/jwks",
+		ClientID:       "test-client",
+		AllowPrivateIP: true,
+	}, WithEnvReader(mockEnv), WithKeyProvider(provider))
+	require.NoError(t, err)
+
+	// signed returns a valid ES256 token whose claims carry a pad of n bytes.
+	signed := func(n int) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+			"iss": "test-issuer",
+			"sub": "test-user",
+			"exp": time.Now().Add(time.Hour).Unix(),
+			"pad": strings.Repeat("p", n),
+		})
+		token.Header["kid"] = kid
+		s, err := token.SignedString(ecKey)
+		require.NoError(t, err)
+		return s
+	}
+	// Find the longest pad that keeps the token within the limit. An ES256
+	// signature always has the same length, so the length depends only on
+	// the pad.
+	pad := sort.Search(MaxTokenLength, func(n int) bool { return len(signed(n)) > MaxTokenLength }) - 1
+	atLimit, overLimit := signed(pad), signed(pad+1)
+	require.LessOrEqual(t, len(atLimit), MaxTokenLength)
+	require.Greater(t, len(atLimit), MaxTokenLength-4)
+	require.Greater(t, len(overLimit), MaxTokenLength)
+
+	claims, err := validator.ValidateToken(context.Background(), atLimit)
+	require.NoError(t, err)
+	require.Equal(t, "test-user", claims["sub"])
+
+	claims, err = validator.ValidateToken(context.Background(), overLimit)
+	require.ErrorIs(t, err, ErrTokenTooLong)
+	require.ErrorIs(t, err, ErrInvalidToken)
+	require.Nil(t, claims)
+
+	handler := validator.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	for _, tc := range []struct {
+		name       string
+		token      string
+		wantStatus int
+	}{
+		{name: "at the limit", token: atLimit, wantStatus: http.StatusOK},
+		{name: "over the limit", token: overLimit, wantStatus: http.StatusUnauthorized},
+		{name: "a megabyte", token: strings.Repeat("a", 1<<20), wantStatus: http.StatusUnauthorized},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, tc.wantStatus, rec.Code, tc.name)
+		if tc.wantStatus == http.StatusUnauthorized {
+			require.Contains(t, rec.Header().Get("WWW-Authenticate"), "invalid_token", tc.name)
+		}
 	}
 }

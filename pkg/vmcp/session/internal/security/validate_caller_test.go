@@ -42,6 +42,9 @@ func TestValidateCaller(t *testing.T) {
 	bound, err := binding.Format(testIssuer, sub)
 	require.NoError(t, err)
 
+	directCaller := boundIdentity("direct-token", sub)
+	require.NoError(t, directCaller.AdmitDirect("direct-idp"))
+
 	tests := []struct {
 		name          string
 		storedBinding string
@@ -51,6 +54,10 @@ func TestValidateCaller(t *testing.T) {
 		{"authenticated match (refreshed token, same identity)", bound, boundIdentity("AT2", sub), nil},
 		{"authenticated mismatch", bound, boundIdentity("AT", "someone-else"), sessiontypes.ErrUnauthorizedCaller},
 		{"authenticated nil caller", bound, nil, sessiontypes.ErrNilCaller},
+		{"admitted direct matches binding", bound, directCaller, nil},
+		{"admitted direct on anonymous session", binding.UnauthenticatedSentinel, directCaller, sessiontypes.ErrUnauthorizedCaller},
+		{"tokenless hand-set direct on anonymous session", binding.UnauthenticatedSentinel,
+			&auth.Identity{AdmissionRoute: auth.AdmissionRouteDirect}, sessiontypes.ErrUnauthorizedCaller},
 		{"anonymous nil caller", binding.UnauthenticatedSentinel, nil, nil},
 		{"anonymous caller without token", binding.UnauthenticatedSentinel, &auth.Identity{}, nil},
 		{"anonymous upgrade attack", binding.UnauthenticatedSentinel, &auth.Identity{Token: "tok"}, sessiontypes.ErrUnauthorizedCaller},

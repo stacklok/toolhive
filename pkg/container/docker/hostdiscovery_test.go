@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -213,11 +215,19 @@ func TestPodmanHostPolicyRenderers(t *testing.T) {
 			file, err := createTempEgressSquidConf(spec.Permissions, "proxy", allow, addresses, testInternalSubnets,
 				spec.blockedDestinations(squidNilProfileAllowsAll))
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, os.Remove(file)) })
+			t.Cleanup(func() { removeProxyFile(file) })
 			data, err := os.ReadFile(file)
 			require.NoError(t, err)
 			text := string(data)
-			require.Contains(t, text, "acl docker_gateway_ip dst 192.0.2.9 2001:db8::9\n")
+			require.Contains(t, text, "acl docker_gateway_ip dst 192.0.2.9 2001:db8::9")
+			// Only the deny side lists the IPv6 forms that embed the IPv4 address.
+			for _, form := range squidEmbeddedIPv4Forms([]netip.Prefix{netip.MustParsePrefix("192.0.2.9/32")}) {
+				if allow {
+					require.NotContains(t, text, " "+form.String(), "the allow side grants only plain addresses")
+				} else {
+					require.Regexp(t, `\s`+regexp.QuoteMeta(form.String())+`\s`, text, "the deny side refuses %s", form)
+				}
+			}
 			require.Contains(t, text, "host.docker.internal gateway.docker.internal host.containers.internal\n")
 			action := "deny"
 			if allow {
@@ -314,3 +324,71 @@ func TestHostArchiveReadError(t *testing.T) {
 type failingHostsReader struct{}
 
 func (failingHostsReader) Read([]byte) (int, error) { return 0, errors.New("archive read failed") }
+
+func TestProtectedInterfaceAddrs(t *testing.T) {
+	t.Parallel()
+	ipNet := func(cidr string) net.Addr {
+		ip, ipNetwork, err := net.ParseCIDR(cidr)
+		require.NoError(t, err)
+		ipNetwork.IP = ip
+		return ipNetwork
+	}
+	tests := []struct {
+		name  string
+		addrs []net.Addr
+		want  []netip.Addr
+	}{
+		{name: "none", addrs: nil, want: nil},
+		{
+			name: "LAN, VPN, ULA and global addresses are kept",
+			addrs: []net.Addr{
+				ipNet("192.168.1.20/24"), ipNet("100.101.102.103/32"), ipNet("10.8.0.2/24"),
+				ipNet("fd12:3456::1/64"), ipNet("2001:db8::20/64"), &net.IPAddr{IP: net.ParseIP("203.0.113.7")},
+			},
+			want: []netip.Addr{
+				netip.MustParseAddr("192.168.1.20"), netip.MustParseAddr("100.101.102.103"),
+				netip.MustParseAddr("10.8.0.2"), netip.MustParseAddr("fd12:3456::1"),
+				netip.MustParseAddr("2001:db8::20"), netip.MustParseAddr("203.0.113.7"),
+			},
+		},
+		{
+			name:  "IPv4 in 16-byte form is unmapped",
+			addrs: []net.Addr{&net.IPNet{IP: net.ParseIP("192.0.2.9"), Mask: net.CIDRMask(24, 32)}},
+			want:  []netip.Addr{netip.MustParseAddr("192.0.2.9")},
+		},
+		{
+			name: "loopback, unspecified, link-local and multicast are left out",
+			addrs: []net.Addr{
+				ipNet("127.0.0.1/8"), ipNet("::1/128"), ipNet("0.0.0.0/0"), ipNet("::/0"),
+				ipNet("169.254.1.2/16"), &net.IPAddr{IP: net.ParseIP("fe80::1"), Zone: "en0"},
+				&net.IPAddr{IP: net.ParseIP("224.0.0.1")}, &net.IPAddr{IP: net.ParseIP("ff02::1")},
+			},
+			want: nil,
+		},
+		{
+			name:  "other address types and malformed IPs are skipped",
+			addrs: []net.Addr{&net.UnixAddr{Name: "/tmp/sock", Net: "unix"}, &net.IPAddr{IP: net.IP{1, 2, 3}}},
+			want:  nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, protectedInterfaceAddrs(tt.addrs))
+		})
+	}
+}
+
+// A host with many addresses must not put them all on one Squid acl line.
+func TestGatewayAddrACLSplitsLines(t *testing.T) {
+	t.Parallel()
+	var addrs []netip.Addr
+	for i := range squidACLEntriesPerLine + 2 {
+		addrs = append(addrs, netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}))
+	}
+	lines := strings.Split(strings.TrimSuffix(gatewayAddrACL(gatewayAddrEntries(addrs)), "\n"), "\n")
+	require.Len(t, lines, 2)
+	require.Len(t, strings.Fields(lines[0]), 3+squidACLEntriesPerLine)
+	require.Equal(t, "acl docker_gateway_ip dst 192.0.2.17 192.0.2.18", lines[1])
+	require.Equal(t, "acl docker_gateway_ip dst 192.0.2.1\n", gatewayAddrACL(gatewayAddrEntries(addrs[:1])))
+}

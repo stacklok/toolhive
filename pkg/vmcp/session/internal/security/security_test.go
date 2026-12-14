@@ -60,7 +60,7 @@ func TestShouldAllowAnonymous_EdgeCases(t *testing.T) {
 func TestResolveBinding(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range bindingCases() {
+	for _, tc := range bindingCases(t) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got, err := security.ResolveBinding(tc.identity)
@@ -110,8 +110,15 @@ type bindingCase struct {
 	want     string
 }
 
-func bindingCases() []bindingCase {
+func bindingCases(t *testing.T) []bindingCase {
+	t.Helper()
+	direct := boundIdentity("direct-token", "user-42")
+	require.NoError(t, direct.AdmitDirect("direct-idp"))
+	handSet := boundIdentity("direct-token", "user-42")
+	handSet.AdmissionRoute = auth.AdmissionRouteDirect
 	return []bindingCase{
+		{"admitted direct", direct, standardBinding},
+		{"hand-set direct", handSet, ""},
 		{"nil identity", nil, sessionbinding.UnauthenticatedSentinel},
 		{"empty non-delegated identity", &auth.Identity{}, sessionbinding.UnauthenticatedSentinel},
 		{"without actor", delegatedCaller("client", nil), delegatedBinding},

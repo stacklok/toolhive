@@ -298,7 +298,7 @@ func TestDelegatedAccessRefreshesExpiredGitHubRow(t *testing.T) {
 							assert.Nil(t, id.UpstreamTokens, "a delegated token must not fill Identity.UpstreamTokens")
 						case auth.AdmissionRouteInteractive:
 							assert.NotEmpty(t, id.UpstreamTokens)
-						case auth.AdmissionRouteUnspecified:
+						case auth.AdmissionRouteUnspecified, auth.AdmissionRouteDirect:
 							t.Errorf("unexpected admission route %q", id.AdmissionRoute)
 						}
 					}

@@ -701,7 +701,7 @@ func buildOAuth2Client(p oauth2ClientParams) oauth2.Client {
 
 	defaultClient := &oauth2.DefaultClient{
 		ID:            p.doc.ClientID,
-		RedirectURIs:  p.doc.RedirectURIs,
+		RedirectURIs:  slices.Clone(p.doc.RedirectURIs),
 		GrantTypes:    p.grantTypes,
 		ResponseTypes: p.responseTypes,
 		Scopes:        scopes,

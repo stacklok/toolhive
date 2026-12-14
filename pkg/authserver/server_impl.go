@@ -483,12 +483,13 @@ func newServer(ctx context.Context, cfg Config, stor storage.Storage) (_ *server
 	}
 
 	// Every endpoint, for direct embedders as well as runner-hosted servers,
-	// gets panic recovery, a request ID on its context and a capped body.
-	// Recovery is outermost, as in pkg/api/server.go: the hosts mount this
-	// handler outside their own middleware chains.
+	// gets a request ID on its context, panic recovery and a capped body. The
+	// request ID is first so recovery runs with it on the context (it can only
+	// panic if crypto/rand fails); recovery wraps everything else, as the hosts
+	// mount this handler outside their own middleware chains.
 	router := handlerInstance.Routes(
-		recovery.Middleware,
 		requestIDMiddleware,
+		recovery.Middleware,
 		httplimit.Middleware(handlers.MaxDCRBodySize),
 	)
 

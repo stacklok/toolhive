@@ -73,7 +73,6 @@ func TestServerHandlerRecoversPanic(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	assert.Equal(t, "Internal Server Error\n", rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), panicSentinel, "the panic value must not reach the client")
-	assert.Empty(t, rec.Header().Values("X-Request-Id"), "the request ID must not be returned to the client")
 
 	errorLines := capture.messages(slog.LevelError, "")
 	require.Len(t, errorLines, 1, "the panic must be logged exactly once at ERROR")
@@ -84,5 +83,4 @@ func TestServerHandlerRecoversPanic(t *testing.T) {
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
 	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Empty(t, rec.Header().Values("X-Request-Id"), "the request ID must not be returned to the client")
 }

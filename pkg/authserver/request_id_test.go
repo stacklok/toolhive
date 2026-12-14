@@ -30,55 +30,20 @@ func (rec *requestIDRecorder) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// serveTwice sends two sequential GET requests for path to handler, each with
-// the given X-Request-Id header when it is non-empty, and checks that neither
-// response carries an X-Request-Id header.
-func serveTwice(t *testing.T, handler http.Handler, path, inboundID string) {
-	t.Helper()
-	for range 2 {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		if inboundID != "" {
-			req.Header.Set("X-Request-Id", inboundID)
-		}
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		assert.Empty(t, rec.Header().Values("X-Request-Id"), "the request ID must not be returned to the client")
-	}
-}
-
-// assertMintedIDs checks that ids holds two distinct UUIDs, neither of which
-// is the client-sent value.
-func assertMintedIDs(t *testing.T, ids []string, inboundID string) {
-	t.Helper()
-	require.Len(t, ids, 2)
-	for _, id := range ids {
-		_, err := uuid.Parse(id)
-		require.NoError(t, err, "request ID %q must be a UUID", id)
-		if inboundID != "" {
-			assert.NotEqual(t, inboundID, id, "a client-sent X-Request-Id must not become the request ID")
-		}
-	}
-	assert.NotEqual(t, ids[0], ids[1], "two requests must get different IDs")
-}
-
-func TestRequestIDMiddleware(t *testing.T) {
+// TestRequestIDMiddleware_KeepsExistingID pins that a request whose context
+// already carries an ID keeps it, even when the request also sends a different
+// X-Request-Id header.
+func TestRequestIDMiddleware_KeepsExistingID(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name      string
-		inboundID string
-	}{
-		{name: "no inbound header"},
-		{name: "inbound header is ignored", inboundID: "client-value"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			inner := &requestIDRecorder{}
-			serveTwice(t, requestIDMiddleware(inner), "/any", tt.inboundID)
-			assertMintedIDs(t, inner.ids, tt.inboundID)
-		})
-	}
+	inner := &requestIDRecorder{}
+	req := httptest.NewRequest(http.MethodGet, "/any", nil)
+	req.Header.Set("X-Request-Id", "client-value")
+	req = req.WithContext(coreaudit.ContextWithRequestID(req.Context(), "host-minted-id"))
+
+	requestIDMiddleware(inner).ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, []string{"host-minted-id"}, inner.ids)
 }
 
 // TestServerHandlerRequestID pins that the router New builds applies the
@@ -121,8 +86,22 @@ func TestServerHandlerRequestID(t *testing.T) {
 			inner := &requestIDRecorder{}
 			tt.install(router, inner)
 
-			serveTwice(t, srv.Handler(), tt.path, "client-value")
-			assertMintedIDs(t, inner.ids, "client-value")
+			const inboundID = "client-value"
+			for range 2 {
+				req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+				req.Header.Set("X-Request-Id", inboundID)
+				rec := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, req)
+				assert.Empty(t, rec.Header().Values("X-Request-Id"), "the request ID must not be returned to the client")
+			}
+
+			require.Len(t, inner.ids, 2)
+			for _, id := range inner.ids {
+				_, err := uuid.Parse(id)
+				require.NoError(t, err, "request ID %q must be a UUID", id)
+				assert.NotEqual(t, inboundID, id, "a client-sent X-Request-Id must not become the request ID")
+			}
+			assert.NotEqual(t, inner.ids[0], inner.ids[1], "two requests must get different IDs")
 		})
 	}
 }

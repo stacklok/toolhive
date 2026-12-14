@@ -228,7 +228,8 @@ func (r *sessionRouter) ResolveToolName(_ context.Context, toolName string) stri
 //     This lets a client read a templated resource (e.g.
 //     "file:///logs/2025-01-01.txt" matching "file:///logs/{date}.txt") through
 //     the ordinary resources/read path without a dedicated template read method.
-func (r *sessionRouter) RouteResource(_ context.Context, uri string) (*vmcp.BackendTarget, error) {
+//     Matching stops once ctx is done, and ctx's error is returned.
+func (r *sessionRouter) RouteResource(ctx context.Context, uri string) (*vmcp.BackendTarget, error) {
 	if r.routingTable != nil {
 		// Fast path: exact concrete-resource match.
 		if target, exists := r.routingTable.Resources[uri]; exists {
@@ -251,8 +252,11 @@ func (r *sessionRouter) RouteResource(_ context.Context, uri string) (*vmcp.Back
 		return nil, fmt.Errorf("%w: URI exceeds %d bytes", ErrResourceNotFound, vmcp.MaxResourceURILength)
 	}
 	// Fallback: match the URI against the aggregated resource templates.
-	if target := r.matchResourceTemplate(uri); target != nil {
+	if target := r.matchResourceTemplate(ctx, uri); target != nil {
 		return target, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return nil, fmt.Errorf("%w: %s", ErrResourceNotFound, uri)
 }
@@ -260,14 +264,19 @@ func (r *sessionRouter) RouteResource(_ context.Context, uri string) (*vmcp.Back
 // matchResourceTemplate returns the backend target for the first precompiled
 // resource template whose RFC 6570 expansion matches uri, or nil when none
 // match. First-match wins over the sorted template keys (see
-// compileResourceTemplates).
-func (r *sessionRouter) matchResourceTemplate(uri string) *vmcp.BackendTarget {
+// compileResourceTemplates). It stops and returns nil once ctx is done, so a
+// cancelled request does not keep matching the rest of the templates; the
+// caller reports ctx's error in that case.
+func (r *sessionRouter) matchResourceTemplate(ctx context.Context, uri string) *vmcp.BackendTarget {
 	// Matcher cost grows faster than linearly with input length and the client
 	// controls uri, so an oversized URI fails closed as not-found.
 	if len(uri) > vmcp.MaxResourceURILength {
 		return nil
 	}
 	for i := range r.resourceTemplates {
+		if ctx.Err() != nil {
+			return nil
+		}
 		// Match returns non-nil Values on a match, nil otherwise.
 		if r.resourceTemplates[i].tmpl.Match(uri) != nil {
 			return r.resourceTemplates[i].target

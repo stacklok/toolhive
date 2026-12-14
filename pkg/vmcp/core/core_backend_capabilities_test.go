@@ -523,11 +523,11 @@ func TestLookupBackendCapabilities_PaddingStopsWhenCancelled(t *testing.T) {
 		"nothing after the item the request went away on is checked")
 }
 
-// TestLookupBackendCapabilities_ReservedCompositeName proves the per-backend
+// TestLookupBackendCapabilities_CompositeNameShadowing proves the per-backend
 // answer offers a backend tool only when tools/list does: a tool hidden by a
 // served composite of the same name is left out, and one whose composite is
 // withheld stays.
-func TestLookupBackendCapabilities_ReservedCompositeName(t *testing.T) {
+func TestLookupBackendCapabilities_CompositeNameShadowing(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name     string
@@ -550,8 +550,7 @@ func TestLookupBackendCapabilities_ReservedCompositeName(t *testing.T) {
 			target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
 			m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
 				&aggregator.AggregatedCapabilities{
-					Tools:             []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
-					ReservedToolNames: map[string]struct{}{"shared": {}},
+					Tools: []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
 					RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
 						"keep": target, "shared": target,
 					}},
@@ -581,10 +580,12 @@ func (backendScopedAuthorizer) AuthorizeWithJWTClaims(
 	return ok && metadata.BackendID != "", nil
 }
 
-// TestReservedCompositeName_DeniedCompositeKeepsBackendTool proves a composite
-// the identity may not see hides nothing from them: tools/list, the pre-flight
-// check and the call all keep to the backend tool of the same name.
-func TestReservedCompositeName_DeniedCompositeKeepsBackendTool(t *testing.T) {
+// TestCompositeNameShadowing_DeniedComposite pins the trade-off of shadowing by
+// configuration rather than per caller: a served composite hides the backend
+// tool of the same name for every caller, so a caller that admission refuses
+// the composite gets neither under that name. The call is refused and never
+// reaches the backend tool.
+func TestCompositeNameShadowing_DeniedComposite(t *testing.T) {
 	t.Parallel()
 	backends := []vmcp.Backend{{ID: "b1", HealthStatus: vmcp.BackendHealthy}}
 	c, m, _ := newBackendCapabilitiesCore(t, backends)
@@ -597,15 +598,11 @@ func TestReservedCompositeName_DeniedCompositeKeepsBackendTool(t *testing.T) {
 	target := &vmcp.BackendTarget{WorkloadID: "b1", BaseURL: "http://b1:8080"}
 	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
 		&aggregator.AggregatedCapabilities{
-			Tools:             []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
-			ReservedToolNames: map[string]struct{}{"shared": {}},
+			Tools: []vmcp.Tool{toolOn("keep", "b1"), toolOn("shared", "b1")},
 			RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
 				"keep": target, "shared": target,
 			}},
 		}, nil).AnyTimes()
-	m.client.EXPECT().
-		CallTool(gomock.Any(), gomock.Any(), "shared", gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(&vmcp.ToolCallResult{}, nil)
 
 	tools, err := c.ListTools(context.Background(), cedarIdentity())
 	require.NoError(t, err)
@@ -613,12 +610,10 @@ func TestReservedCompositeName_DeniedCompositeKeepsBackendTool(t *testing.T) {
 	for i := range tools {
 		got = append(got, tools[i].Name+"@"+tools[i].BackendID)
 	}
-	slices.Sort(got)
-	assert.Equal(t, []string{"keep@b1", "shared@b1"}, got,
-		"the composite is refused for this identity, so the backend tool is still listed")
+	assert.Equal(t, []string{"keep@b1"}, got,
+		"the composite is refused for this identity and the backend tool stays hidden")
 
-	require.NoError(t, c.CheckToolCall(context.Background(), cedarIdentity(), "shared", nil))
-	result, err := c.CallTool(context.Background(), cedarIdentity(), "shared", nil, nil)
-	require.NoError(t, err)
-	assert.Equal(t, "b1", result.BackendID, "the call goes to the backend tool, not the composite")
+	_, err = c.CallTool(context.Background(), cedarIdentity(), "shared", nil, nil)
+	require.ErrorIs(t, err, vmcp.ErrAuthorizationFailed,
+		"the name runs the composite, which this identity may not call")
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth"
 	mcpparser "github.com/stacklok/toolhive/pkg/mcp"
 	"github.com/stacklok/toolhive/pkg/vmcp"
-	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
 	authtypes "github.com/stacklok/toolhive/pkg/vmcp/auth/types"
 	"github.com/stacklok/toolhive/pkg/vmcp/callbinding"
 	"github.com/stacklok/toolhive/pkg/vmcp/composer"
@@ -77,16 +76,12 @@ func (c *coreVMCP) CallTool(
 	// Resolve the advertised view ONCE and thread it through the three consumers
 	// below (admission, the not-found guard, the composite branch). Each of
 	// accessibleComposites and advertisedTools re-runs FilterWorkflowDefsForSession,
-	// ValidateNoToolConflicts and ConvertWorkflowDefsToTools, so computing them per
+	// FilterWorkflowDefsByAnnotations and ConvertWorkflowDefsToTools, so computing them per
 	// consumer meant three passes and two concatenated-slice allocations per call.
 	// Sharing one result also removes any chance of the admission lookup and the
 	// guard below disagreeing about what is advertised.
 	composites := c.accessibleComposites(agg)
-	shadowing, err := c.shadowingComposites(ctx, identity, agg, composites)
-	if err != nil {
-		return nil, err
-	}
-	advertised := advertisedToolsWith(agg, composites, shadowing)
+	advertised := c.advertisedToolsWith(agg, composites)
 	tool := findAdvertisedTool(advertised, name)
 
 	if err := c.authorizeToolCall(ctx, identity, name, argsCopy,
@@ -119,15 +114,11 @@ func (c *coreVMCP) CallTool(
 	}
 
 	// Composite tool: execute only when the workflow is actually advertised in the
-	// current view — accessible AND not shadowed by a conflicting backend tool. This
-	// uses the same gate as ListTools (accessibleComposites), so advertised equals
-	// executed. A name that collides with a backend tool is NOT in the set and falls
-	// through to backend routing, matching the legacy decorator.
-	//
-	// A reserved name whose composite identity may not see (it shadows nothing for
-	// them) stays the backend tool, which advertised lists for that identity.
-	_, shadows := shadowing[name]
-	if def, ok := composites[name]; ok && (shadows || !hasBackendTool(agg, name)) {
+	// current view. This uses the same gate as ListTools (accessibleComposites), so
+	// advertised equals executed. A served composite takes its name from a backend
+	// tool of the same name, which advertisedToolsWith leaves out of the list, so
+	// the name runs the composite for every caller.
+	if def, ok := composites[name]; ok {
 		if err := checkCallBinding(ctx, identity, name, nil); err != nil {
 			return nil, err
 		}
@@ -510,9 +501,4 @@ func compositeErrorResult(msg string) *vmcp.ToolCallResult {
 		Content: []vmcp.Content{{Type: vmcp.ContentTypeText, Text: msg}},
 		IsError: true,
 	}
-}
-
-// hasBackendTool reports whether agg lists a backend tool called name.
-func hasBackendTool(agg *aggregator.AggregatedCapabilities, name string) bool {
-	return slices.ContainsFunc(agg.Tools, func(t vmcp.Tool) bool { return t.Name == name })
 }

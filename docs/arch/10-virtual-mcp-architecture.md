@@ -328,19 +328,18 @@ losers are dropped. If any conflicting backend is unlisted, **all** candidates
 in that collision are dropped from both advertising and routing, with no prefix
 fallback, and the collision is logged at `ERROR`.
 
-Composite tool names are reserved under every strategy. `vmcp serve` passes the
-configured composite names to the aggregator (`aggregator.WithReservedToolNames`),
-which reports them on the view (`AggregatedCapabilities.ReservedToolNames`) and
-keeps listing and routing every backend tool. The core then hides a backend tool
-from `tools/list` only while the composite of the same name is served, so the
-name reaches the composite and a composite step can still call the backend tool,
-including one hidden by `excludeAllTools` or a filter. A composite that is
-withheld (an unreachable step or an annotation contradiction) leaves the backend
-tool listed, and so does one the caller's authorization policy does not let them
-see: for that caller the name stays the backend tool in `tools/list`, in the
-per-backend list-call answer and on a call. The drop of the backend tool is logged at `DEBUG`. Before this, a
-backend tool with a composite's name made the core omit every composite tool.
-The core keeps that check for an aggregator built without reserved names.
+A composite tool takes its name from any backend tool with the same advertised
+name, whatever the strategy. The name is compared after conflict resolution and
+tool overrides. While the composite is served (its steps are reachable and its
+annotations pass the guardrail), the core leaves the backend tool out of
+`tools/list`, the per-backend list answer and the backend visibility check, and a
+call to the name runs the composite. This is the same for every caller: a caller
+that admission refuses the composite gets neither tool under that name. The
+backend tool stays in the routing table, so a composite step can still call it.
+Each hidden tool is logged at `WARN` once per tool name and backend. A withheld
+composite hides nothing. To keep both tools, rename one: give the backend tool a
+tool override in the aggregation config, or rename the composite. Before this
+change, any such collision made the core omit every composite tool.
 
 The three strategies above cover **tools**. Resources, resource templates, and
 prompts are resolved separately (`aggregator/capability_conflicts.go`), with

@@ -38,12 +38,8 @@ func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, n
 		// it through existing mapping, rather than converting infra faults into 403s.
 		return err
 	}
-	advertised, err := c.advertisedTools(ctx, identity, agg)
-	if err != nil {
-		return err
-	}
 	return c.authorizeToolCall(ctx, identity, name, args,
-		toolForAuthorization(identity, agg, findAdvertisedTool(advertised, name), name))
+		toolForAuthorization(identity, agg, findAdvertisedTool(c.advertisedTools(agg), name), name))
 }
 
 // CheckResourceRead runs the ReadResource admission decision without reading the

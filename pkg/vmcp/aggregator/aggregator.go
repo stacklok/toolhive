@@ -259,12 +259,6 @@ type AggregatedCapabilities struct {
 	// no backend tool is advertised under one. A nil map means sign-in tools are off
 	// (WithSignInTools not set); the core relies on that.
 	SignInNames map[string]string
-
-	// ReservedToolNames are the names set by WithReservedToolNames, which vMCP
-	// serves itself. A backend tool with one of these names is still listed and
-	// routed here; the core hides it only while a composite tool of that name is
-	// served. Consumers must treat it as read-only. It is nil when none is set.
-	ReservedToolNames map[string]struct{}
 }
 
 // AggregationMetadata contains information about the aggregation process.

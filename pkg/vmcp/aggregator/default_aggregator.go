@@ -45,9 +45,6 @@ type defaultAggregator struct {
 	// strategy is the conflict strategy named in the aggregation config, empty
 	// when none is configured.
 	strategy vmcp.ConflictResolutionStrategy
-	// reservedToolNames are tool names vMCP serves itself (WithReservedToolNames).
-	// They are only read after construction, so views share the map.
-	reservedToolNames map[string]struct{}
 }
 
 // Option configures optional behavior of the default aggregator.
@@ -87,29 +84,6 @@ func WithSignInTools(name func(backendID string) string) Option {
 			signInName = a.defaultSignInName
 		}
 		a.signInName = signInName
-	}
-}
-
-// WithReservedToolNames reserves tool names that vMCP serves itself, such as
-// the names of composite tools. The aggregator still lists and routes a backend
-// tool with a reserved name, because a hidden or withheld tool must stay
-// reachable as a composite step. It reports the names in
-// AggregatedCapabilities.ReservedToolNames so the core can let a served
-// composite shadow the backend tool of the same name, under every conflict
-// strategy, and keep the backend tool listed when no such composite is served.
-//
-// Calling it more than once adds to the reserved set.
-func WithReservedToolNames(names ...string) Option {
-	return func(a *defaultAggregator) {
-		if len(names) == 0 {
-			return
-		}
-		if a.reservedToolNames == nil {
-			a.reservedToolNames = make(map[string]struct{}, len(names))
-		}
-		for _, name := range names {
-			a.reservedToolNames[name] = struct{}{}
-		}
 	}
 }
 
@@ -580,7 +554,6 @@ func (a *defaultAggregator) MergeCapabilities(
 	// agree on which entry owns a duplicated identity.
 	aggregated := &AggregatedCapabilities{
 		SignInNames:       resolved.SignInNames,
-		ReservedToolNames: a.reservedToolNames,
 		Pending:           resolved.Pending,
 		Tools:             tools,
 		Resources:         resources,

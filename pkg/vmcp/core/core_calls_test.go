@@ -437,16 +437,14 @@ func TestCallTool_ResolvesRenamedTool(t *testing.T) {
 	})
 }
 
-// TestCompositeNameConflict_AdvertisedEqualsExecuted is the F1 parity guard: when a
-// composite tool name collides with a backend tool name, ListTools advertises the
-// backend tool (composites dropped) and CallTool must ALSO route that name to the
-// backend — never execute the withheld composite. The single accessibleComposites
-// gate keeps advertised == executed (matching the legacy decorator).
-func TestCompositeNameConflict_AdvertisedEqualsExecuted(t *testing.T) {
+// TestCompositeShadowsBackendTool_AdvertisedEqualsExecuted is the parity guard
+// for a composite named like a backend tool: ListTools advertises the composite,
+// not the backend tool, and CallTool runs the composite for that name. Its step
+// still reaches the backend through the routing table, and the backend tool of
+// the same name is never called directly.
+func TestCompositeShadowsBackendTool_AdvertisedEqualsExecuted(t *testing.T) {
 	t.Parallel()
 	cfg, m := baseConfig(t)
-	// Composite "shared" is accessible (its step routes), but its name also collides
-	// with an advertised backend tool "shared".
 	cfg.WorkflowDefs = map[string]*composer.WorkflowDefinition{
 		"shared": {Name: "shared", Steps: []composer.WorkflowStep{{ID: "s1", Type: composer.StepTypeTool, Tool: "be1.echo"}}},
 	}
@@ -467,57 +465,55 @@ func TestCompositeNameConflict_AdvertisedEqualsExecuted(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
-	// ListTools advertises only the backend tool; the conflicting composite is dropped.
 	tools, err := c.ListTools(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, tools, 1)
 	assert.Equal(t, "shared", tools[0].Name)
-	assert.Equal(t, "be1", tools[0].BackendID)
+	assert.Empty(t, tools[0].BackendID, "the listed tool is the composite, not the backend tool")
 
-	// CallTool("shared") must route to the backend, not execute the composite.
-	want := &vmcp.ToolCallResult{StructuredContent: map[string]any{"from": "backend"}}
-	m.client.EXPECT().CallTool(gomock.Any(), beTarget, "shared", gomock.Any(), gomock.Any(), gomock.Any()).Return(want, nil)
+	// Only the composite's step reaches the backend; a direct call to the
+	// backend's "shared" would be an unexpected mock call.
+	m.client.EXPECT().CallTool(gomock.Any(), beTarget, "be1.echo", gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&vmcp.ToolCallResult{StructuredContent: map[string]any{"from": "step"}}, nil)
 
-	got, err := c.CallTool(context.Background(), nil, "shared", nil, nil)
+	_, err = c.CallTool(context.Background(), nil, "shared", nil, nil)
 	require.NoError(t, err)
-	assert.Equal(t, want, got, "conflicting name must resolve to the backend tool, not the composite")
 }
 
-// TestReservedCompositeName covers a backend tool named like a composite when
-// the aggregator reserves the composite names (vmcp serve does). A served
-// composite shadows the backend tool, whose routing entry stays for composite
-// steps; a composite that is withheld leaves the backend tool listed. Either
-// way other composites are unaffected.
-func TestReservedCompositeName(t *testing.T) {
+// TestCompositeNameShadowing covers a backend tool named like a composite. A
+// served composite hides the backend tool and the other composites stay; a
+// composite can wrap the backend tool it hides; a withheld composite hides
+// nothing.
+func TestCompositeNameShadowing(t *testing.T) {
 	t.Parallel()
 
 	stepOn := func(tool string) []composer.WorkflowStep {
 		return []composer.WorkflowStep{{ID: "s1", Type: composer.StepTypeTool, Tool: tool}}
 	}
-	reserved := map[string]struct{}{"shared": {}}
 
 	tests := []struct {
 		name      string
 		defs      map[string]*composer.WorkflowDefinition
 		advertise []vmcp.Tool
+		// wantTools lists name@backend; a composite has no backend.
 		wantTools []string
 	}{
 		{
-			name: "served composite shadows the backend tool and others stay",
+			name: "served composite hides the backend tool and others stay",
 			defs: map[string]*composer.WorkflowDefinition{
 				"shared": {Name: "shared", Steps: stepOn("be1.echo")},
 				"other":  {Name: "other", Steps: stepOn("be1.echo")},
 			},
 			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}, {Name: "be1.echo", BackendID: "be1"}},
-			wantTools: []string{"be1.echo", "other", "shared"},
+			wantTools: []string{"be1.echo@be1", "other@", "shared@"},
 		},
 		{
-			name: "composite wrapping a hidden backend tool of the same name is served",
+			name: "composite wrapping the backend tool it hides is served",
 			defs: map[string]*composer.WorkflowDefinition{
 				"shared": {Name: "shared", Steps: stepOn("shared")},
 			},
-			advertise: nil,
-			wantTools: []string{"shared"},
+			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}},
+			wantTools: []string{"shared@"},
 		},
 		{
 			name: "withheld composite leaves the backend tool listed",
@@ -525,7 +521,7 @@ func TestReservedCompositeName(t *testing.T) {
 				"shared": {Name: "shared", Steps: stepOn("missing.tool")},
 			},
 			advertise: []vmcp.Tool{{Name: "shared", BackendID: "be1"}},
-			wantTools: []string{"shared"},
+			wantTools: []string{"shared@be1"},
 		},
 	}
 	for _, tt := range tests {
@@ -536,8 +532,7 @@ func TestReservedCompositeName(t *testing.T) {
 
 			beTarget := &vmcp.BackendTarget{WorkloadID: "be1", BaseURL: "http://be1:8080"}
 			expectAggregation(m, &aggregator.AggregatedCapabilities{
-				Tools:             tt.advertise,
-				ReservedToolNames: reserved,
+				Tools: tt.advertise,
 				RoutingTable: &vmcp.RoutingTable{Tools: map[string]*vmcp.BackendTarget{
 					"shared":   beTarget,
 					"be1.echo": beTarget,
@@ -552,7 +547,7 @@ func TestReservedCompositeName(t *testing.T) {
 			require.NoError(t, err)
 			names := make([]string, 0, len(tools))
 			for i := range tools {
-				names = append(names, tools[i].Name)
+				names = append(names, tools[i].Name+"@"+tools[i].BackendID)
 			}
 			slices.Sort(names)
 			assert.Equal(t, tt.wantTools, names)
@@ -608,14 +603,12 @@ func TestCompositeAnnotationContradiction_AdvertisedEqualsExecuted(t *testing.T)
 		"contradicting composite must be uncallable; advertised equals executed")
 }
 
-// TestCompositeNameConflict_WithOptimisticAnnotations_RoutesToBackend is the
-// bug-2 regression: a composite named like a backend tool and carrying
-// optimistic annotations (readOnlyHint:true) must still be detected as a name
-// conflict. Pre-fix, ConvertWorkflowDefsToTools + noop resolver dropped the
-// composite from conversion (annotation contradiction), so ValidateNoToolConflicts
-// never saw the name and CallTool executed the workflow. Post-fix,
-// CompositeToolNames feeds the conflict check → ALL composites dropped →
-// CallTool routes to the backend.
+// TestCompositeNameConflict_WithOptimisticAnnotations_RoutesToBackend covers a
+// composite named like a backend tool whose optimistic annotations
+// (readOnlyHint:true) contradict its derived floor. The annotation guardrail
+// withholds it, and a withheld composite hides nothing: ListTools keeps the
+// backend tool and CallTool routes the name to the backend, never to the
+// withheld workflow.
 func TestCompositeNameConflict_WithOptimisticAnnotations_RoutesToBackend(t *testing.T) {
 	t.Parallel()
 	cfg, m := baseConfig(t)

@@ -43,7 +43,7 @@ func (c *coreVMCP) CheckToolCall(ctx context.Context, identity *auth.Identity, n
 	composites := c.accessibleComposites(agg)
 	_, args = compositeCallArgs(composites, name, args)
 	return c.authorizeToolCall(ctx, identity, name, args,
-		toolForAuthorization(identity, agg, findAdvertisedTool(advertisedToolsWith(agg, composites), name), name))
+		toolForAuthorization(identity, agg, findAdvertisedTool(c.advertisedToolsWith(agg, composites), name), name))
 }
 
 // CheckResourceRead runs the ReadResource admission decision without reading the

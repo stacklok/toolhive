@@ -175,7 +175,10 @@ func (h *Handler) TokenHandler(w http.ResponseWriter, req *http.Request) {
 
 // applySubjectIdentifier removes stale sub_id and upstream subject claims from
 // every grant, then adds both claims only when the current runtime policy
-// permits the final login-token audience.
+// permits the final login-token audience. It also clears a jti the session
+// carries from an earlier token: a server with an auditor stamps the jti on
+// the session, which fosite stores with the refresh token, and a stale jti
+// would otherwise be reused by every token refreshed from that session.
 func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 	stored := request.GetSession()
 	if stored == nil {
@@ -189,6 +192,9 @@ func (h *Handler) applySubjectIdentifier(request fosite.AccessRequester) {
 	}
 	request.SetSession(cloned)
 	sess.ClearSubjectIdentifier()
+	if sess.JWTSession != nil && sess.JWTClaims != nil {
+		sess.JWTClaims.JTI = ""
+	}
 
 	loginGrant := request.GetGrantTypes().HasOneOf(
 		oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken, oauthproto.GrantTypeDeviceCode)

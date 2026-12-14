@@ -184,6 +184,34 @@ func TestTokenHandler_NoAuditor_WritesNothing(t *testing.T) {
 	}
 }
 
+// TestTokenHandler_NoAuditor_IgnoresStoredJTI pins that a session stored while
+// a server audited, which carries the jti stamped then, does not make a
+// server without an auditor reuse that jti on every refresh.
+func TestTokenHandler_NoAuditor_IgnoresStoredJTI(t *testing.T) {
+	t.Parallel()
+	handler, storState, _ := handlerTestSetup(t)
+	_, tokens := issueTokens(t, handler, storState)
+
+	const staleJTI = "jti-stamped-while-auditing"
+	for _, stored := range storState.refreshSessions {
+		sess, ok := stored.GetSession().(*session.Session)
+		require.True(t, ok)
+		sess.JWTClaims.JTI = staleJTI
+	}
+
+	refreshToken := tokens.RefreshToken
+	for range 2 {
+		rec := postToken(handler, refreshForm(refreshToken))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var refreshed tokenResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &refreshed))
+		jti := accessTokenClaims(t, refreshed.AccessToken)["jti"]
+		assert.NotEmpty(t, jti)
+		assert.NotEqual(t, staleJTI, jti, "a refresh gets a fresh jti")
+		refreshToken = refreshed.RefreshToken
+	}
+}
+
 func TestTokenHandler_Audit_Success(t *testing.T) {
 	t.Parallel()
 	handler, storState, log := auditedHandlerTestSetup(t)

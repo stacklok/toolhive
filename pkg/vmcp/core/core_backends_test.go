@@ -14,6 +14,7 @@ import (
 
 	"github.com/stacklok/toolhive/pkg/vmcp"
 	"github.com/stacklok/toolhive/pkg/vmcp/aggregator"
+	"github.com/stacklok/toolhive/pkg/vmcp/composer"
 )
 
 // backendIDs extracts the IDs from a backend slice for order-insensitive assertions.
@@ -258,6 +259,78 @@ func TestListBackends_Authorized_BackendlessToolDoesNotAddVisibility(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, []string{"b1"}, backendIDs(got),
 		"a backendless (composite) tool must not surface b2 or a phantom empty-id backend")
+}
+
+// TestListBackends_Authorized_CompositeShadowedToolAddsNoVisibility pins the
+// third reader of unshadowedTools: a backend tool hidden by a configured
+// composite of the same name does not make its backend visible. b1's only tool
+// is hidden, so b1 is omitted; b2 keeps a visible tool next to its hidden one.
+func TestListBackends_Authorized_CompositeShadowedToolAddsNoVisibility(t *testing.T) {
+	t.Parallel()
+	cfg, m := baseConfig(t)
+
+	all := []vmcp.Backend{{ID: "b1"}, {ID: "b2"}}
+	m.reg.EXPECT().List(gomock.Any()).Return(all)
+	m.agg.EXPECT().AggregateCapabilities(gomock.Any(), gomock.Any()).Return(
+		&aggregator.AggregatedCapabilities{
+			Tools: []vmcp.Tool{
+				toolOn("shared", "b1"),
+				toolOn("shared", "b2"),
+				toolOn("other", "b2"),
+			},
+		}, nil)
+
+	c, err := New(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	c.(*coreVMCP).workflowDefs = map[string]*composer.WorkflowDefinition{
+		"shared": {Name: "shared", Steps: []composer.WorkflowStep{
+			{ID: "s1", Type: composer.StepTypeTool, Tool: "other"},
+		}},
+	}
+
+	got, err := c.ListBackends(context.Background(), cedarIdentity(), true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"b2"}, backendIDs(got),
+		"a backend whose only tool is hidden by a composite must not appear")
+}
+
+// TestUnshadowedTools_CopiesOnlyWhenHiding pins that unshadowedTools returns
+// its input itself when no tool is hidden, and keeps the order of the
+// remaining tools, without changing the caller's slice, when one is.
+func TestUnshadowedTools_CopiesOnlyWhenHiding(t *testing.T) {
+	t.Parallel()
+	c := &coreVMCP{workflowDefs: map[string]*composer.WorkflowDefinition{
+		"shared": {Name: "shared"},
+	}}
+
+	clean := []vmcp.Tool{toolOn("a", "b1"), toolOn("b", "b1")}
+	got := c.unshadowedTools(clean)
+	require.Len(t, got, len(clean))
+	assert.Same(t, &clean[0], &got[0], "no hidden tool: the input slice is returned as is")
+
+	mixed := []vmcp.Tool{
+		toolOn("a", "b1"), toolOn("shared", "b1"), toolOn("b", "b2"), toolOn("shared", "b2"),
+	}
+	got = c.unshadowedTools(mixed)
+	names := make([]string, 0, len(got))
+	for i := range got {
+		names = append(names, got[i].Name+"@"+got[i].BackendID)
+	}
+	assert.Equal(t, []string{"a@b1", "b@b2"}, names)
+	assert.Equal(t, "shared", mixed[1].Name, "the caller's slice is not modified")
+}
+
+// TestUnshadowedTools_NoHiddenToolAllocatesNothing pins that the common path,
+// workflows configured and no name collision, allocates nothing.
+//
+//nolint:paralleltest // testing.AllocsPerRun panics under t.Parallel
+func TestUnshadowedTools_NoHiddenToolAllocatesNothing(t *testing.T) {
+	c := &coreVMCP{workflowDefs: map[string]*composer.WorkflowDefinition{
+		"shared": {Name: "shared"},
+	}}
+	tools := []vmcp.Tool{toolOn("a", "b1"), toolOn("b", "b1")}
+	assert.Zero(t, testing.AllocsPerRun(10, func() { _ = c.unshadowedTools(tools) }))
 }
 
 // TestListBackends_Authorized_EmptyIsNonNil proves the authorized path returns a

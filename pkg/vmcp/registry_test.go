@@ -467,12 +467,14 @@ func TestBackendToTarget(t *testing.T) {
 						Scopes:   []string{"repo"},
 					},
 				},
-				Metadata: map[string]string{"env": "production"},
+				ListExclusions: ListExclusions{Prompts: true, ResourceTemplates: true},
+				Metadata:       map[string]string{"env": "production"},
 			},
 			wantNil: false,
 			validate: func(t *testing.T, target *BackendTarget) {
 				t.Helper()
 				assert.Equal(t, "github-mcp", target.WorkloadID)
+				assert.Equal(t, ListExclusions{Prompts: true, ResourceTemplates: true}, target.ListExclusions)
 				assert.Equal(t, "GitHub MCP", target.WorkloadName)
 				assert.Equal(t, "http://localhost:8080", target.BaseURL)
 				assert.Equal(t, "streamable-http", target.TransportType)

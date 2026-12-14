@@ -236,7 +236,14 @@ func Serve(ctx context.Context, cfg ServeConfig) error {
 	if telemetryProvider != nil {
 		tracerProvider = telemetryProvider.TracerProvider()
 	}
-	agg := aggregator.NewDefaultAggregator(backendClient, conflictResolver, vmcpCfg.Aggregation, tracerProvider)
+	// Composite tool names are reserved so a backend tool cannot take one of
+	// them, whichever conflict strategy is configured.
+	compositeNames := make([]string, 0, len(vmcpCfg.CompositeTools))
+	for _, ct := range vmcpCfg.CompositeTools {
+		compositeNames = append(compositeNames, ct.Name)
+	}
+	agg := aggregator.NewDefaultAggregator(backendClient, conflictResolver, vmcpCfg.Aggregation, tracerProvider,
+		aggregator.WithReservedToolNames(compositeNames...))
 
 	// DynamicRegistry tracks backends for dynamic discovery in Kubernetes mode.
 	dynamicRegistry := vmcp.NewDynamicRegistry(backends)

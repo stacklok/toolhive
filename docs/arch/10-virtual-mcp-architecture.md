@@ -328,6 +328,16 @@ losers are dropped. If any conflicting backend is unlisted, **all** candidates
 in that collision are dropped from both advertising and routing, with no prefix
 fallback, and the collision is logged at `ERROR`.
 
+Composite tool names are reserved under every strategy. `vmcp serve` passes the
+configured composite names to the aggregator (`aggregator.WithReservedToolNames`),
+which drops any backend tool whose name after conflict resolution and overrides
+equals one of them, from both advertising and routing, and logs the drop at
+`DEBUG`. The name always reaches the composite tool. A composite step can still
+call that backend tool only if the tool is renamed (for example with an
+override) or the `prefix` strategy gives it a different name. Before this, a
+backend tool with a composite's name made the core omit every composite tool.
+The core keeps that check for an aggregator built without reserved names.
+
 The three strategies above cover **tools**. Resources, resource templates, and
 prompts are resolved separately (`aggregator/capability_conflicts.go`), with
 policies that deliberately differ by what the identity *is*:

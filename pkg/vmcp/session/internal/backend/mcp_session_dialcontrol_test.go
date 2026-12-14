@@ -156,15 +156,24 @@ func TestHTTPConnector_DialControlResolvesPerWorkload(t *testing.T) {
 	assert.Positive(t, allowedHits.Load(), "the allowed workload's server must be reached")
 }
 
-// TestBackendBaseTransport_NilHookReturnsDefault pins the no-op guarantee: with
-// no dial control the base transport is http.DefaultTransport itself (not a
-// clone), so the dial path is byte-for-byte identical to before the hook
-// existed.
-func TestBackendBaseTransport_NilHookReturnsDefault(t *testing.T) {
+// TestBackendBaseTransport pins the base transport: with no dial control every
+// session shares one transport (a single connection pool, as
+// http.DefaultTransport was), a dial control yields a distinct transport
+// carrying the hook, and both cap response headers.
+func TestBackendBaseTransport(t *testing.T) {
 	t.Parallel()
 
-	assert.Same(t, http.DefaultTransport, backendBaseTransport(nil),
-		"a nil dial control must leave http.DefaultTransport untouched")
-	assert.NotSame(t, http.DefaultTransport, backendBaseTransport(denyAllDial),
+	shared := backendBaseTransport(nil)
+	assert.Same(t, shared, backendBaseTransport(nil),
+		"sessions without a dial control must share one transport")
+	assert.NotSame(t, http.DefaultTransport, shared,
+		"the shared transport must not modify http.DefaultTransport")
+
+	hooked := backendBaseTransport(denyAllDial)
+	assert.NotSame(t, shared, hooked,
 		"a non-nil dial control must yield a distinct transport carrying the hook")
+
+	for _, tr := range []*http.Transport{shared, hooked} {
+		assert.Equal(t, int64(vmcp.MaxBackendResponseHeaderBytes), tr.MaxResponseHeaderBytes)
+	}
 }
